@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use solidcraft_ui_text::{format, tr};
+use solidcraft_ui_text::tr;
 
 use crate::{SolveApp, ui_kit};
 use index::{Refusal, Resolved, Tier};
@@ -95,7 +95,7 @@ pub fn open_link(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
         return;
     }
     if app.workshop.job.is_some() || app.workshop.ask.is_some() {
-        app.set_status(tr("workshop.busy").to_string(), true);
+        app.set_status(tr!("workshop.busy").to_string(), true);
         return;
     }
     let Some(get) = app.services.workshop_get.clone() else { return };
@@ -109,7 +109,7 @@ pub fn open_link(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
     });
     if spawned.is_ok() {
         app.workshop.job = Some(Job::Lookup(done));
-        app.set_status(tr("workshop.looking_up").to_string(), false);
+        app.set_status(tr!("workshop.looking_up").to_string(), false);
     }
 }
 
@@ -244,7 +244,9 @@ pub(crate) fn download_dir() -> Result<PathBuf, Refusal> {
         hasher.write_u32(std::process::id());
         hasher.write_u32(attempt);
         let dir = base.join(std::format!("solidcraft-workshop-{:016x}", hasher.finish()));
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let mut builder = builder;
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         match builder.create(&dir) {
@@ -282,9 +284,9 @@ pub(crate) enum Tone {
 
 pub(crate) fn tier_text(tier: Tier) -> &'static str {
     tr(match tier {
-        Tier::Official => "workshop.tier_official",
-        Tier::Community => "workshop.tier_community",
-        Tier::Unverified => "workshop.tier_unverified",
+        Tier::Official => msg!("workshop.tier_official"),
+        Tier::Community => msg!("workshop.tier_community"),
+        Tier::Unverified => msg!("workshop.tier_unverified"),
     })
 }
 
@@ -310,59 +312,59 @@ pub(crate) fn question(item: &Resolved) -> Question {
         Kind::Part => ("workshop.title_part", "workshop.install", "workshop.kind_part", "workshop.next_part"),
     };
     let mut rows = vec![
-        (tr("workshop.kind").to_string(), tr(kind).to_string()),
-        (tr("workshop.author").to_string(), item.author.clone()),
-        (tr("workshop.tier").to_string(), tier_text(item.tier).to_string()),
-        (tr("workshop.version").to_string(), item.version.to_string()),
-        (tr("workshop.size").to_string(), size_text(item.file.size)),
+        (tr!("workshop.kind").to_string(), solidcraft_ui_text::tr_by_id(kind).to_string()),
+        (tr!("workshop.author").to_string(), item.author.clone()),
+        (tr!("workshop.tier").to_string(), tier_text(item.tier).to_string()),
+        (tr!("workshop.version").to_string(), item.version.to_string()),
+        (tr!("workshop.size").to_string(), size_text(item.file.size)),
     ];
     if !item.licence.is_empty() {
-        rows.push((tr("workshop.licence").to_string(), item.licence.clone()));
+        rows.push((tr!("workshop.licence").to_string(), item.licence.clone()));
     }
     let permissions = match item.kind {
-        Kind::Plugin if item.permissions.is_empty() => vec![tr("workshop.permissions_none").to_string()],
+        Kind::Plugin if item.permissions.is_empty() => vec![tr!("workshop.permissions_none").to_string()],
         Kind::Plugin => item.permissions.clone(),
         _ => Vec::new(),
     };
     let mut warnings = Vec::new();
     if item.tier == Tier::Unverified {
-        warnings.push(tr("workshop.unverified_note").to_string());
+        warnings.push(tr!("workshop.unverified_note").to_string());
     }
     if let Some(reason) = &item.warning {
-        let reason = if reason.trim().is_empty() { tr("workshop.no_reason") } else { reason.as_str() };
-        warnings.push(format("workshop.warning", &[("reason", reason)]));
+        let reason = if reason.trim().is_empty() { tr!("workshop.no_reason") } else { reason.as_str() };
+        warnings.push(tr!("workshop.warning", reason = reason));
     }
     Question {
-        title: tr(title).to_string(),
-        ok: tr(ok).to_string(),
+        title: solidcraft_ui_text::tr_by_id(title).to_string(),
+        ok: solidcraft_ui_text::tr_by_id(ok).to_string(),
         heading: std::format!("{} {}", item.name, item.version),
         summary: item.summary.clone(),
         rows,
         permissions,
         tone: if warnings.is_empty() { Tone::Info } else { Tone::Warning },
         warnings,
-        next: tr(next).to_string(),
+        next: solidcraft_ui_text::tr_by_id(next).to_string(),
     }
 }
 
 /// What a refusal says.
 pub(crate) fn refusal_text(refusal: &Refusal) -> String {
-    let reason = |r: &Option<String>| r.clone().filter(|r| !r.trim().is_empty()).unwrap_or_else(|| tr("workshop.no_reason").to_string());
+    let reason = |r: &Option<String>| r.clone().filter(|r| !r.trim().is_empty()).unwrap_or_else(|| tr!("workshop.no_reason").to_string());
     match refusal {
-        Refusal::BadLink => tr("workshop.bad_link").to_string(),
-        Refusal::Unreachable(error) => format("workshop.unreachable", &[("error", error)]),
-        Refusal::Untrusted => tr("workshop.untrusted").to_string(),
-        Refusal::BadIndex(error) => format("workshop.bad_index", &[("error", error)]),
-        Refusal::Replayed { .. } | Refusal::Expired => tr("workshop.stale_index").to_string(),
-        Refusal::NotListed(link) => format("workshop.not_listed", &[("link", link)]),
-        Refusal::Delisted(why) => format("workshop.delisted", &[("reason", &reason(why))]),
-        Refusal::Revoked(why) => format("workshop.revoked", &[("reason", &reason(why))]),
-        Refusal::NoSuchVersion(version) => format("workshop.no_version", &[("version", version)]),
-        Refusal::NeedsNewerApp(version) => format("workshop.needs_newer", &[("version", version)]),
-        Refusal::BadItem(error) => format("workshop.bad_item", &[("error", error)]),
-        Refusal::Download(error) => format("workshop.download_failed", &[("error", error)]),
-        Refusal::Checksum => tr("workshop.checksum").to_string(),
-        Refusal::LibraryContents(error) => format("workshop.library_contents", &[("error", error)]),
+        Refusal::BadLink => tr!("workshop.bad_link").to_string(),
+        Refusal::Unreachable(error) => tr!("workshop.unreachable", error = error),
+        Refusal::Untrusted => tr!("workshop.untrusted").to_string(),
+        Refusal::BadIndex(error) => tr!("workshop.bad_index", error = error),
+        Refusal::Replayed { .. } | Refusal::Expired => tr!("workshop.stale_index").to_string(),
+        Refusal::NotListed(link) => tr!("workshop.not_listed", link = link),
+        Refusal::Delisted(why) => tr!("workshop.delisted", reason = &reason(why)),
+        Refusal::Revoked(why) => tr!("workshop.revoked", reason = &reason(why)),
+        Refusal::NoSuchVersion(version) => tr!("workshop.no_version", version = version),
+        Refusal::NeedsNewerApp(version) => tr!("workshop.needs_newer", version = version),
+        Refusal::BadItem(error) => tr!("workshop.bad_item", error = error),
+        Refusal::Download(error) => tr!("workshop.download_failed", error = error),
+        Refusal::Checksum => tr!("workshop.checksum").to_string(),
+        Refusal::LibraryContents(error) => tr!("workshop.library_contents", error = error),
     }
 }
 
@@ -412,7 +414,7 @@ fn downloaded(app: &mut SolveApp, item: &Resolved, path: &Path, checked: Option<
         Kind::Part => {
             crate::parts_library::set_folder(app, &shown);
             let name = std::format!("{} {}", item.name, item.version);
-            app.set_status(format("workshop.library_installed", &[("name", &name)]), false);
+            app.set_status(tr!("workshop.library_installed", name = &name), false);
         }
     }
 }
@@ -448,7 +450,7 @@ fn start_download(app: &mut SolveApp, ctx: &egui::Context, item: Resolved) {
     });
     if spawned.is_ok() {
         let name = std::format!("{} {}", item.name, item.version);
-        app.set_status(format("workshop.downloading", &[("name", &name)]), false);
+        app.set_status(tr!("workshop.downloading", name = &name), false);
         app.workshop.job = Some(Job::Download { item: Box::new(item), done });
     }
 }
@@ -464,7 +466,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     hold_keys(ctx, now - asked_at);
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let q = question(&item);
-    let cancel = tr("workshop.cancel").to_string();
+    let cancel = tr!("workshop.cancel").to_string();
     let tone = match q.tone {
         Tone::Info => ui_kit::Tone::Info,
         Tone::Warning => ui_kit::Tone::Warning,
@@ -484,7 +486,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     });
                 }
                 if !q.permissions.is_empty() {
-                    ui_kit::text(ui, tr("workshop.permissions"), ui_kit::Text::Report("workshop_permissions", false));
+                    ui_kit::text(ui, tr!("workshop.permissions"), ui_kit::Text::Report("workshop_permissions", false));
                     for (i, line) in q.permissions.iter().enumerate() {
                         ui.push_id(("permission", i), |ui| ui_kit::text(ui, &std::format!("• {line}"), ui_kit::Text::Hint("workshop_permission")));
                     }

@@ -14,10 +14,20 @@ use std::sync::{Arc, Mutex};
 
 use solidcore_record::Vec3;
 use solidcraft_viewport::hatch::Hatch;
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh};
+use solidcraft_viewport::surface::OpaqueSurface;
+use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh, UpAxis};
 
-use crate::view::{AccessMap, DrawStats, Frame, GpuScene, GpuTarget, Palette, PaletteIndex, Renderer, analysis_colors, analysis_uniform};
+use crate::view::{AccessMap, DrawStats, Frame, GpuScene, GpuTarget, Material, Palette, PaletteIndex, Renderer, analysis_colors, analysis_uniform};
 use crate::{GpuError, Result, caught, error_scopes};
+
+/// A finish's key: the parameters a palette entry's finish is matched by, so the same finish
+/// takes the same entry and another one takes an entry of its own.
+type FinishKey = (u64, u64, u64);
+
+/// The key a surface's finish is matched by.
+fn finish_key(surface: &OpaqueSurface) -> FinishKey {
+    (surface.metallic().to_bits(), surface.roughness().to_bits(), surface.dielectric_ior().to_bits())
+}
 
 /// The colour format pictures are drawn in: sRGB bytes as they are, like the viewport's usual
 /// (non-sRGB) target.
@@ -108,7 +118,7 @@ impl Capturer {
     }
 
     /// Stop drawing once `lost` is set: the flag the device's lost callback sets (the app's
-    /// window device has one, `egui_wgpu::DeviceLost`). A lost device can't draw again; its
+    /// window device has one, [`crate::DeviceLost`]). A lost device can't draw again; its
     /// pictures fail with [`GpuError::DeviceLost`] without touching it (#4172).
     pub fn watching(mut self, lost: Arc<AtomicBool>) -> Self {
         self.lost = lost;
@@ -122,7 +132,7 @@ impl Capturer {
 
     /// [`Capturer::is_lost`], asking the driver first: a submission that opens a command list
     /// meets a loss the driver reports and marks it, where the picture's first upload would
-    /// panic inside wgpu. As `egui_wgpu::DeviceLost::probe`: an empty submission only signals a
+    /// panic inside wgpu. An empty submission only signals a
     /// fence, which a reset D3D12 device let through (#6528).
     fn probe_lost(&self, gpu: &Gpu) -> bool {
         if self.is_lost() {
@@ -483,6 +493,26 @@ pub fn headless_rgba(
     headless(policy).map_err(|e| e.to_string())?.rgba(scene, cam, width, height)
 }
 
+/// The shader's sky for a headless picture: the world's up direction and the switches that
+/// finish the faces whose appearance has a finish (bit 1) and only those (bit 2), so a design
+/// without a finish is drawn as it always was.
+fn sky_uniform(up: UpAxis) -> [f32; 4] {
+    let dir = up.dir();
+    [dir.x as f32, dir.y as f32, dir.z as f32, 6.0]
+}
+
+/// A mesh's colour in the palette's bytes: the colour with the body's alpha.
+fn palette_colour(m: &SceneMesh, c: Rgb) -> [u8; 4] {
+    [c.0, c.1, c.2, (m.alpha() * 255.0).round().clamp(0.0, 255.0) as u8]
+}
+
+/// The slots a body is drawn in: its own colour and finish, and each of its faces' own.
+fn slots(m: &SceneMesh) -> Vec<([u8; 4], Option<&OpaqueSurface>)> {
+    std::iter::once((palette_colour(m, m.color), m.finish.as_ref()))
+        .chain(m.face_colors.iter().map(|(_, c, s)| (palette_colour(m, *c), s.as_ref())))
+        .collect()
+}
+
 /// The frame parameters of a picture: the scene's own geometry as the model scene (key `key`),
 /// the camera, the section, the analysis, and the silhouette outlines of the default visual style.
 fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, access: Option<AccessMap>) -> Frame {
@@ -522,7 +552,7 @@ fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, acces
         ao_samples: crate::view::AO_SAMPLES,
         occlusion: false,
         edge_px: crate::view::EDGE_PX,
-        sky: [0.0; 4],
+        sky: sky_uniform(cam.up),
         ssaa: 1.0,
         hover_tint: [0.0; 3],
         selection_all: false,
@@ -542,23 +572,37 @@ fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, acces
 /// draws glass: far sides first, then near sides, so what lies inside it shows through. When the
 /// scene hatches its cut by part ([`Scene::part_hatch`]), each body's colours are palette entries
 /// of its own, carrying its hatch.
+///
+/// A body or face with a finish (an appearance's PBR response) is drawn with it: its palette
+/// entry carries the finish, and the shader shades that entry's faces with the studio, as the
+/// modelling viewport does. The entry a colour and a finish make is the entry they are drawn in:
+/// the same colour with another finish gets an entry of its own, so two bodies of the same
+/// colour with different finishes do not share one. At the palette's cap no entry of its own is
+/// made: the face is drawn with the entry its colour already has, and no entry's finish is
+/// written.
 pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     // Per body, its colours' stable entries (by part), and the stable palette they make.
-    let mut own: Vec<HashMap<[u8; 4], PaletteIndex>> = Vec::new();
+    let mut own: Vec<HashMap<([u8; 4], Option<FinishKey>), PaletteIndex>> = Vec::new();
     let mut stable: Vec<[u8; 4]> = Vec::new();
     let mut hatches: Vec<(PaletteIndex, Hatch)> = Vec::new();
-    let c4 = |m: &SceneMesh, c: Rgb| [c.0, c.1, c.2, (m.alpha() * 255.0).round().clamp(0.0, 255.0) as u8];
+    // The finishes the stable entries carry.
+    let mut finishes: Vec<(PaletteIndex, &OpaqueSurface)> = Vec::new();
     if by_part {
         for m in &scene.meshes {
             let mut map = HashMap::new();
-            for c in std::iter::once(m.color).chain(m.face_colors.iter().map(|(_, c)| *c)) {
-                map.entry(c4(m, c)).or_insert_with(|| {
-                    let i = PaletteIndex(u32::try_from(stable.len()).unwrap_or(0));
-                    stable.push(c4(m, c));
-                    hatches.push((i, m.hatch));
-                    i
-                });
+            for (rgba, finish) in slots(m) {
+                let key = (rgba, finish.map(finish_key));
+                if map.contains_key(&key) {
+                    continue;
+                }
+                let i = PaletteIndex(u32::try_from(stable.len()).unwrap_or(0));
+                stable.push(rgba);
+                hatches.push((i, m.hatch));
+                if let Some(surface) = finish {
+                    finishes.push((i, surface));
+                }
+                map.insert(key, i);
             }
             own.push(map);
         }
@@ -567,15 +611,44 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     for (i, h) in hatches {
         palette.set_hatch(i, h);
     }
+    for (i, surface) in finishes {
+        palette.set_material(i, Material::of(surface));
+    }
     let mut sc = GpuScene::with_palette(palette);
+    // The entries the colours with a finish take: the same colour and finish share one.
+    let mut finished: HashMap<([u8; 4], Option<FinishKey>), PaletteIndex> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
-        let faces: HashMap<u32, Rgb> = m.face_colors.iter().copied().collect();
+        // Each face with a look of its own: its colour and its finish (a face without one takes
+        // the body's).
+        let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
         let mesh = &m.mesh;
         for (ti, t) in mesh.triangles.iter().enumerate() {
-            let rgba = c4(m, mesh.tri_face.get(ti).and_then(|f| faces.get(f)).copied().unwrap_or(m.color));
-            let col = match own.get(mi).and_then(|o| o.get(&rgba)) {
+            let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
+            let rgba = palette_colour(m, colour);
+            let key = (rgba, finish.map(finish_key));
+            let col = match own.get(mi).and_then(|o| o.get(&key)) {
                 Some(i) => *i,
-                None => sc.color(rgba),
+                None => match finish {
+                    None => sc.color(rgba),
+                    Some(surface) => match finished.get(&key) {
+                        Some(i) => *i,
+                        None => {
+                            let palette = Arc::make_mut(&mut sc.palette);
+                            let i = palette.own_entry(rgba);
+                            match i {
+                                Some(i) => {
+                                    palette.set_material(i, Material::of(surface));
+                                    finished.insert(key, i);
+                                    i
+                                }
+                                // The palette is full: the face is drawn with the entry its
+                                // colour already has, as `intern` does, and no other entry's
+                                // finish is written.
+                                None => sc.color(rgba),
+                            }
+                        }
+                    },
+                },
             };
             let [Some(a), Some(b), Some(c)] = t.map(|k| mesh.positions.get(k as usize).copied()) else { continue };
             let flat = (b - a).cross(c - a).normalized().unwrap_or(Vec3::Z);
@@ -763,7 +836,9 @@ mod tests {
             mesh: sheet(),
             color: Rgb(200, 30, 30),
             face_colors: Vec::new(),
+            finish: None,
             opacity,
+            shown: 1.0,
             closed: true,
             hatch: Default::default(),
             values: None,
@@ -1204,8 +1279,10 @@ mod tests {
         let mesh = SceneMesh {
             mesh: sheet(),
             color: Rgb(200, 30, 30),
-            face_colors: vec![(0, Rgb(0, 255, 0))],
+            face_colors: vec![(0, Rgb(0, 255, 0), None)],
+            finish: None,
             opacity: 0.5,
+            shown: 1.0,
             closed: true,
             hatch: Default::default(),
             values: None,

@@ -27,12 +27,20 @@ impl CardSize {
         edges(ui, self.handle, side, scrollbar)
     }
 
-    /// Keep what the edges asked for: `card` is the card's outer rectangle and `body` its body
-    /// height on this frame; both stay within `viewport`.
-    pub fn apply(&self, ctx: &egui::Context, resize: Resize, card: Option<egui::Rect>, body: Option<f32>, viewport: egui::Rect) {
+    /// Keep what the edges asked for: `width` is the width the card's panel was given on this
+    /// frame and `body` its body height as shown; both stay within `viewport`.
+    ///
+    /// A drag sets the sizes the card had when the drag started plus the pointer's whole movement
+    /// since the press, so the edge stays under the pointer at any speed. Adding each frame's
+    /// movement to the card as drawn lost the card's frame margin (it is drawn that much narrower
+    /// than the width its panel is given) and egui's drag threshold, so a slow drag outwards made
+    /// the card narrower (#23917).
+    pub fn apply(&self, ctx: &egui::Context, resize: Resize, width: f32, body: Option<f32>, viewport: egui::Rect) {
         let (width_id, height_id) = (egui::Id::unique(self.width), egui::Id::unique(self.height));
+        let start_id = egui::Id::unique(self.handle).with("card_resize_start");
         match resize {
-            Resize::None => {}
+            // The sizes a drag started from are kept only while it lasts.
+            Resize::None => ctx.data_mut(|m| m.remove::<(f32, Option<f32>)>(start_id)),
             Resize::Reset(axes) => ctx.data_mut(|m| {
                 if axes.width {
                     m.remove::<f32>(width_id);
@@ -41,12 +49,14 @@ impl CardSize {
                     m.remove::<f32>(height_id);
                 }
             }),
-            Resize::By(axes, delta) => {
+            Resize::Drag { axes, started, moved: delta } => {
                 let t = solidcraft_theme::Tokens::get();
-                if axes.width
-                    && let Some(card) = card
-                {
-                    let w = (card.width() + delta.x).clamp(crate::frame::DIALOG_MIN_W, viewport.width().max(crate::frame::DIALOG_MIN_W));
+                if started {
+                    ctx.data_mut(|m| m.insert_temp(start_id, (width, body)));
+                }
+                let (width, body) = ctx.data(|m| m.get_temp::<(f32, Option<f32>)>(start_id)).unwrap_or((width, body));
+                if axes.width {
+                    let w = (width + delta.x).clamp(crate::frame::DIALOG_MIN_W, viewport.width().max(crate::frame::DIALOG_MIN_W));
                     if w.is_finite() {
                         ctx.data_mut(|m| m.insert_persisted(width_id, w));
                     }
@@ -75,8 +85,13 @@ pub(crate) struct Axes {
 /// What the card's resize edges asked for this frame.
 pub(crate) enum Resize {
     None,
-    /// Grow the card by this much on these axes: x widens it, y lengthens its body.
-    By(Axes, egui::Vec2),
+    /// A drag on these axes has moved the pointer this far since the press: x widens the card,
+    /// y lengthens its body. `started` is set on the drag's first frame.
+    Drag {
+        axes: Axes,
+        started: bool,
+        moved: egui::Vec2,
+    },
     /// A double-click on an edge returns these axes to their automatic size.
     Reset(Axes),
 }
@@ -130,12 +145,14 @@ fn edges(ui: &mut egui::Ui, handle: &str, side: crate::frame::Side, scrollbar: O
         }
         if response.double_clicked() {
             out = Resize::Reset(axes);
-        } else if response.dragged() {
-            let delta = response.drag_delta();
+        } else if response.dragged()
+            && let (Some(at), Some(origin)) = (response.interact_pointer_pos(), ui.input(|i| i.pointer.press_origin()))
+        {
+            let delta = at - origin;
             let delta =
                 egui::vec2(if axes.width { if free_left { -delta.x } else { delta.x } } else { 0.0 }, if axes.height { delta.y } else { 0.0 });
-            if delta.is_finite() && delta != egui::Vec2::ZERO {
-                out = Resize::By(axes, delta);
+            if delta.is_finite() {
+                out = Resize::Drag { axes, started: response.drag_started(), moved: delta };
             }
         }
     }

@@ -55,7 +55,7 @@ const PASTE_NEW_CONTRACT: TypedContract<PasteNewParams> = TypedContract::new();
 const REVERT_POSITION_CONTRACT: TypedContract<RevertPositionParams> = TypedContract::new();
 
 #[path = "component_align.rs"]
-mod align;
+pub(crate) mod align;
 #[path = "component_drag.rs"]
 mod drag;
 #[path = "component_foreign.rs"]
@@ -288,7 +288,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("move")
         .contract(&MOVE_CONTRACT)
         .output(output_schema_for::<MoveResult>)
-        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint"),
+        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint. keep_joints?: true changes the plain rigid joints holding it in place (same names and partners) so they hold it where a translation puts it, as joint.edit translate_world; a joint toward the fixed parts that is not plain rigid refuses the move, and parts it carries follow; one undo step (default false)"),
     CommandSpec::new("occurrence.drag", "Drag Occurrence", crate::checked!("occurrence.drag", drag::drag)).begins_edit()
         .icon("move")
         .contract(&DRAG_CONTRACT)
@@ -576,10 +576,13 @@ fn replay_pending_move_records(s: &mut Session) -> bool {
     changed
 }
 
-pub(super) fn valid_position(m: &Mat) -> bool {
+pub(crate) fn valid_position(m: &Mat) -> bool {
     solidcraft_doc::is_placement(m)
 }
 
+/// `component.create`: a new, empty component placed once in `parent` (default: the active
+/// component), and made the active one unless `activate` is false. Insert Design makes its
+/// component through this too.
 pub(super) fn new_component(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.create";
     if let Some(params) = p.as_object()
@@ -594,6 +597,9 @@ pub(super) fn new_component(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let parent = if p.get("parent").is_some() { component(s, p, "parent", cmd)? } else { s.active_component };
+    if let Some(why) = super::component_link::kept_component_refusal(s, parent) {
+        return Err(bad(cmd, why));
+    }
     let parent_path = if let Some(value) = p.get("parent_path") {
         let path = value
             .as_array()
@@ -684,10 +690,17 @@ fn finish_edit(_s: &mut Session, _p: &Value) -> Result<Value> {
     serde_json::to_value(FinishEditResult::default()).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
+/// `component.activate`: makes a component the active one, which new sketches and features go
+/// into, with the exact placement to author in when `occurrence` or `path` names one.
 fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     let id = component(s, p, "component", "component.activate")?;
     if s.doc.components.iter().any(|c| c.id == id && c.metadata.is_virtual()) {
         return Err(bad("component.activate", "a virtual component can't be the active component: it holds no geometry"));
+    }
+    // What is made in the active component is that component's: one a link keeps is its linked
+    // design's, and Update Links would take what was made here with it.
+    if let Some(why) = super::component_link::kept_component_refusal(s, id) {
+        return Err(bad("component.activate", why));
     }
     let path = if p.get("path").is_some() || p.get("occurrence").is_some() {
         let occurrence = occurrence(s, p, "component.activate")?;
@@ -722,6 +735,9 @@ fn activate_parent(s: &mut Session, _p: &Value) -> Result<Value> {
     reply(ActivateResult { active: parent, param_warnings: Vec::new() })
 }
 
+/// `component.list`: the design and every component with its bodies, features, sketches,
+/// construction planes, occurrences and children, and for a component a link keeps, the linked
+/// component that keeps it. `compact` gives counts in place of names, for a large assembly.
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     let doc = &s.doc;
@@ -758,6 +774,13 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         occurrences_of.entry(o.component).or_default().push(o);
         children_of.entry(o.parent).or_default().push(o);
     }
+    // The components linked assemblies keep for their designs' own, by the linked component.
+    let kept_by: HashMap<u64, u64> = doc
+        .links
+        .iter()
+        .filter_map(|(top, link)| Some((*top, link.tree.as_ref()?)))
+        .flat_map(|(top, tree)| tree.components.values().map(move |kept| (*kept, top)))
+        .collect();
     let node = |id: u64, name: &str, parent: Option<u64>| {
         let bodies = bodies_of.get(&id).cloned().unwrap_or_default();
         let features = features_of.get(&id).map(Vec::as_slice).unwrap_or_default();
@@ -784,6 +807,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             construction: names(construction),
             occurrences,
             children,
+            link: kept_by.get(&id).copied(),
         }
     };
     let mut out = vec![node(0, &doc.name, None)];
@@ -799,9 +823,25 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Placements of component `id` still named after it (`Old:2`) follow its rename to `new` (#1665); others keep their name.
+pub(super) fn rename_placements(d: &mut Document, id: u64, old: &str, new: &str) {
+    for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
+        let k = o.name.strip_prefix(old).and_then(|r| r.strip_prefix(':'));
+        if let Some(k) = k.filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
+            o.name = format!("{new}:{k}");
+        }
+    }
+}
+
+/// `component.rename`: a new name for a component, or for the design itself when the component
+/// is the root.
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.rename";
     let id = component(s, p, "component", cmd)?;
+    // Its name is the linked design's, which Update Links writes again.
+    if let Some(why) = super::component_link::kept_component_refusal(s, id) {
+        return Err(bad(cmd, why));
+    }
     let name = str_(p, "name")
         .map(str::trim)
         .filter(|n| !n.is_empty() && n.chars().count() <= 128)
@@ -813,25 +853,27 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         d.name = name.to_string();
     } else if let Some(c) = d.components.iter_mut().find(|c| c.id == id) {
         let old = std::mem::replace(&mut c.name, name.to_string());
-        // Placements still named after the component ("Old:2") follow it (#1665); others keep theirs.
-        for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
-            let k = o.name.strip_prefix(old.as_str()).and_then(|r| r.strip_prefix(':'));
-            if let Some(k) = k.filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
-                o.name = format!("{name}:{k}");
-            }
-        }
+        rename_placements(d, id, &old, name);
         // A sketch projecting a body of one of those placements keeps it.
         super::sketch_project::follow_placed_renames(d, &st, &placed, None);
     }
     reply(RenameResult { component: id, name: name.to_string(), param_warnings: Vec::new() })
 }
 
+/// `component.delete`: removes a component with its subcomponents, occurrences and features.
+/// The design becomes the active component when the active one was among them.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
     if id == 0 {
         return Err(bad(cmd, "the design itself can't be deleted"));
     }
+    // A linked design's own component is that design's to remove: deleted here, its bodies
+    // would stay behind and Update Links would bring it back.
+    if let Some(why) = super::component_link::kept_component_refusal(s, id) {
+        return Err(bad(cmd, why));
+    }
+
     // Pin surviving features' evaluated body names before removing this component, so even a
     // design loaded in memory without `Session::opened_at` keeps disambiguated names stable.
     s.pin_body_names();
@@ -854,16 +896,21 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     for (body, feat, _) in &body_owners {
         if removed.features.contains(feat) {
             d.materials.remove(body);
+            d.appearances.bodies.remove(body);
+            d.appearances.faces.retain(|face| face.body != *body);
         }
     }
     for (feature, made, skipped) in imported {
-        // A body an outside Import keeps building only drops its material when it is one of the
-        // skipped (deleted) parts; a surviving feature's body keeps what it was assigned.
+        // A body an outside Import keeps building only drops its material and appearances when it
+        // is one of the skipped (deleted) parts; a surviving feature's body keeps what it was
+        // assigned.
         if let Some(f) = d.feature(feature) {
             let slots = f.body_name_slots(made.len());
             for (slot, name) in slots.iter().zip(&made) {
                 if skipped.contains(&(*slot as u64)) {
                     d.materials.remove(name);
+                    d.appearances.bodies.remove(name);
+                    d.appearances.faces.retain(|face| face.body != *name);
                 }
             }
         }
@@ -920,13 +967,24 @@ fn imported_bodies_within(s: &Session, root: u64) -> Vec<(u64, Vec<String>, Vec<
         .collect()
 }
 
+/// `component.unlock`: removes the rigid joints that hold a component's contents together, so
+/// that its parts move and take joints one by one. With none to remove it is an error, which
+/// says so when a linked design is what keeps the parts in place.
 fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.unlock";
     let id = component(s, p, "component", cmd)?;
     if id == 0 {
         return Err(bad(cmd, "pick a component, not the design"));
     }
-    let gone = s.contents_joints(id);
+    let mut gone = s.contents_joints(id);
+    // A linked assembly's parts stay where its design has them, joints or no joints: the ones
+    // that hold them are the link's to keep, and there is nothing to unlock.
+    let kept: std::collections::BTreeSet<u64> =
+        s.doc.links.values().filter_map(|link| link.tree.as_ref()).flat_map(|tree| tree.occurrences.values().copied()).collect();
+    if !kept.is_empty() {
+        let held: std::collections::BTreeSet<u64> = s.doc.assembly.joints.iter().filter(|j| kept.contains(&j.b.occurrence)).map(|j| j.id).collect();
+        gone.retain(|id| !held.contains(id));
+    }
     let group = s.doc.rigid_group_of(id).map(|g| g.id);
     // Another group (the import this component came in with) holding a part inside it would
     // still hold it after this one went.
@@ -944,7 +1002,18 @@ fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(holder) = s.doc.occurrences.iter().filter(|o| o.component == id).find_map(|o| s.doc.rigid_group_holding(o.id)) {
             return Err(bad(cmd, format!("the rigid group of `{}` holds this component with the rest of it: unlock that one", holder.name)));
         }
-        return Err(bad(cmd, "nothing holds this component's contents together"));
+        // The component is a linked assembly, a part of one, or has one inside it.
+        let linked = s.doc.link_keeping_component(id).is_some()
+            || s.doc
+                .links
+                .iter()
+                .any(|(top, link)| link.tree.as_ref().is_some_and(|tree| !tree.occurrences.is_empty()) && s.doc.component_within(*top, id));
+        let why = if linked {
+            "its components are where a linked design has them: Break Link (component.break_link) first"
+        } else {
+            "nothing holds this component's contents together"
+        };
+        return Err(bad(cmd, why));
     }
     let doc = s.doc_mut();
     doc.assembly.rigid_groups.retain(|g| Some(g.id) != group);
@@ -953,6 +1022,7 @@ fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
         group.joints.retain(|id| !gone.contains(id));
     }
     doc.assembly.links.retain(|l| !gone.contains(&l.a) && !gone.contains(&l.b));
+    doc.remove_configuration_joints(&gone);
     s.visibility.hidden_joints.retain(|h| !gone.contains(h));
     reply(UnlockResult { component: id, joints: gone, rigid_group: group, param_warnings: Vec::new() })
 }
@@ -1058,6 +1128,9 @@ fn move_sketches(s: &mut Session, p: &Value) -> Result<Value> {
     reply(MoveSketchesResult { sketches: ids, component: to, param_warnings: Vec::new() })
 }
 
+/// `occurrence.copy`: one more occurrence of a component, sharing its contents, placed from the
+/// occurrence given or the component's first: at that one's transform, a pending move included,
+/// or with `in_place` where it is in the world.
 pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.copy";
     let selected = if p.get("occurrence").is_some() {
@@ -1078,6 +1151,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         occurrence_path(s, p, src.id, cmd)?;
     }
     let parent = if p.get("parent").is_some() { component(s, p, "parent", cmd)? } else { src.parent };
+    // An occurrence a link keeps is its linked design's, and so is what a kept component holds.
+    if let Some(why) = super::component_link::kept_occurrence_refusal(s, src.id).or_else(|| super::component_link::kept_component_refusal(s, parent))
+    {
+        return Err(bad(cmd, why));
+    }
     let t = move_vector(p, "translate", Vec3::ZERO, true, cmd)?;
     let m = if bool_(p, "in_place") == Some(true) {
         placing::in_place(s, &occurrence_path(s, p, src.id, cmd)?, parent, placing::parent_path(p, cmd)?.as_deref(), t, cmd)?
@@ -1089,6 +1167,8 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "copy transform exceeds supported numeric range"));
     }
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
+    // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
+    super::component_link::copied_occurrence(s, src.id, id)?;
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }
 
@@ -1180,6 +1260,10 @@ fn raw_point_exprs(p: &Value, key: &str, fallback: Vec3) -> [Expr; 3] {
     }
 }
 
+/// `occurrence.move`: moves one occurrence by a translation, a rotation or a matrix, or to an
+/// absolute placement (`to`, `to_matrix`), in its parent's frame or the world's. Refused, with
+/// what to do instead, for a grounded occurrence (unless `move_grounded`) and for one that a
+/// rigid group or a linked subassembly holds in place.
 fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.move";
     let id = occurrence(s, p, cmd)?;
@@ -1199,6 +1283,16 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let name = s.doc.components.iter().find(|c| c.id == group).map(|c| c.name.clone()).unwrap_or_default();
+        // Inside a linked subassembly there is nothing to unlock: the linked design places it.
+        if s.doc.link_keeping_occurrence(id).is_some() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{} is inside the linked subassembly {name}, which places it: move {name}, or drive the joints of a flexible occurrence of it (joint.drive)",
+                    o.name
+                ),
+            ));
+        }
         return Err(bad(cmd, format!("{} is held in {name} by a rigid group: move {name}, or Unlock Contents (component.unlock) first", o.name)));
     }
     let space = match p.get("space") {
@@ -1386,6 +1480,18 @@ fn place_occurrence(
         return Err(bad(cmd, "move transform exceeds supported numeric range"));
     }
     let capture = bool_(p, "capture").unwrap_or(true);
+    // `keep_joints` (#24112): the rigid joints holding the occurrence take the new relative pose
+    // before it moves, so the solve agrees with the move instead of putting it back.
+    let mut kept_joints = Vec::new();
+    if bool_(p, "keep_joints") == Some(true) {
+        if !capture {
+            return Err(bad(cmd, "keep_joints needs a captured move (capture: true)"));
+        }
+        if expressed.is_some() {
+            return Err(bad(cmd, "keep_joints moves by numbers: a move that follows parameter expressions would leave its joints behind"));
+        }
+        kept_joints = keep_joints(s, p, id, &next, cmd)?;
+    }
     if capture {
         s.clear_pending_move(id);
         let kept = expressed.is_some();
@@ -1399,9 +1505,13 @@ fn place_occurrence(
             prev_move = Some((prev, prev_base));
         }
         if !s.doc.assembly.joints.is_empty() {
-            let result = after_joints(s, p, id, next, cmd);
+            let mut result = after_joints(s, p, id, next, cmd);
             if result.reverted {
-                // The joints put it back: the move doesn't hold, so nothing follows it.
+                // The joints put it back: the move doesn't hold, so nothing follows it. The joints
+                // we shifted go back first, so the base is adjusted against where the part ends up.
+                if !kept_joints.is_empty() {
+                    super::joints::restore_joints(s, kept_joints);
+                }
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
                     if let Some((prev, prev_base)) = prev_move {
                         let now = x.transform;
@@ -1411,6 +1521,10 @@ fn place_occurrence(
                     if kept {
                         x.expressed_moves.pop();
                     }
+                }
+                // Where the part is once the joints are back.
+                if let Some(x) = s.doc.occurrences.iter().find(|x| x.id == id) {
+                    result.transform = x.transform;
                 }
             }
             repin_after_move(s, id);
@@ -1428,6 +1542,26 @@ fn place_occurrence(
         s.revision += 1;
     }
     reply(MoveResult { occurrence: id, transform: next, pending: !capture, reverted: false, warning: None, param_warnings: Vec::new() })
+}
+
+/// `occurrence.move`'s `keep_joints` (#24112): changes the rigid joints that hold occurrence `id`
+/// in place, so they hold it at `next`, and gives back what they were (for a move the joints put
+/// back). The move must be a translation: its world vector is the move's translation carried by
+/// the parent's frame. Nothing changes when a joint toward the fixed parts is not a plain rigid
+/// one; joints to parts the occurrence carries are left as they are.
+fn keep_joints(s: &mut Session, p: &Value, id: u64, next: &Mat, cmd: &str) -> Result<Vec<solidcraft_doc::joints::Joint>> {
+    // The joints encode where the part is in the document: the move is judged from there, whatever
+    // pending move or `base_transform` it was worked out from.
+    let cur = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).ok_or_else(|| bad(cmd, "occurrence"))?;
+    let turned = (0..3).any(|r| (0..3).any(|c| (next[r][c] - cur[r][c]).abs() > 1e-9));
+    if turned {
+        return Err(bad(cmd, "keep_joints moves by translation only: a turn would need the joints' angles changed too"));
+    }
+    let path = occurrence_path(s, p, id, cmd)?;
+    let placement = s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    let in_parent = Vec3::new(next[3][0] - cur[3][0], next[3][1] - cur[3][1], next[3][2] - cur[3][2]);
+    let world = solidcraft_doc::apply_vector(&placement.parent_world, in_parent);
+    super::joints::shift_joints_of(s, id, world, cmd)
 }
 
 /// A move's `base_transform`: a 4×4 matrix that is finite, affine and invertible, or what is
@@ -1486,6 +1620,8 @@ fn after_joints(s: &mut Session, p: &Value, id: u64, moved: Mat, cmd: &str) -> M
     MoveResult { occurrence: id, transform: now, pending: false, reverted: true, warning: Some(warning), param_warnings: Vec::new() }
 }
 
+/// `occurrence.ground`: grounds or ungrounds an occurrence as `grounded` says, or the other way
+/// from how it is when that is left out.
 fn ground(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.ground";
     let id = occurrence(s, p, cmd)?;
@@ -1493,6 +1629,10 @@ fn ground(s: &mut Session, p: &Value) -> Result<Value> {
         occurrence_path(s, p, id, cmd)?;
     }
     let want = bool_(p, "grounded");
+    // Grounded, it would hold its whole subassembly to the world: ground that instead.
+    if let Some(why) = super::component_link::kept_occurrence_refusal(s, id) {
+        return Err(bad(cmd, why));
+    }
     let o = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id).ok_or_else(|| bad(cmd, "occurrence"))?;
     o.grounded = want.unwrap_or(!o.grounded);
     let g = o.grounded;
@@ -1500,7 +1640,7 @@ fn ground(s: &mut Session, p: &Value) -> Result<Value> {
     // Even a repeated grounded:false request must report existing joint issues. Use the normal
     // refresh loop so features that read a changed placement are evaluated before the reply.
     s.joints_settled = None;
-    let solved = s.refresh_with_joint_report().unwrap_or_default();
+    let solved = s.refresh_with_joint_report(true).unwrap_or_default();
     let moved = super::motion::moved(&before, &super::motion::positions(s)).map(|(name, _)| name.clone()).collect();
     let transform = s.doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(cmd, "occurrence"))?.transform;
     reply(GroundResult {

@@ -12,7 +12,7 @@ use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Ske
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, str_, vec3};
+use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
     IsoCurveParams, LinkMade, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink, SketchBreakLinkParams,
@@ -201,7 +201,7 @@ fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
 }
 
 /// Parse one reference.
-fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
+pub(super) fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
     match ref_form(v).map_err(|why| bad(cmd, why))? {
         RefForm::Name(name) => match name.to_ascii_lowercase().as_str() {
             "origin" => Ok(LinkSource::Origin),
@@ -578,6 +578,12 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
             rename_link_body(a, renames);
             rename_link_body(b, renames);
         }
+        LinkSource::FaceOffset { body, from, .. } => {
+            if let Some(new) = renames.get(body.as_str()) {
+                body.clone_from(new);
+            }
+            rename_link_body(from, renames);
+        }
         _ => {}
     }
 }
@@ -640,9 +646,18 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
 /// edit's solve the other side to keep. A sketch that does not solve that way keeps its stored
 /// geometry, with the links moved.
 pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> Vec<String> {
+    refresh_detail(s, doc, id, sk, &mut Vec::new())
+}
+
+/// [`refresh`], also saying in `lost` which links the sketch fails for because the name of their
+/// face, edge or vertex finds nothing any more (the sketch is then not solved further, and the
+/// warning says so).
+pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
     // A 3D sketch's curves may be held to its 2D geometry and to model planes (#10616): their
     // places are refreshed with the links.
-    if sk.links.is_empty() && sk.wires.is_empty() {
+    // So are the curves its Pierce constraints read.
+    let pierces = sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Pierce { .. }));
+    if sk.links.is_empty() && sk.wires.is_empty() && !pierces {
         return Vec::new();
     }
     #[cfg(test)]
@@ -669,7 +684,12 @@ pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> 
     // edited, that is what the refresh says.
     let warnings = match refreshed {
         Ok(warnings) => warnings,
-        Err(e) => return vec![e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string()],
+        Err(e) => {
+            if let solidcraft_doc::DocError::LostProjections { links, .. } = &e {
+                lost.extend(links.iter().cloned());
+            }
+            return vec![e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string()];
+        }
     };
     if let Ok(stored) = sketch_store::read(&doc, id)
         && sk.positions_in(stored).is_some()
@@ -1018,6 +1038,16 @@ fn include_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// `{midpoint: {edge: [x,y,z], body?}}`, projects the edge and becomes `{midpoint: <its curve>}`,
 /// the middle of the projected line (#17920).
 pub(super) fn project_operands(s: &mut Session, p: &Value, cmd: &str, keys: &[&str]) -> Result<Value> {
+    project_operands_with(s, p, cmd, keys, LinkKind::Project)
+}
+
+/// A model edge picked against 3D geometry keeps its height, as in Include 3D Geometry.
+/// Vertex picks use the sketch's existing linked vertex projection.
+pub(super) fn project_3d_coincident_operands(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    project_operands_with(s, p, cmd, &["a", "b"], LinkKind::Include)
+}
+
+fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], edge_kind: LinkKind) -> Result<Value> {
     let middle_of = |v: &Value| v.get("midpoint").filter(|m| m.get("edge").is_some() && model_ref(m)).cloned();
     if !keys.iter().any(|k| p.get(*k).is_some_and(|v| model_ref(v) || middle_of(v).is_some())) {
         return Ok(p.clone());
@@ -1033,9 +1063,10 @@ pub(super) fn project_operands(s: &mut Session, p: &Value, cmd: &str, keys: &[&s
     for key in keys {
         let Some(v) = p.get(*key) else { continue };
         if let Some(m) = middle_of(v) {
-            out[*key] = json!({"midpoint": project_ref(s, &doc, id, &mut sk, &m, cmd)?});
+            out[*key] = json!({"midpoint": project_ref(s, &doc, id, &mut sk, &m, cmd, LinkKind::Project)?});
         } else if model_ref(v) {
-            out[*key] = json!(project_ref(s, &doc, id, &mut sk, v, cmd)?);
+            let kind = if v.get("edge").is_some() { edge_kind } else { LinkKind::Project };
+            out[*key] = json!(project_ref(s, &doc, id, &mut sk, v, cmd, kind)?);
         }
     }
     sketch_store::write(&mut doc, id, sk)?;
@@ -1050,13 +1081,17 @@ pub(crate) fn model_ref(v: &Value) -> bool {
     v.get("edge").is_some() || v.get("vertex").is_some() || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
 }
 
-/// Project one model reference into the sketch and report the entity it stands for: an edge's
-/// projected curve (a point when it is seen end on) or a vertex's projected point.
-fn project_ref(s: &mut Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str) -> Result<String> {
+/// Link a model reference and return its included wire, projected curve, or projected point.
+fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
     // An edge of another component's copy follows that copy, as Project does.
     let (src, placement) = pick(s, doc, id, sk, v, cmd, false)?;
     let what = src.describe();
-    let link = add_link(s, doc, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+    let link = add_link(s, doc, id, sk, kind, src, placement).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+    if kind == LinkKind::Include
+        && let Some(wire) = sk.link_wires(&link).first().and_then(|wire| sk.wires.get(*wire))
+    {
+        return Ok(wire.id.clone());
+    }
     // An edge or axis stands for its curve (a point when it is seen end on), a vertex for its point.
     let curve = if v.get("edge").is_some() || v.get("axis").is_some() {
         sk.link_curves(&link).first().and_then(|c| sk.curves.get(*c)).map(|c| c.id.clone())
@@ -1096,7 +1131,7 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
         if !model_ref(entity) {
             continue;
         }
-        *entity = json!(project_ref(s, &doc, id, &mut sk, entity, cmd)?);
+        *entity = json!(project_ref(s, &doc, id, &mut sk, entity, cmd, LinkKind::Project)?);
     }
     let mut params = p.clone();
     if let Some(o) = params.as_object_mut() {
@@ -1108,7 +1143,7 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
 }
 
 /// Add one link from `src` to the active sketch and report it.
-fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
+pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
@@ -1182,7 +1217,7 @@ fn iso_curve(s: &mut Session, p: &Value) -> Result<Value> {
         None => "u".to_string(),
         Some(Value::String(d)) if d.eq_ignore_ascii_case("u") || d.eq_ignore_ascii_case("v") => d.to_ascii_lowercase(),
         Some(v) => {
-            let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
+            let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
             format!("{},{},{}", d.x, d.y, d.z)
         }
     };

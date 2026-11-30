@@ -272,3 +272,97 @@ fn a_slot_through_a_modelled_bend_stays_a_cut_out_when_the_body_is_recognized() 
     run(&mut s, "sheet.unfold", json!({}));
     assert!(rel(volume(&mut s) / t, area) < 1e-6, "flat {} vs {area}", volume(&mut s) / t);
 }
+
+/// A 60 x 20 plate whose lower edge steps 0.2 µm halfway along, as a part drawn in another CAD
+/// tool can, is recognized as its sheet and flattens to its own outline. Its planar regions are
+/// read at a millionth of the part's size, so the step was within the loop tolerance and was
+/// taken for the outline passing one point twice ("a loop whose turning its area does not
+/// decide").
+#[test]
+fn a_plate_with_a_step_under_a_micron_in_one_edge_is_recognized() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 0.0002], [60, 0.0002], [60, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 1.6, "body_name": "Plate"}));
+    let before = volume(&mut s);
+    run(&mut s, "sheet.recognize", json!({"body": "Plate", "new_rule": "Plate"}));
+    assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{} vs {before}", volume(&mut s));
+    assert!(same_size(flat_size(&mut s), (60.0, 20.0), 1e-3), "{:?}", flat_size(&mut s));
+}
+
+/// #24461: the 60 x 20 plate widened at its end by a 20 x 10 pad 1.6 thick that sits 0.2 µm
+/// higher, as a pad drawn from a sketch a hair off the plate's face does. Both faces of the sheet
+/// step 0.2 µm across the thickness at x = 60. It is one sheet 1.6 thick: recognized, it
+/// flattens to the 70 x 20 outline of the same part with no step (60·20 + 10·10 = 1300 mm²), with
+/// no pocket where the pad stands off.
+#[test]
+fn a_plate_widened_by_a_pad_a_hair_off_its_faces_is_recognized() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 1.6, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 1.6, "corner": [50, 5, 0.0002], "operation": "join"}));
+    run(&mut s, "sheet.recognize", json!({"body": "Plate", "new_rule": "Plate"}));
+    assert!(same_size(flat_size(&mut s), (70.0, 20.0), 1e-6), "{:?}", flat_size(&mut s));
+    let (area, bends) = flat_area_and_bends(&mut s);
+    assert!((area - 1300.0).abs() < 1e-6 && bends.is_empty(), "{area} {bends:?}");
+    let pockets = flat(&mut s)["pockets"].as_array().map_or(0, Vec::len);
+    assert_eq!(pockets, 0);
+}
+
+/// #24461: a 60 x 20 plate 1.6 thick with a 20 x 10 patch of its top 0.2 µm proud, a pad joined
+/// inside its outline a hair off its faces: one face of the sheet steps up and down again across
+/// four edges round the patch, the other is flat. The patch is 1.6002 thick, the same sheet to
+/// a millionth of the part's size: recognized, it flattens to the plate, 60 x 20 and 1200 mm²,
+/// with no cut-out and no pocket.
+#[test]
+fn a_patch_a_hair_proud_of_a_plate_is_recognized() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 1.6, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 1.6, "corner": [20, 5, 0.0002], "operation": "join"}));
+    run(&mut s, "sheet.recognize", json!({"body": "Plate", "new_rule": "Plate"}));
+    assert!(same_size(flat_size(&mut s), (60.0, 20.0), 1e-6), "{:?}", flat_size(&mut s));
+    let (area, _) = flat_area_and_bends(&mut s);
+    assert!((area - 1200.0).abs() < 1e-6, "{area}");
+    let f = flat(&mut s);
+    let count = |k: &str| f[k].as_array().map_or(0, Vec::len);
+    assert_eq!((count("cutouts"), count("pockets")), (0, 0), "{f}");
+}
+
+/// #24461: a 60 x 30 plate with a 30 mm wall bent up at x = 60 (T 1.524, R 1.778, K 0.34), the
+/// wall's outside above z 15 cut back 0.2 µm, written to STEP and recognized from the body. The
+/// outside steps across the wall at z 15; the wall below the step runs on round the bend into
+/// the plate, the wall above it lies 0.2 µm off the plane it runs on in. It is one sheet, and
+/// flattens as the same part with no step does: same outline, same bend.
+#[test]
+fn a_bent_wall_cut_back_a_hair_above_its_bend_is_recognized() {
+    let rule = json!({"name": "T", "thickness": "1.524 mm", "active": true, "bend_radius": "1.778 mm", "k_factor": 0.34});
+    let read_back = |step: f64| {
+        let mut a = Session::default();
+        run(&mut a, "sheet.manage_rules", rule.clone());
+        run(&mut a, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut a, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]}));
+        run(&mut a, "sketch.finish", json!({}));
+        run(&mut a, "sheet.flange", json!({"type": "base", "sketch": "Base"}));
+        run(&mut a, "sheet.flange", json!({"type": "edge", "height": 30, "angle": 90, "edges": [[60, 15, 1.524]]}));
+        if step > 0.0 {
+            run(&mut a, "solid.box", json!({"length": 10, "width": 40, "height": 20, "corner": [60.0 - step, -5, 15], "operation": "cut"}));
+        }
+        let path = std::env::temp_dir().join(format!("solidcraft-stepped-wall-{step}-{}.step", std::process::id()));
+        run(&mut a, "file.export", json!({"path": path.to_string_lossy()}));
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_file(&path);
+        run(&mut s, "sheet.manage_rules", rule.clone());
+        recognize_by_itself(&mut s);
+        let size = flat_size(&mut s);
+        let (area, bends) = flat_area_and_bends(&mut s);
+        let pockets = flat(&mut s)["pockets"].as_array().map_or(0, Vec::len);
+        (size, area, bends, pockets)
+    };
+    let (want_size, want_area, want_bends, _) = read_back(0.0);
+    let (size, area, bends, pockets) = read_back(0.0002);
+    assert!(same_size(size, want_size, 1e-6), "{size:?} vs {want_size:?}");
+    assert!((area - want_area).abs() < 1e-6 * want_area, "{area} vs {want_area}");
+    assert!(bends.len() == 1 && want_bends.len() == 1 && (bends[0] - want_bends[0]).abs() < 1e-6, "{bends:?} vs {want_bends:?}");
+    assert_eq!(pockets, 0);
+}
