@@ -36,6 +36,7 @@ struct Bright {
     /// The design, by id and revision.
     state: (u64, u64),
     joints: Arc<BTreeSet<u64>>,
+    drivable: Arc<BTreeSet<u64>>,
     /// What the freedom depends on ([`construction`]). `None`: the solve found errors, so it may
     /// have run on a model still being built, and the next design state solves again.
     construction: Option<u64>,
@@ -57,6 +58,8 @@ fn construction(s: &Session) -> u64 {
     for j in &s.doc.assembly.joints {
         format!("{} {:?} {:?} {:?} {} {} {} {}", j.id, j.kind, j.a, j.b, j.flip, j.offset, j.angle, j.suppressed).hash(&mut h);
     }
+    format!("{:?}", s.doc.assembly.rigid_groups).hash(&mut h);
+    format!("{:?}", s.doc.assembly.origins).hash(&mut h);
     format!("{:?}", s.doc.assembly.links).hash(&mut h);
     for l in &s.doc.assembly.links {
         let held = s.doc.assembly.joints.iter().find(|j| j.id == l.b).and_then(|j| j.limits.get(l.ib).copied().flatten());
@@ -68,12 +71,12 @@ fn construction(s: &Session) -> u64 {
     h.finish()
 }
 
-/// The joints [`bright_joints`] picks in this design, from a solve made once for each
-/// construction and model geometry.
-pub(crate) fn bright(s: &Session) -> Arc<BTreeSet<u64>> {
+/// The bright and drivable joints of this design, from a solve made once for each construction
+/// and model geometry.
+fn cached(s: &Session) -> (Arc<BTreeSet<u64>>, Arc<BTreeSet<u64>>) {
     let state = (s.uid, s.revision);
-    if let Some(joints) = BRIGHT.with(|b| b.borrow().as_ref().filter(|b| b.state == state).map(|b| b.joints.clone())) {
-        return joints;
+    if let Some(hit) = BRIGHT.with(|b| b.borrow().as_ref().filter(|b| b.state == state).map(|b| (b.joints.clone(), b.drivable.clone()))) {
+        return hit;
     }
     let built = construction(s);
     let model = s.model.state();
@@ -91,9 +94,21 @@ pub(crate) fn bright(s: &Session) -> Arc<BTreeSet<u64>> {
         |(dof, pairs)| (dof, pairs, Some(built)),
     );
     let joints = Arc::new(bright_joints(&s.doc.assembly.joints, &dof, &pairs));
+    let drivable = Arc::new(drivable_joints(&s.doc.assembly.joints, &s.doc.assembly.links, &dof, &pairs));
     let geometry = Arc::downgrade(&model);
-    BRIGHT.with(|b| *b.borrow_mut() = Some(Bright { state, joints: joints.clone(), construction, geometry, dof, pairs }));
-    joints
+    BRIGHT.with(|b| *b.borrow_mut() = Some(Bright { state, joints: joints.clone(), drivable: drivable.clone(), construction, geometry, dof, pairs }));
+    (joints, drivable)
+}
+
+/// The joints [`bright_joints`] picks in this design, from a solve made once for each
+/// construction and model geometry.
+pub(crate) fn bright(s: &Session) -> Arc<BTreeSet<u64>> {
+    cached(s).0
+}
+
+/// The joints [`drivable_joints`] picks in this design, from the same cached solve.
+pub(crate) fn drivable(s: &Session) -> Arc<BTreeSet<u64>> {
+    cached(s).1
 }
 
 /// The values of a joint with a stop on them.
@@ -119,6 +134,13 @@ pub(crate) fn has_limit(j: &Joint) -> bool {
 /// as the pair has free: then the joints with the limits are what shapes the motion, and only they
 /// are bright. Parts are compared in pairs, since a limit says nothing about the joints to a third
 /// part.
+/// How free a pair `(a, b)` (ordered `a <= b`) is against each other, falling back to world
+/// `dof` when the pair is omitted from `pairs` (e.g. over solver caps or unplaced).
+fn pair_freedom(a: u64, b: u64, dof: &BTreeMap<u64, usize>, pairs: &BTreeMap<(u64, u64), usize>) -> usize {
+    let in_the_world = || [a, b].map(|o| dof.get(&o).copied().unwrap_or(6)).into_iter().max().unwrap_or(0);
+    pairs.get(&(a, b)).copied().unwrap_or_else(in_the_world)
+}
+
 pub(crate) fn bright_joints(joints: &[Joint], dof: &BTreeMap<u64, usize>, pairs: &BTreeMap<(u64, u64), usize>) -> BTreeSet<u64> {
     let mut stacks: BTreeMap<(u64, u64), Vec<&Joint>> = BTreeMap::new();
     for j in joints.iter().filter(|j| j.kind != JointKind::Rigid && !j.suppressed) {
@@ -127,8 +149,7 @@ pub(crate) fn bright_joints(joints: &[Joint], dof: &BTreeMap<u64, usize>, pairs:
     }
     let mut bright = BTreeSet::new();
     for ((a, b), stack) in stacks {
-        let in_the_world = || [a, b].map(|o| dof.get(&o).copied().unwrap_or(6)).into_iter().max().unwrap_or(0);
-        let free = pairs.get(&(a, b)).copied().unwrap_or_else(in_the_world);
+        let free = pair_freedom(a, b, dof, pairs);
         if free == 0 {
             continue;
         }
@@ -136,6 +157,41 @@ pub(crate) fn bright_joints(joints: &[Joint], dof: &BTreeMap<u64, usize>, pairs:
         bright.extend(stack.iter().filter(|j| stopped == 0 || stopped < free || has_limit(j)).map(|j| j.id));
     }
     bright
+}
+
+/// The joints that can move in Drive Joints: non-rigid, unsuppressed joints whose two sides are
+/// not locked together (relative freedom > 0), plus cross-joint motion-link drivers whose target
+/// joint can still move.
+///
+/// Unlike [`bright_joints`], limits do not exclude a joint from being driven.
+pub(crate) fn drivable_joints(
+    joints: &[Joint],
+    links: &[joints::MotionLink],
+    dof: &BTreeMap<u64, usize>,
+    pairs: &BTreeMap<(u64, u64), usize>,
+) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    for j in joints.iter().filter(|j| j.kind != JointKind::Rigid && !j.suppressed) {
+        let (a, b) = (j.a.occurrence.min(j.b.occurrence), j.a.occurrence.max(j.b.occurrence));
+        if a == b {
+            continue;
+        }
+        if pair_freedom(a, b, dof, pairs) > 0 {
+            out.insert(j.id);
+        }
+    }
+    loop {
+        let mut added = false;
+        for l in links {
+            if l.a != l.b && out.contains(&l.b) && joints.iter().any(|j| j.id == l.a && j.kind != JointKind::Rigid) {
+                added |= out.insert(l.a);
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    out
 }
 
 /// A joint type's pictogram.
