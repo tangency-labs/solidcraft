@@ -81,6 +81,8 @@ pub struct Hub {
     watch: &'static DocumentWatch,
     running: Arc<Running>,
     open: Arc<AtomicUsize>,
+    /// Requests whose client hung up before the window answered them (#24359).
+    orphans: Orphans,
 }
 
 impl Hub {
@@ -94,6 +96,7 @@ impl Hub {
             watch: &DOCUMENT_WATCH,
             running: Arc::new(Running::new()),
             open: Arc::new(AtomicUsize::new(0)),
+            orphans: Orphans::default(),
         }
     }
 
@@ -364,8 +367,10 @@ impl ClientInput {
         self.socket.set_read_timeout(None)
     }
 
-    /// Wait for a connection-owned request's reply. While it is still working, look for EOF
-    /// without consuming the next line. A client's unread pipelined input can mask EOF.
+    /// Wait for a request's reply: `Ok(None)` when `wait` runs out first (or the window drops the
+    /// request), an error once the client hangs up. While the window works on it, look for EOF
+    /// without consuming the next line. A client's unread pipelined input can mask EOF. A client
+    /// that closes only its sending side counts as gone too: it is read for no more requests.
     fn wait_for_reply(&self, reply: &Receiver<Value>, wait: Duration) -> std::io::Result<Option<Value>> {
         const CHECK_INTERVAL: Duration = Duration::from_millis(100);
         const PEEK_WAIT: Duration = Duration::from_millis(1);
@@ -591,6 +596,38 @@ impl Running {
             })
             .collect();
         json!({"running": rows})
+    }
+}
+
+/// Requests whose client hung up while the window still had them (#24359). The connection gives
+/// its seat back at once, as a client that hangs up and connects again would otherwise lock every
+/// client out once [`MAX_CONNECTIONS`] such requests wait (for up to an hour on a patient
+/// listener). The request itself was not cancelled, so it still runs, as a timed-out one does
+/// (#1618), and `control.running` lists it until the window answers. Each one is only its reply's
+/// receiver and its listing: no thread waits for it, so hanging up costs no thread. Requests that
+/// were answered leave when `control.running` is asked, and when another one joins.
+#[derive(Default)]
+struct Orphans(Mutex<Vec<(Receiver<Value>, Listing)>>);
+
+impl Orphans {
+    fn lock(&self) -> MutexGuard<'_, Vec<(Receiver<Value>, Listing)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep `ticket` listed until `reply` arrives.
+    fn keep(&self, reply: Receiver<Value>, ticket: Listing) {
+        let mut orphans = self.lock();
+        orphans.retain(Self::unanswered);
+        orphans.push((reply, ticket));
+    }
+
+    /// Drop the ones the window has answered (or dropped).
+    fn prune(&self) {
+        self.lock().retain(Self::unanswered);
+    }
+
+    fn unanswered((reply, _): &(Receiver<Value>, Listing)) -> bool {
+        matches!(reply.try_recv(), Err(TryRecvError::Empty))
     }
 }
 
@@ -858,6 +895,7 @@ impl Hub {
                         }
                     });
                     let mut r = if method == "control.running" {
+                        self.orphans.prune();
                         json!({"ok": true, "result": with_background(running.result(connection), &*self.protocol)})
                     } else if method == "control.capabilities" {
                         json!({"ok": true, "result": self.protocol.capabilities()})
@@ -914,20 +952,22 @@ impl Hub {
                             break;
                         }
                         (self.wake)();
-                        let reply = if self.protocol.stop_on_disconnect(&method) {
-                            reader.get_ref().wait_for_reply(&rrx, wait)
-                        } else {
-                            Ok(rrx.recv_timeout(wait).ok())
-                        };
-                        match reply {
+                        match reader.get_ref().wait_for_reply(&rrx, wait) {
                             Ok(Some(r)) => r,
                             Ok(None) => {
                                 let r = json!({"ok": false, "running": true, "error": timeout_message(&what, effect, self.protocol.document())});
                                 pending = Some(Pending { id: id.clone(), method, what, reply: watch(rrx, ticket), job });
                                 r
                             }
+                            // The client hung up: the seat goes now, not when the window answers
+                            // (#24359). A request this connection owns stops with it; any other
+                            // still runs, as it would have, and stays listed until it is answered.
                             Err(_) => {
-                                job.stop();
+                                if self.protocol.stop_on_disconnect(&method) {
+                                    job.stop();
+                                } else {
+                                    self.orphans.keep(rrx, ticket);
+                                }
                                 break;
                             }
                         }
@@ -1605,6 +1645,79 @@ mod tests {
         stop_seen.try_recv().unwrap();
         assert!(request.reply.send(Value::Null).is_err());
         stop.stop();
+    }
+
+    /// #24359: a client that hangs up while the window still has its request gives its seat back at
+    /// once. The Assistant's MCP server hangs up and connects again when a call takes long, and the
+    /// window may hold a request for a long time; its seat used to wait out the hour of the patient
+    /// wait, and the seats are shared by every listener of the app, so after 16 such calls the
+    /// user's own port refused every client. The request still runs (it was not cancelled) and
+    /// `control.running` lists it until the window answers it.
+    #[test]
+    fn a_client_that_hangs_up_gives_its_seat_back_and_its_request_still_runs() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        let (tx, rx) = channel::<ControlRequest>();
+        let (kept_tx, kept) = channel::<ControlRequest>();
+        // The window: answers `test.answer` and keeps every other request without answering it.
+        std::thread::spawn(move || {
+            for req in rx {
+                if req.method == "test.answer" {
+                    let _ = req.reply.send(json!({"ok": true, "result": "answered"}));
+                } else {
+                    let _ = kept_tx.send(req);
+                }
+            }
+        });
+        let agent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let user = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (agent_addr, user_addr) = (agent.local_addr().unwrap(), user.local_addr().unwrap());
+        // As the app: the Assistant's endpoint is patient, the user's port is not; one hub.
+        let agent_stop = hub.listen_stoppable(agent, token.into(), tx.clone(), true).unwrap();
+        let user_stop = hub.listen_stoppable(user, token.into(), tx, false).unwrap();
+        let ask = |method: &str| -> Value {
+            let mut s = TcpStream::connect(user_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            send(&mut s, &json!({"id": 1, "method": method, "token": token})).unwrap();
+            let mut l = String::new();
+            let _ = BufReader::new(s).read_line(&mut l);
+            serde_json::from_str(&l).unwrap_or(json!({"no_reply": l}))
+        };
+
+        // Every seat taken by a call that hangs up once the window has its request, twice over:
+        // each time the seats come back within moments, not after `Waits::long` (an hour).
+        let timeout = Duration::from_secs(10);
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..MAX_CONNECTIONS {
+                let mut s = TcpStream::connect(agent_addr).unwrap();
+                send(&mut s, &json!({"id": 1, "method": "engine.batch", "token": token})).unwrap();
+                requests.push(kept.recv_timeout(timeout).unwrap());
+                drop(s);
+            }
+            let deadline = Instant::now() + timeout;
+            let r = loop {
+                let r = ask("test.answer");
+                if r["ok"] == true || Instant::now() > deadline {
+                    break r;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert_eq!(r["result"], "answered", "{r}");
+        }
+
+        // Not cancelled: each still runs, and `control.running` lists it until it is answered.
+        assert!(requests.iter().all(|req| !req.ticket.is_cancelled()));
+        let r = ask("control.running");
+        let rows = r["result"]["running"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), MAX_CONNECTIONS * 2, "{r}");
+        assert!(rows.iter().all(|row| row["method"] == "engine.batch"), "{r}");
+        for req in &requests {
+            req.reply.send(json!({"ok": true, "result": "late"})).unwrap();
+        }
+        assert_eq!(ask("control.running")["result"]["running"], json!([]));
+        agent_stop.stop();
+        user_stop.stop();
     }
 
     /// #8315: a closed connection leaves the watch at once. The seat of a subscribed connection
