@@ -1040,7 +1040,7 @@ fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
         };
         parts.push(b);
     }
-    let mut parts = join_collinear_path_lines(parts, ZONE_TOL_3D)?;
+    let mut parts = join_collinear_path_lines(&parts, ZONE_TOL_3D)?;
     if parts.len() == 1 {
         return Ok(parts.pop());
     }

@@ -1295,9 +1295,9 @@ fn collinear_run(
 /// # Errors
 ///
 /// Those of the pieces' B-spline queries and the line construction.
-pub fn join_collinear_path_lines(pieces: Vec<BSplineCurve>, tol: f64) -> Result<Vec<BSplineCurve>> {
+pub fn join_collinear_path_lines(pieces: &[BSplineCurve], tol: f64) -> Result<Vec<BSplineCurve>> {
     let mut straight = Vec::new();
-    for b in &pieces {
+    for b in pieces {
         straight.push(line_segment_ends(b)?);
     }
     let mut out = Vec::new();
@@ -2211,7 +2211,7 @@ mod tests {
             path_line([1.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
             quadratic,
         ];
-        let out = join_collinear_path_lines(pieces, 1e-5).unwrap();
+        let out = join_collinear_path_lines(&pieces, 1e-5).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(
             ends(&out)[0],
@@ -2229,7 +2229,7 @@ mod tests {
         let tol = 1e-5;
         let kept = |pieces: Vec<BSplineCurve>| {
             let before = ends(&pieces);
-            let out = join_collinear_path_lines(pieces, tol).unwrap();
+            let out = join_collinear_path_lines(&pieces, tol).unwrap();
             assert_eq!(ends(&out), before);
         };
         kept(vec![
@@ -2252,13 +2252,13 @@ mod tests {
             Some(&[1.0, 2.0]),
         );
         let out = join_collinear_path_lines(
-            vec![rational, path_line([1.0, 0.0, 0.0], [3.0, 0.0, 0.0])],
+            &[rational, path_line([1.0, 0.0, 0.0], [3.0, 0.0, 0.0])],
             tol,
         )
         .unwrap();
         assert_eq!(out.len(), 2);
         let joined = join_collinear_path_lines(
-            vec![
+            &[
                 path_line([0.0; 3], [1.0, 5e-6, 0.0]),
                 path_line([1.0, 5e-6, 0.0], [3.0, 0.0, 0.0]),
             ],
