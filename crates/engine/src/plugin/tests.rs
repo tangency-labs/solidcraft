@@ -894,6 +894,7 @@ fn file_scopes_require_separate_read_and_write_approvals() {
         "component.relink",
         "component.replace_with_link",
         "component.update_links",
+        "inspect.where_used",
         "file.insert_step",
         "file.insert_mesh",
         "file.insert_gerber",

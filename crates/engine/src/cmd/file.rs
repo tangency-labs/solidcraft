@@ -33,7 +33,7 @@ use crate::schema::file::{
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
-use crate::schema::insert_step::{InsertStepParams, StepInserted};
+use crate::schema::insert_step::{InsertStepParams, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
 use crate::schema::save::{SaveAsParams, SaveParams, SaveResult, SignedSave};
 use crate::schema::save_mesh::{SaveMeshResult, SlicerDelivery};
@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_STEP_CONTRACT)
         .output(output_schema_for::<StepInserted>)
         .params(concat!(
-            "path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder); ",
+            "path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -773,6 +773,7 @@ fn add_read_step(
     };
     // The file's layers, by body, become folders.
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
+    let surface_bodies = surfaced_bodies(&sf.import, &body_names);
     let (id, placed) = import::add_in_component(s, sf.kind, &fname, body_names, &sf.invisible, &layers, &cname, tree)?;
     let content_sha256 = unchanged
         .then(|| {
@@ -823,8 +824,24 @@ fn add_read_step(
         param_warnings: Vec::new(),
         split_root: None,
         split_files: None,
+        surface_bodies,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+}
+
+/// The bodies of `import` that came in as open surfaces because no closed solid could be made of
+/// them, each named as `names` names the import's bodies (by index), with the reason the import
+/// gives.
+fn surfaced_bodies(import: &solidcraft_kernel::StepImport, names: &[String]) -> Vec<SurfaceBody> {
+    import
+        .bodies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let why = b.refused.as_ref()?;
+            Some(SurfaceBody { name: names.get(i).cloned().unwrap_or_else(|| b.name.clone()), reason: Some(why.clone()) })
+        })
+        .collect()
 }
 
 /// An assembly's import (one whose parts its rigid group holds) goes into a history folder of
@@ -976,6 +993,7 @@ fn add_rebuilt(
         param_warnings: Vec::new(),
         split_root: None,
         split_files: None,
+        surface_bodies: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }

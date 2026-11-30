@@ -450,6 +450,25 @@ pub fn face_edge_indices(b: &Body, face: usize) -> Vec<usize> {
     crate::offset::face_edges(b.record(), face).into_iter().map(|e| e as usize).collect()
 }
 
+/// The faces that share an edge with face `face` of `b`, each once, in face order (none for a face
+/// out of range, and never `face` itself): read off the record's edge uses, so the cost is the
+/// face's own, not the body's.
+pub fn face_neighbours(b: &Body, face: usize) -> Vec<usize> {
+    if b.is_mesh() {
+        return Vec::new();
+    }
+    let record = b.record();
+    let mut out: Vec<usize> = face_edge_indices(b, face)
+        .into_iter()
+        .filter_map(|e| record.edges.get(e))
+        .flat_map(crate::history::faces_of)
+        .filter(|f| *f != face)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// The circle edge `edge` (in the order of [`Body::edges`] and the tessellated mesh's edges)
 /// lies on, if its curve is a circle or an arc of one: exactly from a circle record, and for any
 /// other curve when its points all lie on one circle (a circle held as a rational spline). `None`
@@ -559,6 +578,27 @@ impl FaceSurface {
 /// ([`solidcore_ops::extended_levels::extended_levels`]). Empty for a plane that spans none.
 #[must_use]
 pub fn extended_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3]) -> Vec<f64> {
+    carried_levels(surface, plane, points, false)
+}
+
+/// Where the line through each of `points` along `plane`'s normal truly meets `surface` carried on
+/// without end: as [`extended_levels`], and for a torus the meetings with its tube (up to four a
+/// line) in place of its bounding span. Empty for a plane that spans none.
+#[must_use]
+pub fn meeting_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3]) -> Vec<f64> {
+    carried_levels(surface, plane, points, true)
+}
+
+/// [`meeting_levels`] for the single line through `on` along `dir`: the levels along `dir`, from
+/// `on`, where it truly meets `surface` carried on without end. `None` for a `dir` that is no
+/// direction (zero, or not finite).
+#[must_use]
+pub fn meeting_levels_on_axis(surface: &FaceSurface, on: Vec3, dir: Vec3) -> Option<Vec<f64>> {
+    let plane = solidcore_record::Plane::from_normal(on, dir)?;
+    Some(meeting_levels(surface, &plane, &[on]))
+}
+
+fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3], exact: bool) -> Vec<f64> {
     use solidcore_ops::extended_levels::{Carried, extended_levels};
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let unit = |u: UnitVec3| arr(u.vec());
@@ -567,11 +607,14 @@ pub fn extended_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, p
         FaceSurface::Cylinder { origin, axis, radius } => Carried::Cylinder { origin: arr(origin), axis: unit(axis), radius },
         FaceSurface::Cone { apex, axis, half_angle } => Carried::Cone { apex: arr(apex), axis: unit(axis), half_angle },
         FaceSurface::Sphere { center, radius } => Carried::Sphere { center: arr(center), radius },
+        FaceSurface::Torus { center, axis, major, minor } if exact => Carried::TorusAbout { center: arr(center), axis: unit(axis), major, minor },
         FaceSurface::Torus { center, major, minor, .. } => Carried::Torus { center: arr(center), major, minor },
     };
     let points: Vec<[f64; 3]> = points.iter().map(|p| arr(*p)).collect();
     extended_levels(&carried, arr(plane.origin), arr(plane.x), arr(plane.y), &points).unwrap_or_default()
 }
+
+pub use solidcore_ops::bore_copies;
 
 #[cfg(test)]
 mod tests {
