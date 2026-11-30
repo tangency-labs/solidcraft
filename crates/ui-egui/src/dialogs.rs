@@ -2395,6 +2395,27 @@ impl Dialog {
         true
     }
 
+    /// Esc on a dialog that has accumulated places (Move/Copy's point to point "To", a surface's
+    /// "Keep" points): the first press empties those lists and keeps the dialog open, so the
+    /// places just picked are cancellable without losing the dialog (#24375); the next press
+    /// closes it like any other. Only multi inputs that take several places (`places()`) count:
+    /// single picks and ordinary multi selections are left for the next Esc, as everywhere else.
+    /// True when it emptied something, which is how the two callers above let the press stop here.
+    pub(crate) fn cancel_pending_places(&mut self) -> bool {
+        let mut cleared = false;
+        for input in &mut self.inputs {
+            if input.multi && input.places && !input.items.is_empty() {
+                input.items.clear();
+                cleared = true;
+            }
+        }
+        if cleared {
+            self.list_hover = None;
+            self.pick_refused = Some("dialog.places_cleared");
+        }
+        cleared
+    }
+
     /// A pick in the viewport (already accepted by the active input).
     pub fn pick(&mut self, s: &Session, sel: Sel) {
         if transform_face::take_pivot(s, self, &sel) {
@@ -5885,7 +5906,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if !preset_prompt && !report_active && esc && !app.esc_handled && escape_routed_here {
         app.esc_handled = true;
-        cancel = true;
+        // Places the user just accumulated are cancelled first; the dialog closes on the next Esc.
+        // While an apply computes, Escape belongs to that operation: this branch must not swallow
+        // the press that ends it (#14205).
+        let cleared = app.applying.is_none() && d.cancel_pending_places();
+        if !cleared {
+            cancel = true;
+        }
     }
     // A plane picked for a new sketch starts it right away.
     let mut then_start = None;
