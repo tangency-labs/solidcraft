@@ -580,23 +580,31 @@ fn law_up_to_body(body: &Body, at: &[Vec3], edges: &BTreeSet<usize>, angle: f64,
     // the body (a shorter strip may still reach it before folding: the stop says which).
     let missed_by = |e: &KernelError| matches!(e, KernelError::Invalid(m) if m.contains("never meets the body"));
     // The stop's own refusal of a strip that was built (it runs on past a side of the body, or
-    // the body cuts the surface), the first internal failure over any other ([`kept_refusal`]):
-    // the search takes any failure as a fold while it lengthens a strip again, and this says
-    // why instead.
+    // the body cuts the surface), or an internal failure building one, the first internal
+    // failure over any other ([`noted`]): the search takes any failure as a fold while it
+    // lengthens a strip again, and this says why instead.
     let mut refused = None;
     let attempt = |length: f64| -> Result<Option<Body>> {
-        let long = law(body, at, edges.len(), angle, length)?;
+        let long = law(body, at, edges.len(), angle, length).map_err(|e| noted(&mut refused, e, false))?;
         match crate::surface_trim::stop_extension(&long, body, &inside, target) {
             Ok(cut) => Ok(Some(crate::record::after(cut, &long, &crate::record::counts(&[body])))),
             Err(e) if missed_by(&e) => Ok(None),
-            Err(e) => {
-                refused = kept_refusal(refused.take(), &e);
-                Err(e)
-            }
+            Err(e) => Err(noted(&mut refused, e, true)),
         }
     };
     let reach = solidcore_ops::ruled_strip::up_to_target(reach, attempt, folds)?;
     reached_body(reach, refused)
+}
+
+/// `e`, a failure of a law strip up to a body (`stopped`: the stop's, else building the strip),
+/// noted in `refused` ([`kept_refusal`]) unless it is a strip that could not be built short of
+/// an internal failure: one so near its fold it can't be built is a fold
+/// ([`solidcore_ops::ruled_strip::up_to_target`]), never told.
+fn noted(refused: &mut Option<KernelError>, e: KernelError, stopped: bool) -> KernelError {
+    if stopped || matches!(e, KernelError::Internal(_)) {
+        *refused = kept_refusal(refused.take(), &e);
+    }
+    e
 }
 
 /// The stop's refusal kept of `saved` and a new one `e`: the first internal failure, else the
@@ -1151,6 +1159,17 @@ mod tests {
         assert_eq!(kept_refusal(None, &past()), Some(past()));
         let first = KernelError::Invalid("the body already meets the surface".into());
         assert_eq!(kept_refusal(Some(first.clone()), &past()), Some(first));
+        // Building a strip: an internal failure is noted (over a refusal of the stop), one that
+        // can't be built near its fold is not; every refusal of the stop is.
+        let near_fold = KernelError::Invalid("the strip's far edge shrinks to a point".into());
+        let mut refused = None;
+        assert_eq!(noted(&mut refused, near_fold.clone(), false), near_fold);
+        assert_eq!(refused, None);
+        noted(&mut refused, past(), true);
+        assert_eq!(refused, Some(past()));
+        noted(&mut refused, internal.clone(), false);
+        assert_eq!(refused, Some(internal.clone()));
+        assert_eq!(reached_body(Reach::Cut(7), refused), Err(internal));
     }
 
     /// Up to a whole body (a box from x = 13 to 20 covering the edge's whole length, z −5 to 5):
