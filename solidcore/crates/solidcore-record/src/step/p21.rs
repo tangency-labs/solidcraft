@@ -24,10 +24,11 @@
 //! capped ([`MAX_PARAMS`]), so is the record count ([`MAX_RECORDS`]), and a repeated id counts
 //! against [`MAX_ENTITIES`]; a number with no digit and an integer beyond i64 are refused; a
 //! leading byte order mark is skipped; `\S\` before a UTF-8 character is kept as written.
+//! Progress counts repeated instances too, so duplicate identifiers cannot suppress cancellation.
 //!
-//! Limit: an ANCHOR, REFERENCE or SIGNATURE section (edition 3) is skipped to the first `ENDSEC;`
-//! in the raw text, so one inside a string in such a section ends the skip early and the rest is
-//! read as sections. No corpus file has these sections.
+//! Limit: ANCHOR, REFERENCE and SIGNATURE sections (edition 3) are skipped without resolving
+//! references or interpreting metadata. The section terminator must be outside quoted data,
+//! resource identifiers and comments.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -77,9 +78,9 @@ pub const MAX_RECORDS: usize = min(MAX_BYTES / BYTES_PER_RECORD, MAX_COUNT);
 /// [`BYTES_PER_PARAM`] bytes of [`MAX_BYTES`].
 ///
 /// [`MAX_BYTES`] alone does not bound memory: `$,` is two bytes and its [`Param`] 48 (on a
-/// 64-bit target), so a hostile text could ask for 24 times its size. A parse also holds its
-/// counts to the same density of its own text, so the memory a text of any content can make the
-/// parse hold stays under [`PEAK_PER_BYTE`] times its size.
+/// 64-bit target), so a hostile text could ask for 24 times its size. The default parse also
+/// holds its counts to the same density of its own text. [`parse_compact_with`] permits denser
+/// aggregates with twice the memory estimate, retaining this absolute count limit.
 pub const MAX_PARAMS: usize = min(MAX_BYTES / BYTES_PER_PARAM, MAX_COUNT);
 
 /// Most memory reading a STEP text takes, for each byte of the text: the text, its parse and the
@@ -105,6 +106,7 @@ struct Limits {
     entities: usize,
     records: usize,
     params: usize,
+    bytes_per_param: usize,
     memory: usize,
 }
 
@@ -113,6 +115,7 @@ const LIMITS: Limits = Limits {
     entities: MAX_ENTITIES,
     records: MAX_RECORDS,
     params: MAX_PARAMS,
+    bytes_per_param: BYTES_PER_PARAM,
     memory: usize::MAX,
 };
 
@@ -133,6 +136,7 @@ impl Limits {
             entities: min(bytes / BYTES_PER_RECORD, MAX_COUNT),
             records: min(bytes / BYTES_PER_RECORD, MAX_COUNT),
             params: min(bytes / BYTES_PER_PARAM, MAX_COUNT),
+            bytes_per_param: BYTES_PER_PARAM,
             memory: usize::MAX,
         }
     }
@@ -144,7 +148,7 @@ impl Limits {
         Self {
             entities: min(self.entities, own.entities),
             records: min(self.records, own.records),
-            params: min(self.params, own.params),
+            params: min(self.params, min(len / self.bytes_per_param, MAX_COUNT)),
             ..self
         }
     }
@@ -506,6 +510,53 @@ impl Lexer<'_> {
             self.fail(&format!("expected `{}`", c as char))
         }
     }
+    /// Skip an optional metadata section without interpreting its contents.
+    /// A terminator inside a string, comment or resource identifier is data.
+    fn skip_section(&mut self) -> Result<(), Error> {
+        loop {
+            self.ws()?;
+            let Some(c) = self.peek() else {
+                return self.fail("unterminated section");
+            };
+            match c {
+                b'\'' | b'"' | b'<' => {
+                    let end = if c == b'<' { b'>' } else { c };
+                    self.i += 1;
+                    loop {
+                        let Some(next) = self.peek() else {
+                            return self.fail("unterminated section");
+                        };
+                        self.i += 1;
+                        if next == end {
+                            if c == b'\'' && self.peek() == Some(end) {
+                                self.i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                c if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'!') => {
+                    let start = self.i;
+                    while self.peek().is_some_and(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'!')
+                    }) {
+                        self.i += 1;
+                    }
+                    if self
+                        .s
+                        .get(start..self.i)
+                        .is_some_and(|word| word.eq_ignore_ascii_case(b"ENDSEC"))
+                        && self.eat(b';')?
+                    {
+                        return Ok(());
+                    }
+                }
+                _ => self.i += 1,
+            }
+        }
+    }
+
     fn keyword(&mut self) -> Result<String, Error> {
         self.ws()?;
         let st = self.i;
@@ -869,6 +920,20 @@ pub fn parse_with(text: &str, watch: Option<&dyn Progress>) -> Result<Exchange, 
     parse_limited(text, watch, LIMITS)
 }
 
+/// [`parse_with`] for compact numeric aggregates, such as IFC coordinate and index lists.
+/// Allows one parameter per two text bytes instead of four, without raising [`MAX_PARAMS`],
+/// the other absolute limits or the nesting limit. The memory estimate is doubled.
+pub fn parse_compact_with(text: &str, watch: Option<&dyn Progress>) -> Result<Exchange, Error> {
+    parse_limited(
+        text,
+        watch,
+        Limits {
+            bytes_per_param: 2,
+            ..LIMITS
+        },
+    )
+}
+
 /// [`parse_with`] reading a text of up to `max_bytes` (never less than [`MAX_BYTES`]); the
 /// entity, record and parameter limits grow in proportion. For a caller whose user raised the
 /// largest file to open (#13329).
@@ -901,7 +966,11 @@ pub fn parse_with_budget(
 /// naming [`PEAK_PER_BYTE`] times `len`, when it doesn't. A caller can ask this before it reads
 /// the file, to warn that it may need more memory than there is.
 pub fn check_memory(len: usize, memory: usize) -> Result<(), Error> {
-    let needed = len.saturating_mul(PEAK_PER_BYTE);
+    check_memory_at(len, memory, PEAK_PER_BYTE)
+}
+
+fn check_memory_at(len: usize, memory: usize, peak_per_byte: usize) -> Result<(), Error> {
+    let needed = len.saturating_mul(peak_per_byte);
     if needed > memory {
         return Err(Error::NeedsMemory {
             needed,
@@ -925,8 +994,9 @@ fn parse_limited(
             limit: limits.bytes,
         });
     }
-    check_memory(text.len(), limits.memory)?;
-    let limits = limits.for_text(text.len());
+    let peak_per_byte = PEAK_PER_BYTE * (BYTES_PER_PARAM / limits.bytes_per_param);
+    check_memory_at(source_bytes, limits.memory, peak_per_byte)?;
+    let limits = limits.for_text(source_bytes);
     // Some writers start the file with a UTF-8 byte order mark.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lx = Lexer {
@@ -1095,7 +1165,9 @@ fn parse_limited(
                         vec![lx.record()?]
                     };
                     lx.expect(b';')?;
-                    if ex.entities.len().is_multiple_of(4096)
+                    // A duplicate's records were read too, so it counts as an instance.
+                    let instances = ex.entities.len() + ex.duplicates.len();
+                    if instances.is_multiple_of(4096)
                         && let Some(w) = watch
                     {
                         if w.cancelled() {
@@ -1103,8 +1175,7 @@ fn parse_limited(
                         }
                         w.progress("reading", lx.i, lx.s.len());
                     }
-                    // A duplicate's records were read too, so it counts as an instance.
-                    if ex.entities.len() + ex.duplicates.len() >= limits.entities {
+                    if instances >= limits.entities {
                         return Err(Error::TooManyEntities {
                             limit: limits.entities,
                         });
@@ -1123,15 +1194,8 @@ fn parse_limited(
                 lx.expect(b';')?;
                 return Ok(ex);
             }
-            // ANCHOR / REFERENCE / SIGNATURE sections (Part 21 edition 3): skip to the first
-            // `ENDSEC;` in the raw text (the limit in the module documentation).
-            "ANCHOR" | "REFERENCE" | "SIGNATURE" => {
-                let rest = lx.s.get(lx.i..).unwrap_or(&[]);
-                match rest.windows(7).position(|w| w == b"ENDSEC;") {
-                    Some(p) => lx.i += p + 7,
-                    None => return lx.fail("unterminated section"),
-                }
-            }
+            // Optional Part 21 edition 3 metadata is skipped, not resolved.
+            "ANCHOR" | "REFERENCE" | "SIGNATURE" => lx.skip_section()?,
             _ => return lx.fail(&format!("unexpected `{kw}`")),
         }
     }
@@ -1223,6 +1287,32 @@ ENDSEC;END-ISO-10303-21;",
     /// A DATA section holding `data`, with no header.
     fn data(data: &str) -> String {
         format!("ISO-10303-21;DATA;{data}ENDSEC;END-ISO-10303-21;")
+    }
+
+    #[test]
+    fn optional_sections_ignore_embedded_endsec() {
+        let text = concat!(
+            "ISO-10303-21;",
+            "ANCHOR;<name>=('it''s ENDSEC; inside a string');",
+            "/* ENDSEC; in a comment */ ENDSEC /* gap */ ;",
+            "REFERENCE;#2=<https://example.invalid/ENDSEC;resource>;endsec ;",
+            "DATA;#1=A();ENDSEC;END-ISO-10303-21;",
+        );
+        let ex = parse(text).unwrap();
+        assert_eq!(ex.entities.len(), 1);
+        assert_eq!(ex.get(1).unwrap().name(), "A");
+    }
+
+    #[test]
+    fn optional_section_requires_a_real_terminator() {
+        for text in [
+            "ISO-10303-21;ANCHOR;<name>='ENDSEC;';",
+            "ISO-10303-21;REFERENCE;#1=<ENDSEC;>;",
+            "ISO-10303-21;ANCHOR;/* ENDSEC; */",
+            "ISO-10303-21;ANCHOR;NOT_ENDSEC;",
+        ] {
+            assert!(matches!(parse(text), Err(Error::Syntax { .. })), "{text}");
+        }
     }
 
     /// #11650: the header is metadata, so a malformed record in it must not stop the import.
@@ -1410,6 +1500,46 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
     }
 
     #[test]
+    fn compact_numeric_lists_keep_absolute_and_memory_limits() {
+        let mut text = data(&format!(
+            "#1=IFCCARTESIANPOINTLIST3D(({}(0,0,0)));",
+            "(0,0,0),".repeat(2047)
+        ));
+        text.insert(0, '\u{feff}');
+        assert!(matches!(parse(&text), Err(Error::TooManyParams { .. })));
+        let parsed = parse_compact_with(&text, None).unwrap();
+        assert_eq!(
+            parsed.source_bytes,
+            text.len(),
+            "includes the byte order mark"
+        );
+        let params = parsed.entities.get(&1).unwrap().params();
+        assert!(matches!(params.first(), Some(Param::List(points)) if points.len() == 2048));
+        let limits = Limits {
+            bytes_per_param: 2,
+            params: 2048,
+            ..LIMITS
+        };
+        assert_eq!(
+            parse_limited(&text, None, limits).unwrap_err(),
+            Error::TooManyParams { limit: 2048 }
+        );
+        let needed = text.len() * PEAK_PER_BYTE * 2;
+        let limits = Limits {
+            bytes_per_param: 2,
+            memory: needed - 1,
+            ..LIMITS
+        };
+        assert_eq!(
+            parse_limited(&text, None, limits).unwrap_err(),
+            Error::NeedsMemory {
+                needed,
+                available: needed - 1
+            }
+        );
+    }
+
+    #[test]
     fn records_are_counted_against_the_limit() {
         // Empty parts of complex instances hold no parameter but each is a record.
         let t = data("#1=(A()B()C());");
@@ -1473,6 +1603,7 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
                 entities: min(4 * MAX_BYTES / BYTES_PER_RECORD, MAX_COUNT),
                 records: min(4 * MAX_BYTES / BYTES_PER_RECORD, MAX_COUNT),
                 params: min(4 * MAX_BYTES / BYTES_PER_PARAM, MAX_COUNT),
+                bytes_per_param: BYTES_PER_PARAM,
                 memory: usize::MAX,
             }
         );
@@ -1553,6 +1684,7 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
                 entities: old(20_000_000),
                 records: old(20_000_000),
                 params: old(20_000_000),
+                bytes_per_param: BYTES_PER_PARAM,
                 memory: usize::MAX,
             },
         );
@@ -1586,6 +1718,25 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         assert_eq!(
             parse_limited(&data("#1=A();#1=A();#1=A();"), None, limits).unwrap_err(),
             Error::TooManyEntities { limit: 2 }
+        );
+    }
+
+    #[test]
+    fn duplicate_instances_do_not_suppress_cancellation() {
+        struct Watch(Cell<bool>);
+        impl Progress for Watch {
+            fn cancelled(&self) -> bool {
+                self.0.get()
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {
+                self.0.set(true);
+            }
+        }
+        let text = data(&"#1=IFCCARTESIANPOINT((0.,0.,0.));\n".repeat(4097));
+        let watch = Watch(Cell::new(false));
+        assert_eq!(
+            parse_with(&text, Some(&watch)).unwrap_err(),
+            Error::Cancelled
         );
     }
 }

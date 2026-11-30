@@ -509,3 +509,40 @@ fn gltf_import_ignores_out_of_range_unknown_numbers() {
     assert_eq!(meshes(&imported)[0].triangles.len(), 36);
     assert!(parse_document(br#"{"asset":{"version":"2.0"},"nodes":[{"translation":[1e400,0,0]}]}"#).is_err());
 }
+
+#[test]
+fn component_key_budget_refuses_incomplete_keys() {
+    let mut f = Fixture::default();
+    let mesh = f.cube_mesh("Box", 0.01);
+    let leaf = f.node(json!({"mesh": mesh}));
+    let root = f.node(json!({"children": [leaf]}));
+    f.roots = vec![root];
+    let doc = parse_document(f.json(None).to_string().as_bytes()).unwrap();
+    let mut load = no_files;
+    let mut reader = Reader {
+        doc: &doc,
+        buffers: Buffers { blob: Some(&f.bin), data: HashMap::new(), total: 0, load: &mut load },
+        meshes: Vec::new(),
+        looks: Vec::new(),
+        plan: MeshPlan::default(),
+        keys: HashMap::new(),
+        has_mesh: HashMap::new(),
+        open: Vec::new(),
+        slot_meshes: Vec::new(),
+        placements: 0,
+        key_work: MAX_KEY_WORK - 3,
+        vertices: 0,
+        triangles: 0,
+        skipped: Vec::new(),
+        cut_off: false,
+        stem: "test".into(),
+    };
+    let key = reader.key(root, &scale(1.0), 0).unwrap();
+    assert_eq!(reader.key_work, MAX_KEY_WORK);
+    reader.key_work = 0;
+    assert_eq!(reader.key(root, &scale(1.0), 0).unwrap(), key);
+    reader.key_work = MAX_KEY_WORK - 2;
+    let error = reader.key(root, &scale(1.0), 0).unwrap_err();
+    assert!(error.to_string().contains("component key work limit"));
+    assert_eq!(reader.key_work, MAX_KEY_WORK);
+}
