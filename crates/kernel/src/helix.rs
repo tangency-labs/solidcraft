@@ -24,13 +24,14 @@ fn rot(v: Vec3, k: Vec3, ang: f64) -> Vec3 {
 /// the profile turned, volume area × height; a plane parallel to the axis off it: volume
 /// 2π · turns · area · the centroid's distance from the line in the plane nearest the axis).
 /// Where it changes sign or reaches zero inside the profile, the profile sweeps back over
-/// itself. A plane through the axis (the incidence test a revolve axis has in its sketch plane,
-/// measured by solidcore's `line_plane_deviation`) is not tested here: there the speed is the
-/// distance from the axis, and the section's own checks keep it clear of the axis.
+/// itself. A section in one half-plane through the axis is not tested here: there the speed is
+/// the distance from the axis. Solidcore's test of that half-plane refuses a section that crosses
+/// the axis on a plane through it, whose two sides' coils meet along the axis alone (#23808).
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a profile that would sweep over itself, or a plane or axis that
-/// is not finite. The speeds are solidcore's `screw_speed_range`.
+/// is not finite; solidcore's refusal for a profile across the axis on a plane through it. The
+/// speeds are solidcore's `screw_speed_range`.
 pub fn require_unfolded_screw_section(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64) -> Result<()> {
     let arr = |v: Vec3| [v.x, v.y, v.z];
     if region_holds_axis(plane, region, axis_origin, axis)? {
