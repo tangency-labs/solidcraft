@@ -877,6 +877,39 @@ fn a_cones_side_drafted_through_blind_holes_near_its_top_breaks_them_out() {
     assert!(rel(got, DRAFTED) < 1e-8, "{got}");
 }
 
+/// Two points on the 30 x 20 x 10 block's top pick it once, by the first (solidcore-ops' pick
+/// gives a face once per point; the operation takes each face once): the top moved up 2 is the
+/// 30 x 20 x 12 block, as for one point, and a draft of the front through two of its points is
+/// the draft of the front alone: a wedge of 30 h^2 tan(0.1) / 2 off, h = 10.
+#[test]
+fn two_points_on_one_face_pick_it_once() {
+    let block = || make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
+    let raised = offset_faces(&block(), &[[10.0, 10.0, 10.0], [20.0, 10.0, 10.0]], TOL, 2.0).unwrap();
+    assert_eq!(counts(&raised).unwrap(), [6, 12, 8]);
+    assert!(rel(volume(&raised, 1e-8).unwrap(), 7200.0) < 1e-9);
+    let z = [0.0, 0.0, 1.0];
+    let drafted = draft(&block(), &[[10.0, 0.0, 5.0], [20.0, 0.0, 5.0]], TOL, [0.0; 3], z, z, 0.1).unwrap();
+    assert_eq!(counts(&drafted).unwrap(), [6, 12, 8]);
+    let wedge = 30.0 * 100.0 * 0.1f64.tan() / 2.0;
+    assert!(rel(volume(&drafted, 1e-8).unwrap(), 6000.0 - wedge) < 1e-9);
+}
+
+/// A neutral plane oblique to the pull, normal N = (0, 0.6, 0.8) through the origin, the pull z:
+/// the 30 x 20 x 10 block's side x = 30 turns about its trace on the neutral plane (x = 30,
+/// 0.6 y + 0.8 z = 0), which runs at sin(alpha) = 0.8 to the pull in the face, by phi with
+/// sin(phi) = sin(5 degrees) / 0.8, so that it ends at 5 degrees to the pull: the plane
+/// x = 30 - tan(phi) (0.6 y + 0.8 z). What comes off is tan(phi) times the integral of
+/// 0.6 y + 0.8 z over the 20 x 10 side, 0.6 * 10 * 200 + 0.8 * 20 * 50 = 2000.
+#[test]
+fn a_draft_about_an_oblique_neutral_plane_hinges_on_its_trace() {
+    let block = make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
+    let phi = (5f64.to_radians().sin() / 0.8).asin();
+    let drafted = draft(&block, &[[30.0, 10.0, 5.0]], TOL, [0.0; 3], [0.0, 0.6, 0.8], [0.0, 0.0, 1.0], 5f64.to_radians()).unwrap();
+    assert_eq!(counts(&drafted).unwrap(), [6, 12, 8]);
+    let v = 6000.0 - 2000.0 * phi.tan();
+    assert!(rel(volume(&drafted, 1e-8).unwrap(), v) < 1e-9, "{} vs {v}", volume(&drafted, 1e-8).unwrap());
+}
+
 /// A flat L of two faces thickened by 2 with mitred walls: 2 x 10 x (20 + 22).
 #[test]
 fn an_l_sheet_thickens() {
