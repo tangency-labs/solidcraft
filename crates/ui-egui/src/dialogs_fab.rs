@@ -185,7 +185,7 @@ pub(crate) fn params(app: &SolveApp, k: &Fab, inputs: &[SelInput]) -> Result<Val
     let field = |label: &str, e: &dyn std::fmt::Display| {
         Problem::Field(
             solidcraft_ui_text::Locale::for_language(&app.preferences.language)
-                .format("fab.field_error", &[("field", app.tr(label)), ("error", &e.to_string())]),
+                .format("fab.field_error", &[("field", app.tr_by_id(label)), ("error", &e.to_string())]),
         )
     };
     let length = |label: &str, text: &str| -> Result<f64, Problem> {
@@ -257,8 +257,8 @@ pub(crate) fn params(app: &SolveApp, k: &Fab, inputs: &[SelInput]) -> Result<Val
 /// a field.
 pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Fab) -> bool {
     let mut enter = false;
-    ui_kit::row(ui, app.tr("fab.view"), |ui| {
-        ui_kit::segmented(ui, &mut k.view, &[app.tr("fab.view_3d"), app.tr("fab.view_sheets")], ui_kit::Segments::default())
+    ui_kit::row(ui, tr!(app, "fab.view"), |ui| {
+        ui_kit::segmented(ui, &mut k.view, &[tr!(app, "fab.view_3d"), tr!(app, "fab.view_sheets")], ui_kit::Segments::default())
     });
 
     // What the last slicing found comes and goes (the "Slicing…" line while it runs, its
@@ -269,54 +269,54 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Fab) -> bool {
     ui_kit::divider(ui, "fab_result");
     ui_kit::section_heading(ui, "fab.group_build");
     let before = k.style;
-    let styles: Vec<&str> = STYLE_LABELS.iter().map(|l| app.tr(l)).collect();
-    ui_kit::choice_row(ui, app.tr("fab.style"), "fab_style", &mut k.style, &styles);
+    let styles: Vec<&str> = STYLE_LABELS.iter().map(|l| app.tr_by_id(l)).collect();
+    ui_kit::choice_row(ui, tr!(app, "fab.style"), "fab_style", &mut k.style, &styles);
     k.style = k.style.min(STYLES.len() - 1);
     if k.style != before {
         k.axis = default_axis(k.style);
     }
-    ui_kit::text(ui, app.tr(STYLE_HELP.get(k.style).copied().unwrap_or_default()), ui_kit::Text::Hint("fab_style_help"));
+    ui_kit::text(ui, app.tr_by_id(STYLE_HELP.get(k.style).copied().unwrap_or_default()), ui_kit::Text::Hint("fab_style_help"));
     let axes = axis_choices(k.style);
     if !axes.is_empty() {
         let mut axis = k.axis.min(axes.len() - 1);
-        ui_kit::choice_row(ui, app.tr(axis_label(k.style)), "fab_axis", &mut axis, axes);
+        ui_kit::choice_row(ui, app.tr_by_id(axis_label(k.style)), "fab_axis", &mut axis, axes);
         k.axis = axis;
     }
-    enter |= ui_kit::expr_row(ui, app.tr("fab.thickness"), &mut k.thickness);
+    enter |= ui_kit::expr_row(ui, tr!(app, "fab.thickness"), &mut k.thickness);
     if k.has_spacing() {
-        enter |= ui_kit::hint_row(ui, app.tr("fab.spacing"), &mut k.spacing, app.tr("fab.automatic"));
+        enter |= ui_kit::hint_row(ui, tr!(app, "fab.spacing"), &mut k.spacing, tr!(app, "fab.automatic"));
         enter |= count_row(app, ui, "fab.count", &mut k.count, MAX_SLICES);
-        ui_kit::text(ui, app.tr("fab.count_hint"), ui_kit::Text::Hint("fab_count_hint"));
+        ui_kit::text(ui, tr!(app, "fab.count_hint"), ui_kit::Text::Hint("fab_count_hint"));
     }
-    enter |= ui_kit::expr_row(ui, app.tr("fab.play"), &mut k.play);
+    enter |= ui_kit::expr_row(ui, tr!(app, "fab.play"), &mut k.play);
 
     ui_kit::section_heading(ui, "fab.group_holding");
     match k.style {
         STACKED => {
             enter |= count_row(app, ui, "fab.dowels", &mut k.dowels, MAX_DOWELS);
-            enter |= ui_kit::expr_row(ui, app.tr("fab.dowel_diameter"), &mut k.dowel_diameter);
-            ui_kit::checkbox(ui, app.tr("fab.guide_outline"), &mut k.guide_outline);
+            enter |= ui_kit::expr_row(ui, tr!(app, "fab.dowel_diameter"), &mut k.dowel_diameter);
+            ui_kit::checkbox(ui, tr!(app, "fab.guide_outline"), &mut k.guide_outline);
         }
-        ROD => enter |= ui_kit::expr_row(ui, app.tr("fab.rod_diameter"), &mut k.rod_diameter),
+        ROD => enter |= ui_kit::expr_row(ui, tr!(app, "fab.rod_diameter"), &mut k.rod_diameter),
         _ => {}
     }
-    enter |= ui_kit::expr_row(ui, app.tr("fab.wall"), &mut k.wall);
+    enter |= ui_kit::expr_row(ui, tr!(app, "fab.wall"), &mut k.wall);
     if matches!(k.style, BASE | BACK) {
-        enter |= ui_kit::expr_row(ui, app.tr("fab.plate_margin"), &mut k.plate_margin);
+        enter |= ui_kit::expr_row(ui, tr!(app, "fab.plate_margin"), &mut k.plate_margin);
     }
 
     ui_kit::section_heading(ui, "fab.group_sheets");
-    let machines = [app.tr(MACHINE_LABELS[0]), app.tr(MACHINE_LABELS[1])];
-    ui_kit::choice_row(ui, app.tr("fab.machine"), "fab_machine", &mut k.machine, &machines);
+    let machines = [app.tr_by_id(MACHINE_LABELS[0]), app.tr_by_id(MACHINE_LABELS[1])];
+    ui_kit::choice_row(ui, tr!(app, "fab.machine"), "fab_machine", &mut k.machine, &machines);
     if k.machine == 1 {
-        enter |= ui_kit::expr_row(ui, app.tr("fab.tool_diameter"), &mut k.tool_diameter);
+        enter |= ui_kit::expr_row(ui, tr!(app, "fab.tool_diameter"), &mut k.tool_diameter);
     } else {
-        enter |= ui_kit::expr_row(ui, app.tr("fab.kerf"), &mut k.kerf);
+        enter |= ui_kit::expr_row(ui, tr!(app, "fab.kerf"), &mut k.kerf);
     }
-    enter |= ui_kit::expr_row(ui, app.tr("fab.sheet_width"), &mut k.sheet_width);
-    enter |= ui_kit::expr_row(ui, app.tr("fab.sheet_height"), &mut k.sheet_height);
-    enter |= ui_kit::expr_row(ui, app.tr("fab.gap"), &mut k.gap);
-    ui_kit::checkbox(ui, app.tr("fab.labels"), &mut k.labels);
+    enter |= ui_kit::expr_row(ui, tr!(app, "fab.sheet_width"), &mut k.sheet_width);
+    enter |= ui_kit::expr_row(ui, tr!(app, "fab.sheet_height"), &mut k.sheet_height);
+    enter |= ui_kit::expr_row(ui, tr!(app, "fab.gap"), &mut k.gap);
+    ui_kit::checkbox(ui, tr!(app, "fab.labels"), &mut k.labels);
 
     enter
 }
@@ -332,7 +332,7 @@ fn result_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         && app.fab.result.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|v| v["sheets"].as_array().is_some_and(|s| !s.is_empty())));
     // Scenarios wait on this: a result is in and nothing newer is coming.
     crate::scenario::publish_count("fab:ready", f64::from(u8::from(can_export)));
-    let clicked = ui.add_enabled_ui(can_export, |ui| ui_kit::button(ui, app.tr("fab.export"), ui_kit::Button::Normal).clicked()).inner;
+    let clicked = ui.add_enabled_ui(can_export, |ui| ui_kit::button(ui, tr!(app, "fab.export"), ui_kit::Button::Normal).clicked()).inner;
     if clicked {
         export(app);
     }
@@ -350,7 +350,7 @@ fn result_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn count_row(app: &SolveApp, ui: &mut egui::Ui, label: &str, value: &mut String, max: i64) -> bool {
     let doc = &app.session.doc;
     let eval = |text: &str| doc.eval(text, ValueKind::Unitless).ok();
-    ui_kit::count_row(ui, app.tr(label), value, &ui_kit::Count { min: 0, max, eval: &eval })
+    ui_kit::count_row(ui, app.tr_by_id(label), value, &ui_kit::Count { min: 0, max, eval: &eval })
 }
 
 /// What the settings and the last slicing come to: a missing pick or a field in error, the
@@ -358,7 +358,7 @@ fn count_row(app: &SolveApp, ui: &mut egui::Ui, label: &str, value: &mut String,
 fn report(app: &SolveApp, ui: &mut egui::Ui) {
     match &app.fab.problem {
         Some(Problem::PickBody) => {
-            ui_kit::text(ui, app.tr("fab.pick_body"), ui_kit::Text::Hint("fab_pick_body"));
+            ui_kit::text(ui, tr!(app, "fab.pick_body"), ui_kit::Text::Hint("fab_pick_body"));
             return;
         }
         Some(Problem::Field(e)) => {
@@ -368,7 +368,7 @@ fn report(app: &SolveApp, ui: &mut egui::Ui) {
         None => {}
     }
     if app.fab.busy() {
-        ui_kit::status_line(ui, app.tr("fab.slicing"), ui_kit::StatusTone::Dim);
+        ui_kit::status_line(ui, tr!(app, "fab.slicing"), ui_kit::StatusTone::Dim);
     }
     match &app.fab.result {
         Some(Ok(v)) => {
@@ -510,7 +510,7 @@ fn export(app: &mut SolveApp) {
     let name = format!("{}-sheets.dxf", app.session.doc.name);
     app.pick_save(&name, &["dxf", "svg"], move |app, path| {
         let Some(path) = path else {
-            app.fab.status = Some(Ok(app.tr("fab.export_cancelled").to_string()));
+            app.fab.status = Some(Ok(tr!(app, "fab.export_cancelled").to_string()));
             return;
         };
         let mut p = params;
@@ -520,7 +520,7 @@ fn export(app: &mut SolveApp) {
         }
         p["path"] = json!(stem(&path));
         let scratch = app.session.scratch();
-        app.fab.status = Some(Ok(app.tr("fab.exporting").to_string()));
+        app.fab.status = Some(Ok(tr!(app, "fab.exporting").to_string()));
         app.fab.begin_export(scratch, p);
     });
 }
@@ -789,7 +789,7 @@ fn poll(app: &mut SolveApp) {
             Ok(done) => Some(done),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                Some(Computed { result: Err(app.tr("fab.slicing_stopped").to_string()), plates: Vec::new(), fills: Vec::new(), copies: 0 })
+                Some(Computed { result: Err(tr!(app, "fab.slicing_stopped").to_string()), plates: Vec::new(), fills: Vec::new(), copies: 0 })
             }
         };
         if let Some(done) = done
@@ -804,7 +804,7 @@ fn poll(app: &mut SolveApp) {
         let done = match rx.try_recv() {
             Ok(done) => Some(done),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(app.tr("fab.export_stopped").to_string())),
+            Err(TryRecvError::Disconnected) => Some(Err(tr!(app, "fab.export_stopped").to_string())),
         };
         if let Some(done) = done {
             app.fab.exporting = None;
@@ -879,6 +879,7 @@ pub(crate) fn built(app: &SolveApp) -> crate::preview::Built {
         warning: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
+        report: None,
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
@@ -914,14 +915,14 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
     let t = Tokens::get();
     painter.rect_filled(rect, 0.0, t.panel);
     let Some(Ok(v)) = &app.fab.result else {
-        painter.text(rect.center(), Align2::CENTER_CENTER, app.tr("fab.no_sheets"), FontId::proportional(t.font_heading), t.text_dim);
+        painter.text(rect.center(), Align2::CENTER_CENTER, tr!(app, "fab.no_sheets"), FontId::proportional(t.font_heading), t.text_dim);
         return true;
     };
     let size = |i: usize| v["sheet_size"].get(i).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
     let (Some(w), Some(h)) = (size(0), size(1)) else { return true };
     let sheets: Vec<&Value> = v["sheets"].as_array().into_iter().flatten().collect();
     if sheets.is_empty() {
-        painter.text(rect.center(), Align2::CENTER_CENTER, app.tr("fab.no_sheets"), FontId::proportional(t.font_heading), t.text_dim);
+        painter.text(rect.center(), Align2::CENTER_CENTER, tr!(app, "fab.no_sheets"), FontId::proportional(t.font_heading), t.text_dim);
         return true;
     }
     // Sheet i sits below sheet i - 1, 0.12 of its height apart, room for its caption above.
@@ -985,11 +986,11 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
         }
     }
     let legend = [("fab.legend_cut", cut), ("fab.legend_engrave", engrave)].map(|(label, stroke)| LegendEntry {
-        label: app.tr(label).to_string(),
+        label: app.tr_by_id(label).to_string(),
         color: stroke.color,
         dotted: false,
     });
-    flat_legend(painter, rect, app.tr("fab.view_sheets"), &legend);
+    flat_legend(painter, rect, tr!(app, "fab.view_sheets"), &legend);
     true
 }
 

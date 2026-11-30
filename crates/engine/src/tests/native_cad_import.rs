@@ -9,7 +9,7 @@ use crate::*;
 
 const BLOCK_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.FCStd");
 const BLOCK_3DM: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.3dm");
-const BRACKET_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/bracket.FCStd");
+const BRACKET_FCSTD: &[u8] = solidcraft_io::BRACKET_FCSTD;
 const SHELLED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/shelled.FCStd");
 
 /// `bytes` saved as `name` in a fresh temp directory.
@@ -223,11 +223,13 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         name: format!("Dummy{id}"),
         suppressed: true,
         body_names: Vec::new(),
+        requested_body_names: Vec::new(),
         param_names: Vec::new(),
         component: 0,
         edge_refs: Vec::new(),
         edge_names: Vec::new(),
         face_names: Vec::new(),
+        plain_face_names: false,
         participants: Vec::new(),
         shell_piece_order: false,
         kernel_piece_order: false,

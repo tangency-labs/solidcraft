@@ -116,6 +116,7 @@ mod piecewise;
 mod planar_bands;
 mod surface;
 mod tangent_rollover;
+mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
 mod two_offsets;
@@ -1717,6 +1718,9 @@ fn replay_corner_error(
         }
     }
     error.fillet_vertices = note.fillet_vertices.map(map);
+    if note.location.is_some() {
+        error.location = note.location;
+    }
     error.comment.clone_from(&note.comment);
     error.entity_name.clone_from(&note.entity_name);
 }
@@ -4202,19 +4206,12 @@ impl EdgeMapAccess<FilletObject> for SessionObjects<'_> {
                 Ok(edge)
             })
             .collect::<Result<Vec<_>>>()?;
-        let record = self.pseudo.geom(g)?;
-        let Some(side) = record.rails.iter().position(|r| *r == Some(rail)) else {
+        if self.pseudo.geom(g)?.rail_side(rail).is_none() {
             return Err(invalid("mapping rail is not the geometry's"));
-        };
-        // a rail already split (a cliff's) keeps its pieces
-        let others = if side == 0 {
-            &record.other_rails1
-        } else {
-            &record.other_rails2
-        };
-        if !others.is_empty() {
-            return Ok(());
         }
+        // a rail already split (at a cliff, or where another blend's rail touches it) is
+        // offered piece by piece: a piece the stitch split again, where another round's rail
+        // runs along part of it, is split there too; a piece one edge matches whole is kept
         let body = self
             .intermediate
             .as_ref()
@@ -4235,11 +4232,12 @@ impl EdgeMapAccess<FilletObject> for SessionObjects<'_> {
                 )
             },
         )?;
-        let record = self.pseudo.geom_mut(g)?;
-        if side == 0 {
-            record.other_rails1.extend(pieces);
-        } else {
-            record.other_rails2.extend(pieces);
+        if !self
+            .pseudo
+            .geom_mut(g)?
+            .insert_rail_pieces_after(rail, pieces)
+        {
+            return Err(invalid("mapping rail is not the geometry's"));
         }
         Ok(())
     }
@@ -4937,6 +4935,33 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             radius,
             &joined,
         )
+    }
+
+    fn creation_ball_zone_closed_point(
+        &mut self,
+        k: &mut Kernel,
+        solver: FilletObject,
+    ) -> Result<bool> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        let joined = self.other_blends_edges(id)?;
+        let current = self
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        let (rolls, law) = ball_regular::rolls_a_ball(current);
+        if !rolls || law {
+            return Ok(false);
+        }
+        Ok(crate::blend::fillet_exact::ball_zone_state(
+            ball_regular::ops_of(current),
+            k,
+            self.target,
+            None,
+            &joined,
+        )? == crate::blend::fillet_exact::CollapsedBallZone::ClosedPointBall)
     }
 
     fn creation_ball_past_an_end(
@@ -5712,6 +5737,13 @@ impl StitchCallback for FilletPatchStitchCallback {
 }
 
 impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
+    fn faces_split_touching_rails(
+        &mut self,
+        k: &mut Kernel,
+        solvers: &[FilletObject],
+    ) -> Result<()> {
+        self.split_touching_rails(k, solvers)
+    }
     fn faces_new_brep(&mut self, k: &mut Kernel) -> Result<FilletObject> {
         let mut body = crate::topology::brep::p3::new_brep(
             k,
@@ -8463,7 +8495,8 @@ impl SessionObjects<'_> {
     /// The end of `SmFilletNx1Corner::MakeCornerTopology` for a mixed-convexity end
     /// face spanning several faces: the corner's vertex geometry and the two new side
     /// edges' geometry (statuses ignored, as upstream), then the coincidence of the
-    /// kept extended end surface with the end cap's piece of the other side edge.
+    /// kept extended end surface with the end cap's piece of the other side edge (none
+    /// where the cap has no edge along it).
     fn nx1_end_gap_checks(
         &mut self,
         k: &Kernel,
@@ -8546,14 +8579,28 @@ impl SessionObjects<'_> {
         // the whole edge, so an edge running on past the extension gets a G0 corner patch
         // although the cap lies on the extended surface). Where that edge got no curve
         // (its geometry's status is ignored above) the whole edge is tested, as upstream.
+        // (not upstream, solidcore#3330) Where neither of the cap's edges has OtherSideEdge as
+        // its edge, the cap meets that side edge only at the vertex: the cap edge on that side is
+        // `OnExtendEdge` along the picked edge (its rail made to end on the end face's extended
+        // surface by `rail_ends_on_end_face`, or a tangent side), computed on the extended
+        // surface by `calc_edge_on_extended_edge` once the trace has placed its rail end, and
+        // the other is `OnEdge` along the picked edge, which the end face holds. Nothing is left
+        // to test, as at a side edge of the blend's convexity (`finish_nx1_end`). Testing the
+        // whole edge (a tapered block's corner edge, which leaves the end face's plane at the
+        // vertex) dropped the extended surface and the end was refused.
+        let mut along = false;
         for edge in [gaps.edge1, gaps.edge2] {
             if self.pseudo.fillet_edge(edge)?.original_edge() != Some(other_edge) {
                 continue;
             }
+            along = true;
             if let Some(piece) = crate::topology::edge::curve(self.pseudo.brep(), edge)? {
                 curve = piece;
                 interval = piece.natural_interval();
             }
+        }
+        if !along {
+            return Ok(());
         }
         let surface = self.extended_surfaces.get(&face).ok_or_else(|| {
             null_defect(
