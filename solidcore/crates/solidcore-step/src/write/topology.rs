@@ -348,6 +348,8 @@ pub fn surface(s: &BSurface) -> R<(Surface, Map)> {
         BSurface::PlacedRevolution { profile, origin, axis, matrix, forward } => revolution(profile, *origin, *axis, matrix, *forward)?,
         BSurface::BallPatch { .. } => return Err("a ball patch's label (its face is written as its NURBS form)".into()),
         BSurface::Blend { .. } => return Err("a blend's label (its face is written as its NURBS form)".into()),
+        // STEP has no helicoid: a screw sweep is written as its net, with its pcurves.
+        BSurface::Sweep { .. } => return Err("a sweep's label (its face is written as its NURBS form)".into()),
     })
 }
 
@@ -363,7 +365,9 @@ fn singular_torus(surface: &BSurface, tolerance: f64) -> bool {
 /// the same choice, as its own policy: CADIR's torus takes equal radii, but the face is kept on
 /// its NURBS form there too.
 pub fn as_form(face: &Face, tolerance: f64) -> bool {
-    face.nurbs.is_some() && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. }) || singular_torus(&face.surface, tolerance))
+    face.nurbs.is_some()
+        && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. } | BSurface::Sweep { .. })
+            || singular_torus(&face.surface, tolerance))
 }
 
 /// A record pcurve in the STEP surface's parameters: its control points through `map` (an affine
@@ -498,7 +502,19 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
 
 /// Write `b`'s solids and sheets, each item named `name`.
 pub fn brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str) -> R<Written> {
-    let b = &*analytic_rounds(b)?;
+    brep_with_forms(g, b, name, |_| false)
+}
+
+/// As [`brep`], but keep the parameter surface of faces whose analytic label the target
+/// format cannot express. Do this after analytic recognition, before orienting any trims.
+pub fn brep_with_forms(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurface) -> bool) -> R<Written> {
+    let mut record = analytic_rounds(b)?;
+    if record.faces.iter().any(|face| use_form(&face.surface)) {
+        for face in record.to_mut().faces.iter_mut().filter(|face| use_form(&face.surface)) {
+            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?;
+        }
+    }
+    let b = record.as_ref();
     let layout = layout(b)?;
     let mut w = BrepWriter {
         g,
