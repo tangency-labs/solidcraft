@@ -797,7 +797,7 @@ impl PrimitiveCreation {
         // Not upstream: a skin whose net turns back across the sections is refined there
         // (#11759).
         for (surface, _) in &mut surfaces {
-            if let Some(refined) = refined_across_sections(surface)? {
+            if let Some(refined) = refined_across_sections(a.kernel(brep)?, surface)? {
                 *surface = refined;
             }
         }
@@ -1701,14 +1701,17 @@ const REFINE_ACROSS_SECTIONS: usize = 3;
 /// sections with weights of both signs, can turn back where no section and no row of the
 /// surface does (tangency-labs/solidcore#3457). Knot insertion keeps the surface and brings
 /// the net to it, as the planar G1 skin refines its own along the sections.
-fn refined_across_sections(surface: &BSplineSurface) -> Result<Option<BSplineSurface>> {
+fn refined_across_sections(
+    k: &crate::kernel::Kernel,
+    surface: &BSplineSurface,
+) -> Result<Option<BSplineSurface>> {
     if surface.degree(SurfParamType::U) < 2 {
         return Ok(None);
     }
     let mut refined: Option<BSplineSurface> = None;
     for _ in 0..REFINE_ACROSS_SECTIONS {
         let current = refined.as_ref().unwrap_or(surface);
-        if !net_turns_back(current)? {
+        if !net_turns_back(k, current)? {
             break;
         }
         let (knots, _) = current.knots(SurfParamType::U, None)?;
@@ -1728,13 +1731,23 @@ fn refined_across_sections(surface: &BSplineSurface) -> Result<Option<BSplineSur
 }
 
 /// Whether a control line of `surface` across the sections (U, one for each V index), or an
-/// interior control row along them (V, one for each U index but the first and the last),
-/// turns back on itself as test #5 of the check reads a net
-/// ([`grid_has_non_monotonic_points_to_rounding`]): each line as both columns of a grid two
-/// points wide, and each row as both rows of a grid two rows deep, whose other lines do not
-/// move, so only the line's own turns count. The first and last rows are the end sections'
-/// curves, which knots across the sections leave as they are.
-fn net_turns_back(surface: &BSplineSurface) -> Result<bool> {
+/// interior control row along them (V, one for each U index but the first and the last) of a
+/// piece its faces are made of, turns back on itself as test #5 of the check reads a net
+/// ([`grid_has_non_monotonic_points_to_rounding`]). Each line is read as both columns of a
+/// grid two points wide, and each row as both rows of a grid two rows deep: the grid's other
+/// lines are pairs of equal points with no step, so only the line's own turns count.
+///
+/// The check reads each face's net, and the faces of a skin are its pieces between the V
+/// knots where it is at most G1 (`create_faces_from_surface`), so the rows are read piece by
+/// piece, split there as the faces are: a row that turns back only where two faces meet (a
+/// section with a cusp at a joint) is one the check accepts, and stays unrefined. Each piece's
+/// rows are read as open; a turn across the seam of a face closed along the sections is not
+/// read. The first and last rows are the end sections' curves, which knots across the
+/// sections leave as they are.
+fn net_turns_back(k: &crate::kernel::Kernel, surface: &BSplineSurface) -> Result<bool> {
+    use crate::geom::extent1d::Extent1d;
+    use crate::geom::geom_utility::p2::ContinuityType;
+
     let net = surface.control_point_net()?;
     let at = |u: usize, v: usize| net.points.get(u.checked_mul(net.v_count)?.checked_add(v)?);
     for v in 0..net.v_count {
@@ -1746,11 +1759,40 @@ fn net_turns_back(surface: &BSplineSurface) -> Result<bool> {
             return Ok(true);
         }
     }
-    for u in 1..net.u_count.saturating_sub(1) {
-        let row: Vec<Point3> = (0..net.v_count).filter_map(|v| at(u, v)).copied().collect();
-        let rows = [row.as_slice(), row.as_slice()].concat();
-        if grid_has_non_monotonic_points_to_rounding(&rows, net.v_count, false, false)? {
-            return Ok(true);
+    let (_, v_knots) = Surface::from(surface.clone()).find_knots_by_max_continuity(
+        k,
+        ContinuityType::G1,
+        false,
+    )?;
+    let mut pieces = Vec::new();
+    let mut rest = surface.clone();
+    for v in v_knots {
+        let (knots, _) = rest.knots(SurfParamType::V, None)?;
+        let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
+            break;
+        };
+        if Extent1d::from_min_max(lo, hi)
+            .is_value_on_boundary(v, EFF_ZERO_SQRT)
+            .0
+        {
+            continue;
+        }
+        let (below, above) = rest.split_at(v, SurfParamType::V)?;
+        pieces.push(below);
+        rest = above;
+    }
+    pieces.push(rest);
+    for piece in &pieces {
+        let net = piece.control_point_net()?;
+        for u in 1..net.u_count.saturating_sub(1) {
+            let row: Vec<Point3> = (0..net.v_count)
+                .filter_map(|v| net.points.get(u.checked_mul(net.v_count)?.checked_add(v)?))
+                .copied()
+                .collect();
+            let rows = [row.as_slice(), row.as_slice()].concat();
+            if grid_has_non_monotonic_points_to_rounding(&rows, net.v_count, false, false)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

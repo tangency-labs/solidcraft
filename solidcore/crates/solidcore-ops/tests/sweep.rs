@@ -2385,10 +2385,16 @@ fn a_loft_whose_net_turns_back_across_uneven_sections_is_valid() {
 /// paired with the ellipses' quarter points, and lofted cubic across them. One interior row
 /// of the skin's control net, along the sections, turned back on itself, though no line
 /// across the sections did, so the net was not refined and SMLib's check refused it
-/// (`Bad NonMonotonic CPts`). The net refined across the sections no longer turns back. A
-/// closed skin over `n` side faces with a cap at each end has `n + 2` faces, `3n` edges (a
-/// seam between each two sides and a rim edge of each side at each cap) and `2n` vertices,
-/// and `n` is at least the four segments of each section.
+/// (`Bad NonMonotonic CPts`). The net refined across the sections no longer turns back.
+///
+/// The skin takes each section's four segments as one unit of its parameter each. A quarter
+/// circle or a quarter ellipse is one rational quadratic span, a line one span, and the
+/// slot's half circles two spans each (a half circle is no single rational quadratic span
+/// with positive weights), so the slot's arcs, its second and fourth segments, break at their
+/// middles, 1 1/2 and 3 1/2, besides the four joints. The
+/// union of the breaks is six spans round every section, joined G1 and not more, and the
+/// skin's faces are split there: six side faces and the two caps, 8 faces, 18 edges (six
+/// seams and six rim edges at each cap) and 12 vertices (six on each cap).
 #[test]
 fn a_loft_from_a_circle_through_upright_ellipses_and_a_flat_slot_is_valid() {
     use solidcore_ops::sweep::{match_loft_sections, LoftSection};
@@ -2461,10 +2467,7 @@ fn a_loft_from_a_circle_through_upright_ellipses_and_a_flat_slot_is_valid() {
     let b = loft(&sections, 3, true).unwrap();
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
-    let [faces, edges, vertices] = b.counts().unwrap();
-    let sides = faces - 2;
-    assert!(sides >= 4, "{faces} faces");
-    assert_eq!([edges, vertices], [3 * sides, 2 * sides]);
+    assert_eq!(b.counts().unwrap(), [8, 18, 12]);
 }
 
 /// The profile of #22184 placed by `p`: a cubic Bézier from (-30, -20) to (30, 15) through
