@@ -271,7 +271,7 @@ fn sweep(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], tw
         }
         match blended(&body, Blend::Round, size, at) {
             Ok(_) if !pin_seam_back(&body, seam) => {
-                failed.push(format!("{seam}: the seam is at {:?}", pin_seams(&body)))
+                failed.push(format!("{seam}: the seam is at {:?}", pin_seams(&body)));
             }
             Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == reference.1 => {}
             Ok(got) => failed.push(format!("{seam}: {got:?} against {reference:?}")),
