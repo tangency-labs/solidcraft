@@ -3,6 +3,8 @@ frame_end_cap
   remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
 frame_member_turn
   remap_refs: member.feature
+form
+  remap_bodies: targets[0]
 dogbone
   remap_bodies: body
 frame_gusset
@@ -164,6 +166,8 @@ living_hinge
   sketches: [1]
   remap_refs: sketch
   remap_bodies: targets[0]
+tab_slot
+  remap_bodies: slot_plates[0].body, tab_plates[0].body
 sheet_base
   sketches: [1]
   remap_refs: sketch

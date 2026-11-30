@@ -15,15 +15,36 @@
 //! and `cargo xtask layers` keeps the other crates off solidcore. Grouped as `solidcore-ops` groups
 //! them, under the same module names, so a call keeps its path below `services`.
 
+pub mod form_affine;
+
 pub use solidcore_ops::Error;
 pub use solidcore_ops::constraint;
 pub use solidcore_ops::face_pair;
 pub use solidcore_ops::finger_joint;
+pub use solidcore_ops::form_guide_curves;
+pub use solidcore_ops::form_transform;
 pub use solidcore_ops::living_hinge;
+pub use solidcore_ops::mesh_edit;
 pub use solidcore_ops::mid_joint;
 pub use solidcore_ops::mid_sheet;
 pub use solidcore_ops::morph;
 pub use solidcore_ops::scan_align;
+
+pub use solidcraft_kernel_services::form_cage;
+pub use solidcraft_kernel_services::form_curves;
+pub use solidcraft_kernel_services::form_fill;
+pub use solidcraft_kernel_services::form_match;
+pub use solidcraft_kernel_services::form_pipe;
+pub use solidcraft_kernel_services::form_subdivision;
+pub use solidcraft_kernel_services::forms_view_queries;
+pub use solidcraft_kernel_services::ordered_solve;
+pub use solidcraft_kernel_services::parameter_line;
+pub use solidcraft_kernel_services::rational_rim;
+pub use solidcraft_kernel_services::ray_spline;
+pub use solidcraft_kernel_services::ray_tensor;
+pub use solidcraft_kernel_services::spline_space;
+
+pub use crate::placement::Rigid;
 
 /// The display plan and meshes (`solidcore-tess`).
 pub mod tess {

@@ -26,15 +26,16 @@ mod solidcraft_fixes;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_ops::sweep::{
-    arcs_on_one_circle, curves_meet, extrude, face_section, join_arcs, join_profile_arcs, loft,
-    loft_sheet, loft_to_point, loft_to_point_through, planar_faces, project_curves, revolve,
-    screw_sweep, sweep_placed, sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends,
-    Join, PathCheck, SweepFrame, SweepRoute, Verdict,
+    arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
+    join_profile_arcs, loft, loft_sheet, loft_to_point, loft_to_point_through, planar_faces,
+    project_curves, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, CornerRefusal,
+    Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame, SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_with_ends, screw_sweep_with, LoftEnd, ScrewSweepOptions, ScrewWalls,
+    loft_with_ends, screw_sweep_faces_with, screw_sweep_with, LoftEnd, ScrewSweepOptions,
+    ScrewWalls,
 };
-use solidcore_ops::{make_box, Body, CheckLevel, Error};
+use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
 const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
@@ -591,6 +592,44 @@ fn screw_sweep_joined_walls_are_the_pieces_solid() {
     assert!(rel(vp, vj) < 1e-9, "pieces {vp}, joined {vj}");
 }
 
+/// A screw sweep's faces come with their profile curves: the trapezoid's four segments each
+/// have walls among the body's faces (the trimmed ones included, the turns overlap), and only
+/// the two caps have no index.
+#[test]
+fn screw_sweep_faces_list_each_face_with_its_profile_curve() {
+    let section = polygon(&[
+        [8.0, 0.0, -0.3],
+        [8.0, 0.0, 0.3],
+        [6.0, 0.0, 0.85],
+        [6.0, 0.0, -0.85],
+    ]);
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Pieces,
+    };
+    let (body, curves) = screw_sweep_faces_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
+    assert_eq!(
+        curves.len(),
+        body.counts().unwrap()[0],
+        "one entry per face"
+    );
+    assert_eq!(curves.iter().filter(|c| c.is_none()).count(), 2, "the caps");
+    assert!(curves.iter().flatten().all(|&k| k < 4), "{curves:?}");
+    for k in 0..4 {
+        assert!(
+            curves.contains(&Some(k)),
+            "curve {k} has no wall: {curves:?}"
+        );
+    }
+    let plain = screw_sweep_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
+    assert_eq!(
+        plain.counts().unwrap(),
+        body.counts().unwrap(),
+        "the same body"
+    );
+}
+
 /// A screw sweep's walls go into the record as their definitions (`sweep` faces on their nets)
 /// and come back with them as their labels: a body built from the record writes the very same
 /// record again, and its volume is the sweep's own.
@@ -713,6 +752,52 @@ fn screw_sweep_turns_are_bounded_by_its_spans() {
         ),
         "{refusal:?}"
     );
+}
+
+#[test]
+fn screw_sweep_of_turns_that_overlap_cuts_their_union() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    // The issue's trapezoid, its axis along x: eight turns of pitch 1.6 about the origin
+    // (-1, 0, 0), cut from a tube of radii 7 and 12 along the first ten units of the axis.
+    let section = polygon(&[
+        [-1.3, 0.0, 8.0],
+        [-0.7, 0.0, 8.0],
+        [-0.15, 0.0, 6.0],
+        [-1.85, 0.0, 6.0],
+    ]);
+    let coil = screw_sweep(
+        &section,
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        1.6,
+        8.0,
+        None,
+        1.6e-4,
+    )
+    .unwrap();
+    let tube = revolve(
+        &polygon(&[
+            [0.0, 0.0, 7.0],
+            [10.0, 0.0, 7.0],
+            [10.0, 0.0, 12.0],
+            [0.0, 0.0, 12.0],
+        ]),
+        [0.0; 3],
+        [1.0, 0.0, 0.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let cut = boolean(tube, coil, BooleanOp::Subtract).unwrap().unwrap();
+    // The coil's volume per unit of axis in r in [7, 8] is (2 pi / 1.6) times the integral of
+    // its width times r: no two of its turns overlap there.
+    let r_integral = |a: f64, b: f64| {
+        let f = |r: f64| 2.5 * r * r - (0.55 / 3.0) * r * r * r;
+        f(b) - f(a)
+    };
+    let want = PI * 95.0 * 10.0 - (TAU / 1.6) * 10.0 * r_integral(7.0, 8.0);
+    let got = cut.volume(1e-10).unwrap();
+    assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
 }
 
 macro_rules! cases {
@@ -2259,6 +2344,39 @@ fn a_loft_of_two_squares_has_planar_sides() {
     assert!(rel(b.volume(1e-8).unwrap(), 7000.0 / 3.0) < 1e-9);
 }
 
+/// The flanged sections of #11759, on the planes x = `X`, half as wide as `W` and 4.8 high: a
+/// line along the bottom and up the right, a quadratic Bézier over the top through (0, 3.4),
+/// and a line down the left. The skin's chord-length parameters across them follow the jump
+/// from 32 to 50.8 wide, so the control points of every line straight along x (the top's
+/// middle, the lines' middles) go 0, ~9, ~5, 12.6: the net turns back on itself by 180°
+/// inside a face, though x grows all the way along the loft, and SMLib's check refused it
+/// (`Bad NonMonotonic CPts`). The net refined across the sections no longer turns back.
+#[test]
+fn a_loft_whose_net_turns_back_across_uneven_sections_is_valid() {
+    const X: [f64; 4] = [0.0, 6.182971801232, 9.715335, 12.617678882943];
+    const W: [f64; 4] = [12.354, 16.0, 25.4, 25.4];
+    rig_fixes();
+    let section = |x: f64, w: f64| {
+        let p = |y: f64, z: f64| [x, y, z];
+        vec![
+            line(p(-w, -2.4), p(w, -2.4)),
+            line(p(w, -2.4), p(w, 2.4)),
+            Curve::Nurbs {
+                degree: 2,
+                points: [p(w, 2.4), p(0.0, 3.4), p(-w, 2.4)]
+                    .map(|[x, y, z]| [x, y, z, 1.0])
+                    .to_vec(),
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+            line(p(-w, 2.4), p(-w, -2.4)),
+        ]
+    };
+    let sections: Vec<Vec<Curve>> = X.iter().zip(W).map(|(&x, w)| section(x, w)).collect();
+    let b = loft(&sections, 3, true).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
 /// The profile of #22184 placed by `p`: a cubic Bézier from (-30, -20) to (30, 15) through
 /// the controls (-10, 20) and its last 0.05 mm from its end at 225 degrees (`leg`; the
 /// issue's ordinary profile has (18, 12)), then two lines back.
@@ -2511,7 +2629,7 @@ fn closed_sweep(name: &str, profile: &[Curve], path: &[Curve], want: f64) -> (Bo
 /// path), `4 (2 (40 - 4) + 2 (20 - 4) + 4 pi)`, with the walls of the 4 profile edges along
 /// the 9 pieces less the 4 corners' inner walls: 32 faces. Its neighbours: inner radius 1e-6
 /// either way, the outside one still a solid; 0.1 past the centres the inner wall turns back
-/// through itself, and that stays with the curve sweep.
+/// through itself, and the sweep is refused with that reach and the corner radius.
 #[test]
 fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_is_a_solid() {
     rig_fixes();
@@ -2536,14 +2654,7 @@ fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_is_a_solid() {
         );
     }
     let past = sweep_placed(&across(-10.0, 2.1, 1.0), &path, SweepFrame::Follow, true);
-    // past the centres the curve sweep answers as it always did: the exact route is only the
-    // fallback where the curve sweep refuses
-    assert!(
-        past.as_ref().map_or(true, |(_, _, r)| *r
-            == SweepRoute::Curve(SweepFrame::Follow)),
-        "{:?}",
-        past.as_ref().map(|(_, _, r)| r)
-    );
+    past_corner(&past, 1, 2.1, 2.0);
 }
 
 /// Corner radii 0.5 to 5 with the profile's inner edge on the corner centres (half width the
@@ -2682,4 +2793,365 @@ fn a_ring_swept_round_a_closed_path_to_the_corner_centres_is_a_solid() {
     ]));
     let (_, route) = closed_sweep("ring", &profile, &path, 3.0 * length);
     assert_eq!(route, SweepRoute::Segments);
+}
+
+/// tangency-labs/solidcore#3382: a rectangle, 2 to 5 from an axis and 4 along it, turned about
+/// that axis by a partial angle `theta`. Each of its two flat ring faces has the area
+/// `theta / 2 * (5^2 - 2^2)`, and each of their pcurves is the exact drop of its edge: a line's
+/// is of degree 1, an arc's the rational quadratic of the arc. Main fitted the far arc of one
+/// ring face where a control point of its surface of revolution lay outside the face's plane
+/// (120, 135, 240 and 300 degrees, 2 and 4 radians); that fit is a cubic of 73 to 193 control
+/// points, and the face's area estimate was off by 1.7e-7 to 1.1e-6 relative. The other angles
+/// keep every control point inside (30, 45, 60, 90, 180 and 270 degrees). Both about the y axis
+/// through the origin and about an axis of length 3 along (1, 2, 2) through (1000, -200, 50).
+/// The body has one shell, six faces (two rings, two walls, two end caps), twelve edges and
+/// eight vertices, and checks valid.
+///
+/// The area is the integrator's estimate held to `accuracy`, not a proved bound
+/// (`MassPropertiesEstimate`); the exact drops read within 4e-14 and the fits beyond 1e-7, so
+/// 1e-10 tells them apart, and the pcurves' degree is the check that does not rest on it.
+#[test]
+fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
+    use solidcore_record::brep::{Curve2, Loop};
+    rig_fixes();
+    let s5 = 5.0_f64.sqrt();
+    // (base point, axis, unit direction from the axis to the profile)
+    let places: [([f64; 3], [f64; 3], [f64; 3]); 2] = [
+        ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (
+            [1.0e3, -2.0e2, 5.0e1],
+            [1.0, 2.0, 2.0],
+            [2.0 / s5, -1.0 / s5, 0.0],
+        ),
+    ];
+    let accuracy = 1e-10;
+    let degrees = [
+        30.0_f64, 45.0, 60.0, 90.0, 120.0, 135.0, 180.0, 240.0, 270.0, 300.0,
+    ];
+    for (base, axis, out) in places {
+        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let along = axis.map(|a| a / len);
+        let at = |r: f64, h: f64| [0, 1, 2].map(|i| base[i] + r * out[i] + h * along[i]);
+        let profile = polygon(&[at(2.0, 0.0), at(5.0, 0.0), at(5.0, 4.0), at(2.0, 4.0)]);
+        for theta in degrees.map(f64::to_radians).into_iter().chain([2.0, 4.0]) {
+            let case = format!("base {base:?}, theta {theta}");
+            let body = revolve(&profile, base, axis, theta, true)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            assert_eq!(body.counts().unwrap(), [6, 12, 8], "{case}");
+            let (record, order) = body.to_record().unwrap();
+            assert_eq!(record.shells.len(), 1, "{case}");
+            let exact = theta / 2.0 * (25.0 - 4.0);
+            let mut rings = 0;
+            for f in 0..record.faces.len() {
+                let Some(n) = body.face_plane_normal(&order, f).unwrap() else {
+                    continue;
+                };
+                let across: f64 = (0..3).map(|i| n.value[i] * along[i]).sum();
+                if across.abs() < 0.5 {
+                    continue; // an end cap
+                }
+                rings += 1;
+                for ring in &record.faces[f].loops {
+                    let Loop::Edges { edges } = ring else {
+                        panic!("{case}, face {f}: a vertex loop");
+                    };
+                    for e in edges {
+                        let (exact_drop, what) = match &e.pcurve {
+                            Curve2::Spline { knots, points } => {
+                                (knots.len() == points.len() + 2, "spline")
+                            }
+                            Curve2::RationalSpline { knots, homogeneous } => {
+                                let degree = knots.len() - homogeneous.len() - 1;
+                                (degree == 1 || degree == 2, "rational spline")
+                            }
+                        };
+                        assert!(
+                            exact_drop,
+                            "{case}, face {f}, edge {}: its pcurve is a fitted {what}",
+                            e.edge
+                        );
+                    }
+                }
+                let area = body.face_centroid(&order, f, accuracy).unwrap().area;
+                assert!(
+                    (area - exact).abs() <= accuracy * exact,
+                    "{case}, face {f}: area {area}, exact {exact}, off by {:e}",
+                    (area - exact) / exact
+                );
+            }
+            assert_eq!(rings, 2, "{case}");
+        }
+    }
+}
+
+/// The closed outline of a centred 45 x 26.6 rectangle with R3 corners in z = 90, from
+/// (-19.5, -13.3) along its front edge in +x (tangency-labs/solidcore#3294).
+fn r3_perimeter() -> Vec<Curve> {
+    let z = 90.0;
+    let arc = |x: f64, y: f64, reference: [f64; 3]| Curve::Arc {
+        center: [x, y, z],
+        axis: Z,
+        reference,
+        radius: 3.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    vec![
+        line([-19.5, -13.3, z], [19.5, -13.3, z]),
+        arc(19.5, -10.3, [0.0, -1.0, 0.0]),
+        line([22.5, -10.3, z], [22.5, 10.3, z]),
+        arc(19.5, 10.3, [1.0, 0.0, 0.0]),
+        line([19.5, 13.3, z], [-19.5, 13.3, z]),
+        arc(-19.5, 10.3, [0.0, 1.0, 0.0]),
+        line([-22.5, 10.3, z], [-22.5, -10.3, z]),
+        arc(-19.5, -10.3, [-1.0, 0.0, 0.0]),
+    ]
+}
+
+/// The section of tangency-labs/solidcore#3294 in the plane x = -19.5, its (y, z) corners: it
+/// starts on the path at y = -13.3 and reaches in to y = -9.7, 3.6 from the path.
+fn r3_lip() -> Vec<Curve> {
+    let yz = [
+        [-13.3, 90.0],
+        [-9.7, 90.0],
+        [-11.3, 88.4],
+        [-11.3, 87.2],
+        [-9.7, 87.2],
+        [-9.7, 86.4],
+        [-13.3, 82.8],
+    ];
+    polygon(&yz.map(|[y, z]| [-19.5, y, z]))
+}
+
+/// The refusal of a section reaching `reach` in from the path round its arc `piece` of
+/// `radius` (to 1e-12, the reach and radius computed from the inputs' doubles).
+fn past_corner(
+    got: &Result<(Body, [Affine; 3], SweepRoute), Error>,
+    piece: usize,
+    reach: f64,
+    radius: f64,
+) {
+    match got {
+        Err(Error::SectionPastCorner {
+            piece: p,
+            reach: d,
+            radius: r,
+        }) => {
+            assert_eq!(*p, piece, "the arc");
+            assert!((d - reach).abs() < 1e-12, "reach {d} vs {reach}");
+            assert!((r - radius).abs() < 1e-12, "radius {r} vs {radius}");
+        }
+        _ => panic!("want refused past arc {piece}: {}", built(got)),
+    }
+}
+
+/// What a sweep gave, for a failing assertion.
+fn built(got: &Result<(Body, [Affine; 3], SweepRoute), Error>) -> String {
+    match got {
+        Ok((b, _, route)) => format!(
+            "built by {route:?}, volume {}, check valid {}",
+            b.volume(1e-8).unwrap(),
+            b.check(CheckLevel::All).unwrap().is_valid()
+        ),
+        Err(e) => format!("refused: {e:?}"),
+    }
+}
+
+/// A section reaching further in than a corner of its closed path is round
+/// (tangency-labs/solidcore#3294: 3.6 in, R3 corners; tangency-labs/solidcraft#23824: a
+/// rectangle 2.1 or 3 each side of a path with R2 corners). Round each corner the section's
+/// part past the corner's centre turns back through the walls beside it: no solid, so the
+/// sweep is refused, also by the curve sweep alone (SolidCraft's route round a closed path).
+#[test]
+fn a_section_reaching_past_a_closed_paths_corner_centres_is_refused() {
+    rig_fixes();
+    let got = sweep_placed(&r3_lip(), &r3_perimeter(), SweepFrame::Follow, true);
+    past_corner(&got, 1, 3.6, 3.0);
+    let got = curve_sweep(
+        &r3_lip(),
+        &r3_perimeter(),
+        SweepFrame::Follow,
+        true,
+        Contract::Closed,
+    )
+    .map(|(b, placed)| (b, placed, SweepRoute::Curve(SweepFrame::Follow)));
+    past_corner(&got, 1, 3.6, 3.0);
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    for w in [2.1, 3.0] {
+        let got = sweep_placed(&across(-10.0, w, 1.0), &path, SweepFrame::Follow, true);
+        past_corner(&got, 1, w, 2.0);
+    }
+}
+
+/// An open path of a line, an R2 quarter turn and a line, a `2w` x 1 rectangle centred on it:
+/// with `w` = 2.1 its inner side passes the corner's centre and the sweep is refused; with
+/// `w` = 1.9 it is the solid of the profile's area times the path's length (Pappus),
+/// `2 w (10 + pi + 18)`.
+#[test]
+fn an_open_sweep_whose_section_reaches_past_a_corner_centre_is_refused() {
+    rig_fixes();
+    let path = [
+        line([0.0, -10.0, 0.0], [10.0, -10.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, -8.0, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 2.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        line([12.0, -8.0, 0.0], [12.0, 10.0, 0.0]),
+    ];
+    let got = sweep_placed(&across(-10.0, 2.1, 1.0), &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.1, 2.0);
+    let (b, _, route) = sweep_placed(&across(-10.0, 1.9, 1.0), &path, SweepFrame::Follow, true)
+        .expect("half width 1.9 builds");
+    assert_eq!(route, SweepRoute::Segments);
+    let want = 2.0 * 1.9 * (28.0 + PI);
+    let got = b.volume(1e-8).unwrap();
+    assert!(rel(got, want) < 1e-9, "volume {got} vs {want}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the 4 profile edges' walls along the 3 pieces and the 2 caps; the profile's 4 edges at
+    // the 4 sections and 4 rails along each piece; its 4 corners at the 4 sections
+    assert_eq!(b.counts().unwrap(), [14, 28, 16]);
+    let got = curve_sweep(
+        &across(-10.0, 2.1, 1.0),
+        &path,
+        SweepFrame::Follow,
+        true,
+        Contract::Closed,
+    )
+    .map(|(b, placed)| (b, placed, SweepRoute::Curve(SweepFrame::Follow)));
+    past_corner(&got, 1, 2.1, 2.0);
+}
+
+/// Along an open path of a line, an R3 quarter turn, a line, an R1.5 quarter turn and a line,
+/// a 4 x 1 rectangle reaching 2 in passes the second turn's centre (by 0.5) and not the
+/// first's: refused at piece 3 after being carried round the first turn.
+#[test]
+fn a_section_carried_round_one_corner_is_refused_at_a_tighter_one() {
+    rig_fixes();
+    let quarter = |c: [f64; 3], reference: [f64; 3], radius: f64| Curve::Arc {
+        center: c,
+        axis: Z,
+        reference,
+        radius,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    let path = [
+        line([0.0, -10.0, 0.0], [10.0, -10.0, 0.0]),
+        quarter([10.0, -7.0, 0.0], [0.0, -1.0, 0.0], 3.0),
+        line([13.0, -7.0, 0.0], [13.0, 5.0, 0.0]),
+        quarter([11.5, 5.0, 0.0], [1.0, 0.0, 0.0], 1.5),
+        line([11.5, 6.5, 0.0], [0.0, 6.5, 0.0]),
+    ];
+    let got = sweep_placed(&across(-10.0, 2.0, 1.0), &path, SweepFrame::Follow, true);
+    past_corner(&got, 3, 2.0, 1.5);
+}
+
+/// Round the R2 rounded rectangle: a disc of radius 2.5 centred on the path (a pipe, its
+/// furthest point inside the circle) is refused with reach 2.5; a section with two points past
+/// the centres, 2.5 and 2.2 in, is refused with the further, 2.5; a 2w x 1 rectangle with
+/// w = 2.000001, 1e-6 past the centres and so within the corner band (about 1.4e-5), is not
+/// refused for its reach. Round a circle in two halves (arcs about one axis, a revolve) a
+/// section wholly past the centre is not refused for its reach either.
+#[test]
+fn a_pipe_and_a_stepped_section_are_refused_with_their_furthest_reach() {
+    rig_fixes();
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    let disc = [circle(
+        [0.0, -10.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        2.5,
+    )];
+    let got = sweep_placed(&disc, &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.5, 2.0);
+    let stepped = polygon(&[
+        [0.0, -10.0, 0.0],
+        [0.0, -7.5, 0.0],
+        [0.0, -7.8, 1.0],
+        [0.0, -10.0, 1.0],
+    ]);
+    let got = sweep_placed(&stepped, &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.5, 2.0);
+    let got = sweep_placed(
+        &across(-10.0, 2.000_001, 1.0),
+        &path,
+        SweepFrame::Follow,
+        true,
+    );
+    assert!(
+        !matches!(got, Err(Error::SectionPastCorner { .. })),
+        "{}",
+        built(&got)
+    );
+    let half = |reference: [f64; 3]| Curve::Arc {
+        center: [0.0; 3],
+        axis: Z,
+        reference,
+        radius: 3.0,
+        start: 0.0,
+        end: PI,
+    };
+    let halves = [half([0.0, -1.0, 0.0]), half([0.0, 1.0, 0.0])];
+    let beyond = polygon(&[
+        [0.0, 1.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [0.0, 2.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ]);
+    let got = curve_sweep(&beyond, &halves, SweepFrame::Follow, true, Contract::Closed)
+        .map(|(b, placed)| (b, placed, SweepRoute::Curve(SweepFrame::Follow)));
+    assert!(
+        !matches!(got, Err(Error::SectionPastCorner { .. })),
+        "{}",
+        built(&got)
+    );
+}
+
+/// The lip of tangency-labs/solidcore#3294 round its perimeter, both moved by a million in x and
+/// y: still refused with reach 3.6 (to 1e-8, the coordinates' rounding) and radius 3.
+#[test]
+fn a_section_past_a_corner_far_from_the_origin_is_refused() {
+    rig_fixes();
+    let far = 1e6;
+    let moved = |c: &Curve| match c {
+        Curve::Line { start, end } => Curve::Line {
+            start: [start[0] + far, start[1] + far, start[2]],
+            end: [end[0] + far, end[1] + far, end[2]],
+        },
+        Curve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start,
+            end,
+        } => Curve::Arc {
+            center: [center[0] + far, center[1] + far, center[2]],
+            axis: *axis,
+            reference: *reference,
+            radius: *radius,
+            start: *start,
+            end: *end,
+        },
+        other @ Curve::Nurbs { .. } => panic!("not moved: {other:?}"),
+    };
+    let lip: Vec<Curve> = r3_lip().iter().map(moved).collect();
+    let path: Vec<Curve> = r3_perimeter().iter().map(moved).collect();
+    match sweep_placed(&lip, &path, SweepFrame::Follow, true) {
+        Err(Error::SectionPastCorner {
+            piece,
+            reach,
+            radius,
+        }) => {
+            assert_eq!(piece, 1);
+            assert!((reach - 3.6).abs() < 1e-8, "{reach}");
+            assert!((radius - 3.0).abs() < 1e-8, "{radius}");
+        }
+        got => panic!("{}", built(&got)),
+    }
 }

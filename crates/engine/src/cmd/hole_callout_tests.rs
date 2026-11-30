@@ -182,6 +182,26 @@ fn flange_with_points(s: &mut Session) -> Vec<String> {
     ids
 }
 
+/// The count can go after the callout's first line, `(xN)`, instead of before it (`N× `), and with
+/// decimals 0 the lengths show no zeros: the flange's six Ø9 through holes read `Ø9 THRU (x6)`. One
+/// hole alone shows no count either way, and an unknown place is refused.
+#[test]
+fn a_callouts_count_can_go_after_its_first_line() {
+    let mut s = Session::default();
+    let ids = flange_with_points(&mut s);
+    let at = |s: &mut Session, extra: Value| lines(&callout_with(s, "Holes", Some(&ids[0]), extra));
+    assert_eq!(at(&mut s, json!({"count": "after", "decimals": 0})), ["Ø9 THRU (x6)"]);
+    assert_eq!(at(&mut s, json!({"count": "before", "decimals": 0})), ["6× Ø9 THRU"]);
+    assert_eq!(at(&mut s, json!({"decimals": 0})), ["6× Ø9 THRU"]);
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 60, "width": 30, "height": 8}));
+    run(&mut one, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6, "name": "H"}));
+    assert_eq!(lines(&callout_with(&mut one, "H", None, json!({"count": "after", "decimals": 0}))), ["Ø6 THRU"]);
+    let id = id_of(&s, "Holes");
+    let err = s.execute("drawing.hole_callout", &json!({"feature": id, "count": "middle"})).unwrap_err().to_string();
+    assert!(err.contains("unknown variant"), "{err}");
+}
+
 #[test]
 fn holes_at_sketch_points_count_and_a_deleted_point_is_lost() {
     let mut s = Session::default();
@@ -711,7 +731,7 @@ fn a_later_edit_that_widens_or_narrows_a_holes_wall_reads_failed() {
     }
     // Each wall moved 0.5 one way or the other (a hole's wall faces into the hole): it keeps its
     // faces' names, but no longer is Ø5. ThruB's widen goes first: after any other wall's offset the
-    // kernel refuses it ("the wall is too thick: it leaves no room inside the body"), though the
+    // kernel refuses it ("the face moves in too far: it leaves no room inside the body"), though the
     // walls stay 8 mm apart (tangency-labs/solidcore#3449).
     for (x, distance) in [(51.5, -0.5), (12.5, 0.5), (25.5, -0.5), (38.5, 0.5)] {
         run(&mut s, "solid.offset_face", json!({"faces": [[x, 15, 6]], "body": "Plate", "distance": distance}));

@@ -262,7 +262,7 @@ fn report_args(doc: &solidcraft_engine::doc::Document, reply: &Value) -> Vec<(&'
 
 pub fn commands(app: &SolveApp, h: &LivingHinge, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let ps = crate::selection::items(inputs, 0).profiles();
-    let Some(sketch) = ps.first().map(|p| p.0) else { return Err(app.tr("error.living_hinge_profiles").into()) };
+    let Some(sketch) = ps.first().map(|p| p.0) else { return Err(tr!(app, "error.living_hinge_profiles").into()) };
     let profiles: Vec<usize> = ps.iter().filter(|p| p.0 == sketch).map(|p| p.1).collect();
     let angle = match h.axis {
         0 => "0 deg",

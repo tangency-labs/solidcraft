@@ -411,6 +411,25 @@ fn axis_through_an_edge() {
 }
 
 #[test]
+fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
+    // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis
+    // through the wall's top near edge (along Y) is that edge, found again by its name where it was picked, not the
+    // same-named edge of the bar, which runs along X.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [100, 0, 0]]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[222.5, -200, 0], [222.5, 200, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": {"kind": "bar", "width": 45, "height": 45}, "body_name": "Frame"}));
+    let wall = s.model.state().bodies.iter().map(|b| b.body.exact_bounds().unwrap()).find(|b| b.min.x > 150.0).unwrap();
+    let at = Vec3::new(wall.min.x, 0.0, wall.max.z);
+    run(&mut s, "construct.axis.edge", json!({"edge": {"edge": [at.x, at.y, at.z]}, "name": "E"}));
+    let (o, d) = axis(&s, "E");
+    assert!(parallel(d, Vec3::Y) && on_line(o, d, at), "{o:?} {d:?}");
+}
+
+#[test]
 fn point_at_a_vertex() {
     let mut s = part();
     run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [39, 29, 19]}, "name": "P"}));
