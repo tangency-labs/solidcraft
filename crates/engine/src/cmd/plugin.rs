@@ -247,6 +247,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|r| r.entries.iter().filter(|e| e.kind == plugin::EntryKind::Exporter).flat_map(|e| e.extensions.iter().cloned()).collect())
             .unwrap_or_default(),
         listeners: runtime.map(|r| r.listeners.clone()).unwrap_or_default(),
+        pages: runtime.map(|r| r.pages.clone()).unwrap_or_default(),
         shaders: keys(craft_plugin::shader::ShaderKind::Background),
         tints: keys(craft_plugin::shader::ShaderKind::Tint),
         panel_shaders: keys(craft_plugin::shader::ShaderKind::Panel),

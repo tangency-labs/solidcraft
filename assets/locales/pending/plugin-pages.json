@@ -5,6 +5,8 @@
     "cmd.page_remove_layer": "Remove Page Layer",
     "cmd.page_set_layer": "Set Page Layer",
     "cmd.page_show_layer": "Show Page Layer",
+    "plugin_install.page": "Shows a page in the {workspace} workspace.",
+    "plugin_install.page_select": "Runs {entry} when you pick something on that page.",
     "ui.plugin_page.coarse": "This page has too many lines to draw finely at this zoom, so it is drawn coarser.",
     "ui.plugin_page.empty": "{plugin} has not drawn anything on this page yet.",
     "ui.plugin_page.failed": "This layer can't be drawn: {reason}"
@@ -15,6 +17,8 @@
     "cmd.page_remove_layer": "إزالة طبقة الصفحة",
     "cmd.page_set_layer": "تعيين طبقة الصفحة",
     "cmd.page_show_layer": "إظهار طبقة الصفحة",
+    "plugin_install.page": "يعرض صفحة في مساحة العمل {workspace}.",
+    "plugin_install.page_select": "يشغّل {entry} عند اختيار عنصر في تلك الصفحة.",
     "ui.plugin_page.coarse": "في هذه الصفحة خطوط كثيرة جدًا لرسمها بدقة عند هذا التكبير، لذا تُرسم بدقة أقل.",
     "ui.plugin_page.empty": "لم يرسم {plugin} أي شيء على هذه الصفحة بعد.",
     "ui.plugin_page.failed": "تعذّر رسم هذه الطبقة: {reason}"
@@ -25,6 +29,8 @@
     "cmd.page_remove_layer": "Seitenebene entfernen",
     "cmd.page_set_layer": "Seitenebene festlegen",
     "cmd.page_show_layer": "Seitenebene anzeigen",
+    "plugin_install.page": "Zeigt eine Seite im Arbeitsbereich {workspace}.",
+    "plugin_install.page_select": "Führt {entry} aus, wenn Sie auf dieser Seite etwas auswählen.",
     "ui.plugin_page.coarse": "Diese Seite hat zu viele Linien, um sie bei diesem Zoom fein zu zeichnen, daher wird sie gröber gezeichnet.",
     "ui.plugin_page.empty": "{plugin} hat auf dieser Seite noch nichts gezeichnet.",
     "ui.plugin_page.failed": "Diese Ebene kann nicht gezeichnet werden: {reason}"
@@ -35,6 +41,8 @@
     "cmd.page_remove_layer": "הסר שכבת עמוד",
     "cmd.page_set_layer": "קבע שכבת עמוד",
     "cmd.page_show_layer": "הצג שכבת עמוד",
+    "plugin_install.page": "מציג עמוד בסביבת העבודה {workspace}.",
+    "plugin_install.page_select": "מריץ את {entry} כשבוחרים משהו בעמוד הזה.",
     "ui.plugin_page.coarse": "בעמוד זה יש יותר מדי קווים כדי לשרטט אותם בדיוק בתקריב הזה, ולכן הוא משורטט גס יותר.",
     "ui.plugin_page.empty": "{plugin} עדיין לא צייר דבר בעמוד הזה.",
     "ui.plugin_page.failed": "לא ניתן לצייר את השכבה הזו: {reason}"
@@ -45,6 +53,8 @@
     "cmd.page_remove_layer": "ページレイヤーを削除",
     "cmd.page_set_layer": "ページレイヤーを設定",
     "cmd.page_show_layer": "ページレイヤーを表示",
+    "plugin_install.page": "ワークスペース {workspace} にページを表示します。",
+    "plugin_install.page_select": "そのページで何かを選ぶと {entry} を実行します。",
     "ui.plugin_page.coarse": "このページは線が多すぎるため、このズームでは粗く描画しています。",
     "ui.plugin_page.empty": "{plugin} はまだこのページに何も描画していません。",
     "ui.plugin_page.failed": "このレイヤーを描画できません: {reason}"
@@ -55,6 +65,8 @@
     "cmd.page_remove_layer": "페이지 레이어 제거",
     "cmd.page_set_layer": "페이지 레이어 설정",
     "cmd.page_show_layer": "페이지 레이어 표시",
+    "plugin_install.page": "{workspace} 작업 공간에 페이지를 표시합니다.",
+    "plugin_install.page_select": "그 페이지에서 무언가를 선택하면 {entry}을(를) 실행합니다.",
     "ui.plugin_page.coarse": "이 페이지는 선이 너무 많아 이 확대 배율에서는 더 거칠게 그립니다.",
     "ui.plugin_page.empty": "{plugin}이(가) 아직 이 페이지에 아무것도 그리지 않았습니다.",
     "ui.plugin_page.failed": "이 레이어를 그릴 수 없습니다: {reason}"
@@ -65,6 +77,8 @@
     "cmd.page_remove_layer": "Xóa lớp trang",
     "cmd.page_set_layer": "Đặt lớp trang",
     "cmd.page_show_layer": "Hiện lớp trang",
+    "plugin_install.page": "Hiển thị một trang trong không gian làm việc {workspace}.",
+    "plugin_install.page_select": "Chạy {entry} khi bạn chọn một thứ trên trang đó.",
     "ui.plugin_page.coarse": "Trang này có quá nhiều đường để vẽ mịn ở mức thu phóng này, nên được vẽ thô hơn.",
     "ui.plugin_page.empty": "{plugin} chưa vẽ gì trên trang này.",
     "ui.plugin_page.failed": "Không thể vẽ lớp này: {reason}"
@@ -75,6 +89,8 @@
     "cmd.page_remove_layer": "移除页面图层",
     "cmd.page_set_layer": "设置页面图层",
     "cmd.page_show_layer": "显示页面图层",
+    "plugin_install.page": "在 {workspace} 工作区中显示一个页面。",
+    "plugin_install.page_select": "在该页面上选取内容时运行 {entry}。",
     "ui.plugin_page.coarse": "此页面线条过多，无法在此缩放下精细绘制，因此以较粗的精度绘制。",
     "ui.plugin_page.empty": "{plugin} 尚未在此页面上绘制任何内容。",
     "ui.plugin_page.failed": "无法绘制此图层：{reason}"

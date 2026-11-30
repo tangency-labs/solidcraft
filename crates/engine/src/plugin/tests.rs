@@ -6625,6 +6625,29 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A dry run lists the pages a plugin declares, so the review can name them before approval; a
+    /// plugin without pages lists none.
+    #[test]
+    fn a_dry_run_lists_the_pages_a_plugin_declares() {
+        let (mut s, root) = session("pages-review");
+        let mut m = workspace_manifest();
+        m["capabilities"] = json!(["commands@0.2", "ui@0.1", "page@0.1"]);
+        m["runtime"]["commands"] = json!(["page.set_layer"]);
+        m["runtime"]["pages"] = json!([{"id":"plan","workspace":"manufacture","on_select":"make"}]);
+        let path = put(&root, "pages.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"x")]));
+        let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
+        assert_eq!(dry["pages"], json!([{"id":"plan","workspace":"manufacture","on_select":"make"}]), "{dry}");
+        assert_eq!(dry["workspaces"][0]["name"], "Manufacture");
+        assert!(!root.join("plugins").exists());
+        m["runtime"].as_object_mut().unwrap().remove("pages");
+        m["runtime"]["commands"] = json!([]);
+        m["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+        let plain = put(&root, "plain.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"x")]));
+        let dry = s.execute("plugin.install", &json!({"path":plain,"dry_run":true})).unwrap();
+        assert!(dry.get("pages").is_none(), "{dry}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn install_checks_the_host_version_before_unknown_metadata_and_writes_nothing() {
         let (mut s, root) = session("minimum-host-version");

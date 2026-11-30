@@ -194,6 +194,21 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
             lines.push(tr!("ui.plugin_workspace.hooks").to_owned());
         }
     }
+    for page in plugin.get("pages").and_then(Value::as_array).into_iter().flatten() {
+        let workspace = page.get("workspace").and_then(Value::as_str).unwrap_or_default();
+        let name = plugin
+            .get("workspaces")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|w| w.get("id").and_then(Value::as_str) == Some(workspace))
+            .and_then(|w| w.get("name").and_then(Value::as_str))
+            .unwrap_or(workspace);
+        lines.push(tr!("plugin_install.page", workspace = name));
+        if let Some(entry) = page.get("on_select").and_then(Value::as_str) {
+            lines.push(tr!("plugin_install.page_select", entry = entry));
+        }
+    }
     for folder in permissions.and_then(|p| p.get("files")).and_then(Value::as_array).into_iter().flatten() {
         let name = folder.get("name").and_then(Value::as_str).unwrap_or_default();
         let read = folder.get("read").and_then(Value::as_bool).unwrap_or(false);
@@ -552,6 +567,21 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("Review")));
         assert!(lines.iter().any(|line| line == tr!("ui.plugin_workspace.hooks")));
         assert!(permission_lines(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn plugin_install_review_lists_a_page_and_the_entry_a_pick_runs() {
+        crate::i18n::install();
+        let plugin = json!({
+            "workspaces": [{"id": "plan", "name": "Floor Plan"}],
+            "pages": [{"id": "plan", "workspace": "plan", "on_select": "pick"}]
+        });
+        let lines = permission_lines(&plugin);
+        assert_eq!(lines.iter().filter(|l| l.contains("Floor Plan")).count(), 2);
+        assert!(lines.iter().any(|l| l == "Shows a page in the Floor Plan workspace."));
+        assert!(lines.iter().any(|l| l == "Runs pick when you pick something on that page."));
+        let plain = permission_lines(&json!({"pages": [{"id": "plan", "workspace": "plan"}]}));
+        assert_eq!(plain, ["Shows a page in the plan workspace."]);
     }
 
     #[test]
