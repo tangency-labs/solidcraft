@@ -28,6 +28,7 @@
 
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, regions_apart};
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
@@ -568,30 +569,45 @@ fn chain_wall(chain: &Chain, left: &[Vec<Seg2>], right: &[Vec<Seg2>], inside: f6
 }
 
 /// The side of a chain's wall `d` to its left (to its right when `d` is negative), from each
-/// segment's offset `runs`: joined at every joint as the module docs say. `None` when a joint
-/// cannot be made that way: an offset is missing or is cut away whole, or two offsets that
-/// should cross do not.
+/// segment's offset `runs`: joined at every joint as the module docs say.
+///
+/// Tangent joints and the outer sides of corners are made first, each run taking its half of
+/// the mitre. Then the runs are cut where they cross: at the inner side of every corner, and
+/// where a run between two others is left out. A run is left out when the cuts at its two ends
+/// leave nothing of it (a short segment between two corners, an arc of a smaller radius than
+/// the wall is thick): its neighbours then end where they cross each other.
+///
+/// `None` when the side cannot be made that way: a run at an open chain's end is cut away, the
+/// runs that are left do not cross, or what a cut takes away is not a loop that folds back on
+/// itself but a pocket the wall would close off.
 fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
     let n = runs.len();
-    if n == 0 || n != chain.segs.len() || runs.iter().any(Vec::is_empty) {
+    if n == 0 || n != chain.segs.len() {
         return None;
     }
     let mut side = Side::default();
     if d == 0.0 {
+        if runs.iter().any(Vec::is_empty) {
+            return None;
+        }
         side.pieces = runs.iter().flatten().copied().collect();
         side.offset = vec![false; side.pieces.len()];
         return Some(side);
     }
-    // Where each run starts and where it ends: (the piece, the parameter on it, the point to
-    // start or end at exactly).
-    let mut starts: Vec<(usize, f64, Option<Vec2>)> = vec![(0, 0.0, None); n];
-    let mut ends: Vec<(usize, f64, Option<Vec2>)> = runs.iter().map(|r| (r.len().saturating_sub(1), 1.0, None)).collect();
-    // The mitre or bevel after each run.
-    let mut corners: Vec<Vec<Seg2>> = vec![Vec::new(); n];
-    for i in 0..if chain.closed { n } else { n - 1 } {
+    let joint_count = if chain.closed { n } else { n - 1 };
+    // What the joint at each run's start and end makes of it: the parameter its first (last)
+    // piece starts (ends) at, the point to start (end) at exactly, and a mitre's leg or a bevel
+    // before (after) it.
+    let mut heads: Vec<(f64, Option<Vec2>, Option<Seg2>)> = vec![(0.0, None, None); n];
+    let mut tails: Vec<(f64, Option<Vec2>, Option<Seg2>)> = vec![(1.0, None, None); n];
+    // Whether the run and the next one have to be cut where they cross.
+    let mut cut_after = vec![false; n];
+    for i in 0..joint_count {
         let j = (i + 1) % n;
-        let (ra, rb) = (runs.get(i)?, runs.get(j)?);
-        let (a, b) = (ra.last()?, rb.first()?);
+        let (Some(a), Some(b)) = (runs.get(i)?.last(), runs.get(j)?.first()) else {
+            *cut_after.get_mut(i)? = true;
+            continue;
+        };
         let (pa, pb) = (a.end(), b.start());
         if pa.dist(pb) <= MERGE_TOL {
             // Tangent: nothing to add. Fitted ends are moved onto each other.
@@ -601,8 +617,8 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
                 (_, Seg2::Cubic { .. }) => pa,
                 _ => continue,
             };
-            ends.get_mut(i)?.2 = Some(at);
-            starts.get_mut(j)?.2 = Some(at);
+            tails.get_mut(i)?.1 = Some(at);
+            heads.get_mut(j)?.1 = Some(at);
             continue;
         }
         let (ta, tb) = (a.end_tangent(), b.start_tangent());
@@ -612,10 +628,8 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
             return None;
         }
         if d * turn > 0.0 {
-            // The corner's inner side: the offsets overlap, and end where they cross.
-            let (ia, u, ib, w, x) = run_crossing(ra, rb)?;
-            *ends.get_mut(i)? = (ia, u, Some(x));
-            *starts.get_mut(j)? = (ib, w, Some(x));
+            // The corner's inner side: the offsets overlap.
+            *cut_after.get_mut(i)? = true;
             continue;
         }
         // Its outer side: the offsets leave a gap. The mitre point is where their end tangents
@@ -625,57 +639,162 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
             return None;
         }
         let mitre = pa + ta * ahead;
+        let (tail, head) = (tails.get_mut(i)?, heads.get_mut(j)?);
         if mitre.dist(chain.segs.get(i)?.end()) > MITRE_LIMIT * d.abs() {
-            corners.get_mut(i)?.push(Seg2::Line { a: pa, b: pb });
+            tail.2 = Some(Seg2::Line { a: pa, b: pb });
         } else if let Some((u, w, x)) = carrier_crossing(a, b, mitre) {
             // The two offsets run on along their own curves to where they meet.
-            *ends.get_mut(i)? = (ra.len() - 1, u, Some(x));
-            *starts.get_mut(j)? = (0, w, Some(x));
+            (tail.0, tail.1, head.0, head.1) = (u, Some(x), w, Some(x));
         } else {
             // Straight legs to the mitre point; a line runs on to it instead.
-            let legs = corners.get_mut(i)?;
             if matches!(a, Seg2::Line { .. }) {
-                ends.get_mut(i)?.2 = Some(mitre);
+                tail.1 = Some(mitre);
             } else {
-                legs.push(Seg2::Line { a: pa, b: mitre });
+                tail.2 = Some(Seg2::Line { a: pa, b: mitre });
             }
             if matches!(b, Seg2::Line { .. }) {
-                starts.get_mut(j)?.2 = Some(mitre);
+                head.1 = Some(mitre);
             } else {
-                legs.push(Seg2::Line { a: mitre, b: pb });
+                head.2 = Some(Seg2::Line { a: mitre, b: pb });
             }
         }
     }
-    for (((run, start), end), corner) in runs.iter().zip(&starts).zip(&ends).zip(corners) {
-        let (&(first, t0, from), &(last, t1, to)) = (start, end);
-        if first > last || (first == last && !(t0 < t1)) {
-            // Cut away whole: the neighbours meet past it.
+    // Each run with those joints made: its pieces, and which of them are offsets.
+    let mut made: Vec<(Vec<Seg2>, Vec<bool>)> = Vec::with_capacity(n);
+    for ((run, head), tail) in runs.iter().zip(&heads).zip(&tails) {
+        let mut pieces = Vec::with_capacity(run.len() + 2);
+        pieces.extend(head.2);
+        let last = run.len().saturating_sub(1);
+        for (k, piece) in run.iter().enumerate() {
+            let (t0, t1) = (if k == 0 { head.0 } else { 0.0 }, if k == last { tail.0 } else { 1.0 });
+            let mut piece = if t0 == 0.0 && t1 == 1.0 { *piece } else { extended(piece, t0, t1)? };
+            if let (0, Some(p)) = (k, head.1) {
+                piece = with_start(&piece, p);
+            }
+            if let (true, Some(p)) = (k == last, tail.1) {
+                piece = with_end(&piece, p);
+            }
+            pieces.push(piece);
+        }
+        pieces.extend(tail.2);
+        let offset = (0..pieces.len()).map(|k| !(k == 0 && head.2.is_some() || k + 1 == pieces.len() && tail.2.is_some())).collect();
+        made.push((pieces, offset));
+    }
+    // The runs still in the side, and where two of them that follow each other are cut: (the
+    // piece of the first, the parameter on it, the piece of the second, the parameter on it,
+    // the point).
+    let mut alive: Vec<usize> = (0..n).filter(|i| runs.get(*i).is_some_and(|r| !r.is_empty())).collect();
+    let mut cuts: BTreeMap<(usize, usize), (usize, f64, usize, f64, Vec2)> = BTreeMap::new();
+    let joined = |i: usize, j: usize| j == (i + 1) % n && (chain.closed || j > i) && !cut_after.get(i).copied().unwrap_or(true);
+    let length = |i: usize| made.get(i).map_or(0.0, |(pieces, _)| pieces.iter().map(Seg2::length).sum::<f64>());
+    // Where run `alive[k]` starts and ends: (the piece, the parameter on it).
+    let extent = |alive: &[usize], cuts: &BTreeMap<(usize, usize), (usize, f64, usize, f64, Vec2)>, k: usize| {
+        let m = alive.len();
+        let i = *alive.get(k)?;
+        let before = (chain.closed || k > 0).then(|| cuts.get(&(*alive.get((k + m - 1) % m)?, i))).flatten();
+        let after = (chain.closed || k + 1 < m).then(|| cuts.get(&(i, *alive.get((k + 1) % m)?))).flatten();
+        let last = made.get(i)?.0.len().checked_sub(1)?;
+        Some((before.map_or((0, 0.0, None), |c| (c.2, c.3, Some(c.4))), after.map_or((last, 1.0, None), |c| (c.0, c.1, Some(c.4)))))
+    };
+    loop {
+        let m = alive.len();
+        if m == 0 || (m < n && m < 2) || (!chain.closed && (alive.first() != Some(&0) || alive.last() != Some(&(n - 1)))) {
             return None;
         }
-        let mut kept: Vec<Seg2> = Vec::with_capacity(last + 1 - first);
-        for (k, piece) in run.iter().enumerate().take(last + 1).skip(first) {
-            let (u, w) = (if k == first { t0 } else { 0.0 }, if k == last { t1 } else { 1.0 });
-            kept.push(if u == 0.0 && w == 1.0 { *piece } else { extended(piece, u, w)? });
+        // A run to leave out: one of two that should cross and do not (the shorter), or one
+        // whose cut at its start is at or past the cut at its end.
+        let mut out: Option<usize> = None;
+        for k in 0..if chain.closed { m } else { m - 1 } {
+            let (i, j) = (*alive.get(k)?, *alive.get((k + 1) % m)?);
+            if joined(i, j) || cuts.contains_key(&(i, j)) {
+                continue;
+            }
+            if i == j {
+                return None;
+            }
+            match run_crossing(&made.get(i)?.0, &made.get(j)?.0) {
+                Some(cut) => {
+                    cuts.insert((i, j), cut);
+                }
+                None => {
+                    out = Some(if length(i) <= length(j) { i } else { j });
+                    break;
+                }
+            }
+        }
+        if out.is_none() {
+            for k in 0..m {
+                let ((first, t0, _), (last, t1, _)) = extent(&alive, &cuts, k)?;
+                if first > last || (first == last && !(t0 < t1)) {
+                    out = alive.get(k).copied();
+                    break;
+                }
+            }
+        }
+        match out {
+            Some(i) => alive.retain(|k| *k != i),
+            None => break,
+        }
+    }
+    let m = alive.len();
+    // What each cut takes away (the end of the first run, the runs left out, the start of the
+    // second) has to be a loop that folds back on itself: one that runs the same way round as
+    // the side is a pocket between two parts of the wall, which this outline would fill in.
+    for k in 0..if chain.closed { m } else { m - 1 } {
+        let (i, j) = (*alive.get(k)?, *alive.get((k + 1) % m)?);
+        let Some(&(ia, u, ib, w, x)) = cuts.get(&(i, j)) else { continue };
+        let mut gone: Vec<Seg2> = Vec::new();
+        let (a, b) = (&made.get(i)?.0, &made.get(j)?.0);
+        if u < 1.0 {
+            gone.push(extended(a.get(ia)?, u, 1.0)?);
+        }
+        gone.extend(a.iter().skip(ia + 1));
+        let mut between = (i + 1) % n;
+        while between != j {
+            gone.extend(&made.get(between)?.0);
+            between = (between + 1) % n;
+        }
+        gone.extend(b.iter().take(ib));
+        if w > 0.0 {
+            gone.push(extended(b.get(ib)?, 0.0, w)?);
+        }
+        let ring: Vec<Vec2> = std::iter::once(x).chain(gone.iter().flat_map(|s| s.polyline(FIT_TOL))).collect();
+        let (mut area, mut around) = (0.0, 0.0);
+        for (p, q) in ring.iter().zip(ring.iter().skip(1).chain(ring.first())) {
+            area += 0.5 * p.cross(*q);
+            around += p.dist(*q);
+        }
+        if !(area * d.signum() <= 2.0 * FIT_TOL * around + 1e-12) {
+            return None;
+        }
+    }
+    for k in 0..m {
+        let (pieces, offset) = made.get(*alive.get(k)?)?;
+        let ((first, t0, from), (last, t1, to)) = extent(&alive, &cuts, k)?;
+        let mut kept: Vec<(Seg2, bool)> = Vec::with_capacity((last + 1).saturating_sub(first));
+        for (at, (piece, offset)) in pieces.iter().zip(offset).enumerate().take(last + 1).skip(first) {
+            let (u, w) = (if at == first { t0 } else { 0.0 }, if at == last { t1 } else { 1.0 });
+            kept.push((if u == 0.0 && w == 1.0 { *piece } else { extended(piece, u, w)? }, *offset));
         }
         // A cut that lands on the end of a piece leaves no stub of the next one.
-        while kept.len() > 1 && kept.first().is_some_and(|s| s.start().dist(s.end()) <= MERGE_TOL) {
+        let stub = |s: &(Seg2, bool)| s.0.length() <= MERGE_TOL;
+        while kept.len() > 1 && kept.first().is_some_and(stub) {
             kept.remove(0);
         }
-        while kept.len() > 1 && kept.last().is_some_and(|s| s.start().dist(s.end()) <= MERGE_TOL) {
+        while kept.len() > 1 && kept.last().is_some_and(stub) {
             kept.pop();
         }
-        if kept.iter().all(|s| s.start().dist(s.end()) <= MERGE_TOL) {
+        if kept.iter().all(stub) {
             return None;
         }
         if let (Some(p), Some(s)) = (from, kept.first_mut()) {
-            *s = with_start(s, p);
+            s.0 = with_start(&s.0, p);
         }
         if let (Some(p), Some(s)) = (to, kept.last_mut()) {
-            *s = with_end(s, p);
+            s.0 = with_end(&s.0, p);
         }
-        side.offset.extend(std::iter::repeat_n(true, kept.len()).chain(std::iter::repeat_n(false, corner.len())));
-        side.pieces.extend(kept);
-        side.pieces.extend(corner);
+        side.pieces.extend(kept.iter().map(|s| s.0));
+        side.offset.extend(kept.iter().map(|s| s.1));
     }
     Some(side)
 }

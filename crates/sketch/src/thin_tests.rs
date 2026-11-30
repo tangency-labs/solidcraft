@@ -472,6 +472,80 @@ fn walls_that_run_into_each_other_or_themselves_are_still_one_region() {
 }
 
 #[test]
+fn a_segment_shorter_than_the_cuts_at_its_ends_is_left_out_of_the_inner_side() {
+    // Two 10 mm lines with a 0.01 mm line between them, turning left by 2° at each of its
+    // ends: 0.5 mm to the left, the cuts at the two corners leave nothing of the short line's
+    // offset, and the long lines' offsets end where they cross each other.
+    let (d, turn) = (0.5, 2f64.to_radians());
+    let p0 = Vec2::new(-10.0, 0.0);
+    let p1 = Vec2::ZERO;
+    let p2 = p1 + Vec2::from_angle(turn) * 0.01;
+    let p3 = p2 + Vec2::from_angle(2.0 * turn) * 10.0;
+    let curves = vec![vec![Seg2::Line { a: p0, b: p1 }], vec![Seg2::Line { a: p1, b: p2 }], vec![Seg2::Line { a: p2, b: p3 }]];
+    let regions = thin_wall_regions(&curves, d, 0.0).unwrap();
+    assert_eq!((regions.len(), regions[0].holes.len()), (1, 0));
+    // The three lines, a square end, the two long lines' offsets, a square end.
+    assert_eq!(regions[0].outer.segs.len(), 7);
+    assert_eq!(regions[0].outer.segs.iter().filter(|s| s.length() < 1.0).count(), 3);
+    // The offsets y = d and the last line's meet at x where (x - p2.x) sin 2a - (d - p2.y) cos 2a = -d.
+    let x = Vec2::new(p2.x + ((d - p2.y) * (2.0 * turn).cos() - d) / (2.0 * turn).sin(), d);
+    let outline = [p0, p1, p2, p3, p3 + Vec2::from_angle(2.0 * turn).perp() * d, x, p0 + Vec2::new(0.0, d)];
+    close(regions[0].area(), solidcore_record::Loop2::polygon(&outline).signed_area());
+    // On the other side the corners are mitred: the short line's offset stays, 0.01 mm
+    // + 2 × 0.5 mm × tan 1° long.
+    let regions = thin_wall_regions(&curves, 0.0, d).unwrap();
+    assert_eq!(regions[0].outer.segs.len(), 8);
+    close(regions[0].area(), 20.01 * d + 2.0 * d * d * (turn / 2.0).tan());
+}
+
+#[test]
+fn a_fillet_smaller_than_the_wall_leaves_a_sharp_corner_inside() {
+    // A 40 × 20 rectangle with corners rounded at 0.5 mm, drawn counter-clockwise from the
+    // bottom side.
+    let (w, h, r) = (40.0, 20.0, 0.5);
+    let corners = [(Vec2::new(w - r, r), -PI / 2.0), (Vec2::new(w - r, h - r), 0.0), (Vec2::new(r, h - r), PI / 2.0), (Vec2::new(r, r), PI)];
+    let mut curves: Vec<Vec<Seg2>> = Vec::new();
+    for (k, (center, start)) in corners.iter().enumerate() {
+        let (before, _) = corners[(k + 3) % 4];
+        // The side before the corner starts where the corner before it ended.
+        let from = before + Vec2::from_angle(*start) * r;
+        let arc = Seg2::Arc { center: *center, radius: r, start: *start, sweep: PI / 2.0 };
+        curves.push(vec![Seg2::Line { a: from, b: arc.start() }]);
+        curves.push(vec![arc]);
+    }
+    let rounded = w * h - (4.0 - PI) * r * r;
+    let around = 2.0 * (w + h) - 8.0 * r + 2.0 * PI * r;
+    // 2 mm inside: the arcs' offsets are gone, and the opening is a plain 36 × 16 rectangle,
+    // inside the outline everywhere.
+    let regions = thin_wall_regions(&curves, 2.0, 0.0).unwrap();
+    assert_eq!((regions.len(), regions[0].holes.len()), (1, 1));
+    assert_eq!((regions[0].outer.segs.len(), regions[0].holes[0].segs.len()), (8, 4));
+    close(regions[0].area(), rounded - 36.0 * 16.0);
+    stays_within(&regions, |p| p.x >= -1e-9 && p.y >= -1e-9 && p.x <= w + 1e-9 && p.y <= h + 1e-9);
+    // 0.25 mm inside the arcs still have offsets; outside they always do.
+    close(area(&curves, 0.25, 0.0), around * 0.25 - PI * 0.25 * 0.25);
+    close(area(&curves, 0.0, 2.0), around * 2.0 + PI * 4.0);
+    close(area(&curves, 2.0, 2.0), around * 2.0 + PI * 4.0 + rounded - 36.0 * 16.0);
+}
+
+#[test]
+fn a_step_shorter_than_the_wall_keeps_its_mitre() {
+    // A 0.3 mm step up between two 10 mm lines: on the left the upper line's wall starts at
+    // the mitre of the step's far corner, 1 mm back from the step, and the lower line's
+    // offset ends on the step's offset run on to that mitre; the right side mirrors it.
+    let step = vec![line([-10.0, 0.0], [0.0, 0.0]), line([0.0, 0.0], [0.0, 0.3]), line([0.0, 0.3], [10.0, 0.3])];
+    for (inside, outside) in [(1.0, 0.0), (0.0, 1.0), (0.5, 0.5)] {
+        let regions = thin_wall_regions(&step, inside, outside).unwrap();
+        assert_eq!((regions.len(), regions[0].holes.len()), (1, 0));
+        close(regions[0].area(), 20.3);
+        // Three lines a side and two square ends.
+        assert_eq!(regions[0].outer.segs.len(), 8, "{inside} + {outside}");
+    }
+    let left = thin_wall_regions(&step, 1.0, 0.0).unwrap();
+    assert!(left[0].contains(Vec2::new(-0.5, 1.2)) && !left[0].contains(Vec2::new(-1.5, 1.2)) && !left[0].contains(Vec2::new(0.5, 0.2)));
+}
+
+#[test]
 fn a_straight_wall_takes_its_side_from_the_drawn_direction() {
     let up = thin_wall_regions(&[line([0.0, 0.0], [10.0, 0.0])], 2.0, 0.0).unwrap();
     assert!(up[0].contains(Vec2::new(5.0, 1.0)));
