@@ -948,12 +948,28 @@ impl HeadAndTail {
         }
         let mut omitted = self.omitted;
         let mut head = self.head;
-        if let Err(e) = std::str::from_utf8(&head)
-            && e.error_len().is_none()
-        {
-            omitted += (head.len() - e.valid_up_to()) as u64;
-            head.truncate(e.valid_up_to());
+        // Cut on the raw bytes: the last character boundary is at most 3 bytes back, whatever
+        // invalid bytes the head holds before it (`from_utf8` would stop at the first of them).
+        let mut start = head.len();
+        for back in 1..=3.min(head.len()) {
+            let at = head.len() - back;
+            let byte = head[at];
+            if byte & 0xC0 == 0x80 {
+                continue;
+            }
+            let wanted = match byte {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF7 => 4,
+                _ => 1,
+            };
+            if back < wanted {
+                start = at;
+            }
+            break;
         }
+        omitted += (head.len() - start) as u64;
+        head.truncate(start);
         // A character is at most 4 bytes, so at most 3 continuation bytes start a cut tail.
         let lead = tail.iter().take(3).take_while(|b| **b & 0xC0 == 0x80).count();
         omitted += lead as u64;
@@ -981,19 +997,20 @@ fn drain_child(child: &mut OwnProcessChild, mut on_measuring: impl FnMut(&str)) 
     let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
     let mut kept = HeadAndTail::default();
     let mut bytes = Vec::new();
-    // The end of the line so far with its trailing white space left out, and so never longer than
-    // the marker it is compared with: a line ends with the marker, and then only white space
-    // (any amount), exactly when this ends with it. White space between two reads is kept as one
-    // space, so the marker is not found across a gap.
+    // The last bytes of the line so far, its trailing white space left out, never more than the
+    // marker's length: a line ends with the marker, and then only white space (any amount),
+    // exactly when this ends with it. `gap` holds the white space since, also at most that
+    // long (only the last bytes of a run can be in the window), and is put before the next
+    // content, so the window is what a scan of the whole line would see.
     let mut line_end: Vec<u8> = Vec::new();
-    let mut gap = false;
-    let mut check = |line_end: &mut Vec<u8>, gap: &mut bool| {
+    let mut gap: Vec<u8> = Vec::new();
+    let mut check = |line_end: &mut Vec<u8>, gap: &mut Vec<u8>| {
         // libtest's "test <name> ... " can open the line.
         if line_end.ends_with(MEASURING.as_bytes()) {
             on_measuring(&String::from_utf8_lossy(line_end));
         }
         line_end.clear();
-        *gap = false;
+        gap.clear();
     };
     let mut line_open = false;
     loop {
@@ -1003,17 +1020,18 @@ fn drain_child(child: &mut OwnProcessChild, mut on_measuring: impl FnMut(&str)) 
         }
         kept.push(&bytes);
         let core = bytes.trim_ascii_end();
-        if !core.is_empty() {
-            if gap {
-                line_end.push(b' ');
-            }
+        if core.is_empty() {
+            gap.extend_from_slice(&bytes);
+        } else {
+            line_end.append(&mut gap);
             line_end.extend_from_slice(core);
-            if line_end.len() > MEASURING.len() {
-                line_end.drain(..line_end.len() - MEASURING.len());
-            }
-            gap = false;
+            gap.extend_from_slice(&bytes[core.len()..]);
         }
-        gap |= core.len() < bytes.len();
+        for buffer in [&mut line_end, &mut gap] {
+            if buffer.len() > MEASURING.len() {
+                buffer.drain(..buffer.len() - MEASURING.len());
+            }
+        }
         line_open = !bytes.ends_with(b"\n");
         if !line_open {
             check(&mut line_end, &mut gap);
@@ -1264,6 +1282,49 @@ fn own_process_helper_sees_a_measuring_line_followed_by_long_white_space() {
     // White space inside the marker does not make one.
     let (_, calls) = drain_script(&format!("printf 'own process:  measuring\\n'; printf '{MEASURING}x\\n'"));
     assert_eq!(calls, 0);
+}
+
+/// White space that ends within 3 bytes of a read boundary is kept exactly: a run of it was
+/// collapsed to one space, so `own process:<tab>measuring` was seen as the marker. What is seen is
+/// what a scan of the whole line sees, at every offset from -3 to +3 around the boundary.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_keeps_white_space_exact_at_a_read_boundary() {
+    for offset in -3i64..=3 {
+        for (ws, ws_len) in [("\\t", 1usize), ("   ", 3), ("\\r", 1), (" \\t ", 3)] {
+            // The white space ends `offset` bytes from the boundary.
+            let marker_text = "own process:";
+            for (between, label) in [(true, "white space inside the marker"), (false, "white space after the marker")] {
+                let (head, tail) = if between { (marker_text, "measuring") } else { (MEASURING, "") };
+                let padding = (READ_CHUNK as i64 + offset) as usize - head.len() - ws_len;
+                let script = format!("head -c {padding} /dev/zero | tr '\\0' a; printf '{head}{ws}'; printf '{tail}\\n'");
+                let (_, calls) = drain_script(&script);
+                let expected = if between { 0 } else { 1 };
+                assert_eq!(calls, expected, "{label} {ws:?} ending {offset} bytes from the read boundary");
+            }
+        }
+    }
+}
+
+/// A character cut by the head's end is dropped whole, wherever it falls from -3 to +3 bytes around
+/// the cut and whatever invalid bytes came first: the cut was found by the first decoding error, so an
+/// early invalid byte left the half character as an extra replacement.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_cuts_the_head_on_a_character_after_an_invalid_byte() {
+    for (character, bytes) in [("\\303\\251", 2usize), ("\\342\\202\\254", 3), ("\\360\\237\\230\\200", 4)] {
+        for offset in -3i64..=3 {
+            // The character starts `offset` bytes from the head's end, after one invalid byte.
+            let padding = (HEAD_KEPT as i64 + offset) as usize - 1;
+            let script = format!(
+                "printf '\\377'; head -c {padding} /dev/zero | tr '\\0' a; printf '{character}'; head -c {} /dev/zero | tr '\\0' b; echo",
+                TAIL_KEPT + 100
+            );
+            let (text, _) = drain_script(&script);
+            assert!(text.contains("bytes omitted"), "{bytes}-byte character at {offset}: nothing omitted");
+            assert_eq!(text.matches('\u{fffd}').count(), 1, "{bytes}-byte character at {offset}: the cut made extra replacements");
+        }
+    }
 }
 
 /// Press/pull on the sensor enclosure's lid top: joining the pulled face's prism imprints the
