@@ -12,6 +12,8 @@
 //! | `piece_deviation` (private)        | (solidcore's: certified piece deviation) |
 //! | `singular_point` (private)         | (solidcore's: the split at the singular point) |
 //! | `move_end` (private)               | (solidcore's: the pieces end there) |
+//! | `uv_hull_inside` (private)         | (solidcore's: moved UV curves in their domains) |
+//! | `moved_piece_deviation` (private)  | (solidcore's: a moved piece's gap to both surfaces) |
 //!
 //! Deviations: the curve arrays are `Vec`s whose UV curves are never `NULL` (the fork's
 //! `NULL` skip is the arrays' length check). A failed evaluation in `sm_SingularSine`
@@ -28,7 +30,10 @@
 //! both pieces are moved to end there, by the move's blend along each piece (linear on a
 //! non-rational piece, a convex blend of the same shares on a rational one), and
 //! a minimum where no singular point solves within the tracer's node reach is not split;
-//! the fork split at the minimum and left the pieces where the curve passes.
+//! the fork split at the minimum and left the pieces where the curve passes. A moved piece's
+//! deviation is also at least the proved gap between its 3D curve and each surface's image
+//! of its UV curve (`moved_piece_deviation`), and its UV curves are proved inside their
+//! domains; a curve whose moved pieces cannot be is left unsplit.
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
@@ -41,6 +46,7 @@ use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::piece_moves_at_most;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
+use crate::query::curve_surface_gap::curve_uv_gap_bound;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
@@ -105,7 +111,8 @@ fn singular_sine(
 /// certificate gets `moved` added to it, rounded up.
 ///
 /// The deviation is the 3D curve's only: the UV curves' move under the same cleanup is
-/// not recorded (as for the joins of `join_through_tangent_points`, #17210).
+/// not recorded (as for the joins of `join_through_tangent_points`, #17210). A piece moved
+/// onto a singular point has the gap to both surfaces added ([`moved_piece_deviation`]).
 fn piece_deviation(parent: &Curve, piece: &Curve, deviation: f64, moved: f64) -> Option<f64> {
     let (CurveKind::BSpline(whole), CurveKind::BSpline(part)) = (parent.kind(), piece.kind())
     else {
@@ -281,6 +288,93 @@ fn move_end(c: &mut Curve, start: bool, x: f64, y: f64, z: Option<f64>) -> Optio
     Some(worst)
 }
 
+/// Not the fork's (#19957): whether every point of the UV curve `uv` lies in `domain`,
+/// proved by the hull of its control points (every point of a B-spline with positive
+/// weights is a convex combination of them, and the domain is a box), each coordinate's
+/// quotient by its weight enclosed outward (a non-rational control point is exact).
+/// [`move_end`] moves a UV curve's points by up to its move: one where the curve runs along
+/// a side of the domain, with the move pointing out, may leave it although both of its ends
+/// are inside. False for a curve that is not a B-spline with a NURB form or has a control
+/// point that is not finite or a weight that is not positive.
+fn uv_hull_inside(uv: &Curve, domain: Extent2d) -> bool {
+    let CurveKind::BSpline(b) = uv.kind() else {
+        return false;
+    };
+    let Some(nurb) = b.nurb.as_ref() else {
+        return false;
+    };
+    let (lo, hi) = (domain.min(), domain.max());
+    nurb.cpts().iter().all(|cp| {
+        // a non-rational point is exact; a rational one's quotient within an ulp
+        let (u, v) = if cp.w == NOW {
+            (Ivl::from(cp.x), Ivl::from(cp.y))
+        } else {
+            let w = Ivl::from(cp.w);
+            (Ivl::from(cp.x).div_ulp(w), Ivl::from(cp.y).div_ulp(w))
+        };
+        (cp.w == NOW || (cp.w.is_finite() && cp.w > 0.0))
+            && lo.x <= u.lo
+            && u.hi <= hi.x
+            && lo.y <= v.lo
+            && v.hi <= hi.y
+    })
+}
+
+/// Not the fork's (#19957): the deviation of a piece the split moved ([`move_end`]), with
+/// `uvs` its UV curves on `surfaces`: [`piece_deviation`]'s (the parent's `deviation` grown
+/// by the 3D move `moved`), and at least the proved bound on `|C(t) - S(W(t))|` over the
+/// piece for each surface ([`curve_uv_gap_bound`], to the caller's scale `floor`). The UV
+/// curves move by their own blends, and on a surface that is not affine their image is not
+/// the 3D curve's move: on `S(u, v) = (u, (1 + 24 u^2 (1 - u^2)) v, 0)` the line `(t, 0)`
+/// with its start moved by `d` in v is `5.5 d / 2` from the axis at `t = 1/2`, where the 3D
+/// curve moved by `d / 2`. The gap bounds the distance of the 3D curve from both surfaces,
+/// so the deviation holds for both (`docs/ssi.md` section 8, item 4).
+///
+/// `None` (the caller puts the parents back) when `piece_deviation` has none, a UV curve
+/// is not proved inside its domain in `domains` ([`uv_hull_inside`]) or a gap is not
+/// enclosed.
+///
+/// # Errors
+///
+/// Those of [`curve_uv_gap_bound`].
+#[allow(clippy::too_many_arguments)] // the piece's three curves, its parent and surfaces
+fn moved_piece_deviation(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    domains: [Extent2d; 2],
+    floor: f64,
+    parent: &Curve,
+    piece: &Curve,
+    uvs: [&Curve; 2],
+    deviation: f64,
+    moved: f64,
+) -> Result<Option<f64>> {
+    let Some(mut worst) = piece_deviation(parent, piece, deviation, moved) else {
+        return Ok(None);
+    };
+    let Some(c) = piece.b_spline_base() else {
+        return Ok(None);
+    };
+    let ivl = piece.natural_interval();
+    for ((surface, domain), uv) in surfaces.into_iter().zip(domains).zip(uvs) {
+        let Some(w) = uv.b_spline_base() else {
+            return Ok(None);
+        };
+        if !uv_hull_inside(uv, domain) {
+            return Ok(None);
+        }
+        let range = [ivl.min(), ivl.max()];
+        let Some(gap) = curve_uv_gap_bound(k, c, w, surface, range, floor)? else {
+            return Ok(None);
+        };
+        if !gap.is_finite() {
+            return Ok(None);
+        }
+        worst = worst.max(gap);
+    }
+    Ok(Some(worst))
+}
+
 fn at(v: &[f64], i: usize) -> Result<f64> {
     v.get(i)
         .copied()
@@ -302,8 +396,11 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
 /// than the tolerance, and the boolean found no vertex where they meet. The leading part
 /// stays in place; each tail is appended to the arrays with the curve's type. Every
 /// piece's deviation is `piece_deviation`'s: the parent's, grown by the certified move of
-/// its ends onto the singular point and of any end-span cleanup (3D only; the UV curves'
-/// move is not recorded).
+/// its ends onto the singular point and of any end-span cleanup, and at least the proved
+/// gap between the piece's 3D curve and each surface's image of its UV curve
+/// ([`moved_piece_deviation`]); a curve with a piece whose gap is not enclosed or whose UV
+/// curve is not proved inside its domain is left as it was, as is one whose first move
+/// failed.
 ///
 /// # Errors
 ///
@@ -496,23 +593,55 @@ pub(crate) fn split_curves_at_singular_points(
             lead_moved = (Ivl::from(lead_moved) + Ivl::from(lead_move)).hi;
             tails.push((tail_3, tail_uv1, tail_uv2, tail_moved));
         }
-        if tails.is_empty() {
-            continue;
-        }
         let deviation = deviations
             .get(ii)
             .copied()
             .ok_or_else(|| SolidError::invalid_input(OP, "deviations shorter than curves"))?;
         // each piece's deviation, certified against its parent (solidcore's, not the
-        // fork's copy): `None` undoes this curve's splits
-        let lead_dev = curves_3d
-            .get(ii)
-            .and_then(|lead| piece_deviation(&parent_3, lead, deviation, lead_moved));
-        let tail_devs: Option<Vec<f64>> = tails
-            .iter()
-            .map(|(tail_3, _, _, moved)| piece_deviation(&parent_3, tail_3, deviation, *moved))
-            .collect();
-        let (true, Some(lead_dev), Some(tail_devs)) = (ended, lead_dev, tail_devs) else {
+        // fork's copy) and against both surfaces: `None` undoes this curve's splits
+        let surfaces = [srf1, srf2];
+        let floor = 0.01 * tol_3d;
+        let lead_dev = match (curves_3d.get(ii), uv1_curves.get(ii), uv2_curves.get(ii)) {
+            (Some(lead), Some(lead_uv1), Some(lead_uv2)) if ended && !tails.is_empty() => {
+                moved_piece_deviation(
+                    k,
+                    surfaces,
+                    uv_domains,
+                    floor,
+                    &parent_3,
+                    lead,
+                    [lead_uv1, lead_uv2],
+                    deviation,
+                    lead_moved,
+                )?
+            }
+            _ => None,
+        };
+        let mut tail_devs = Some(Vec::new());
+        for (tail_3, tail_uv1, tail_uv2, moved) in &tails {
+            let Some(devs) = tail_devs.as_mut() else {
+                break;
+            };
+            match moved_piece_deviation(
+                k,
+                surfaces,
+                uv_domains,
+                floor,
+                &parent_3,
+                tail_3,
+                [tail_uv1, tail_uv2],
+                deviation,
+                *moved,
+            )? {
+                Some(dev) => devs.push(dev),
+                None => tail_devs = None,
+            }
+        }
+        // a curve none of whose cuts held, or whose first move failed after its cut (no
+        // tail then), is put back too: its working copies may be cut and moved
+        let (true, false, Some(lead_dev), Some(tail_devs)) =
+            (ended, tails.is_empty(), lead_dev, tail_devs)
+        else {
             if let (Some(c3), Some(uv1), Some(uv2)) = (
                 curves_3d.get_mut(ii),
                 uv1_curves.get_mut(ii),
@@ -979,5 +1108,208 @@ mod tests {
             deviations.iter().all(|d| (low..=high).contains(d)),
             "{deviations:?}"
         );
+    }
+
+    /// A B-spline of dimension `dim` (2: a UV curve) and degree `p` through the
+    /// non-rational control points `pts` (weights `ws` when given).
+    fn spline(dim: u64, p: usize, pts: &[(f64, f64, f64)], ws: &[f64], u: Vec<f64>) -> Curve {
+        let pw = pts
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y, z))| {
+                let w = ws.get(i).copied().unwrap_or(NOW);
+                let z = if dim == 2 { NOZ } else { z };
+                if w == NOW {
+                    CPoint::new(x, y, z, NOW)
+                } else {
+                    let wz = if z == NOZ { NOZ } else { w * z };
+                    CPoint::new(w * x, w * y, wz, w)
+                }
+            })
+            .collect();
+        Curve::from(BSplineCurve::from_gw_nurb(
+            dim,
+            &Nurb::new(pw, p, u).unwrap(),
+        ))
+    }
+
+    /// The patch over `[0, 1] x [-1, 1]` with `x = u`, `y = g(u) v`, `z = 0`, where `gs` are
+    /// the Bernstein coefficients of `g` (degree `gs.len() - 1` in `u`).
+    fn fan(gs: &[f64]) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+        let p = gs.len() - 1;
+        let net = gs
+            .iter()
+            .enumerate()
+            .map(|(i, &g)| {
+                let x = i as f64 / p as f64;
+                vec![CPoint::new(x, -g, 0.0, NOW), CPoint::new(x, g, 0.0, NOW)]
+            })
+            .collect();
+        let mut u = vec![0.0; p + 1];
+        u.extend(vec![1.0; p + 1]);
+        let net = Patch::new(net, p, 1, u, vec![-1.0, -1.0, 1.0, 1.0]).unwrap();
+        Surface::from(BSplineSurface::from_gw_nurb(&net))
+    }
+
+    /// The largest distance, at 2001 parameters of the 3D curve `c3` over `[0, 1]`, between
+    /// it and `srf`'s image of its UV curve `uv`.
+    fn image_gap(k: &Kernel, srf: &Surface, c3: &Curve, uv: &Curve) -> f64 {
+        (0..=2000)
+            .map(|j| {
+                let t = f64::from(j) / 2000.0;
+                let q = uv.evaluate_point(k, t).unwrap();
+                let on = srf.evaluate_point(k, Point2::new(q.x, q.y)).unwrap();
+                on.distance(c3.evaluate_point(k, t).unwrap())
+            })
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// A moved piece's deviation covers its UV curves' image, not only its 3D move. On
+    /// `S(u, v) = (u, (1 + 24 u^2 (1 - u^2)) v, 0)` (`g` has the Bernstein coefficients 1, 1,
+    /// 5, 13, 1 and `g(1/2) = 5.5`) and on the plane `(u, v, 0)`, the line `C(t) = (t, 0, 0)`
+    /// with UV curves `(t, 0)` has its start moved by `d` along y, and in v, as a split onto
+    /// a singular point there would move it. The 3D curve is then `d (1 - t)` from the axis,
+    /// and the first surface's image of the UV curve `g(t) d (1 - t)`: 2.25 d from the curve at
+    /// `t = 1/2`, where the move is d/2. The deviation was the 3D move, d.
+    #[test]
+    fn a_moved_piece_s_deviation_covers_its_uv_curves_image() {
+        let k = Kernel::default();
+        let (bent, flat) = (fan(&[1.0, 1.0, 5.0, 13.0, 1.0]), fan(&[1.0, 1.0]));
+        let mid = bent.evaluate_point(&k, Point2::new(0.5, 1.0)).unwrap();
+        assert!((mid.y - 5.5).abs() < 1e-12, "{mid:?}");
+        let line = |dim| {
+            spline(
+                dim,
+                1,
+                &[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+                &[],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+        };
+        let parent = line(3);
+        let (mut c3, mut uv1, mut uv2) = (line(3), line(2), line(2));
+        let d = 1e-5;
+        let moved = move_end(&mut c3, true, 0.0, d, Some(0.0)).unwrap();
+        for uv in [&mut uv1, &mut uv2] {
+            move_end(uv, true, 0.0, d, None).unwrap();
+        }
+        let gap = image_gap(&k, &bent, &c3, &uv1);
+        assert!(gap >= 2.25 * d * (1.0 - 1e-9), "{gap}");
+        // the plane's image is the 3D curve
+        assert!(image_gap(&k, &flat, &c3, &uv2) < 1e-15);
+        let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
+        let dev = moved_piece_deviation(
+            &k,
+            [&bent, &flat],
+            [dom; 2],
+            1e-8,
+            &parent,
+            &c3,
+            [&uv1, &uv2],
+            0.0,
+            moved,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            dev >= gap && dev <= 1.1 * gap,
+            "{dev} against the gap {gap}"
+        );
+    }
+
+    /// A moved UV curve has to stay in its domain. The parabola with the control points `(0,
+    /// 0.999)`, `(0.5, 1)` and `(1, 1)` lies in `[0, 1] x [-1, 1]`, and its start moved
+    /// onto `(0, 1)`, a point of the domain, moves its middle control point by 0.0005 in v: the
+    /// curve is then `v = 1 + 0.001 t (1 - t)`, out of the domain between its ends. The 3D
+    /// curve is the same on the plane `(u, v, 0)`, so its gap is nought; the piece is refused
+    /// for the domain alone.
+    #[test]
+    fn a_moved_uv_curve_that_leaves_its_domain_is_refused() {
+        let k = Kernel::default();
+        let flat = fan(&[1.0, 1.0]);
+        let pts = [(0.0, 0.999, 0.0), (0.5, 1.0, 0.0), (1.0, 1.0, 0.0)];
+        let quad = |dim| spline(dim, 2, &pts, &[], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
+        let parent = quad(3);
+        let (mut c3, mut uv) = (quad(3), quad(2));
+        assert!(uv_hull_inside(&uv, dom));
+        let moved = move_end(&mut c3, true, 0.0, 1.0, Some(0.0)).unwrap();
+        move_end(&mut uv, true, 0.0, 1.0, None).unwrap();
+        let mid = uv.evaluate_point(&k, 0.5).unwrap();
+        assert!(mid.y > 1.0 + 2e-4, "{mid:?}");
+        assert!(!uv_hull_inside(&uv, dom));
+        let dev = moved_piece_deviation(
+            &k,
+            [&flat, &flat],
+            [dom; 2],
+            1e-8,
+            &parent,
+            &c3,
+            [&uv, &uv],
+            0.0,
+            moved,
+        )
+        .unwrap();
+        assert_eq!(dev, None);
+    }
+
+    /// A curve whose first move fails after its cut is put back. The crossing of
+    /// `a_refused_singular_split_restores_the_parents_exactly` (the plane and the trough, split
+    /// at t = 1.25) with a 3D curve of a negative weight, on the lead's side: the cut holds,
+    /// the move of the lead's end cannot be bounded ([`move_end`] is `None`) and no tail is
+    /// made. The three parents come back unchanged, with the parent's deviation.
+    #[test]
+    fn a_curve_whose_first_move_fails_is_put_back() {
+        let k = Kernel::default();
+        let plane = patch(&[0.0, 0.0]);
+        let trough = patch(&[1.0, -1.0, 1.0]);
+        let along = |t: f64| {
+            let x = 0.2 + 0.6 * t / 2.5;
+            (x, x, 0.0)
+        };
+        let greville = [0.0, 1.0 / 3.0, 7.0 / 6.0, 2.0, 2.5].map(along);
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 2.5, 2.5, 2.5];
+        let c3 = spline(3, 3, &greville, &[1.0, -0.1, 1.0, 1.0, 1.0], u);
+        let uv1 = uv_line((0.2, 0.2), (0.8, 0.8));
+        let uv2 = uv_line((0.0, 0.5), (1.0, 0.5));
+        // the cut alone holds
+        let mut lead = c3.clone_for_evaluation().unwrap();
+        lead.create_by_split_curve(&k, 1.25).unwrap();
+        assert_eq!(move_end(&mut lead, false, 0.5, 0.5, Some(0.0)), None);
+
+        let mut curves_3d = vec![c3.clone_for_evaluation().unwrap()];
+        let mut uv1_curves = vec![uv1.clone_for_evaluation().unwrap()];
+        let mut uv2_curves = vec![uv2.clone_for_evaluation().unwrap()];
+        let mut curve_types = vec![TsectCurveType::Crossing];
+        let mut deviations = vec![0.25];
+        split_curves_at_singular_points(
+            &k,
+            &plane,
+            &trough,
+            1e-12,
+            [Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0); 2],
+            1.0,
+            &mut curves_3d,
+            &mut uv1_curves,
+            &mut uv2_curves,
+            &mut curve_types,
+            &mut deviations,
+        )
+        .unwrap();
+        assert_eq!(deviations, vec![0.25]);
+        for (got, want) in [(&curves_3d, &c3), (&uv1_curves, &uv1), (&uv2_curves, &uv2)] {
+            assert_eq!(got.len(), 1);
+            assert_eq!(knots_of(&got[0]), knots_of(want));
+            let (CurveKind::BSpline(g), CurveKind::BSpline(w)) = (got[0].kind(), want.kind())
+            else {
+                panic!("not a B-spline")
+            };
+            assert_eq!(
+                g.nurb.as_ref().unwrap().cpts(),
+                w.nurb.as_ref().unwrap().cpts()
+            );
+        }
     }
 }
