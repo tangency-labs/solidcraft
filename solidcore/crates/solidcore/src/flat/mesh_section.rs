@@ -139,7 +139,7 @@ impl MeshSection {
         let largest = (0..3)
             .filter_map(|i| Some(bounds.get(i + 3)? - bounds.get(i)?))
             .fold(0.0_f64, f64::max);
-        let mesh_gap = mesh_gap.unwrap_or(MIN_AUTO_GAP.max(AUTO_GAP_SHARE * largest));
+        let mesh_gap = mesh_gap.unwrap_or_else(|| MIN_AUTO_GAP.max(AUTO_GAP_SHARE * largest));
         Ok(MeshSection {
             points,
             triangles: kept,
