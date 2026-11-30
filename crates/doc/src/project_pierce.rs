@@ -54,9 +54,10 @@ fn in_author_frame(doc: &Document, ss: &SolvedSketch, (component, frame): (u64, 
 }
 
 /// Read every Pierce constraint's curve again from `st` (the model before the sketch, each sketch
-/// in its own component's coordinates) for the sketch's plane `plane` in `author`'s frame. A
-/// curve that is gone keeps its last place, with a warning naming it, as a lost link does; so does
-/// a curve that no longer crosses the plane.
+/// in its own component's coordinates) for the sketch's plane `plane` in `author`'s frame. When
+/// the curve is gone or no longer crosses the plane, the constraint keeps the curve it was made
+/// with, as a lost link keeps its stored geometry, so the point goes back to that crossing; a
+/// warning names the curve.
 pub(crate) fn refresh_pierces(doc: &Document, st: &ModelState, author: (u64, &Mat), plane: &Plane, sk: &mut Sketch) -> Vec<String> {
     let mut warn = Vec::new();
     for c in &mut sk.constraints {
@@ -68,8 +69,8 @@ pub(crate) fn refresh_pierces(doc: &Document, st: &ModelState, author: (u64, &Ma
                 *world = found;
             }
             Ok(_) => warn
-                .push(format!("pierce {id}: curve `{curve}` of sketch {sketch} no longer crosses this sketch's plane; its point stays where it was")),
-            Err(e) => warn.push(format!("pierce {id}: {e}; its point stays where it was")),
+                .push(format!("pierce {id}: curve `{curve}` of sketch {sketch} no longer crosses this sketch's plane; its point goes back to where the pierce was made")),
+            Err(e) => warn.push(format!("pierce {id}: {e}; its point goes back to where the pierce was made")),
         }
     }
     warn
