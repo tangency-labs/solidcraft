@@ -1999,6 +1999,54 @@ impl Body {
         })?
     }
 
+    /// The principal curvatures of trimmed record face `face` at `p`, or `None` off that face
+    /// (the band of [`Body::face_normal_at_point`]) and where the kernel has none there (a
+    /// pole, an apex, a degenerate point): the kernel's
+    /// [`solidcore::query::continuity::principal_curvatures_on_use`] on the face's outer use,
+    /// signed convex positive against its outward normal, the material-side sense of
+    /// [`Body::face_normal_at_point`]
+    /// (`k1 >= k2`, 1/mm). A solid cylinder's side of radius `r` reads `(1/r, 0)`, a bore's
+    /// `(0, -1/r)`, the inner side of a torus one of each sign.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an invalid face index or non-finite point;
+    /// [`Error::Unsupported`] for a face with material on both sides; the kernel's error.
+    pub fn face_principal_curvatures_at(
+        &self,
+        order: &Order,
+        face: usize,
+        p: [f64; 3],
+    ) -> Result<Option<crate::continuity::Principal>> {
+        let (f, p) = (order::face(order, face)?, point(p)?);
+        with_body("face_principal_curvatures_at", self, |k, b| {
+            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            let within = match face_point_tol(k, b, f, tol) {
+                Ok(within) => within,
+                Err(e) => return Ok(Err(e)),
+            };
+            if q::face_parameters_at_point(k, b, f, p, within)?.is_none() {
+                return Ok(Ok(None));
+            }
+            let outer = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            let Some(pr) =
+                solidcore::query::continuity::principal_curvatures_on_use(k, b, f, outer, p)?
+            else {
+                return Ok(Ok(None));
+            };
+            Ok(Ok(Some(crate::continuity::Principal {
+                k1: pr.k1,
+                k2: pr.k2,
+                gaussian: pr.gaussian,
+                mean: pr.mean,
+                d1: array(pr.d1),
+                d2: array(pr.d2),
+            })))
+        })?
+    }
+
     /// Classify all `points` and resolve boundary faces and outward normals in one
     /// rollback scope. A single mutable B-rep query classifies the whole batch without
     /// another body copy. Face boxes are built once and exclude distant faces before
@@ -3669,6 +3717,40 @@ pub(crate) mod tests {
                 .face_normal_at_point(&order, 0, [f64::NAN, 0., 0.])
                 .is_err());
         }
+    }
+
+    /// Principal curvatures are signed convex positive against the outward normal: a
+    /// cylinder of radius 5 reads (1/5, 0) on its side, a bore of radius 5 through a block
+    /// (0, -1/5), a torus R20 r5 (1/5, 1/25) on its outer side and the saddle (1/5, -1/15) on
+    /// its inner side; a plane (0, 0). Off every face, none.
+    #[test]
+    fn principal_curvatures_are_convex_positive_against_the_outward_normal() {
+        all_fixes();
+        let at = |b: &Body, p: [f64; 3]| -> Vec<[f64; 2]> {
+            let order = kernel_order(b);
+            (0..order.faces.len())
+                .filter_map(|f| b.face_principal_curvatures_at(&order, f, p).unwrap())
+                .map(|pr| [pr.k1, pr.k2])
+                .collect()
+        };
+        let near = |got: Vec<[f64; 2]>, want: [f64; 2]| {
+            assert_eq!(got.len(), 1, "{got:?} for {want:?}");
+            for (g, w) in got[0].into_iter().zip(want) {
+                assert!((g - w).abs() < 1e-12, "{got:?} for {want:?}");
+            }
+        };
+        let rod = || crate::make_cylinder([0.0, 0.0, -20.0], 5.0, 40.0).unwrap();
+        near(at(&rod(), [5.0, 0.0, 0.0]), [0.2, 0.0]);
+        let block = make_box([-10.0, -10.0, -10.0], [20.0, 20.0, 20.0]).unwrap();
+        let bored = crate::boolean::boolean(block, rod(), crate::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        near(at(&bored, [0.0, 5.0, 0.0]), [0.0, -0.2]);
+        near(at(&bored, [7.0, 7.0, 10.0]), [0.0, 0.0]);
+        let ring = crate::make_torus([0.0, 0.0, 0.0], 20.0, 5.0).unwrap();
+        near(at(&ring, [25.0, 0.0, 0.0]), [0.2, 1.0 / 25.0]);
+        near(at(&ring, [-15.0, 0.0, 0.0]), [0.2, -1.0 / 15.0]);
+        assert!(at(&ring, [26.0, 0.0, 0.0]).is_empty());
     }
 
     /// A merged inner cube leaves six material/material partitions. Put them first in

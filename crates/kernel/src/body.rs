@@ -2717,6 +2717,33 @@ impl Body {
         }
     }
 
+    /// The principal curvatures `[k1, k2]` (`k1 >= k2`, 1/mm) of face `face_index` at `point`, a
+    /// point of that face (within the body's modelling tolerance), signed by the face's outward
+    /// normal, the sense of [`Body::face_normal_at`]: positive where the surface bends away from
+    /// that normal, round the material. A solid cylinder's side of radius `r` reads `[1/r, 0]`, a
+    /// bore's `[0, -1/r]`, a plane `[0, 0]`, the inner side of a torus one of each sign. Exact,
+    /// from the face's own surface ([`solidcore_ops::Body::face_principal_curvatures_at`]), no
+    /// mesh. `None` for a point off the face, a mesh body, an index out of range, a point that is
+    /// not finite, and where the kernel has none (a pole, an apex).
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Invalid`] where the face has no side that faces out (material on both
+    /// sides); [`KernelError::Failed`] for the kernel's failure.
+    pub fn face_principal_curvatures_at(&self, face_index: usize, point: Vec3) -> Result<Option<[f64; 2]>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.face_principal_curvatures_at(order, face_index, [point.x, point.y, point.z]) {
+            Ok(found) => Ok(found.map(|p| [p.k1, p.k2])),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(solidcore_ops::Error::Unsupported(why)) => Err(KernelError::Invalid(format!("the face has no side that faces out: {why}"))),
+            Err(e) => Err(KernelError::Failed(format!("face curvature: {e}"))),
+        }
+    }
+
     /// Exact material classes, boundary face indices and outward normals for all points.
     /// The entire request, including optional face selection, uses one ops rollback scope
     /// and cached kernel face boxes; no per-point or per-face body snapshots, no mesh.

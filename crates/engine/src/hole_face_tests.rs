@@ -2601,9 +2601,12 @@ fn a_start_is_on_a_face_where_a_moved_components_body_is_placed() {
 /// cone's side and a sphere, each drilled square into the face by a Ø4 × 3 hole from a start `d`
 /// off the face:
 /// - 1e-7 off either way is within the model's tolerance, on the face: it starts there silently;
-/// - inside a curved face by 1e-4 or 1e-2 mm (within the 0.025 mm band a pick on its display
-///   facets lies in) it starts on the exact surface and its note says it moved `d`; inside the
-///   plate by as little it is in the material and refused;
+/// - inside a convex curved face by 1e-4 or 1e-2 mm (within the 0.025 mm band a pick on its
+///   display facets lies in) it starts on the exact surface and its note says it moved `d`;
+///   inside the plate by as little it is in the material and refused, and so it is beside a
+///   face that bends away from the material, whose facet chords lie in the air: a bore of R5 or
+///   R20 in a block, and the inner side of a torus (a saddle), while the torus's outer side,
+///   convex, takes the band;
 /// - inside by 0.5 or 3 mm it is in the material and refused, whatever the size or the face;
 /// - in the air by 1e-3 or 3 mm it is not taken by the band: it moves along the axis to the face
 ///   and its note says how far.
@@ -2612,9 +2615,11 @@ fn a_start_is_on_a_face_where_a_moved_components_body_is_placed() {
 #[test]
 fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
     let (c25, s25) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    // (kind, the commands that make the solid, a point on the face, the unit direction square
+    // into the material there, whether the face is convex towards the material there)
+    let mut cases: Vec<(String, Vec<Value>, Vec3, Vec3, bool)> = Vec::new();
     for size in [10.0_f64, 200.0, 1000.0, 5000.0] {
         let half = size / 2.0;
-        // (kind, the solid, a point on the face, the unit direction square into the material there)
         let kinds: [(&str, Value, Vec3, Vec3); 4] = [
             (
                 "plane",
@@ -2639,47 +2644,62 @@ fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
                 Vec3::new(-c25, 0.0, -s25),
             ),
         ];
-        for (kind, solid, face, dir) in &kinds {
-            let mut solid = solid.clone();
-            let cmd = solid.as_object_mut().and_then(|o| o.remove("cmd")).unwrap();
-            let curved = *kind != "plane";
-            for (off, expect) in [
-                (1e-7, "on"),
-                (-1e-7, "on"),
-                (1e-4, if curved { "moved" } else { "in" }),
-                (1e-2, if curved { "moved" } else { "in" }),
-                (0.5, "in"),
-                (3.0, "in"),
-                (-1e-3, "moved"),
-                (-3.0, "moved"),
-            ] {
-                let what = format!("{kind} {size} across, start {off} mm inside");
-                let mut s = Session::default();
-                run(&mut s, cmd.as_str().unwrap(), solid.clone());
-                let start = *face + *dir * off;
-                let hole =
-                    json!({"position": [start.x, start.y, start.z], "direction": [dir.x, dir.y, dir.z], "diameter": 4, "depth": 3, "name": "H"});
-                match s.execute("solid.hole", &hole) {
-                    Err(e) => {
-                        assert_eq!(expect, "in", "{what}: refused: {e}");
-                        assert!(e.to_string().contains("is not on a face of a body"), "{what}: {e}");
+        for (kind, solid, face, dir) in kinds {
+            cases.push((format!("{kind} {size} across"), vec![solid], face, dir, kind != "plane"));
+        }
+    }
+    // A bore in a block 100 x 100 x 40: the block with a cylinder 60 tall cut from it.
+    for r in [5.0_f64, 20.0] {
+        let block = json!({"cmd": "solid.box", "length": 100, "width": 100, "height": 40, "corner": [-50, -50, 0], "body_name": "Block"});
+        let tool = json!({"cmd": "solid.cylinder", "radius": r, "height": 60, "base": [0, 0, -10], "body_name": "Tool"});
+        let cut = json!({"cmd": "solid.combine", "target": "Block", "tools": ["Tool"], "operation": "cut"});
+        cases.push((format!("bore R{r}"), vec![block, tool, cut], Vec3::new(r, 0.0, 20.0), Vec3::new(1.0, 0.0, 0.0), false));
+    }
+    // A torus R20 r5 about z: its inner side bends away from the material round the ring (a
+    // saddle), its outer side round the material both ways.
+    let torus = json!({"cmd": "solid.torus", "major": 20, "minor": 5});
+    cases.push(("torus inner side".into(), vec![torus.clone()], Vec3::new(15.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), false));
+    cases.push(("torus outer side".into(), vec![torus], Vec3::new(25.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), true));
+    for (kind, solids, face, dir, convex) in &cases {
+        for (off, expect) in [
+            (1e-7, "on"),
+            (-1e-7, "on"),
+            (1e-4, if *convex { "moved" } else { "in" }),
+            (1e-2, if *convex { "moved" } else { "in" }),
+            (0.5, "in"),
+            (3.0, "in"),
+            (-1e-3, "moved"),
+            (-3.0, "moved"),
+        ] {
+            let what = format!("{kind}, start {off} mm inside");
+            let mut s = Session::default();
+            for solid in solids {
+                let mut solid = solid.clone();
+                let cmd = solid.as_object_mut().and_then(|o| o.remove("cmd")).unwrap();
+                run(&mut s, cmd.as_str().unwrap(), solid);
+            }
+            let start = *face + *dir * off;
+            let hole = json!({"position": [start.x, start.y, start.z], "direction": [dir.x, dir.y, dir.z], "diameter": 4, "depth": 3, "name": "H"});
+            match s.execute("solid.hole", &hole) {
+                Err(e) => {
+                    assert_eq!(expect, "in", "{what}: refused: {e}");
+                    assert!(e.to_string().contains("is not on a face of a body"), "{what}: {e}");
+                }
+                Ok(reply) => {
+                    assert_ne!(expect, "in", "{what}: accepted ({reply}), so a start in the material was taken onto the face");
+                    assert_eq!(said(&s, "H"), "", "{what}");
+                    let note = reply["note"].as_str().unwrap_or_default();
+                    if expect == "on" {
+                        assert!(note.is_empty(), "{what}: {reply}");
+                    } else {
+                        assert!(note.contains(&format!("Start moved {} mm", off.abs())), "{what}: {reply}");
                     }
-                    Ok(reply) => {
-                        assert_ne!(expect, "in", "{what}: accepted ({reply}), so a start in the material was taken onto the face");
-                        assert_eq!(said(&s, "H"), "", "{what}");
-                        let note = reply["note"].as_str().unwrap_or_default();
-                        if expect == "on" {
-                            assert!(note.is_empty(), "{what}: {reply}");
-                        } else {
-                            assert!(note.contains(&format!("Start moved {} mm", off.abs())), "{what}: {reply}");
-                        }
-                        let (empty, solid) = (*face + *dir * 2.99, *face + *dir * 3.01);
-                        assert!(!solid_at(&s, empty.x, empty.y, empty.z) && solid_at(&s, solid.x, solid.y, solid.z), "{what}: the bore ends 3 deep");
-                        run(&mut s, "timeline.suppress", json!({"feature": "H"}));
-                        let f = s.doc.find_feature("H").unwrap().clone();
-                        let at = solidcraft_doc::hole_start(&s.model.state(), &f, start, *dir);
-                        assert!(at.dist(*face) < 1e-6, "{what}: the hole starts at {at:?}, not on the face at {face:?}");
-                    }
+                    let (empty, solid) = (*face + *dir * 2.99, *face + *dir * 3.01);
+                    assert!(!solid_at(&s, empty.x, empty.y, empty.z) && solid_at(&s, solid.x, solid.y, solid.z), "{what}: the bore ends 3 deep");
+                    run(&mut s, "timeline.suppress", json!({"feature": "H"}));
+                    let f = s.doc.find_feature("H").unwrap().clone();
+                    let at = solidcraft_doc::hole_start(&s.model.state(), &f, start, *dir);
+                    assert!(at.dist(*face) < 1e-6, "{what}: the hole starts at {at:?}, not on the face at {face:?}");
                 }
             }
         }

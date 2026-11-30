@@ -12647,9 +12647,11 @@ const HOLE_EDGE_BAND: f64 = 1e-4;
 const PAST_CONTACT: f64 = 10.0 * HOLE_EDGE_BAND;
 
 /// How far inside the material a start may lie from a curved face (a cylinder, cone, sphere,
-/// torus or freeform face) and still count as on it, in mm: a pick on the face's display mesh
-/// lies on a facet, a chord up to the mesh's sag inside the exact surface, and starts on the
-/// exact surface instead. 0.025 mm is just over the 0.02345 mm sag of a Ø40 cylinder's display
+/// torus or freeform face) that bends round the material there, convex, and still count as on
+/// it, in mm: a pick on such a face's display mesh lies on a facet, a chord up to the mesh's sag
+/// inside the exact surface, and starts on the exact surface instead. Beside a face that bends
+/// away from the material (a bore, the inner side of a torus) the chords lie in the air, so the
+/// band does not apply there. 0.025 mm is just over the 0.02345 mm sag of a Ø40 cylinder's display
 /// facets, the finest picks the band has to take, and far under any wall or feature a hole is
 /// placed against. It is fixed: never scaled by the part's size or its display tolerance, so a
 /// start 0.5 mm inside a curved face is in the material on a 10 mm part and on a 5 m one alike,
@@ -12789,10 +12791,13 @@ fn faces_at(body: &Body, q: Vec3) -> usize {
 ///   face's outer trim loop; nowhere else, at any distance or body size: a start in the air is
 ///   in the air;
 /// - inside the material, within [`CURVED_FACE_BAND`] of a curved face (never more than the
-///   face's own radius): a pick on that face's display facets, whose chords lie inside the
-///   material of a convex face, starts on the face's exact surface and says how far it moved.
-///   The band is a fixed length, the same for every part size; inside a planar face, which has
-///   no display sag, a start is in the material.
+///   face's own radius) that bends round the material where `p` is nearest it
+///   ([`bends_round_the_material`]): a pick on that face's display facets, whose chords lie
+///   inside the material of a convex face, starts on the face's exact surface and says how far
+///   it moved. The band is a fixed length, the same for every part size. Inside a planar face,
+///   which has no display sag, and beside a face that bends away from the material somewhere
+///   there (a bore, the inner side of a torus), whose facet chords lie in the air across that
+///   bend, a pick on the facets is not in the material, so a start there is, as by a plane.
 pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
     if !p.is_finite() {
         return false;
@@ -12811,19 +12816,37 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
                 b.body.planar_face(face).is_some_and(|plane| plane.height(p).abs() <= tol)
                     && matches!(b.body.point_within_face_outline(face, p, tol), Ok(Some(_)))
             }),
-            Ok(kernel::PointClass::Inside) => {
-                b.body.faces_within(p, CURVED_FACE_BAND).unwrap_or_default().iter().any(|&(face, d)| match kernel::face_surface(&b.body, face) {
+            Ok(kernel::PointClass::Inside) => b.body.faces_within(p, CURVED_FACE_BAND).unwrap_or_default().iter().any(|&(face, d)| {
+                let near = match kernel::face_surface(&b.body, face) {
                     Some(kernel::FaceSurface::Plane { .. }) => false,
                     Some(kernel::FaceSurface::Cylinder { radius, .. } | kernel::FaceSurface::Sphere { radius, .. }) => d <= radius,
                     Some(kernel::FaceSurface::Torus { minor, .. }) => d <= minor,
                     Some(kernel::FaceSurface::Cone { .. }) => true,
                     None => b.body.planar_face(face).is_none(),
-                })
-            }
+                };
+                near && bends_round_the_material(&b.body, face, p)
+            }),
             Err(_) => false,
         }
     })
 }
+
+/// Whether face `face` bends round the material at its point nearest `p` (within
+/// [`CURVED_FACE_BAND`]): convex there, so a chord between two of its points, a display facet,
+/// lies inside the material and never in the air. Exact: the face's principal curvatures at
+/// that point, signed by its outward normal ([`Body::face_principal_curvatures_at`]), one bent
+/// round the material and neither bent away from it; the straight direction of a cylinder or a
+/// cone has no sag either way. A bore (concave), the inner side of a torus (a saddle), a flat
+/// point, and a face with no curvature or normal there, do not. The other principal curvature
+/// may read the rounding of an exact zero, at most [`CURVATURE_ROUNDING`] of the larger.
+fn bends_round_the_material(body: &Body, face: usize, p: Vec3) -> bool {
+    let Ok(Some(foot)) = body.point_lies_on_face(face, p, CURVED_FACE_BAND) else { return false };
+    matches!(body.face_principal_curvatures_at(face, foot), Ok(Some([k1, k2])) if k1 > 0.0 && k2 >= -CURVATURE_ROUNDING * k1)
+}
+
+/// The relative rounding of a principal curvature that is exactly zero (the straight direction
+/// of a cylinder's or cone's side), as a fraction of the other: far under any real bend.
+const CURVATURE_ROUNDING: f64 = 1e-9;
 
 /// The surface start and whether it was moved to a face ahead of the given point. A correction
 /// from a picked display facet to its exact face does not count as moving the hole.
