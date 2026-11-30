@@ -1457,7 +1457,7 @@ mod tests {
                     Curve::with_indices(vec![start, far], 1, 1, knots.clone(), 3),
                 ] {
                     let error = result.unwrap_err();
-                    assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput);
                     assert_eq!(
                         error.curve_failure(),
                         Some(&CurveFailure::ControlPointOutsideModel)
@@ -1475,7 +1475,7 @@ mod tests {
         assert!(Curve::new(vec![weighted_start, weighted_end], 1, knots.clone()).is_ok());
         let far_cartesian = CPoint::new(1.0, 0.0, NOZ, 1e-200);
         let error = Curve::new(vec![weighted_start, far_cartesian], 1, knots).unwrap_err();
-        assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             error.curve_failure(),
             Some(&CurveFailure::ControlPointOutsideModel)
