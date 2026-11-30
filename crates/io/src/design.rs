@@ -2571,7 +2571,14 @@ mod tests {
         let step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n".repeat(64);
         let mut doc = Document::new("Reuse");
         doc.add_feature(
-            FeatureKind::Import { file: "reuse.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "reuse.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2590,6 +2597,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -2688,7 +2696,14 @@ mod tests {
         crate::limits::test_cap::set(Some(1 << 20));
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "huge.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "huge.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2745,7 +2760,14 @@ mod tests {
         let mut doc = Document::new("Deferred source");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3279,7 +3301,14 @@ mod tests {
         let mut doc = Document::new("Native cache");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3382,6 +3411,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
+            body_index: None,
         };
         doc.add_feature(kind, None).unwrap();
         let volume = |doc: &Document| {
@@ -3422,7 +3452,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&[&named], "named").unwrap();
         let mut doc = Document::new("Named colours");
         doc.add_feature(
-            FeatureKind::Import { file: "named.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "named.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3535,6 +3572,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -4464,6 +4502,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -4638,6 +4677,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.into()),
+            body_index: None,
         };
         doc.add_feature(kind, Some("Imported block")).unwrap();
         let entries = parts(&write_design_container(&doc).unwrap());
@@ -4761,6 +4801,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
+            body_index: None,
         }
     }
 
@@ -5539,7 +5580,14 @@ mod tests {
         let mut doc = Document::new("Bomb");
         let step = format!("ISO-10303-21;{}", " ".repeat(64 << 20));
         doc.add_feature(
-            FeatureKind::Import { file: "bomb.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "bomb.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -5926,7 +5974,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&bodies.iter().collect::<Vec<_>>(), "SolidCraft storage benchmark").unwrap();
         let mut doc = Document::new("Generated STEP benchmark");
         doc.add_feature(
-            FeatureKind::Import { file: "generated.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "generated.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();

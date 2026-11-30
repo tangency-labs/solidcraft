@@ -590,14 +590,12 @@ struct BendCorner {
     at: [f64; 2],
 }
 
-/// Region `r` run on past its edge from `a` to `z` (a line of its outline) by `by`, square across
-/// it, out to a modelled bend's sharp. At each end, the line before or after the edge is carried
-/// on to the sharp where it heads out across the edge; elsewhere (it runs on along the edge's
-/// line, or is round) the end steps out square to the edge, a step the bend's setback takes up
-/// again.
+/// Region `r` run on past its edge from `a` to `z` (a line of its outline, or of one of its holes:
+/// a tongue bent up from the edge of an opening) by `by`, square across it, out to a modelled
+/// bend's sharp. At each end, the line before or after the edge is carried on to the sharp where
+/// it heads out across the edge; elsewhere (it runs on along the edge's line, or is round) the end
+/// steps out square to the edge, a step the bend's setback takes up again.
 fn to_sharp(r: &Region2, source: &RegionOrigins, (a, z): (Vec2, Vec2), by: f64, tol: f64) -> std::result::Result<(Region2, RegionOrigins), String> {
-    let segs = &r.outer.segs;
-    let n = segs.len();
     let near = tol * 100.0;
     // The line of the outline the edge lies along (the outline may run on along it past the
     // edge's ends), and the edge's ends in the line's own order.
@@ -607,11 +605,13 @@ fn to_sharp(r: &Region2, source: &RegionOrigins, (a, z): (Vec2, Vec2), by: f64, 
         let u = (x - p).dot(d);
         ((x - p - d * u).len() <= near && u >= -near && u <= p.dist(q) + near).then_some(u)
     };
-    let (k, line, ua, uz) = segs
-        .iter()
+    // The outline first, then the holes: loop `li` (0 the outline) and its line `k`.
+    let (li, segs, k, line, ua, uz) = std::iter::once(&r.outer)
+        .chain(&r.holes)
         .enumerate()
-        .find_map(|(k, s)| Some((k, s, along(s, a)?, along(s, z)?)))
-        .ok_or("meets a modelled bend along an edge that is not on a line of its outline")?;
+        .find_map(|(li, l)| l.segs.iter().enumerate().find_map(|(k, s)| Some((li, &l.segs, k, s, along(s, a)?, along(s, z)?))))
+        .ok_or("meets a modelled bend along an edge that is not on a line of its outline or of a hole")?;
+    let n = segs.len();
     let (p, q) = if ua <= uz { (a, z) } else { (z, a) };
     let d = (q - p).normalized().ok_or("meets a modelled bend along an edge with no length")?;
     let extent = crate::sheet_surface_cuts::loop_box(&r.outer).size().len().max(1e-9);
@@ -634,7 +634,7 @@ fn to_sharp(r: &Region2, source: &RegionOrigins, (a, z): (Vec2, Vec2), by: f64, 
     // p..q may be only part of the current outline segment, especially after earlier joins.
     // Without contributor intervals, only a singleton parent can certify either new edge.
     let mut observer = FlatWork::new();
-    let parent = source.outer.get(k).unwrap_or(&None);
+    let parent = source.loop_at(li).and_then(|l| l.get(k)).unwrap_or(&None);
     let tag = if matches!(parent.as_deref(), Some([_])) && charge_sources(&mut observer, std::iter::once(parent), 4, false) {
         split_sources(parent)
     } else {
@@ -3402,6 +3402,7 @@ impl SurfaceConversion {
                 self.thickness,
                 PieceSource { geometry: &pieces, origins: &[] },
                 &[],
+                &[],
                 &mut FlatWork::new(),
                 &|_, _| None,
             )?;
@@ -3454,6 +3455,7 @@ impl SurfaceConversion {
             self.thickness,
             self.pieces()?.source(),
             &[],
+            &[],
             &mut FlatWork::new(),
             &|_, _| None,
         )?
@@ -3476,7 +3478,7 @@ impl SurfaceConversion {
             Some((made.len() - 1).to_string())
         };
         let (body, keys) =
-            crate::sheet_surface_fold::solid(&self.development, &folded, self.thickness, pieces.source(), &[], &mut FlatWork::new(), &keep)?;
+            crate::sheet_surface_fold::solid(&self.development, &folded, self.thickness, pieces.source(), &[], &[], &mut FlatWork::new(), &keep)?;
         let made = made.into_inner();
         let at = |k: &Option<String>| k.as_deref().and_then(|k| k.parse::<usize>().ok()).and_then(|k| made.get(k).cloned());
         // What each face was made for, and a panel's cap's sketch frame, carried through the cuts.
@@ -3819,6 +3821,8 @@ pub enum SheetPart {
     /// A face of the bead the feature `feature` pressed along its sketch curve `curve`: `face` is
     /// what it is (see `sheet_surface_bead::face_role`).
     Bead { feature: u64, curve: String, face: String },
+    /// A wall of a hole of the perforation `feature` cut into the solid (#732).
+    Perforation { feature: u64 },
 }
 
 /// What made an edge of a panel's outline.
@@ -4270,7 +4274,10 @@ impl SurfaceSheet {
             sheet.remember_panel_origins(i, source.clone());
         }
         sheet.remember_rip_origins(&c.rip_origins);
-        sheet.laid_out(&c.development, &c.pieces()?.geometry, c.flat()?)?;
+        let pieces = &c.pieces()?.geometry;
+        // A flange on a hole's edge must lie clear in the hole when laid flat, as `build` checks.
+        crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
+        sheet.laid_out(&c.development, pieces, c.flat()?)?;
         let (solid, parts, frames) = c.parted_solid(&sheet)?;
         sheet.parts = parts;
         sheet.frames = frames;
@@ -4834,26 +4841,39 @@ impl SurfaceSheet {
             made.push((p, r));
             Some((made.len() - 1).to_string())
         };
+        // The holes of perforations cut into the solid (#732), clear of the beads' footprints: the
+        // same laid flat as folded, so a sheet laid flat with beads is folded for where they are.
+        let modelled = |fold: Option<&Fold>| {
+            let footprints = match fold {
+                _ if self.beads.is_empty() || !self.perforations.iter().any(|p| p.model) => Vec::new(),
+                Some(fold) => crate::sheet_surface_bead::footprints(self, fold)?,
+                None => crate::sheet_surface_bead::footprints(self, &fold_onto(&self.sheet, &dev, &self.places)?)?,
+            };
+            crate::sheet_surface_perforation::modelled_holes(self, &dev, &footprints)
+        };
         let (mut body, keys) = match &folded {
             Some(folded) => {
                 let forms = crate::sheet_surface_bead::forms(self, &solid_pieces, folded)?;
+                let holes = modelled(Some(folded))?;
                 crate::sheet_surface_fold::solid(
                     &dev,
                     folded,
                     self.thickness,
                     PieceSource { geometry: &solid_pieces, origins: &solid_origins },
                     &forms,
+                    &holes,
                     &mut work,
                     &keep,
                 )?
             }
             // Laid flat in the sheet's flat: the same faces, so the flat's are the folded
-            // sheet's (#7990).
+            // sheet's (#7990), and the same holes cut into the solid.
             None => crate::sheet_surface_fold::solid_flat(
                 &dev,
                 self.flat,
                 self.thickness,
                 PieceSource { geometry: &solid_pieces, origins: &solid_origins },
+                &modelled(None)?,
                 &mut work,
                 &keep,
             )?,

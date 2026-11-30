@@ -142,6 +142,7 @@ pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
 pub use file::runs_plugin_exporter;
 pub use file::runs_plugin_importer;
+pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
@@ -290,6 +291,7 @@ pub(crate) use sheet::fold_points;
 pub(crate) use sheet::fold_position;
 pub(crate) use sheet::fold_stays;
 pub(crate) use sheet::material_side;
+pub(crate) use sheet::perforation_cut;
 pub(crate) use sheet::perforation_pattern;
 pub(crate) use sheet::sheet_points;
 pub(crate) use sheet::sheet_rule_name;
@@ -884,7 +886,7 @@ const MAX_SUGGESTED_NAME_BYTES: usize = 512;
 
 /// "no body `name`", and the closest of `bodies` when it is near enough to be a typo or another
 /// case of the same name (`b` for `B`): `no body `Bdy`; did you mean `Body`?` (#9740).
-pub(crate) fn no_body<'a>(name: &str, bodies: impl IntoIterator<Item = &'a str>) -> String {
+pub fn no_body<'a>(name: &str, bodies: impl IntoIterator<Item = &'a str>) -> String {
     let want = name.to_lowercase();
     let near = (want.chars().count() / 3).max(1);
     let closest = (want.len() <= MAX_SUGGESTED_NAME_BYTES)

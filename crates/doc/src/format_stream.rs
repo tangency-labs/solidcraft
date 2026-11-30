@@ -3730,6 +3730,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         skip: Vec<u64>,
         #[serde(default)]
         records: Option<crate::SharedRecords>,
+        #[serde(default)]
+        body_index: Option<usize>,
     }
     impl From<ImportWire> for crate::Feature {
         fn from(w: ImportWire) -> Self {
@@ -3755,7 +3757,14 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 link_threads: w.link_threads,
                 touching: w.touching,
                 profile_frame: w.profile_frame,
-                kind: crate::FeatureKind::Import { file: w.file, step: w.step, components: w.components, skip: w.skip, records: w.records },
+                kind: crate::FeatureKind::Import {
+                    file: w.file,
+                    step: w.step,
+                    components: w.components,
+                    skip: w.skip,
+                    records: w.records,
+                    body_index: w.body_index,
+                },
             }
         }
     }

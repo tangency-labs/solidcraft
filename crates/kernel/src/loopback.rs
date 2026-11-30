@@ -53,19 +53,31 @@ pub fn hold(body: Body) -> Body {
     if body.is_mesh() || body.held_body().is_some() || body.record.lazy().is_some() || body.record().faces.is_empty() {
         return body;
     }
-    // Its size, history, face sources and measured values stay the body's own, so the held body
-    // measures and names as the body does. Its forms and meshes do not: they are made of its
-    // record, so the held body makes its own from its record once read, counted.
+    // Its size, face sources and measured values stay the body's own, so the held body measures
+    // and names as the body does. Its forms and meshes do not: they are made of its record, so
+    // the held body makes its own from its record once read, counted. Its history is the one the
+    // kernel gives in its own ids, renumbered by the router as another kernel's would be.
     let form = Loopback { body: body.clone() };
-    Body {
+    let mut held = Body {
         record: crate::body::RecordCell::Held(Arc::new(crate::held::HeldCell::new(Arc::new(form)))),
         smlib: Arc::default(),
         ops: Arc::default(),
         outline: Arc::default(),
         meshes: None,
         display_of: None,
+        history: None,
         ..body
-    }
+    };
+    // The operands were solidcore's or the loopback's, numbered by their record indices.
+    held.history = match held.kernel_history(None) {
+        None => None,
+        Some(Ok(h)) => Some(Arc::new(h)),
+        Some(Err(e)) => {
+            log::error!("loopback: the history of a held body does not renumber ({e}); it has none");
+            None
+        }
+    };
+    held
 }
 
 /// A body the loopback kernel holds: solidcore's body, which answers in the record's own
@@ -103,6 +115,19 @@ impl HeldBody for Loopback {
 
     fn ray(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<Result<Vec<FaceHit>, BackendError>> {
         Some(self.body.face_hits_by_ray(origin, direction).map_err(BackendError::from))
+    }
+
+    fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+        Some(Ok(crate::topology::of_record(self.body.record())))
+    }
+
+    fn history(&self) -> Option<Result<solidcraft_kernel_api::HeldHistory, BackendError>> {
+        let h = self.body.history()?;
+        Some(Ok(solidcraft_kernel_api::HeldHistory {
+            operands: h.operands,
+            faces: h.faces.iter().cloned().zip(0u64..).map(|(f, id)| (id, f)).collect(),
+            edges: h.edges.iter().zip(0u64..).map(|(e, id)| (id, e.origins.clone())).collect(),
+        }))
     }
 
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
@@ -161,6 +186,8 @@ mod tests {
             solid.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0))
         );
         assert!(!held.is_surface());
+        let given = held.held_body().and_then(|h| h.topology()).unwrap().unwrap();
+        assert_eq!(crate::topology::canonical(&given).unwrap().0, crate::topology::record_topology(solid.record()));
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
