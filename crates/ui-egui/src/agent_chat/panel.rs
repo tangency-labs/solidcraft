@@ -1375,9 +1375,9 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                 if no_agent && !compact_setup {
                     ui.horizontal_wrapped(|ui| {
-                        let hint = ui_kit::text(ui, tr("ui.agent_chat_setup_to_send"), ui_kit::Text::Hint("setup_to_send"));
+                        let hint = ui_kit::text(ui, tr!("ui.agent_chat_setup_to_send"), ui_kit::Text::Hint("setup_to_send"));
                         solidcraft_ui_registry::publish_rect("agent_chat:setup_hint", hint.rect);
-                        let setup = ui_kit::button(ui, tr("ui.ai_add_agent"), ui_kit::Button::Small);
+                        let setup = ui_kit::button(ui, tr!("ui.ai_add_agent"), ui_kit::Button::Small);
                         solidcraft_ui_registry::publish_handle("agent_chat:setup", setup.rect.center());
                         if setup.clicked() {
                             chat.actions.push(PanelAction::AddAgent);
@@ -1436,8 +1436,8 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                                 send_clicked = action.clicked();
                             }
                             if compact_setup {
-                                let setup = ui_kit::button(ui, tr("ui.ai_add_agent"), ui_kit::Button::Small)
-                                    .backing_on_hover_text(tr("ui.agent_chat_setup_to_send"));
+                                let setup = ui_kit::button(ui, tr!("ui.ai_add_agent"), ui_kit::Button::Small)
+                                    .backing_on_hover_text(tr!("ui.agent_chat_setup_to_send"));
                                 solidcraft_ui_registry::publish_rect("agent_chat:setup_hint", setup.rect);
                                 solidcraft_ui_registry::publish_handle("agent_chat:setup", setup.rect.center());
                                 if setup.clicked() {
