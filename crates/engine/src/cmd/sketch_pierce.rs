@@ -18,9 +18,9 @@ use crate::{Result, Session};
 
 const PIERCE_CONTRACT: TypedContract<PierceParams> = TypedContract::new();
 
+// No ribbon button yet: the curve of the other sketch is named by its ids, which the ribbon
+// cannot ask for. A button needs a pick flow for that curve first.
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.constraint.pierce", "Pierce", crate::checked!("sketch.constraint.pierce", c_pierce))
-    .at("SKETCH", "CONSTRAINTS")
-    .icon("c_pierce")
     .enabled(in_sketch)
     .contract(&PIERCE_CONTRACT)
     .output(output_schema_for::<ConstraintResult>)
