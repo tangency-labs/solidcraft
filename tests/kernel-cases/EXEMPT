@@ -176,6 +176,7 @@ drawing.table.delete              a drawing: its tests in crates/engine/src/cmd/
 drawing.table.edit                a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.table.inspect             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.template.apply            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.template.import           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.template.list             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.template.save             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.title_block.logo          a drawing: its tests in crates/engine/src/drawing_pictures_tests.rs
