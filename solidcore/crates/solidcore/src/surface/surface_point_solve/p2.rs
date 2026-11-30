@@ -61,6 +61,11 @@
 //!   returns whichever is nearer on the surface itself; upstream drops it, so a rational
 //!   surface whose control points are farther apart than its neighbouring parts can
 //!   lose a good guess.
+//! - **Nearer turns (#22991).** A minimise whose answer lies farther than the loose
+//!   tolerance from the point also starts from every other local minimum of the control
+//!   net's distance ([`SurfPtGlobalSolver::net_minimum_guesses`]) and keeps a minimum
+//!   nearer by more than that tolerance: upstream starts from the nearest cell only, which
+//!   on a surface wound tighter than its net (a thread) lies on the next turn.
 //! - The stepper's `IsLocalMin` / `IsLocalMax` are not used upstream and are not
 //!   ported. Debug-only drawing and `SM_ASSERT`s are omitted.
 
@@ -1213,6 +1218,16 @@ impl SurfPtGlobalSolver<'_> {
             }
         }
 
+        // Not upstream (#22991): a minimum off the surface may be on the wrong turn of a
+        // tightly wound surface, whose nearest control-net cell lies on the next turn.
+        if op == SolverOperation::Minimize && found_answer && sol.start.solution_value > loose_tol {
+            if let Some(nearer) =
+                self.nearer_net_minimum(k, surface_obj, &domain_list, rough.uv, &sol)?
+            {
+                sol = nearer;
+            }
+        }
+
         // Not upstream (#20438; `cpdOptTargetDistance` is `NotUsed` there): a target
         // distance bounds the answer as it bounds the tree solve's, which seeds its
         // best answer so far with the target's square (`GlobalPointSolve_0`) and culls
@@ -1248,6 +1263,77 @@ impl SurfPtGlobalSolver<'_> {
         }
 
         Ok(solutions)
+    }
+}
+
+impl SurfPtGlobalSolver<'_> {
+    /// A minimum nearer than `found` by more than the loose tolerance, from a start in each
+    /// other local minimum of the control net's distance ([`Self::net_minimum_guesses`]):
+    /// refined, seam-checked and solved as [`Self::solve`] does its rough guess, and kept
+    /// only when the local solve finds a minimum. The nearest wins; at equal distance, the
+    /// first in scan order. `None` when none is nearer.
+    fn nearer_net_minimum<O: SolutionObject>(
+        &mut self,
+        k: &Kernel,
+        surface_obj: Option<O>,
+        domains: &[Extent2d],
+        rough: Point2,
+        found: &Solution<O>,
+    ) -> Result<Option<Solution<O>>> {
+        let guesses = NetScope::with_net(k, || self.net_minimum_guesses())?;
+        let loose_tol = self.base.loose_tol();
+        let surface = self.base.surface();
+        let point = self.base.test_point();
+        let mut best = found.start.solution_value - loose_tol;
+        let mut nearer = None;
+        for guess in guesses {
+            if guess == rough {
+                continue;
+            }
+            for domain in domains {
+                if !domain.contains_point(guess, EFF_ZERO_SQRT) {
+                    continue;
+                }
+                let mut uv = guess;
+                if let Err(e) = NetScope::with_net(k, || self.refine_guess(k, &mut uv)) {
+                    if e.is_unported_or_cancelled() {
+                        return Err(e);
+                    }
+                }
+                uv = self.seams_status_ignored(k, uv)?;
+                let sol = match local_point_solve(
+                    k,
+                    surface,
+                    surface_obj,
+                    domain,
+                    SolverOperation::Minimize,
+                    point,
+                    uv,
+                    found,
+                ) {
+                    Ok((true, sol)) => sol,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Ok((false, _)) | Err(_) => continue,
+                };
+                let mut surf_eval = SurfaceEval::with_uv(
+                    k,
+                    Some(surface),
+                    sol.start.param(0)?,
+                    sol.start.param(1)?,
+                );
+                if sol.start.solution_value < best
+                    && !self.is_local_max(&mut surf_eval, loose_tol)?
+                {
+                    best = sol.start.solution_value;
+                    let mut sol = sol;
+                    if sol.num_variables == 0 {
+                        sol.num_variables = 2;
+                    }
+                    nearer = Some(sol);
+                }
+            }
+        }
+        Ok(nearer)
     }
 }
 
