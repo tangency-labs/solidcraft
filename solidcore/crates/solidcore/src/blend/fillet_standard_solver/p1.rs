@@ -4014,7 +4014,7 @@ mod tests {
                 (q.z - 720.0).abs() < 1e-9 * radius,
                 "{q:?} leaves the arc's plane"
             );
-            let off = (q.x.hypot(q.y) - radius).abs();
+            let off = (det::hypot(q.x, q.y) - radius).abs();
             assert!(off < 1e-9 * radius, "{q:?} is {off} off the arc's circle");
             // just past the end: the end's first derivative, its speed included
             let near = fs
