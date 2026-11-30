@@ -1200,6 +1200,36 @@ mod convert {
         }
     }
 
+    /// Restate in `ir` the surfaces of extrusion and of revolution cadmpeg's FreeCAD reader keeps
+    /// in their source form, which its STEP writer has no entity for (it samples them as B-splines
+    /// or, where it cannot, leaves their faces out), as the linear sweep and the axis revolution it
+    /// writes exactly: an extrusion whose directrix runs its own way, and a whole turn whose angle
+    /// is its first parameter. Others stay as they are.
+    pub(super) fn restate_swept_surfaces(ir: &mut CadIr) {
+        use cadmpeg_ir::geometry::ProceduralSurfaceDefinition as D;
+        use cadmpeg_ir::geometry::surface_payloads::{AxisRevolutionSurfaceConstruction, LinearSweepSurfaceConstruction};
+        for surface in &mut ir.model.procedural_surfaces {
+            let restated = match surface.definition() {
+                D::Extrusion(c) if !c.revision_form().and_then(|f| f.flags.first().copied()).unwrap_or(false) => {
+                    LinearSweepSurfaceConstruction::try_new(c.directrix().clone(), c.direction().get()).ok().map(D::LinearSweep)
+                }
+                D::Revolution(c)
+                    if *c.transposed()
+                        && c.angular_parameter_interval().is_none()
+                        && c.revision_form().is_none()
+                        && c.angular_interval().lower().abs() <= 1e-12
+                        && (c.angular_interval().upper() - std::f64::consts::TAU).abs() <= 1e-12 =>
+                {
+                    Some(D::AxisRevolution(AxisRevolutionSurfaceConstruction::from_parts(c.directrix().clone(), c.axis_origin(), c.axis_direction())))
+                }
+                _ => None,
+            };
+            if let Some(d) = restated {
+                surface.edit_definition(|old| *old = d);
+            }
+        }
+    }
+
     /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
     /// own conversion does, adding its findings to `warnings`. A model that fails only for the
     /// loose edges and points a body with faces also lists (a FreeCAD compound that holds a solid
@@ -1242,8 +1272,9 @@ mod convert {
     }
 
     /// Leave out of `ir` the shells without faces (wire edges and free vertices) of each body that
-    /// also has shells with faces, and the regions left with no shell, and say what each body
-    /// touched is then: for each, its name and how many shells went.
+    /// also has shells with faces, with the edges and points only they held, and the regions left
+    /// with no shell, and say what each body touched is then: for each, its name and how many loose
+    /// edges and points went.
     fn drop_loose_shells(ir: &mut CadIr) -> Vec<(Option<String>, usize)> {
         use std::collections::HashSet;
         let faced: HashSet<&str> = ir.model.shells.iter().filter(|s| !s.faces().is_empty()).map(|s| s.region.as_str()).collect();
@@ -1256,11 +1287,38 @@ mod convert {
         if gone.is_empty() {
             return Vec::new();
         }
+        let members: std::collections::HashMap<&str, usize> = ir
+            .model
+            .shells
+            .iter()
+            .filter(|s| gone.contains(s.id.as_str()))
+            .map(|s| (s.id.as_str(), s.wire_edges().len() + s.free_vertices().len()))
+            .collect();
         let mut per_body: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         for r in ir.model.regions.iter().filter(|r| r.shells.iter().any(|s| gone.contains(s.as_str()))) {
-            *per_body.entry(r.body.as_str().to_string()).or_default() += r.shells.iter().filter(|s| gone.contains(s.as_str())).count();
+            *per_body.entry(r.body.as_str().to_string()).or_default() += r.shells.iter().filter_map(|s| members.get(s.as_str())).sum::<usize>();
         }
+        let gone_shells = ir.model.shells.iter().filter(|s| gone.contains(s.id.as_str()));
+        let wire_edges: HashSet<String> = gone_shells.clone().flat_map(|s| s.wire_edges()).map(|e| e.as_str().to_string()).collect();
+        let mut points: HashSet<String> = gone_shells.flat_map(|s| s.free_vertices()).map(|v| v.as_str().to_string()).collect();
         ir.model.shells.retain(|s| !gone.contains(s.id.as_str()));
+        // What only those shells held: their edges no face runs along, and the points no edge,
+        // face or other shell still uses.
+        let faced_edges: HashSet<&str> = ir.model.coedges.iter().map(|c| c.edge.as_str()).collect();
+        let lone = |e: &cadmpeg_ir::topology::Edge| wire_edges.contains(e.id.as_str()) && !faced_edges.contains(e.id.as_str());
+        points.extend(ir.model.edges.iter().filter(|e| lone(e)).flat_map(|e| [e.start.as_str().to_string(), e.end.as_str().to_string()]));
+        let lone_edges: HashSet<String> = ir.model.edges.iter().filter(|e| lone(e)).map(|e| e.id.as_str().to_string()).collect();
+        ir.model.edges.retain(|e| !lone_edges.contains(e.id.as_str()));
+        let used: HashSet<&str> = ir
+            .model
+            .edges
+            .iter()
+            .flat_map(|e| [e.start.as_str(), e.end.as_str()])
+            .chain(ir.model.loops.iter().flat_map(|l| l.vertices().map(|v| v.as_str())))
+            .chain(ir.model.shells.iter().flat_map(|s| s.free_vertices().iter().map(|v| v.as_str())))
+            .collect();
+        let lone_points: HashSet<String> = points.into_iter().filter(|v| !used.contains(v.as_str())).collect();
+        ir.model.vertices.retain(|v| !lone_points.contains(v.id.as_str()));
         for r in &mut ir.model.regions {
             r.shells.retain(|s| !gone.contains(s.as_str()));
         }
