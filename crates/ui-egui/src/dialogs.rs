@@ -6785,7 +6785,8 @@ fn hole_defaults(s: &Session) -> Kind {
         cb_depth: length_default(s, "3"),
         cs_diameter: length_default(s, "10"),
         cs_angle: "90 deg".into(),
-        opts: HoleOpts { head: 1, ..HoleOpts::default() },
+        // The far seat's sizes in the design's units, as the near seat's (#17908).
+        opts: HoleOpts { head: 1, far_diameter: length_default(s, "10"), far_depth: length_default(s, "3"), ..HoleOpts::default() },
     }
 }
 
