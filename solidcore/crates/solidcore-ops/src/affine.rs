@@ -13,10 +13,13 @@
 //! [`fit_aspect`], [`offset_quad`], [`parallelogram_point`]), and a direction turned to the
 //! sense of another ([`same_sense`]).
 
+use solidcore::geom::affine_fit;
 use solidcore::geom::certified::Verdict;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::math::AxisRefusal;
 use solidcore::{Transform, Vec3};
+use solidcore_convert::{record_vec3, vec3 as kernel_vec3};
+use solidcore_record::Vec3 as RecordVec3;
 
 use crate::body::REGULAR_RATIO;
 use crate::{Error, Result};
@@ -37,6 +40,32 @@ fn vec3([x, y, z]: [f64; 3]) -> Vec3 {
 /// The kernel's map, or [`Error::Argument`] for the numbers it refused.
 fn taken(map: solidcore::Result<Transform>) -> Result<Matrix> {
     map.map(|t| t.m).map_err(|_| Error::Argument)
+}
+
+/// Signed volume scale, ignoring translation.
+pub fn linear_determinant(matrix: &Matrix) -> f64 {
+    Transform { m: *matrix }.linear_determinant()
+}
+
+/// Unit direction with the input's sense, even for very large or very small axes.
+pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
+    vec3(axis).length_and_unit().map(|(_, v)| v.to_array())
+}
+
+/// Point carried by a displacement in the same frame.
+pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
+    (vec3(point) + vec3(by)).to_array()
+}
+
+/// Compose the two axis-angle turns in application order.
+pub fn compose_turn(
+    first: [f64; 3],
+    radians: f64,
+    world: [f64; 3],
+    turn: f64,
+) -> Option<([f64; 3], f64)> {
+    solidcore::math::compose_turn(vec3(first), radians, vec3(world), turn)
+        .map(|(axis, angle)| (axis.to_array(), angle))
 }
 
 /// The move by `by`.
@@ -230,6 +259,95 @@ pub fn inverse(matrix: &Matrix) -> Result<Matrix> {
     taken(map.inverse())
 }
 
+/// The rigid or affine map that takes every source point to its supplied target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit {
+    /// A translation or rotation preserves all pair distances.
+    Rigid(Matrix),
+    /// A proper affine map includes a non-rigid stretch.
+    Affine(Matrix),
+}
+
+/// Match ordered points to a proper rigid or affine map, when one fits all the pairs.
+pub fn fit_between(from: &[RecordVec3], to: &[RecordVec3]) -> Option<Fit> {
+    if from.len() != to.len() {
+        return None;
+    }
+    let pairs = from
+        .iter()
+        .zip(to)
+        .map(|(&p, &q)| (kernel_vec3(p), kernel_vec3(q)));
+    Some(match affine_fit::between(pairs)? {
+        affine_fit::Fit::Rigid(map) => Fit::Rigid(map.m),
+        affine_fit::Fit::Affine(map) => Fit::Affine(map.m),
+    })
+}
+
+/// Rotate about the line through `origin`, then translate, with editor axis tolerances.
+pub fn rigid_motion(
+    translation: RecordVec3,
+    origin: RecordVec3,
+    axis: RecordVec3,
+    angle: f64,
+) -> Result<Matrix> {
+    affine_fit::rigid_motion(
+        kernel_vec3(translation),
+        kernel_vec3(origin),
+        kernel_vec3(axis),
+        angle,
+        1e-12,
+    )
+    .map(|map| map.m)
+    .ok_or(Error::Argument)
+}
+
+/// Check the axes of a proper orthonormal frame at a caller's tolerance.
+pub fn proper_axes(axes: [RecordVec3; 3], tolerance: f64) -> bool {
+    affine_fit::proper_axes(axes.map(kernel_vec3), tolerance)
+}
+
+/// Orthonormalise the first two directions of an affine image of a frame.
+pub fn mapped_axes(matrix: &Matrix, axes: [RecordVec3; 3]) -> Option<[RecordVec3; 3]> {
+    affine_fit::mapped_axes(&Transform { m: *matrix }, axes.map(kernel_vec3))
+        .map(|axes| axes.map(record_vec3))
+}
+
+/// Build a frame's matrix from its supplied axes and origin.
+pub fn from_frame(origin: RecordVec3, axes: [RecordVec3; 3]) -> Matrix {
+    affine_fit::from_frame(kernel_vec3(origin), axes.map(kernel_vec3)).m
+}
+
+/// Map a point using a qualified affine matrix.
+pub fn point(matrix: &Matrix, point: RecordVec3) -> RecordVec3 {
+    let map = Transform { m: *matrix };
+    record_vec3(affine_fit::point(&map, kernel_vec3(point)))
+}
+
+/// Map a displacement using a qualified affine matrix.
+pub fn vector(matrix: &Matrix, vector: RecordVec3) -> RecordVec3 {
+    record_vec3(affine_fit::vector(
+        &Transform { m: *matrix },
+        kernel_vec3(vector),
+    ))
+}
+
+/// Resolve a vector's components in a qualified orthonormal frame.
+pub fn frame_vector(axes: [RecordVec3; 3], vector: RecordVec3) -> RecordVec3 {
+    record_vec3(affine_fit::frame_vector(
+        axes.map(kernel_vec3),
+        kernel_vec3(vector),
+    ))
+}
+
+/// Resolve a point relative to a qualified orthonormal frame and its origin.
+pub fn frame_point(origin: RecordVec3, axes: [RecordVec3; 3], point: RecordVec3) -> RecordVec3 {
+    record_vec3(affine_fit::frame_point(
+        kernel_vec3(origin),
+        axes.map(kernel_vec3),
+        kernel_vec3(point),
+    ))
+}
+
 /// Express a line's point and direction in the local coordinates of a frame that maps
 /// local coordinates to world coordinates. The kernel applies translation only to the point.
 /// # Errors
@@ -304,6 +422,14 @@ pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
     Transform { m: *matrix }.transform_points(&mut points);
     let [p] = points;
     p
+}
+
+/// The translation that brings `from` to `to`.
+///
+/// # Errors
+/// [`Error::Argument`] for a displacement that is not finite.
+pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix> {
+    taken(Transform::translation_between(vec3(from), vec3(to)))
 }
 
 /// The corners of a parallelogram on a plane, in that plane's coordinates, through

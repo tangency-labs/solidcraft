@@ -971,7 +971,7 @@ fn secondary_alignment_feedback_accepts_named_edge_and_tracks_sketch_namespace()
     assert_eq!(commands[0].1["b_alignment"]["reference"]["type"], "edge");
     app.session.scratch().execute(&commands[0].0, &commands[0].1).unwrap();
     d.active = 2;
-    let hit = crate::viewport::Hit::SketchCurve { sketch: 99, id: "l1".into(), straight: true, point: Vec3::ZERO };
+    let hit = crate::viewport::Hit::SketchCurve { sketch: 99, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None };
     assert!(d.candidate(&app.session, &hit).is_none(), "a missing sketch has no matching occurrence");
 }
 
@@ -2355,9 +2355,9 @@ fn picks_on_one_component_say_why_and_offer_components() {
         frame(&mut app, vec![]);
     }
     let out = frame(&mut app, vec![]);
-    let why = solidcraft_ui_text::format("joint.one_component", &[("bodies", "Body1, Body2")]);
+    let why = tr!("joint.one_component", bodies = "Body1, Body2");
     assert!(text_at(&out, &why).is_some(), "the dialog says why");
-    let at = text_at(&out, solidcraft_ui_text::tr("cmd.component_from_bodies")).expect("and offers the way out");
+    let at = text_at(&out, solidcraft_ui_text::tr_by_id("cmd.component_from_bodies")).expect("and offers the way out");
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     frame(&mut app, vec![egui::Event::PointerMoved(at)]);
     frame(&mut app, vec![button(true)]);
@@ -2387,7 +2387,7 @@ fn picks_on_two_grounded_parts_say_the_joint_moves_neither_and_offer_to_unground
         let o = occ(&app, name);
         app.run("occurrence.ground", json!({"occurrence": o, "grounded": true})).unwrap();
     }
-    let why = solidcraft_ui_text::format("joint.moves_neither", &[("joint", "Rigid1"), ("a", "A:1"), ("b", "B:1")]);
+    let why = tr!("joint.moves_neither", joint = "Rigid1", a = "A:1", b = "B:1");
 
     // Made anyway (as a script or the dialog's OK would): Messages says why, as an error.
     app.messages.clear();
@@ -2407,7 +2407,7 @@ fn picks_on_two_grounded_parts_say_the_joint_moves_neither_and_offer_to_unground
     d.pick(&app.session, face_sel(&app.session, Vec3::new(25.0, 5.0, 10.0)).unwrap());
     let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("{:?}", d.kind) };
     // The dialog names the joint it would make (its default name).
-    let why = solidcraft_ui_text::format("joint.moves_neither", &[("joint", "Rigid Joint1"), ("a", "A:1"), ("b", "B:1")]);
+    let why = tr!("joint.moves_neither", joint = "Rigid Joint1", a = "A:1", b = "B:1");
     let held = grounded_sides(&app, f, &d.inputs).expect("both picks are grounded");
     assert_eq!((held.why.as_str(), held.occurrence, held.name.as_str()), (why.as_str(), occ(&app, "B"), "B:1"));
     app.dialog = Some(d);
@@ -2426,7 +2426,7 @@ fn picks_on_two_grounded_parts_say_the_joint_moves_neither_and_offer_to_unground
     }
     let out = frame(&mut app, vec![]);
     assert!(text_at(&out, &why).is_some(), "the dialog says why");
-    let label = solidcraft_ui_text::format("joint.unground_part", &[("occurrence", "B:1")]);
+    let label = tr!("joint.unground_part", occurrence = "B:1");
     let at = text_at(&out, &label).expect("and offers to unground the second part");
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     frame(&mut app, vec![egui::Event::PointerMoved(at)]);
@@ -2470,7 +2470,7 @@ fn grounded_note_covers_datum_picks_the_root_and_edits() {
         held
     };
     let face = |app: &SolveApp, x: f64, y: f64| face_sel(&app.session, Vec3::new(x, y, 10.0)).unwrap();
-    let both = solidcraft_ui_text::format("joint.moves_neither", &[("joint", "Rigid Joint1"), ("a", "A:1"), ("b", "B:1")]);
+    let both = tr!("joint.moves_neither", joint = "Rigid Joint1", a = "A:1", b = "B:1");
 
     // A component plane or axis of a grounded part is a side on that part, as a face is.
     for (a, b) in [
@@ -2483,7 +2483,7 @@ fn grounded_note_covers_datum_picks_the_root_and_edits() {
     }
 
     // The root against a grounded part, in either order: the button frees the part.
-    let root_note = solidcraft_ui_text::format("joint.moves_neither_root", &[("joint", "Rigid Joint1"), ("occurrence", "B:1")]);
+    let root_note = tr!("joint.moves_neither_root", joint = "Rigid Joint1", occurrence = "B:1");
     for (a, b) in [(face(&app, 5.0, 45.0), face(&app, 25.0, 5.0)), (face(&app, 25.0, 5.0), face(&app, 5.0, 45.0))] {
         let held = note(&mut app, a, b).expect("the root never moves");
         assert_eq!((held.why.as_str(), held.occurrence, held.name.as_str()), (root_note.as_str(), occ(&app, "B"), "B:1"));
@@ -2506,7 +2506,7 @@ fn grounded_note_covers_datum_picks_the_root_and_edits() {
     app.messages.clear();
     let r = app.run("joint.edit", json!({"joint": "Rigid1", "offset": 2})).unwrap();
     assert!(r["joint"].as_u64().is_some(), "the edit names its joint: {r}");
-    let why = solidcraft_ui_text::format("joint.moves_neither", &[("joint", "Rigid1"), ("a", "A:1"), ("b", "B:1")]);
+    let why = tr!("joint.moves_neither", joint = "Rigid1", a = "A:1", b = "B:1");
     assert!(texts(&app).contains(&why), "{:?}", texts(&app));
 }
 
@@ -2703,6 +2703,54 @@ fn as_built_takes_a_component_with_a_sub_component_as_one() {
             assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(inner)), "Other's row leaves the two components");
         }
     }
+}
+
+/// #23704: As-Built takes exactly two components. Three selected when it starts keep Components
+/// active, with OK refused, until one is taken out there; two selected join at once and one waits
+/// for the second.
+#[test]
+fn as_built_with_three_components_selected_stays_on_components() {
+    let setup = || {
+        let mut h = crate::scenario::Harness::new();
+        let mut occs = Vec::new();
+        for (name, x) in [("A", 0.0), ("B", 40.0), ("C", 80.0)] {
+            occs.push(h.app.run("component.create", json!({ "name": name })).unwrap()["occurrence"].as_u64().unwrap());
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0.0, 0.0], "operation": "new_body"})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        }
+        h.app.preferences.browser_components_open = true;
+        h.frames(3);
+        (h, occs)
+    };
+    let start_with = |h: &mut crate::scenario::Harness, picked: &[u64]| {
+        h.app.session.selection = picked.iter().map(|o| Sel::Occurrence { path: vec![*o] }).collect();
+        h.app.start("joint.as_built");
+        h.frames(2);
+    };
+
+    let (mut h, occs) = setup();
+    start_with(&mut h, &occs);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (3, 0), "three components: Components stays active");
+    assert_eq!(apply_commands(&h.app, d).unwrap_err(), "select two components");
+    // Taking C out there leaves two: Position is next and OK joins A and B.
+    click_row(&mut h, occs[2]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (2, 1), "two components left: Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(occs[0]), json!(occs[1])));
+
+    let (mut h, occs) = setup();
+    start_with(&mut h, &occs[..2]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.active, 1, "two components selected: Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(occs[0]), json!(occs[1])));
+
+    let (mut h, occs) = setup();
+    start_with(&mut h, &occs[..1]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (1, 0), "one component: Components waits for the second");
 }
 
 /// Both grounded: Outer, which holds a sub-component, picked by its row, and Other make a joint
@@ -3093,6 +3141,83 @@ fn joint_origins_follow_their_component() {
     m[3][0] += 5.0;
     app.session.pending_moves.insert(b, m);
     assert!(at(&app).dist(Vec3::new(45.0, 10.0, 25.0)) < 1e-6, "{:?}", at(&app));
+}
+
+#[test]
+fn dragging_an_aligned_joint_reuses_its_face_frame() {
+    let mut app = two_boxes();
+    let s = &mut app.session;
+    s.execute("component.activate", &json!({"component": "B"})).unwrap();
+    let axis = s.execute("construct.axis.two_points", &json!({"a":{"point":[0,0,0]},"b":{"point":[1,0,0]},"name":"Alignment"})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute(
+        "joint.create",
+        &json!({
+            "type":"revolute", "a":{"occurrence":"B:1","face":[40,10,10]}, "b":{"occurrence":"A:1","face":[10,10,0]},
+            "a_alignment":{"reference":{"type":"construction","feature":axis["feature"]}}
+        }),
+    )
+    .unwrap();
+    let occurrence = s.doc.occurrence_of(s.doc.find_component("B").unwrap()).unwrap();
+    let (id, base) = (occurrence.id, occurrence.transform);
+    let frame = joint_frames_world(s)[0].1;
+    let state = s.model.state();
+    let resolved = state.origin_resolutions();
+    for dx in [1.0, 2.0, 3.0] {
+        let mut pose = base;
+        pose[3][0] += dx;
+        s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
+        assert!((joint_frames_world(s)[0].1[3][0] - frame[3][0] - dx).abs() < 1e-8);
+        assert_eq!(state.origin_resolutions(), resolved, "the alignment and face are fixed on the moving part");
+    }
+}
+
+#[test]
+fn joint_origin_markers_belong_to_the_displayed_design() {
+    let mut first = two_boxes();
+    let mut second = two_boxes();
+    for (app, name) in [(&mut first, "First origin"), (&mut second, "Second origin")] {
+        app.session.execute("joint.origin", &json!({"name": name, "face": [40, 10, 10]})).unwrap();
+    }
+    assert_eq!(first.session.revision, second.session.revision);
+    assert_eq!(origins_world(&first.session)[0].0, "First origin");
+    assert_eq!(origins_world(&second.session)[0].0, "Second origin");
+}
+
+#[test]
+fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
+    use solidcraft_engine::doc::construct::{DatumItem, DatumRef};
+    use solidcraft_engine::doc::joints::NamedOrigin;
+    use solidcraft_engine::doc::{Document, PlaneRef, apply_point, rigid};
+
+    let translation = |x, z| rigid(Vec3::new(x, 0.0, z), Vec3::ZERO, Vec3::Z, 0.0);
+    let mut doc = Document::new("Assembly");
+    let assembly = doc.add_component(Some("Assembly"), 0).unwrap();
+    let leaf = doc.add_component(Some("Part"), assembly).unwrap();
+    let inner = doc.occurrence_of(leaf).unwrap().id;
+    let copy = doc.add_occurrence(assembly, 0, translation(0.0, 20.0)).unwrap();
+    let part_point = JointOrigin { occurrence: copy, inside: vec![inner], snap: Snap::Point { point: Vec3::X, z: None, x: None } };
+    let plane = PlaneRef::Datum { datum: DatumRef { path: vec![copy, inner], item: DatumItem::XY } };
+    let root_datum = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
+    for (name, origin) in [("On the part", part_point), ("Datum on the copy", root_datum)] {
+        doc.assembly.origins.push(NamedOrigin { name: name.into(), origin, export_frame: false });
+    }
+    let mut s = Session::new(doc);
+    let check = |s: &Session, x, z| {
+        let points: Vec<_> = origins_world(s).iter().map(|(_, m)| apply_point(m, Vec3::ZERO)).collect();
+        assert_eq!(points, [Vec3::new(x + 1.0, 0.0, z), Vec3::new(x, 0.0, z)]);
+    };
+    check(&s, 0.0, 20.0);
+    s.pending_moves.insert(copy, translation(0.0, 25.0));
+    s.drag_preview = Some(solidcraft_engine::DragPreview {
+        design: s.doc.clone(),
+        moves: [(copy, translation(0.0, 30.0)), (inner, translation(7.0, 0.0))].into(),
+    });
+    check(&s, 7.0, 30.0);
+    s.drag_preview = None;
+    check(&s, 0.0, 25.0);
+    s.pending_moves.clear();
+    check(&s, 0.0, 20.0);
 }
 
 /// A named joint origin on a hidden occurrence draws no triad; nor does one in a hidden Joints
@@ -3560,7 +3685,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
     assert!(matches!(d.kind, Kind::Assembly(Asm::FromBodies)));
     assert!(apply_commands(&h.app, d).is_err(), "OK requires at least one body");
     assert_eq!(h.app.session.doc, before);
-    h.step(&json!({"widget":solidcraft_ui_text::tr("ui.select_all")})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands, vec![("component.from_bodies".into(), json!({"bodies":names}))]);
     if let Ok(path) = std::env::var("SOLIDCRAFT_COMPONENTS_DIALOG_EVIDENCE") {
@@ -3587,7 +3712,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
     h.step(&json!({"start":"component.from_bodies"})).unwrap();
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items.body_names(), vec![names[0].clone()]);
-    h.step(&json!({"widget":solidcraft_ui_text::tr("ui.select_all")})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none());
     for name in &names {
@@ -3642,7 +3767,7 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
         frame(app, vec![button(false)]);
     };
     click(&mut app, &solidcraft_ui_text::tr_label("Limits").to_uppercase());
-    click(&mut app, solidcraft_ui_text::tr("joint.find_limits"));
+    click(&mut app, solidcraft_ui_text::tr_by_id("joint.find_limits"));
     assert_eq!(*app.session.doc, *before, "nothing changes until OK");
     let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("the dialog stays open") };
     // The door's face 4 mm off its hinge line meets the block's corner (80, 30) opening, and the
@@ -4527,7 +4652,11 @@ fn secondary_alignment_review_helper_markers_follow_their_occurrence_without_a_b
     for (hit, at, z) in [
         (crate::viewport::Hit::Axis { name: "MovingAxis".into() }, Vec3::new(40.0, 10.0, 0.0), Vec3::Y),
         (crate::viewport::Hit::Plane { name: "MovingPlane".into(), point: Vec3::ZERO }, Vec3::new(40.0, 10.0, 0.0), Vec3::X),
-        (crate::viewport::Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO }, Vec3::new(40.0, 15.0, 0.0), Vec3::Y),
+        (
+            crate::viewport::Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None },
+            Vec3::new(40.0, 15.0, 0.0),
+            Vec3::Y,
+        ),
     ] {
         let marker = review_alignment_marker(&mut app, hit).expect("a valid helper has an alignment marker");
         let expected = solidcraft_engine::doc::apply_point(&shown, at);

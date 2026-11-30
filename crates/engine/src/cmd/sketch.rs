@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, PointExprs, Sketch, SolveReport, TwoCircles, solve, solve_with};
 
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, expr, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
+use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
     AxisAlignParams, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained, ConstraintResult,
@@ -305,7 +305,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::equal)
         .contract(&EQUAL_CONTRACT)
         .output(output_schema_for::<EqualResult>)
-        .params(concat!("a, b: lines or circles/arcs (in a 3D sketch, two drawn 3D lines or two drawn 3D arcs); or curves: [2 to 200 lines or circles/arcs], each made equal to the first, in one step", model_operand_doc!())),
+        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, two drawn 3D lines or two drawn 3D arcs); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step", model_operand_doc!())),
     CommandSpec::new("sketch.constraint.parallel", "Parallel", crate::checked!("sketch.constraint.parallel", c_parallel))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -559,9 +559,10 @@ pub(super) fn edit_solved<T>(
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
     let mut doc = (*s.doc).clone();
+    let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let mut sk = sketch_store::read(&doc, id)?.clone();
     if sk.patterns.iter().any(|p| p.count_expression.is_some() || !p.expressions.is_empty()) {
-        doc.apply_pattern_values(&doc.param_values().0, &mut sk)?;
+        doc.apply_pattern_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
     }
     // The next frame of a live gesture on this sketch, nothing else run since the last one: its
     // links are as that frame projected them, from a model that hasn't changed (#3222).
@@ -612,7 +613,7 @@ pub(super) fn edit_solved<T>(
         // A drag left a step placed but unsolved: solve it keeping the orientation of the last
         // solved positions. A drag changes no values, so there is nothing to continue.
         Left::MovedFrom(reference) => {
-            doc.apply_dimension_values(&doc.param_values().0, &mut sk)?;
+            doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
             sk.refresh_offsets()?;
             let unsolved = sk.clone();
             let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
@@ -629,7 +630,7 @@ pub(super) fn edit_solved<T>(
         }
         // Solved for the document's values, continuing from the stored solved state.
         Left::Solved | Left::Unsolved => {
-            let (vals, _) = doc.param_values();
+            let (vals, _) = doc.param_values_with(live_driven.as_ref());
             sk.refresh_offsets()?;
             let unsolved = sk.clone();
             #[cfg(test)]
@@ -1346,7 +1347,7 @@ pub(crate) fn custom_plane_form(v: &Value) -> std::result::Result<Plane, &'stati
 fn plane_direction(v: &Value, key: &str, missing: &'static str, not_numbers: &'static str) -> std::result::Result<Vec3, &'static str> {
     match v.get(key) {
         None | Some(Value::Null) => Err(missing),
-        Some(d) => vec3(d).ok_or(not_numbers),
+        Some(d) => direction3(d).ok_or(not_numbers),
     }
 }
 
@@ -2461,7 +2462,7 @@ fn rect_center(s: &mut Session, given: &Value) -> Result<Value> {
 /// Never a default axis: a rectangle with no orientation is an error.
 fn edge_direction(sk: &Sketch, p: &Value, cmd: &str) -> Result<Vec2> {
     if let Some(v) = p.get("direction") {
-        let d = vec2(v).ok_or_else(|| bad(cmd, "`direction` must be [dx, dy]"))?;
+        let d = direction2(v).ok_or_else(|| bad(cmd, "`direction` must be [dx, dy]"))?;
         return d.normalized().filter(|d| d.is_finite()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero vector"));
     }
     let line = match (str_(p, "line"), p.get("mid_line").and_then(Value::as_str)) {
@@ -3314,6 +3315,7 @@ pub(super) fn apply_in_order(sk: &mut Sketch, rep: &SolveReport, first: &[Ent], 
             kind,
             param: None,
             driven: false,
+            driven_param: None,
             text: None,
         }));
         let ok = solve_with(&mut trial, &h, None, Analysis::StatusOnly, None).ok();
@@ -4037,8 +4039,39 @@ fn c_equal(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let p = &super::sketch_project::project_operands(s, p, "sketch.constraint.equal", &["a", "b"])?;
     let cmd = "sketch.constraint.equal";
-    let made = constrain(s, p, cmd, |sk| two_curves(sk, p, cmd).and_then(|ab| two_different(cmd, ab)).map(|(a, b)| ConstraintKind::Equal { a, b }))?;
+    let made = constrain(s, p, cmd, |sk| {
+        two_curves(sk, p, cmd)
+            .and_then(|ab| two_different(cmd, ab))
+            .and_then(|ab| equal_kinds(sk, ab, cmd))
+            .map(|(a, b)| ConstraintKind::Equal { a, b })
+    })?;
     reply(cmd, EqualResult { made: EqualMade::Pair(made), param_warnings: Vec::new() })
+}
+
+/// Two curves Equal can compare (#24228): two lines (their lengths), two circles or arcs (their
+/// radii) or two ellipses (both half-axes). It reads any other curve's radius as 0, so another
+/// pair did nothing, or shrank a circle to a point. Designs that saved such a pair keep it as it
+/// was; only a new Equal is refused.
+fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize, usize)> {
+    #[derive(PartialEq)]
+    enum Size {
+        Length,
+        Radius,
+        HalfAxes,
+    }
+    let size = |c: usize| match sk.curves.get(c).map(|c| &c.kind) {
+        Some(CurveKind::Line { .. }) => Some(Size::Length),
+        Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => Some(Size::Radius),
+        Some(CurveKind::Ellipse { .. }) => Some(Size::HalfAxes),
+        _ => None,
+    };
+    match (size(a), size(b)) {
+        (Some(x), Some(y)) if x == y => Ok((a, b)),
+        _ => {
+            let name = |c: usize| sk.curves.get(c).map(|c| c.id.clone()).unwrap_or_default();
+            Err(bad(cmd, format!("`{}` and `{}` can't be made equal: Equal takes two lines, two circles or arcs, or two ellipses", name(a), name(b))))
+        }
+    }
 }
 
 /// Equal over a list of curves (#4985): each one is made equal to the first, in one edit (one
@@ -4048,7 +4081,7 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.equal";
     let ids = string_list(cmd, p, "curves")?;
     if !(2..=200).contains(&ids.len()) {
-        return Err(bad(cmd, "`curves` must list 2 to 200 lines or circles/arcs"));
+        return Err(bad(cmd, "`curves` must list 2 to 200 lines, circles/arcs or ellipses"));
     }
     let (out, info) = edit(s, p, cmd, true, |sk, _| {
         let mut curves: Vec<usize> = Vec::with_capacity(ids.len());
@@ -4062,6 +4095,7 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
         let Some((&first, rest)) = curves.split_first() else { return Err(bad(cmd, "`curves` is empty")) };
         let mut out = Vec::new();
         for &c in rest {
+            equal_kinds(sk, (first, c), cmd)?;
             let already =
                 sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Equal { a, b } if (a == first && b == c) || (a == c && b == first)));
             if !already {
@@ -4516,11 +4550,15 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let value = if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { expr(p, "value") };
     let text_at = p.get("text_at").and_then(vec2);
     let mut driven = bool_(p, "driven").unwrap_or(false);
+    let driven_name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     // Sheet dimensions have their own authored paper expression and never define
     // a parameter on the source model. Reference dimensions remain value-less.
     let on_sheet = s.sheet_sketching();
     if on_sheet && driven && value.is_some() {
         return Err(bad(cmd, "a sheet sketch reference dimension cannot define or take a value"));
+    }
+    if on_sheet && driven_name.is_some() {
+        return Err(bad(cmd, "a sheet sketch dimension cannot define a parameter"));
     }
     if on_sheet && bool_(p, "scale_sketch").unwrap_or(false) {
         return Err(bad(cmd, "scaling a sheet sketch through a dimension is not supported"));
@@ -4557,6 +4595,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let mut before = None;
     let (mut residual, mut new_id) = (None, String::new());
     let start = s.doc.clone();
+    let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let ((param, kind_name, current), info) = edit(s, p, cmd, true, |sk, doc| {
         before = Some(dof_now(sk));
         let ents: Vec<String> = ents
@@ -4823,16 +4862,32 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             driven = true;
         }
         if driven {
-            // A reference dimension: measures, no parameter.
+            let dname = if let Some(n) = driven_name.as_deref() {
+                if let Some(why) = solidcraft_doc::Document::param_name_problem(n) {
+                    return Err(bad(cmd, format!("name: {why}")));
+                }
+                if doc.param(n).is_some()
+                    || doc.text_param(n).is_some()
+                    || doc.is_driven_param(n)
+                    || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
+                {
+                    return Err(bad(cmd, format!("name: there is already a parameter `{n}`")));
+                }
+                Some(n.to_string())
+            } else {
+                None
+            };
+            // A reference dimension: measures; with `name`, exposes its value as a read-only parameter (#14426).
             let name = k.name();
             let id = sk.add_constraint(k, None)?;
             new_id = id.clone();
             place_text(sk, &id, text_at);
             if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == id) {
                 c.driven = true;
+                c.driven_param = dname.clone();
             }
             before = None;
-            return Ok((String::new(), name, measured(is_angle, cur)));
+            return Ok((dname.unwrap_or_default(), name, measured(is_angle, cur)));
         }
         // With no value, the dimension restates what it measures, in the design's units (#3812).
         let (unit, default_expr) = if is_angle {
@@ -4879,7 +4934,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         let e = value.as_ref().map(|e| doc.with_design_unit(e, kind)).unwrap_or(default_expr);
         let pname = doc.new_model_param(&e, &unit)?;
         // The value must evaluate.
-        let (vals, errs) = doc.param_values();
+        let (vals, errs) = doc.param_values_with(live_driven.as_ref());
         if let Some(err) = errs.get(&pname) {
             return Err(bad(cmd, format!("value: {err}")));
         }
@@ -4953,7 +5008,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     if driven {
         return Ok(DimensionResult {
             constraint: None,
-            param: None,
+            param: (!param.is_empty()).then_some(param),
             driven: Some(true),
             kind: kind_name.to_string(),
             expression: None,
@@ -4987,6 +5042,12 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             param_warnings: Vec::new(),
             constraint: None,
         });
+    }
+    // A dimension must not reference a driven dimension of this sketch or a later sketch (#14426).
+    if let Err(err) = s.doc.check_driven_timeline() {
+        s.doc = start;
+        s.refresh();
+        return Err(bad(cmd, format!("value: {err}")));
     }
     // A dimension the sketch already determines cannot drive it: it is refused, or with
     // `if_redundant: "driven"` placed as a driven (reference) dimension instead.
@@ -5458,6 +5519,14 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`entities` must list sketch entity ids"));
     }
     let model_edit = !s.sheet_sketching();
+    if model_edit
+        && let Ok(id) = sketch_store::target(s, p, cmd)
+        && let Ok(sk) = sketch_store::read(&s.doc, id)
+        && ids.iter().all(|wire| sk.wire_index(wire).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.ink_diameter.is_some()))
+    {
+        super::sketch_3d::ink::delete_strokes(s, id, &ids)?;
+        return reply(cmd, DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), param_warnings: Vec::new() });
+    }
     // Explicit preservation records removed source edges; the default breaks the remaining link.
     let preserve = match p.get("preserve_projection_link") {
         None => false,
@@ -5719,7 +5788,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
     let point_ref_str = str_(p, "point").ok_or_else(|| bad(cmd, "missing `point`"))?.to_owned();
     let explicit_offset = match p.get("offset") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(vec2(v).ok_or_else(|| bad(cmd, "`offset` must be [dx, dy]"))?),
+        Some(v) => Some(move2(v).ok_or_else(|| bad(cmd, "`offset` must be [dx, dy]"))?),
     };
     let distance = match p.get("distance") {
         None | Some(Value::Null) => None,
