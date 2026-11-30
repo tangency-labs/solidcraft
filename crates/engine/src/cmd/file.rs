@@ -3654,7 +3654,8 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     if s.path.as_deref().is_some_and(|own| super::design_link::same_file(std::path::Path::new(own), target)) {
         return Err(bad(cmd, format!("{path} is this design's own file: package it to a new file, so the design stays as it is")));
     }
-    if let Some(link) = s.doc.links.values().find(|l| super::design_link::same_file(&super::design_link::resolve(s.path.as_deref(), &l.path), target)) {
+    if let Some(link) = s.doc.links.values().find(|l| super::design_link::same_file(&super::design_link::resolve(s.path.as_deref(), &l.path), target))
+    {
         return Err(bad(cmd, format!("{path} is a file this design links ({}): package it to a new file", link.path)));
     }
     if !keep_history {

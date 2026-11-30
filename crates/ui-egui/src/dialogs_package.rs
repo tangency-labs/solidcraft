@@ -77,7 +77,10 @@ pub(crate) fn report(app: &mut SolveApp, path: &str, r: &Value) {
             }
             let count = missing.len().to_string();
             let first = crate::i18n::tr_diagnostic(first);
-            app.set_localized_status(solidcraft_ui_text::format("package.done_missing", &[("path", &shown), ("count", &count), ("first", &first)]), true);
+            app.set_localized_status(
+                solidcraft_ui_text::format("package.done_missing", &[("path", &shown), ("count", &count), ("first", &first)]),
+                true,
+            );
         }
     }
 }
@@ -117,7 +120,11 @@ mod tests {
     fn links_that_could_not_come_in_are_said_in_the_status() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         report(&mut app, "p.sc", &json!({"not_included": ["the history of plate couldn't be brought in"]}));
-        assert!(app.messages.iter().any(|m| m.text.contains("p.sc") && m.text.contains('1')), "{:?}", app.messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+        assert!(
+            app.messages.iter().any(|m| m.text.contains("p.sc") && m.text.contains('1')),
+            "{:?}",
+            app.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
+        );
         assert!(app.session.log.iter().any(|l| l.contains("plate")));
     }
 }

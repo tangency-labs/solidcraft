@@ -1196,7 +1196,8 @@ fn open_linked(
             }
             Err(why) => {
                 part.doc_mut().links.remove(&c);
-                let warning = format!("the history of {name} in {shown} couldn't be brought in, so it comes in as its bodies, without history: {why}");
+                let warning =
+                    format!("the history of {name} in {shown} couldn't be brought in, so it comes in as its bodies, without history: {why}");
                 out.missed.push(warning.clone());
                 out.warnings.push(warning);
             }

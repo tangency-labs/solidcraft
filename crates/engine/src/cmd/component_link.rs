@@ -36,7 +36,7 @@ use crate::{EngineError, Result, Session};
 
 #[path = "component_extract.rs"]
 mod extract;
-pub(crate) use extract::{Unlinked, unlinked};
+pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
 
