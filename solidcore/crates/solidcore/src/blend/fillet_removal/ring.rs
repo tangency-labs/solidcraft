@@ -59,6 +59,7 @@ use crate::geom::object::NotifyOperation;
 use crate::geom::solution_array::SolutionType;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{max2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, PI};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
@@ -199,8 +200,8 @@ pub fn profile_line(s: &Surface, axis: &Axis, tol: f64) -> Option<([f64; 2], [f6
                 return None;
             }
             let sense = if dir.dot(axis.dir) < 0.0 { -1.0 } else { 1.0 };
-            let slope = sense * cn.semi_angle_deg.to_radians().tan();
-            let norm = slope.hypot(1.0);
+            let slope = sense * det::tan(cn.semi_angle_deg.to_radians());
+            let norm = det::hypot(slope, 1.0);
             Some(([cn.radius, z], [slope / norm, 1.0 / norm]))
         }
         _ => None,
@@ -324,7 +325,7 @@ fn shorter_than_neighbours(
     let [r0, r1] = rails else {
         return Ok(false);
     };
-    let width = (r1.at[0] - r0.at[0]).hypot(r1.at[1] - r0.at[1]);
+    let width = det::hypot(r1.at[0] - r0.at[0], r1.at[1] - r0.at[1]);
     for rail in rails {
         let mut reach: Option<f64> = None;
         for e in crate::topology::face::p4::edges(b, rail.across, None, false, None)? {
@@ -553,7 +554,7 @@ impl SeamIso {
         if (target.length() - radius).abs() > tol || target.dot(radial.cross(forward)).abs() > tol {
             return Err(refused(R::SeamTrimMissesNewVertex));
         }
-        let angle = target.dot(forward).atan2(target.dot(radial));
+        let angle = det::atan2(target.dot(forward), target.dot(radial));
         if angle <= 0.0 || !angle.is_finite() {
             return Err(refused(R::SeamTrimMissesNewVertex));
         }
@@ -1631,6 +1632,10 @@ impl RingFilletRemoval {
         // UV trims of the sharp edge on both tangent faces, and their domains to take
         // them in.
         // (nothing above writes the tangent faces' domains)
+        let mut kept = [Extent2d::default(); 2];
+        for (ii, domain) in kept.iter_mut().enumerate() {
+            *domain = crate::topology::face::p2::uv_domain(b, self.tan_face(ii)?)?;
+        }
         for ii in 0..2 {
             if let Some(domain) = self.tan_domains.get(ii).copied().flatten() {
                 super::chain_edit::include_trim(k, b, self.tan_face(ii)?, domain)?;
@@ -1657,13 +1662,19 @@ impl RingFilletRemoval {
             let Some(uv) = eu1::uv_trim_curve(b, eu)?.0 else {
                 return Err(uv_trim_not_made(eu));
             };
-            let mut face_domain: Extent2d = crate::topology::face::p2::uv_domain(b, face)?;
-            let uv_ivl = uv.natural_interval();
-            for kk in 0..=16u32 {
-                let p = uv.evaluate_point(k, uv_ivl.evaluate(f64::from(kk) / 16.0))?;
-                face_domain.add_point(Point2::new(p.x, p.y));
+            let bounds = uv
+                .certified_bounding_box(k, &uv.natural_interval())?
+                .ok_or_else(|| stopped(RemovalStop::NoCertifiedBox))?;
+            // The grown domains were windows to make the trims in: each face keeps its own
+            // and its trim's.
+            for (jj, domain) in kept.iter_mut().enumerate() {
+                if self.tan_face(jj)? == face {
+                    *domain = domain.union(&Extent2d::from_extent3d(&bounds));
+                }
             }
-            crate::topology::face::p2::set_uv_domain(b, face, &face_domain)?;
+        }
+        for (ii, domain) in kept.iter().enumerate() {
+            crate::topology::face::p2::set_uv_domain(b, self.tan_face(ii)?, domain)?;
         }
         Ok(())
     }
@@ -2177,8 +2188,31 @@ mod tests {
 
         assert!(widest_edge_tolerance(&b) <= tol);
         let mut removal = RingFilletRemoval::new(bevel, tol).for_rails(RingRails::Chamfer);
+        let old: Vec<(FaceId, Extent2d)> = b
+            .face_list()
+            .iter()
+            .map(|&f| (f, crate::topology::face::p2::uv_domain(&b, f).unwrap()))
+            .collect();
         removal.remove_face(&mut k, &mut b).unwrap();
         b.refresh_cached_topology();
+        for ii in 0..2 {
+            let face = removal.tan_face(ii).unwrap();
+            let old = old.iter().find(|(f, _)| *f == face).unwrap().1;
+            let eu = edge::edgeuse_of_face(&b, removal.sharp_edge().unwrap(), Some(face))
+                .unwrap()
+                .unwrap();
+            let uv = eu1::uv_trim_curve(&b, eu).unwrap().0.unwrap();
+            let trim = uv
+                .certified_bounding_box(&k, &uv.natural_interval())
+                .unwrap()
+                .unwrap();
+            let want = old.union(&Extent2d::from_extent3d(&trim));
+            let got = crate::topology::face::p2::uv_domain(&b, face).unwrap();
+            assert!(
+                got.is_contained_by(&want, 1e-9) && want.is_contained_by(&got, 1e-9),
+                "{ii}: {got:?} {want:?}"
+            );
+        }
         let [r, z] = removal.apex.unwrap();
         assert!((r - 6.0).abs() < 1e-9 && (z - 4.0).abs() < 1e-9, "{r} {z}");
         assert_eq!(b.face_list().len(), faces - 1);
@@ -2282,7 +2316,7 @@ mod tests {
         let a = 1.0_f64.to_radians();
         let tilted = Surface::from(Plane::from_normal(
             Point3::ZERO,
-            Vec3::new(a.sin(), 0.0, a.cos()),
+            Vec3::new(crate::math::det::sin(a), 0.0, crate::math::det::cos(a)),
         ));
         assert_eq!(profile_line(&tilted, &z_axis(), 1e-6), None);
     }

@@ -241,7 +241,8 @@ becomes a dimension of that side, and the other sides stay equal to it.
 `sketch.edit_text` take a `font`, the family or full name of an installed font ("DejaVu Sans") or the path
 of a `.ttf` / `.otf` file, and the **Edit Text** dialog has a **Font** field for it. An unknown font is an
 error, and the font is kept with the text in the design, so the text stays editable in it. `SOLIDCRAFT_FONT_DIRS`
-adds folders to the ones searched for installed fonts. On Windows, SolidCraft also reads installed
+adds folders to the ones searched for installed fonts. On Linux, SolidCraft also finds fonts
+registered with Fontconfig when its `fc-list` tool is available. On Windows, SolidCraft reads installed
 font files from the current user's and machine's `Software\Microsoft\Windows NT\CurrentVersion\Fonts`
 registry keys, including absolute file paths outside the standard Windows and per-user Fonts
 folders. Restart SolidCraft after installing fonts to refresh the cached list. A text's `height`, its
@@ -445,6 +446,16 @@ another offset. Periodic intent is stored on each curve and survives save, reope
 While drawing a fit spline, click its starting point after three distinct samples to close
 it smoothly. Right-click finishes an ordinary natural fit. Offset accepts both ellipse
 handles and dense fitted curves; the second click sets the side and distance from the curve.
+
+**Control Point Spline** draws a cubic unless you give it another degree. While the tool runs,
+the sketch palette's **Feature Options** has a **Degree** row: type a whole number from 1 to 9, or
+use its arrows. The preview follows it, also for a spline already being drawn, and the degree stays
+for the next spline until you change it. A spline with fewer than degree + 1 control points takes
+the highest degree its points allow. Clicking the first control point again closes the spline
+into a loop once it has degree + 1 points; a closed spline takes degree 3 to 9, so at degree 1 or 2
+it does not close. In a 3D sketch, a spline that leaves the plane is a 3D control point spline,
+which is always a cubic. In a script, `sketch.spline.control_point` takes the same `degree`
+(default 3).
 
 **Fit Spline Within Tolerance** turns a contour of many points into one smooth spline: give
 the points (2 to 10000, plain coordinates, in order along the contour) and a tolerance
@@ -664,8 +675,12 @@ selection leaves the tool ready for ordinary picking.
 Coincident accepts an exact selection of two points or a point and a curve. Midpoint
 accepts one point and one line, in either selection order, or two lines: the second line
 moves (keeping its length) until its midpoint sits on the first line's midpoint,
-and stays centred there as either line changes. Symmetry accepts two distinct
-points and one symmetry line, regardless of where the line occurs in the selection.
+and stays centred there as either line changes. Symmetry takes two entities that
+mirror each other (two points, two lines, or two circles or arcs) and the line or point they
+mirror about, in any order: what each pick is decides its role. Two points or two circles and
+a line mirror about the line. Two lines or two circles and a point mirror about the point. With three lines,
+the one construction line or centerline among them is the symmetry line. With three lines
+without one, or three points, the last pick is the symmetry line or centre.
 Successful constraints clear the selection; rejected constraints preserve it.
 
 Under-constrained geometry is blue and fully constrained geometry turns dark, and the status
@@ -759,3 +774,45 @@ and association survive save/reopen and undo/redo. Symmetric offsets share one d
 Two Sides has an independent distance for each side. Disconnected selected curves or chains are
 all offset. Breaking an association retains its current geometry and removes that association's
 driver. Older offsets retain their saved fixed distances.
+
+## 3D Brush
+
+Use **3D Brush** in the Model or Sketch toolbar, or press **W**, to sketch ideas and annotations
+in 3D. When no sketch is open, SolidCraft creates the next available sketch named `Brush1`,
+`Brush2`, and so on. To continue a sketch, right-click its Browser row or one of its strokes
+and choose **3D Brush**. The view stays where it is.
+
+Drag in the viewport to draw. The stroke follows the pointer on a plane facing the camera.
+Hover over a body or an earlier stroke to highlight it and set the plane through that point.
+The last depth stays set as the cursor moves into empty space. The grid has no effect on depth.
+Before the first hover, the plane passes through the view target. Orbit to draw on a plane at
+a different angle. The strokes have a model-space diameter and can pass in front of or behind
+other geometry in orthographic and perspective views.
+
+Choose white, black, red, yellow, green, or blue. Open **Custom color** to use the color wheel
+or paste a hex color. Use **Sample color and width** to pick both from a stroke or pick a body's
+color. The brush keeps its color and width when you leave and start 3D Brush again. The
+width slider adjusts its range to the current zoom.
+
+With **3D Brush** active, click the **Erase Stroke** icon next to the colors or press
+**Shift+W**. Click or drag over strokes to erase them. One gesture is one undo step. Press
+**W** or choose a color to return to drawing. Removing the last stroke deletes the sketch if
+it contains nothing else. Both shortcuts can be changed in **File › Keyboard Shortcuts**.
+
+Press **Esc** to leave 3D Brush and keep the sketch open. Press **Esc** again to finish the sketch
+when **Double Esc finishes the sketch** is enabled.
+
+Click a stroke to select it, **Shift**-click to add strokes, or drag a selection box.
+A selected sketch in the Browser selects all its strokes as a group. Selected strokes turn dark
+blue. Drag a selected stroke to move the whole group in the plane of the view. To rotate the group
+around its center, enable Preferences › Navigation › Mouse › **Rotate 3D Brush strokes with
+Option/Alt-drag**, then hold **Option** (**Alt**) while dragging a stroke.
+
+Right-click the selection and choose **Edit Stroke** to preview a new color or width. A width
+change gives every selected stroke the same diameter. Use **Scale** to resize the group
+uniformly about its center, including the stroke diameters. Use Copy and Paste on one or more
+selected strokes to place a copy near the cursor, with the same widths, colors, and spacing.
+Use **Paste in Place** to keep their original position. Paste into an open sketch or let
+SolidCraft create a new 3D Brush sketch.
+
+Strokes and their styling are saved with the design. Undo and Redo work for stroke changes.

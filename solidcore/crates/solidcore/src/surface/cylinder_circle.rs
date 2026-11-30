@@ -2,7 +2,7 @@
 
 use std::f64::consts::TAU;
 
-use crate::math::Vec3;
+use crate::math::{det, Vec3};
 
 /// A cylinder: a point of its axis, its unit axis and its radius.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,13 +118,13 @@ pub fn arc_toward(a: Vec3, b: Vec3, centre: Vec3, axis: Vec3, out: Vec3, tol: f6
     let side = out * (1.0 / out.length());
     let way = |n: Vec3| {
         let y_axis = n.cross(x_axis);
-        let mut sweep = (b - centre).dot(y_axis).atan2((b - centre).dot(x_axis));
+        let mut sweep = det::atan2((b - centre).dot(y_axis), (b - centre).dot(x_axis));
         // An arc length, not an angle, against the length tolerance.
         if sweep * radius <= tol {
             sweep += TAU;
         }
         let half = sweep / 2.0;
-        let mid = centre + (x_axis * half.cos() + y_axis * half.sin()) * radius;
+        let mid = centre + (x_axis * det::cos(half) + y_axis * det::sin(half)) * radius;
         (
             Arc {
                 x_axis,
@@ -215,7 +215,7 @@ mod tests {
         let r = 1.0e5;
         let (a, b) = (
             Vec3::new(r, 0.0, 0.0),
-            Vec3::new(r * 0.02f64.cos(), r * 0.02f64.sin(), 0.0),
+            Vec3::new(r * det::cos(0.02), r * det::sin(0.02), 0.0),
         );
         let arc = arc_toward(
             a,
@@ -233,7 +233,7 @@ mod tests {
     fn a_short_arc_through_its_midpoint_is_an_arc() {
         let at = |deg: f64| {
             let t = deg.to_radians();
-            Vec3::new(10.0 * t.cos(), 10.0 * t.sin(), 0.0)
+            Vec3::new(10.0 * det::cos(t), 10.0 * det::sin(t), 0.0)
         };
         let arc = circle_arc_through(
             at(0.0),
@@ -269,7 +269,7 @@ mod tests {
             arc.sweep
         );
         let half = arc.sweep / 2.0;
-        let mid = (arc.x_axis * half.cos() + arc.y_axis * half.sin()) * arc.radius;
+        let mid = (arc.x_axis * det::cos(half) + arc.y_axis * det::sin(half)) * arc.radius;
         assert!((mid - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-9, "{mid:?}");
     }
 
@@ -288,7 +288,7 @@ mod tests {
             )
             .unwrap();
             let half = arc.sweep / 2.0;
-            let mid = (arc.x_axis * half.cos() + arc.y_axis * half.sin()) * arc.radius;
+            let mid = (arc.x_axis * det::cos(half) + arc.y_axis * det::sin(half)) * arc.radius;
             assert!((mid.x - mid_x).abs() < 1e-9, "{mid:?}");
         }
         assert!(arc_toward(

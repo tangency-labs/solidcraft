@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 
+use solidcore::math::det;
 use solidcore_ops::check::CheckLevel;
 use solidcore_ops::Body;
 use solidcore_record::brep::{
@@ -426,7 +427,7 @@ fn failed(body: &Body) -> Vec<u32> {
 /// edges): the heal grew no tolerance.
 fn no_tolerance_grew(before: &Record, after: &Record, moved: f64) {
     let dist = |a: [f64; 3], b: [f64; 3]| {
-        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        (det::powi(a[0] - b[0], 2) + det::powi(a[1] - b[1], 2) + det::powi(a[2] - b[2], 2)).sqrt()
     };
     for v in &after.vertices {
         let near: Vec<f64> = before
@@ -726,7 +727,7 @@ fn a_block_notched_twice_the_tolerance_deep_is_valid() {
             assert_eq!(failed(&body), [0_u32; 0], "{case}");
             // the block's six faces and the notch's three, with the front face in two
             assert_eq!(body.counts().unwrap(), [10, 24, 16], "{case}");
-            let notch = 50.0_f64.powi(3) - body.volume(1e-9).unwrap();
+            let notch = det::powi(50.0_f64, 3) - body.volume(1e-9).unwrap();
             let want = 10.0 * 50.0 * depth;
             assert!(
                 (notch - want).abs() <= 1e-6 * want,
@@ -1436,6 +1437,68 @@ fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let bow = 1.05 * limit;
     let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
     assert!(failed(&body).contains(&59), "{:?}", failed(&body));
+}
+
+#[test]
+fn a_trusted_cube_with_a_gapped_corner_is_reported() {
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[0, 1, 5, 4],
+        &[2, 3, 7, 6],
+        &[1, 2, 6, 5],
+        &[0, 4, 7, 3],
+    ];
+    let gap_of = |gap: f64, corner_tol: Option<f64>, edge_tol: Option<f64>| {
+        let mut r = with_vertex_gap(
+            polyhedron(&corners, &cycles, TOLS),
+            [10.0, 0.0, 0.0],
+            [0.0, 0.0, gap],
+        );
+        let c = r
+            .vertices
+            .iter()
+            .position(|v| v.point == [10.0, 0.0, gap])
+            .unwrap() as u32;
+        if let Some(t) = corner_tol {
+            r.vertices[c as usize].tolerance = t;
+        }
+        if let Some(t) = edge_tol {
+            for e in r.edges.iter_mut().filter(|e| e.vertices.contains(&c)) {
+                e.tolerance = t;
+            }
+        }
+        let (body, _) = Body::from_record(&r, true).unwrap();
+        failed(&body)
+    };
+    // The gap is inside half the corner's 1e-3 tolerance.
+    assert!(gap_of(2e-4, None, None).is_empty());
+    // A 3e-4 corner leaves a 2e-4 gap over its 1.5e-4 limit: the four vertex/edge and
+    // vertex/face gap tests report it.
+    assert_eq!(
+        gap_of(2e-4, Some(3e-4), None),
+        vec![0, 0, 0, 1, 1, 2, 2, 2, 3]
+    );
+    // Where the edge curve's end is farther than the vertex and edge tolerances allow, the
+    // pointer check reports test 61 before the tolerance pass runs.
+    assert_eq!(gap_of(2e-4, Some(1e-5), Some(1e-5)), vec![61, 61, 61]);
+    assert_eq!(gap_of(2e-3, None, None), vec![61, 61, 61]);
+    // An edge tolerance wide enough for the curve end lets the tolerance pass report the
+    // 2e-3 gap itself.
+    assert_eq!(
+        gap_of(2e-3, Some(1e-3), Some(3e-3)),
+        vec![0, 0, 0, 1, 1, 2, 2, 2, 3]
+    );
 }
 
 /// A block `size` wide on a square base whose top is a ridge `ridge` long along x at half its
