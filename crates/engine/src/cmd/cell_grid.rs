@@ -206,7 +206,8 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         keyword(p, "shape", cmd, solidcore_record::cell_grid::CellShape::Hexagon, "hexagon, square, triangle, circle, polygon, voronoi or sketch")?
     };
-    if !matches!(shape, solidcore_record::cell_grid::CellShape::Voronoi) {
+    // The parse above took `shape` exactly as the record's snake_case name, so the string tells.
+    if p.get("shape").and_then(Value::as_str) != Some("voronoi") {
         refuse_voronoi_params(p, cmd)?;
     }
     let cell = if is_sketch {
