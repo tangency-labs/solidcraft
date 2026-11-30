@@ -101,8 +101,14 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot, _inputs: &mut [S
 /// only) and the tab roots. A relief picked with no bit typed starts from Dogbone's bit.
 fn relief_rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot) -> bool {
     let picked = tipped(ui, "ui.tab_slot.relief_tip", |ui| {
-        choice_row(ui, "ui.tab_slot.relief", "tab_slot_relief", &mut t.relief, &["ui.tab_slot.relief_none", "ui.tab_slot.relief_dogbone", "ui.dogbone.t_bone"])
-            .changed()
+        choice_row(
+            ui,
+            "ui.tab_slot.relief",
+            "tab_slot_relief",
+            &mut t.relief,
+            &["ui.tab_slot.relief_none", "ui.tab_slot.relief_dogbone", "ui.dogbone.t_bone"],
+        )
+        .changed()
     });
     if t.relief == 0 {
         return false;
@@ -113,7 +119,8 @@ fn relief_rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot) -> bool {
     let enter = tipped(ui, "ui.tab_slot.bit_diameter_tip", |ui| expr_row(ui, "ui.tab_slot.bit_diameter", &mut t.bit_diameter));
     if t.relief == 2 {
         tipped(ui, "ui.tab_slot.relief_side_tip", |ui| {
-            choice_row(ui, "ui.tab_slot.relief_side", "tab_slot_relief_side", &mut t.relief_side, &["ui.dogbone.longer", "ui.dogbone.shorter"]).changed()
+            choice_row(ui, "ui.tab_slot.relief_side", "tab_slot_relief_side", &mut t.relief_side, &["ui.dogbone.longer", "ui.dogbone.shorter"])
+                .changed()
         });
     }
     tipped(ui, "ui.tab_slot.relief_tab_roots_tip", |ui| {
