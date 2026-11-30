@@ -1369,6 +1369,46 @@ mod tests {
         }
     }
 
+    /// Relief design O2 (8): a relieved slot is cut as planned. Each 10.2 x 6.2 slot through S's 6
+    /// (379.44) loses 4 corners more: a 3 mm dogbone `r²(π/2 − 1)` each, 410.2630 a slot; a
+    /// T-bone on either wall `πr²/2` each (chords 3 + 3 < 6.2), 464.2630. Two slots. Without
+    /// root reliefs T only gains its two 10 x 6 x 7 tabs (44040).
+    #[test]
+    fn a_relieved_slot_is_cut_with_its_corners() {
+        use solidcore::dogbone::{Side, Style};
+        use std::f64::consts::PI;
+        let (s, p) = bottom();
+        let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
+        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let dog = 379.44 + 54.0 * (PI / 2.0 - 1.0);
+        let tbone = 379.44 + 27.0 * PI;
+        assert!((dog - 410.2630).abs() < 1e-4 && (tbone - 464.2630).abs() < 1e-4);
+        for (style, slot) in [
+            (Style::Normal, dog),
+            (Style::TBone { side: Side::Longer }, tbone),
+            (
+                Style::TBone {
+                    side: Side::Shorter,
+                },
+                tbone,
+            ),
+        ] {
+            let spec = TabSlotSpec {
+                relief: Some(SlotRelief {
+                    tab_roots: false,
+                    ..relief(3.0, style)
+                }),
+                ..spec2()
+            };
+            let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
+            let want = 96000.0 - 2.0 * slot;
+            let got = v(&cut.slot_plate);
+            assert!((got - want).abs() < 1e-6, "{style:?} {got} {want}");
+            let t = v(&cut.tab_plate);
+            assert!((t - 44040.0).abs() < 1e-6, "{style:?} {t}");
+        }
+    }
+
     /// Relief design 6 through the plan: 10 tabs of 10 in the 120 stretch with ends of 5 need
     /// `110 + 9 g_min` ≤ 120, so `g_min` ≤ 1.111. Laser (0.7) and a T-bone on the long walls
     /// (reach 0, 0.7) fit; a 3 mm dogbone (reach `1.5 (1 − 1/√2)`, `g_min` 1.57868) is
