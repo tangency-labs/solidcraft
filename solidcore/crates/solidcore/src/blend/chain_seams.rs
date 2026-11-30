@@ -7,11 +7,11 @@
 //! that crosses the seam in that continued chart: insertion then finds no vertex sector for the
 //! piece one period off (status 1006), and a closed round's end row misses its start at the Join
 //! ("Corner Edge Computation Failure"). Where no edge of a face beside the chain but the
-//! chain's meets the chain, the face has a seam and the chain leaves it a gap, the seam is turned into the middle of the
-//! widest gap ([`seam_turns_off_chain`], [`turn_seams`]): there it is as far from the chain's
-//! edges as a ruling can be, out of the band the blend covers (the face's other loops are not
-//! counted: the seam may cross them, as it may anywhere). [`seams_back`] puts it back after the
-//! blend.
+//! chain's meets the chain, the face has a seam and the chain leaves it a gap, the seam is
+//! turned into the middle of the widest gap ([`seam_turns_off_chain`], [`turn_seams`]): there it
+//! is as far from the chain's edges as a ruling can be, out of the band the blend covers (the
+//! face's other loops are not counted: the seam may cross them, as it may anywhere).
+//! [`seams_back`] puts it back after the blend.
 //!
 //! Cylinders only. On a true cone or a sphere the turn builds an invalid blend where the
 //! untouched twin builds a valid one (solidcore#3459): [`turn_seam`] makes the face's UV trim
@@ -24,14 +24,14 @@
 //! | [`seam_turns_off_chain`]  | the turns the faces beside a chain take: which faces, to which surfaces |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
-//! | [`analytic_seam_in_gap`]  | a cylinder's, cone's, sphere's or torus's surface turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
+//! | [`analytic_seam_in_gap`]  | a cylinder, cone, sphere, torus or other surface of revolution turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
 //! | [`spline_seam_in_gap`]    | a closed B-spline's or extrusion's, by the chain's trim curves' certified boxes ([`spline_seam_at`]); for `seam_pieces` |
 //!
 //! The Roll-over's second pass (`blend_corner::rollover::chain_off_seams`, #19505) and the
 //! short seam pieces of a blend's chain (`blend::seam_pieces`, #19691, #23648) take a chain off a
 //! seam that meets it, joining the chain's pieces the seam split; they use the gaps and the turns
 //! here. The turn here takes no chain edge off: the seam does not meet the chain, so the chain's
-//! edges stay as they are.
+//! edges and vertices keep their identities (their trim curves on the face are made again).
 //!
 //! A band that wraps the whole turn (a groove round a pin) leaves no gap: the face is left as
 //! it is.
@@ -42,8 +42,11 @@
 //! angle, which varies along the chain), so no test before the session tells which seams it
 //! reaches. A blend beside a turned seam that built before builds the same solid, its seam put
 //! back on the input's ruling; the seam edge and the vertices it ends at are made again. The
-//! turn edits only edges of the turned face, none of which meets the chain, so the edges and
-//! vertices beside the chain that a refusal names are the given body's.
+//! turn splits and joins only edges of the turned face off the chain, none of which meets it,
+//! and keeps the identities of the chain's edges and vertices (their trim curves on the face are
+//! made again): the edges and vertices beside the chain that a refusal names are the given
+//! body's. No face is turned onto a surface another face already lies on, so [`seams_back`]
+//! finds only the turned faces.
 //!
 //! The gap's window reads a circle's arc from its vertices, and any other chain edge by its own
 //! interval on its curve: an edge across the start of a closed curve that is not periodic is
@@ -109,8 +112,14 @@ pub fn seam_turns_off_chain(
         let (s, z) = edge::start_end_vertices(b, e)?;
         chain_vertices.extend([s, z].into_iter().flatten());
     }
-    let mut turns = Vec::new();
+    let mut turns: Vec<(FaceId, TurnedSeam)> = Vec::new();
     for f in faces {
+        let Some(was) = b.face(f)?.surface.clone() else {
+            continue;
+        };
+        if !matches!(was.kind(), SurfaceKind::Cone(c) if c.is_cylinder()) {
+            continue;
+        }
         // a seam edge, and no other edge of the face than the chain's at a vertex of the chain:
         // the turn edits only edges of the face away from the chain, so an entity a refusal
         // names beside the chain is the given body's
@@ -130,27 +139,30 @@ pub fn seam_turns_off_chain(
         if !seamed || meets {
             continue;
         }
-        let Some(was) = b.face(f)?.surface.clone() else {
-            continue;
-        };
         let mut on: Vec<EdgeId> = Vec::new();
         for &e in chain {
             if edge::faces(b, e, None)?.contains(&f) {
                 on.push(e);
             }
         }
-        let turned = match was.kind() {
-            SurfaceKind::Cone(c) if c.is_cylinder() => match window_tolerance(b, &on)? {
-                Some(tol) => seam_in_gap(k, b, f, &on, tol, stored_arc)?
-                    .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
-                    .map(|(turned, _)| turned),
-                None => None,
-            },
-            _ => None,
-        };
-        let Some(turned) = turned else {
+        let Some(tol) = window_tolerance(b, &on)? else {
             continue;
         };
+        let Some((turned, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
+            .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
+        else {
+            continue;
+        };
+        // [`seams_back`] finds the turned faces by their turned surface: no other face, before
+        // or turned, may already lie on it
+        let key = cylinder_placed(&turned);
+        let mut taken = turns.iter().any(|(_, t)| cylinder_placed(&t.turned) == key);
+        for &g in b.face_list() {
+            taken |= g != f && b.face(g)?.surface.as_ref().and_then(cylinder_placed) == key;
+        }
+        if taken {
+            continue;
+        }
         turns.push((f, TurnedSeam { was, turned }));
     }
     Ok(turns)
@@ -266,6 +278,9 @@ pub fn analytic_seam_in_gap(
     seam_in_gap(k, b, f, arcs, tol, step_arc)
 }
 
+/// A chain edge's curve and STEP interval, read with a tolerance ([`step_arc`], [`stored_arc`]).
+type ArcReader = fn(&Kernel, &Brep, EdgeId, f64) -> Result<(Curve, Extent1d)>;
+
 /// [`analytic_seam_in_gap`] with each arc read by `read`.
 fn seam_in_gap(
     k: &Kernel,
@@ -273,7 +288,7 @@ fn seam_in_gap(
     f: FaceId,
     arcs: &[EdgeId],
     tol: f64,
-    read: fn(&Kernel, &Brep, EdgeId, f64) -> Result<(Curve, Extent1d)>,
+    read: ArcReader,
 ) -> Result<Option<(Surface, f64)>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);

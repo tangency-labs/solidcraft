@@ -166,7 +166,7 @@ fn equals_twin(dx: f64, kind: Blend, size: f64, seam: f64) {
     // the opening's +Y point, on the pin r 3 about (20, y, 5)
     let at = [20.0 + dx, -9.0, 5.0 + (9.0 - dx * dx).sqrt()];
     let twin_body = cross_hole(pin(), twin, dx);
-    assert_eq!(turns(&twin_body, at), 0, "the twin takes a seam turn");
+    assert_eq!(turns(&twin_body, at), 0, "the twin takes no seam turn");
     let reference = blended(&twin_body, kind, size, at)
         .unwrap_or_else(|e| panic!("the twin (seam at {twin}) builds: {e}"));
     let body = cross_hole(pin(), seam, dx);
@@ -214,12 +214,48 @@ fn chamfer_0_3_beside_the_pins_seam_equals_its_twin() {
     equals_twin(1.0, Blend::Chamfer, 0.3, SEAM);
 }
 
+/// A round too large for the opening, beside the pin's seam: the turned pass is refused as the
+/// twin's untouched one is (the same `Debug` text, entities named by their places in the body
+/// as given), and the rollback gives the body back as it was: its counts, volume and validity,
+/// its seam on its ruling.
+#[test]
+fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body() {
+    all_fixes();
+    let dx = 0.5;
+    let sides = (((dx + 1.0) / 3.0).acos() + ((dx - 1.0) / 3.0).acos()).to_degrees();
+    let twin = 0.5 * sides - 180.0;
+    let at = [20.0 + dx, -9.0, 5.0 + (9.0 - dx * dx).sqrt()];
+    let twin_body = cross_hole(pin(), twin, dx);
+    assert_eq!(turns(&twin_body, at), 0, "the twin takes no seam turn");
+    let e = edge_near(&twin_body, at);
+    let want = match blend(&twin_body, Blend::Round, &[e], &[3.0], &[], Corners::Filled) {
+        Ok(_) => panic!("the twin's round of 3 builds"),
+        Err(why) => format!("{why:?}"),
+    };
+    let body = cross_hole(pin(), SEAM, dx);
+    assert_eq!(turns(&body, at), 1, "the seam at {SEAM} is turned");
+    let (given, counts) = (volume(&body), body.counts().unwrap());
+    let e = edge_near(&body, at);
+    match blend(&body, Blend::Round, &[e], &[3.0], &[], Corners::Filled) {
+        Ok(_) => panic!("the round of 3 builds"),
+        Err(why) => assert_eq!(format!("{why:?}"), want),
+    }
+    assert_eq!(body.counts().unwrap(), counts, "counts");
+    assert!(rel(volume(&body), given) < 1e-12, "volume");
+    assert!(body.check(CheckLevel::All).unwrap().is_valid(), "valid");
+    assert!(
+        pin_seam_back(&body, SEAM),
+        "the seam at {SEAM}: {:?}",
+        pin_seams(&body)
+    );
+}
+
 /// A sweep of the seam through the band beside the opening: every placement builds the blend of
 /// the placement `twin`, far from it. The failures, listed.
 fn sweep(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], twin: f64) {
     all_fixes();
     let twin_body = build(twin);
-    assert_eq!(turns(&twin_body, at), 0, "the twin takes a seam turn");
+    assert_eq!(turns(&twin_body, at), 0, "the twin takes no seam turn");
     let reference = blended(&twin_body, Blend::Round, size, at)
         .unwrap_or_else(|e| panic!("the twin (seam at {twin}) builds: {e}"));
     let mut failed = Vec::new();
