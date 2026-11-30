@@ -485,25 +485,28 @@ fn boxed(x: f64) -> Value {
     json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}})
 }
 
-/// Text that reads as a path under a key that is not about files asks an endpoint's model (its
-/// only way to files is the app) but not an agent program, which reads files itself; a file
-/// parameter asks both.
+/// The chat judges each request by the running agent's kind: an endpoint's model (or an agent not
+/// known) is asked about files, a file parameter or text that reads as a path; an agent program
+/// (ACP), which has the machine already, is not.
 #[test]
-fn path_text_asks_an_endpoint_but_not_an_agent_program() {
-    let cases = [
-        (None, json!({"name": "/home/u/Documents/secret.png"}), true),
-        (Some(agents::Kind::Api), json!({"name": "/home/u/Documents/secret.png"}), true),
-        (Some(agents::Kind::Anthropic), json!({"name": "/home/u/Documents/secret.png"}), true),
-        (Some(agents::Kind::Acp), json!({"name": "/home/u/Documents/secret.png"}), false),
-        (Some(agents::Kind::Acp), json!({"file": "/home/u/Documents/secret.png"}), true),
-    ];
-    for (kind, params, asks) in cases {
+fn files_ask_an_endpoint_but_not_an_agent_program() {
+    let path_text = json!({"command": "solid.box", "params": {"name": "/home/u/Documents/secret.png"}});
+    let file_param = json!({"command": "solid.box", "params": {"file": "/home/u/Documents/secret.png"}});
+    let save = json!({"command": "file.save_as", "params": {"path": "/home/u/Documents/part.sc"}});
+    let mut cases = Vec::new();
+    for request in [path_text, file_param, save] {
+        cases.push((None, request.clone(), true));
+        cases.push((Some(agents::Kind::Api), request.clone(), true));
+        cases.push((Some(agents::Kind::Anthropic), request.clone(), true));
+        cases.push((Some(agents::Kind::Acp), request, false));
+    }
+    for (kind, request, asks) in cases {
         let (mut app, tx) = app_in_a_turn();
         app.agent_chat.running_kind = kind;
-        let _reply = ask(&tx, "engine.execute", json!({"command": "solid.box", "params": params}));
+        let _reply = ask(&tx, "engine.execute", request.clone());
         pump_tools(&mut app);
-        assert_eq!(!app.agent_chat.held.is_empty(), asks, "{kind:?} {params}");
-        assert_eq!(app.chat_jobs.held.is_empty(), asks, "{kind:?} {params}");
+        assert_eq!(!app.agent_chat.held.is_empty(), asks, "{kind:?} {request}");
+        assert_eq!(app.chat_jobs.held.is_empty(), asks, "{kind:?} {request}");
     }
 }
 

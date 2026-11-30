@@ -29,17 +29,20 @@ pub enum Verdict {
 }
 
 /// What the agent can reach without the app. An agent program on this computer (ACP: Claude
-/// Code, Codex and the like) reads and writes the user's files itself, so the gate asks it only
-/// about the files the app's own file commands and file parameters name. A model behind an
-/// endpoint has no tools but the app's: for it, any text that reads as a path asks as well, so a
-/// prompt in a design or a page can't reach the user's files through the app. Unknown agents are
-/// taken to be endpoints.
+/// Code, Codex and the like, driving the app over MCP) already reads and writes the user's files,
+/// runs code and reaches the network itself, so the gate asks it nothing about files, plugins or
+/// uploads: asking would protect nothing. It is asked only before undoing the user's own work
+/// from before its turn. A model behind an endpoint has no tools but the app's: it is asked about
+/// every file, plugin run and upload, and about any text that reads as a path, so a prompt in a
+/// design or a page can't reach the user's files through the app. Unknown agents are taken to be
+/// endpoints. Malformed requests (parameters that are not named fields, a batch without steps)
+/// are refused for every agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Reach {
     /// The app's tools are its only way to files.
     #[default]
     AppOnly,
-    /// It reads and writes files on this computer itself.
+    /// It reads and writes files, runs code and reaches the network on this computer itself.
     OwnFiles,
 }
 
@@ -245,11 +248,9 @@ const MAX_PARAM_VALUES: usize = 100_000;
 /// (any value, for a command that is about files by its nature), in nested objects and arrays as
 /// well. Parameters too deep or too large to read through count as naming a file. `id`: the
 /// command (empty for methods that are not commands).
-fn names_a_file(id: &str, params: &Value, reach: Reach) -> Option<String> {
+fn names_a_file(id: &str, params: &Value) -> Option<String> {
     struct Walk {
         by_nature: bool,
-        /// Text under any key that reads as a path ([`reads_as_path`]) counts too.
-        any_path: bool,
         names: Vec<String>,
         seen: usize,
         too_big: bool,
@@ -291,7 +292,7 @@ fn names_a_file(id: &str, params: &Value, reach: Reach) -> Option<String> {
                 return;
             }
             match v {
-                Value::String(s) if self.any_path && reads_as_path(s) => self.names.push(s.chars().take(200).collect()),
+                Value::String(s) if reads_as_path(s) => self.names.push(s.chars().take(200).collect()),
                 Value::Object(o) => {
                     for k in FILE_KEYS {
                         if let Some(x) = o.get(*k) {
@@ -314,7 +315,7 @@ fn names_a_file(id: &str, params: &Value, reach: Reach) -> Option<String> {
             }
         }
     }
-    let mut walk = Walk { by_nature: is_file_verb(id), any_path: reach == Reach::AppOnly, names: Vec::new(), seen: 0, too_big: false };
+    let mut walk = Walk { by_nature: is_file_verb(id), names: Vec::new(), seen: 0, too_big: false };
     walk.any_value(params, 0);
     if walk.too_big {
         return Some("(parameters too large to check)".into());
@@ -362,6 +363,14 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     if let Some(kind) = not_named_fields(params) {
         return refuse_shape(id, kind);
     }
+    // Undo past this turn's first change takes back the user's own work.
+    if id == "edit.undo" && undo_left == 0 {
+        return Verdict::Ask(format!("{id} (a step from before this message)"));
+    }
+    // An agent program has the machine already: files, plugins and uploads are no question.
+    if reach == Reach::OwnFiles {
+        return Verdict::Run { change: !reads_only(id) };
+    }
     // External executable code always needs a user decision; the digest is not consent by itself.
     if id == "plugin.run" {
         let shown =
@@ -383,15 +392,11 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
     }
-    if let Some(p) = names_a_file(id, params, reach) {
+    if let Some(p) = names_a_file(id, params) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));
     }
     if file_command && !reads_only(id) {
         return Verdict::Ask(with_slicer(id.to_string()));
-    }
-    // Undo past this turn's first change takes back the user's own work.
-    if id == "edit.undo" && undo_left == 0 {
-        return Verdict::Ask(format!("{id} (a step from before this message)"));
     }
     Verdict::Run { change: !reads_only(id) }
 }
@@ -449,7 +454,8 @@ pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) 
         // A picture saved to a file names it.
         // The folders the request may use (`allow_paths`, `design_folders`) are the chat's own
         // limits, added to every request, not files the picture is written to.
-        "ui.screenshot" | "ui.render" => match names_a_file("ui.render.export", &without_limits(params), reach) {
+        "ui.screenshot" | "ui.render" if reach == Reach::OwnFiles => Verdict::Run { change: false },
+        "ui.screenshot" | "ui.render" => match names_a_file("ui.render.export", &without_limits(params)) {
             Some(_) if is_scratch(params) => Verdict::Run { change: false },
             Some(p) => Verdict::Ask(format!("{method}: {p}")),
             None => Verdict::Run { change: false },
@@ -728,7 +734,8 @@ mod tests {
     #[test]
     fn files_under_other_keys_and_in_lists_ask() {
         let exec_as = |id: &str, p: &Value, reach| request_as("engine.execute", &json!({"command": id, "params": p}), 5, reach);
-        // File parameters and the commands that are about files ask whatever the agent.
+        // File parameters and the commands that are about files ask an endpoint's model; an agent
+        // program has the files already.
         for (id, p) in [
             // Writes the overlay PNG.
             ("inspect.compare_picture", json!({"reference": "a", "overlay": "/home/u/Documents/victim.png"})),
@@ -740,9 +747,8 @@ mod tests {
             // Reads the HDR its environment names to check the render.
             ("render.preflight", json!({"environment": {"kind": "hdr", "path": "sky"}})),
         ] {
-            for reach in [Reach::AppOnly, Reach::OwnFiles] {
-                assert!(matches!(exec_as(id, &p, reach), Verdict::Ask(_)), "{id} {p} {reach:?}");
-            }
+            assert!(matches!(exec_as(id, &p, Reach::AppOnly), Verdict::Ask(_)), "{id} {p}");
+            assert!(matches!(exec_as(id, &p, Reach::OwnFiles), Verdict::Run { .. }), "{id} {p}");
         }
         // Text that reads as a path under any other key, or in a list (a nested struct the engine
         // reads from its fields in order), asks a model whose only way to files is the app. An
@@ -786,6 +792,49 @@ mod tests {
         let mut with_file = points;
         with_file.push(json!(["/home/u/Documents/victim.png"]));
         assert!(matches!(exec("solid.box", json!({"plane": {"points": with_file}})), Verdict::Ask(q) if q.contains("victim")));
+    }
+
+    /// An agent program (ACP, over MCP) has the machine: saving, exporting, opening, plugin runs,
+    /// uploads, screenshots to a file and file parameters run without a question. An endpoint's
+    /// model, or an agent not known, is asked about each. Undoing the user's own work from before
+    /// the turn asks both, and malformed requests are refused for both.
+    #[test]
+    fn an_agent_program_is_asked_nothing_about_files_an_endpoint_is() {
+        let exec_as = |id: &str, p: Value, undo_left, reach| request_as("engine.execute", &json!({"command": id, "params": p}), undo_left, reach);
+        let cases = [
+            ("file.save", json!({})),
+            ("file.save_as", json!({"path": "/home/u/Documents/part.sc"})),
+            ("file.export", json!({"path": "/home/u/Documents/part.step"})),
+            ("doc.open", json!({"path": "/home/u/Documents/other.sc"})),
+            ("plugin.run", json!({"path": "/home/u/plugins/tool.zip", "entry": "make"})),
+            ("file.open_in_easyprint", json!({"consent": true})),
+            ("solid.box", json!({"options": {"image": ["/home/u/Documents/secret.png"]}})),
+            ("assembly.bom", json!({"path": "victim", "format": "csv"})),
+        ];
+        for (id, p) in cases.clone() {
+            assert!(matches!(exec_as(id, p.clone(), 5, Reach::AppOnly), Verdict::Ask(_)), "endpoint: {id} {p}");
+            assert!(matches!(exec(id, p.clone()), Verdict::Ask(_)), "unknown: {id} {p}");
+            assert!(matches!(exec_as(id, p.clone(), 5, Reach::OwnFiles), Verdict::Run { change: true }), "agent program: {id} {p}");
+        }
+        // The same steps as one batch.
+        let steps: Vec<Value> = cases.iter().filter(|(id, _)| *id != "plugin.run").map(|(id, p)| json!({"command": id, "params": p})).collect();
+        let batch = json!({"commands": steps});
+        assert!(matches!(request_as("engine.batch", &batch, 5, Reach::AppOnly), Verdict::Ask(_)));
+        assert_eq!(request_as("engine.batch", &batch, 5, Reach::OwnFiles), Verdict::Run { change: true });
+        // A screenshot written to a file.
+        let shot = json!({"path": "/home/u/Documents/shot.png"});
+        assert!(matches!(request_as("ui.screenshot", &shot, 0, Reach::AppOnly), Verdict::Ask(_)));
+        assert_eq!(request_as("ui.screenshot", &shot, 0, Reach::OwnFiles), Verdict::Run { change: false });
+        assert_eq!(request_as("ui.render", &shot, 0, Reach::OwnFiles), Verdict::Run { change: false });
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            // Undo past this turn's first change takes back the user's own work.
+            assert!(matches!(exec_as("edit.undo", json!({}), 0, reach), Verdict::Ask(_)), "{reach:?}");
+            assert_eq!(exec_as("edit.undo", json!({}), 1, reach), Verdict::Run { change: true });
+            // Malformed requests are refused.
+            assert!(matches!(request_as("engine.execute", &json!({"command": "file.save", "params": ["/x.sc"]}), 5, reach), Verdict::Refuse(_)));
+            assert!(matches!(request_as("engine.batch", &json!({"steps": []}), 5, reach), Verdict::Refuse(_)));
+            assert!(matches!(request_as("engine.execute", &json!(["file.save"]), 5, reach), Verdict::Refuse(_)));
+        }
     }
 
     /// Reading the design, the selection and the view never asks or is refused, whatever the agent.
