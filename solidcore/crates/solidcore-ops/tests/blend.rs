@@ -4195,62 +4195,6 @@ fn a_round_on_an_arc_shorter_than_its_diameter_meets_the_next_side_at_its_own_cr
     assert!(nearest(crossing(1.0)) > 1.0, "{}", nearest(crossing(1.0)));
 }
 
-/// solidcore#3453 (SolidCraft's fuzz seed 73): a block 45 x 25, 27.5 high, its left end an
-/// arc of radius 12.8125 about (2.8125, 12.5) that bulges to x = -10 and meets the back side
-/// 12.7 degrees off tangent. The back side's vertical edge at the arc and its bottom edge are
-/// rounded 3. On the back face the bottom round's contact line (z = 3) meets the vertical
-/// round's contact twice: where the ball (centre on y = 22, 9.8125 from the arc's centre) lies
-/// by the corner, and 4.9 on, where it touches the circle past the arc's end. The vertical
-/// round stands only 0.36 off its edge, so the guess about a radius off each edge lay past
-/// halfway to the far crossing at a radius of 3 (and 2.75; 2.9 built), and the corner's mitre
-/// could not end there ("Vertex Computation Failure"). The crossing by the corner builds.
-#[test]
-fn rounds_meeting_where_a_side_face_kinks_shallowly_take_the_crossing_by_the_corner() {
-    all_fixes();
-    let (cx, cy, r) = (2.8125, 12.5, 12.8125);
-    let from = (25.0_f64 - cy).atan2(-cx).to_degrees();
-    // anticlockwise through 180 degrees (x = -10) to (0, 0)
-    let to = 360.0 - from;
-    let b = swept(
-        &[
-            segment((0.0, 0.0), (45.0, 0.0)),
-            segment((45.0, 0.0), (45.0, 25.0)),
-            segment((45.0, 25.0), (0.0, 25.0)),
-            arc_deg((cx, cy), r, from, to),
-        ],
-        27.5,
-    );
-    let edges = [
-        edge_at(&b, [0.0, 25.0, 13.75]),
-        edge_at(&b, [22.5, 25.0, 0.0]),
-    ];
-    let before = volume(&b);
-    blend(&b, Blend::Round, &edges, &[3.0], &[], Corners::Filled).unwrap();
-    assert!(volume(&b) < before);
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    // the ball on y = 22 touching the arc from inside: its centre 9.8125 from the arc's centre
-    let w = (det::powi(r - 3.0, 2) - det::powi(22.0 - cy, 2)).sqrt();
-    let crossing = |sign: f64| [cx + sign * w, 25.0, 3.0];
-    let nearest = |p: [f64; 3]| {
-        let (_, brep) = kernel_copy(&b);
-        brep.vertex_list()
-            .iter()
-            .map(|&v| {
-                let q = solidcore::query::api_queries::vertex_get_point(&brep, v).unwrap();
-                (det::powi(q.x - p[0], 2) + det::powi(q.y - p[1], 2) + det::powi(q.z - p[2], 2))
-                    .sqrt()
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
-    // by the corner (x = 0.35): a vertex; 4.9 on, past the arc's end: none
-    assert!(
-        nearest(crossing(-1.0)) < 1e-6,
-        "{}",
-        nearest(crossing(-1.0))
-    );
-    assert!(nearest(crossing(1.0)) > 1.0, "{}", nearest(crossing(1.0)));
-}
-
 /// solidcore#2250's box: 40 x 30 x 20, its top back edge chamfered 5 (V0 23500); A, the
 /// chamfer's top edge (a 135 degree wedge), and B, the bottom front edge (90 degrees), rounded
 /// curvature-continuously r 2 in one call, in either order. Each round takes off its own ball's

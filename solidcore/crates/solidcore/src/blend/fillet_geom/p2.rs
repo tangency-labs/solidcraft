@@ -3067,7 +3067,10 @@ impl FilletBrep {
         // nearer the corner than the other crossing: a round of 3 on a straight edge and on
         // one 12.7 degrees off a circle's tangent found the crossing 4.9 mm on, where the
         // ball touches the circle past the arc's end. The rails' crossing to second order is
-        // solved from as well, and taken where the two solves part.
+        // solved from as well, and taken only where it is another crossing nearer the corner's
+        // vertex: the second-order guess can also reach a neighbouring corner's crossing (a notch
+        // narrower than its chamfers), which lies farther off, and there the midpoint's crossing
+        // stays the corner. Where the midpoint's solve finds none the vertex fails as before.
         let second_guess = if past_end || near_tangent {
             None
         } else {
@@ -3107,10 +3110,9 @@ impl FilletBrep {
             hold_end_radii,
             OP,
         );
-        // the second-order guess's crossing, where it is another one (or the only one)
+        // the second-order guess's crossing, where it is another one nearer the corner's vertex
         let found = match (second_guess, &found) {
-            (Some(guess), Ok(first)) => {
-                let first = *first;
+            (Some(guess), Ok(true)) => {
                 let (mut second1, mut second2) = (start1, start2);
                 let second = ignore_status(solvers.rail_rail_intersect(
                     k,
@@ -3130,7 +3132,15 @@ impl FilletBrep {
                     let at = |t: &TsectPnt| -> Result<Point3> {
                         common.evaluate_point(k, t.uv_pos(srf(rail_index1, OP)?))
                     };
-                    !first || at(&second1)?.distance(at(&tsect1)?) > same_tol
+                    let (one, two) = (at(&tsect1)?, at(&second1)?);
+                    match cp_vertex {
+                        Some(cv) => {
+                            let corner_pnt = vertex::point(target, cv)?;
+                            two.distance(one) > same_tol
+                                && two.distance(corner_pnt) < one.distance(corner_pnt)
+                        }
+                        None => false,
+                    }
                 } else {
                     false
                 };
