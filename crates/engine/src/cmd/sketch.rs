@@ -4,15 +4,18 @@ use serde_json::{Value, json};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, PointExprs, Sketch, SolveReport, TwoCircles, solve, solve_with};
+use solidcraft_sketch::{
+    Analysis, Budget, ConstraintKind, CurveKind, Hold, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support, mirror_target,
+    seed_distance, solve, solve_with,
+};
 
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, expr, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
+use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
     AxisAlignParams, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained, ConstraintResult,
     EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult, HorizontalVerticalParams,
-    MidpointParams, ParallelParams, PerpendicularParams, SymmetryParams, SymmetryResult, TangentMade, TangentParams, TangentResult,
+    MidpointParams, ParallelParams, PerpendicularParams, SymmetryMode, SymmetryParams, SymmetryResult, TangentMade, TangentParams, TangentResult,
 };
 use crate::schema::sketch_dimension::{DimensionResult, SketchDimensionParams};
 use crate::schema::sketch_dimensioned::{DrawDimensionedParams, DrawDimensionedResult};
@@ -118,7 +121,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH").icon("finish").enabled(super::has_sketch_edit).noundo()
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::FinishResult>)
-        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline"),
+        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`"),
     CommandSpec::new("sketch.cancel", "Cancel Sketch", crate::checked!("sketch.cancel", cancel_sketch))
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH")
@@ -305,7 +308,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::equal)
         .contract(&EQUAL_CONTRACT)
         .output(output_schema_for::<EqualResult>)
-        .params(concat!("a, b: lines or circles/arcs (in a 3D sketch, two drawn 3D lines or two drawn 3D arcs); or curves: [2 to 200 lines or circles/arcs], each made equal to the first, in one step", model_operand_doc!())),
+        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, two drawn 3D lines or two drawn 3D arcs); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step", model_operand_doc!())),
     CommandSpec::new("sketch.constraint.parallel", "Parallel", crate::checked!("sketch.constraint.parallel", c_parallel))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -368,7 +371,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::symmetry)
         .contract(&SYMMETRY_CONTRACT)
         .output(output_schema_for::<SymmetryResult>)
-        .params(concat!("a, b: two points or two curves (lines mirror their ends, circles/arcs their centres); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", model_operand_doc!())),
+        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints (default) mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide; line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", model_operand_doc!())),
     CommandSpec::new("sketch.constraint.horizontal", "Horizontal", crate::checked!("sketch.constraint.horizontal", c_horizontal))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -773,6 +776,10 @@ pub(super) fn wire_collapse(before: &Sketch, after: &Sketch) -> Option<String> {
     thrown.then(|| "that would throw 3D points of the sketch far away: its 3D constraints have no solution near the sketch as it is".to_string())
 }
 
+fn shrank_to_point(before: f64, after: f64) -> bool {
+    before > 1e-3 && after < 1e-5
+}
+
 /// The first line or circle that solving `before` into `after` shrank to a point: longer (or
 /// wider) than 1e-3 before and shorter than 1e-5 after. A length a dimension asks for is never
 /// that short. 1e-6 let a side squeezed to 1.2e-6 by one solve through, and the next solve
@@ -784,7 +791,7 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
         _ => None,
     };
     (0..before.curves.len().min(after.curves.len()))
-        .find(|&i| matches!((size(before, i), size(after, i)), (Some(b), Some(a)) if b > 1e-3 && a < 1e-5))
+        .find(|&i| matches!((size(before, i), size(after, i)), (Some(b), Some(a)) if shrank_to_point(b, a)))
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
 }
 
@@ -1347,7 +1354,7 @@ pub(crate) fn custom_plane_form(v: &Value) -> std::result::Result<Plane, &'stati
 fn plane_direction(v: &Value, key: &str, missing: &'static str, not_numbers: &'static str) -> std::result::Result<Vec3, &'static str> {
     match v.get(key) {
         None | Some(Value::Null) => Err(missing),
-        Some(d) => vec3(d).ok_or(not_numbers),
+        Some(d) => direction3(d).ok_or(not_numbers),
     }
 }
 
@@ -1546,7 +1553,8 @@ pub(super) fn create_sketch_with_plane(s: &mut Session, p: &Value, plane: PlaneR
 /// A new sketch on `plane`, as `sketch.create` replies.
 pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<CreateResult> {
     let sketching_view = s.requested_sketch_view(p, "sketch.create")?;
-    let before = entry_point(s);
+    // The new sketch is inserted at the history marker, after all the evaluated features.
+    let before = entry_point(s, Default::default());
     if face::is_face(p) {
         face::capture_positions(s, &plane)?;
     }
@@ -1643,24 +1651,25 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         s.active_component = component;
         s.active_occurrence_path = (!path.is_empty()).then_some(path);
     }
-    // An entry copied from a longer history than this session has (a worker's scratch copy starts with
-    // none) can never lead back, so opening the sketch again takes a fresh one, as a scratch session did
-    // before it copied the entry: Cancel Sketch then works after a plugin's or agent's Edit Sketch.
-    let outlives_history = s.sketch_entry.as_ref().is_some_and(|entry| entry.sketch == id && entry.undo_len > s.undo.len());
-    if s.active_sketch != Some(id) || outlives_history || s.sketch_entry.as_ref().is_none_or(|entry| entry.sketch != id) {
-        let restore_marker = match requested {
-            Some(crate::schema::sketch::EditMarker::Restore(marker)) => Some(marker),
-            Some(crate::schema::sketch::EditMarker::InPlace) => None,
+    // A worker starts with an empty undo history. Re-entering the open sketch gives Cancel a
+    // boundary in that history, while Finish still compares against the model before the edit.
+    let continuing = s.sketch_entry.as_ref().filter(|entry| entry.sketch == id && s.active_sketch == Some(id));
+    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len()) {
+        let restore_marker = match (requested, continuing) {
+            (Some(crate::schema::sketch::EditMarker::Restore(marker)), _) => Some(marker),
+            (Some(crate::schema::sketch::EditMarker::InPlace), _) => None,
+            (None, Some(entry)) => entry.restore_marker,
             // Left out: features the timeline evaluates after the sketch would be rebuilt by
             // every sketch command (their fingerprints chain through it, #14010). Roll to the
             // sketch for the edit and come back on Finish or Cancel, as the app's Edit Sketch
             // does, so they are rebuilt once.
-            None => {
+            (None, None) => {
                 let end = s.doc.marker.unwrap_or(s.doc.features.len()).min(s.doc.features.len());
                 s.doc.feature_index(id).filter(|&index| index + 1 < end).map(|_| s.doc.marker)
             }
         };
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s) });
+        let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -1678,10 +1687,11 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The design and undo history as they are now, where a sketch is entered (its id set after).
-fn entry_point(s: &Session) -> SketchEntry {
+fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -> SketchEntry {
     SketchEntry {
         sketch: 0,
         doc: s.doc.clone(),
+        working_features: std::sync::Arc::new(working_features),
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
         restore_marker: None,
@@ -2462,7 +2472,7 @@ fn rect_center(s: &mut Session, given: &Value) -> Result<Value> {
 /// Never a default axis: a rectangle with no orientation is an error.
 fn edge_direction(sk: &Sketch, p: &Value, cmd: &str) -> Result<Vec2> {
     if let Some(v) = p.get("direction") {
-        let d = vec2(v).ok_or_else(|| bad(cmd, "`direction` must be [dx, dy]"))?;
+        let d = direction2(v).ok_or_else(|| bad(cmd, "`direction` must be [dx, dy]"))?;
         return d.normalized().filter(|d| d.is_finite()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero vector"));
     }
     let line = match (str_(p, "line"), p.get("mid_line").and_then(Value::as_str)) {
@@ -3282,21 +3292,39 @@ fn keep_size(sk: &Sketch, e: Ent) -> Vec<ConstraintKind> {
 /// `new` are the ids of the constraints the command just added: the refusal names the
 /// constraints the new one conflicts with, never the new one's own id (#9735).
 pub(super) fn apply_in_order(sk: &mut Sketch, rep: &SolveReport, first: &[Ent], second: Ent, cmd: &str, new: &[String]) -> Result<()> {
+    apply_in_order_with_size(sk, rep, first, second, cmd, new, true)
+}
+
+fn apply_in_order_with_size(
+    sk: &mut Sketch,
+    rep: &SolveReport,
+    first: &[Ent],
+    second: Ent,
+    cmd: &str,
+    new: &[String],
+    keep_size_first: bool,
+) -> Result<()> {
     let second_locked = ent_locked(sk, rep, second);
     // (held geometry, temporary size constraints) to try in turn.
     let mut tries: Vec<(Hold, Vec<ConstraintKind>)> = Vec::new();
+    let mut add_tries = |sized: Hold, free_size: Hold, mover: Ent| {
+        let mut pair = [(sized, keep_size(sk, mover)), (free_size, Vec::new())];
+        if !keep_size_first {
+            pair.reverse();
+        }
+        tries.extend(pair);
+    };
     let mut ordered = |stay: &[Ent], mover: Ent| {
-        let mut h = hold_of(sk, stay, true);
+        let free_size = hold_of(sk, stay, true);
+        let mut h = free_size.clone();
         h.radii.extend(hold_of(sk, &[mover], true).radii);
-        tries.push((h.clone(), keep_size(sk, mover)));
-        tries.push((hold_of(sk, stay, true), Vec::new()));
+        add_tries(h.clone(), free_size, mover);
         // An end point the two share may slide (a line tangent to an arc it ends on, whose
         // centre is pinned, has to turn about its other end).
         let shared = hold_of(sk, &[mover], false).points;
         if h.points.iter().any(|p| shared.contains(p)) {
             h.points.retain(|p| !shared.contains(p));
-            tries.push((h.clone(), keep_size(sk, mover)));
-            tries.push((h, Vec::new()));
+            add_tries(h.clone(), h, mover);
         }
     };
     if !second_locked {
@@ -3320,7 +3348,10 @@ pub(super) fn apply_in_order(sk: &mut Sketch, rep: &SolveReport, first: &[Ent], 
         }));
         let ok = solve_with(&mut trial, &h, None, Analysis::StatusOnly, None).ok();
         trial.constraints.retain(|c| c.id != TEMP);
-        if ok && !collapsed(sk, &trial) && !flung(sk, &trial) {
+        // A supporting-line constraint may legitimately shorten a segment by a large
+        // fraction when it projects almost side-on.
+        let degenerate = if keep_size_first { collapsed(sk, &trial) } else { shrunk(sk, &trial).is_some() };
+        if ok && !degenerate && !flung(sk, &trial) {
             *sk = trial;
             return Ok(());
         }
@@ -4039,8 +4070,39 @@ fn c_equal(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let p = &super::sketch_project::project_operands(s, p, "sketch.constraint.equal", &["a", "b"])?;
     let cmd = "sketch.constraint.equal";
-    let made = constrain(s, p, cmd, |sk| two_curves(sk, p, cmd).and_then(|ab| two_different(cmd, ab)).map(|(a, b)| ConstraintKind::Equal { a, b }))?;
+    let made = constrain(s, p, cmd, |sk| {
+        two_curves(sk, p, cmd)
+            .and_then(|ab| two_different(cmd, ab))
+            .and_then(|ab| equal_kinds(sk, ab, cmd))
+            .map(|(a, b)| ConstraintKind::Equal { a, b })
+    })?;
     reply(cmd, EqualResult { made: EqualMade::Pair(made), param_warnings: Vec::new() })
+}
+
+/// Two curves Equal can compare (#24228): two lines (their lengths), two circles or arcs (their
+/// radii) or two ellipses (both half-axes). It reads any other curve's radius as 0, so another
+/// pair did nothing, or shrank a circle to a point. Designs that saved such a pair keep it as it
+/// was; only a new Equal is refused.
+fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize, usize)> {
+    #[derive(PartialEq)]
+    enum Size {
+        Length,
+        Radius,
+        HalfAxes,
+    }
+    let size = |c: usize| match sk.curves.get(c).map(|c| &c.kind) {
+        Some(CurveKind::Line { .. }) => Some(Size::Length),
+        Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => Some(Size::Radius),
+        Some(CurveKind::Ellipse { .. }) => Some(Size::HalfAxes),
+        _ => None,
+    };
+    match (size(a), size(b)) {
+        (Some(x), Some(y)) if x == y => Ok((a, b)),
+        _ => {
+            let name = |c: usize| sk.curves.get(c).map(|c| c.id.clone()).unwrap_or_default();
+            Err(bad(cmd, format!("`{}` and `{}` can't be made equal: Equal takes two lines, two circles or arcs, or two ellipses", name(a), name(b))))
+        }
+    }
 }
 
 /// Equal over a list of curves (#4985): each one is made equal to the first, in one edit (one
@@ -4050,7 +4112,7 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.equal";
     let ids = string_list(cmd, p, "curves")?;
     if !(2..=200).contains(&ids.len()) {
-        return Err(bad(cmd, "`curves` must list 2 to 200 lines or circles/arcs"));
+        return Err(bad(cmd, "`curves` must list 2 to 200 lines, circles/arcs or ellipses"));
     }
     let (out, info) = edit(s, p, cmd, true, |sk, _| {
         let mut curves: Vec<usize> = Vec::with_capacity(ids.len());
@@ -4064,6 +4126,7 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
         let Some((&first, rest)) = curves.split_first() else { return Err(bad(cmd, "`curves` is empty")) };
         let mut out = Vec::new();
         for &c in rest {
+            equal_kinds(sk, (first, c), cmd)?;
             let already =
                 sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Equal { a, b } if (a == first && b == c) || (a == c && b == first)));
             if !already {
@@ -4276,9 +4339,20 @@ fn arc_end(sk: &Sketch, c: usize, q: usize) -> bool {
 
 fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.symmetry";
+    let mode = SymmetryMode::read(p.get("mode")).map_err(|err| bad(cmd, err))?;
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
-        if let Some(c) = symmetry_center(sk, p, cmd)? {
+        let center = symmetry_center(sk, p, cmd)?;
+        if matches!(mode, SymmetryMode::Lines) {
+            if center.is_some() {
+                return Err(bad(cmd, "lines mode needs a symmetry line or sketch axis"));
+            }
+            let a = curve_ref(sk, p.get("a"), cmd, "a")?;
+            let b = curve_ref(sk, p.get("b"), cmd, "b")?;
+            let l = line_or_axis_ref(sk, p.get("line"), cmd, "line")?;
+            return symmetry_lines(sk, a, b, l, cmd);
+        }
+        if let Some(c) = center {
             return symmetry_about_point(sk, p, c, cmd);
         }
         let l = line_or_axis_ref(sk, p.get("line"), cmd, "line")?;
@@ -4319,6 +4393,82 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(out)
     })?;
     reply(cmd, SymmetryResult { constraints: ids, sketch: info, param_warnings: Vec::new() })
+}
+
+/// Mirror the supporting lines. Keep the first line and the axis where possible.
+fn symmetry_lines(sk: &mut Sketch, a: usize, b: usize, l: usize, cmd: &str) -> Result<Vec<String>> {
+    let mut before = sk.clone();
+    let id = add_c(sk, ConstraintKind::SymmetricLines { a, b, l })?;
+    // Already mirrored lines can both be fixed, leaving no geometry for the ordered solve to move.
+    // The residual is an absolute distance: for a short segment it is judged against the
+    // segment's own length, so a sub-micron line is not taken for mirrored while it is turned.
+    let scale = [a, b].iter().filter_map(|&i| line_pts(sk, i)).map(|(p, q)| p.dist(q)).fold(f64::INFINITY, f64::min);
+    let tolerance = solidcraft_sketch::CONSISTENT.min(1e-9 * scale);
+    if residual_of(sk, &id).is_some_and(|r| r > tolerance) {
+        let rep = solve(&mut before);
+        let b_locked = ent_locked(sk, &rep, Ent::Curve(b));
+        let seed = if b_locked && ent_locked(sk, &rep, Ent::Curve(a)) {
+            seed_symmetry_axis(sk, &rep, a, b, l)
+        } else {
+            let (source, mover) = if b_locked { (b, a) } else { (a, b) };
+            seed_perpendicular_symmetry(sk, &rep, source, mover, l)
+        };
+        if let Some(trial) = seed {
+            *sk = trial;
+        } else {
+            let first = [Ent::Curve(a), Ent::Curve(l)];
+            apply_in_order_with_size(sk, &rep, &first, Ent::Curve(b), cmd, std::slice::from_ref(&id), false)?;
+        }
+    }
+    Ok(vec![id])
+}
+
+/// Seed the moving line onto the mirror of the source's support, turned to its direction and
+/// keeping its own length, at any angle and any scale (the solve alone would project it and
+/// keep only `len * cos(angle)`). The held solve still has to satisfy the sketch's other constraints.
+fn seed_perpendicular_symmetry(sk: &Sketch, rep: &SolveReport, a: usize, b: usize, l: usize) -> Option<Sketch> {
+    let (a0, a1) = line_pts(sk, a)?;
+    let (o, e) = line_pts(sk, l)?;
+    let target = mirror_target(a0, a1, o, e)?;
+    let hold = hold_of(sk, &[Ent::Curve(a), Ent::Curve(l)], false);
+    seed_line_on(sk, rep, b, &hold, target.anchor, target.direction)
+}
+
+/// When both line supports are fixed, the movable axis lies on a bisector. Seeding it avoids
+/// a stationary solve when the reflection starts at right angles to its target.
+fn seed_symmetry_axis(sk: &Sketch, rep: &SolveReport, a: usize, b: usize, l: usize) -> Option<Sketch> {
+    let (a0, a1) = line_pts(sk, a)?;
+    let (b0, b1) = line_pts(sk, b)?;
+    let (l0, l1) = line_pts(sk, l)?;
+    let (anchor, directions) = axis_supports(a0, a1, b0, b1, (l0 + l1) * 0.5)?;
+    let hold = hold_of(sk, &[Ent::Curve(a), Ent::Curve(b)], false);
+    directions
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let trial = seed_line_on(sk, rep, l, &hold, anchor, d)?;
+            let (p, q) = line_pts(&trial, l)?;
+            Some((seed_distance(p, q, l0, l1), trial))
+        })
+        .min_by(|(left, _), (right, _)| left.total_cmp(right))
+        .map(|(_, trial)| trial)
+}
+
+/// Place the free ends of a line along a candidate support while keeping its size when both
+/// ends can move. The solve verifies all the sketch's constraints with the other lines held.
+fn seed_line_on(sk: &Sketch, rep: &SolveReport, line: usize, hold: &Hold, anchor: Vec2, direction: Vec2) -> Option<Sketch> {
+    let (p0, p1) = line_pts(sk, line)?;
+    let CurveKind::Line { a: p, b: q } = sk.curves.get(line)?.kind else { return None };
+    let movable = |i| !hold.points.contains(&i) && !ent_locked(sk, rep, Ent::Point(i));
+    let (new_p, new_q) = line_on_support(p0, p1, (movable(p), movable(q)), anchor, direction)?;
+    let mut trial = sk.clone();
+    if let Some(pos) = new_p {
+        trial.points.get_mut(p)?.pos = pos;
+    }
+    if let Some(pos) = new_q {
+        trial.points.get_mut(q)?.pos = pos;
+    }
+    (solve_with(&mut trial, hold, None, Analysis::StatusOnly, None).ok() && shrunk(sk, &trial).is_none() && !flung(sk, &trial)).then_some(trial)
 }
 
 /// True when the ends of line `a` mirror (about the line `l`) closer onto the ends of `b` crossed
@@ -5570,6 +5720,20 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         sk.constraints.retain(|c| !cons.contains(&c.id));
         let (kept, broken) =
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
+        // The source edge's name of each curve of a link that stays, by curve id, while its names
+        // stand one for one for its curves: the curves going take theirs with them (below).
+        let edge_names: Vec<(String, std::collections::BTreeMap<String, String>)> = sk
+            .links
+            .iter()
+            .filter(|l| kept.contains(&l.id))
+            .filter_map(|l| {
+                let held = sk.link_curves(&l.id);
+                (!held.is_empty() && held.len() == l.curve_edges.len()).then(|| {
+                    let names = held.iter().zip(&l.curve_edges).filter_map(|(c, name)| Some((sk.curves.get(*c)?.id.clone(), name.clone()))).collect();
+                    (l.id.clone(), names)
+                })
+            })
+            .collect();
         let pids: Vec<String> = points.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect();
         // Linked geometry from the model, by its entity count before the delete (#5098).
         let size = |sk: &Sketch, id: &str| sk.link_curves(id).len() + sk.link_points(id).len();
@@ -5582,6 +5746,16 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         sk.remove_curves(&curves);
         let pidx: Vec<usize> = pids.iter().filter_map(|id| sk.point_index(id)).collect();
         sk.remove_points(&pidx);
+        // The link's names stay one for one with the curves it keeps, in their order: a later
+        // delete finds its curves by them, and an update matches the fresh edges to them
+        // (`update_link_named_pieces`). A curve without a recorded name leaves none.
+        for (id, names) in &edge_names {
+            let rest: Option<Vec<String>> =
+                sk.link_curves(id).iter().map(|c| sk.curves.get(*c).and_then(|curve| names.get(&curve.id).cloned())).collect();
+            if let Some(link) = sk.links.iter_mut().find(|l| l.id == *id) {
+                link.curve_edges = rest.unwrap_or_default();
+            }
+        }
         // Part of a link deleted that its source edges cannot leave out: the rest is broken off
         // where it is. Still linked, the next refresh would rebuild the whole link, deleted
         // curves and all, as normal geometry.
@@ -5756,7 +5930,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
     let point_ref_str = str_(p, "point").ok_or_else(|| bad(cmd, "missing `point`"))?.to_owned();
     let explicit_offset = match p.get("offset") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(vec2(v).ok_or_else(|| bad(cmd, "`offset` must be [dx, dy]"))?),
+        Some(v) => Some(move2(v).ok_or_else(|| bad(cmd, "`offset` must be [dx, dy]"))?),
     };
     let distance = match p.get("distance") {
         None | Some(Value::Null) => None,

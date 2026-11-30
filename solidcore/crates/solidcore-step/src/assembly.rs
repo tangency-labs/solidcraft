@@ -1853,8 +1853,12 @@ impl<'t> Assembly<'t> {
                             "a face that winds {turns:.1} turns about its axis on a surface that is not a cylinder or a cone"
                         )));
                     }
-                    crate::kernel::form::wound_surface(&label, extent, tol)
-                        .ok_or_else(|| unsupported(format!("a face that winds {turns:.1} turns about its axis, past the 64 a form takes")))?
+                    crate::kernel::form::wound_surface(&label, extent, tol).ok_or_else(|| {
+                        unsupported(format!(
+                            "a face that winds {turns:.1} turns about its axis, past the {} a form takes",
+                            crate::kernel::form::MAX_WOUND_QUARTERS / 4
+                        ))
+                    })?
                 } else {
                     crate::kernel::form::surface_within(&label, extent, tol).ok_or_else(|| unsupported("a face of more than one turn"))?
                 };

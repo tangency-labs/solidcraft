@@ -5,7 +5,7 @@
 //! ([`hermite`]). A fold, a bend in space and a smooth piece hold the kernel's own form.
 
 use solidcore_record::develop::{
-    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface,
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::OpKind;
@@ -159,6 +159,36 @@ pub fn hole_masses(
     let bends: Vec<solidcraft_kernel_api::develop::HoleBend<<Solidcore as Develop>::Bent>> =
         bends.iter().map(|b| solidcraft_kernel_api::develop::HoleBend { zone: b.zone.clone(), bent: b.bent.0, tabs: b.tabs.clone() }).collect();
     kernel().hole_masses(panels, material, &bends, holes, t)
+}
+
+/// The middle of a bend's zone in the flat: the mean of its edges' ends.
+#[must_use]
+pub fn zone_middle(zone: &Zone) -> Vec2 {
+    kernel().zone_middle(zone)
+}
+
+/// Whether the lines of two bends in the flat cross: both have a length and they are not
+/// parallel.
+#[must_use]
+pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
+    kernel().zones_cross(a, b)
+}
+
+/// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs into another piece
+/// where they overlap (`common`, their common part): across the bend, away from it on `a`'s side,
+/// how far `a`'s far end lies past where `common` begins (its overrun), and how far `common`
+/// reaches (their overlap). `None` for a zone of no length.
+#[must_use]
+pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
+    kernel().overlap_across(a, common, zone)
+}
+
+/// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone is
+/// `zone` (a piece's tip on another's edge), and across it (a piece's sides along another's).
+/// `None` for a zone of no length.
+#[must_use]
+pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
+    kernel().shared_edge_ways(a, b, zone)
 }
 
 /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline

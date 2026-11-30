@@ -125,8 +125,14 @@ impl Body {
     pub fn check_scoped(&self, level: CheckLevel, scope: ValidityScope) -> Result<CheckReport> {
         let lv = kernel_level(level);
         // the body's own naming scheme: the copy the check runs on is named afresh
-        let unknown = self.lock().naming() == NamingScheme::Unknown;
+        let guard = self.lock();
+        let unknown = guard.naming() == NamingScheme::Unknown;
+        let trusted_record = guard.trusted_record();
+        drop(guard);
         report(measure_body("check", self, |k, b| {
+            if trusted_record {
+                b.set_validate_only(true);
+            }
             answer(unknown, || check_brep_scoped(k, b, lv, scope))
         })?)
     }
