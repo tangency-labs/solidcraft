@@ -567,6 +567,21 @@ fn sector_direction(
     Ok(eval)
 }
 
+/// Not upstream: the radial edge-use walk of [`edge`] alone, where [`edge`] runs it (a
+/// manifold or spine edge; `true` for any other edge).
+pub(super) fn radial_order_alone(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cx: &mut Cx<'_>,
+    e: EdgeId,
+) -> Result<bool> {
+    if !(tedge::is_manifold(b, e)? || tedge::is_spine(b, e)?) {
+        return Ok(true);
+    }
+    let vertices = tedge::vertices(b, e, None)?;
+    radial_order(k, b, cx, e, &vertices, &mut Binormals::default())
+}
+
 /// The radial edge-use walk of `SmEdge::AssertValid` (tests 8-11).
 fn radial_order(
     k: &mut Kernel,

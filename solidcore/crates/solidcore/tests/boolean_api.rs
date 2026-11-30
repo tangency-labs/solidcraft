@@ -3081,7 +3081,8 @@ fn square_on_a_ray(r: f64, deg: f64, mirrored: bool) -> Vec<(f64, f64)> {
 }
 
 /// `wall` less the prism over polygon `q` from `z.0` to `z.1`: `Ok(Some(volume))` for a body
-/// that passes the check, `Ok(None)` for a refusal, `Err` for a body that fails the check.
+/// that passes the check, `Ok(None)` for a refusal in words (the kernel's defect), `Err` for
+/// a body that fails the check or any other error.
 fn cut_by_prism(
     k: &mut Kernel,
     wall: Brep,
@@ -3107,8 +3108,10 @@ fn cut_by_prism(
         .collect();
     let srefs: Vec<_> = sides.iter().map(Some).collect();
     let tool = create_linear_sweep(k, &srefs, Vec3::Z, z.1 - z.0, true).unwrap();
-    let Ok(mut out) = boolean_difference(k, wall, tool) else {
-        return Ok(None);
+    let mut out = match boolean_difference(k, wall, tool) {
+        Ok(out) => out,
+        Err(e) if e.is_defect() => return Ok(None),
+        Err(e) => return Err(format!("refused, but not as the kernel's defect: {e}")),
     };
     let lines = check_brep(k, &mut out, CheckLevel::Level2).unwrap().lines();
     if let Some(first) = lines.first() {
@@ -3123,6 +3126,35 @@ fn cut_by_prism(
     Ok(Some(brep_volume(k, &mut out, 1e-7, &attrs).unwrap()))
 }
 
+/// The cuts of [`a_cut_touching_or_straddling_the_end_plane_of_a_partial_wall_is_its_exact_volume_or_refused`]
+/// that are refused, not made. Where the tool's face tangent to the wall touches it along a
+/// line, the merge reads which sector round that line the face falls in without reading the
+/// sweep's end planes (or a full turn's seam plane) as part of the touch, so it puts the face
+/// in the wrong sector (or leaves only void), and the boolean's post-condition refuses the
+/// result. Each is a valid cut with an exact answer; reading the end planes as part of the
+/// touch is the fix still to make. This list only shrinks: a cut made exactly must come off
+/// it, and no cut may join it.
+const END_PLANE_REFUSALS: &[&str] = &[
+    "s = 0.5, sweep 90, at 0, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 270, at 0, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 270, at 0.000000001, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 270, at 0.000000001, mirrored false, 0.001 tol in",
+    "s = 0.5, sweep 90, at 90, mirrored true, 0.9 tol in",
+    "s = 0.5, sweep 180, at 180, mirrored true, 0.9 tol in",
+    "s = 0.5, sweep 270, at 270, mirrored true, 0.9 tol in",
+    "s = 0.5, sweep 90, at 70, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 180, at 170, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 180, at 170, mirrored true, 0.9 tol in",
+    "s = 0.5, sweep 200, at 190, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 200, at 190, mirrored true, 0.9 tol in",
+    "s = 0.5, sweep 270, at 250, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 270, at 45, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 270, at 45, mirrored true, 0.9 tol in",
+    "s = 0.5, sweep 360, at 0, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 360, at 0, mirrored true, 0.9 tol in",
+    "s = 3, sweep 270, at 0.000000001, mirrored false, 0.001 tol in",
+];
+
 /// The cone walls of [`cone_walls_cut_at_their_rims`] swept part way round (90, 180, 200 and
 /// 270 degrees) and all the way, each cut by the square of [`square_on_a_ray`] whose side
 /// across the ray touches the rim of radius 4 (a hair inside it, within the contact
@@ -3131,9 +3163,11 @@ fn cut_by_prism(
 /// running on past it), and inside the sweep, each way round. The exact model leaves the
 /// wall's volume, 128 pi times the sweep's share of a turn (Pappus), less the square's area
 /// inside the sweep's wedge (the wall is 1 thick along Z over the square; the lens under the
-/// rim is under 1e-7). Every cut is that volume, or refused: never a body that fails the
-/// check, and never one with faces but no material (volume 0), as a touch on an end plane
-/// once gave.
+/// rim is under 1e-7). Every cut is that volume, or refused and one of
+/// [`END_PLANE_REFUSALS`]: never a body that fails the check, never one with faces but no
+/// material (volume 0), as a touch on an end plane once gave, and never a refusal of a cut
+/// not on that list. A listed cut that is made exactly fails the test too, so the list
+/// only shrinks.
 #[test]
 fn a_cut_touching_or_straddling_the_end_plane_of_a_partial_wall_is_its_exact_volume_or_refused() {
     let tol = contact_tol_3d(&Kernel::default());
@@ -3154,6 +3188,7 @@ fn a_cut_touching_or_straddling_the_end_plane_of_a_partial_wall_is_its_exact_vol
         (360.0, 45.0),
     ];
     let mut failed = Vec::new();
+    let mut refused = Vec::new();
     for s in [0.5, 3.0] {
         let hz = 8.0 / s;
         let profile = [(4.0, 0.0), (12.0, hz), (12.0, hz + 1.0), (4.0, 1.0)];
@@ -3169,10 +3204,101 @@ fn a_cut_touching_or_straddling_the_end_plane_of_a_partial_wall_is_its_exact_vol
                         "s = {s}, sweep {sweep}, at {deg}, mirrored {mirrored}, {f} tol in"
                     );
                     match cut_by_prism(&mut k, wall, &q, (-1.0, hz + 2.0)) {
-                        Ok(None) => {}
+                        Ok(None) if END_PLANE_REFUSALS.contains(&case.as_str()) => {
+                            refused.push(case);
+                        }
+                        Ok(None) => failed.push(format!("{case}: refused")),
                         Ok(Some(v)) if (v - want).abs() <= VOLUME_REL_TOL * want => {}
                         Ok(Some(v)) => failed.push(format!("{case}: volume {v} against {want}")),
                         Err(e) => failed.push(format!("{case}: {e}")),
+                    }
+                }
+            }
+        }
+    }
+    for known in END_PLANE_REFUSALS {
+        if !refused.iter().any(|r| r == known) {
+            failed.push(format!(
+                "{known}: no longer refused, take it off END_PLANE_REFUSALS"
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Two solids touching along a line, so their union keeps an edge where four faces meet:
+/// two r=2 h=10 cylinders whose axes are 4 apart (tangent along the line x = 2, y = 0), and
+/// two 10^3 boxes sharing the edge x = 10, y = 10. The boolean, `None` for a result that must
+/// be empty, else its exact volume.
+fn line_contacts() -> Vec<(&'static str, Op, Option<f64>)> {
+    vec![
+        ("tangent cylinders", Op::Union, Some(80.0 * PI)),
+        ("tangent cylinders", Op::Difference, Some(40.0 * PI)),
+        ("edge boxes", Op::Union, Some(2000.0)),
+        ("edge boxes", Op::Difference, Some(1000.0)),
+        ("edge boxes", Op::Intersection, None),
+        ("apart boxes", Op::Intersection, None),
+    ]
+}
+
+fn line_contact_operands(k: &mut Kernel, name: &str) -> (Brep, Brep) {
+    let p = Point3::new;
+    match name {
+        "tangent cylinders" => (
+            api::create_cylinder(k, p(0.0, 0.0, 0.0), 2.0, 10.0).unwrap(),
+            api::create_cylinder(k, p(4.0, 0.0, 0.0), 2.0, 10.0).unwrap(),
+        ),
+        "edge boxes" => (
+            api::create_box(k, p(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap(),
+            api::create_box(k, p(10.0, 10.0, 0.0), 10.0, 10.0, 10.0).unwrap(),
+        ),
+        "apart boxes" => (
+            api::create_box(k, p(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap(),
+            api::create_box(k, p(20.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap(),
+        ),
+        _ => unreachable!("unknown case {name}"),
+    }
+}
+
+/// A union, difference or intersection of solids touching along a line is its exact volume
+/// (an intersection touching only along the line, or not at all, is empty), whether the
+/// B-reps record a naming scheme or none (`NamingScheme::Unknown`): the check of the result's
+/// edges where more than two faces meet reads their order round the edge from the geometry
+/// alone, never refusing a valid result for want of a naming scheme.
+#[test]
+fn solids_touching_along_a_line_boolean_exactly_with_or_without_a_naming_scheme() {
+    let mut failed = Vec::new();
+    for (name, op, want) in line_contacts() {
+        for unnamed in [false, true] {
+            let mut k = Kernel::default();
+            let (mut a, mut b) = line_contact_operands(&mut k, name);
+            if unnamed {
+                a.set_naming(solidcore::topology::NamingScheme::Unknown);
+                b.set_naming(solidcore::topology::NamingScheme::Unknown);
+            }
+            let case = format!("{name}, unnamed {unnamed}");
+            let result = match op {
+                Op::Union => boolean_union(&mut k, a, b),
+                Op::Intersection => boolean_intersection(&mut k, a, b),
+                Op::Difference => boolean_difference(&mut k, a, b),
+            };
+            let mut out = match result {
+                Ok(out) => out,
+                Err(e) => {
+                    failed.push(format!("{case}: {e}"));
+                    continue;
+                }
+            };
+            match want {
+                None if out.face_list().is_empty() => {}
+                None => failed.push(format!(
+                    "{case}: {} faces, not empty",
+                    out.face_list().len()
+                )),
+                Some(want) => {
+                    let v = volume_of(&k, &mut out);
+                    if (v - want).abs() > VOLUME_REL_TOL * want {
+                        failed.push(format!("{case}: volume {v} against {want}"));
                     }
                 }
             }

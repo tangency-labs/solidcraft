@@ -705,8 +705,10 @@ fn is_manifold_solid(brep: &Brep) -> Result<bool> {
 /// faces left). And at each edge with more than two faces, where the result's radial order
 /// is the merge's reading of faces that meet there (a tool face tangent to a wall along a line
 /// it touches, the wall's sweep ending there or not), the faces must read in order
-/// round the edge, as the validity check reads them (`check_brep_local` of those edges). Such
-/// edges are few, so the check costs little. Either failure is the kernel's, and refused in
+/// round the edge, as the validity check's radial walk reads them
+/// (`edges_read_in_radial_order`, which needs no naming scheme and runs no other test of
+/// the edge, so a valid result is never refused by it). Such edges are few, so the check
+/// costs little. Either failure is the kernel's, and refused in
 /// words rather than returned as a body.
 ///
 /// # Errors
@@ -750,14 +752,9 @@ fn solid_result_holds(
     if crowded.is_empty() {
         return Ok(());
     }
-    let check = crate::topology::brep::validation::check_brep_local(
-        k,
-        result,
-        crate::topology::brep::validation::CheckLevel::Level0,
-        &[],
-        &crowded,
-    )?;
-    if check.assert_valid != Some(true) {
+    // the radial order alone, read from the geometry: it needs no naming scheme, which a
+    // result of B-reps recording none lacks though it is valid
+    if !crate::topology::brep::validation::edges_read_in_radial_order(k, result, &crowded)? {
         return Err(SolidError::boolean_defect(
             OP_BOOLEAN,
             BooleanStage::Merge,
