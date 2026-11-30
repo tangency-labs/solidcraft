@@ -242,6 +242,7 @@ pub use solver::solve_after_link_move;
 pub use solver::solve_after_value_edit;
 pub use solver::solve_holding;
 pub use solver::solve_with;
+pub use solver::tangent_touch_point;
 pub use text::MAX_TEXT_CHARS;
 pub use text::TextAlign;
 pub use text::TextMetrics;

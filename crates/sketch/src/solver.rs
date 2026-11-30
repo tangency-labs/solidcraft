@@ -1046,6 +1046,15 @@ pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, u
     contact_through_coincident(sk, a, b, &ea, &eb, on_curve)
 }
 
+/// Where a tangent constraint's two curves touch, on the sketch as it stands: the contact
+/// point's place, the point the solver holds the tangency at. `None` for a constraint that is
+/// not a tangency, and for a tangency the sketch holds no contact point for (a touch-free
+/// tangency, whose contact is not a point of the sketch).
+pub fn tangent_touch_point(sk: &Sketch, k: &ConstraintKind) -> Option<Vec2> {
+    let on_curve = points_on_curves(sk);
+    touch_point(sk, k, &on_curve).and_then(|p| sk.point(p)).filter(|p| p.x.is_finite() && p.y.is_finite())
+}
+
 /// Whether curve `c` is a straight line.
 fn is_straight(sk: &Sketch, c: usize) -> bool {
     matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }))

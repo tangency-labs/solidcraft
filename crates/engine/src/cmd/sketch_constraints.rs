@@ -4,7 +4,7 @@
 use serde_json::Value;
 use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
+use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch, tangent_touch_point};
 
 use super::sketch::{add_c, dof_now, edit, keep_redundant, listed, redundancy, residual_of};
 use super::sketch_store;
@@ -666,7 +666,20 @@ fn anchor(sk: &Sketch, k: &ConstraintKind) -> Option<Vec2> {
         HorizontalPoints { p, q } | VerticalPoints { p, q } | Symmetric { p, q, .. } => Some((pt(p)? + pt(q)?) * 0.5),
         Horizontal { l } | Vertical { l } => mid(l),
         Parallel { a, .. } | Perpendicular { a, .. } | Collinear { a, .. } | Equal { a, .. } | Concentric { a, .. } | Angle { a, .. } => mid(a),
-        Tangent { a, b } | Smooth { a, b } => {
+        Tangent { a, b } => {
+            // At the point where the two curves touch, the place the sketch holds the tangency
+            // at (#18817); at the shared end when there is one; else at the first curve's middle.
+            tangent_touch_point(sk, k)
+                .or_else(|| {
+                    let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends());
+                    match (ends(a), ends(b)) {
+                        (Some((a0, a1)), Some((b0, b1))) => [a0, a1].into_iter().find(|x| *x == b0 || *x == b1).and_then(pt),
+                        _ => None,
+                    }
+                })
+                .or_else(|| mid(a))
+        }
+        Smooth { a, b } => {
             // At the shared end when there is one.
             let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends());
             match (ends(a), ends(b)) {

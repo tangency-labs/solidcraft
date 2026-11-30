@@ -3061,13 +3061,18 @@ fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::
             sk.point(p).zip(sk.point(q)).map(|(a, b)| ((a + b) * 0.5, None)).into_iter().collect()
         }
         Horizontal { l } | Vertical { l } => mid(l).into_iter().collect(),
-        Parallel { a, b }
-        | Perpendicular { a, b }
-        | Collinear { a, b }
-        | Equal { a, b }
-        | Concentric { a, b }
-        | Tangent { a, b }
-        | Smooth { a, b } => [mid(a), mid(b)].into_iter().flatten().collect(),
+        Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Equal { a, b } | Concentric { a, b } | Smooth { a, b } => {
+            [mid(a), mid(b)].into_iter().flatten().collect()
+        }
+        Tangent { a, b } => {
+            // One badge, on the point where the two curves touch: the place the sketch holds
+            // the tangency at (#18817). A tangency the sketch holds no contact point for (a
+            // touch-free one) keeps a badge on each curve's middle.
+            match solidcraft_engine::sketch::tangent_touch_point(sk, k) {
+                Some(p) => vec![(p, None)],
+                None => [mid(a), mid(b)].into_iter().flatten().collect(),
+            }
+        }
         _ => Vec::new(),
     }
 }
