@@ -17588,16 +17588,16 @@ fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(old).union(&bounds(new));
     let same = |a: &S, b: &S| kernel::same_surface(a, b, tol, &region);
-    let (old_rec, new_rec) = (old.record(), new.record());
-    let olds: Vec<(Option<S>, Option<&solidcore_record::brep::Face>)> =
-        (0..old.face_count()).map(|fi| (kernel::face_surface(old, fi), old_rec.faces.get(fi))).collect();
+    let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi)).collect();
+    // A face with no analytic surface is compared by the records' surfaces, read only then (a
+    // body another kernel holds answers the analytic ones itself).
     (0..new.face_count())
         .map(|fi| match kernel::face_surface(new, fi) {
-            Some(surface) => !olds.iter().any(|(o, _)| o.as_ref().is_some_and(|o| same(o, &surface))),
-            None => new_rec
-                .faces
-                .get(fi)
-                .is_some_and(|f| !olds.iter().any(|(_, o)| o.as_ref().is_some_and(|&o| kernel::same_face_record_surface(o, f, tol)))),
+            Some(surface) => !olds.iter().any(|o| o.as_ref().is_some_and(|o| same(o, &surface))),
+            None => {
+                let old_faces = &old.record().faces;
+                new.record().faces.get(fi).is_some_and(|f| !old_faces.iter().any(|o| kernel::same_face_record_surface(o, f, tol)))
+            }
         })
         .collect()
 }

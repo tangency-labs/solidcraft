@@ -7,7 +7,7 @@ use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::HeldSurface;
 
@@ -512,19 +512,11 @@ pub fn edge_circle(b: &Body, edge: usize) -> Option<EdgeCircle> {
     if b.is_mesh() {
         return None;
     }
-    let record = b.record();
-    let e = record.edges.get(edge)?;
-    let c = CurveEval::new(e.parameters()).ok()?;
-    let [t0, t1] = e.interval;
+    let c = b.edge_curve(edge)?;
+    let [t0, t1] = c.interval();
     let (start, end) = (c.point(t0)?, c.point(t1)?);
-    if let Curve::Circle { frame, radius } = &e.curve {
-        // The edge runs counter-clockwise about the frame's z from its start to its end, over the
-        // angles of its interval on the circle itself (a NURBS form is parameterised otherwise).
-        let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).unit()?;
-        let closed = e.vertices[0] == e.vertices[1];
-        let [a0, a1] = solidcore_ops::label::edge_curve_interval(e)?;
-        let angle = if closed { std::f64::consts::TAU } else { (a1 - a0).min(std::f64::consts::TAU) };
-        return Some(EdgeCircle { center: Vec3::from(frame.origin), axis, radius: *radius, start, end, angle });
+    if let crate::EdgeCurveKind::Circle { center, axis, radius, span } = c.kind() {
+        return Some(EdgeCircle { center, axis, radius, start, end, angle: span });
     }
     let tol = (b.size() * 1e-7).max(1e-9) * 100.0;
     let samples: Vec<Vec3> = (0..=24).map(|i| c.point(t0 + (t1 - t0) * f64::from(i) / 24.0)).collect::<Option<_>>()?;

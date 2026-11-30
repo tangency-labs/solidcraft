@@ -690,6 +690,9 @@ mod tests {
         fn tangent(&self, t: f64) -> Option<[f64; 3]> {
             self.0.tangent(t).map(|p| [p.x, p.y, p.z])
         }
+        fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
+            self.0.kind().to_held()
+        }
     }
 
     /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
@@ -721,6 +724,7 @@ mod tests {
                 if let (Some(h), Some(b)) = (h, b) {
                     let [t0, t1] = b.interval();
                     assert_eq!(h.interval(), [t0, t1], "{what}: edge {e}");
+                    assert_eq!(h.kind(), b.kind(), "{what}: edge {e}");
                     for k in 0..=8 {
                         let t = t0 + (t1 - t0) * f64::from(k) / 8.0;
                         assert_eq!(h.point(t), b.point(t), "{what}: edge {e} at {t}");
@@ -729,6 +733,7 @@ mod tests {
                 }
                 let distance = |b: &crate::Body| crate::curvature_comb::edge_distance(b, e, probe).unwrap();
                 assert_eq!(distance(&held), distance(&body), "{what}: edge {e}");
+                assert_eq!(crate::edge_circle(&held, e), crate::edge_circle(&body, e), "{what}: edge {e}");
                 let middle = |b: &crate::Body| crate::curvature_comb::edge_middle(b, e).unwrap();
                 assert_eq!(middle(&held), middle(&body), "{what}: edge {e}");
             }
