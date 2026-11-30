@@ -321,9 +321,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                     egui::MouseWheelUnit::Line => *delta * line_speed,
                     egui::MouseWheelUnit::Page => *delta * total_rect.height(),
                 };
-                // Discrete wheel steps stop at the edge. Only continuous input
-                // gets an elastic displacement, never a whole line or page.
-                let discrete = *unit != egui::MouseWheelUnit::Point || *source == egui::MouseWheelSource::Wheel;
+                let discrete = super::state::discrete_wheel(*unit, *source);
                 (sum + points, wheel || (discrete && delta.y != 0.0))
             }
             _ => (sum, wheel),
