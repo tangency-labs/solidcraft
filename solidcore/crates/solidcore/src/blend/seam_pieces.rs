@@ -16,7 +16,7 @@
 //!
 //! **The face and its seam.** The seam's face is closed in u, a B-spline surface G1 across its
 //! seam. Its seam is moved into the middle of the widest gap the chain's edges on it leave in u
-//! (their trim curves' certified boxes), by [`spline_seam_at`] and [`turn_seam`]: the face
+//! (their trim curves' certified boxes), by [`spline_seam_in_gap`] and [`turn_seam`]: the face
 //! keeps its point set, its id and its attributes, and the pieces the old seam split are one
 //! edge again ([`turn_seam`] joins them where they meet G1 between the same faces). The
 //! Roll-over's second pass does the same for its cylinders
@@ -27,21 +27,23 @@
 //! **Which pieces.** A chain edge that ends at a seam's vertex where the chain runs on into its
 //! next piece across the seam ([`side_edgeuse_across_seam_vertex`]: the only other edge there
 //! is the seam, the two pieces G1 between the same two faces), one of the two pieces proved no
-//! longer than `reach` ([`Curve::proved_length_at_most`]). A chain whose pieces at a seam are
-//! all longer is blended as before: the Join at the seam holds.
+//! longer than `reach`
+//! ([`Curve::proved_length_at_most`](crate::curve::curve::Curve::proved_length_at_most)). A
+//! chain whose pieces at a seam are all longer is blended as before: the Join at the seam
+//! holds.
 //!
 //! Deviations: not a port. No recursion.
 
 use crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex;
-use crate::curve::curve::Curve;
+use crate::blend::chain_seams::spline_seam_in_gap;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
-use crate::surface::spline_seam::spline_seam_at;
 use crate::topology::brep::seam_turn::turn_seam;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 
-/// The most halvings a piece's certified length takes ([`Curve::proved_length_at_most`]).
+/// The most halvings a piece's certified length takes
+/// ([`Curve::proved_length_at_most`](crate::curve::curve::Curve::proved_length_at_most)).
 const LENGTH_PIECES: usize = 256;
 
 /// The chain `edges` of a blend that reaches `reach` (its largest size) taken off the seams of
@@ -100,13 +102,7 @@ pub fn chain_off_short_seam_pieces(
     }
     let mut moved = false;
     for f in faces {
-        let Some(u) = widest_gap_middle(k, b, f, edges)? else {
-            continue;
-        };
-        let Some(surface) = b.face(f)?.surface.as_ref() else {
-            continue;
-        };
-        let Some(turned) = spline_seam_at(k, surface, u, b.tolerance())? else {
+        let Some(turned) = spline_seam_in_gap(k, b, f, edges, false)? else {
             continue;
         };
         turn_seam(k, b, f, turned)?;
@@ -139,52 +135,4 @@ fn no_longer_than(k: &Kernel, b: &Brep, e: EdgeId, limit: f64) -> Result<bool> {
         Err(SolidError::Unsupported { .. }) => Ok(false),
         Err(x) => Err(x),
     }
-}
-
-/// The middle of the widest gap, inside `f`'s u domain, that the chain's edges on `f` leave in
-/// u: each edge's u is enclosed by its trim curve's certified box. `None` where an edge on `f`
-/// has no trim curve or no certified box, or no gap is left.
-fn widest_gap_middle(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<f64>> {
-    let Some(surface) = b.face(f)?.surface.as_ref() else {
-        return Ok(None);
-    };
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let (u0, u1) = (domain.u_min(), domain.u_max());
-    let mut spans: Vec<(f64, f64)> = Vec::new();
-    for &e in edges {
-        if !edge::faces(b, e, None)?.contains(&f) {
-            continue;
-        }
-        let Some(eu) = edge::edgeuse_of_face(b, e, Some(f))? else {
-            return Ok(None);
-        };
-        let Some(pcurve) = eu1::uv_trim_curve(b, eu)?.0 else {
-            return Ok(None);
-        };
-        let Some(bounds) = pcurve_u(k, pcurve)? else {
-            return Ok(None);
-        };
-        spans.push(bounds);
-    }
-    spans.sort_by(|a, z| a.0.total_cmp(&z.0));
-    let mut best: Option<(f64, f64)> = None;
-    let mut reached = u0;
-    for (lo, hi) in spans {
-        if lo > reached && best.is_none_or(|(a, z)| lo - reached > z - a) {
-            best = Some((reached, lo));
-        }
-        reached = reached.max(hi);
-    }
-    // the gaps at the domain's ends are one gap across the seam, where the seam already is
-    Ok(best
-        .filter(|&(a, z)| a > u0 && z < u1 && z > a)
-        .map(|(a, z)| a + (z - a) / 2.0))
-}
-
-/// The u extent of a trim curve, from its certified box over its whole interval.
-fn pcurve_u(k: &Kernel, pcurve: &Curve) -> Result<Option<(f64, f64)>> {
-    let Some(bounds) = pcurve.certified_bounding_box(k, &pcurve.natural_interval())? else {
-        return Ok(None);
-    };
-    Ok(Some((bounds.min().x, bounds.max().x)))
 }

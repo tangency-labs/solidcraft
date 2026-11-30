@@ -42,14 +42,15 @@ use std::collections::{HashMap, HashSet};
 
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
 use solidcore::blend::blend_corner::rollover::{
-    chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, seams_back,
-    RollOver, RollOverKind,
+    chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, RollOver,
+    RollOverKind,
 };
 use solidcore::blend::blend_corner::separate_ends::{
     plan as separate_end_plan, SectionKind, SeparateEndPlan,
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{BlendRefusal, NotBlendable, SetbackTooShortWhy};
+use solidcore::blend::chain_seams::{seam_turns_off_chain, seams_back, turn_seams};
 use solidcore::blend::chamfer_side::{faces_along, wedge_at_middle};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
@@ -1070,6 +1071,11 @@ struct Made {
 /// `StitchAndOrient`. A pass that made no face is [`Error::NoEffect`]; a set-back corner whose
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
+///
+/// Before the session, the seams of the closed faces beside the chain that do not meet it are
+/// turned into the widest gap the chain leaves ([`seam_turns_off_chain`], solidcore#3459); once
+/// the pass is stitched they are put back ([`seams_back`]). A pass refused before that leaves
+/// `b` as it was given.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1077,6 +1083,13 @@ fn pass(
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     let before = face_set(b);
+    let turns = seam_turns_off_chain(k, b, p.edges)?;
+    let given = if turns.is_empty() {
+        None
+    } else {
+        Some(b.clone_standing_for_self_keeping_definitions()?)
+    };
+    let turned = turn_seams(k, b, turns)?;
     let mut fit_edge = None;
     let done = {
         let mut s = FilletSession::new(k, b)?;
@@ -1166,19 +1179,30 @@ fn pass(
         Ok(d) => d,
         Err(refusal) => {
             b.refresh_cached_topology();
-            return Ok(Err(match refusal {
+            let refusal = match refusal {
                 Refused::Error(e @ Error::TooLarge { .. }) => {
                     Refused::Error(sized_on(k, b, fit_edge, e)?)
                 }
                 r => r,
-            }));
+            };
+            if let Some(given) = given {
+                *b = given;
+            }
+            return Ok(Err(refusal));
         }
     };
     let stitched = stitch_and_orient(k, b, &StitchAndOrientOptions::default());
     // the cached topology, true again for what reads the body next
     b.refresh_cached_topology();
     if let Err(e) = stitched {
+        if let Some(given) = given {
+            *b = given;
+        }
         return Ok(Err(Refused::Error(status(e))));
+    }
+    if !turned.is_empty() {
+        seams_back(k, b, &turned)?;
+        b.refresh_cached_topology();
     }
     let faces: Vec<FaceId> = b
         .face_list()
