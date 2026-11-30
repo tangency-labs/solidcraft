@@ -13,7 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, profiles, sketch_id};
-use crate::params::{bad, bool_, expr, expr_problem, num, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
@@ -22,8 +22,8 @@ use crate::schema::surface::{
 use crate::schema::surface_blend::BlendParams;
 use crate::schema::surface_fillet::{SurfaceChamferParams, SurfaceFilletParams};
 use crate::schema::surface_midsurface::{
-    MidsurfaceAnalysis, MidsurfaceAnalyzeParams, MidsurfaceCluster, MidsurfaceCompleteness, MidsurfaceLeftover, MidsurfacePair, MidsurfaceParams,
-    MidsurfaceUncovered,
+    MidsurfaceAnalysis, MidsurfaceAnalyzeParams, MidsurfaceCluster, MidsurfaceCompleteness, MidsurfaceJoint, MidsurfaceLeftover, MidsurfacePair,
+    MidsurfaceParams, MidsurfaceUncovered,
 };
 use crate::schema::surface_profile::{SurfaceExtrudeParams, SurfaceRevolveParams};
 use crate::schema::surface_ruled::SurfaceRuledParams;
@@ -844,6 +844,18 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .map(|k| MidsurfaceCluster { thickness: k.thickness, up_to: k.up_to, area: k.area, pairs: k.pairs, suggested_limit: k.suggested_limit })
             .collect(),
+        joints: a
+            .joints
+            .iter()
+            .map(|j| {
+                let (kind, centre, radius, why) = match &j.kind {
+                    mid::JointKind::Circle { centre, radius } => ("circle", Some(*centre), Some(*radius), None),
+                    mid::JointKind::Tangent => ("tangent", None, None, None),
+                    mid::JointKind::Open(why) => ("not_joined", None, None, Some(why.clone())),
+                };
+                MidsurfaceJoint { pairs: j.pairs, kind: kind.into(), centre, radius, why }
+            })
+            .collect(),
         completeness: MidsurfaceCompleteness {
             faces: c.faces,
             paired: c.paired.len(),
@@ -973,7 +985,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let direction = match (mode, p.get("direction").filter(|v| !v.is_null())) {
         (RuledMode::Angle | RuledMode::Direction, Some(v)) => {
-            let d = vec3(v).filter(|d| d.len() > 1e-12).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?;
+            let d = direction3(v).filter(|d| d.len() > 1e-12).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?;
             Some(d)
         }
         (RuledMode::Direction, None) => return Err(bad(cmd, "`direction` is required with mode direction")),
@@ -1256,7 +1268,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(Value::String(d)) if d.trim() == "normal" => (None, false),
                 Some(Value::String(d)) if d.trim() == "face_normal" => (None, true),
                 Some(v) => {
-                    let d = vec3(v).ok_or_else(|| bad(cmd, "`curves.direction` must be normal, face_normal or [x, y, z]"))?;
+                    let d = direction3(v).ok_or_else(|| bad(cmd, "`curves.direction` must be normal, face_normal or [x, y, z]"))?;
                     if !(d.len() > 1e-12) {
                         return Err(bad(cmd, "`curves.direction` must not be zero"));
                     }

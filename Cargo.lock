@@ -6523,9 +6523,9 @@ dependencies = [
 name = "solidcraft-look"
 version = "0.52.0"
 dependencies = [
- "solidcraft-color",
  "egui",
  "log",
+ "solidcraft-color",
  "solidcraft-theme",
  "solidcraft-ui-kit",
  "tiny-skia",

@@ -159,13 +159,14 @@ pub struct MidsurfacePair {
     /// mid-surface) is `thickness + thickness_gradient · (p - thickness_origin)` thick.
     /// `[0, 0, 0]` for a flat or round wall. For a drafted wall it lies in the sheet, square to
     /// the line where the two faces' planes meet, pointing the way the wall gets thicker (away
-    /// from that line), and is `2 tan(draft / 2)` long: it is linear across the sheet, so this is exact, and an FE
-    /// shell model reads its element or node thicknesses from it (the mean alone is wrong for a
-    /// taper). Both fields are the pair's own, over its sheet before the joints: where a joint
+    /// from that line), and is `2 tan(draft / 2)` long: it is linear across the sheet, so this
+    /// is exact, and an FE shell model reads its element or node thicknesses from it (the mean
+    /// alone is wrong for a taper). Both fields are the pair's own, over its sheet before the joints: where a joint
     /// moves the sheet's edge into a neighbouring wall (a leg into its base plate), the field
     /// there extrapolates this pair's two planes; it does not measure the neighbour.
     pub thickness_gradient: [f64; 3],
-    /// The sheet's area before its joints are made, mm².
+    /// The sheet's area before its joints are made, mm² (a slanted bore's hole is its exact
+    /// section on the halfway plane, an ellipse).
     pub area: f64,
     /// The share of the smaller face the other covers, 0 to 1.
     pub coverage: f64,
@@ -177,7 +178,8 @@ pub struct MidsurfacePair {
     /// Whether the wall is round (two coaxial cylinders).
     pub round: bool,
     /// Openings that do not go straight through (in one face only, a boss's foot or a pocket; or
-    /// closed or narrowing between the faces, a counterbored bore) the sheet is filled over, mm².
+    /// closed or narrowing between the faces, a counterbored bore) the sheet is filled over, mm²,
+    /// before its joints are made: a round wall joined to it (see `joints`) takes back its foot.
     pub filled_over: f64,
     /// Why the pair needs a decision, in words.
     pub notes: Vec<String>,
@@ -235,6 +237,36 @@ pub struct MidsurfaceCluster {
     pub suggested_limit: f64,
 }
 
+/// Where a flat wall meets a round wall, or two round walls meet, and how the analysis proposes
+/// their sheets meet.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MidsurfaceJoint {
+    /// The flat wall's pair and the round wall's, as indices into `pairs`; for two round walls,
+    /// their two pairs, the lower index first.
+    pub pairs: [usize; 2],
+    /// `circle` (proposed: the flat wall is square to the round wall's axis, and a build of both
+    /// pairs joins the sheets on the circle where the flat wall's halfway plane meets the round
+    /// wall's halfway cylinder), `tangent` (the faces meet smoothly, as a bend and its leg: the
+    /// sheets meet on the tangent line, no joint to make) or `not_joined` (see `why`). This is the
+    /// analysis, made before any pairs are chosen: whether a build made the joint is in that
+    /// build's warning (a build that leaves either pair out, finds that the flat wall does not
+    /// reach all the way round the round wall, or cannot carry the round sheet's end to the plane,
+    /// says the joint was not made).
+    pub kind: String,
+    /// For `circle`: the proposed joint circle's centre, on the round wall's axis in the flat
+    /// wall's halfway plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre: Option<[f64; 3]>,
+    /// For `circle`: the proposed joint circle's radius, the round wall's halfway radius, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    /// For `not_joined`: why, in words (a flat wall along the round wall's axis or across it at a
+    /// slant, a round wall that does not go all the way round its axis, and two round walls
+    /// meeting, are not joined yet; a round wall that is not built).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
 /// A face that building the confident pairs leaves uncovered.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MidsurfaceUncovered {
@@ -274,6 +306,10 @@ pub struct MidsurfaceAnalysis {
     pub leftovers: Vec<MidsurfaceLeftover>,
     /// The wall thicknesses found, thinnest first.
     pub clusters: Vec<MidsurfaceCluster>,
+    /// Where a flat wall meets a round one, or two round walls meet, each two walls once: a
+    /// proposed circle joint, meeting tangentially, or not joined and why (the build's warning
+    /// says which joints a build made).
+    pub joints: Vec<MidsurfaceJoint>,
     /// What building the confident pairs would cover.
     pub completeness: MidsurfaceCompleteness,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
