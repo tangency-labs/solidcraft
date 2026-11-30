@@ -2346,6 +2346,24 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         Ok(None)
     }
 
+    /// Not the fork's (#21936): `crate::blend::blend_corner::end::fit_of_end_into_the_part`
+    /// on `corner` (`executive`'s), looked for up to `cap`: at an End whose blend runs on past
+    /// the vertex, the radius at which its rail reaches the end of its side edges, past which
+    /// it runs into the part; with the blended edge. `None` by default, and where that does
+    /// not apply. Only a live session has corners to judge.
+    ///
+    /// # Errors
+    /// The judging's own errors.
+    fn creation_end_fit_into_the_part(
+        &mut self,
+        _k: &Kernel,
+        _corner: O,
+        _executive: &FilletExecutive<O>,
+        _cap: f64,
+    ) -> Result<Option<(f64, O)>> {
+        Ok(None)
+    }
+
     /// The fork's `sm_BlendAddsMaterial` then `SmFilletSolver::BandCutsThePart`
     /// (tangency-labs/smlib#79 862971f, e568e45, aac4288) on this solver: `None` for a
     /// concave blend (one that adds material) or one that keeps the part whole; otherwise
@@ -3819,6 +3837,79 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         Err(failed)
     }
 
+    /// Not the fork's (#21936): the rollover of `edge`'s blend failed, where an End of that
+    /// blend runs it on past a smooth vertex and its rail reaches the end of its side edges,
+    /// past which it would run into the part
+    /// ([`BrepCreationAccess::creation_end_fit_into_the_part`]), within the fit margin. That
+    /// bound is open (at it the rail ends at a point on the side edges' end): the failure is
+    /// that bound's, and the blend is refused as larger than its faces
+    /// ([`NoRoomReason::RailLeavesFace`]), naming it less the fit margin. `None` where no End
+    /// of the blend has that bound, or the blend lies within it less the margin.
+    ///
+    /// # Errors
+    /// Those of the sizing.
+    fn refuse_run_on_into_the_part(
+        &mut self,
+        k: &mut Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+        edge: O,
+    ) -> Result<Option<Result<()>>> {
+        let mut index = 0;
+        while let Some(solver) = self.solvers.get(index).copied() {
+            index += 1;
+            if access.geometry_edge(solver)? != edge {
+                continue;
+            }
+            let Some(fit) = access.creation_solver_fit(solver)? else {
+                return Ok(None);
+            };
+            let Some([d0, d1]) = fit.offsets else {
+                return Ok(None);
+            };
+            // a ball (a chamfer's, whose chord it is): both offsets its radius
+            let radius = smos_max(d0.abs(), d1.abs());
+            let mut least: Option<f64> = None;
+            let mut c = 0;
+            while let Some(corner) = self.corners.get(c).copied() {
+                c += 1;
+                if let Some((bound, at)) =
+                    access.creation_end_fit_into_the_part(k, corner, self, 2.0 * radius)?
+                {
+                    if at == edge && least.is_none_or(|l| bound < l) {
+                        least = Some(bound);
+                    }
+                }
+            }
+            let Some(bound) = least else {
+                return Ok(None);
+            };
+            // a NaN radius or bound refuses nothing
+            if radius.partial_cmp(&(bound - fit.fit_margin)) != Some(std::cmp::Ordering::Greater) {
+                return Ok(None);
+            }
+            let (code, status, comment) = (
+                self.error.code,
+                self.error.status,
+                self.error.comment.clone(),
+            );
+            self.note_open_fit(access, true, bound, FitKind::Radius, solver)?;
+            if self.fit_radius < 0.0 {
+                // nothing noted: the failure stays the solver's
+                self.error.code = code;
+                self.error.status = status;
+                self.error.comment = comment;
+                return Ok(None);
+            }
+            let refused = self.record_no_room(
+                NoRoomReason::RailLeavesFace,
+                "Fillet Error: the blend runs on past a smooth vertex and its contact line reaches the end of its side edges, past which it runs into the part (the blend is larger than the faces allow)",
+            );
+            self.error.edge = Some(edge);
+            return Ok(Some(refused));
+        }
+        Ok(None)
+    }
+
     /// Not the fork's (#15767): a constant round whose rail rolled over a smooth edge of its
     /// face partway along and could not be rolled (the rollover recovery failed, `failed`) is
     /// refused as larger than its faces where it is: where its radius exceeds the largest at
@@ -3847,6 +3938,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             _ => return Err(failed),
         };
+        if let Some(refused) = self.refuse_run_on_into_the_part(k, access, edge)? {
+            return refused;
+        }
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             index += 1;

@@ -134,16 +134,18 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
     Ok(ReferenceFrame { body: b.name.clone(), face, origin, normal, lines, edges: found.iter().map(|(_, _, i)| *i).collect() })
 }
 
-/// Whether `p` lies on the flat face a reference frame was made for.
+/// Whether `p` lies on the flat face a reference frame was made for, its openings counted as
+/// face: a hole may go on the centre of one already drilled there (#8919). Decided on the face's
+/// exact surface and trim, then on the face with its inner loops taken away.
 pub fn on_reference_face(st: &ModelState, frame: &ReferenceFrame, p: Vec3) -> bool {
     let Some(b) = st.bodies.iter().find(|b| b.name == frame.body) else { return false };
-    let m = b.mesh();
     let tol = (b.body.size() * 1e-4).max(1e-6);
-    m.triangles
-        .iter()
-        .zip(&m.tri_face)
-        .filter(|(_, f)| **f as usize == frame.face)
-        .any(|(t, _)| m.tri(t).is_some_and(|[a, bb, c]| crate::appearance::closest_on_triangle(p, a, bb, c).dist(p) <= tol))
+    if matches!(b.body.point_lies_on_face(frame.face, p, tol), Ok(Some(_))) {
+        return true;
+    }
+    // Not on the face itself: maybe in one of its openings. Untrim fails on a face without one.
+    crate::kernel::untrim(&b.body, frame.face, crate::kernel::UntrimHoles::All, false, false)
+        .is_ok_and(|whole| matches!(whole.point_lies_on_face(0, p, tol), Ok(Some(_))))
 }
 
 /// The persistent names of the edges at `edges`, on the body the hole at `at` is drilled into
