@@ -26095,9 +26095,10 @@ mod height_at_far_pick {
     fn a_cylinder_keeps_the_first_crossing_when_the_pick_is_on_the_far_wall() {
         // Axis +Y from y = −20, height 40, so y = 0 lies inside; the wall is x² + z² = 100.
         let body = kernel::cylinder(Vec3::new(0.0, -20.0, 0.0), Vec3::Y, 10.0, 40.0).expect("cylinder of radius 10 along +Y");
-        let face = face_where(&body, |s| {
-            matches!(s, kernel::FaceSurface::Cylinder { radius, axis, .. } if (radius - 10.0).abs() < 1e-9 && axis.y.abs() > 0.9)
-        });
+        let face = face_where(
+            &body,
+            |s| matches!(s, kernel::FaceSurface::Cylinder { radius, axis, .. } if (radius - 10.0).abs() < 1e-9 && axis.y.abs() > 0.9),
+        );
         let st = state_of("Cylinder", body);
         // From z = −30 the first +Z crossing is z = −10 (the far wall is z = +10); −Z does not meet the wall.
         assert_level(end_level(&st, face, Vec3::new(0.0, 0.0, -30.0), Vec3::new(0.0, 0.0, 10.0)), -10.0);
@@ -26106,7 +26107,8 @@ mod height_at_far_pick {
     #[test]
     fn a_square_plane_ends_at_the_plane_itself() {
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).expect("box (0,0,0) to (10,10,10)");
-        let face = face_where(&body, |s| matches!(s, kernel::FaceSurface::Plane { normal, point } if normal.z > 0.9 && (point.z - 10.0).abs() < 1e-9));
+        let face =
+            face_where(&body, |s| matches!(s, kernel::FaceSurface::Plane { normal, point } if normal.z > 0.9 && (point.z - 10.0).abs() < 1e-9));
         let st = state_of("Box", body);
         // The top face is the plane z = 10, so the end level is 10.
         assert_level(end_level(&st, face, Vec3::new(5.0, 5.0, -5.0), Vec3::new(5.0, 5.0, 10.0)), 10.0);
