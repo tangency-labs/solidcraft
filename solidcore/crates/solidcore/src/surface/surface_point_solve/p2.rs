@@ -87,7 +87,9 @@ use crate::surface::surface::p2::SurfaceEval;
 use crate::surface::surface::p7::chained;
 use crate::surface::surface::{Surface, SurfaceKind};
 
-use super::p1::{control_point, ErrorNormType, SurfPtGlobalSolver, SurfPtSolveStepper};
+use super::p1::{
+    control_point, ErrorNormType, SurfPtGlobalSolver, SurfPtSolveStepper, MAX_NET_STARTS,
+};
 
 const OP_ROUGH: &str = "surface::surface_point_solve::p2::SurfPtGlobalSolver::find_rough_guess";
 const OP_POLY: &str = "surface::surface_point_solve::p2::SurfPtGlobalSolver::find_polygon_guess";
@@ -1225,6 +1227,7 @@ impl SurfPtGlobalSolver<'_> {
                 self.nearer_net_minimum(k, surface_obj, &domain_list, rough.uv, &sol)?
             {
                 sol = nearer;
+                stat_ok = true;
             }
         }
 
@@ -1268,10 +1271,12 @@ impl SurfPtGlobalSolver<'_> {
 
 impl SurfPtGlobalSolver<'_> {
     /// A minimum nearer than `found` by more than the loose tolerance, from a start in each
-    /// other local minimum of the control net's distance ([`Self::net_minimum_guesses`]):
-    /// refined, seam-checked and solved as [`Self::solve`] does its rough guess, and kept
-    /// only when the local solve finds a minimum. The nearest wins; at equal distance, the
-    /// first in scan order. `None` when none is nearer.
+    /// other local minimum of the control net's distance, nearest first and at most
+    /// [`MAX_NET_STARTS`] ([`Self::net_minimum_guesses`]): refined, seam-checked and solved as
+    /// [`Self::solve`] does its rough guess, and kept only when the local solve finds a
+    /// minimum. Among them the nearest wins, however little nearer than the next: only
+    /// `found` is held to the loose tolerance. A start that fails is skipped and `found`
+    /// stands. `None` when none is nearer.
     fn nearer_net_minimum<O: SolutionObject>(
         &mut self,
         k: &Kernel,
@@ -1280,60 +1285,77 @@ impl SurfPtGlobalSolver<'_> {
         rough: Point2,
         found: &Solution<O>,
     ) -> Result<Option<Solution<O>>> {
-        let guesses = NetScope::with_net(k, || self.net_minimum_guesses())?;
         let loose_tol = self.base.loose_tol();
-        let surface = self.base.surface();
-        let point = self.base.test_point();
         let mut best = found.start.solution_value - loose_tol;
+        let guesses = match NetScope::with_net(k, || self.net_minimum_guesses(best)) {
+            Ok(g) => g,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
         let mut nearer = None;
-        for guess in guesses {
-            if guess == rough {
-                continue;
-            }
+        for guess in guesses
+            .into_iter()
+            .filter(|g| *g != rough)
+            .take(MAX_NET_STARTS)
+        {
             for domain in domains {
                 if !domain.contains_point(guess, EFF_ZERO_SQRT) {
                     continue;
                 }
-                let mut uv = guess;
-                if let Err(e) = NetScope::with_net(k, || self.refine_guess(k, &mut uv)) {
-                    if e.is_unported_or_cancelled() {
-                        return Err(e);
+                match self.net_start(k, surface_obj, domain, guess, found, loose_tol) {
+                    Ok(Some(sol)) if sol.start.solution_value < best => {
+                        best = sol.start.solution_value;
+                        nearer = Some(sol);
                     }
-                }
-                uv = self.seams_status_ignored(k, uv)?;
-                let sol = match local_point_solve(
-                    k,
-                    surface,
-                    surface_obj,
-                    domain,
-                    SolverOperation::Minimize,
-                    point,
-                    uv,
-                    found,
-                ) {
-                    Ok((true, sol)) => sol,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Ok((false, _)) | Err(_) => continue,
-                };
-                let mut surf_eval = SurfaceEval::with_uv(
-                    k,
-                    Some(surface),
-                    sol.start.param(0)?,
-                    sol.start.param(1)?,
-                );
-                if sol.start.solution_value < best
-                    && !self.is_local_max(&mut surf_eval, loose_tol)?
-                {
-                    best = sol.start.solution_value;
-                    let mut sol = sol;
-                    if sol.num_variables == 0 {
-                        sol.num_variables = 2;
-                    }
-                    nearer = Some(sol);
+                    _ => {}
                 }
             }
         }
         Ok(nearer)
+    }
+
+    /// One start of [`Self::nearer_net_minimum`]: its minimum, `None` when the local solve
+    /// finds none or a maximum.
+    fn net_start<O: SolutionObject>(
+        &mut self,
+        k: &Kernel,
+        surface_obj: Option<O>,
+        domain: &Extent2d,
+        guess: Point2,
+        found: &Solution<O>,
+        loose_tol: f64,
+    ) -> Result<Option<Solution<O>>> {
+        let surface = self.base.surface();
+        let mut uv = guess;
+        if let Err(e) = NetScope::with_net(k, || self.refine_guess(k, &mut uv)) {
+            if e.is_unported_or_cancelled() {
+                return Err(e);
+            }
+        }
+        uv = self.seams_status_ignored(k, uv)?;
+        let (found_answer, mut sol) = local_point_solve(
+            k,
+            surface,
+            surface_obj,
+            domain,
+            SolverOperation::Minimize,
+            self.base.test_point(),
+            uv,
+            found,
+        )?;
+        if !found_answer {
+            return Ok(None);
+        }
+        let mut surf_eval =
+            SurfaceEval::with_uv(k, Some(surface), sol.start.param(0)?, sol.start.param(1)?);
+        if self.is_local_max(&mut surf_eval, loose_tol)? {
+            return Ok(None);
+        }
+        if sol.num_variables == 0 {
+            sol.num_variables = 2;
+        }
+        Ok(Some(sol))
     }
 }
 
@@ -2719,6 +2741,68 @@ mod tests {
                 .map(|x| x.start.solution_value)
                 .fold(f64::INFINITY, f64::min);
             assert!(nearest < 1e-9, "v {v}: {nearest}");
+        }
+    }
+
+    #[test]
+    fn a_point_on_a_transposed_helical_band_drops_onto_its_own_turn() {
+        let k = Kernel::default();
+        let rows: Vec<Vec<CPoint>> = (0..36)
+            .map(|i| {
+                let a = f64::from(i) * 100f64.to_radians();
+                let p = Point3::new(
+                    10.0 * det::cos(a),
+                    10.0 * det::sin(a),
+                    0.5 * a / std::f64::consts::TAU,
+                );
+                [0.0, 0.125]
+                    .into_iter()
+                    .map(|w| CPoint::from_point(Point3::new(p.x, p.y, p.z + w)))
+                    .collect()
+            })
+            .collect();
+        let u: Vec<f64> = [
+            vec![0.0; 3],
+            (1..34).map(f64::from).collect(),
+            vec![34.0; 3],
+        ]
+        .concat();
+        let s = Surface::from(
+            BSplineSurface::from_data(
+                35,
+                1,
+                2,
+                1,
+                u.len() - 1,
+                3,
+                &rows,
+                &u,
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+        for i in 0..20 {
+            let u = 15.0 + 3.6 * f64::from(i) / 19.0;
+            let p = s.evaluate_point(&k, Point2::new(u, 0.5)).unwrap();
+            let found = s
+                .global_point_solve::<crate::surface::surface::p4::NoObject>(
+                    &k,
+                    None,
+                    &domain,
+                    SolverOperation::Minimize,
+                    p,
+                    1e-5,
+                    None,
+                    SolutionRequested::All,
+                )
+                .unwrap();
+            let nearest = found
+                .as_slice()
+                .iter()
+                .map(|x| x.start.solution_value)
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest < 1e-9, "u {u}: {nearest}");
         }
     }
 }
