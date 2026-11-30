@@ -11,7 +11,7 @@ use solidcore_record::Vec2;
 
 use super::check::whole;
 use super::sketch_ends::SketchTarget;
-use super::types::{LengthExpr, Point2, Point3, present};
+use super::types::{Direction2, LengthExpr, Point2, Point3, present};
 use crate::params;
 
 /// What the coordinates of a point typed as text must be.
@@ -797,6 +797,11 @@ pub struct RectTwoPointParams {
     /// it. Default: true.
     #[serde(default)]
     pub connect: Option<bool>,
+    /// Hold the sides parallel and perpendicular, with only the bottom side horizontal, so that
+    /// deleting that one constraint lets the rectangle turn (#21467). Default: false, each side
+    /// held horizontal or vertical.
+    #[serde(default)]
+    pub rotatable: Option<bool>,
 }
 
 /// Draw a rectangle from one edge and a point on the opposite edge, at any angle.
@@ -844,6 +849,11 @@ pub struct RectCenterParams {
     /// it. Default: true.
     #[serde(default)]
     pub connect: Option<bool>,
+    /// Hold the sides parallel and perpendicular, with only the bottom side horizontal, so that
+    /// deleting that one constraint lets the rectangle turn (#21467). Default: false, each side
+    /// held horizontal or vertical.
+    #[serde(default)]
+    pub rotatable: Option<bool>,
 }
 
 /// Draw a rectangle from the middle of one edge and a corner of the opposite edge (#4798). The
@@ -863,8 +873,8 @@ pub struct RectEdgeCenterParams {
     pub corner: PlainPoint,
     /// The direction the first edge runs, `[dx, dy]`, any length but not zero. Wins over `line`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PlainPoint")]
-    pub direction: Option<PlainPoint>,
+    #[schemars(with = "Direction2")]
+    pub direction: Option<Direction2>,
     /// A line the first edge runs parallel to, by id. Used when `direction` is not given. One of
     /// `direction`, `line` or a `"mid:<line>"` anchor is needed.
     #[serde(default)]

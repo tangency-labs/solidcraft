@@ -123,6 +123,310 @@ fn next_end_section(text: &str, from: usize) -> Option<usize> {
     None
 }
 
+/// Normalize non-standard `{...}` suffixes inside `FILE_SCHEMA((...))` entries of a STEP file's
+/// `HEADER;` section so cadmpeg's strict ASN.1 OID validator admits them (for example
+/// `'AUTOMOTIVE_DESIGN {UNKNOWN IMPLEMENTATION LEVEL}'` -> `'AUTOMOTIVE_DESIGN'`).
+///
+/// Bare schema names and valid ASN.1 OID suffixes (such as `{ 1 0 10303 214 1 1 1 1 }` or
+/// `{ 1 0 10303 442 1 1 4 }`) are left untouched with no allocation. Only the `HEADER;` section
+/// before `ENDSEC;` is inspected, so the `DATA;` section is never altered.
+fn normalize_step_file_schema(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let header_slice = &bytes[..bytes.len().min(STEP_HEADER_BYTES)];
+    let mut scan = StepHeaderScanner::new(header_slice);
+    // Optional UTF-8 BOM at the start of the file.
+    if scan.bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        scan.at = 3;
+    }
+    if scan.read_keyword().as_deref() != Some("ISO-10303-21") || !scan.eat_byte(b';') {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    if scan.read_keyword().as_deref() != Some("HEADER") || !scan.eat_byte(b';') {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    while let Some(kw) = scan.read_keyword() {
+        match kw.as_str() {
+            "ENDSEC" | "DATA" => break,
+            "FILE_SCHEMA" => {
+                if !scan.collect_file_schema_edits(&mut edits) {
+                    break;
+                }
+            }
+            _ => {
+                if !scan.skip_statement() {
+                    break;
+                }
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut cursor = 0;
+    for (range, replacement) in edits {
+        out.extend_from_slice(&bytes[cursor..range.start]);
+        out.extend_from_slice(replacement.as_bytes());
+        cursor = range.end;
+    }
+    out.extend_from_slice(&bytes[cursor..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Byte-oriented scanner over a STEP Part 21 `HEADER;` section.
+struct StepHeaderScanner<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> StepHeaderScanner<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn skip_comment(&mut self) -> bool {
+        if !self.bytes[self.at..].starts_with(b"/*") {
+            return false;
+        }
+        self.at += 2;
+        if let Some(rel) = self.bytes[self.at..].windows(2).position(|w| w == b"*/") {
+            self.at += rel + 2;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_trivia(&mut self) -> bool {
+        loop {
+            while self.bytes.get(self.at).is_some_and(|b| b.is_ascii_control() || *b == b' ') {
+                self.at += 1;
+            }
+            if self.bytes[self.at..].starts_with(b"\\N\\") || self.bytes[self.at..].starts_with(b"\\F\\") {
+                self.at += 3;
+                continue;
+            }
+            if self.bytes[self.at..].starts_with(b"/*") {
+                if !self.skip_comment() {
+                    return false;
+                }
+                continue;
+            }
+            return true;
+        }
+    }
+
+    fn read_keyword(&mut self) -> Option<String> {
+        if !self.skip_trivia() {
+            return None;
+        }
+        let first = *self.bytes.get(self.at)?;
+        if !(first.is_ascii_alphabetic() || first == b'_' || first == b'!') {
+            return None;
+        }
+        let mut out = String::new();
+        out.push(first.to_ascii_uppercase() as char);
+        self.at += 1;
+        while let Some(&b) = self.bytes.get(self.at) {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                if out.len() < 64 {
+                    out.push(b.to_ascii_uppercase() as char);
+                }
+                self.at += 1;
+            } else if b.is_ascii_control() {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        Some(out)
+    }
+
+    fn eat_byte(&mut self, expected: u8) -> bool {
+        if !self.skip_trivia() {
+            return false;
+        }
+        if self.bytes.get(self.at) == Some(&expected) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn read_string(&mut self) -> Option<(usize, usize)> {
+        if !self.skip_trivia() || self.bytes.get(self.at) != Some(&b'\'') {
+            return None;
+        }
+        self.at += 1;
+        let start = self.at;
+        while self.at < self.bytes.len() {
+            if self.bytes[self.at] == b'\'' {
+                if self.bytes.get(self.at + 1) == Some(&b'\'') {
+                    self.at += 2;
+                    continue;
+                }
+                let end = self.at;
+                self.at += 1;
+                return Some((start, end));
+            }
+            self.at += 1;
+        }
+        None
+    }
+
+    fn skip_statement(&mut self) -> bool {
+        while self.at < self.bytes.len() {
+            match self.bytes[self.at] {
+                b';' => {
+                    self.at += 1;
+                    return true;
+                }
+                b'\'' => {
+                    if self.read_string().is_none() {
+                        return false;
+                    }
+                }
+                b'/' if self.bytes.get(self.at + 1) == Some(&b'*') => {
+                    if !self.skip_comment() {
+                        return false;
+                    }
+                }
+                _ => self.at += 1,
+            }
+        }
+        false
+    }
+
+    /// Parse `(( 'schema1', 'schema2', ... ));` after `FILE_SCHEMA` and append any string-content
+    /// replacements needed for non-OID `{...}` suffixes.
+    fn collect_file_schema_edits(&mut self, edits: &mut Vec<(std::ops::Range<usize>, String)>) -> bool {
+        let start = self.at;
+        if !self.eat_byte(b'(') || !self.eat_byte(b'(') {
+            self.at = start;
+            return self.skip_statement();
+        }
+        let mut pending = Vec::new();
+        if !self.skip_trivia() {
+            return false;
+        }
+        if self.bytes.get(self.at) == Some(&b')') {
+            self.at += 1;
+        } else {
+            loop {
+                let Some((s, e)) = self.read_string() else {
+                    self.at = start;
+                    return self.skip_statement();
+                };
+                if let Some(stripped) = strip_invalid_schema_oid(&self.bytes[s..e]) {
+                    pending.push((s..e, stripped));
+                }
+                if !self.skip_trivia() {
+                    return false;
+                }
+                match self.bytes.get(self.at) {
+                    Some(&b',') => self.at += 1,
+                    Some(&b')') => {
+                        self.at += 1;
+                        break;
+                    }
+                    _ => {
+                        self.at = start;
+                        return self.skip_statement();
+                    }
+                }
+            }
+        }
+        if !self.eat_byte(b')') || !self.eat_byte(b';') {
+            self.at = start;
+            return self.skip_statement();
+        }
+        edits.extend(pending);
+        true
+    }
+}
+
+/// If `raw` (the bytes inside quotes of a `FILE_SCHEMA` entry) has a valid schema name followed
+/// by a `{...}` suffix that cadmpeg's strict ASN.1 OID validator would reject (such as
+/// `{UNKNOWN IMPLEMENTATION LEVEL}`), return the bare schema name. Otherwise return `None` so the
+/// original bytes remain untouched.
+fn strip_invalid_schema_oid(raw: &[u8]) -> Option<String> {
+    // Bail out on STEP Part 21 escape sequences (`\X\`, `\S\`, `\\`, etc.) so we never rewrite
+    // escaped string contents.
+    if !raw.contains(&b'{') || raw.contains(&b'\\') {
+        return None;
+    }
+    // Part 21 ignores ASCII control bytes (such as line breaks) inside string literals.
+    let cleaned: Vec<u8> = raw.iter().copied().filter(|b| !b.is_ascii_control()).collect();
+    let text = std::str::from_utf8(&cleaned).ok()?.trim();
+    let (name, rest) = text.split_once('{')?;
+    let oid = rest.strip_suffix('}')?;
+    let name = name.trim_end();
+    if !is_valid_schema_name(name) || is_valid_schema_oid(oid) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn is_valid_schema_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 1024 && bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether `oid` (the text between `{` and `}` in a `FILE_SCHEMA` identifier) parses as an ASN.1
+/// object identifier as cadmpeg's STEP parser checks it: at least two whitespace-separated
+/// components, each a decimal integer (optional leading `-`), a lowercase ASN.1 identifier, or
+/// `name(number)` / `name(name)`.
+fn is_valid_schema_oid(oid: &str) -> bool {
+    let mut components = oid.split_whitespace();
+    let (Some(first), Some(second)) = (components.next(), components.next()) else {
+        return false;
+    };
+    [first, second].into_iter().chain(components).all(is_valid_schema_oid_component)
+}
+
+fn is_valid_schema_oid_component(component: &str) -> bool {
+    if is_valid_schema_oid_name(component) {
+        return true;
+    }
+    if let Some((name, inner)) = component.split_once('(') {
+        let Some(inner) = inner.strip_suffix(')') else {
+            return false;
+        };
+        return is_valid_schema_oid_name(name) && (is_valid_schema_oid_name(inner) || is_valid_schema_oid_signed_number(inner));
+    }
+    is_valid_schema_oid_signed_number(component)
+}
+
+fn is_valid_schema_oid_signed_number(value: &str) -> bool {
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) && (unsigned == "0" || !unsigned.starts_with('0'))
+}
+
+fn is_valid_schema_oid_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    let mut previous_hyphen = false;
+    for b in bytes {
+        if b.is_ascii_alphanumeric() {
+            previous_hyphen = false;
+        } else if b == b'-' && !previous_hyphen {
+            previous_hyphen = true;
+        } else {
+            return false;
+        }
+    }
+    !value.ends_with('-')
+}
+
 /// Read a FreeCAD or Rhino file (`file` is its name) into an import kept as B-rep records,
 /// with what cadmpeg could not bring over, and whether its contents are a FreeCAD design. Panics
 /// inside cadmpeg or the reader become errors.
@@ -187,6 +491,19 @@ pub fn native_cad_design(bytes: &[u8], file: &str) -> Result<NativeDesign, Strin
     Ok(design)
 }
 
+/// A FreeCAD file's sketches alone, as [`native_cad_design`] makes them, for a file whose history
+/// is not rebuilt: its solids come in as an Import feature and these sketches beside them. A
+/// sketch that cannot be read is left out with a warning; an error when none can be.
+pub fn native_cad_sketches(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
+    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    solidcraft_kernel::guard("cadmpeg sketches", || convert::sketches(&name, bytes).map_err(solidcraft_kernel::KernelError::Invalid)).map_err(|e| {
+        match e {
+            solidcraft_kernel::KernelError::Invalid(m) => m,
+            e => e.to_string(),
+        }
+    })
+}
+
 /// [`traced_records`]'s records alone.
 #[cfg(test)]
 pub(crate) fn cadir_records(ir: &cadmpeg_ir::document::CadIr, product: &str, system: &str, colours: bool) -> solidcraft_kernel::ImportRecords {
@@ -194,7 +511,7 @@ pub(crate) fn cadir_records(ir: &cadmpeg_ir::document::CadIr, product: &str, sys
 }
 
 /// `ir`'s bodies as an import kept as records, written by `system`: each body region assembled
-/// into a record by `solidcore_cadir`, its pcurves without a closed form made as a STEP import's
+/// into a record by [`solidcraft_kernel::read_cadir`], its pcurves without a closed form made as a STEP import's
 /// are ([`solidcraft_kernel::import_trims`]). Nothing passes through STEP text. CADIR's bodies
 /// come with their own names, visibility and rigid placements, which the records keep. Where the
 /// file has a product structure (occurrences), the tree is that structure and each body is placed
@@ -213,7 +530,7 @@ fn traced_records(
 ) -> (solidcraft_kernel::ImportRecords, Vec<validation::Origin>) {
     use solidcraft_kernel::{ImportRecords, RecordBody, StepNode};
     let _span = solidcraft_profile::span("import", "cadir.records");
-    let read = solidcore_cadir::read_bodies(ir, Some(solidcraft_kernel::import_trims()));
+    let read = solidcraft_kernel::read_cadir(ir);
     let by_id: std::collections::HashMap<&str, &cadmpeg_ir::topology::Body> = ir.model.bodies.iter().map(|b| (b.id.as_str(), b)).collect();
     let label = |id: &str| by_id.get(id).and_then(|b| b.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.to_string());
     let mut warnings = Vec::new();
@@ -235,8 +552,8 @@ fn traced_records(
             continue;
         }
         let body = by_id.get(r.body.as_str());
-        let (color, paint) = looks.as_ref().map_or((None, None), |l| l.paint_of(ir, &r.body, &r.solid.face_origin));
-        warnings.extend(r.solid.notes.iter().map(|n| format!("{}: {n}", label(&r.body))));
+        let (color, paint) = looks.as_ref().map_or((None, None), |l| l.paint_of(ir, &r.body, &r.face_origin));
+        warnings.extend(r.notes.iter().map(|n| format!("{}: {n}", label(&r.body))));
         let record = RecordBody {
             name: body.and_then(|b| b.name.as_deref()).map(str::trim).unwrap_or_default().to_string(),
             path: vec![product.to_string()],
@@ -247,9 +564,9 @@ fn traced_records(
             paint,
             hidden: body.is_some_and(|b| b.visible == Some(false)) || layers.bodies.contains(r.body.as_str()),
             placement: r.placement,
-            brep: Some(r.solid.brep),
-            face_origin: r.solid.face_origin,
-            sheet: r.solid.sheet,
+            brep: Some(r.brep),
+            face_origin: r.face_origin,
+            sheet: r.sheet,
             copy_of: None,
             mesh: None,
         };
@@ -338,7 +655,7 @@ fn traced_records(
     } else {
         assembly::placed(ir, product, unplaced, &layers, &mut warnings)
     };
-    (ImportRecords { bodies, tree, warnings, system: system.to_string() }, origins)
+    (ImportRecords::new(bodies, tree, warnings, system.to_string()), origins)
 }
 
 /// `records` with each B-rep the kernel cannot build replaced by the mesh the file shows it with,
@@ -359,6 +676,7 @@ fn meshes_for_refused(
         .filter(|i| i.kind == solidcraft_kernel::IssueKind::NotImported)
         .filter_map(|i| Some((usize::try_from(i.item?).ok()?, i.detail.clone())))
         .collect();
+    let mut changed = false;
     for (k, why) in refused {
         let (Some(r), Some(origin)) = (records.bodies.get_mut(k), origins.get(k)) else { continue };
         if r.copy_of.is_some() || r.brep.is_none() {
@@ -376,6 +694,10 @@ fn meshes_for_refused(
         r.sheet = false;
         r.paint = r.paint.take().map(|p| solidcraft_kernel::Paint { faces: Vec::new(), ..p });
         records.warnings.push(format!("{why}; it came in as the mesh the file shows it with"));
+        changed = true;
+    }
+    if changed {
+        records.invalidate_digest();
     }
     records
 }
@@ -485,7 +807,7 @@ impl<'a> Looks<'a> {
             return (None, None);
         }
         let color = own.and_then(rgb);
-        (color, Some(solidcraft_kernel::Paint { opacity: own.map_or(1.0, opacity), faces, name: own.and_then(named) }))
+        (color, Some(solidcraft_kernel::Paint { opacity: own.map_or(1.0, opacity), faces, name: own.and_then(named), layer: None }))
     }
 }
 mod design;
@@ -781,6 +1103,21 @@ mod convert {
 
     /// The design history of a FreeCAD file (`name`), rebuilt.
     pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
+        let (ir, arenas) = read_design(name, bytes)?;
+        let index = std::cell::OnceCell::new();
+        let work = WorkBudget::new(EDGE_WORK);
+        let edge_point = |id: &str| edge_point(&ir, index.get_or_init(|| ModelIndex::build(&ir)), &work, id);
+        super::design::rebuild(&arenas, &edge_point)
+    }
+
+    /// The sketches of a FreeCAD file (`name`) alone.
+    pub(super) fn sketches(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
+        let (_, arenas) = read_design(name, bytes)?;
+        super::design::sketches(&arenas)
+    }
+
+    /// A FreeCAD file (`name`) decoded at full depth, with its design arenas and placements.
+    fn read_design(name: &str, bytes: &[u8]) -> Result<(CadIr, super::design::Arenas), String> {
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
         let (format, decoded) = decode_at(name, &ext, bytes, &ACCEPTED, DecodeDepth::Full)?;
         if format != "fcstd" {
@@ -822,10 +1159,7 @@ mod convert {
                 arenas.pattern_axes.insert(owner, (at, along));
             }
         }
-        let index = std::cell::OnceCell::new();
-        let work = WorkBudget::new(EDGE_WORK);
-        let edge_point = |id: &str| edge_point(&ir, index.get_or_init(|| ModelIndex::build(&ir)), &work, id);
-        super::design::rebuild(&arenas, &edge_point)
+        Ok((ir, arenas))
     }
 
     /// Mark hidden what FreeCAD shows only through its body: the shapes of the features inside a
@@ -866,6 +1200,161 @@ mod convert {
         }
     }
 
+    /// Restate in `ir` the surfaces of extrusion and of revolution cadmpeg's FreeCAD reader keeps
+    /// in their source form, which its STEP writer has no entity for (it samples them as B-splines
+    /// or, where it cannot, leaves their faces out), as the linear sweep and the axis revolution it
+    /// writes exactly: an extrusion whose directrix runs its own way, and a whole turn whose angle
+    /// is its first parameter. Others stay as they are.
+    pub(super) fn restate_swept_surfaces(ir: &mut CadIr) {
+        use cadmpeg_ir::geometry::ProceduralSurfaceDefinition as D;
+        use cadmpeg_ir::geometry::surface_payloads::{AxisRevolutionSurfaceConstruction, LinearSweepSurfaceConstruction};
+        for surface in &mut ir.model.procedural_surfaces {
+            let restated = match surface.definition() {
+                D::Extrusion(c) if !c.revision_form().and_then(|f| f.flags.first().copied()).unwrap_or(false) => {
+                    LinearSweepSurfaceConstruction::try_new(c.directrix().clone(), c.direction().get()).ok().map(D::LinearSweep)
+                }
+                D::Revolution(c)
+                    if *c.transposed()
+                        && c.angular_parameter_interval().is_none()
+                        && c.revision_form().is_none()
+                        && c.angular_interval().lower().abs() <= 1e-12
+                        && (c.angular_interval().upper() - std::f64::consts::TAU).abs() <= 1e-12 =>
+                {
+                    Some(D::AxisRevolution(AxisRevolutionSurfaceConstruction::from_parts(c.directrix().clone(), c.axis_origin(), c.axis_direction())))
+                }
+                _ => None,
+            };
+            if let Some(d) = restated {
+                surface.edit_definition(|old| *old = d);
+            }
+        }
+    }
+
+    /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
+    /// own conversion does, adding its findings to `warnings`. A model that fails only for the
+    /// loose edges and points a body with faces also lists (a FreeCAD compound that holds a solid
+    /// and, again, some of the solid's own edges) has those left out, with a warning: the solids
+    /// are what is imported. Otherwise an invalid model is refused, naming its errors.
+    pub(super) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], warnings: &mut Vec<String>) -> Result<(), String> {
+        let check = |ir: &CadIr| -> Result<cadmpeg_ir::report::check::ValidationReport, String> {
+            let policy = policy();
+            let arena = DecodeArena::new();
+            let ctx = DecodeContext::for_loaded_input(&arena, &policy, bytes.len() as u64).map_err(|e| e.to_string())?;
+            let validation = validate_neutral_for_decode(&ctx, ir, Vec::new()).map_err(|e| e.to_string())?;
+            ctx.finish_session().map_err(|e| e.to_string())?;
+            Ok(validation)
+        };
+        let mut validation = check(ir)?;
+        if !validation.is_ok() {
+            let left_out = drop_loose_shells(ir);
+            if !left_out.is_empty() {
+                let retry = check(ir)?;
+                if retry.is_ok() {
+                    warnings.extend(left_out.iter().map(|(body, n)| {
+                        let body = body.as_deref().map_or_else(|| "a body".to_string(), |b| format!("body '{b}'"));
+                        format!("{name}: {n} loose edges and points of {body} left out; the file lists them beside the body's faces, and only its solids are imported")
+                    }));
+                }
+                validation = retry;
+            }
+        }
+        warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
+        if !validation.is_ok() {
+            let mut errors: Vec<&str> = Vec::new();
+            for f in validation.findings.iter().filter(|f| f.severity >= cadmpeg_ir::report::Severity::Error) {
+                if !errors.contains(&f.message.as_str()) {
+                    errors.push(&f.message);
+                }
+            }
+            return Err(format!("{name}: the {format} model is invalid ({} errors: {})", validation.error_count(), errors.join("; ")));
+        }
+        Ok(())
+    }
+
+    /// Leave out of `ir` the shells without faces (wire edges and free vertices) of each body that
+    /// also has shells with faces, with the edges and points only they held, and the regions left
+    /// with no shell, and say what each body touched is then: for each, its name and how many loose
+    /// edges and points went.
+    fn drop_loose_shells(ir: &mut CadIr) -> Vec<(Option<String>, usize)> {
+        use std::collections::HashSet;
+        let faced: HashSet<&str> = ir.model.shells.iter().filter(|s| !s.faces().is_empty()).map(|s| s.region.as_str()).collect();
+        let solid_bodies: HashSet<String> =
+            ir.model.regions.iter().filter(|r| faced.contains(r.id.as_str())).map(|r| r.body.as_str().to_string()).collect();
+        let in_solid_body: HashSet<String> =
+            ir.model.regions.iter().filter(|r| solid_bodies.contains(r.body.as_str())).map(|r| r.id.as_str().to_string()).collect();
+        let loose = |s: &cadmpeg_ir::topology::Shell| s.faces().is_empty() && in_solid_body.contains(s.region.as_str());
+        let gone: HashSet<String> = ir.model.shells.iter().filter(|s| loose(s)).map(|s| s.id.as_str().to_string()).collect();
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        let members: std::collections::HashMap<&str, usize> = ir
+            .model
+            .shells
+            .iter()
+            .filter(|s| gone.contains(s.id.as_str()))
+            .map(|s| (s.id.as_str(), s.wire_edges().len() + s.free_vertices().len()))
+            .collect();
+        let mut per_body: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for r in ir.model.regions.iter().filter(|r| r.shells.iter().any(|s| gone.contains(s.as_str()))) {
+            *per_body.entry(r.body.as_str().to_string()).or_default() += r.shells.iter().filter_map(|s| members.get(s.as_str())).sum::<usize>();
+        }
+        let gone_shells = ir.model.shells.iter().filter(|s| gone.contains(s.id.as_str()));
+        let wire_edges: HashSet<String> = gone_shells.clone().flat_map(|s| s.wire_edges()).map(|e| e.as_str().to_string()).collect();
+        let mut points: HashSet<String> = gone_shells.flat_map(|s| s.free_vertices()).map(|v| v.as_str().to_string()).collect();
+        ir.model.shells.retain(|s| !gone.contains(s.id.as_str()));
+        // What only those shells held: their edges no face runs along, and the points no edge,
+        // face or other shell still uses.
+        let faced_edges: HashSet<&str> = ir.model.coedges.iter().map(|c| c.edge.as_str()).collect();
+        let lone = |e: &cadmpeg_ir::topology::Edge| wire_edges.contains(e.id.as_str()) && !faced_edges.contains(e.id.as_str());
+        points.extend(ir.model.edges.iter().filter(|e| lone(e)).flat_map(|e| [e.start.as_str().to_string(), e.end.as_str().to_string()]));
+        let lone_edges: HashSet<String> = ir.model.edges.iter().filter(|e| lone(e)).map(|e| e.id.as_str().to_string()).collect();
+        ir.model.edges.retain(|e| !lone_edges.contains(e.id.as_str()));
+        let used: HashSet<&str> = ir
+            .model
+            .edges
+            .iter()
+            .flat_map(|e| [e.start.as_str(), e.end.as_str()])
+            .chain(ir.model.loops.iter().flat_map(|l| l.vertices().map(|v| v.as_str())))
+            .chain(ir.model.shells.iter().flat_map(|s| s.free_vertices().iter().map(|v| v.as_str())))
+            .collect();
+        let lone_points: HashSet<String> = points.into_iter().filter(|v| !used.contains(v.as_str())).collect();
+        ir.model.vertices.retain(|v| !lone_points.contains(v.id.as_str()));
+        for r in &mut ir.model.regions {
+            r.shells.retain(|s| !gone.contains(s.as_str()));
+        }
+        let empty: HashSet<String> = ir.model.regions.iter().filter(|r| r.shells.is_empty()).map(|r| r.id.as_str().to_string()).collect();
+        ir.model.regions.retain(|r| !r.shells.is_empty());
+        for b in &mut ir.model.bodies {
+            b.regions.retain(|r| !empty.contains(r.as_str()));
+        }
+        // What the body is without them: a solid where each shell it keeps is closed, every edge
+        // with a curve used twice in it, else a sheet.
+        let closed = |shell: &str| {
+            let faces: HashSet<&str> = ir.model.faces.iter().filter(|f| f.shell.as_str() == shell).map(|f| f.id.as_str()).collect();
+            let loops: HashSet<&str> = ir.model.loops.iter().filter(|l| faces.contains(l.face.as_str())).map(|l| l.id.as_str()).collect();
+            let mut uses: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            for c in ir.model.coedges.iter().filter(|c| loops.contains(c.owner_loop.as_str())) {
+                *uses.entry(c.edge.as_str()).or_default() += 1;
+            }
+            let curved = |e: &str| ir.model.edges.iter().find(|x| x.id.as_str() == e).is_some_and(|x| x.carrier.curve().is_some());
+            !uses.is_empty() && uses.iter().all(|(e, n)| *n == 2 || !curved(e))
+        };
+        let kinds: Vec<(String, cadmpeg_ir::topology::BodyKind)> = per_body
+            .keys()
+            .map(|b| {
+                let solid = ir.model.regions.iter().filter(|r| r.body.as_str() == b).flat_map(|r| r.shells.iter()).all(|s| closed(s.as_str()));
+                (b.clone(), if solid { cadmpeg_ir::topology::BodyKind::Solid } else { cadmpeg_ir::topology::BodyKind::Sheet })
+            })
+            .collect();
+        for (b, kind) in kinds {
+            if let Some(body) = ir.model.bodies.iter_mut().find(|x| x.id.as_str() == b) {
+                body.kind = kind;
+            }
+        }
+        let name = |id: &str| ir.model.bodies.iter().find(|b| b.id.as_str() == id).and_then(|b| b.name.clone());
+        per_body.into_iter().map(|(b, n)| (name(&b), n)).collect()
+    }
+
     /// Curve evaluation steps spent placing fillet and chamfer edges, at most.
     const EDGE_WORK: usize = 1 << 22;
 
@@ -896,7 +1385,9 @@ mod convert {
         if !matches!(ext.as_str(), "step" | "stp") {
             return Err(format!("{name}: not a STEP file (.step or .stp)"));
         }
-        records_of(name, &ext, bytes, &["step"])
+        crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64).map_err(|e| format!("{name}: {e}"))?;
+        let prepared = super::normalize_step_file_schema(bytes);
+        records_of(name, &ext, &prepared, &["step"])
     }
 
     /// An IGES file (`name`) read by cadmpeg's IGES decoder into an import kept as records.
@@ -943,22 +1434,13 @@ mod convert {
         report: &cadmpeg_ir::report::decode::DecodeReport,
         bytes: &[u8],
     ) -> Result<super::RecordsRead, String> {
-        let policy = policy();
         hide_body_members(&mut ir);
         if !report.geometry_transferred() {
             return Err(format!("{name}: no geometry could be read from this {format} file"));
         }
         let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
 
-        // Validate the neutral model, as cadmpeg's own conversion does.
-        let arena = DecodeArena::new();
-        let ctx = DecodeContext::for_loaded_input(&arena, &policy, bytes.len() as u64).map_err(|e| e.to_string())?;
-        let validation = validate_neutral_for_decode(&ctx, &ir, Vec::new()).map_err(|e| e.to_string())?;
-        ctx.finish_session().map_err(|e| e.to_string())?;
-        warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
-        if !validation.is_ok() {
-            return Err(format!("{name}: the {format} model is invalid ({} errors)", validation.error_count()));
-        }
+        validated(name, format, &mut ir, bytes, &mut warnings)?;
 
         let product = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
         // The program that wrote the file, named as SolidCraft's own reader names it.
@@ -1029,7 +1511,7 @@ mod convert {
             global.extend_from_slice(&line);
             global.push(b'\n');
         }
-        solidcraft_kernel::iges_native_system(&crate::step_text(&global))
+        solidcraft_kernel::iges_native_system_bytes(&global, &crate::iges_decoder(&global))
     }
 
     /// Bytes written as two hexadecimal digits each (cadmpeg's native byte payloads).

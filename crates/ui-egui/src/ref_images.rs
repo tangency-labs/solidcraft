@@ -81,7 +81,7 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
     let state = app.session.model.state();
     doc.canvases
         .iter()
-        .filter(|c| c.visible && c.opacity > 0.0)
+        .filter(|c| c.visible && c.opacity > 0.0 && !doc.canvas_rolled_back(c))
         .filter_map(|c| {
             // An anchored canvas follows its sketch's points.
             let corners = doc.canvas_corners(&vals, c, &state).ok()?;
@@ -121,7 +121,7 @@ pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj)
     }
     let (vals, _) = doc.param_values();
     let state = app.session.model.state();
-    for c in doc.canvases.iter().filter(|c| c.visible) {
+    for c in doc.canvases.iter().filter(|c| c.visible && !doc.canvas_rolled_back(c)) {
         let Ok([bl, br, _, tl]) = doc.canvas_corners(&vals, c, &state) else { continue };
         let Some(tex) = texture(ui.ctx(), c) else { continue };
         let arr = |p: solidcore_record::Vec3| [p.x, p.y, p.z];
@@ -133,7 +133,7 @@ pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj)
             for i in 0..=CELLS {
                 let (s, t) = (i as f64 / CELLS as f64, j as f64 / CELLS as f64);
                 // The point on the image's quad, from the kernel.
-                let [x, y, z] = solidcore_ops::affine::parallelogram_point(corner, u, v, s, t);
+                let [x, y, z] = solidcraft_kernel::affine::parallelogram_point(corner, u, v, s, t);
                 let Some(q) = proj.to_screen(solidcore_record::Vec3::new(x, y, z)) else {
                     ok = false;
                     continue;
@@ -239,6 +239,33 @@ mod codec_tests {
         let canvas = h.app.session.doc.canvases.iter().find(|c| c.name == "Three").unwrap();
         let image = images.iter().find(|i| i.id == canvas.id).unwrap();
         assert_eq!(image.corners, [[-20.0, -20.0, 5.0], [20.0, -20.0, 5.0], [20.0, 20.0, 5.0], [-20.0, 20.0, 5.0]]);
+    }
+
+    /// A canvas whose corners follow a sketch is not drawn while the timeline is rolled back to
+    /// before that sketch (#24326); the CPU viewport asks the same question.
+    #[test]
+    fn a_canvas_is_hidden_while_its_frame_sketch_is_rolled_back() {
+        use serde_json::json;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let id = h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
+        h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        let doc = &h.app.session.doc;
+        let sketch = doc.canvases[0].anchor.as_ref().expect("the canvas follows its frame sketch").sketch;
+        let at = doc.feature_index(sketch).expect("the frame sketch is in the timeline");
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "an image on a frame sketch in play is drawn");
+
+        h.app.run("timeline.rollback", json!({ "position": at })).unwrap();
+        assert!(h.app.session.doc.canvas_rolled_back(&h.app.session.doc.canvases[0]));
+        assert!(super::gpu_images(&h.app).is_empty(), "rolled back before its frame sketch, the image must not be drawn");
+
+        h.app.run("timeline.rollback", json!({ "position": "end" })).unwrap();
+        assert!(!h.app.session.doc.canvas_rolled_back(&h.app.session.doc.canvases[0]));
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "rolled forward again, the image is back");
     }
 
     #[test]

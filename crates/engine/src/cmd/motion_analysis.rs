@@ -87,7 +87,7 @@ fn step_of(m: &MotionStudy, k: usize, n: usize) -> f64 {
 fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl FnMut(&Session, usize) -> Result<bool>) -> Result<Stopped> {
     let mut t = s.scratch();
     // Played from where the parts are placed: moves only shown are not where joints are solved.
-    t.pending_moves.clear();
+    t.clear_pending_moves();
     if !contact {
         t.doc_mut().assembly.contact_enabled = false;
     }
@@ -191,6 +191,7 @@ fn plotted(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(u64, usize)>> {
 pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.plot";
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = super::resolve_study(s, &m, cmd)?;
     let n = samples(p, &m, 3, cmd)?;
     let duration = match p.get("duration") {
         None | Some(Value::Null) => None,
@@ -481,6 +482,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
     let deadline = seconds.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
     let budget = if deadline.is_some() { usize::MAX } else { budget };
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = super::resolve_study(s, &m, cmd)?;
     let n = samples(p, &m, 2, cmd)?;
     let geometry = checked_pairs(s, p, cmd)?;
     let mut found: BTreeMap<(u64, u64), Collision> = BTreeMap::new();
