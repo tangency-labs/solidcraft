@@ -36,6 +36,12 @@ pub const MAX_EDGE_PICKS: usize = 10_000;
 pub const MAX_CHAIN_CURVES: usize = 1000;
 /// Most curves in one direction of a network.
 pub const MAX_NETWORK_CURVES: usize = ops_net::MAX_BOUNDARY_CURVES;
+/// The smallest tangent strength of a G1 or G2 curve (the kernel's,
+/// `solidcore::nurbs::network::MIN_STRENGTH`).
+pub const MIN_TANGENT_STRENGTH: f64 = ops_net::MIN_STRENGTH;
+/// The largest tangent strength of a G1 or G2 curve (the kernel's,
+/// `solidcore::nurbs::network::MAX_STRENGTH`).
+pub const MAX_TANGENT_STRENGTH: f64 = ops_net::MAX_STRENGTH;
 
 /// The network's continuity for a curve's, refused past what a network builds
 /// ([`Construction::Network`]).
@@ -66,11 +72,14 @@ pub enum CurveSource<'a> {
 }
 
 /// A curve of a boundary surface: a name for messages, where it comes from, and (for edges of a
-/// surface) its continuity with the face beside it.
+/// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
+/// factor on the length of the surface's tangent across the curve (1 for the kernel's own,
+/// [`MIN_TANGENT_STRENGTH`] to [`MAX_TANGENT_STRENGTH`]).
 pub struct BoundaryCurve<'a> {
     pub label: String,
     pub source: CurveSource<'a>,
     pub continuity: Continuity,
+    pub strength: f64,
 }
 
 /// The face beside edge `e` of `r`, walked the way `forward` says: its surface and domain, and
@@ -152,6 +161,18 @@ fn ops_error(e: solidcore_ops::Error, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
     }
 }
 
+/// The largest number of tenths strictly below `bound`: a strength that fits where every
+/// strength below `bound` fits and `bound` does not.
+fn below_in_tenths(bound: f64) -> f64 {
+    ((bound * 10.0).ceil() - 1.0) / 10.0
+}
+
+/// The largest number of tenths at most `shown`: a strength that fits where `shown` was shown
+/// to fit.
+fn at_most_in_tenths(shown: f64) -> f64 {
+    (shown * 10.0).floor() / 10.0
+}
+
 /// The refusal in the words the boundary surface has always used, naming the curves by label.
 fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
     use NetworkSurfaceRefusal as R;
@@ -163,6 +184,10 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::NotEvaluated { curve } => invalid(format!("{} can't be evaluated", label(curve))),
         R::PointMoves { curve } => invalid(format!("{} is meant to be a point but moves", label(curve))),
         R::PointConditioned { curve } => invalid(format!("{} is a point: a continuity condition needs a curve", label(curve))),
+        R::StrengthOutOfRange { curve, strength } => invalid(format!(
+            "{}: the tangent strength must be a number from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH}, not {strength}",
+            label(curve)
+        )),
         R::NoLength { curve } => invalid(format!("{} has no length", label(curve))),
         R::Miss { a, b, gap, at, tol } => invalid(format!(
             "{} and {} don't meet: they pass {gap:.4} mm apart near ({:.3}, {:.3}, {:.3}) (the crossing tolerance is {tol} mm)",
@@ -222,10 +247,12 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             if continuity == ops_net::Continuity::G2 { "G2" } else { "G1" },
             label(uc)
         )),
-        R::LeansOffFace { curve, boundary, degrees } => {
+        R::LeansOffFace { curve, boundary, degrees, strength } => {
             let (c, b) = (label(curve), label(boundary));
+            // Above 1 the strength scales the lean's slope error, so lowering it can be enough.
+            let lower = if strength > 1.0 { format!(", lower the tangent strength of {b} from {strength} toward 1") } else { String::new() };
             invalid(format!(
-                "{c} leaves the face of {b} at {degrees:.2}° where it meets it: make {c} tangent to the face there, or set {b} to Position"
+                "{c} leaves the face of {b} at {degrees:.2}° where it meets it: make {c} tangent to the face there{lower}, or set {b} to Position"
             ))
         }
         R::TurnsBack { v: vc, u: uc } => invalid(format!("{} turns back over the face of {} where it meets it", label(vc), label(uc))),
@@ -235,6 +262,16 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             label(uc)
         )),
         R::TangentTurnsBack { curve } => invalid(format!("the surface's tangent across {} would turn back over its face", label(curve))),
+        R::StrengthFolds { curve, strength, largest } => invalid(format!(
+            "{}: a tangent strength of {strength} would fold the surface; try a lower strength, about {}",
+            label(curve),
+            below_in_tenths(largest)
+        )),
+        R::StrengthNotProved { curve, strength, largest } => invalid(format!(
+            "{}: a tangent strength of {strength} could not be shown to keep the surface from folding; try a lower strength, about {}",
+            label(curve),
+            at_most_in_tenths(largest)
+        )),
         R::FaceNotEvaluated { curve, at } => {
             invalid(format!("the face along {} can't be evaluated at ({:.3}, {:.3}, {:.3})", label(curve), at[0], at[1], at[2]))
         }
@@ -242,6 +279,10 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::AlongNormal { curve } => invalid(format!("{} runs along its face's normal", label(curve))),
         R::NoOutward { curve } => invalid(format!("the face along {} has no outward direction", label(curve))),
         R::CrossEndAndPartway => invalid("a curve crosses the others at the end of some and partway along others".into()),
+        R::CrossOppositeEnds { curve } => invalid(format!(
+            "{} crosses the other curves at opposite ends (the start of one, the end of another): a single crossing curve must meet them all at the same end or all partway along; add another crossing curve",
+            label(curve)
+        )),
         R::CrossOutOfOrder => invalid("the curves cross out of order".into()),
         R::SamePlace => invalid("two curves cross the others at the same place".into()),
         R::OnEachOther { a, b } => invalid(format!("{} and {} lie on each other", label(a), label(b))),
@@ -269,22 +310,15 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
             if order != ops_net::Continuity::G0 && !matches!(c.source, CurveSource::Edges { .. }) {
                 return Err(KernelError::Invalid(format!("{}: G1 and G2 apply only to a body's edges", c.label)));
             }
+            if c.strength != 1.0 && order == ops_net::Continuity::G0 {
+                return Err(KernelError::Invalid(format!("{}: a tangent strength applies only to a curve with G1 or G2", c.label)));
+            }
             Ok(match &c.source {
                 CurveSource::Sketch { plane, segs } => {
                     if segs.is_empty() || segs.len() > MAX_CHAIN_CURVES {
                         return Err(KernelError::Invalid(format!("{} has no curves, or too many", c.label)));
                     }
-                    let named = |e: KernelError| match e {
-                        KernelError::Invalid(why) => KernelError::Invalid(format!("{}: {why}", c.label)),
-                        other => other,
-                    };
-                    let mut pieces = Vec::with_capacity(segs.len());
-                    // A segment of no length adds nothing to the chain: it is left out, as the
-                    // chain measured by length always passed over it.
-                    for s in segs.iter().filter(|s| s.length() != 0.0) {
-                        let (curve, _) = crate::freeform::segment(plane, s).map_err(named)?;
-                        pieces.push((curve, crate::freeform::INTERVAL));
-                    }
+                    let pieces: Vec<_> = sketch_pieces(&c.label, plane, segs)?.into_iter().map(|curve| (curve, crate::freeform::INTERVAL)).collect();
                     if pieces.is_empty() {
                         return Err(KernelError::Invalid(format!("{} has no length", c.label)));
                     }
@@ -324,7 +358,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                         };
                         pieces.push(EdgePiece { curve: edge.parameters().clone(), interval: if forward { [t0, t1] } else { [t1, t0] }, beside });
                     }
-                    OpsCurve::Edges { pieces, continuity: order }
+                    OpsCurve::Edges { pieces, continuity: order, strength: c.strength }
                 }
             })
         };
@@ -369,6 +403,18 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
     }
 }
 
+/// The curves of the sketch segments `segs` of the curve `label` on `plane`, each on
+/// [`crate::freeform::INTERVAL`]: the pieces both the network and the proof of the face's sides
+/// take. A segment of no length adds nothing to the chain: it is left out, as the chain measured
+/// by length always passed over it. A segment the curve maker refuses is refused naming `label`.
+fn sketch_pieces(label: &str, plane: &Plane, segs: &[Seg2]) -> Result<Vec<solidcore_record::brep::Curve>> {
+    let named = |e: KernelError| match e {
+        KernelError::Invalid(why) => KernelError::Invalid(format!("{label}: {why}")),
+        other => other,
+    };
+    segs.iter().filter(|s| s.length() != 0.0).map(|s| crate::freeform::segment(plane, s).map(|(curve, _)| curve).map_err(named)).collect()
+}
+
 /// The record curve `c` as a spline on its own parameter over `interval` (a line as a degree-1
 /// spline whose knots span `interval`, its parameter as the line's: `start + t * (end - start)`,
 /// which an edge's interval need not keep inside `[0, 1]`); `None` for a curve with no spline form
@@ -393,12 +439,11 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
     let mut out = Vec::new();
     match &c.source {
         CurveSource::Sketch { plane, segs } => {
-            for s in segs {
-                let (curve, _) = crate::freeform::segment(plane, s)?;
-                let Some(curve) = as_spline(curve, [0.0, 1.0]) else {
+            for curve in sketch_pieces(&c.label, plane, segs)? {
+                let Some(curve) = as_spline(curve, crate::freeform::INTERVAL) else {
                     return Err(unproved(&c.label, "a curve has no spline form"));
                 };
-                out.push((curve, [0.0, 1.0]));
+                out.push((curve, crate::freeform::INTERVAL));
             }
         }
         CurveSource::Points(pts) => {
@@ -760,11 +805,11 @@ mod tests {
     use solidcraft_geom::brep::eval::SurfaceEval;
 
     fn sketch(label: &str, plane: Plane, segs: Vec<Seg2>) -> BoundaryCurve<'static> {
-        BoundaryCurve { label: label.into(), source: CurveSource::Sketch { plane, segs }, continuity: Continuity::G0 }
+        BoundaryCurve { label: label.into(), source: CurveSource::Sketch { plane, segs }, continuity: Continuity::G0, strength: 1.0 }
     }
 
     fn line3(label: &str, a: Vec3, b: Vec3) -> BoundaryCurve<'static> {
-        BoundaryCurve { label: label.into(), source: CurveSource::Points(vec![a, b]), continuity: Continuity::G0 }
+        BoundaryCurve { label: label.into(), source: CurveSource::Points(vec![a, b]), continuity: Continuity::G0, strength: 1.0 }
     }
 
     fn face_surface(b: &Body) -> SurfaceEval {
@@ -783,13 +828,51 @@ mod tests {
     fn a_curve_leaning_off_a_face_is_described() {
         let u = [line3("U1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0))];
         let v = [line3("V1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0))];
-        let r = NetworkSurfaceRefusal::LeansOffFace {
+        let lean = |strength: f64| NetworkSurfaceRefusal::LeansOffFace {
             curve: CurveId { family: Family::V, index: 0 },
             boundary: CurveId { family: Family::U, index: 0 },
             degrees: 0.5,
+            strength,
         };
-        let KernelError::Invalid(m) = describe(r, &u, &v) else { panic!("not an invalid input") };
-        assert_eq!(m, "V1 leaves the face of U1 at 0.50° where it meets it: make V1 tangent to the face there, or set U1 to Position");
+        for strength in [1.0, 0.5] {
+            let KernelError::Invalid(m) = describe(lean(strength), &u, &v) else { panic!("not an invalid input") };
+            assert_eq!(m, "V1 leaves the face of U1 at 0.50° where it meets it: make V1 tangent to the face there, or set U1 to Position");
+        }
+        // Above 1 the strength scales the lean's slope error: lowering it is offered.
+        let KernelError::Invalid(m) = describe(lean(2.0), &u, &v) else { panic!("not an invalid input") };
+        assert_eq!(
+            m,
+            "V1 leaves the face of U1 at 0.50° where it meets it: make V1 tangent to the face there, lower the tangent strength of U1 from 2 toward 1, or set U1 to Position"
+        );
+    }
+
+    /// A strength that would fold the surface is named with a lower strength to try: the kernel's
+    /// estimate of the largest that fits, in tenths strictly below it (#24168 review). One the
+    /// fold check could not decide is named as not shown, with the largest it showed to fit.
+    #[test]
+    fn a_strength_that_folds_is_described() {
+        let u = [line3("U1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0))];
+        let fold =
+            |strength: f64, largest: f64| NetworkSurfaceRefusal::StrengthFolds { curve: CurveId { family: Family::U, index: 0 }, strength, largest };
+        for (strength, largest, shown) in [(3.0, 1.9998, "1.9"), (3.0, 2.0, "1.9"), (2.1, 2.0074, "2"), (3.0, 3.0, "2.9"), (2.0, 1.3611, "1.3")] {
+            let KernelError::Invalid(m) = describe(fold(strength, largest), &u, &[]) else { panic!("not an invalid input") };
+            assert_eq!(m, format!("U1: a tangent strength of {strength} would fold the surface; try a lower strength, about {shown}"));
+        }
+        // Not proved: the largest shown to fit, in tenths at most it; 1 where nothing was shown.
+        let open = |strength: f64, largest: f64| NetworkSurfaceRefusal::StrengthNotProved {
+            curve: CurveId { family: Family::U, index: 0 },
+            strength,
+            largest,
+        };
+        for (strength, largest, shown) in [(3.0, 1.0, "1"), (2.5, 2.4375, "2.4"), (3.0, 2.0, "2")] {
+            let KernelError::Invalid(m) = describe(open(strength, largest), &u, &[]) else { panic!("not an invalid input") };
+            assert_eq!(
+                m,
+                format!(
+                    "U1: a tangent strength of {strength} could not be shown to keep the surface from folding; try a lower strength, about {shown}"
+                )
+            );
+        }
     }
 
     /// A Coons patch of four lines bounding the hyperbolic paraboloid z = x·y/10: every point of
@@ -950,7 +1033,8 @@ mod tests {
         let up = Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 8.0) };
         let back = Seg2::Line { a: Vec2::new(10.0, 8.0), b: Vec2::new(0.0, 0.0) };
         let pl = Plane::XY;
-        let apex = BoundaryCurve { label: "apex".into(), source: CurveSource::Point(Vec3::new(10.0, 8.0, 0.0)), continuity: Continuity::G0 };
+        let apex =
+            BoundaryCurve { label: "apex".into(), source: CurveSource::Point(Vec3::new(10.0, 8.0, 0.0)), continuity: Continuity::G0, strength: 1.0 };
         let (_, area) = flat(&[sketch("low", pl, vec![low]), apex], &[sketch("back", pl, vec![back]), sketch("up", pl, vec![up])]);
         let want = 40.0 + 12.5 * PI;
         assert!((area - want).abs() < 0.25, "area {area} vs {want}");
@@ -1039,7 +1123,7 @@ mod tests {
         let x = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(r, 0.0) };
         let y = Seg2::Line { a: Vec2::new(0.0, r), b: Vec2::new(0.0, 0.0) };
         let pl = Plane::XY;
-        let apex = BoundaryCurve { label: "centre".into(), source: CurveSource::Point(Vec3::ZERO), continuity: Continuity::G0 };
+        let apex = BoundaryCurve { label: "centre".into(), source: CurveSource::Point(Vec3::ZERO), continuity: Continuity::G0, strength: 1.0 };
         let body = boundary_surface(&[sketch("arc", pl, vec![arc]), apex], &[sketch("x", pl, vec![x]), sketch("y", pl, vec![y])]).unwrap();
         assert!(body.is_surface() && body.face_count() == 1);
         assert_eq!(body.edge_count(), 3, "the collapsed side is no edge");
@@ -1051,7 +1135,7 @@ mod tests {
         assert!(near(tess), "measuring mesh: {tess}");
         let display = body.mesh(&crate::MeshTolerance::chord(0.01)).unwrap().measure().area;
         assert!(near(display), "display mesh: {display}");
-        let p = |l: &str, q: Vec3| BoundaryCurve { label: l.into(), source: CurveSource::Point(q), continuity: Continuity::G0 };
+        let p = |l: &str, q: Vec3| BoundaryCurve { label: l.into(), source: CurveSource::Point(q), continuity: Continuity::G0, strength: 1.0 };
         assert!(boundary_surface(&[sketch("arc", pl, vec![arc]), p("nan", Vec3::new(f64::NAN, 0.0, 0.0))], &[]).is_err());
     }
 
@@ -1134,14 +1218,62 @@ mod tests {
         n(a).dot(n(b)).abs().clamp(0.0, 1.0).acos().to_degrees()
     }
 
+    /// A G1 edge's tangent strength reaches the kernel (#24168): the loft from the sheet's edge
+    /// to the line at (y, z) = (10, 5) is the quadratic section with the edge's value, the
+    /// tangent `σ √125` along +y (the step's length times the strength) and the line's value, so
+    /// at mid-section `y = σ √125 / 4 + 2.5` and `z = 1.25` (lines and a constant tangent are
+    /// exact in the fit: to rounding). It stays tangent to the sheet. A strength out of range is
+    /// refused naming the curve, and so is a strength on a curve without G1 or G2.
+    #[test]
+    fn a_tangent_strength_reaches_the_kernel() {
+        let base = sheet();
+        let edge = |g, strength| BoundaryCurve {
+            label: "edge".into(),
+            source: CurveSource::Edges { body: &base, at: vec![Vec3::new(5.0, 0.0, 0.0)] },
+            continuity: g,
+            strength,
+        };
+        let far = || line3("far", Vec3::new(0.0, 10.0, 5.0), Vec3::new(10.0, 10.0, 5.0));
+        let sb = face_surface(&base);
+        for strength in [0.5, 2.0] {
+            let loft = boundary_surface(&[edge(Continuity::G1, strength), far()], &[]).unwrap();
+            let s = face_surface(&loft);
+            let (mid, _, _) = s.derivs(0.5, 0.5).unwrap();
+            let want = strength * 125.0_f64.sqrt() / 4.0 + 2.5;
+            assert!((mid.y - want).abs() < 1e-9 && (mid.z - 1.25).abs() < 1e-9, "{strength}: {mid:?}, want y = {want}");
+            for k in 0..=10 {
+                let a = normal_angle(&sb, &s, Vec3::new(k as f64, 0.0, 0.0));
+                assert!(a < 0.1, "strength {strength}, x = {k}: {a}°");
+            }
+        }
+        let e = boundary_surface(&[edge(Continuity::G1, 5.0), far()], &[]).unwrap_err();
+        assert_eq!(e.to_string(), KernelError::Invalid("edge: the tangent strength must be a number from 0.1 to 3, not 5".into()).to_string());
+        let e = boundary_surface(&[edge(Continuity::G0, 0.5), far()], &[]).unwrap_err();
+        assert_eq!(e.to_string(), KernelError::Invalid("edge: a tangent strength applies only to a curve with G1 or G2".into()).to_string());
+        // To a line in the sheet's plane the step runs along the tangent: the section stops at
+        // the line at strength 2 (`y' = 10 (σ + 2 (1 − σ) v)`) and turns back over itself past
+        // it, so 3 folds and 1.9 is the largest in tenths that fits.
+        let flat = || line3("flat", Vec3::new(0.0, 10.0, 0.0), Vec3::new(10.0, 10.0, 0.0));
+        let e = boundary_surface(&[edge(Continuity::G1, 3.0), flat()], &[]).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            KernelError::Invalid("edge: a tangent strength of 3 would fold the surface; try a lower strength, about 1.9".into()).to_string()
+        );
+        assert!(boundary_surface(&[edge(Continuity::G1, 1.9), flat()], &[]).is_ok());
+    }
+
     /// G1 against a flat sheet's open edge: a loft from the edge to a line above, and a patch
     /// whose sides are arcs leaving the sheet tangent to it. The normals across the shared edge
     /// agree within 0.1°; the patch joins the sheet into one surface body.
     #[test]
     fn g1_meets_the_sheet_tangent() {
         let base = sheet();
-        let edge =
-            |g| BoundaryCurve { label: "edge".into(), source: CurveSource::Edges { body: &base, at: vec![Vec3::new(5.0, 0.0, 0.0)] }, continuity: g };
+        let edge = |g| BoundaryCurve {
+            label: "edge".into(),
+            source: CurveSource::Edges { body: &base, at: vec![Vec3::new(5.0, 0.0, 0.0)] },
+            continuity: g,
+            strength: 1.0,
+        };
         let far = || line3("far", Vec3::new(0.0, 10.0, 5.0), Vec3::new(10.0, 10.0, 5.0));
         let loft = boundary_surface(&[edge(Continuity::G1), far()], &[]).unwrap();
         let plain = boundary_surface(&[edge(Continuity::G0), far()], &[]).unwrap();
@@ -1189,8 +1321,12 @@ mod tests {
             Vec2::new(0.0, 40.0),
         ]);
         let sheet = patch_region(&Plane::XY, &Region2 { outer: l, holes: vec![] }).unwrap();
-        let edge =
-            |at: Vec3| BoundaryCurve { label: "notch".into(), source: CurveSource::Edges { body: &sheet, at: vec![at] }, continuity: Continuity::G1 };
+        let edge = |at: Vec3| BoundaryCurve {
+            label: "notch".into(),
+            source: CurveSource::Edges { body: &sheet, at: vec![at] },
+            continuity: Continuity::G1,
+            strength: 1.0,
+        };
         let body = boundary_surface(
             &[edge(Vec3::new(30.0, 20.0, 0.0)), line3("top", Vec3::new(20.0, 40.0, 0.0), Vec3::new(40.0, 40.0, 0.0))],
             &[edge(Vec3::new(20.0, 30.0, 0.0)), line3("side", Vec3::new(40.0, 20.0, 0.0), Vec3::new(40.0, 40.0, 0.0))],
@@ -1248,8 +1384,12 @@ mod tests {
         let cyl = crate::extrude_sheet(&pl, &[vec![arc]], 0.0, 10.0).unwrap();
         let sc = face_surface(&cyl);
         let made = |g, shear: f64| {
-            let edge =
-                BoundaryCurve { label: "rim".into(), source: CurveSource::Edges { body: &cyl, at: vec![Vec3::new(5.0, r, 0.0)] }, continuity: g };
+            let edge = BoundaryCurve {
+                label: "rim".into(),
+                source: CurveSource::Edges { body: &cyl, at: vec![Vec3::new(5.0, r, 0.0)] },
+                continuity: g,
+                strength: 1.0,
+            };
             let top = line3("top", Vec3::new(shear, 3.0, 12.0), Vec3::new(10.0 + shear, 3.0, 12.0));
             face_surface(&boundary_surface(&[edge, top], &[]).unwrap())
         };
@@ -1276,8 +1416,12 @@ mod tests {
     fn g3_is_not_supported() {
         let base = sheet();
         for g in [Continuity::G3, Continuity::G4] {
-            let edge =
-                BoundaryCurve { label: "edge".into(), source: CurveSource::Edges { body: &base, at: vec![Vec3::new(5.0, 0.0, 0.0)] }, continuity: g };
+            let edge = BoundaryCurve {
+                label: "edge".into(),
+                source: CurveSource::Edges { body: &base, at: vec![Vec3::new(5.0, 0.0, 0.0)] },
+                continuity: g,
+                strength: 1.0,
+            };
             let e = boundary_surface(&[edge, line3("far", Vec3::new(0.0, 10.0, 5.0), Vec3::new(10.0, 10.0, 5.0))], &[]).unwrap_err();
             assert!(e.to_string().contains("not supported yet") && e.to_string().contains("edge") && e.to_string().contains(g.as_str()), "{e}");
         }
@@ -1291,6 +1435,7 @@ mod tests {
             label: "edge".into(),
             source: CurveSource::Edges { body: &cube, at: vec![Vec3::new(5.0, 0.0, 0.0)] },
             continuity: Continuity::G1,
+            strength: 1.0,
         };
         let far = line3("far", Vec3::new(0.0, 10.0, 15.0), Vec3::new(10.0, 10.0, 15.0));
         let e = boundary_surface(&[edge, far], &[]).unwrap_err();
@@ -1304,22 +1449,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(miss.to_string().contains("don't meet"), "{miss}");
-        let pts = BoundaryCurve { label: "p".into(), source: CurveSource::Points(vec![Vec3::ZERO; 3]), continuity: Continuity::G0 };
+        let pts = BoundaryCurve { label: "p".into(), source: CurveSource::Points(vec![Vec3::ZERO; 3]), continuity: Continuity::G0, strength: 1.0 };
         assert!(boundary_surface(&[pts, line3("b", Vec3::Y, Vec3::new(1.0, 1.0, 0.0))], &[]).is_err());
         let nan = BoundaryCurve {
             label: "n".into(),
             source: CurveSource::Points(vec![Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0)]),
             continuity: Continuity::G0,
+            strength: 1.0,
         };
         assert!(boundary_surface(&[nan, line3("b", Vec3::Y, Vec3::new(1.0, 1.0, 0.0))], &[]).is_err());
     }
 
     /// Sketch segments of no length (one between two others, one at the end) in a curve inside
     /// the network are left out of their chain, as the chain measured by length always passed
-    /// over them: the loft is the one without them. (A side's curves are also proved against
-    /// the face, which takes each segment as a curve, as it did before.) A chain of nothing but
-    /// such segments has no length. A segment the curve maker refuses (an arc turning more than
-    /// once) is refused naming its curve.
+    /// over them: the loft is the one without them. A side's curves are proved against the face
+    /// without them too: the square with one is the square without it (#24162). A chain of
+    /// nothing but such segments has no length. A segment the curve maker refuses (an arc
+    /// turning more than once) is refused naming its curve.
     #[test]
     fn sketch_segments_of_no_length_are_left_out() {
         let seg = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
@@ -1330,6 +1476,16 @@ mod tests {
         let plain = vec![seg([0.0, 0.0], [5.0, 0.0]), seg([5.0, 0.0], [10.0, 0.0])];
         let without = boundary_surface(&[near(), sketch("plain", Plane::XY, plain), far()], &[]).unwrap();
         assert_eq!(with.record().faces[0].surface, without.record().faces[0].surface);
+        // A side's curve: the square (0,0)–(10,0)–(10,10)–(0,10) with a line of no length at
+        // the end of its first side is the flat square, as without it (#24162).
+        let square = |first: Vec<Seg2>| {
+            let u = [sketch("u1", Plane::XY, first), sketch("u2", Plane::XY, vec![seg([0.0, 10.0], [10.0, 10.0])])];
+            let v = [sketch("v1", Plane::XY, vec![seg([0.0, 0.0], [0.0, 10.0])]), sketch("v2", Plane::XY, vec![seg([10.0, 0.0], [10.0, 10.0])])];
+            boundary_surface(&u, &v)
+        };
+        let with = square(vec![seg([0.0, 0.0], [10.0, 0.0]), seg([10.0, 0.0], [10.0, 0.0])]).unwrap();
+        let without = square(vec![seg([0.0, 0.0], [10.0, 0.0])]).unwrap();
+        assert_eq!(with.record(), without.record());
         let e = boundary_surface(&[sketch("dot", Plane::XY, vec![seg([1.0, 1.0], [1.0, 1.0])]), far()], &[]).unwrap_err();
         assert_eq!(e.to_string(), KernelError::Invalid("dot has no length".into()).to_string());
         let spin = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 3.0 * std::f64::consts::PI };
@@ -1351,6 +1507,7 @@ mod tests {
                 label: "e".into(),
                 source: CurveSource::Edges { body: &base, at: vec![Vec3::new(5.0, 0.0, 0.0)] },
                 continuity: Continuity::G1,
+                strength: 1.0,
             },
             line3("p", Vec3::ZERO, Vec3::X),
         ];
@@ -1424,6 +1581,7 @@ mod tests {
             label: l.into(),
             source: CurveSource::Edges { body: &wall, at: vec![at(z)] },
             continuity: Continuity::G0,
+            strength: 1.0,
         };
         let edged = boundary_surface(&[rim("bottom", 0.0), rim("top", 200.0)], &[]).unwrap();
         on_face(&edged, 1.5 * PI, 0.0);
