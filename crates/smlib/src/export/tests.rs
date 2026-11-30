@@ -515,15 +515,16 @@ mod mapped_tests {
         same_curve_on(&out, &want, [1.0, 3.0]);
     }
 
-    /// The same dead span on an edgeuse that runs against its edge: `mapped` reverses the trim
-    /// about its own ends first, so the dead span is at the start (`3 x4, 3.00000000003 x4`, a
-    /// run that is a rounding inside the edge's start), and the start-side drop runs. The dead
-    /// span's control points are distinct here, so a drop at the wrong end would show.
+    /// The same dead span on an edgeuse that runs against its edge, whose trim the arrays carry
+    /// reversed by t ↦ −t (on [−5, −3], the dead span past its end at −3): `mapped` reverses it
+    /// back first, so the dead span is at the start (`2.99999999997 x4, 3 x4`, a run a rounding
+    /// before the edge's start), and the start-side drop runs. The dead span's control points are
+    /// distinct here, so a drop at the wrong end would show.
     #[test]
     fn a_reversed_trim_with_a_dead_span_is_cut_at_the_edges_start() {
         let e = 3e-11;
         let trim = b::Curve2::Spline {
-            knots: vec![3.0, 3.0, 3.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0, 5.0 + e, 5.0 + e, 5.0 + e, 5.0 + e],
+            knots: vec![-5.0, -5.0, -5.0, -5.0, -4.0, -3.0, -3.0, -3.0, -3.0, -3.0 + e, -3.0 + e, -3.0 + e, -3.0 + e],
             points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.5, 1.0], [5.0, 0.5], [6.0, 1.0], [7.0, 2.0], [8.0, 3.0], [9.0, 4.0]],
         };
         let out = mapped(&trim, false, [1.0, 0.0], [3.0, 5.0], &|_, _| false, &|_| true).unwrap();
@@ -587,10 +588,10 @@ mod mapped_tests {
 
     /// An edge on a spline whose knots run from 5e-12 to 2.5e-4 (a file may write knots in
     /// metres), its start vertex projecting 4e-12 inside the curve's first knot (0.29 nm along
-    /// it), and SMLib's trim of the use against it starting on that knot: one point of the edge, so
-    /// the trim is the edge's. Reversing the trim took its start to (k + 2.5e-4) − 2.5e-4, 2e-20
-    /// below the knot and off the curve, so it was not found on the edge and the solid came in as
-    /// no body.
+    /// it), and the trim of the use against it ending on that knot: one point of the edge, so the
+    /// trim is the edge's. Reversing the trim about its domain took its start to
+    /// (k + 2.5e-4) − 2.5e-4, 2e-20 below the knot and off the curve, so it was not found on the
+    /// edge and the solid came in as no body. Reversed by t ↦ −t, it lands on the knot exactly.
     #[test]
     fn a_reversed_trim_starting_on_its_curves_first_knot_near_zero_is_the_edges() {
         let (k0, k1) = (5e-12, 2.5e-4);
@@ -604,15 +605,16 @@ mod mapped_tests {
             (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= 2.5e-3,
             _ => false,
         };
-        // SMLib's trim, along the use (against the edge): from the edge's end to the curve's knot.
+        // The trim along the use (against the edge), as the arrays carry it (t ↦ −t): from the
+        // edge's end to the curve's knot.
         let (a, z) = (k0, edge[1]);
-        let trim = b::Curve2::Spline { knots: vec![a, a, a, a, z, z, z, z], points: vec![[3.0, 2.5], [2.0, 2.4], [1.0, 2.2], [0.0, 2.0]] };
+        let trim = b::Curve2::Spline { knots: vec![-z, -z, -z, -z, -a, -a, -a, -a], points: vec![[3.0, 2.5], [2.0, 2.4], [1.0, 2.2], [0.0, 2.0]] };
         let out = mapped(&trim, false, [1.0, 0.0], edge, &on_edge, &|_| true).unwrap_or_else(|e| panic!("{e}"));
         check_curve2(&out, &mut Budget::input()).unwrap();
         assert_eq!(out.interval(), Some(edge));
         // Reversed: the use's end is the edge's start.
-        assert_eq!(eval(&out, edge[0]), eval(&trim, z));
-        assert_eq!(eval(&out, edge[1]), eval(&trim, a));
+        assert_eq!(eval(&out, edge[0]), eval(&trim, -a));
+        assert_eq!(eval(&out, edge[1]), eval(&trim, -z));
     }
 
     /// A trim already on its edge is left as it is.
