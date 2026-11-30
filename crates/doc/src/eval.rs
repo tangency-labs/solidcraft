@@ -11212,37 +11212,64 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
 /// count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
 fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Vec3 {
-    use solidcore_record::brep::Surface;
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let tol = size * 1e-5;
-    // Fast path without tessellating display meshes: if `p` already lies on an exact planar face
-    // of a body in scope whose outward normal opposes `dir`, `dir` already enters that face.
+    // The face's own outward normal, not a display facet. A revolved face's mesh is a coarse
+    // polygon inside the true surface, so a point on that surface is within `tol` of a facet
+    // only near a mesh vertex.
+    let raw = if scope.is_empty() {
+        hole_faces_outward(st, p, tol, scope)
+    } else {
+        match hole_faces_outward(st, p, tol, scope) {
+            Some(own) => Some(own),
+            None => hole_faces_outward(st, p, tol, &[]),
+        }
+    };
+    let normals: Vec<Vec3> = raw.into_iter().flatten().filter_map(|n| n.normalized()).collect();
+    if normals.is_empty() || normals.iter().any(|n| n.dot(dir) < -1e-9) {
+        return dir;
+    }
+    match normals.into_iter().max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir))) {
+        Some(n) if n.dot(dir) > 1e-9 => (dir - n * (2.0 * n.dot(dir))).normalized().unwrap_or(dir),
+        _ => dir,
+    }
+}
+
+/// Exact outward normals of the faces within `tol` of `p` on the bodies in `scope` (every
+/// non-mesh body when `scope` is empty). `None` when no such face is that close. A body whose
+/// exact box misses `p` is skipped, as is a body or face the kernel refuses.
+fn hole_faces_outward(st: &ModelState, p: Vec3, tol: f64, scope: &[String]) -> Option<Vec<Vec3>> {
+    let mut on_face = false;
+    let mut normals = Vec::new();
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
-        let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
+        let Ok(bb) = b.body.exact_bounds() else { continue };
         if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(p) {
             continue;
         }
-        for (face, rec) in b.body.record().faces.iter().enumerate() {
-            if !matches!(rec.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
-                continue;
-            }
-            let Some(face_plane) = b.body.planar_face(face) else { continue };
-            let n = face_plane.normal();
-            if n.dot(dir) >= -1e-9 || (p - face_plane.origin).dot(n).abs() > tol {
-                continue;
-            }
-            if matches!(b.body.point_lies_on_face(face, p, tol), Ok(Some(_))) {
-                return dir;
-            }
+        let Ok(faces) = b.body.faces_within(p, tol) else { continue };
+        for (face, _) in faces {
+            on_face = true;
+            let Some(n) = hole_face_normal(&b.body, face, p, tol) else { continue };
+            normals.push(n);
         }
     }
-    let faces: Vec<_> = hole_faces_near(st, p, tol, tol, scope).into_iter().map(|c| face_through(st, p, c)).collect();
-    if faces.is_empty() || faces.iter().any(|(_, n, _)| n.dot(dir) < -1e-9) {
-        return dir;
-    }
-    match faces.iter().map(|(_, n, _)| *n).max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir))) {
-        Some(n) if n.dot(dir) > 1e-9 => (dir - n * (2.0 * n.dot(dir))).normalized().unwrap_or(dir),
-        _ => dir,
+    on_face.then_some(normals)
+}
+
+/// The outward normal of `face` at `p`, or at the nearest point of the face when `p` is within
+/// `tol` of it but outside the band [`Body::face_normal_at`] samples. `None` when the kernel
+/// has no normal there.
+fn hole_face_normal(body: &Body, face: usize, p: Vec3, tol: f64) -> Option<Vec3> {
+    match body.face_normal_at(face, p) {
+        Ok(Some(n)) => Some(n),
+        Ok(None) => {
+            let Ok(Some(foot)) = body.point_lies_on_face(face, p, tol) else { return None };
+            match body.face_normal_at(face, foot) {
+                Ok(Some(n)) => Some(n),
+                _ => None,
+            }
+        }
+        Err(_) => None,
     }
 }
 
