@@ -896,14 +896,7 @@ fn resuffixed_vertex(
     on.next().filter(|_| on.next().is_none())
 }
 
-fn renamed_vertex(
-    body: &solidcraft_kernel::Body,
-    incident: &[Vec<u32>],
-    faces: &Names,
-    wanted: &[String],
-    reach: f64,
-    near: Vec3,
-) -> Option<usize> {
+fn renamed_vertex(body: &solidcraft_kernel::Body, incident: &[Vec<u32>], faces: &Names, wanted: &[String], reach: f64, near: Vec3) -> Option<usize> {
     if !near.is_finite() || wanted.len() < 2 {
         return None;
     }
