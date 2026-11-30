@@ -317,7 +317,8 @@ pub fn plan_wall(
     let base = mid - (period - 1) / 2;
     let mut keys: HashMap<[u64; 4], u32> = HashMap::new();
     for cell in &grid.cells {
-        if (index(cell) - base).div_euclid(period) != 0 {
+        // In the run when 0 <= index - base < period: a range test, no division.
+        if !(0..period).contains(&(index(cell) - base)) {
             continue;
         }
         let [mut x0, mut z0, mut x1, mut z1] = cell_box(cell, wall.tol).ok_or_else(|| {
