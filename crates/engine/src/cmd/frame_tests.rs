@@ -8459,18 +8459,97 @@ fn an_off_centre_rectangular_member_rotates_then_trims_and_caps_after_reopen() {
     }
 }
 
-/// A cornered frame must not be reconstructed as unjointed stock by a later Trim.
+/// The member of an L frame (0,0)-(300,0)-(300,300) that runs along x, and the one along y.
+fn l_frame_members(s: &mut Session) -> (Measured, Measured) {
+    let bs = bodies(s);
+    assert_eq!(bs.len(), 2, "{bs:?}");
+    let along_x = bs.iter().find(|b| (b.3[1] - b.2[1] - 40.0).abs() < 1e-6).cloned().unwrap_or_else(|| panic!("{bs:?}"));
+    let along_y = bs.iter().find(|b| b.0 != along_x.0).cloned().unwrap_or_else(|| panic!("{bs:?}"));
+    (along_x, along_y)
+}
+
+/// Trimming the free end of a jointed member keeps the cut at its corner: the member loses only
+/// what lies before the trim plane, and the other member is untouched.
 #[test]
-fn general_trim_refuses_cornered_members_without_losing_their_cuts() {
+fn trimming_a_jointed_members_free_end_keeps_its_corner_cut() {
     for corner in ["auto", "mitre", "butt"] {
         let (mut s, made) = polyline_frame(json!([[0, 0], [300, 0], [300, 300]]), corner);
         made.unwrap();
-        let members = bodies(&mut s);
-        assert_eq!(members.len(), 2, "{corner}: {members:?}");
-        let before = s.doc.to_json();
-        let err = s.execute("frame.trim", &json!({"members": [members[0].0], "to": {"plane": "XY"}})).unwrap_err().to_string();
-        assert!(err.contains("not supported yet: Trim/Extend") && err.contains("existing cuts must be kept"), "{corner}: {err}");
-        assert_eq!(s.doc.to_json(), before, "{corner}: refused trim changed the design");
+        let (a, b) = l_frame_members(&mut s);
+        run(&mut s, "frame.trim", json!({"members": [a.0], "to": {"plane": {"origin": [100, 0, 0], "normal": [1, 0, 0]}}, "end": "start"}));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for mut session in [s, reopened] {
+            let trimmed = measured(&mut session, &a.0);
+            // Only the 100 mm before the plane goes: the corner end, its cut and its reach stay.
+            assert!(rel(trimmed.1, a.1 - tube_area() * 100.0) < MEASURED, "{corner}: {trimmed:?} from {a:?}");
+            assert!(near3(trimmed.2, [100.0, a.2[1], a.2[2]]) && near3(trimmed.3, a.3), "{corner}: {trimmed:?} from {a:?}");
+            assert_eq!(measured(&mut session, &b.0), b, "{corner}: the other member changed");
+        }
+    }
+}
+
+/// Trimming a jointed member at its corner replaces that corner's cut with the trim's.
+#[test]
+fn trimming_a_jointed_member_at_its_corner_replaces_the_corner_cut() {
+    for corner in ["auto", "mitre", "butt"] {
+        let (mut s, made) = polyline_frame(json!([[0, 0], [300, 0], [300, 300]]), corner);
+        made.unwrap();
+        let (a, _) = l_frame_members(&mut s);
+        run(&mut s, "frame.trim", json!({"members": [a.0], "to": {"plane": {"origin": [200, 0, 0], "normal": [1, 0, 0]}}, "end": "end"}));
+        let trimmed = measured(&mut s, &a.0);
+        // Square at its start (x = 0), square at the plane.
+        assert!(rel(trimmed.1, tube_area() * 200.0) < MEASURED, "{corner}: {trimmed:?}");
+        assert!(near3(trimmed.2, [0.0, -20.0, -20.0]) && near3(trimmed.3, [200.0, 20.0, 20.0]), "{corner}: {trimmed:?}");
+    }
+}
+
+/// A coped end is no plane: trimming the other end of a coped member cuts it there and keeps the
+/// cope, as it does the plain butt of the member it is coped to.
+#[test]
+fn trimming_the_free_end_of_a_coped_member_keeps_its_cope() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "V"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [300, 0], [300, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "V", "profile": tube(), "corner": "butt", "coped": true}));
+    let (a, b) = l_frame_members(&mut s);
+    run(&mut s, "frame.trim", json!({"members": [a.0], "to": {"plane": {"origin": [100, 0, 0], "normal": [1, 0, 0]}}, "end": "start"}));
+    run(&mut s, "frame.trim", json!({"members": [b.0], "to": {"plane": {"origin": [0, 200, 0], "normal": [0, 1, 0]}}, "end": "end"}));
+    let (ta, tb) = (measured(&mut s, &a.0), measured(&mut s, &b.0));
+    // Each loses only the square-ended 100 mm past its plane; its corner end is as it was.
+    assert!(rel(ta.1, a.1 - tube_area() * 100.0) < MEASURED, "{ta:?} from {a:?}");
+    assert!(near3(ta.2, [100.0, a.2[1], a.2[2]]) && near3(ta.3, a.3), "{ta:?} from {a:?}");
+    assert!(rel(tb.1, b.1 - tube_area() * 100.0) < MEASURED, "{tb:?} from {b:?}");
+    assert!(near3(tb.2, b.2) && near3(tb.3, [b.3[0], 200.0, b.3[2]]), "{tb:?} from {b:?}");
+}
+
+/// A channel frame (Auto, Fit Ends) with an I-beam butted across it (Butt, Fit Ends): both of the
+/// I-beam's ends are fitted to the channels. It is trimmed back at one end, then extended there
+/// past the frame; its other end keeps its fit throughout.
+#[test]
+fn an_i_beam_fitted_into_a_channel_frame_trims_and_extends_keeping_its_other_fit() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cross"}));
+    run(&mut s, "sketch.line", json!({"points": [[300, 0], [300, 400]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Cross", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    let before = measured(&mut s, "Beam");
+    let ends = s.model.state().member_ends(s.doc.features.last().unwrap().id).to_vec();
+    assert!(ends.iter().any(|e| e.body == "Beam" && e.ends.iter().all(|c| matches!(c, solidcraft_doc::frame_corners::EndCut::Fitted))), "{ends:?}");
+    // Back to y = 300: cut there, its start (fitted at y = 0) untouched.
+    run(&mut s, "frame.trim", json!({"members": ["Beam"], "to": {"plane": {"origin": [0, 300, 0], "normal": [0, 1, 0]}}, "end": "end"}));
+    let cut = measured(&mut s, "Beam");
+    assert!((cut.3[1] - 300.0).abs() < 1e-6 && near3(cut.2, before.2) && cut.1 < before.1, "{cut:?} from {before:?}");
+    // Out past the frame to y = 500: one solid from its fitted start to the plane.
+    run(&mut s, "frame.trim", json!({"members": ["Beam"], "to": {"plane": {"origin": [0, 500, 0], "normal": [0, 1, 0]}}, "end": "end"}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for mut session in [s, reopened] {
+        let out = measured(&mut session, "Beam");
+        assert!((out.3[1] - 500.0).abs() < 1e-6 && near3(out.2, before.2) && out.1 > before.1, "{out:?} from {before:?}");
     }
 }
 
@@ -9996,7 +10075,7 @@ fn finished_frames_build_but_refuse_nominal_cope_and_export_without_damage() {
 }
 
 #[test]
-fn saved_frame_caches_require_trim_records_only_for_rebuildable_ordinary_members() {
+fn saved_frame_caches_require_trim_records_only_for_members_along_lines() {
     for route in ["plain", "auto", "continuous", "arc"] {
         let mut s = Session::default();
         let created = if route == "arc" {
@@ -10031,13 +10110,13 @@ fn saved_frame_caches_require_trim_records_only_for_rebuildable_ordinary_members
         }
         s.refresh();
         assert!(s.model.result(feature).unwrap().error.is_none(), "{route}");
-        let needs_records = route == "plain";
+        let needs_records = matches!(route, "plain" | "auto");
         assert_eq!(s.model.state().frame_members.iter().any(|m| m.feature == feature), needs_records, "{route}");
         let mut saved = s.model.saved(&s.doc).unwrap();
         let adopted = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
         assert_eq!(adopted.state().bodies.len(), s.model.state().bodies.len(), "{route}");
         assert!(adopted.state().body("Tube").is_some(), "{route}");
-        // Old cache states lack this field. Rebuildable stock must still be evaluated again,
+        // Old cache states lack this field. Members along lines, jointed or not, must still be evaluated again,
         // while a route which never writes Trim records must remain directly adoptable.
         for state in saved.records["states"].as_array_mut().unwrap() {
             state.as_object_mut().unwrap().remove("frame_members");

@@ -1113,8 +1113,8 @@ fn member_ref(s: &Session, v: &Value, cmd: &str) -> Result<TrimMemberRef> {
                 let feature = feature_name(rec.feature).ok_or_else(|| bad(cmd, format!("the feature of `{}` is gone", body.trim())))?;
                 return Ok(TrimMemberRef { feature: feature.into(), line: rec.line.clone() });
             }
-            // Auto/corner members have no rebuildable-stock record. Resolve their actual
-            // member so evaluation can explain the unsupported combination explicitly.
+            // A piece split where tubes overlap, and a path member, have no trim record. Resolve
+            // their actual member so evaluation can explain the unsupported combination explicitly.
             let source = st
                 .body(body.trim())
                 .and_then(|b| s.doc.feature(b.feature))

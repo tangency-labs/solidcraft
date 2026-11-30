@@ -32,10 +32,11 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     trimming::trim(doc, vals, f, st, warning)
 }
 
-/// Only rebuildable ordinary members emit the records general Trim needs. Auto and path
-/// bodies deliberately keep no nominal Trim records; their absence is valid in saved states.
+/// Members laid along lines emit the records general Trim needs, jointed or not (not a line's
+/// pieces split where tubes overlap). Path bodies deliberately keep no Trim records; their
+/// absence is valid in saved states.
 pub(super) fn needs_trim_records(st: &ModelState, kind: &FeatureKind) -> Result<bool> {
-    Ok(trimming::can_rebuild(kind) && !paths::uses(st, kind)?)
+    Ok(matches!(kind, FeatureKind::FrameMember { .. }) && !paths::uses(st, kind)?)
 }
 
 /// Most profiles a profile sketch may have for its material to be worked out.
@@ -350,9 +351,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
                 later.into_iter().map(|(by, t)| (piece_id(member, by, &lines, &earlier_ids), t, pieces.next().unwrap_or([EndCut::Square; 2])));
             for (id, t, ends) in first.into_iter().chain(later) {
                 let name = new_name(st, f, copy_offset + k);
-                if trimming::can_rebuild(&f.kind)
-                    && let Some((line, ..)) = segments.get(k)
-                {
+                if let Some((line, ..)) = segments.get(k).filter(|s| !s.0.contains('>')) {
                     st.frame_members.push(trimming::record(f.id, line, &name, [None, None], &t.body));
                 }
                 k += 1;
@@ -375,9 +374,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         let mut pieces = piece_ends(finished.get(m).copied().unwrap_or([EndCut::Square; 2]), later.len()).into_iter();
         let member = ids.get(m).map_or("", String::as_str);
         if let Some(t) = t {
-            if trimming::can_rebuild(&f.kind)
-                && let Some(line) = ids.get(m)
-            {
+            if let Some(line) = ids.get(m).filter(|l| !l.contains('>')) {
                 st.frame_members.push(trimming::record(f.id, line, name, [None, None], &t.body));
             }
             recorded.push(MemberEnds { body: name.clone(), member: member.to_string(), ends: pieces.next().unwrap_or([EndCut::Square; 2]) });
