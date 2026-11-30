@@ -431,6 +431,7 @@ impl Builder {
                 to_ref: None,
                 from_ref: None,
                 extend_to_face: false,
+                to_snapped_face: false,
             },
             operation,
             targets,

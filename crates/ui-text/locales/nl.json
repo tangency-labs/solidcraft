@@ -118,5 +118,12 @@
   "prefs.wheel_trackpad": "Wiel en trackpad",
   "prefs.zoom_stop_at_model": "Zoomen stoppen bij het model",
   "prefs.zoom_stop_at_model_tip": "De 3D-muis en de apparaat-app zoomen naar het oppervlak in het midden van de weergave; slepend zoomen houdt het punt vast waar het slepen begon. Uit: zoomen kan door het model heen gaan. Wiel en knijpen gebruiken Naar de cursor zoomen apart",
-  "prefs.zoom_toward_cursor": "Zoomen naar de cursor"
+  "prefs.zoom_toward_cursor": "Zoomen naar de cursor",
+  "ui.colour_vision": "Kleurenzien",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Modus",
+  "ui.colour_vision_off": "Uit",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Thema"
 }
