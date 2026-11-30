@@ -866,6 +866,34 @@ fn translated_box() -> crate::scenario::Harness {
     h
 }
 
+#[test]
+fn select_other_returns_crossings_in_the_move_previews_frame() {
+    let mut h = translated_box();
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, ROTATE);
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    let Kind::Move { angle, .. } = &mut d.kind else { panic!("expected Move") };
+    *angle = "90 deg".into();
+    h.app.dialog = Some(d);
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+
+    // The original X end faces at 0 and 20 now lie at Z = -10 and -30.
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let pos = proj.to_screen(Vec3::new(5.0, 15.0, -10.0)).unwrap();
+    let faces: Vec<_> = crate::viewport::pick_through(&h.app, &proj, pos)
+        .into_iter()
+        .filter_map(|hit| match hit {
+            crate::viewport::Hit::Face { body, point, .. } if body == "Body1" => Some(point),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(faces.len(), 2, "{faces:?}");
+    for (point, z) in faces.into_iter().zip([-10.0, -30.0]) {
+        assert!((point - Vec3::new(5.0, 15.0, z)).len() < 1e-4, "{point:?}");
+    }
+}
+
 /// #8746: changing the Move Type keeps the move made so far, and the new type moves the body
 /// on from there; one solid.move holds the chain.
 #[test]
@@ -3162,4 +3190,29 @@ fn point_to_point_copies_to_each_to_point() {
     one.inputs[2].items.truncate(1);
     one.extra.remove("copy");
     assert!(!several_destinations(&one));
+}
+
+/// #24384: three clicks on one face are three To points, and the list shows each as its own row,
+/// told apart by where it is; taking one row out leaves the other two.
+#[test]
+fn the_to_list_shows_each_point_picked_on_one_face() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.start("solid.move");
+    let mut d = app.dialog.clone().unwrap();
+    d.kind = kind(POINT_TO_POINT, &app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    let on_face = |x: f64, y: f64| Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(x, y, 20.0) };
+    for (x, y) in [(5.0, 5.0), (10.0, 5.0), (15.0, 15.0)] {
+        d.inputs[2].toggle(vec![on_face(x, y)]);
+    }
+    let rows = d.listed_items(&app.session, 2);
+    assert_eq!(rows, vec![on_face(5.0, 5.0), on_face(10.0, 5.0), on_face(15.0, 15.0)], "a row for each point, not one for the face");
+    let names = app.preferences.origin_plane_names;
+    let labels: Vec<String> = rows.iter().map(|r| crate::dialogs::selection_label(&app.session, names, &d, &d.inputs[2], r)).collect();
+    assert_eq!(labels[1], "Body1 · face 0 · (10.00, 5.00, 20.00) mm", "a row says where its point is");
+    assert!(labels[0] != labels[1] && labels[1] != labels[2], "the rows can be told apart: {labels:?}");
+    d.remove_listed(&app.session, 2, 1, &rows[1]);
+    assert_eq!(d.inputs[2].items, vec![on_face(5.0, 5.0), on_face(15.0, 15.0)], "only that row's point goes");
 }

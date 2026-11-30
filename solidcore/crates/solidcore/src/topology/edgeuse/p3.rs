@@ -2001,7 +2001,7 @@ pub fn get_or_create_uv_trim_curve(
     // Not upstream (#21105): in a validate-only pass (`Kernel::with_held_trim_raise`, the
     // pass's `bValidateOnly`) the trim raises nothing, as `SetUVTrimCurve` raises nothing on
     // a B-rep marked validate-only; the raise distance is then not wanted, and not proved.
-    let raise_by = if k.caches.hold_trim_raise || b.validate_only() {
+    let raise_by = if k.caches.hold_trim_raise.get() || b.validate_only() {
         0.0
     } else {
         trim_raise_distance(k, b, eu, &created.curve, created.max_dist_to_surf)?
@@ -2042,7 +2042,7 @@ fn refit_raising_trim(
     want_deviation: bool,
     created: CreatedUvTrimCurve,
 ) -> Result<CreatedUvTrimCurve> {
-    if !k.caches.refit_raising_trims.get() || k.caches.hold_trim_raise || b.validate_only() {
+    if !k.caches.refit_raising_trims.get() || k.caches.hold_trim_raise.get() || b.validate_only() {
         return Ok(created);
     }
     let Some(e) = edge(b, eu)? else {
@@ -2154,11 +2154,13 @@ pub(crate) fn trim_raise_distance(
     // healer raised to cover a gap leaves them as they are, as it leaves the fit)
     let fit = fit_tolerance(k, b, e)?;
     // (a bound at most half the tolerance raises nothing, whatever its value: the bisection
-    // stops tightening it there; any other is the whole bisection's, not stopped at a cutoff,
-    // so a loose enclosure is tightened as far as it goes before the edge is raised to it)
+    // stops tightening it there; a bound strictly above both `2 * upstream` and the check's
+    // edge tolerance limit falls back to `upstream` below anyway, so `over` cuts off early
+    // without bisecting to `MAX_PIECES`)
     // (a UV line, as `MateEdges` attaches between two planes (WR-495), is bounded as its NURB
     // plus its evaluation's slack, as the stitch's cover bounds it: [`line_trim_bound`])
-    let bounds = [0.5 * tol, f64::INFINITY];
+    let over = (crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()).max(2.0 * upstream);
+    let bounds = [0.5 * tol, over];
     let bound = match trim.kind() {
         CurveKind::Line(l) => line_trim_bound(k, b, eu, l, fit, bounds)?,
         _ => trim_deviation_bound(k, b, eu, trim, fit, bounds, None)?,
@@ -2654,7 +2656,7 @@ fn other_trims_bound(
         let Some(other) = b.edgeuse(x)?.uv_trim_curve.as_ref() else {
             continue;
         };
-        match trim_deviation_bound(k, b, x, other, fit, [lowered, lowered], None)? {
+        match trim_deviation_bound_exact(k, b, x, other, fit, [lowered, lowered], None)? {
             Some(bound) if bound.is_finite() => worst = worst.max(bound),
             _ => return Ok(None),
         }
@@ -3385,6 +3387,31 @@ pub(crate) fn trim_deviation_bound(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
+    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true)
+}
+
+fn trim_deviation_bound_exact(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    fit: f64,
+    [enough, over]: [f64; 2],
+    budget: Option<usize>,
+) -> Result<Option<f64>> {
+    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, false)
+}
+
+fn trim_deviation_bound_with(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    fit: f64,
+    [enough, over]: [f64; 2],
+    budget: Option<usize>,
+    any_within_enough: bool,
+) -> Result<Option<f64>> {
     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
         return Ok(None);
     };
@@ -3396,16 +3423,29 @@ pub(crate) fn trim_deviation_bound(
     // (below a thousandth of the fit tolerance a tighter bound changes nothing)
     let floor = TRIM_BOUND_FLOOR * fit;
     k.work_counters.add_trim_deviation_bound();
-    crate::query::curve_surface_gap::trim_image_gap_bound_within(
-        k,
-        &surface,
-        curve,
-        trim,
-        [ivl.min(), ivl.max()],
-        floor,
-        [enough, over],
-        budget,
-    )
+    if any_within_enough {
+        crate::query::curve_surface_gap::trim_image_gap_bound_within_any(
+            k,
+            &surface,
+            curve,
+            trim,
+            [ivl.min(), ivl.max()],
+            floor,
+            [enough, over],
+            budget,
+        )
+    } else {
+        crate::query::curve_surface_gap::trim_image_gap_bound_within(
+            k,
+            &surface,
+            curve,
+            trim,
+            [ivl.min(), ivl.max()],
+            floor,
+            [enough, over],
+            budget,
+        )
+    }
 }
 
 /// Not upstream (WR-450, #18923): [`trim_deviation_bound`] at equal parameters
@@ -4545,6 +4585,7 @@ pub fn calc_sector_angle(k: &Kernel, b: &mut Brep, eu: EdgeuseId, parameter: f64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::topology::Edgeuse;
 
     fn lone() -> (Brep, EdgeuseId) {
@@ -4703,7 +4744,7 @@ mod tests {
             .unwrap()
             .clone_for_evaluation()
             .unwrap();
-        let (s, c) = (0.3_f64.sin(), 0.3_f64.cos());
+        let (s, c) = (det::sin(0.3_f64), det::cos(0.3_f64));
         let placement = Axis2Placement::new(FAR, Vec3::new(c, s, 0.0), Vec3::new(-s, c, 0.0));
         crate::topology::brep::p5::transform(&mut k, &mut b, &placement, None, false).unwrap();
         let m = placement.matrix();
