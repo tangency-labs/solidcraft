@@ -25,6 +25,15 @@ use solidcraft_theme::Tokens;
 pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
     let st = crate::open_meshing::session_world(&app.session);
     let item = anchor_item(app, d);
+    // A section's distance arrow ends where its rings sit (the point it turns about), whatever
+    // was picked: it starts that far back, on the plane at no distance.
+    if matches!(d.kind, Kind::Section { .. })
+        && let Some((centre, _)) = crate::dialogs::section_shown(app, d)
+        && let Ok((cut, _)) = crate::dialogs::section_cut(&app.session, d)
+    {
+        let n = cut.normal();
+        return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
+    }
     let Some(first) = &item else { return stored_plane(d) };
     let (at, normal) = match first {
         Sel::Profile { sketch, index } => {
@@ -630,6 +639,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             crate::gizmo::show_sticky_rings(ui, painter, proj, egui::Id::unique("sc_section_triad"), &t, snap_step(app.cam.half_height()))
     {
         crate::dialogs::section_ring_drag(app, &mut d, g);
+        if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+            crate::dialogs::section_pivot_drag(app, &mut d, g, proj.ray(p));
+        }
         if let (crate::gizmo::Change::Rotate { axis, .. }, false, Kind::Section { rx, ry, .. }, Some(p)) =
             (g.change, g.done, &d.kind, ui.input(|i| i.pointer.hover_pos()))
         {
@@ -1134,7 +1146,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     if let Some((centre, n)) = crate::dialogs::section_shown(app, d)
         && let Some(q) = offset_plane_quad(proj, centre, n, half_height * 0.4)
     {
-        painter.extend(projected_polygon(&q, Color32::from_white_alpha(40), Stroke::new(1.2, Color32::from_white_alpha(170))));
+        painter.extend(projected_polygon(&q, Color32::from_white_alpha(22), Stroke::new(1.2, Color32::from_white_alpha(110))));
     }
     // Holes: the depth arrow points into the material (empty depth: through all); the
     // diameter is typed in the box.

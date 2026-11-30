@@ -7348,7 +7348,8 @@ pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::
 }
 
 /// Where the open Section Analysis dialog's plane cuts now, as its ghost shows it: the point of
-/// that plane nearest the view's centre, and its normal (none until a plane is picked).
+/// that plane nearest the point it turns about (the view's centre until the rings' centre is
+/// dragged or a ring turned), and its normal (none until a plane is picked).
 pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     let Kind::Section { add, edit, .. } = &d.kind else { return None };
     let preview = crate::viewport::section_preview(app, d);
@@ -7358,7 +7359,37 @@ pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> 
         None if *add => preview.iter().find(|c| !before(c.id)),
         None => preview.first(),
     }?;
-    Some((app.cam.target - c.normal * (app.cam.target - c.origin).dot(c.normal), c.normal))
+    let p = section_pivot(d).unwrap_or(app.cam.target);
+    Some((p - c.normal * (p - c.origin).dot(c.normal), c.normal))
+}
+
+/// The point the section's plane turns about, once set.
+fn section_pivot(d: &Dialog) -> Option<Vec3> {
+    let [x, y, z] = d.extra.get("pivot").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok())?;
+    Some(Vec3::new(x, y, z))
+}
+
+/// A drag on the rings' centre moves the point the plane turns about over the plane, under the
+/// pointer (`ray`, from the eye).
+pub(crate) fn section_pivot_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo::Drag, ray: (Vec3, Vec3)) {
+    if g.handle != crate::gizmo::Handle::Ball {
+        return;
+    }
+    let Some((c, n)) = section_shown(app, d) else { return };
+    let (eye, dir) = ray;
+    if n.dot(dir).abs() < 1e-9 {
+        return;
+    }
+    let hit = eye + dir * (n.dot(c - eye) / n.dot(dir));
+    // Held where it was grabbed, not jumping to the pointer.
+    if g.started || !d.extra.contains_key("pivot_grab") {
+        d.extra.insert("pivot_grab".into(), json!([c.x - hit.x, c.y - hit.y, c.z - hit.z]));
+    }
+    let [gx, gy, gz] = d.extra.get("pivot_grab").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).unwrap_or_default();
+    d.extra.insert("pivot".into(), json!([hit.x + gx, hit.y + gy, hit.z + gz]));
+    if g.done {
+        d.extra.remove("pivot_grab");
+    }
 }
 
 /// A drag on a section ring: its angle is what it was when the drag began plus the turn.
@@ -7368,6 +7399,10 @@ pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo:
         && let Ok(a) = section_angles(&app.session, d)
     {
         d.extra.insert("turn0".into(), json!(a));
+        // The plane turns about the rings' centre: that point stays on it.
+        if let Some((c, _)) = section_shown(app, d) {
+            d.extra.insert("pivot".into(), json!([c.x, c.y, c.z]));
+        }
     }
     let a0: [f64; 2] = d.extra.get("turn0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     if let Kind::Section { rx, ry, .. } = &mut d.kind
@@ -7378,6 +7413,20 @@ pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo:
         let s = format!("{:.4}", to.to_degrees());
         let s = s.trim_end_matches('0').trim_end_matches('.');
         *field = format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s });
+    }
+    // The distance that keeps the rings' centre on the turned plane (a positive one moves the cut
+    // against the normal), written only when it changes.
+    if let Some(p) = section_pivot(d)
+        && let Ok((cut, _)) = section_cut(&app.session, d)
+    {
+        let to = cut.normal().dot(cut.origin - p);
+        if let Kind::Section { offset, .. } = &mut d.kind
+            && crate::length_input::eval(&app.session.doc, offset, ValueKind::Length).map_or(true, |v| (v - to).abs() > 1e-6)
+        {
+            let s = format!("{to:.4}");
+            let s = s.trim_end_matches('0').trim_end_matches('.');
+            *offset = format!("{} mm", if s == "-0" || s.is_empty() { "0" } else { s });
+        }
     }
     if g.done {
         d.extra.remove("turn0");

@@ -314,7 +314,8 @@ fn section_ribbon_toggle_and_setting_edit_have_separate_intent_and_compatibility
 
 /// Reopened from a section's own geometry (Graphics → Show viewport section status), the dialog
 /// holds the plane as numbers and picks none: the drag arrow still stands on that plane and its
-/// tip reaches the cut (#11423). A plane picked afterwards takes the arrow over.
+/// tip reaches the cut (#11423), where the rings' centre is. A plane picked afterwards takes the
+/// arrow over.
 #[test]
 fn a_section_reopened_from_its_geometry_keeps_its_drag_arrow() {
     use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -337,7 +338,7 @@ fn a_section_reopened_from_its_geometry_keeps_its_drag_arrow() {
         let dir = dir.unwrap_or_else(|| panic!("{params}: an arrow with no direction"));
         let distance = crate::length_input::eval(&h.app.session.doc, &offset, ValueKind::Length).unwrap();
         let tip = base + dir * distance;
-        assert!((tip - cut.0).len() < 1e-9, "{params}: the arrow ends at {tip:?}, the cut is at {:?}", cut.0);
+        assert!((tip - cut.0).dot(cut.1).abs() < 1e-9 * cut.1.len(), "{params}: the arrow ends at {tip:?}, off the cut through {:?}", cut.0);
         assert!(dir.cross(cut.1).len() < 1e-9, "{params}: the arrow runs along the cut's normal: {dir:?} vs {:?}", cut.1);
 
         let mut d = h.app.dialog.take().unwrap();
@@ -1008,6 +1009,39 @@ fn edit_brings_the_angles_back() {
     crate::dialogs::edit_section_plane(&mut h.app, None);
     h.frames(3);
     assert_eq!(section_angles(&h), ("20 deg".into(), "-10 deg".into()));
+}
+
+/// A ring turns the plane about the rings' centre: that point stays on the plane, and the
+/// distance follows.
+#[test]
+fn a_ring_turns_the_plane_about_the_rings_centre() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    let mut d = h.app.dialog.take().unwrap();
+    if let crate::dialogs::Kind::Section { offset, .. } = &mut d.kind {
+        *offset = "10 mm".into();
+    }
+    // The rings' centre dragged to a point on the cut, 5 mm along x and 8 mm along y.
+    d.extra.insert("pivot".into(), json!([5.0, 8.0, -10.0]));
+    let ring = |started, done| crate::gizmo::Drag {
+        handle: crate::gizmo::Handle::Ring(0),
+        change: crate::gizmo::Change::Rotate { axis: 0, angle: 30f64.to_radians() },
+        started,
+        done,
+    };
+    crate::dialogs::section_ring_drag(&h.app, &mut d, ring(true, false));
+    crate::dialogs::section_ring_drag(&h.app, &mut d, ring(false, true));
+    h.app.dialog = Some(d);
+    assert_eq!(section_angles(&h).0, "30 deg");
+    ok(&mut h);
+    let (origin, normal) = only_cut(&h);
+    let pivot = solidcore_record::Vec3::new(5.0, 8.0, -10.0);
+    // The distance is written to a ten-thousandth of a millimetre.
+    assert!(normal.dot(pivot - origin).abs() < 1e-3, "the rings' centre stays on the plane: {origin:?} {normal:?}");
 }
 
 /// A drag on the plane's x ring sets X Angle.
