@@ -99,6 +99,7 @@ fn typing_an_extrude_offset_key_by_key_keeps_the_field_focused() {
         h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|i| i.label == "Target Bodies")),
         "the profile starts in the block: Join or Cut"
     );
+    let offset_id = h.ctx.memory(|m| m.focused()).expect("the Offset editor has focus");
     let mut typed = String::new();
     for c in "12.5 mm".chars() {
         typed.push(c);
@@ -108,7 +109,7 @@ fn typing_an_extrude_offset_key_by_key_keeps_the_field_focused() {
             panic!("the Extrude dialog closed after {typed:?}");
         };
         assert_eq!(start, &typed, "every key goes into the Offset field");
-        assert!(h.ctx.memory(|m| m.focused().is_some()), "the Offset field keeps the keyboard after {typed:?}");
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(offset_id), "the Offset field keeps its ID and the keyboard after {typed:?}");
     }
     assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().all(|i| i.label != "Target Bodies")), "past the block the operation is New");
 }

@@ -813,79 +813,87 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             else {
                 return enter;
             };
-            ui_kit::section(ui, "extrude_options", "Options", true, |ui| {
-                let was_thin = *thin;
-                let was_direction = *direction;
-                let mut reverse = *direction == 1 || *direction == TWO_SIDES_REVERSED;
-                if *direction < 2 || two_sided(*direction) {
-                    ui_kit::checkbox_grid(ui, &mut [("Thin Extrude", thin), ("Reverse Direction", &mut reverse)], 2);
-                    *direction = match (two_sided(*direction), reverse) {
-                        (true, true) => TWO_SIDES_REVERSED,
-                        (true, false) => TWO_SIDES,
-                        (false, r) => usize::from(r),
-                    };
-                    if *direction != was_direction {
-                        smart.manual_dir = true;
-                        *auto_op = false;
+            // The target row can appear or disappear as the automatic operation changes.
+            // Explicit scope IDs keep the sections' automatic widget IDs independent of it.
+            let options_id = ui.make_persistent_id("extrude_options_scope");
+            ui.scope_builder(egui::UiBuilder::new().scope_id(options_id), |ui| {
+                ui_kit::section(ui, "extrude_options", "Options", true, |ui| {
+                    let was_thin = *thin;
+                    let was_direction = *direction;
+                    let mut reverse = *direction == 1 || *direction == TWO_SIDES_REVERSED;
+                    if *direction < 2 || two_sided(*direction) {
+                        ui_kit::checkbox_grid(ui, &mut [("Thin Extrude", thin), ("Reverse Direction", &mut reverse)], 2);
+                        *direction = match (two_sided(*direction), reverse) {
+                            (true, true) => TWO_SIDES_REVERSED,
+                            (true, false) => TWO_SIDES,
+                            (false, r) => usize::from(r),
+                        };
+                        if *direction != was_direction {
+                            smart.manual_dir = true;
+                            *auto_op = false;
+                        }
+                    } else {
+                        ui_kit::checkbox_grid(ui, &mut [("Thin Extrude", thin)], 2);
                     }
-                } else {
-                    ui_kit::checkbox_grid(ui, &mut [("Thin Extrude", thin)], 2);
-                }
-                if *thin != was_thin {
-                    set_thin(&mut d.inputs, *thin);
-                }
-                if *thin {
-                    choice_row(ui, "Wall Location", "ex_wall", wall_side, &WALL_LABELS);
-                    enter |= expr_row_positive(ui, "Wall Thickness", wall);
-                    if *wall_side == 3 {
-                        enter |= expr_row_positive(ui, "Thickness Outside", wall2);
+                    if *thin != was_thin {
+                        set_thin(&mut d.inputs, *thin);
                     }
-                }
+                    if *thin {
+                        choice_row(ui, "Wall Location", "ex_wall", wall_side, &WALL_LABELS);
+                        enter |= expr_row_positive(ui, "Wall Thickness", wall);
+                        if *wall_side == 3 {
+                            enter |= expr_row_positive(ui, "Thickness Outside", wall2);
+                        }
+                    }
+                });
             });
             let advanced = *offset_start || object_on(&d.inputs, FROM_OBJECT) || *taper_present || !taper2.trim().is_empty();
             // Taper Angle 2 belongs to a Distance second side (All and To Object take no taper).
             let second_distance = !*all2 && !object_on(&d.inputs, TO_OBJECT2);
-            ui_kit::section(ui, "extrude_advanced", "Advanced", advanced, |ui| {
-                let old = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
-                let mut st = old;
-                form_row(ui, "Start", |ui| {
-                    combo(ui, "ex_start", &["Profile Plane", "Offset", "From Object"], &mut st);
-                    if st != old {
-                        *offset_start = st == 1;
-                        set_object(&mut d.inputs, &mut d.active, FROM_OBJECT, st == 2);
-                        if st == 1 && start.is_empty() {
-                            *start = length_default(&app.session, "5");
+            let advanced_id = ui.make_persistent_id("extrude_advanced_scope");
+            ui.scope_builder(egui::UiBuilder::new().scope_id(advanced_id), |ui| {
+                ui_kit::section(ui, "extrude_advanced", "Advanced", advanced, |ui| {
+                    let old = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
+                    let mut st = old;
+                    form_row(ui, "Start", |ui| {
+                        combo(ui, "ex_start", &["Profile Plane", "Offset", "From Object"], &mut st);
+                        if st != old {
+                            *offset_start = st == 1;
+                            set_object(&mut d.inputs, &mut d.active, FROM_OBJECT, st == 2);
+                            if st == 1 && start.is_empty() {
+                                *start = length_default(&app.session, "5");
+                            }
+                            if st == 0 {
+                                start.clear();
+                            }
                         }
-                        if st == 0 {
-                            start.clear();
+                    });
+                    if st != 0 {
+                        enter |= expr_row(ui, "Offset", start);
+                        if *direction == 2 && st == 1 {
+                            form_row(ui, "Symmetric Offset", |ui| check(ui, symmetric_offset));
+                        }
+                    }
+                    // Every side is drafted by the taper; the second of two sides by its own when
+                    // Taper Angle 2 is filled in (empty: the same as Taper Angle).
+                    if crate::dialogs::extrude_taper_shown(*direction, *thin, st == 1 && *symmetric_offset) {
+                        form_row(ui, "Taper Angle", |ui| {
+                            let before = taper.clone();
+                            enter |= ui_kit::stepped_field(ui, taper, "", "1 deg", |text, delta| angle_step(text, delta, 1.0, None));
+                            if *taper != before {
+                                *taper_present = !taper.trim().is_empty();
+                            }
+                        });
+                        if two_sided(*direction) && second_distance {
+                            form_row(ui, "ui.taper_angle_2", |ui| {
+                                let first = taper.clone();
+                                enter |= ui_kit::stepped_field(ui, taper2, &first, "1 deg", |text, delta| {
+                                    angle_step(if text.trim().is_empty() { &first } else { text }, delta, 1.0, None)
+                                });
+                            });
                         }
                     }
                 });
-                if st != 0 {
-                    enter |= expr_row(ui, "Offset", start);
-                    if *direction == 2 && st == 1 {
-                        form_row(ui, "Symmetric Offset", |ui| check(ui, symmetric_offset));
-                    }
-                }
-                // Every side is drafted by the taper; the second of two sides by its own when
-                // Taper Angle 2 is filled in (empty: the same as Taper Angle).
-                if crate::dialogs::extrude_taper_shown(*direction, *thin, st == 1 && *symmetric_offset) {
-                    form_row(ui, "Taper Angle", |ui| {
-                        let before = taper.clone();
-                        enter |= ui_kit::stepped_field(ui, taper, "", "1 deg", |text, delta| angle_step(text, delta, 1.0, None));
-                        if *taper != before {
-                            *taper_present = !taper.trim().is_empty();
-                        }
-                    });
-                    if two_sided(*direction) && second_distance {
-                        form_row(ui, "ui.taper_angle_2", |ui| {
-                            let first = taper.clone();
-                            enter |= ui_kit::stepped_field(ui, taper2, &first, "1 deg", |text, delta| {
-                                angle_step(if text.trim().is_empty() { &first } else { text }, delta, 1.0, None)
-                            });
-                        });
-                    }
-                }
             });
         }
         Kind::Fillet { radius, chamfer, chain, ctype, distance2, angle, flip, setback } => {
