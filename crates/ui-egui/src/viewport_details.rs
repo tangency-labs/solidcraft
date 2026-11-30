@@ -86,7 +86,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                     field("plane", "ui.details_plane", axis(n)),
                     field("offset", "ui.details_offset", length(app, offset)),
                     field("flip", "ui.details_flip", DetailValue::Check(flip)),
-                    field("hatch", "ui.details_hatch", DetailValue::Check(hatch)),
+                    field("hatch", "section.hatch_lines", DetailValue::Check(hatch)),
                 ];
             }
         }

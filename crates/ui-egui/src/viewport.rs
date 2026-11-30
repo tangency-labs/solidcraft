@@ -6209,26 +6209,31 @@ pub fn active_view(app: &SolveApp) -> solidcraft_engine::sketch::SketchView {
 /// session's (or a sketch's Slice).
 pub fn section_planes(app: &SolveApp) -> Vec<SectionPlane> {
     if let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. })) {
-        // Adding or moving a plane shows the section as it is until the plane is picked.
-        let adding = matches!(d.kind, crate::dialogs::Kind::Section { add: true, .. } | crate::dialogs::Kind::Section { edit: Some(_), .. });
-        // The new plane unticked in the dialog's list cuts nothing.
-        if d.extra.get("plane_off").and_then(serde_json::Value::as_bool) == Some(true) {
-            return if adding { app.session.section.clone() } else { Vec::new() };
-        }
-        let Some((_, p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
-            return if adding { app.session.section.clone() } else { Vec::new() };
-        };
-        let mut scratch = app.session.scratch();
-        scratch.set_section_state(app.session.section_state());
-        return match scratch.execute("inspect.section", &p) {
-            Ok(_) => scratch.section,
-            Err(_) if adding => app.session.section.clone(),
-            Err(_) => Vec::new(),
-        };
+        return section_preview(app, d);
     }
     match slice_plane(app) {
         Some((origin, normal)) => vec![SectionPlane { id: 0, origin, normal }],
         None => app.session.section.clone(),
+    }
+}
+
+/// The planes a Section Analysis dialog `d` would cut with if OK were pressed now.
+pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<SectionPlane> {
+    // Adding or moving a plane shows the section as it is until the plane is picked.
+    let adding = matches!(d.kind, crate::dialogs::Kind::Section { add: true, .. } | crate::dialogs::Kind::Section { edit: Some(_), .. });
+    // The new plane unticked in the dialog's list cuts nothing.
+    if d.extra.get("plane_off").and_then(serde_json::Value::as_bool) == Some(true) {
+        return if adding { app.session.section.clone() } else { Vec::new() };
+    }
+    let Some((_, p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
+        return if adding { app.session.section.clone() } else { Vec::new() };
+    };
+    let mut scratch = app.session.scratch();
+    scratch.set_section_state(app.session.section_state());
+    match scratch.execute("inspect.section", &p) {
+        Ok(_) => scratch.section,
+        Err(_) if adding => app.session.section.clone(),
+        Err(_) => Vec::new(),
     }
 }
 

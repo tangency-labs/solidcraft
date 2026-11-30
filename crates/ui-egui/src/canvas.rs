@@ -1108,6 +1108,23 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
     }
+    // A section shows the plane it places or moves as a see-through square where it cuts,
+    // centred where the view looks.
+    if let Kind::Section { add, edit, .. } = &d.kind {
+        let preview = crate::viewport::section_preview(app, d);
+        let before = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
+        let plane = match edit {
+            Some(id) => preview.iter().find(|c| c.id == *id),
+            None if *add => preview.iter().find(|c| !before(c.id)),
+            None => preview.first(),
+        };
+        if let Some(c) = plane
+            && let Some(q) =
+                offset_plane_quad(proj, app.cam.target - c.normal * (app.cam.target - c.origin).dot(c.normal), c.normal, half_height * 0.4)
+        {
+            painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
+        }
+    }
     // Holes: the depth arrow points into the material (empty depth: through all); the
     // diameter is typed in the box.
     let mut dir = dir;

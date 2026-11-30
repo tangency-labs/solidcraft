@@ -4,55 +4,71 @@
     "section.planes_title": "Planes",
     "section.plane_row": "Section {n}",
     "section.plane_shown": "Show or hide this plane: unticked, it stays in the section and cuts nothing",
-    "section.plane_remove": "Take this plane out of the section"
+    "section.plane_remove": "Take this plane out of the section",
+    "section.hatch_lines": "Hatch lines",
+    "section.save_as": "Save Section As"
   },
   "ar": {
     "section.add_plane": "إضافة مستوى",
     "section.planes_title": "المستويات",
     "section.plane_row": "مقطع {n}",
     "section.plane_shown": "إظهار هذا المستوى أو إخفاؤه: عند إخفائه يبقى في المقطع ولا يقطع شيئًا",
-    "section.plane_remove": "إزالة هذا المستوى من المقطع"
+    "section.plane_remove": "إزالة هذا المستوى من المقطع",
+    "section.hatch_lines": "خطوط التهشير",
+    "section.save_as": "حفظ المقطع باسم"
   },
   "de": {
     "section.add_plane": "Ebene hinzufügen",
     "section.planes_title": "Ebenen",
     "section.plane_row": "Schnitt {n}",
     "section.plane_shown": "Diese Ebene ein- oder ausblenden: nicht angehakt bleibt sie im Schnitt und schneidet nichts",
-    "section.plane_remove": "Diese Ebene aus dem Schnitt entfernen"
+    "section.plane_remove": "Diese Ebene aus dem Schnitt entfernen",
+    "section.hatch_lines": "Schraffurlinien",
+    "section.save_as": "Schnitt speichern unter"
   },
   "he": {
     "section.add_plane": "הוספת מישור",
     "section.planes_title": "מישורים",
     "section.plane_row": "חתך {n}",
     "section.plane_shown": "הצגה או הסתרה של מישור זה: כשהוא מוסתר הוא נשאר בחתך ואינו חותך דבר",
-    "section.plane_remove": "הסרת מישור זה מהחתך"
+    "section.plane_remove": "הסרת מישור זה מהחתך",
+    "section.hatch_lines": "קווי קיווקוו",
+    "section.save_as": "שמירת החתך בשם"
   },
   "ja": {
     "section.add_plane": "平面を追加",
     "section.planes_title": "平面",
     "section.plane_row": "断面 {n}",
     "section.plane_shown": "この平面の表示/非表示：非表示の平面は断面に残り、何も切断しません",
-    "section.plane_remove": "この平面を断面から削除"
+    "section.plane_remove": "この平面を断面から削除",
+    "section.hatch_lines": "ハッチング線",
+    "section.save_as": "断面に名前を付けて保存"
   },
   "ko": {
     "section.add_plane": "평면 추가",
     "section.planes_title": "평면",
     "section.plane_row": "단면 {n}",
     "section.plane_shown": "이 평면 표시/숨기기: 숨긴 평면은 단면에 남아 있고 아무것도 자르지 않습니다",
-    "section.plane_remove": "이 평면을 단면에서 제거"
+    "section.plane_remove": "이 평면을 단면에서 제거",
+    "section.hatch_lines": "해칭 선",
+    "section.save_as": "다른 이름으로 단면 저장"
   },
   "vi": {
     "section.add_plane": "Thêm mặt phẳng",
     "section.planes_title": "Mặt phẳng",
     "section.plane_row": "Mặt cắt {n}",
     "section.plane_shown": "Hiện hoặc ẩn mặt phẳng này: khi ẩn, nó vẫn nằm trong mặt cắt và không cắt gì",
-    "section.plane_remove": "Bỏ mặt phẳng này khỏi mặt cắt"
+    "section.plane_remove": "Bỏ mặt phẳng này khỏi mặt cắt",
+    "section.hatch_lines": "Đường gạch mặt cắt",
+    "section.save_as": "Lưu mặt cắt thành"
   },
   "zh": {
     "section.add_plane": "添加平面",
     "section.planes_title": "平面",
     "section.plane_row": "剖面 {n}",
     "section.plane_shown": "显示或隐藏此平面：隐藏后它仍保留在剖面中，但不切割任何部分",
-    "section.plane_remove": "从剖面中移除此平面"
+    "section.plane_remove": "从剖面中移除此平面",
+    "section.hatch_lines": "剖面线",
+    "section.save_as": "将剖面另存为"
   }
 }
