@@ -3143,6 +3143,83 @@ fn joint_origins_follow_their_component() {
     assert!(at(&app).dist(Vec3::new(45.0, 10.0, 25.0)) < 1e-6, "{:?}", at(&app));
 }
 
+#[test]
+fn dragging_an_aligned_joint_reuses_its_face_frame() {
+    let mut app = two_boxes();
+    let s = &mut app.session;
+    s.execute("component.activate", &json!({"component": "B"})).unwrap();
+    let axis = s.execute("construct.axis.two_points", &json!({"a":{"point":[0,0,0]},"b":{"point":[1,0,0]},"name":"Alignment"})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute(
+        "joint.create",
+        &json!({
+            "type":"revolute", "a":{"occurrence":"B:1","face":[40,10,10]}, "b":{"occurrence":"A:1","face":[10,10,0]},
+            "a_alignment":{"reference":{"type":"construction","feature":axis["feature"]}}
+        }),
+    )
+    .unwrap();
+    let occurrence = s.doc.occurrence_of(s.doc.find_component("B").unwrap()).unwrap();
+    let (id, base) = (occurrence.id, occurrence.transform);
+    let frame = joint_frames_world(s)[0].1;
+    let state = s.model.state();
+    let resolved = state.origin_resolutions();
+    for dx in [1.0, 2.0, 3.0] {
+        let mut pose = base;
+        pose[3][0] += dx;
+        s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
+        assert!((joint_frames_world(s)[0].1[3][0] - frame[3][0] - dx).abs() < 1e-8);
+        assert_eq!(state.origin_resolutions(), resolved, "the alignment and face are fixed on the moving part");
+    }
+}
+
+#[test]
+fn joint_origin_markers_belong_to_the_displayed_design() {
+    let mut first = two_boxes();
+    let mut second = two_boxes();
+    for (app, name) in [(&mut first, "First origin"), (&mut second, "Second origin")] {
+        app.session.execute("joint.origin", &json!({"name": name, "face": [40, 10, 10]})).unwrap();
+    }
+    assert_eq!(first.session.revision, second.session.revision);
+    assert_eq!(origins_world(&first.session)[0].0, "First origin");
+    assert_eq!(origins_world(&second.session)[0].0, "Second origin");
+}
+
+#[test]
+fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
+    use solidcraft_engine::doc::construct::{DatumItem, DatumRef};
+    use solidcraft_engine::doc::joints::NamedOrigin;
+    use solidcraft_engine::doc::{Document, PlaneRef, apply_point, rigid};
+
+    let translation = |x, z| rigid(Vec3::new(x, 0.0, z), Vec3::ZERO, Vec3::Z, 0.0);
+    let mut doc = Document::new("Assembly");
+    let assembly = doc.add_component(Some("Assembly"), 0).unwrap();
+    let leaf = doc.add_component(Some("Part"), assembly).unwrap();
+    let inner = doc.occurrence_of(leaf).unwrap().id;
+    let copy = doc.add_occurrence(assembly, 0, translation(0.0, 20.0)).unwrap();
+    let part_point = JointOrigin { occurrence: copy, inside: vec![inner], snap: Snap::Point { point: Vec3::X, z: None, x: None } };
+    let plane = PlaneRef::Datum { datum: DatumRef { path: vec![copy, inner], item: DatumItem::XY } };
+    let root_datum = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
+    for (name, origin) in [("On the part", part_point), ("Datum on the copy", root_datum)] {
+        doc.assembly.origins.push(NamedOrigin { name: name.into(), origin, export_frame: false });
+    }
+    let mut s = Session::new(doc);
+    let check = |s: &Session, x, z| {
+        let points: Vec<_> = origins_world(s).iter().map(|(_, m)| apply_point(m, Vec3::ZERO)).collect();
+        assert_eq!(points, [Vec3::new(x + 1.0, 0.0, z), Vec3::new(x, 0.0, z)]);
+    };
+    check(&s, 0.0, 20.0);
+    s.pending_moves.insert(copy, translation(0.0, 25.0));
+    s.drag_preview = Some(solidcraft_engine::DragPreview {
+        design: s.doc.clone(),
+        moves: [(copy, translation(0.0, 30.0)), (inner, translation(7.0, 0.0))].into(),
+    });
+    check(&s, 7.0, 30.0);
+    s.drag_preview = None;
+    check(&s, 0.0, 25.0);
+    s.pending_moves.clear();
+    check(&s, 0.0, 20.0);
+}
+
 /// A named joint origin on a hidden occurrence draws no triad; nor does one in a hidden Joints
 /// folder (the design's or the placement's). Showing it again brings the triad back.
 #[test]
@@ -3486,6 +3563,112 @@ fn drive_preset_refuses_a_rigid_joint() {
     let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true };
     let e = preset(&app.session, &mut k, &json!({"joint": "Glue"})).unwrap_err();
     assert!(e.contains("rigid"), "{e}");
+}
+
+fn harness_text(h: &crate::scenario::Harness) -> Vec<String> {
+    let mut text = Vec::new();
+    for c in &h.shapes {
+        crate::test_support::each_shape(&c.shape, &mut |s| {
+            if let egui::Shape::Text(t) = s {
+                text.push(t.galley.text().to_string());
+            }
+        });
+    }
+    text
+}
+
+/// Drive Joints filters out 0-DOF and suppressed joints, while still opening on a picked or
+/// right-clicked constrained joint to explain why it cannot be driven.
+#[test]
+fn drive_filters_fully_constrained_joints_and_explains_when_picked() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "C"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [60, 0, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let at = |o: &str, x: f64| json!({"occurrence": o, "point": [x, 10, 5], "z": [1, 0, 0]});
+    h.app.run("joint.create", json!({"type": "revolute", "a": at("A", 25.0), "b": at("B", 25.0), "name": "Hinge"})).unwrap();
+    h.app.run("joint.create", json!({"type": "rigid", "a": at("A", 25.0), "b": at("B", 25.0), "name": "Lock"})).unwrap();
+    h.app.run("joint.create", json!({"type": "slider", "a": at("A", 40.0), "b": at("C", 40.0), "name": "Rail"})).unwrap();
+    let hinge = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Hinge").unwrap().id;
+    let rail = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().id;
+
+    assert_eq!(drivable(&h.app.session), [2], "only Rail can move");
+    h.app.start("joint.drive");
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Assembly(Asm::Drive { joint, .. }) => assert_eq!(h.app.session.doc.assembly.joints[*joint].id, rail),
+        k => panic!("{k:?}"),
+    }
+    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true };
+    let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
+    assert!(err.contains("fully constrained"), "{err}");
+
+    // Picking or right-clicking the 0-DOF Hinge opens on it with a notice and Edit Joint button.
+    pick_joint(&mut h.app, hinge, false);
+    h.app.start("joint.drive");
+    h.frames(4);
+    let d = h.app.dialog.clone().unwrap();
+    let err = apply_commands(&h.app, &d).unwrap_err();
+    assert!(err.contains("Hinge") && err.contains("fully constrained"), "{err}");
+    assert!(h.app.preview.error.is_none(), "no drive is previewed");
+    assert!(crate::scenario::handle_at("dialog:create_issue").is_none());
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.contains("fully constrained")), "{text:?}");
+    h.step(&json!({"click": {"handle": "drive:edit_joint"}})).unwrap();
+    h.frames(2);
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Assembly(Asm::Joint(f)) => assert_eq!(f.editing, Some(hinge)),
+        k => panic!("{k:?}"),
+    }
+
+    // Opening on a 0-DOF tagged constraint via drive_joint offers Edit Constraint.
+    h.app.dialog = None;
+    h.app.tree.picked_joints.clear();
+    h.app
+        .run("assembly.constraint.create", json!({"type": "mate", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 10]}, "name": "MateAB"}))
+        .unwrap();
+    let mate = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "MateAB").unwrap().id;
+    h.app.dialog = drive_joint(&h.app, mate);
+    h.frames(4);
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("MateAB") && err.contains("fully constrained"), "{err}");
+    h.step(&json!({"click": {"handle": "drive:edit_joint"}})).unwrap();
+    h.frames(2);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Assembly(Asm::Constrain(_))));
+}
+
+/// When every joint is fully constrained (and none is picked), Drive Joints reports that nothing
+/// can be driven; when a suppressed joint is picked, it says it is suppressed.
+#[test]
+fn drive_reports_all_constrained_and_suppressed_joints() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    let at = |o: &str| json!({"occurrence": o, "point": [25, 10, 5], "z": [1, 0, 0]});
+    h.app.run("joint.create", json!({"type": "revolute", "a": at("A"), "b": at("B"), "name": "Hinge"})).unwrap();
+    h.app.run("joint.create", json!({"type": "rigid", "a": at("A"), "b": at("B"), "name": "Lock"})).unwrap();
+    assert!(drivable(&h.app.session).is_empty());
+
+    h.app.start("joint.drive");
+    h.frames(4);
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("fully constrained"), "{err}");
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.contains("All joints are fully constrained")), "{text:?}");
+
+    h.app.dialog = None;
+    let hinge = h.app.session.doc.assembly.joints[0].id;
+    h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true };
+    let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
+    assert!(err.contains("suppressed"), "{err}");
+
+    pick_joint(&mut h.app, hinge, false);
+    h.app.start("joint.drive");
+    h.frames(4);
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("Hinge") && err.contains("suppressed"), "{err}");
+    assert!(crate::scenario::handle_at("drive:edit_joint").is_none());
 }
 
 /// Motion Trace on the four-bar: a pick on the coupler and the first joint (the crank) driven a

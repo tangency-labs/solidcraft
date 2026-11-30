@@ -503,6 +503,8 @@ pub enum Error {
         /// The kernel's statement of it.
         phrase: String,
     },
+    /// A datum construction refused, and why: its typed refusal ([`crate::datum::DatumRefusal`]).
+    Datum(crate::datum::DatumRefusal),
 }
 
 /// What failed, as stable data: the same failure always gives the same code, compared as plain
@@ -618,6 +620,7 @@ impl Error {
             Error::BlendsNotFollowed { .. } => "BlendsNotFollowed",
             Error::DraftCutsThrough { .. } => "DraftCutsThrough",
             Error::Profile(..) => "Profile",
+            Error::Datum(..) => "Datum",
             Error::FrameMember(..) => "FrameMember",
             Error::Degenerate => "Degenerate",
             Error::UnsureRegion { .. } => "UnsureRegion",
@@ -1128,6 +1131,7 @@ impl std::fmt::Display for Error {
             }
             Error::Status(s) => write!(f, "solidcore failed (status {s})"),
             Error::Dome(refusal) => write!(f, "{refusal}"),
+            Error::Datum(refusal) => write!(f, "{refusal}"),
             Error::Refused { operation, reason } => write!(f, "{operation}: {reason}"),
             Error::Argument => write!(f, "invalid argument"),
             Error::Empty => write!(f, "the result is empty"),
@@ -1410,6 +1414,9 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::intersect::IntersectFailure;
     use solidcore::error::mass::MassFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
+    if let Some(d) = e.datum_failure() {
+        return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
+    }
     match e {
         SolidError::InvalidInput { operation, reason } => Error::Refused { operation, reason },
         SolidError::NotConverged { .. } => Error::Status(SM_ERR_NOT_CONVERGING),
@@ -1515,5 +1522,23 @@ mod not_one_foot_tests {
             typed.to_string(),
             "a classification found 2 nearest points on the face's surface, where one is needed"
         );
+    }
+}
+
+#[cfg(test)]
+mod datum_tests {
+    use super::{status, Error};
+    use crate::datum::DatumRefusal;
+    use solidcore::error::datum::DatumFailure;
+    use solidcore::error::{Failure, Reason};
+
+    #[test]
+    fn a_datum_refusal_arrives_typed() {
+        let e = Failure::new(
+            "geom::datum::test",
+            Reason::Datum(DatumFailure::ParallelPlanes),
+        )
+        .into_error();
+        assert_eq!(status(e), Error::Datum(DatumRefusal::ParallelPlanes));
     }
 }

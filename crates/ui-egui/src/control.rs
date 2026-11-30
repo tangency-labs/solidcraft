@@ -729,7 +729,14 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     let background = app.session.background_checks();
     app.session.set_background_checks(false);
     app.session.settle_feature_checks(true);
+    let app_only = std::mem::replace(&mut app.docs.app_only_caller, req.app_only);
+    // Links such a model brings into the design are read again later within its folders.
+    let brought_in = req.app_only.then(|| request_scope(app, &req.params).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
     let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
+    if let Some((before, scope)) = brought_in {
+        crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
+    }
+    app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
     out
 }
@@ -1699,7 +1706,7 @@ fn ui_at(app: &mut SolveApp, at: params::At) -> Outcome {
             crate::viewport::origin_plane_target(app, &crate::viewport::projection(app, rect), &n)
         }
         At::Axis(n) => {
-            let size = crate::selection::origin_size(app.cam.half_height());
+            let size = crate::viewport::origin_axis_size_at(app, solidcore_record::Vec3::ZERO);
             crate::viewport::origin_axes(app).into_iter().find(|(name, _)| *name == n).map(|(_, d)| d * (size * 0.8))
         }
         At::Gizmo { name, by, turn } => crate::gizmo::handle_point(&name, by, turn),
@@ -2020,6 +2027,8 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) persist_design_present: bool,
     pub(crate) open_documents: Vec<solidcraft_engine::schema::documents::OpenDocument>,
     pub(crate) active_document_id: String,
+    /// Whether the File / Start page covers the designs (`document.list`'s `start_page`).
+    pub(crate) start_page: bool,
     pub(crate) open_paths: Vec<String>,
     pub(crate) inspection_versions: &'a mut std::collections::BTreeMap<(u64, String), usize>,
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
@@ -2300,6 +2309,7 @@ fn execute_background(
         return serde_json::to_value(solidcraft_engine::schema::documents::DocumentListResult {
             active_document_id: bg.active_document_id.clone(),
             documents,
+            start_page: bg.start_page,
             param_warnings: Vec::new(),
         })
         .map_err(|e| format!("{id}: {e}"));
