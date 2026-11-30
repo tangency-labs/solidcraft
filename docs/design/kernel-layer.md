@@ -683,9 +683,14 @@ That holds by construction and is checked on every pull request.
   - on the default build;
   - on a build with an alternative backend compiled in but `SOLIDCRAFT_KERNEL` unset, which
     proves that compiling a backend in changes nothing.
-- **The kernel rig** gives a `results.json` identical byte for byte to main's (an empty `diff`),
-  and the ladder's `golden.json` is unchanged.
-- **Goldens and NLT** are unchanged, judged by their REGRESSION lines.
+- **The app's tests** for every crate the pull request touches pass, and NLT (Native Linux
+  tests) shows no REGRESSION lines.
+- **The kernel rig and the ladder only when solidcore changes.** The owner, 2026-11-30: "kernel
+  rig is for when the kernel changes". A pull request that moves app plumbing (the router, the
+  adapter's call sites, the held-body path) and changes no geometry in `solidcore/` and no
+  `solidcore-ops` result skips them. One that does change solidcore shows a rig `results.json`
+  identical byte for byte to main's (an empty `diff`) and the ladder's `golden.json` unchanged,
+  as every kernel pull request does.
 - **The loopback backend** (§12, step 12) must give 180/180 identical names. Loopback is
   solidcore forced through `export` → `import` and tag-and-read history on every operation. It
   proves the exchange and the renumbering exact before any foreign kernel is involved.
@@ -741,7 +746,8 @@ metal's role rules read geometry, not topology. They move with stage 3's queries
 - the naming corpus (180/180 identical) on solidcore, and again with the loopback kernel, which
   holds every result as a held body that answers `topology()` and its history and exports nothing
   unless asked: the proof that names come out identical without the record;
-- the kernel rig, base against branch, 0 differ;
+- the app's tests for the crates it touches, and NLT with no REGRESSION lines (the kernel rig
+  only when it changes solidcore, as above);
 - real saved designs (the corpus's `.sc` files and the action-matrix designs) opened, rebuilt and
   saved before and after, with identical stored names and identical rebuilt bodies;
 - the record-read counter from stage 0, showing naming and lookup of a held body read no record.
@@ -1330,8 +1336,10 @@ Rules for every step:
 
 - one pull request, landable alone; a series is stacked into `main`, bases first;
 - no change to the default path;
-- each one shows the checks from §4: an identical naming corpus, an identical rig `results.json`,
-  the ladder golden unchanged, and NLT with no REGRESSION lines.
+- each one shows the checks from §4: an identical naming corpus (on solidcore, and through the
+  loopback kernel once a stage moves a concern off the record), the app's tests for the crates
+  it touches, and NLT with no REGRESSION lines. The kernel rig and the ladder golden are shown
+  only by a pull request that changes solidcore's geometry or an ops result (§4).
 
 The steps that move existing call sites don't change any function that runs.
 
@@ -1339,8 +1347,8 @@ The steps that move existing call sites don't change any function that runs.
 
 These deliver §3: a body lives in its own kernel's form, and the app compiles without solidcore.
 They run alongside the steps below and follow the same rules. Stages 1 to 3 are gated on the
-naming corpus (180/180 identical) and the rig, run with a loopback adapter that keeps a native
-form and exports nothing until asked. That is the cheapest proof that each stage really removes
+naming corpus (180/180 identical), run with a loopback adapter that keeps a native form and
+exports nothing until asked, and on the app's tests. That is the cheapest proof that each stage really removes
 its conversions. The solidcore path stays at zero cost throughout: a solidcore body keeps its
 record as its form (§9).
 

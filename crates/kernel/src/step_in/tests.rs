@@ -1575,6 +1575,18 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert!(clean.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", clean.warnings);
 }
 
+/// A read for a caller that only meshes what it reads ([`step_import_unchecked`]) runs no check:
+/// the part SMLib's check fails comes in as the file writes it, with no repair asked for.
+#[test]
+fn a_read_without_the_check_keeps_the_part_its_check_fails_as_read() {
+    let imp = step_import_unchecked(&lifted_bezier_block(2e-3)).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0].body;
+    assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 13, 9));
+    assert!(imp.report.checks.is_empty(), "no check ran");
+    assert!(imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", imp.warnings);
+}
+
 /// `block` (one solid `#101` in representation `#60`, as [`bezier_block`] writes it) as a part
 /// placed twice in an assembly: once where the file defines it, and once 100 mm along x by a
 /// CARTESIAN_TRANSFORMATION_OPERATOR_3D that scales it by `(sx, sy, sz)` (non-uniform when they
