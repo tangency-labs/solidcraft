@@ -4075,7 +4075,7 @@ pub struct FlangeEnds {
 }
 
 impl FlangeEnds {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         for v in [self.setback.0, self.setback.1, self.extension.0, self.extension.1] {
             if !(v.is_finite() && v >= 0.0) {
                 return err("a flange's set-backs and extensions must be zero or more");
