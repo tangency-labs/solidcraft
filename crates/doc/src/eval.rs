@@ -16546,7 +16546,8 @@ fn dedup_threads(st: &mut ModelState) {
         a.body == b.body
             && a.designation == b.designation
             && a.internal == b.internal
-            && a.form == b.form
+            && a.series == b.series
+            && a.class == b.class
             && a.hand == b.hand
             && a.starts == b.starts
             && near(a.major_diameter, b.major_diameter)
