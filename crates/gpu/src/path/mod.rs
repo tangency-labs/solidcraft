@@ -1,6 +1,6 @@
 //! Native progressive product rendering. Software BVH traversal needs no ray-query
 //! features. Small measured quanta adapt to the device, then check cancellation.
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_geom::Vec3Geom;
 #[cfg(test)]
 use solidcraft_render::job::ToneMap;

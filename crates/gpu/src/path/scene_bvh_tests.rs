@@ -1,5 +1,5 @@
 use super::{MAX_BVH_DEPTH, Node, PARALLEL_BIN_THRESHOLD, PARALLEL_BVH_THRESHOLD, PreparedKey, PreparedSceneCache, Triangle, build, build_bvh};
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_geom::{Mesh, MeshGeom};
 use solidcraft_render::{
     FaceAppearance, ProductMesh, ProductScene,

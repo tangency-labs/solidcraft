@@ -7,7 +7,7 @@
 // `allow-print-in-tests` covers only #[test] functions and #[cfg(test)] code.
 #![allow(clippy::print_stderr)]
 
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_color::AnalysisColors;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneMesh, StandardView};

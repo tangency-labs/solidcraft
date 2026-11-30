@@ -10,7 +10,7 @@
 #![allow(clippy::print_stderr)]
 
 use serde_json::json;
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::view::{self, Guides};
