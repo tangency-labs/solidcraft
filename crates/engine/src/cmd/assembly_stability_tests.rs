@@ -75,7 +75,7 @@ fn a_payload_past_the_edge_tips_it() {
     assert_eq!(r["stable"], json!(false));
     let want = -(800.0 / 11.0 - 50.0);
     assert!((num(&r["margin_mm"]) - want).abs() < 1e-6, "{} vs {want}", r["margin_mm"]);
-    assert_eq!(r["tip"], json!(null));
+    assert!(r.as_object().unwrap().get("tip").is_none(), "{}", r["tip"]);
 }
 
 #[test]
@@ -125,6 +125,25 @@ fn a_study_carries_the_centre_of_mass_over_the_polygon() {
     // The margin shrinks monotonically as the arm swings out.
     let margins: Vec<f64> = samples.iter().map(|smp| num(&smp["margin_mm"])).collect();
     assert!(margins.windows(2).all(|w| w[1] <= w[0] + 1e-9), "{margins:?}");
+}
+
+#[test]
+fn two_contacts_stand_on_a_line() {
+    let mut s = Session::default();
+    chassis(&mut s);
+    // Two contacts along one long side: the centre of mass at [0, 0] is 50 mm off their line,
+    // and the answer says so — outside the support, at a margin of −50.
+    let r = run(&mut s, "assembly.stability", json!({"contacts": [{"point": [-100.0, -50.0, 0.0]}, {"point": [100.0, -50.0, 0.0]}]}));
+    assert_eq!(r["stable"], json!(false));
+    assert!((num(&r["margin_mm"]) + 50.0).abs() < 1e-6, "{}", r["margin_mm"]);
+    assert!(r.as_object().unwrap().get("tip").is_none(), "{}", r["tip"]);
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("stand on a line"))), "{:?}", r["warnings"]);
+    // With the two contacts under the centre of mass it stands on the line itself, at zero
+    // margin: any sideways tilt tips it.
+    let r = run(&mut s, "assembly.stability", json!({"contacts": [{"point": [-100.0, 0.0, 0.0]}, {"point": [100.0, 0.0, 0.0]}]}));
+    assert_eq!(r["stable"], json!(true));
+    assert!(num(&r["margin_mm"]).abs() < 1e-6, "{}", r["margin_mm"]);
+    assert!(r.as_object().unwrap().get("tip").is_none(), "{}", r["tip"]);
 }
 
 #[test]

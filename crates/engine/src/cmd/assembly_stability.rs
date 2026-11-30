@@ -27,6 +27,7 @@ const MAX_CONTACTS: usize = 16;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Stability", crate::checked!("assembly.stability", run))
     .icon("measure")
+    .read_only()
     .noundo()
     .contract(&CONTRACT)
     .output(output_schema_for::<StabilityResult>)
@@ -37,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Stability", crate
          joins the answer, its point in that occurrence's own frame with `occurrence`, else world, mm) → mass_kg (payload included), com [x,y,z] (world mm), \
          polygon [[x,y]…] (the contacts' convex hull, counter-clockwise, ground mm), margin_mm (the shortest distance from the centre of mass to an edge \
          of the polygon, negative outside), stable (the centre of mass lies inside), tip? (the tilt from vertical about the nearest edge that tips it, \
-         degrees: null when already outside or the centre of mass is not above the contacts), samples (with a study: {step, com, margin_mm, stable} at every \
+         degrees: omitted when already outside or the centre of mass is not above the contacts), samples (with a study: {step, com, margin_mm, stable} at every \
          sample), warnings. Read-only: the design does not move",
     )];
 
@@ -195,8 +196,11 @@ fn polygon_and_margin(points: &[[f64; 3]], com: [f64; 3]) -> (Vec<[f64; 2]>, f64
         0 => (polygon, 0.0, false, None),
         1 => (polygon, 0.0, false, None),
         2 => {
-            let (d, on) = distance_to_segment(c, polygon[0], polygon[1]);
-            (polygon, if on { d } else { -d }, on, Some(0))
+            // Two contacts stand on a line: the centre of mass is held only where it lies on
+            // the segment itself (at zero margin), and is outside the support anywhere else.
+            let (d, _) = distance_to_segment(c, polygon[0], polygon[1]);
+            let on = d <= solidcraft_geom::EPS;
+            (polygon, if on { 0.0 } else { -d }, on, Some(0))
         }
         _ => {
             let inside = (0..polygon.len()).all(|i| cross(polygon[i], polygon[(i + 1) % polygon.len()], c) >= 0.0);
@@ -301,7 +305,9 @@ fn append_contact_warnings(points: &[[f64; 3]], polygon: &[[f64; 2]], warnings: 
             Some((lo, hi)) => (lo.min(z), hi.max(z)),
         })
     }) {
-        let span = points.iter().map(|p| p[0].abs().max(p[1].abs())).fold(0.0_f64, f64::max).max(1.0);
+        let extent =
+            |k: usize| points.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max) - points.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min);
+        let span = extent(0).max(extent(1)).max(1.0);
         if max - min > 1e-6 * span {
             warnings.push(format!("the contacts are not level (a spread of {:.3} mm): the answer takes the ground as level", max - min));
         }

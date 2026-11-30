@@ -92,8 +92,8 @@ pub struct StabilityResult {
     pub margin_mm: f64,
     /// The centre of mass lies inside the polygon.
     pub stable: bool,
-    /// The tilt about the nearest edge that tips the assembly. Null when it is already outside,
-    /// or its centre of mass is not above the contacts.
+    /// The tilt about the nearest edge that tips the assembly. Omitted when it is already
+    /// outside, or its centre of mass is not above the contacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tip: Option<TipInfo>,
     /// With a study: the margin at every sample.
