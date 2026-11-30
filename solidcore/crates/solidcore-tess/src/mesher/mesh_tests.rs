@@ -455,6 +455,20 @@ fn a_sliver_narrower_than_its_pole_reach_meshes_on_the_mesh_path() {
     assert_closed(&w, "sliver body");
 }
 
+/// SolidCraft #258: a coarse mesh of a small cylinder has two copies of its seam in
+/// parameter space, but each edge of the welded mesh still has exactly two triangles.
+#[test]
+fn a_small_cylinder_mesh_stays_closed_at_a_coarse_chord() {
+    let body = record(&make_cylinder([0.0; 3], 0.25, 2.0).expect("cylinder"));
+    for chord in [0.1, 0.5] {
+        let (plan, _) = meshed(&body, &MeshSpec::chord(chord), 4.5f64.sqrt(), None);
+        let (mesh, refused) = plan.welded().expect("welded cylinder");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(!mesh.triangles.is_empty());
+        assert_closed(&mesh, &format!("0.5 mm cylinder at chord {chord}"));
+    }
+}
+
 /// A cylinder's wall, shaped by its triangles in 3D, keeps 20 degrees (FieldCraft's trial at
 /// e728f90e: 0.08 degrees on a cylinder's side, shaped in (u, v) and then flipped toward the
 /// surface's normals as the display is).

@@ -25,6 +25,7 @@ pub mod agents;
 mod api_client;
 pub mod attach;
 pub mod backend;
+pub(crate) mod bridge;
 pub mod context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discover;
@@ -54,7 +55,7 @@ use context::Context;
 
 use crate::{ControlRequest, SolveApp};
 use backend::{ChatBackend, Event, PermissionOption, PromptPart, ToolStatus};
-use solidcraft_ui_text::{format as trf, tr};
+use solidcraft_ui_text::tr_by_id;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use panel::finish_native_window;
@@ -115,7 +116,7 @@ impl State {
         }
     }
     pub(crate) fn label(self) -> &'static str {
-        tr(match self {
+        tr_by_id(match self {
             State::Off => "ui.agent_chat_state_off",
             State::Starting => "ui.agent_chat_state_starting",
             State::Ready => "ui.agent_chat_state_ready",
@@ -407,6 +408,8 @@ struct Turn {
     changes: u32,
     requests: u32,
     limit_told: bool,
+    /// Identical gate refusals shown during this turn.
+    refusals: HashMap<String, u32>,
     tools_available: bool,
     tool_called: bool,
     replied: bool,
@@ -522,6 +525,10 @@ pub struct AgentChat {
     /// creating/opening a design may carry the conversation, but a person's tab switch may not.
     pub(crate) following_document: bool,
     pub items: Vec<Item>,
+    /// Transcript items evicted from the front of [`Self::items`] when it passed [`MAX_ITEMS`], so
+    /// external cursors (`assistant.read` / `assistant.wait`) keep monotonic indices and detect
+    /// dropped items.
+    pub(crate) evicted_items: u64,
     /// When each item came in, beside it (`times[n]` is `items[n]`'s); shorter when items were
     /// added without one, which then show no time.
     pub(crate) times: Vec<times::Stamp>,
@@ -658,6 +665,8 @@ pub struct AgentChat {
     models_cache: std::collections::HashMap<String, Vec<acp::ModelInfo>>,
     /// The running API agent's endpoint (empty for other agents).
     running_endpoint: String,
+    /// What kind of agent the running backend is (`None`: not known, judged as an endpoint).
+    running_kind: Option<agents::Kind>,
     backend: Option<Box<dyn ChatBackend>>,
     turn: Option<Turn>,
     /// The design as the agent last saw it: at the end of its last turn that it answered or worked
@@ -672,6 +681,8 @@ pub struct AgentChat {
     tools_bridged: bool,
     /// The latest completed turn's notice; older notices remain in the transcript.
     turn_warning: Option<String>,
+    /// Latest token / context-window usage reported by the backend (`None` until reported).
+    pub usage: Option<backend::Usage>,
     held: Vec<Held>,
     next_approval: u64,
     /// The chat's control endpoint: the port, and its requests.
@@ -792,6 +803,7 @@ impl AgentChat {
     pub(crate) fn disconnect_document(&mut self, session: &mut solidcraft_engine::Session, wait: bool) {
         finish_turn(self, session);
         self.clear_config();
+        self.usage = None;
         self.stop_backend(wait);
         if self.state.is_some() {
             self.state = Some(State::Off);
@@ -910,7 +922,7 @@ impl AgentChat {
                 let _language = solidcraft_ui_text::scope(language);
                 let _ = tx.send(job());
             })
-            .map_err(|e| trf("ui.agent_chat_file_error", &[("name", &name), ("error", &e.to_string())]))?;
+            .map_err(|e| tr!("ui.agent_chat_file_error", name = &name, error = &e.to_string()))?;
         let id = self.next_file_id();
         self.loading.push(Loading { id, name: name.clone(), what: Reading::File(rx) });
         Ok(name)
@@ -935,11 +947,11 @@ impl AgentChat {
     /// its tools did not start (an endpoint agent whose MCP start failed; the error is in the chat).
     pub(crate) fn no_design_hint(&self) -> &'static str {
         if self.tools_port.is_none() {
-            tr("ui.agent_chat_no_control")
+            tr!("ui.agent_chat_no_control")
         } else if self.tools_bridged {
-            tr("ui.agent_chat_tools_not_started")
+            tr!("ui.agent_chat_tools_not_started")
         } else {
-            tr("ui.agent_chat_no_design_hint")
+            tr!("ui.agent_chat_no_design_hint")
         }
     }
     #[cfg(test)]
@@ -948,9 +960,11 @@ impl AgentChat {
     }
     fn push(&mut self, item: Item) {
         if self.items.len() >= MAX_ITEMS {
-            self.items.drain(..MAX_ITEMS / 10);
+            let drop = MAX_ITEMS / 10;
+            self.items.drain(..drop);
+            self.evicted_items = self.evicted_items.saturating_add(drop as u64);
             self.chips_version += 1;
-            self.times.drain(..self.times.len().min(MAX_ITEMS / 10));
+            self.times.drain(..self.times.len().min(drop));
         }
         // Items added without a time (none are, outside tests) keep their places unknown.
         self.times.resize(self.items.len(), times::Stamp::default());
@@ -990,12 +1004,35 @@ impl AgentChat {
     }
     /// Say that the agent refused a model, and in its words why.
     fn model_refused(&mut self, model: &str, error: &str) {
-        let text = trf("ui.agent_chat_model_rejected", &[("model", model), ("error", error)]);
+        let text = tr!("ui.agent_chat_model_rejected", model = model, error = error);
         self.notice(text.chars().take(MODELS_NOTE_CAP).collect::<String>(), true);
     }
     fn notice(&mut self, text: impl Into<String>, error: bool) {
         self.push(Item::Notice { text: text.into(), error });
     }
+    /// Keep one notice per refusal in a turn, even with other calls between repeats.
+    fn gate_refused(&mut self, reason: &str) {
+        let text = tr!("ui.agent_chat_refused", reason = reason).to_string();
+        let Some(turn) = self.turn.as_mut() else {
+            self.notice(text, false);
+            return;
+        };
+        let count = turn.refusals.entry(text.clone()).or_default();
+        let previous =
+            if *count > 1 { tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string() } else { text.clone() };
+        *count = count.saturating_add(1);
+        let repeated = tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string();
+        if *count > 1
+            && let Some(Item::Notice { text, .. }) =
+                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false } if text == &previous))
+        {
+            *text = repeated;
+            return;
+        }
+        let shown = if *count > 1 { repeated } else { text };
+        self.notice(shown, false);
+    }
+
     /// Requests waiting for Allow or Deny.
     pub fn waiting(&self) -> usize {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
@@ -1023,7 +1060,7 @@ impl AgentChat {
                 *a = Some(false);
             }
             if let Item::Permission { answer: a @ None, .. } = i {
-                *a = Some(tr("ui.agent_chat_cancel").to_string());
+                *a = Some(tr!("ui.agent_chat_cancel").to_string());
             }
         }
     }
@@ -1035,7 +1072,7 @@ impl AgentChat {
             return;
         }
         let label =
-            option.and_then(|o| options.iter().find(|x| x.id == o)).map_or_else(|| tr("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
+            option.and_then(|o| options.iter().find(|x| x.id == o)).map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
         *answer = Some(label);
         let key = *key;
         if let Some(b) = self.backend.as_mut() {
@@ -1186,8 +1223,7 @@ impl AgentChat {
             }
             // Formatted here: the listing's thread has no language of its own.
             Event::ModelsNote(error) => {
-                self.models_note =
-                    error.map(|error| trf("ui.agent_chat_models_failed", &[("error", &error)]).chars().take(MODELS_NOTE_CAP).collect());
+                self.models_note = error.map(|error| tr!("ui.agent_chat_models_failed", error = &error).chars().take(MODELS_NOTE_CAP).collect());
             }
             Event::ModelRejected(message) => {
                 let refused = self.model.clone();
@@ -1227,6 +1263,14 @@ impl AgentChat {
                 }
             }
             Event::AuthStatus(s) => self.auth_status = Some(s),
+            Event::Usage(usage) => {
+                if !usage.is_empty() {
+                    match &mut self.usage {
+                        Some(current) => current.merge(usage),
+                        None => self.usage = Some(usage),
+                    }
+                }
+            }
             Event::TurnEnded { reason } => {
                 if self.state() == State::Busy {
                     self.state = Some(State::Ready);
@@ -1243,8 +1287,8 @@ impl AgentChat {
                 match reason.as_str() {
                     "" | "auth" | "error" => {}
                     // Not a missing tool: the answer ran out of room, or the model declined (#9495).
-                    "max_tokens" => self.notice(tr("ui.agent_chat_reply_cut_off").to_string(), false),
-                    "refusal" => self.notice(tr("ui.agent_chat_reply_declined").to_string(), false),
+                    "max_tokens" => self.notice(tr!("ui.agent_chat_reply_cut_off").to_string(), false),
+                    "refusal" => self.notice(tr!("ui.agent_chat_reply_declined").to_string(), false),
                     _ => self.notice(format!("({reason})"), false),
                 }
                 return Some(Outcome::TurnEnd);
@@ -1252,14 +1296,21 @@ impl AgentChat {
             Event::Error(e) => {
                 self.notice(e, true);
                 match self.state() {
-                    State::Starting | State::Failed => self.state = Some(State::Failed),
-                    s if !s.running() => self.state = Some(State::Exited),
+                    State::Starting | State::Failed => {
+                        self.state = Some(State::Failed);
+                        self.queued = None;
+                    }
+                    s if !s.running() => {
+                        self.state = Some(State::Exited);
+                        self.queued = None;
+                    }
                     _ => {}
                 }
             }
             Event::Exited { tail } => {
                 self.clear_config();
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
+                self.queued = None;
                 self.steering = false;
                 for item in &mut self.items {
                     if let Item::Tool { status, .. } = item
@@ -1270,7 +1321,7 @@ impl AgentChat {
                 }
                 let last: Vec<String> = tail.into_iter().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
                 let detail = if last.is_empty() { String::new() } else { format!("\n{}", last.join("\n")) };
-                self.notice(format!("{}{detail}", tr("ui.agent_chat_exited")), true);
+                self.notice(format!("{}{detail}", tr!("ui.agent_chat_exited")), true);
                 self.stop_backend(false);
                 return Some(Outcome::TurnEnd);
             }
@@ -1362,17 +1413,17 @@ pub(crate) fn assistant_mark(app: &SolveApp) -> AssistantMark {
 
 pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
     let state = match mark {
-        AssistantMark::Quiet => tr("ui.agent_chat_state_off").to_string(),
-        AssistantMark::Ready => tr("ui.agent_chat_state_ready").to_string(),
-        AssistantMark::Busy => tr("ui.agent_chat_state_busy").to_string(),
-        AssistantMark::NeedsAuth => tr("ui.agent_chat_state_auth").to_string(),
-        AssistantMark::Stopped => tr("ui.agent_chat_state_exited").to_string(),
-        AssistantMark::Waiting(count) => trf("ui.assistant_waiting", &[("count", &count.to_string())]),
-        AssistantMark::NoDesign => tr("ui.agent_chat_state_no_design").to_string(),
+        AssistantMark::Quiet => tr!("ui.agent_chat_state_off").to_string(),
+        AssistantMark::Ready => tr!("ui.agent_chat_state_ready").to_string(),
+        AssistantMark::Busy => tr!("ui.agent_chat_state_busy").to_string(),
+        AssistantMark::NeedsAuth => tr!("ui.agent_chat_state_auth").to_string(),
+        AssistantMark::Stopped => tr!("ui.agent_chat_state_exited").to_string(),
+        AssistantMark::Waiting(count) => tr!("ui.assistant_waiting", count = &count.to_string()),
+        AssistantMark::NoDesign => tr!("ui.agent_chat_state_no_design").to_string(),
     };
     let name = match crate::keymap::display_for(app, "ui.assistant") {
-        Some(key) => format!("{} ({key})", tr("ui.assistant")),
-        None => tr("ui.assistant").to_string(),
+        Some(key) => format!("{} ({key})", tr!("ui.assistant")),
+        None => tr!("ui.assistant").to_string(),
     };
     match mark {
         AssistantMark::NoDesign => format!("{name} — {state}\n{}", app.agent_chat.no_design_hint()),
@@ -1409,8 +1460,26 @@ fn working_dir() -> std::path::PathBuf {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     disconnect(app);
-    let Some(entry) = agents::current(app) else {
-        let chat = &mut app.agent_chat;
+    let entry = agents::current(app);
+    let mut starter = app.agent_chat.control_starter.take();
+    connect_on(&mut app.agent_chat, &mut app.preferences, &app.services, entry, starter.as_mut(), ctx);
+    app.agent_chat.control_starter = starter;
+}
+
+/// [`connect`] for the conversation `chat` of any tab, shown or not (the Assistant bridge starts
+/// the agent of a tab behind the shown one): the agent `entry` the caller picked for it, and the
+/// window's endpoint starter, which a hidden tab's conversation does not hold itself. The caller
+/// has disconnected the conversation first.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn connect_on(
+    chat: &mut AgentChat,
+    preferences: &mut crate::prefs::Prefs,
+    services: &crate::Services,
+    entry: Option<agents::Entry>,
+    starter: Option<&mut ControlStarter>,
+    ctx: &egui::Context,
+) {
+    let Some(entry) = entry else {
         chat.notice(panel::no_agents_message(), true);
         chat.state = Some(State::Failed);
         // The picker lists what to install (and, in the Flatpak, the permissions to grant).
@@ -1419,11 +1488,11 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     };
     // An API agent's key comes from the keychain for this connection only.
     let key = if entry.kind.is_api() && entry.key {
-        match app.services.secrets.as_ref().map(|s| s.get(&entry.id)) {
+        match services.secrets.as_ref().map(|s| s.get(&entry.id)) {
             Some(Ok(k)) => k,
             Some(Err(e)) => {
-                app.agent_chat.notice(trf("ui.ai_keychain_error", &[("error", &e)]), true);
-                app.agent_chat.state = Some(State::Failed);
+                chat.notice(tr!("ui.ai_keychain_error", error = &e), true);
+                chat.state = Some(State::Failed);
                 return;
             }
             None => None,
@@ -1431,10 +1500,10 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     } else {
         None
     };
-    let http = app.services.agent_http.clone();
-    let chat = &mut app.agent_chat;
+    let http = services.agent_http.clone();
+    let http_stream = services.agent_http_stream.clone();
     if chat.tools_port.is_none()
-        && let Some(start) = chat.control_starter.as_mut()
+        && let Some(start) = starter
     {
         let (tx, rx) = std::sync::mpsc::channel();
         if let Some(port) = start(tx.clone()) {
@@ -1445,16 +1514,16 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let cli = find_cli();
     if chat.tools_port.is_none() {
-        chat.notice(tr("ui.agent_chat_no_control"), true);
+        chat.notice(tr!("ui.agent_chat_no_control"), true);
     } else if cli.is_none() {
-        chat.notice(tr("ui.agent_chat_no_cli"), true);
+        chat.notice(tr!("ui.agent_chat_no_cli"), true);
     }
     // Found, but it failed when asked its version (#9034): say why and how to reinstall it before
     // the system's own message arrives. It is still started, in case it only lacks `--version`.
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
-    let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+    let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|(cli, port)| acp::McpBridge { cli, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
@@ -1465,7 +1534,7 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     chat.plans = Some(plans);
     let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: Box::new(move || wake.request_repaint()) };
     let started: Result<Box<dyn ChatBackend>, String> = match entry.kind {
-        agents::Kind::Acp if entry.argv.is_empty() => Err(tr("ui.agent_chat_none_found").to_string()),
+        agents::Kind::Acp if entry.argv.is_empty() => Err(tr!("ui.agent_chat_none_found").to_string()),
         agents::Kind::Acp => acp_client::AcpBackend::start(&entry.argv, start).map(|b| Box::new(b) as Box<dyn ChatBackend>),
         kind @ (agents::Kind::Api | agents::Kind::Anthropic) => match http {
             Some(http) => {
@@ -1479,6 +1548,7 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
                         key,
                         allow_insecure_http: entry.allow_insecure_http,
                         http,
+                        http_stream,
                         request_timeout_s: entry.request_timeout_s,
                         reasoning_effort: entry.reasoning_effort.clone(),
                         openai_responses: entry.openai_responses,
@@ -1487,17 +1557,17 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
                 )
                 .map(|b| Box::new(b) as Box<dyn ChatBackend>)
             }
-            None => Err(tr("ui.ai_no_http").to_string()),
+            None => Err(tr!("ui.ai_no_http").to_string()),
         },
     };
     match started {
         Ok(mut b) => {
-            b.set_instructions(&app.preferences.agent_instructions);
+            b.set_instructions(&preferences.agent_instructions);
             let tier = chat.service_tier(&entry);
             if tier != agents::ServiceTier::Default {
                 b.set_service_tier(tier);
             }
-            app.preferences.agent_last = entry.id.clone();
+            preferences.agent_last = entry.id.clone();
             chat.backend = Some(b);
             chat.argv = entry.argv.clone();
             chat.running_id = entry.id.clone();
@@ -1508,6 +1578,7 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
             chat.models_note = None;
             chat.model_revert = None;
             chat.running_endpoint = if entry.kind.is_api() { entry.base_url.clone() } else { String::new() };
+            chat.running_kind = Some(entry.kind);
             // An endpoint's models from the last time, until the new list arrives.
             if let Some(list) = chat.models_cache.get(&chat.running_endpoint) {
                 chat.models = list.clone();
@@ -1517,9 +1588,10 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
             chat.auth.clear();
             chat.auth_status = None;
             chat.agent.clear();
+            chat.usage = None;
         }
         Err(e) => {
-            chat.notice(trf("ui.agent_chat_failed_start", &[("error", &e)]), true);
+            chat.notice(tr!("ui.agent_chat_failed_start", error = &e), true);
             chat.state = Some(State::Failed);
         }
     }
@@ -1557,7 +1629,7 @@ fn connect_at_start(app: &mut SolveApp, ctx: &egui::Context) {
     let last = app.preferences.agent_last.clone();
     if !last.is_empty() {
         if !agents::entries(app).iter().any(|e| e.id == last) {
-            app.agent_chat.notice(trf("ui.agent_chat_last_missing", &[("agent", &last)]), true);
+            app.agent_chat.notice(tr!("ui.agent_chat_last_missing", agent = &last), true);
             app.agent_chat.state = Some(State::Failed);
             return;
         }
@@ -1877,7 +1949,7 @@ fn turn_diff_summary(before: &solidcraft_engine::doc::Document, after: &solidcra
         let kept = MAX_CHANGES_SUMMARY.saturating_sub(1);
         let more = lines.len() - kept;
         lines.truncate(kept);
-        lines.push(trf("ui.agent_chat_ctx_more", &[("n", &more.to_string())]));
+        lines.push(tr!("ui.agent_chat_ctx_more", n = &more.to_string()));
     }
     lines
 }
@@ -2117,7 +2189,7 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
         if app.agent_chat.input.trim().is_empty() {
             app.agent_chat.input = text;
         }
-        app.agent_chat.notice(tr("ui.agent_chat_files_loading"), false);
+        app.agent_chat.notice(tr!("ui.agent_chat_files_loading"), false);
         return;
     }
     let text: String = text.chars().take(MAX_PROMPT).collect();
@@ -2132,7 +2204,7 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
             app.agent_chat.input = text;
         }
         // The files stay on the chips for when there is room.
-        app.agent_chat.notice(tr("ui.agent_chat_queue_full"), false);
+        app.agent_chat.notice(tr!("ui.agent_chat_queue_full"), false);
         return;
     }
     let image = app.agent_chat.attach_view && app.agent_chat.images;
@@ -2231,7 +2303,7 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     let (files, left) = within_caps(files, max);
     if !left.is_empty() {
         let max = if files.len() >= max { max } else { attach::MAX_FILES }.to_string();
-        chat.notice(trf("ui.agent_chat_files_left_out", &[("max", &max), ("files", &left.join(", "))]), true);
+        chat.notice(tr!("ui.agent_chat_files_left_out", max = &max, files = &left.join(", ")), true);
     }
     let text = texts.join("\n\n");
     let text: String = text.chars().take(MAX_PROMPT).collect();
@@ -2303,10 +2375,12 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.export_tools = None;
     }
     chat.items.clear();
+    chat.evicted_items = 0;
     chat.model_changes_shown = None;
     chat.all_selected = false;
     chat.times.clear();
     chat.turn_warning = None;
+    chat.usage = None;
     chat.gallery = None;
     chat.chips_version += 1;
     chat.pending.clear();
@@ -2450,6 +2524,7 @@ fn start_turn_with_on(
         changes: 0,
         requests: 0,
         limit_told: false,
+        refusals: HashMap::new(),
         label,
         tools_available: chat.tools_available.unwrap_or(chat.tools_port.is_some()),
         tool_called: false,
@@ -2478,12 +2553,12 @@ pub fn attach_path(app: &mut SolveApp, path: &str) -> std::result::Result<String
         return attach_by_path(app, path);
     }
     if app.agent_chat.files() >= attach::MAX_FILES {
-        return Err(trf("ui.agent_chat_files_max", &[("max", &attach::MAX_FILES.to_string())]));
+        return Err(tr!("ui.agent_chat_files_max", max = &attach::MAX_FILES.to_string()));
     }
     let p = std::path::Path::new(path);
     let file = if attach::kind(p) == attach::Kind::Cad {
         if !p.is_file() {
-            return Err(trf("ui.agent_chat_file_not_a_file", &[("name", path)]));
+            return Err(tr!("ui.agent_chat_file_not_a_file", name = path));
         }
         // Imported now, as a dropped file is; it joins the message once the import is in, so the
         // agent is told it was added only when it was. A full queue is refused at once.
@@ -2491,7 +2566,7 @@ pub fn attach_path(app: &mut SolveApp, path: &str) -> std::result::Result<String
         let (tx, rx) = std::sync::mpsc::channel();
         let mut request = crate::file_load::Request::new(path, crate::file_load::Kind::Insert);
         request.reply = Some(tx);
-        crate::file_load::begin_request(app, request).map_err(|e| trf("ui.agent_chat_import_failed", &[("name", &name), ("error", &e)]))?;
+        crate::file_load::begin_request(app, request).map_err(|e| tr!("ui.agent_chat_import_failed", name = &name, error = &e))?;
         return Ok(app.agent_chat.importing(name, rx));
     } else {
         // A picture is decoded and a PDF read off the window thread: a large one takes long enough
@@ -2500,7 +2575,7 @@ pub fn attach_path(app: &mut SolveApp, path: &str) -> std::result::Result<String
         if matches!(attach::kind(p), attach::Kind::Picture | attach::Kind::Pdf) {
             // A missing file is said at once; reading and decoding wait for the worker.
             if !p.is_file() {
-                return Err(trf("ui.agent_chat_file_not_a_file", &[("name", &attach::name_of(p))]));
+                return Err(tr!("ui.agent_chat_file_not_a_file", name = &attach::name_of(p)));
             }
             let path = p.to_path_buf();
             return app.agent_chat.load(attach::name_of(p), move || attach::read(&path));
@@ -2520,7 +2595,7 @@ fn takes_paths(app: &SolveApp) -> bool {
 /// where it is and reads it, whole and at full size, with its own tools.
 fn attach_by_path(app: &mut SolveApp, path: &str) -> std::result::Result<String, String> {
     if app.agent_chat.files() >= attach::MAX_ON_MESSAGE {
-        return Err(trf("ui.agent_chat_files_max", &[("max", &attach::MAX_ON_MESSAGE.to_string())]));
+        return Err(tr!("ui.agent_chat_files_max", max = &attach::MAX_ON_MESSAGE.to_string()));
     }
     let p = std::path::Path::new(path);
     let file = if p.is_dir() { attach::folder(p)? } else { attach::reference(p)? };
@@ -2532,10 +2607,10 @@ fn attach_by_path(app: &mut SolveApp, path: &str) -> std::result::Result<String,
 pub fn attach_rgba(app: &mut SolveApp, width: usize, height: usize, rgba: &[u8]) -> std::result::Result<String, String> {
     let max = if takes_paths(app) { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
     if app.agent_chat.files() >= max {
-        return Err(trf("ui.agent_chat_files_max", &[("max", &max.to_string())]));
+        return Err(tr!("ui.agent_chat_files_max", max = &max.to_string()));
     }
     if app.agent_chat.files_sent() >= attach::MAX_FILES {
-        return Err(trf("ui.agent_chat_paste_past_max", &[("max", &attach::MAX_FILES.to_string())]));
+        return Err(tr!("ui.agent_chat_paste_past_max", max = &attach::MAX_FILES.to_string()));
     }
     let n = app.agent_chat.pasted + 1;
     let name = format!("pasted picture {n}.png");
@@ -2557,7 +2632,7 @@ pub fn attach_rgba(app: &mut SolveApp, width: usize, height: usize, rgba: &[u8])
 /// Attach the picture on the clipboard, if it holds one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> {
-    let image = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|_| tr("ui.agent_chat_no_picture").to_string())?;
+    let image = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|_| tr!("ui.agent_chat_no_picture").to_string())?;
     attach_rgba(app, image.width, image.height, &image.bytes)
 }
 
@@ -2617,7 +2692,7 @@ fn interrupt_on(chat: &mut AgentChat) {
     }
     for i in &mut chat.items {
         if let Item::Permission { answer: a @ None, .. } = i {
-            *a = Some(tr("ui.agent_chat_cancel").to_string());
+            *a = Some(tr!("ui.agent_chat_cancel").to_string());
         }
     }
 }
@@ -2704,7 +2779,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, reject.map(|o| o.id.as_str()));
         }
-        chat.push(Item::Notice { text: trf("ui.ai_declined_read", &[("title", &title)]), error: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_read", title = &title), error: false });
         return;
     }
     if !plan_file && (named(acp::CLAUDE_PLAN_TOOLS) || (writes.is_some() && claude)) {
@@ -2712,7 +2787,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, decline.as_deref());
         }
-        chat.push(Item::Notice { text: trf("ui.ai_declined_write", &[("title", &title)]), error: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false });
         return;
     }
     let locked = policy.locks("ai_permissions");
@@ -2744,7 +2819,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
             if let Some(b) = chat.backend.as_mut() {
                 b.answer_permission(key, Some(&option));
             }
-            chat.push(Item::Notice { text: trf("ui.ai_auto_allowed", &[("title", &title), ("why", tr(why))]), error: false });
+            chat.push(Item::Notice { text: tr!("ui.ai_auto_allowed", title = &title, why = solidcraft_ui_text::tr_by_id(why)), error: false });
         }
         _ => chat.push(Item::Permission { key, title, options, answer: None, plan }),
     }
@@ -2873,7 +2948,7 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
         && turn.start.is(&session.doc)
         && (!turn.replied || turn.edit_requested)
     {
-        let warning = tr("ui.agent_chat_no_tool_call").to_string();
+        let warning = tr!("ui.agent_chat_no_tool_call").to_string();
         chat.turn_warning = Some(warning.clone());
         chat.notice(warning, false);
     }
@@ -2946,7 +3021,7 @@ fn merge_turn(undo: &mut Vec<solidcraft_engine::Snapshot>, turn: &Turn) -> usize
     let (Some(start_doc), Some(start)) = (turn.start.get::<solidcraft_engine::doc::Document>(), turn.start_undo.get::<UndoMark>()) else {
         return 0;
     };
-    merge_undo(undo, &start_doc, &start, &trf("ui.agent_chat_undo_label", &[("message", &turn.label)]))
+    merge_undo(undo, &start_doc, &start, &tr!("ui.agent_chat_undo_label", message = &turn.label))
 }
 
 /// Merge the undo steps made since `start_doc` (with the history at `start`) into one, labelled
@@ -3075,6 +3150,9 @@ fn pump_tools_for(
             continue;
         };
         req.chat_turn = Some(Arc::clone(&turn.active));
+        // An agent program has the machine already; an endpoint's model, or an agent not known,
+        // reaches files only through the app (`ControlRequest::app_only`).
+        req.app_only = chat.running_kind != Some(agents::Kind::Acp);
         turn.requests += 1;
         // Requests without folders of their own stay inside the chat's working folder; folders
         // configured in Assistant preferences (`agent_allowed_paths`, #20326) apply as well.
@@ -3097,13 +3175,17 @@ fn pump_tools_for(
         let mode = policy_mode.unwrap_or_else(|| agents::mode_for(preferences, &chat.running_id));
         let tool = gate::tool_key(&req.method, &req.params);
         let always = policy_mode.is_none() && agents::always_allowed(preferences, &chat.running_id, &tool);
-        // Plugin runs, named tools and importers ask in every mode, alone or as a batch step.
+        // For an endpoint's model, plugin runs, named tools and importers ask in every mode, alone
+        // or as a batch step.
         let plugin_run = gate::runs_plugin(&req.method, &req.params) || crate::plugins::runs_plugin_code(session, &req.method, &req.params);
-        let judged = gate::request(&req.method, &req.params, undo_left);
+        // An ACP agent has the machine already: it is asked nothing about files, plugin runs or
+        // uploads. An endpoint's model, or an agent not known, is (`gate::Reach`).
+        let reach = if chat.running_kind == Some(agents::Kind::Acp) { gate::Reach::OwnFiles } else { gate::Reach::AppOnly };
+        let judged = gate::request_as(&req.method, &req.params, undo_left, reach);
         // A question the gate asks is covered only by answers for each command that asks it (a
         // batch's file steps by their own ids), never by an answer for some other batch.
         let (tool, always) = if matches!(judged, gate::Verdict::Ask(_)) {
-            let keys = gate::asking_keys(&req.method, &req.params, undo_left);
+            let keys = gate::asking_keys_as(&req.method, &req.params, undo_left, reach);
             let always = policy_mode.is_none() && keys.iter().all(|k| agents::always_allowed(preferences, &chat.running_id, k));
             (keys.join("\n"), always)
         } else {
@@ -3124,7 +3206,7 @@ fn pump_tools_for(
                         turn.limit_told = true;
                         refuse(req, format!("the limit of {limit} changes for one message is reached: tell the user what is left to do"));
                         if first {
-                            chat.notice(trf("ui.agent_chat_limit", &[("limit", &limit.to_string())]), false);
+                            chat.notice(tr!("ui.agent_chat_limit", limit = &limit.to_string()), false);
                         }
                         continue;
                     }
@@ -3139,7 +3221,7 @@ fn pump_tools_for(
                 chat.held.push(Held { id, req, since: crate::now_ms() });
             }
             gate::Verdict::Refuse(e) => {
-                chat.notice(trf("ui.agent_chat_refused", &[("reason", &e)]), false);
+                chat.gate_refused(&e);
                 refuse(req, e);
             }
             // A mistyped id: the agent hears what the engine would have said, and nothing runs.
@@ -3171,16 +3253,16 @@ fn take_loaded_on(chat: &mut AgentChat, ctx: &egui::Context) {
             Reading::File(rx) => match rx.try_recv() {
                 Ok(read) => Some(read),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(trf("ui.agent_chat_file_error", &[("name", &name), ("error", "stopped")]))),
+                Err(TryRecvError::Disconnected) => Some(Err(tr!("ui.agent_chat_file_error", name = &name, error = "stopped"))),
             },
             Reading::Import(rx) => match rx.try_recv() {
                 Ok(answer) if answer["ok"].as_bool() == Some(true) => Some(Ok(attach::Attachment::imported(name))),
                 Ok(answer) => {
                     let why = answer["error"].as_str().unwrap_or_default().to_string();
-                    Some(Err(trf("ui.agent_chat_import_failed", &[("name", &name), ("error", &why)])))
+                    Some(Err(tr!("ui.agent_chat_import_failed", name = &name, error = &why)))
                 }
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(trf("ui.agent_chat_import_failed", &[("name", &name), ("error", "stopped")]))),
+                Err(TryRecvError::Disconnected) => Some(Err(tr!("ui.agent_chat_import_failed", name = &name, error = "stopped"))),
             },
         };
         match done {
@@ -3239,7 +3321,7 @@ fn poll_background_events(
             }
             Some(Outcome::Unasked { tool }) => {
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                chat.push(Item::Notice { text: trf(key, &[("tool", &tool)]), error: true });
+                chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
                 if chat.turn.is_some() {
                     cancel_on(chat);
                 }
@@ -3322,7 +3404,7 @@ fn after_turn_background(
     let (files, left) = within_caps(files, max);
     if !left.is_empty() {
         let max = if files.len() >= max { max } else { attach::MAX_FILES }.to_string();
-        chat.notice(trf("ui.agent_chat_files_left_out", &[("max", &max), ("files", &left.join(", "))]), true);
+        chat.notice(tr!("ui.agent_chat_files_left_out", max = &max, files = &left.join(", ")), true);
     }
     let text: String = texts.join("\n\n").chars().take(MAX_PROMPT).collect();
     let pictures = files
@@ -3395,6 +3477,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             disconnect(app);
             app.agent_chat.open = false;
         }
+        bridge::poll_waits(app, ctx);
         return;
     }
     take_loaded(app, ctx);
@@ -3424,7 +3507,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
                 // Claude Code's reads and writes must ask (its session's ask rule) so that the chat
                 // can check each one; one that didn't means its adapter no longer honours the rule.
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                app.agent_chat.push(Item::Notice { text: trf(key, &[("tool", &tool)]), error: true });
+                app.agent_chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
                 if app.agent_chat.turn.is_some() {
                     cancel(app);
                 }
@@ -3476,6 +3559,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.agent_chat.held.is_empty() || app.agent_chat.state() == State::Busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
+    bridge::poll_waits(app, ctx);
 }
 
 /// Look for installed agents in the background (cached; Refresh looks again).
@@ -3522,7 +3606,7 @@ pub fn custom_models_accepted(app: &SolveApp) -> bool {
 /// The model pickers' search hint: one that takes a typed model id says so (#14369), since
 /// the list holds only the models the agent reported.
 pub(crate) fn model_search_hint(custom: bool) -> &'static str {
-    tr(if custom { "ui.agent_chat_model_search_or_id" } else { "ui.agent_chat_model_search" })
+    tr_by_id(if custom { "ui.agent_chat_model_search_or_id" } else { "ui.agent_chat_model_search" })
 }
 
 /// A typed model (the pickers' custom row). A listed id goes the usual way, others by the agent's
@@ -3665,7 +3749,7 @@ pub fn model_rows(models: &[acp::ModelInfo]) -> Vec<(String, Option<String>, Str
 
 /// The provider a model is listed under: its own, or "Other" when the agent names none.
 fn provider_of(m: &acp::ModelInfo) -> String {
-    model_provider(m).map_or_else(|| tr("ui.agent_chat_provider_other").to_string(), |(p, _)| p)
+    model_provider(m).map_or_else(|| tr!("ui.agent_chat_provider_other").to_string(), |(p, _)| p)
 }
 
 /// The providers of the agent's models in the order the agent lists them, each with how many
@@ -4095,6 +4179,16 @@ pub fn status(app: &SolveApp) -> Value {
         // The same items as one list, as `picked` gave them before the pills (for scripts that read it).
         let picked: Vec<Value> = c.pills.iter().flat_map(|p| &p.context.items).map(|i| json!({"label": i.label, "detail": i.detail})).collect();
         state.insert("picked".into(), Value::Array(picked));
+        state.insert(
+            "usage".into(),
+            c.usage.map_or(Value::Null, |u| {
+                json!({
+                    "inputTokens": u.input_tokens,
+                    "outputTokens": u.output_tokens,
+                    "contextWindow": u.context_window,
+                })
+            }),
+        );
     }
     state
 }
