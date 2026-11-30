@@ -20,12 +20,11 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_kernel::affine::distance_along;
 
 use super::{Head, HoleWall, Shape, shape, unified};
 use crate::params::{bad, bool_, num};
-use crate::{Result, Session};
+use crate::{Result, Session, Vec3};
 
 /// The largest gap between the layers of one stack the kernel joins (mm): `inspect.hole_stacks`'s.
 const TOUCHING: f64 = 0.05;
@@ -171,7 +170,8 @@ impl Scene {
                 records.push(b.body.record());
             }
         }
-        let o = solidcore_record::hole_stacks::Options { touching: TOUCHING, axis_tolerance: AXIS_TOLERANCE, slots: true, diameters: Vec::new() };
+        let o =
+            solidcraft_kernel::api::hole_stacks::Options { touching: TOUCHING, axis_tolerance: AXIS_TOLERANCE, slots: true, diameters: Vec::new() };
         let out = solidcraft_kernel::hole_stacks(&records, &o).map_err(|e| bad(cmd, e.to_string()))?;
         let mut runs = Vec::new();
         for stack in &out.stacks {

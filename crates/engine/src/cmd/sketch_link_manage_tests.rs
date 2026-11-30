@@ -2,9 +2,9 @@
 //! status, removing members and whole links, hiding, freezing, pending moves, repair and linked
 //! design files.
 
+use super::Vec2;
 use crate::Session;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{CurveKind, LinkGeom, Sketch};
 
@@ -1053,7 +1053,7 @@ fn named_link_and_live_edges(
     let names = ["F1:left|F1:top", "F1:right|F1:top", "F1:hole|F1:top"].map(String::from).to_vec();
     let geom = vec![line(0.0), line(30.0), LinkGeom::Circle(centre, stored_radius)];
     let mut sk = Sketch::new();
-    let source = solidcraft_sketch::LinkSource::Face { body: "Plate".into(), at: solidcore_record::Vec3::ZERO };
+    let source = solidcraft_sketch::LinkSource::Face { body: "Plate".into(), at: crate::Vec3::ZERO };
     let link = sk.add_link(solidcraft_sketch::LinkKind::Project, source, &geom).unwrap();
     sk.set_link_curve_edges(&link, &geom, &names);
     assert_eq!(sk.link(&link).unwrap().curve_edges, names, "premise: the link knows its edges' names");

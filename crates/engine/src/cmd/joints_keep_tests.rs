@@ -2,11 +2,10 @@
 //! `keep_joints`, `joint.edit`'s `translate_world` and the `offset_axis_world` of `joint.list`.
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::apply_point;
 use solidcraft_doc::joints;
 
-use crate::Session;
+use crate::{Session, Vec3};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
