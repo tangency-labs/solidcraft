@@ -174,7 +174,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if action == ui_kit::Action::Ok && m.trace {
         if !m.picked_both {
-            app.set_status(tr!("browser.trace_click"), false);
+            app.set_status(hint_text(&m), false);
             app.tree.canvas_panel = Some(m);
             return;
         }
@@ -206,8 +206,15 @@ const MAX_TRACE_POINTS: usize = 64;
 
 /// The card's hint as shown: the message of `hint`, with the number of shapes picked in Trace Region.
 pub(crate) fn hint_text(panel: &crate::browser::CanvasPanel) -> String {
-    if panel.trace && panel.picked_both {
-        return solidcraft_ui_text::format(hint(panel), &[("count", &panel.points.len().to_string())]);
+    hint_text_for_platform(panel, cfg!(target_os = "macos"))
+}
+
+fn hint_text_for_platform(panel: &crate::browser::CanvasPanel, mac: bool) -> String {
+    if panel.trace {
+        let modifier = ui_kit::chord_label_for_platform("Ctrl", mac);
+        let count = panel.points.len().to_string();
+        let args = [("modifier", modifier.as_str()), ("count", count.as_str())];
+        return solidcraft_ui_text::format(hint(panel), &args);
     }
     solidcraft_ui_text::tr_by_id(hint(panel)).to_string()
 }
@@ -429,11 +436,15 @@ mod tests {
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, id);
         assert!(panel.trace && !panel.picks_points() && panel.tolerance == 20.0, "{panel:?}");
         assert_eq!(super::hint(&panel), "browser.trace_click");
+        assert!(super::hint_text_for_platform(&panel, true).contains("Cmd+click"));
+        assert!(super::hint_text_for_platform(&panel, false).contains("Ctrl+click"));
         panel.picked_both = true;
         assert_eq!(super::hint(&panel), "browser.trace_picked");
         // Several regions picked (Ctrl+click): the hint counts them, Trace sends them all.
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         assert!(super::hint_text(&panel).contains("2"), "{}", super::hint_text(&panel));
+        assert!(super::hint_text_for_platform(&panel, true).contains("Cmd+click"));
+        assert!(super::hint_text_for_platform(&panel, false).contains("Ctrl+click"));
     }
 
     /// Trace Region: a click picks one region, Ctrl+click adds another, a plain click starts over (#20798).
