@@ -7964,8 +7964,8 @@ fn a_member_is_coped_to_a_body_and_reads_as_changed() {
 
 #[test]
 fn a_member_coped_to_a_channel_with_a_weld_gap_stands_off_every_face_it_meets() {
-    // A channel rail with root rounds across the bar's way (Auto corners: a body, not a member Trim/Extend
-    // rebuilds). Coped to it with a 2 mm gap, the bar stands 2 clear of every face of the channel it meets, its
+    // A channel rail with root rounds across the bar's way (given as a body: coped to, not butted against;
+    // Auto corners). Coped to it with a 2 mm gap, the bar stands 2 clear of every face of the channel it meets, its
     // flanges' faces and their corners included: grown by 1.9 it misses the channel, by 2.1 it meets it.
     let mut s = Session::default();
     let (m, _, _) = bar_along_x(&mut s);
