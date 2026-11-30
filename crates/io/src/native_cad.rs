@@ -1511,7 +1511,7 @@ mod convert {
             global.extend_from_slice(&line);
             global.push(b'\n');
         }
-        solidcraft_kernel::iges_native_system(&crate::step_text(&global))
+        solidcraft_kernel::iges_native_system_bytes(&global, &crate::iges_decoder(&global))
     }
 
     /// Bytes written as two hexadecimal digits each (cadmpeg's native byte payloads).
