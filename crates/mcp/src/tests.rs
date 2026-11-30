@@ -1763,7 +1763,9 @@ fn a_batch_with_a_command_this_server_does_not_know_names_nothing_failing() {
                     self.switched = true;
                     Ok(json!({}))
                 }
-                ("document.inspect", _) if self.switched => Ok(json!({"timeline": [{"id": 1, "name": "Pad", "type": "ExtrudeFeature", "error": "no profile"}]})),
+                ("document.inspect", _) if self.switched => {
+                    Ok(json!({"timeline": [{"id": 1, "name": "Pad", "type": "ExtrudeFeature", "error": "no profile"}]}))
+                }
                 ("document.inspect", _) => Ok(json!({"timeline": [{"id": 1, "name": "Box", "type": "BoxFeature"}]})),
                 (other, _) => Err(format!("unknown method `{other}`")),
             }
@@ -4195,7 +4197,7 @@ fn bridged_rollback_batch_checks_command_ids_before_sequential_execution() {
 
     let (b, body, is_error) = recorded_batch(Err("unknown method `engine.batch`".into()), json!({"commands": steps, "rollback": false}));
     assert!(!is_error, "{body}");
-    assert_eq!(methods(&b), ["engine.batch", "document.inspect", "engine.execute", "engine.execute", "engine.execute", "document.inspect"]);
+    assert_eq!(methods(&b), ["engine.batch", "engine.execute", "engine.execute", "engine.execute"]);
     assert_eq!(body["results"][2]["ran"], "view.future_tab", "{body}");
 }
 

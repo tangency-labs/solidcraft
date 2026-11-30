@@ -2267,10 +2267,10 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
 }
 
 /// Whether `step` opens, starts or switches to another design, so the design after the batch may
-/// not be the one it started on.
+/// not be the one it started on. A command this server does not know may do so in a newer app.
 fn changes_design(step: &Value) -> bool {
     let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or_default();
-    solidcraft_engine::find_command(id).is_some_and(|spec| {
+    solidcraft_engine::find_command(id).is_none_or(|spec| {
         matches!(
             spec.id,
             "doc.open"
