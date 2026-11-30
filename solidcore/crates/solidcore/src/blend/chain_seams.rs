@@ -8,8 +8,10 @@
 //! piece one period off (status 1006), and a closed round's end row misses its start at the Join
 //! ("Corner Edge Computation Failure"). Where the seam of a face beside the chain does not meet
 //! the chain and the chain leaves the face a gap, the seam is turned into the middle of the
-//! widest gap ([`seam_turns_off_chain`], [`turn_seams`]): there it is as far from the chain as a
-//! ruling can be, out of the band the blend covers. [`seams_back`] puts it back after the blend.
+//! widest gap ([`seam_turns_off_chain`], [`turn_seams`]): there it is as far from the chain's
+//! edges as a ruling can be, out of the band the blend covers (the face's other loops are not
+//! counted: the seam may cross them, as it may anywhere). [`seams_back`] puts it back after the
+//! blend.
 //!
 //! Cylinders only. On a true cone or a sphere the turn builds an invalid blend where the
 //! untouched twin builds a valid one (solidcore#3459): [`turn_seam`] makes the face's UV trim

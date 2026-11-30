@@ -146,14 +146,14 @@ fn pin_seam_back(b: &Body, seam: f64) -> bool {
             .all(|a| ((a - seam).rem_euclid(360.0) + 1e-6).rem_euclid(360.0) < 2e-6)
 }
 
-/// The twin's body takes no seam turn: its seam is already in the gap's middle, so it is the
-/// blend as main builds it, not one through the turn under test.
-fn takes_no_turn(b: &Body, at: [f64; 3]) {
+/// How many seam turns the blend of the edge of `b` through `at` takes ([`seam_turns_off_chain`]):
+/// none for a twin, whose seam is already in the gap's middle (its blend is main's, not one
+/// through the turn under test), one for a body whose seam is in the band.
+fn turns(b: &Body, at: [f64; 3]) -> usize {
     let i = edge_near(b, at);
     let (k, mut brep) = kernel_copy(b);
     let e = brep.edge_list()[i];
-    let turns = seam_turns_off_chain(&k, &mut brep, &[e]).unwrap();
-    assert!(turns.is_empty(), "the twin takes a seam turn");
+    seam_turns_off_chain(&k, &mut brep, &[e]).unwrap().len()
 }
 
 /// The blend on the stand-in with the pin's seam at `seam` equals the one with the seam in the
@@ -166,10 +166,11 @@ fn equals_twin(dx: f64, kind: Blend, size: f64, seam: f64) {
     // the opening's +Y point, on the pin r 3 about (20, y, 5)
     let at = [20.0 + dx, -9.0, 5.0 + (9.0 - dx * dx).sqrt()];
     let twin_body = cross_hole(pin(), twin, dx);
-    takes_no_turn(&twin_body, at);
+    assert_eq!(turns(&twin_body, at), 0, "the twin takes a seam turn");
     let reference = blended(&twin_body, kind, size, at)
         .unwrap_or_else(|e| panic!("the twin (seam at {twin}) builds: {e}"));
     let body = cross_hole(pin(), seam, dx);
+    assert_eq!(turns(&body, at), 1, "the seam at {seam} is turned");
     let got = blended(&body, kind, size, at).unwrap_or_else(|e| panic!("seam at {seam}: {e}"));
     assert!(
         pin_seam_back(&body, seam),
@@ -218,12 +219,16 @@ fn chamfer_0_3_beside_the_pins_seam_equals_its_twin() {
 fn sweep(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], twin: f64) {
     all_fixes();
     let twin_body = build(twin);
-    takes_no_turn(&twin_body, at);
+    assert_eq!(turns(&twin_body, at), 0, "the twin takes a seam turn");
     let reference = blended(&twin_body, Blend::Round, size, at)
         .unwrap_or_else(|e| panic!("the twin (seam at {twin}) builds: {e}"));
     let mut failed = Vec::new();
     for &seam in seams {
         let body = build(seam);
+        if turns(&body, at) != 1 {
+            failed.push(format!("{seam}: no seam turn"));
+            continue;
+        }
         match blended(&body, Blend::Round, size, at) {
             Ok(_) if !pin_seam_back(&body, seam) => {
                 failed.push(format!("{seam}: the seam is at {:?}", pin_seams(&body)))

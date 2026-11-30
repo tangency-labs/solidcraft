@@ -1113,7 +1113,9 @@ struct Made {
 /// the pass is stitched they are put back ([`seams_back`]). The turn and the pass run under
 /// [`Brep::with_rollback`]: a pass with a turn that is refused or fails leaves `b` as it was
 /// given (the topology, geometry and identities; a cache the seam tests filled may stay), and
-/// its refusal names entities by their places in that body. `stopped` keeps what the turned
+/// its refusal names entities by their places in that body: an entity only the turn made (a
+/// piece of an edge the turned seam split) is named by none, as any entity the body does not
+/// hold. `stopped` keeps what the turned
 /// pass noted: the chain's edges and vertices, which the turn keeps. Cones and spheres are not
 /// turned: see `chain_seams`.
 fn pass(
