@@ -1604,7 +1604,7 @@ fn behind(c: vec4<f32>) -> bool {
 }
 
 /// The record moved by the cloud's motion: its corners and its neighbours' points.
-fn placed(r: CIn) -> CIn {
+fn cloud_moved(r: CIn) -> CIn {
     var i = r;
     i.a = (cloud.motion * vec4<f32>(r.a, 1.0)).xyz;
     i.b = (cloud.motion * vec4<f32>(r.b, 1.0)).xyz;
@@ -1616,7 +1616,7 @@ fn placed(r: CIn) -> CIn {
 
 @vertex
 fn vs_cloud_dot(@builtin(vertex_index) vi: u32, r: CIn) -> COut {
-    let i = placed(r);
+    let i = cloud_moved(r);
     var xs = array<f32, 6>(-1.0, 1.0, 1.0, -1.0, 1.0, -1.0);
     var ys = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
     let at = vec2<f32>(xs[vi], ys[vi]);
@@ -1694,7 +1694,7 @@ fn in_front(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
 
 @vertex
 fn vs_cloud_segment(@builtin(vertex_index) vi: u32, r: CIn) -> COut {
-    let i = placed(r);
+    let i = cloud_moved(r);
     // Corner `vi % 10` of the cross-section at the start (`vi < 10`) or the end; the index
     // buffer joins them into the bead's sides.
     let pa = u.vp * vec4<f32>(i.a, 1.0);
@@ -1750,7 +1750,7 @@ fn vs_cloud_segment(@builtin(vertex_index) vi: u32, r: CIn) -> COut {
 
 @vertex
 fn vs_cloud_triangle(@builtin(vertex_index) vi: u32, r: CIn) -> COut {
-    let i = placed(r);
+    let i = cloud_moved(r);
     // Not `w[vi] = 1.0`: the Windows D3D12 shader compiler cannot write through a dynamic vector index.
     let w = vec3<f32>(f32(vi == 0u), f32(vi == 1u), f32(vi == 2u));
     let wp = i.a * w.x + i.b * w.y + i.c * w.z;
