@@ -796,9 +796,10 @@ pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
 
 /// [`rename_reference`] as a build in which `old` was not a unit read the expression: every
 /// `old` that isn't called is renamed (`2 g` was 2 × the parameter `g`). It renames an older
-/// design's parameter named after what is now a unit.
+/// design's parameter named after what is now a unit. A name with dots (`g.x`, a point's
+/// coordinate) was never the parameter's, so it stays.
 pub fn rename_word(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, |toks, i, _| !is_call(toks, i))
+    rename_where(s, old, new, |toks, i, _| !is_call(toks, i) && !is_member_part(toks, i))
 }
 
 /// `s` with each identifier `old` that `rename` (tokens, its index, `old`) picks replaced by `new`.
@@ -2279,6 +2280,8 @@ mod tests {
         assert_eq!(rename_word("10 mm + mm(1) + mms + sin(mm) + 2mm^2", "mm", "mm_param"), "10 mm_param + mm(1) + mms + sin(mm_param) + 2mm_param^2");
         assert_eq!(rename_word("width*2 + width(1)", "width", "w"), rename_reference("width*2 + width(1)", "width", "w"));
         assert_eq!(rename_word("1 $ mm", "mm", "x"), "1 $ mm", "text that doesn't lex is kept");
+        // A point's coordinate is no parameter's name, a point named `g` included.
+        assert_eq!(rename_word("2 g + g.x + p1.g", "g", "g_param"), "2 g_param + g.x + p1.g");
         assert!(is_literal("20") && is_literal("-1.5 in") && is_literal("3 deg"));
         assert!(!is_literal("d1") && !is_literal("2 * 3") && !is_literal("2 width"));
         assert!(is_bare_number(" -1.5 ") && is_bare_number("+2") && !is_bare_number("20 mm") && !is_bare_number("(2)"));
