@@ -24,12 +24,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_doc::appearance::Look;
 use solidcraft_doc::{IDENTITY, MeshData};
 use solidcraft_geom::prelude::*;
 use solidcraft_ifc::sweep::{Frame, Region, Ring, Sweep};
 use solidcraft_ifc::{Extrusion, IfcModel, Shape, Watch};
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp};
 
 use crate::gltf_in::{MeshPlan, PlanPlace};

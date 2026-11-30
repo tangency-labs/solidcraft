@@ -112,6 +112,7 @@ pub fn proxy_key(doc: &crate::Document, body: &crate::ModelBody, path: &[u64]) -
 mod tests {
     use super::*;
     use solidcraft_ifc::{ElementClass, GlobalId, PValue};
+    use solidcraft_kernel::api::Vec3;
 
     fn data() -> IfcData {
         let mut model = IfcModel::default();
@@ -195,7 +196,7 @@ mod tests {
         let mut doc = crate::Document::new("Before");
         let feature = doc.add_feature(crate::FeatureKind::MeshImport { file: String::new(), meshes: vec![] }, None).unwrap();
         doc.feature_mut(feature).unwrap().body_names = vec!["First".into(), "Second".into()];
-        let shape = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let shape = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
         let mut first = crate::ModelBody::new("First".into(), shape.clone(), feature);
         let second = crate::ModelBody::new("Second".into(), shape, feature);
         let key = proxy_key(&doc, &first, &[4, 5]).unwrap();

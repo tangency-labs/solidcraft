@@ -194,7 +194,7 @@ fn export_with_brep(
 
 /// The body as an IFC advanced B-rep, through the kernel's STEP writer.
 fn native_brep(body: &ModelBody) -> std::result::Result<NativeBrep, String> {
-    use solidcore_record::brep::Surface;
+    use solidcraft_kernel::api::exchange::Surface;
     let text = solidcraft_kernel::step_brep_with_forms(body.body.record(), &body.name, |surface| {
         matches!(surface, Surface::Cone { .. } | Surface::PlacedRevolution { .. })
     })
@@ -203,8 +203,8 @@ fn native_brep(body: &ModelBody) -> std::result::Result<NativeBrep, String> {
 }
 
 fn native_brep_from_step(text: &str) -> std::result::Result<NativeBrep, String> {
-    use solidcore_record::step::p21::{self, Entity, Param};
     use solidcraft_ifc::step::StepEntity;
+    use solidcraft_kernel::services::p21::{self, Entity, Param};
     use std::collections::{BTreeMap, BTreeSet, HashSet};
 
     fn value(param: &Param) -> std::result::Result<solidcraft_ifc::step::StepValue, String> {
@@ -349,9 +349,9 @@ fn look_now(doc: &Document, body: &ModelBody, stored: Option<&Look>, follows: Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
     use solidcraft_ifc::step::{StepFile, StepValue};
     use solidcraft_ifc::{Element, ElementClass, ExportInput, GlobalId};
+    use solidcraft_kernel::api::Vec3;
 
     #[test]
     fn native_step_graph_is_bounded_before_converting_its_entities() {
@@ -541,7 +541,7 @@ mod tests {
 
     #[test]
     fn cone_and_curved_revolution_keep_their_exact_faces() {
-        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
         let triangle = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(0.0, 10.0)]), holes: vec![] };
         let cone =
             solidcraft_kernel::revolve(&Plane::XY, &[triangle], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().remove(0);
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn curved_bodies_come_back_whole_and_where_they_were_from_their_own_export() {
-        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
         // A column, whose rims are edges that are whole circles, away from the origin.
         let column = solidcraft_kernel::cylinder(Vec3::new(-400.0, 250.0, 1200.0), Vec3::new(0.0, 0.0, 1.0), 150.0, 3000.0).unwrap();
         let (a, b, c, d) = (Vec2::new(2.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 10.0), Vec2::new(2.0, 10.0));

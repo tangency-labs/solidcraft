@@ -1,6 +1,6 @@
 # IFC import and export
 
-SolidCraft reads and writes IFC building models (`.ifc`, the ISO 10303-21 text encoding) of the schema versions IFC2X3, IFC4 and IFC4X3. The IFC building model, schema mapping and serialization live in `crates/ifc` (`solidcraft-ifc`), written from the buildingSMART specification and ISO 10303-21. STEP text parsing uses the shared SolidCore record parser, `solidcore_record::step::p21`, through `crates/ifc/src/step.rs`; IFC does not maintain a separate tokenizer or parser. `crates/io/src/ifc_in.rs` turns a file into bodies and `crates/io/src/ifc_out.rs` writes a design back.
+SolidCraft reads and writes IFC building models (`.ifc`, the ISO 10303-21 text encoding) of the schema versions IFC2X3, IFC4 and IFC4X3. The IFC building model, schema mapping and serialization live in `crates/ifc` (`solidcraft-ifc`), written from the buildingSMART specification and ISO 10303-21. STEP text parsing uses the shared SolidCore record parser through `solidcraft_kernel::services::p21` and `crates/ifc/src/step.rs`; IFC does not maintain a separate tokenizer or parser. `crates/io/src/ifc_in.rs` turns a file into bodies and `crates/io/src/ifc_out.rs` writes a design back.
 
 - **Open**: File → Open lists IFC files. Choosing one asks its import options, where **Elements** can be **Mesh bodies** (the default) or **Solids where possible**; the file opens as a new, unsaved design, also when chosen with Insert. Preferences › General › Dialogs "Ask for a file's import options" turns the question off. `solidcraft house.ifc` opens one from the command line. `doc.open` also accepts `representation: "mesh"` or `"brep"` (default `"mesh"`).
 - **Export**: File → Export → CAD & 2D → Export IFC… opens a schema chooser (IFC4 by default, IFC2X3 or IFC4X3). The `file.export` command accepts a `.ifc` path and `format: "ifc"` (IFC4), `"ifc2x3"` or `"ifc4x3"`.
@@ -118,7 +118,9 @@ IFC decodes the schema, units, relationships and analytic-curve provenance. Soli
 placements, sampled curves, profile construction, source bounds and exact sweep preparation.
 Opening selection uses the bounds of the swept source profile, not a display triangulation.
 The adapter exposes these calculations through `solidcraft_kernel::services::faceted_exchange`.
-Edge-connected shell classification is structural and lives in `solidcore_record::facets`.
+Edge-connected shell classification is structural and lives in `solidcore_record::facets`,
+exposed by the same adapter service. Kernel input values come through
+`solidcraft_kernel::api`; the IFC crate has no direct dependency on a solidcore crate.
 On export, SolidCore joins coplanar source triangles at the precision written in the IFC
 context; open sheets, thin rims and unresolved rings keep their source facets. IFC selects
 the schema representation and writes the records. A geometry refusal aborts the export
