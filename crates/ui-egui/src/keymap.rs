@@ -393,7 +393,7 @@ pub(crate) fn chord_keys(input: &egui::InputState) -> Vec<ChordKey> {
     chord_keys_on(input, cfg!(target_os = "windows"))
 }
 
-fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
+pub(crate) fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
     let mut altgr = altgr_at_start(input);
     input
         .events

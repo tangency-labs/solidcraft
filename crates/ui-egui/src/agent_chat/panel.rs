@@ -342,22 +342,30 @@ pub fn toggle_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// Take a press of the toggle's keys out of this frame's input.
 fn toggle_pressed(ctx: &egui::Context, keys: &[String]) -> bool {
+    toggle_pressed_on(ctx, keys, cfg!(target_os = "windows"))
+}
+
+/// `windows`: a held AltGr is Ctrl+Alt ([`crate::keymap::with_altgr`]).
+fn toggle_pressed_on(ctx: &egui::Context, keys: &[String], windows: bool) -> bool {
     let typing = ctx.egui_wants_keyboard_input();
     ctx.input_mut(|input| {
         // One per key event, in order: AltGr held on Windows is Ctrl+Alt (#23867).
-        let mut chords = crate::keymap::chord_keys(input).into_iter();
+        let mut chords = crate::keymap::chord_keys_on(input, windows).into_iter();
         let mut pressed = false;
         // A right Alt press taken here takes its release too: left alone, the release would read
         // as AltGr held from the frame's start in the later shortcut pass.
         let mut take_altgr_release = false;
-        input.events.retain(|event| {
-            if !matches!(event, egui::Event::Key { .. }) {
-                return true;
-            }
+        input.events.retain_mut(|event| {
+            let egui::Event::Key { modifiers, .. } = event else { return true };
             let Some(chord) = chords.next() else { return true };
             if chord.key == egui::Key::AltRight && !chord.pressed && take_altgr_release {
                 take_altgr_release = false;
                 return false;
+            }
+            // Between a right Alt press and release taken here, the later pass can't see that
+            // AltGr is held: a key there keeps the chord it has now (AltGr+T stays Ctrl+Alt+T).
+            if take_altgr_release {
+                *modifiers = chord.modifiers;
             }
             if chord.pressed {
                 // In a text field AltGr types (AltGr+Q is `@`): judge that by egui's own modifiers.
@@ -3944,5 +3952,49 @@ mod tests {
         assert!(intro.height() > conversation.height(), "the introduction is taller than the conversation: {intro:?} in {conversation:?}");
         assert!(intro.bottom() <= conversation.bottom(), "the hint is not cut off: {intro:?} in {conversation:?}");
         assert!(intro.bottom() > conversation.top(), "the hint is not scrolled out of view: {intro:?} in {conversation:?}");
+    }
+
+    /// #23867: the assistant on bare Alt takes a right Alt press and its release, and a key the
+    /// later shortcut pass reads keeps the chord it had: Ctrl+Alt+T while AltGr was held, T before
+    /// it was pressed, in one frame or across two.
+    #[test]
+    fn the_assistant_on_alt_leaves_other_keys_their_altgr_chord() {
+        use egui::{Key, Modifiers};
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let ctx = crate::fonts::test_context();
+        let keys = ["Alt".to_string()];
+        for (frames, expected) in [
+            (
+                vec![vec![key(Key::AltRight, true), key(Key::T, true), key(Key::T, false), key(Key::AltRight, false)]],
+                vec![(true, vec!["Ctrl+Alt+T"])],
+            ),
+            (vec![vec![key(Key::T, true), key(Key::AltRight, true), key(Key::AltRight, false)]], vec![(true, vec!["T"])]),
+            (
+                vec![
+                    vec![key(Key::AltRight, true), key(Key::T, true)],
+                    vec![key(Key::T, false), key(Key::T, true), key(Key::AltRight, false), key(Key::T, true)],
+                ],
+                vec![(true, vec!["Ctrl+Alt+T"]), (false, vec!["Ctrl+Alt+T", "T"])],
+            ),
+        ] {
+            let mut seen = Vec::new();
+            for events in frames {
+                let raw = egui::RawInput { events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let toggled = toggle_pressed_on(ui.ctx(), &keys, true);
+                    let names: Vec<String> = ui.input(|input| {
+                        crate::keymap::chord_keys_on(input, true)
+                            .into_iter()
+                            .filter(|c| c.pressed)
+                            .map(|c| crate::keymap::key_name(c.key, c.modifiers))
+                            .collect()
+                    });
+                    seen.push((toggled, names));
+                });
+                out.textures_delta.clear();
+            }
+            let expected: Vec<(bool, Vec<String>)> = expected.into_iter().map(|(t, n)| (t, n.into_iter().map(String::from).collect())).collect();
+            assert_eq!(seen, expected);
+        }
     }
 }
