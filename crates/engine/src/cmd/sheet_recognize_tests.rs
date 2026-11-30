@@ -272,3 +272,21 @@ fn a_slot_through_a_modelled_bend_stays_a_cut_out_when_the_body_is_recognized() 
     run(&mut s, "sheet.unfold", json!({}));
     assert!(rel(volume(&mut s) / t, area) < 1e-6, "flat {} vs {area}", volume(&mut s) / t);
 }
+
+/// A 60 x 20 plate whose lower edge steps 0.2 µm halfway along, as a part drawn in another CAD
+/// tool can, is recognized as its sheet and flattens to its own outline. Its planar regions are
+/// read at a millionth of the part's size, so the step was within the loop tolerance and was
+/// taken for the outline passing one point twice ("a loop whose turning its area does not
+/// decide").
+#[test]
+fn a_plate_with_a_step_under_a_micron_in_one_edge_is_recognized() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 0.0002], [60, 0.0002], [60, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 1.6, "body_name": "Plate"}));
+    let before = volume(&mut s);
+    run(&mut s, "sheet.recognize", json!({"body": "Plate", "new_rule": "Plate"}));
+    assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{} vs {before}", volume(&mut s));
+    assert!(same_size(flat_size(&mut s), (60.0, 20.0), 1e-3), "{:?}", flat_size(&mut s));
+}

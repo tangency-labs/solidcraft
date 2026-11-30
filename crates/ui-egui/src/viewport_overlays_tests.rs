@@ -2830,7 +2830,7 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
         h.frames(frames);
         assert!(!any_popup_open(&h.ctx), "{owner} dismisses the lower Summary popup");
         assert!(crate::scenario::rect_of("menu:viewport_status_clear_all").is_none());
-        let heading = solidcraft_ui_text::tr("ui.viewport_status_summary_heading").to_uppercase();
+        let heading = solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_heading").to_uppercase();
         assert!(!h.shapes.iter().any(|shape| contains_text(&shape.shape, &heading)), "no Summary list paints over {owner}");
         if owner != "command" {
             h.step(&json!({"click":{"handle":"prefs:search"}})).unwrap();
@@ -3191,6 +3191,10 @@ fn what_an_isolate_hid_shows_see_through_or_as_edges_and_can_be_picked() {
         assert!(!crate::viewport::body_shown(&h.app, "B"), "clicks go through");
         h.app.run("view.isolate_others", json!({"pick": true})).unwrap();
         assert!(!crate::viewport::body_shown(&h.app, "C"), "hidden before the Isolate: never picked");
+        h.app.run("browser.opacity", json!({"percent": 0, "bodies": ["B"]})).unwrap();
+        assert!(crate::viewport::isolate_ghost(&h.app, "B").is_none(), "at 0%: not drawn at all");
+        assert!(!crate::viewport::body_shown(&h.app, "B"), "nor picked");
+        h.app.run("browser.opacity", json!({"percent": 100, "bodies": ["B"]})).unwrap();
     }
     h.app.run("view.isolate_others", json!({"show": "hidden"})).unwrap();
     assert_eq!(h.app.preferences.isolate_others, IsolateShow::Hidden);

@@ -28,7 +28,7 @@ use crate::vec::Vec3Geom as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 
-use crate::kernel::{CurveEval, SurfaceEval, face_flux};
+use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{
@@ -39,6 +39,7 @@ use solidcore_record::brep::{
 use crate::geom::P3;
 use crate::read::R;
 use crate::topology::swept::Extent;
+use solidcore::math::det;
 
 mod extend;
 mod frames;
@@ -1074,42 +1075,6 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        // A void's faces face into the cavity, out of the material: it encloses volume of the
-        // opposite sign to the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say
-        // so: some exporters write .F. over a shell already facing into the cavity (#3730),
-        // SolidCraft .T.; read by the flag, such a void added its cavity's volume to the solid's.
-        // A void enclosing volume of the outer shell's sign is turned inside out, the signs the
-        // faces' own surfaces and pcurves give (`face_flux` of p / 3, the divergence theorem).
-        let shells = if !reoriented && kind == Kind::Voids && closed.iter().all(|c| *c) {
-            let volume = |s: &[(u32, bool)]| -> Option<f64> {
-                let mut sum = 0.0;
-                for &(f, forward) in s {
-                    let face = self.faces.get(f as usize)?;
-                    let on = face_forms.get(f as usize)?.as_ref().unwrap_or(&face.surface);
-                    let eval = SurfaceEval::new(on).ok()?;
-                    let edge_loops = face.loops.iter().filter_map(|l| match l {
-                        Bound::Edges(es) => Some(es),
-                        Bound::Vertex(_) => None,
-                    });
-                    let uses: Vec<Vec<(&Curve2, bool)>> =
-                        edge_loops.zip(pcs.get(f as usize)?).map(|(es, pc)| pc.iter().zip(es).map(|(c, (_, fwd))| (c, *fwd)).collect()).collect();
-                    let flux = face_flux(&eval, domains.get(f as usize)?[1][0], &uses, &|p| p * (1.0 / 3.0))?;
-                    sum += if forward { flux } else { -flux };
-                }
-                sum.is_finite().then_some(sum)
-            };
-            let outside = shells.first().and_then(|s| volume(s));
-            shells
-                .into_iter()
-                .enumerate()
-                .map(|(k, s)| match (outside, k > 0) {
-                    (Some(o), true) if volume(&s).is_some_and(|v| v * o > 0.0) => s.into_iter().map(|(f, fwd)| (f, !fwd)).collect(),
-                    _ => s,
-                })
-                .collect()
-        } else {
-            shells
-        };
         let mut regions = vec![Region { shells: Vec::new(), void: false }];
         match kind {
             Kind::Solid | Kind::Voids => {
@@ -1341,6 +1306,7 @@ impl<'t> Assembly<'t> {
             edge.uses = order.into_iter().map(|i| edge.uses.get(i).copied().ok_or("radial edge use reference")).collect::<Result<Vec<_>, &str>>()?;
         }
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
+        let mut flipped_shells = false;
         if reoriented {
             // Parity fixes relative sides only. Certify every shell's absolute side,
             // including cavities: the traversal's starting face may itself be reversed.
@@ -1352,8 +1318,41 @@ impl<'t> Assembly<'t> {
                     for side in faces {
                         side.forward = !side.forward;
                     }
+                    flipped_shells = true;
                 }
             }
+        } else if matches!(kind, Kind::Solid | Kind::Voids) {
+            // The outer shell faces out (encloses positive volume) even where the file writes it
+            // consistently: an inside-out solid (#21738) is turned outward. A void's faces face
+            // into the cavity, out of the material: it encloses volume of the opposite sign to
+            // the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say so: some
+            // exporters write .F. over a shell already facing into the cavity (#3730), SolidCraft
+            // .T.; read by the flag, such a void added its cavity's volume to the solid's.
+            // Certify each shell's volume sign via the kernel's translation-invariant interval
+            // enclosure instead of world-origin `face_flux` quadrature (#23913). A shell whose
+            // sign cannot be certified is left as read, and with it the body where the outer
+            // shell's is not.
+            for shell in 0..brep.shells.len() {
+                let cavity = shell > 0;
+                let Ok(positive) = crate::kernel::shell_volume_positive(&brep, shell) else {
+                    if cavity {
+                        continue;
+                    }
+                    break;
+                };
+                if positive == cavity {
+                    let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
+                    for side in faces {
+                        side.forward = !side.forward;
+                    }
+                    flipped_shells = true;
+                    if !cavity {
+                        notes.push("solid turned outward: its shells faced inward".to_string());
+                    }
+                }
+            }
+        }
+        if reoriented || flipped_shells {
             // Face order is unchanged; shell sides also determine the edge/vertex walk.
             let part = brep.canonical().map_err(|e| e.to_string())?;
             edge_origin = part.edges.iter().map(|&e| edge_origin.get(e as usize).copied().ok_or("edge reference")).collect::<Result<_, _>>()?;
@@ -1829,8 +1828,12 @@ impl<'t> Assembly<'t> {
                             "a face that winds {turns:.1} turns about its axis on a surface that is not a cylinder or a cone"
                         )));
                     }
-                    crate::kernel::form::wound_surface(&label, extent, tol)
-                        .ok_or_else(|| unsupported(format!("a face that winds {turns:.1} turns about its axis, past the 64 a form takes")))?
+                    crate::kernel::form::wound_surface(&label, extent, tol).ok_or_else(|| {
+                        unsupported(format!(
+                            "a face that winds {turns:.1} turns about its axis, past the {} a form takes",
+                            crate::kernel::form::MAX_WOUND_QUARTERS / 4
+                        ))
+                    })?
                 } else {
                     crate::kernel::form::surface_within(&label, extent, tol).ok_or_else(|| unsupported("a face of more than one turn"))?
                 };
@@ -1995,7 +1998,7 @@ impl<'t> Assembly<'t> {
         let poles = SurfaceEval::new(&surface).ok();
         let at_pole = |uv: [f64; 2], reach: f64| -> R<bool> {
             Ok(match &poles {
-                Some(e) => e.pole_within(uv, reach)?.iter().any(|p| *p),
+                Some(e) => e.pole_if_certified(uv, reach)?.iter().any(|p| *p),
                 None => false,
             })
         };
@@ -2941,8 +2944,8 @@ fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
     match label {
         BSurface::Cylinder { radius, .. } => [reach(radius.abs()), along(1.0)],
         BSurface::Cone { radius_at_origin, half_angle, .. } => {
-            let slope = half_angle.tan();
-            [reach(v.iter().map(|h| (radius_at_origin + h * slope).abs()).fold(0.0, f64::max)), along(half_angle.cos().abs())]
+            let slope = det::tan(*half_angle);
+            [reach(v.iter().map(|h| (radius_at_origin + h * slope).abs()).fold(0.0, f64::max)), along(det::cos(*half_angle).abs())]
         }
         BSurface::Sphere { radius, .. } => [reach(radius.abs()), reach(radius.abs())],
         BSurface::Torus { major_radius, minor_radius, .. } => [reach(major_radius.abs() + minor_radius.abs()), reach(minor_radius.abs())],
@@ -2956,48 +2959,107 @@ fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
 /// `tolerance` past it: a pcurve control point past the form's end by no more than the form
 /// parameter of that angle (less than the angle: a quarter's parameter changes by at most 1/√2
 /// per radian, [`form_reach`]) is moved onto the end. Along a cylinder's or cone's height the form
-/// ends where the domain does, and a pcurve's end fitted a few µm past it (an edge's end that lies
-/// within its tolerance of the vertex, not on it) is moved onto it where that height moves the
-/// surface by no more than `tolerance`. A B-spline is a convex combination of its
-/// control points, so each pcurve then lies on the form, and the face's domain, which ends at
-/// the form's, holds it; the pcurve moves by no more than its points did, a gap the edges'
-/// tolerances are measured to cover (`raise_edges`). A point further out is left as it is, for
-/// the record check to refuse. The number of control point coordinates moved.
+/// ends where the domain does, and a pcurve fitted a few µm past it (an edge's end that lies
+/// within its tolerance of the vertex, not on it, or a rim whose middle rises a little over the
+/// face) is moved onto it where that height moves the surface by no more than `tolerance`. There a
+/// point is moved together with the points beside a joint it is part of ([`joint_groups`]), all by
+/// the move the farthest of them needs: a B-spline turns only at a knot of its degree's
+/// multiplicity, at the joint point, where the points either side of it are in line, and moving
+/// some of the three and not the others would put a corner in a smooth pcurve (a kink SMLib's
+/// check refuses), while the three moved alike stay in line. A group moves so only where that one
+/// move lands every point of it on the range, within each one's share of the reach. One shift puts
+/// all of a group on the range only when the group spans no more of the height than the range
+/// does, and then the farthest point's own move is such a shift. Otherwise no shift does: the
+/// points past the end are moved on their own, as a point of no joint is, so the pcurve still lies
+/// on the form but may turn at that joint (a group as tall as the face is, within one reach: a face
+/// about as tall as its tolerance). A B-spline is a convex combination of its control points, so
+/// each pcurve whose points are all moved onto the range then lies on the form, and the face's
+/// domain, which ends at the form's, holds it (SMLib's check refuses a pcurve past its face's
+/// domain); the pcurve moves by no more than its points did, a gap the edges' tolerances are
+/// measured to cover (`raise_edges`). A point further out than its share of the reach is left as
+/// it is, for the record check to refuse. The number of control point coordinates moved.
 pub(crate) fn onto_form(form: &BSurface, label: &BSurface, domain: [[f64; 2]; 2], tolerance: f64, pcs: &mut [Vec<Curve2>]) -> usize {
     let reach = form_reach(label, domain[1], tolerance);
     let ranges = solidcore_ops::label::surface_natural(form);
+    let height = matches!(label, BSurface::Cylinder { .. } | BSurface::Cone { .. });
     let mut moved = 0;
-    // A move along one direction by its whole reach moves the surface by up to `tolerance`; moves
-    // along both add (the triangle inequality), so a point is moved along a second direction only
-    // while the two moves' shares of their reaches sum to at most one.
-    let mut onto = |p: &mut [f64; 2]| {
-        let mut spent = 0.0;
+    for c in pcs.iter_mut().flatten() {
+        let (joints, mut points) = match &*c {
+            Curve2::Spline { knots, points } => (joint_groups(knots, points.len()), points.iter().map(|p| Some(*p)).collect::<Vec<_>>()),
+            Curve2::RationalSpline { knots, homogeneous } => {
+                (joint_groups(knots, homogeneous.len()), homogeneous.iter().map(|h| (h[2] > 0.0).then(|| [h[0] / h[2], h[1] / h[2]])).collect())
+            }
+        };
+        let singles: Vec<Vec<usize>> = (0..points.len()).map(|i| vec![i]).collect();
+        // A move along one direction by its whole reach moves the surface by up to `tolerance`;
+        // moves along both add (the triangle inequality), so a point is moved along a second
+        // direction only while the two moves' shares of their reaches sum to at most one.
+        let mut spent = vec![0.0_f64; points.len()];
         for (d, reach) in reach.iter().enumerate() {
-            let (Some(Natural::Range(a, b)), Some(x)) = (ranges.get(d), p.get_mut(d)) else { continue };
-            let end = if *x < *a {
-                *a
-            } else if *x > *b {
-                *b
-            } else {
+            let Some(Natural::Range(a, b)) = ranges.get(d) else { continue };
+            if *reach <= 0.0 {
                 continue;
+            }
+            // The end a point lies past, and the move onto it.
+            let past = |p: Option<[f64; 2]>| {
+                let x = p?.get(d).copied()?;
+                if x < *a {
+                    Some((*a, *a - x))
+                } else if x > *b {
+                    Some((*b, *b - x))
+                } else {
+                    None
+                }
             };
-            let share = (*x - end).abs() / *reach;
-            if *reach > 0.0 && spent + share <= 1.0 {
-                spent += share;
-                *x = end;
-                moved += 1;
+            for group in if height && d == 1 { &joints } else { &singles } {
+                let needs: Vec<(usize, f64, f64)> =
+                    group.iter().filter_map(|&i| past(points.get(i).copied().flatten()).map(|(end, by)| (i, end, by))).collect();
+                let Some(&(far, end, by)) = needs.iter().max_by(|x, y| x.2.abs().total_cmp(&y.2.abs())) else { continue };
+                let share = by.abs() / *reach;
+                let fits = |i: usize| spent.get(i).is_some_and(|s| s + share <= 1.0);
+                // (where the point lands, the farthest one exactly on its end)
+                let lands = |i: usize| {
+                    points.get(i).copied().flatten().and_then(|p| p.get(d).copied()).is_some_and(|x| {
+                        let y = if i == far { end } else { x + by };
+                        *a <= y && y <= *b
+                    })
+                };
+                let together = needs.iter().all(|n| n.2.signum() == by.signum()) && group.iter().all(|&i| fits(i) && lands(i));
+                if together {
+                    for &i in group {
+                        let (Some(Some(p)), Some(s)) = (points.get_mut(i), spent.get_mut(i)) else { continue };
+                        let Some(x) = p.get_mut(d) else { continue };
+                        *x = if i == far { end } else { *x + by };
+                        *s += share;
+                        moved += 1;
+                    }
+                    continue;
+                }
+                // No one move lands the whole group on the range: each point past an end alone.
+                for &(i, end, by) in &needs {
+                    let share = by.abs() / *reach;
+                    let (Some(Some(p)), Some(s)) = (points.get_mut(i), spent.get_mut(i)) else { continue };
+                    let Some(x) = p.get_mut(d) else { continue };
+                    if *s + share <= 1.0 {
+                        *x = end;
+                        *s += share;
+                        moved += 1;
+                    }
+                }
             }
         }
-    };
-    for c in pcs.iter_mut().flatten() {
         match c {
-            Curve2::Spline { points, .. } => points.iter_mut().for_each(&mut onto),
+            Curve2::Spline { points: out, .. } => {
+                for (o, p) in out.iter_mut().zip(&points) {
+                    if let Some(p) = p {
+                        *o = *p;
+                    }
+                }
+            }
             Curve2::RationalSpline { homogeneous, .. } => {
-                for h in homogeneous.iter_mut().filter(|h| h[2] > 0.0) {
-                    let mut p = [h[0] / h[2], h[1] / h[2]];
-                    let before = p;
-                    onto(&mut p);
-                    if p != before {
+                for (h, p) in homogeneous.iter_mut().zip(&points) {
+                    let Some(p) = p else { continue };
+                    if *p != [h[0] / h[2], h[1] / h[2]] {
                         (h[0], h[1]) = (p[0] * h[2], p[1] * h[2]);
                     }
                 }
@@ -3005,6 +3067,41 @@ pub(crate) fn onto_form(form: &BSurface, label: &BSurface, domain: [[f64; 2]; 2]
         }
     }
     moved
+}
+
+/// The control points of a pcurve of `count` points on `knots` that [`onto_form`] moves together:
+/// at each interior knot of the degree's multiplicity (where the curve is a chain of Bézier pieces
+/// and may turn), the joint point and the points either side of it, merged where two such
+/// groups share a point (a quadratic's or a polyline's); every other point alone. Every point is
+/// in one group, the groups in the order of their points; all alone where the knots do not fit
+/// the count. Joints come in the knots' order and two groups share a point only when they are
+/// consecutive, so each group is a run of consecutive points, found in one pass.
+pub(crate) fn joint_groups(knots: &[f64], count: usize) -> Vec<Vec<usize>> {
+    // each joint's run `[first, last]` of points, a run that reaches the one before joined to it
+    let mut runs: Vec<[usize; 2]> = Vec::new();
+    if let Some(degree) = knots.len().checked_sub(count + 1).filter(|d| *d > 0) {
+        let mut i = degree + 1;
+        while let Some(&k) = knots.get(i).filter(|_| i < count) {
+            let m = knots.iter().skip(i).take_while(|&&x| x == k).count();
+            if m == degree && i >= 2 {
+                // The joint is point i - 1, between points i - 2 and i: one group.
+                match runs.last_mut() {
+                    Some(last) if last[1] >= i - 2 => last[1] = i,
+                    _ => runs.push([i - 2, i]),
+                }
+            }
+            i += m.max(1);
+        }
+    }
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut next = 0;
+    for [first, last] in runs {
+        out.extend((next..first).map(|j| vec![j]));
+        out.push((first..=last).collect());
+        next = last + 1;
+    }
+    out.extend((next..count).map(|j| vec![j]));
+    out
 }
 
 /// A spline face's pcurves put on the surface's knot range where they run a little past it, when

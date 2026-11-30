@@ -61,9 +61,19 @@ const drop = (name, unwanted) =>
 
 const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
 
+/** A file's bytes and headers, fetched with HTTP cache mode `mode`; fails unless they are this build's. */
+async function download(file, sha256, mode, signal) {
+  const response = await fetch(new Request(url(file), { cache: mode }), { signal });
+  if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
+  const body = await response.arrayBuffer();
+  if (hex(await crypto.subtle.digest("SHA-256", body)) !== sha256) throw new Error(`${file}: not this build's`);
+  return [body, response.headers];
+}
+
 /**
- * Keep every file of a build (an earlier partial download is resumed); resolves to its cache's
- * name. The first file that fails cancels the others.
+ * Keep every file of a build (an earlier partial download is resumed, and what a first visit's page
+ * already kept is used: index.html puts only files with this build's SHA-256 here); resolves to
+ * its cache's name. The first file that fails cancels the others.
  */
 function keep(version, files) {
   const name = CACHE_PREFIX + version;
@@ -76,12 +86,12 @@ function keep(version, files) {
       files.map(async ({ file, sha256 }) => {
         try {
           if (await cache.match(url(file))) return;
-          // `no-cache`: revalidate with the server, so a stale HTTP-cached page never mixes builds.
-          const response = await fetch(new Request(url(file), { cache: "no-cache" }), { signal: cancel.signal });
-          if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
-          const body = await response.arrayBuffer();
-          if (hex(await crypto.subtle.digest("SHA-256", body)) !== sha256) throw new Error(`${file}: not this build's`);
-          await cache.put(url(file), new Response(body, { headers: response.headers }));
+          // The browser's HTTP cache first (the page has just loaded most files), which saves asking
+          // the server. A copy only counts when its SHA-256 is this build's, so a stale one never mixes
+          // builds; anything else is revalidated with the server (`no-cache`).
+          const cached = await download(file, sha256, "force-cache", cancel.signal).catch(() => null);
+          const [body, headers] = cached || (await download(file, sha256, "no-cache", cancel.signal));
+          await cache.put(url(file), new Response(body, { headers }));
         } catch (error) {
           cancel.abort();
           throw error;
@@ -238,13 +248,30 @@ async function launchOrKept(event) {
 /** A page's files come from the build it started, else the network. */
 async function asset(event) {
   const build = await startedBy(event.clientId).catch(() => null);
+  const options = { cacheName: build, ignoreSearch: true };
+  if (build && build !== NETWORK) {
+    const kept = await caches.match(event.request, options);
+    if (kept) return kept;
+  }
+  // Imports by a dedicated worker can arrive without a page's build record.
+  // All three assets share a content digest, so a complete retained build
+  // can answer for that exact bundle without mixing glue and Wasm.
+  const prefix = url("workers/");
+  const workerFile = event.request.url.startsWith(prefix) && event.request.url.slice(prefix.length).split(/[?#]/)[0];
+  if (workerFile && /^[a-f0-9]{64}\/solidcraft-compute-worker(?:_loader\.js|\.js|_bg\.wasm)$/.test(workerFile)) {
+    for (const name of await caches.keys()) {
+      if (name === build || !name.startsWith(CACHE_PREFIX) || !(await has(name, COMPLETE))) continue;
+      const part = await caches.match(event.request, { cacheName: name, ignoreSearch: true });
+      if (part) return part;
+    }
+    return fetch(event.request);
+  }
   // A page whose build is not known, or whose build's copy is gone, would get another build's files
   // (a mixed page that never starts). It fails visibly instead: reloading starts a whole build.
   if (!build || (build !== NETWORK && !(await caches.has(build)))) {
     return new Response("This page's version of the app is no longer kept. Reload the page.", { status: 503, headers: { "Content-Type": "text/plain" } });
   }
-  const kept = build === NETWORK ? null : await caches.match(event.request, { cacheName: build, ignoreSearch: true });
-  return kept || fetch(event.request);
+  return fetch(event.request);
 }
 
 self.addEventListener("fetch", (event) => {
