@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::check::whole;
 use super::frame::SketchSolve;
 use super::motion::require;
-use super::types::{LengthExpr, Point2, Point3};
+use super::types::{Direction3, LengthExpr, Point2, Point3};
 use crate::params;
 
 /// Place an image on a plane as a reference to trace, kept in the design. Give the image file as
@@ -508,16 +508,19 @@ impl JsonSchema for CanvasPlane {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         plane_schema(
             &point,
+            &direction,
             json!({"anyOf": [point, {"type": "null"}]}),
             "A plane: XY, XZ or YZ (or Top, Front or Right; any case), a construction plane's name or feature id, a picked planar face {\"face\": [x, y, z], \"body\"?, \"index\"?, \"path\"?, \"fixed\"?}, or an explicit plane {\"origin\"?, \"x_dir\", \"y_dir\"}: two directions [x, y, z] that aren't parallel and an origin in mm, numbers only (default: the origin).",
         )
     }
 }
 
-/// The schema of a plane with the given `origin` schema and description.
-pub(super) fn plane_schema(point: &Schema, origin: Value, description: &str) -> Schema {
+/// The schema of a plane with the given `origin` schema and description: `point` is a picked
+/// face's point and `direction` the explicit plane's `x_dir` and `y_dir`.
+pub(super) fn plane_schema(point: &Schema, direction: &Schema, origin: Value, description: &str) -> Schema {
     json_schema!({
         "description": description,
         "anyOf": [
@@ -526,7 +529,7 @@ pub(super) fn plane_schema(point: &Schema, origin: Value, description: &str) -> 
             face_pick(point),
             {
                 "type": "object",
-                "properties": {"origin": origin, "x_dir": point, "y_dir": point},
+                "properties": {"origin": origin, "x_dir": direction, "y_dir": direction},
                 "required": ["x_dir", "y_dir"],
                 "not": {"required": ["face"]}
             }

@@ -148,6 +148,9 @@ pub struct CheckpointResult {
     /// dropped (`forget`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<bool>,
+    /// True when restoring reattaches or removes a transient Form editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_restored: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -537,7 +540,7 @@ pub struct TimelineDeleteResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A feature that failed once something was deleted.
+/// A feature that worked before a change and now fails to build.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FailingFeature {
     /// The feature's name.
@@ -719,6 +722,9 @@ fn suppressed_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::E
 pub struct TimelineSuppressResult {
     #[serde(flatten)]
     pub changed: SuppressChanged,
+    /// Features that worked before the change and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -782,6 +788,9 @@ pub struct TimelineEditResult {
     pub recomputed: usize,
     /// How many features took an earlier result for the same inputs instead of being rebuilt.
     pub restored: usize,
+    /// Features that worked before the edit and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2049,6 +2058,35 @@ mod tests {
         let r = run("timeline.delete", json!({"feature": "A"}));
         assert!(r["failing"].as_array().is_some_and(|f| f.len() == 1 && f[0]["feature"] == "C" && f[0]["error"].is_string()), "{r}");
         matches(output_schema_for::<TimelineDeleteResult>(), "timeline.delete", &r);
+    }
+
+    #[test]
+    fn edit_and_suppress_report_newly_failing_features() {
+        for (command, params, schema) in [
+            ("timeline.edit", json!({"feature": "Base", "set": {"body_names": ["Renamed"]}}), output_schema_for::<TimelineEditResult>()),
+            ("timeline.suppress", json!({"feature": "Base", "suppressed": true}), output_schema_for::<TimelineSuppressResult>()),
+        ] {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"name": "Base", "body_name": "Plate", "corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}))
+                .unwrap();
+            let cut = s
+                .execute(
+                    "solid.box",
+                    &json!({"name": "Pocket", "corner": [2, 2, 2], "length": 3, "width": 3, "height": 3, "operation": "cut", "targets": "Plate"}),
+                )
+                .unwrap();
+            let cut_id = cut["feature"].as_u64().unwrap();
+            assert!(s.model.result(cut_id).unwrap().error.is_none());
+
+            let reply = s.execute(command, &params).unwrap();
+            let error = s.model.result(cut_id).unwrap().error.as_ref().unwrap();
+            assert_eq!(reply["failing"], json!([{"feature": "Pocket", "error": error}]), "{command}");
+            matches(schema, command, &reply);
+
+            let again = s.execute(command, &params).unwrap();
+            assert!(s.model.result(cut_id).unwrap().error.is_some());
+            assert!(again.get("failing").is_none(), "{command}: {again}");
+        }
     }
 
     /// A call that works today gets no warning and none that would be refused in strict: what the
