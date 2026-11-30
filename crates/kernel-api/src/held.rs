@@ -14,6 +14,8 @@
 //! and edges are numbered in every answer as in the record the body exports, so a pick names
 //! the face the record has, should the record be made later (to store the pick, say).
 
+use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
+
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
 /// A held body's triangles ([`HeldBody::tessellate`]), faces and edges numbered as in the
@@ -95,6 +97,23 @@ pub struct HeldEdge {
     pub vertices: [u64; 2],
 }
 
+/// The history of the operation that made a held body, in kernel ids ([`HeldBody::history`]):
+/// each face and edge of the body by its id in [`HeldBody::topology`], with what it came from.
+/// Origins name the operands' faces and edges by the operands' own ids: a held operand's ids in
+/// its kernel's topology, a solidcore operand's its record indices. The router renumbers it all
+/// into canonical indices through the walk of each body's topology, so no kernel's ids reach a
+/// name. An origin's id must fit a `usize`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeldHistory {
+    /// How many operands the operation had.
+    pub operands: usize,
+    /// Each face of the body, by its id, and where it came from.
+    pub faces: Vec<(u64, FaceProv)>,
+    /// Each edge of the body, by its id, and where it came from. The faces an edge separates are
+    /// the topology's, so they are not given.
+    pub edges: Vec<(u64, Vec<EdgeOrigin>)>,
+}
+
 /// A body a kernel holds in its own form, object-safe so the router can keep any kernel's body
 /// behind one handle.
 pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
@@ -149,6 +168,12 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+        None
+    }
+
+    /// The history of the operation that made the body, in kernel ids ([`HeldHistory`]). `None`:
+    /// the kernel reports none, and the body has no history.
+    fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
         None
     }
 }
