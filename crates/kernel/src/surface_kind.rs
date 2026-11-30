@@ -513,6 +513,15 @@ pub fn meeting_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, po
     carried_levels(surface, plane, points, true)
 }
 
+/// [`meeting_levels`] for the single line through `on` along `dir`: the levels along `dir`, from
+/// `on`, where it truly meets `surface` carried on without end. `None` for a `dir` that is no
+/// direction (zero, or not finite).
+#[must_use]
+pub fn meeting_levels_on_axis(surface: &FaceSurface, on: Vec3, dir: Vec3) -> Option<Vec<f64>> {
+    let plane = solidcore_record::Plane::from_normal(on, dir)?;
+    Some(meeting_levels(surface, &plane, &[on]))
+}
+
 fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3], exact: bool) -> Vec<f64> {
     use solidcore_ops::extended_levels::{Carried, extended_levels};
     let arr = |v: Vec3| [v.x, v.y, v.z];

@@ -876,6 +876,32 @@ fn the_copies_a_pattern_makes_of_a_hole_are_counted() {
 }
 
 #[test]
+fn a_modeled_thread_hole_that_a_pattern_or_mirror_copies_is_refused_naming_the_thread() {
+    // The thread's groove is cut into the wall, so the copies' faces are not the bore's alone:
+    // the callout says that, not that it could not check the face the hole starts on.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 20, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 20], "thread": "M10", "modeled": true, "depth": 12, "name": "T"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["T"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
+    let c = callout(&mut s, "T");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("modeled thread")), "{c}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 20, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 20], "thread": "M10", "hand": "left", "modeled": true, "depth": 12, "name": "T"}));
+    run(&mut s, "solid.mirror", json!({"features": ["T"], "plane": "YZ"}));
+    let c = callout(&mut s, "T");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("modeled thread")), "{c}");
+    // The cosmetic thread of the same hole is counted, as before.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 20, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 20], "thread": "M10", "modeled": false, "depth": 12, "name": "T"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["T"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
+    assert_eq!(lines(&callout(&mut s, "T")), ["3× M10 ↧ 12.00"]);
+}
+
+#[test]
 fn a_copy_that_lands_off_the_part_is_no_hole() {
     // Six holes 20 apart from x = -40 would end at x = 60, past the plate's end at 50: five holes.
     let mut s = Session::default();

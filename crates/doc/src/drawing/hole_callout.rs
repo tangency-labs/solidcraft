@@ -385,7 +385,7 @@ fn measure(
     copied: &dyn Fn(&str) -> bool,
     copying: bool,
 ) -> Result<Resolution> {
-    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, to, .. } = &f.kind else {
+    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, to, modeled, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
     };
     // Measured as the evaluator drills it: a hole at sketch points in its sketch's frame, meeting
@@ -502,6 +502,13 @@ fn measure(
     }
     if copied(&made.body) {
         return Ok(Resolution::Failed { reason: "not supported yet: the copies a pattern or mirror makes of a hole's body are not counted".into() });
+    }
+    // A modelled thread's groove is cut into the wall, so the faces of a copy are not the bore's
+    // alone, and the check below cannot tell the copy's start face: say so.
+    if copying && *modeled {
+        return Ok(Resolution::Failed {
+            reason: "not supported yet: a hole with a modeled thread that a pattern or mirror copies (the thread's cut is not read)".into(),
+        });
     }
     // The face the hole starts on still starts it, just outside its widest rim (the counterbore's
     // or countersink's): a later cut, press-pull or boss there keeps the hole's faces at the old
@@ -1069,13 +1076,13 @@ fn start_level(
     deepest: f64,
     up: f64,
 ) -> std::result::Result<f64, String> {
-    let axis_plane = solidcore_record::Plane::from_normal(on, dir).ok_or("a bore's direction is degenerate")?;
     let mut start_t: Option<f64> = None;
     for g in group {
         for n in solidcraft_kernel::face_neighbours(&b.body, *g).into_iter().filter(|n| !bores.contains(n)) {
             let surface =
                 solidcraft_kernel::face_surface(&b.body, n).ok_or("the face a hole starts on lies on no plane, cylinder, sphere or cone")?;
-            let hit = solidcraft_kernel::meeting_levels(&surface, &axis_plane, &[on])
+            let levels = solidcraft_kernel::meeting_levels_on_axis(&surface, on, dir).ok_or("a bore's direction is degenerate")?;
+            let hit = levels
                 .into_iter()
                 .filter(|t| (t - deepest) * up > 1e-6 * (1.0 + radius))
                 .min_by(|p, q| ((p - deepest) * up).total_cmp(&((q - deepest) * up)));
