@@ -4,7 +4,7 @@
 use solidcore_ops::{hole_spacing, measure, pick};
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Vec3};
-use solidcraft_kernel_api::points::{Distance, HoleSpacing, PitchCircle, PointSetSummary, Points, PointsRefused, SpacingPattern};
+use solidcraft_kernel_api::points::{Distance, EdgeEnd, HoleSpacing, PitchCircle, PointSetSummary, Points, PointsRefused, SpacingPattern};
 
 use super::Solidcore;
 
@@ -80,6 +80,14 @@ impl Points for Solidcore {
 
     fn stored_edge(&self, record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
         pick::stored_edge(record, edge, point).map_err(refused)
+    }
+
+    fn edge_end(&self, record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused> {
+        Ok(match pick::edge_end(record, point, direction, tolerance).map_err(refused)? {
+            pick::EdgeEnd::NotEdge => EdgeEnd::NotEdge,
+            pick::EdgeEnd::Face(face) => EdgeEnd::Face(face),
+            pick::EdgeEnd::Both => EdgeEnd::Both,
+        })
     }
 
     fn flush_contact_points(&self, target: &Brep, tool: &Brep) -> Option<Vec<[f64; 3]>> {

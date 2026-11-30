@@ -325,6 +325,7 @@ fn offset_refused(
             vertex: vertex_index(index(EntityRef::Vertex(vertex))),
             clear,
         },
+        OffsetFailure::ShellTangentCurveUncertified => OffsetRefusal::TangentGapUncertified,
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
             None => unnamed(&o),
