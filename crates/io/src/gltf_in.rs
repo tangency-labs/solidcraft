@@ -23,6 +23,7 @@ use std::hash::{Hash, Hasher};
 
 use gltf::accessor::{DataType, Dimensions};
 use gltf::mesh::Mode;
+use serde::de;
 use solidcore_record::Vec3;
 use solidcraft_doc::appearance::Look;
 use solidcraft_doc::{Mat, MeshData, mat_mul};
@@ -36,6 +37,11 @@ const MAX_VERTICES: usize = 20_000_000;
 const MAX_TRIANGLES: usize = 20_000_000;
 /// Most node placements followed (a node tree that shares or loops is cut off here).
 const MAX_PLACEMENTS: usize = 100_000;
+/// JSON holds descriptions and references, not the binary vertex arrays. Allow
+/// up to one placement-sized collection, and 64 values per allowed placement
+/// across the document, including nested collections and their contents.
+const MAX_JSON_ITEMS: usize = MAX_PLACEMENTS;
+const MAX_JSON_VALUES: usize = 64 * MAX_PLACEMENTS;
 /// A key examines up to nine levels, counting both nodes and child references.
 /// Bound that work separately from the placements actually created.
 const MAX_KEY_WORK: usize = 18 * MAX_PLACEMENTS;
@@ -251,8 +257,63 @@ fn split_glb(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
 /// geometry reads without them.
 const LOOK_EXTENSIONS: [&str; 5] = ["KHR_texture_transform", "KHR_texture_basisu", "EXT_texture_webp", "MSFT_texture_dds", "KHR_materials_unlit"];
 
+/// Count JSON values and collection entries before the typed decoder allocates
+/// its records. Inspect token boundaries without converting numbers: unknown
+/// properties and extras may contain valid JSON numbers outside the f64 range.
+fn check_json_budget(json: &[u8], max_items: usize, mut max_values: usize) -> std::result::Result<(), serde_json::Error> {
+    let mut bytes = json.iter().copied().peekable();
+    let mut containers = Vec::<usize>::new();
+    while let Some(byte) = bytes.next() {
+        let opens_collection = match byte {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' | b':' => continue,
+            b'}' | b']' => {
+                containers.pop();
+                continue;
+            }
+            b'{' | b'[' => true,
+            b'"' => {
+                // Ignore punctuation inside strings, including escaped quotes.
+                while let Some(ch) = bytes.next() {
+                    match ch {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+                while bytes.next_if(|ch| ch.is_ascii_whitespace()).is_some() {}
+                // Object keys are counted by their values, not as extra values.
+                if bytes.peek() == Some(&b':') {
+                    continue;
+                }
+                false
+            }
+            _ => {
+                // A number or literal occupies one value, regardless of its length.
+                while bytes.next_if(|ch| !ch.is_ascii_whitespace() && !matches!(ch, b',' | b':' | b'{' | b'}' | b'[' | b']' | b'"')).is_some() {}
+                false
+            }
+        };
+        max_values = max_values.checked_sub(1).ok_or_else(|| <serde_json::Error as de::Error>::custom("glTF JSON value budget exceeded"))?;
+        if let Some(count) = containers.last_mut() {
+            *count += 1;
+            if *count > max_items {
+                return Err(<serde_json::Error as de::Error>::custom("glTF JSON collection limit exceeded"));
+            }
+        }
+        if opens_collection {
+            containers.push(0);
+        }
+    }
+    // Let Serde check the syntax (including trailing data) without materializing
+    // the document or converting numbers in values the typed decoder can skip.
+    serde_json::from_slice::<de::IgnoredAny>(json).map(|_| ())
+}
+
 /// The checked glTF document.
 fn parse_document(json: &[u8]) -> Result<gltf::Document> {
+    check_json_budget(json, MAX_JSON_ITEMS, MAX_JSON_VALUES).map_err(|e| IoError::Invalid(format!("not a glTF file: {e}")))?;
     let parsed = solidcraft_kernel::guard("glTF", || {
         let mut root: gltf::json::Root = match gltf::json::deserialize::from_slice(json) {
             Ok(r) => r,
