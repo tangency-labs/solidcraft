@@ -11,24 +11,28 @@
 //! the run's scratch session holds the change, and the live session takes it with the run's result,
 //! as it takes panel data. Every request is checked whole before anything changes, so a refusal
 //! leaves the page as it was.
+//!
+//! Each item becomes items of the paper scene ([`paper_items`]), which the sheet page of Drawings
+//! draws and the paper writers write: the window draws a layer from [`layer_scenes`], and
+//! [`picture`] writes the page as SVG or PNG. A hit test ([`hit`]) decides on those exact items,
+//! never on what the window drew.
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
-use craft_plugin::page::{self as contract, Item, PageSpec, TextAlign, TextBaseline, TextItem};
+use craft_plugin::page::{self as contract, Item, LineStyle, PageSpec, TextAlign, TextBaseline, TextItem};
 use craft_plugin::ui::ColorRole;
 use craft_plugin::{HostError, valid_id};
-use solidcraft_geom::paper::text::{Font, TextRun, font_in};
+use solidcraft_geom::paper::text::{Font, FontGlyph, TextRun, font_in};
+use solidcraft_geom::paper::{self, Dashes, Group, ObjectKind, Scene};
+use solidcraft_geom::{Loop2Geom, Seg2Geom};
+use solidcraft_io::paper::{PngColour, PngOptions};
 
 use crate::schema::plugin_page::{
     BoundsMm, ItemInfo, LayerInfo, PageInfo, PageLayerRemoved, PageLayerSet, PageLayerShown, PageLayersParams, PageList, PagePicture,
-    PagePictureParams, PageRemoveLayerParams, PageSetLayerParams, PageShowLayerParams,
+    PagePictureParams, PageRemoveLayerParams, PageSetLayerParams, PageShowLayerParams, PictureFormat,
 };
 use crate::{EngineError, Result, Session};
-
-/// The refusal of a function a later step of the page work fills.
-fn not_yet(what: &str) -> EngineError {
-    HostError::Unsupported { reason: format!("{what} is not supported yet") }.into()
-}
 
 fn denied(permission: impl Into<String>) -> EngineError {
     HostError::PermissionDenied { permission: permission.into() }.into()
@@ -409,6 +413,12 @@ fn lay_text(index: usize, text: &TextItem) -> Result<PageText> {
     let set =
         solidcraft_sketch::paper_text_in(&[], &text.text, None, "en", at.into(), height, angle, &style).map_err(|error| refuse(error.to_string()))?;
     let (runs, fonts) = set.ok_or_else(|| refuse("sets no glyph".into()))?;
+    // What the window draws and `page.picture` writes is a paper scene: a text it would refuse
+    // (a glyph further along its line than paper reaches) is refused here, by name.
+    let mut scene =
+        Scene::new([1.0, 1.0].into(), vec![Group { object: 0, kind: ITEM_KIND, items: runs.iter().cloned().map(paper::Item::Text).collect() }]);
+    scene.add_fonts(fonts.iter().cloned());
+    scene.validate().map_err(|error| refuse(format!("can't be drawn: {error}")))?;
     Ok(PageText { runs, fonts })
 }
 
@@ -649,15 +659,371 @@ pub fn list(s: &Session, request: &PageLayersParams) -> Result<PageList> {
     Ok(PageList { pages: listed })
 }
 
-/// `page.picture`: the visible layers of a page as one SVG or PNG.
-pub fn picture(s: &Session, request: &PagePictureParams) -> Result<PagePicture> {
-    let _ = (s, request);
-    Err(not_yet("page.picture"))
+/// What kind of object a page item's group is in a paper scene: a page item is drawn as a sheet's
+/// own sketch curves are, and DXF and PDF writers would put it on that layer.
+const ITEM_KIND: ObjectKind = ObjectKind::Sketch;
+/// The thinnest line a page item is drawn with, in millimetres on paper: a line is above 0 wide,
+/// and one this thin is drawn a pixel wide anyway.
+const THINNEST_LINE_MM: f64 = 1e-6;
+/// The smallest radius and sweep a piece is drawn with; below it the paper scene would refuse the
+/// piece, and the item is drawn as a dot.
+const SMALLEST_PIECE: f64 = 1e-9;
+/// The margin round a page's picture, in millimetres on paper.
+const PICTURE_MARGIN_MM: f64 = 5.0;
+/// The longest path `page.picture` writes to, in bytes.
+const MAX_PATH_BYTES: usize = 4096;
+
+/// Where page millimetres land in a paper scene: moved so `origin` is at the scene's lower-left
+/// corner, then scaled by `scale`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub origin: [f64; 2],
+    pub scale: f64,
 }
 
-/// The topmost item of a page at `point_mm`, within `band_mm` of its line. Exact geometry decides,
-/// never the drawn marks.
+impl Placement {
+    /// Page millimetres as they are: what the window draws and hit tests.
+    pub const PAGE: Placement = Placement { origin: [0.0, 0.0], scale: 1.0 };
+
+    fn at(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let [left, bottom] = self.origin;
+        [(x - left) * self.scale, (y - bottom) * self.scale]
+    }
+}
+
+/// A line's dash pattern by its style, fixed and scaled with the line: a dash of 6 widths and a gap
+/// of 3, or a dot every 2 widths. A line that would need more dashes than a paper scene takes is
+/// drawn solid; at that width the dashes would not show.
+fn styled(stroke: Option<paper::Item>, style: Option<LineStyle>, width_mm: f64) -> Option<paper::Item> {
+    let mut stroke = stroke?;
+    let lengths_mm = match style.unwrap_or_default() {
+        LineStyle::Solid => return Some(stroke),
+        LineStyle::Dashed => vec![6.0 * width_mm, 3.0 * width_mm],
+        LineStyle::Dotted => vec![width_mm, width_mm],
+    };
+    if let paper::Item::Stroke { path, pattern, .. } = &mut stroke {
+        let length: f64 = path.iter().map(Seg2Geom::length).sum();
+        let period: f64 = lengths_mm.iter().sum();
+        if length / period <= paper::MAX_DASHES {
+            *pattern = Some(Dashes { lengths_mm, phase_mm: 0.0 });
+        }
+    }
+    Some(stroke)
+}
+
+/// One item of a layer as items of a paper scene, placed by `at`: a polyline, an arc or an
+/// outlined circle or polygon as strokes, a filled circle or polygon as an even-odd fill, a text as
+/// its runs. A stroke with no length is a dot as wide as the line, as a round capped line of no
+/// length is; a filled polygon whose loops enclose nothing draws nothing.
+pub fn paper_items(stored: &StoredItem, at: Placement) -> Vec<paper::Item> {
+    let wide = |width_mm: Option<f64>| (width_mm.unwrap_or(contract::DEFAULT_WIDTH_MM) * at.scale).clamp(THINNEST_LINE_MM, paper::MAX_LINE_MM);
+    let dot = |point: [f64; 2], width_mm: f64| paper::Item::disc(at.at(point).into(), width_mm / 2.0);
+    let first = |numbers: &[f64]| pairs([numbers]).next();
+    match &stored.item {
+        Item::Polyline(line) => {
+            let width = wide(line.width_mm);
+            let points = pairs([line.points.as_slice()]).map(|point| at.at(point).into());
+            let stroke = styled(paper::Item::polyline(points, line.closed.unwrap_or(false), width, None), line.style, width);
+            stroke.or_else(|| first(&line.points).map(|point| dot(point, width))).into_iter().collect()
+        }
+        Item::Arc(arc) => {
+            let width = wide(arc.width_mm);
+            let (start, sweep) = (arc.start_deg.rem_euclid(360.0).to_radians(), arc.sweep_deg.to_radians());
+            if arc.radius * at.scale < SMALLEST_PIECE || sweep.abs() < SMALLEST_PIECE {
+                let (sin, cos) = start.sin_cos();
+                let [x, y] = arc.center;
+                return vec![dot([x + arc.radius * cos, y + arc.radius * sin], width)];
+            }
+            let stroke = paper::Item::arc(at.at(arc.center).into(), arc.radius * at.scale, start, sweep, width, None);
+            styled(Some(stroke), arc.style, width).into_iter().collect()
+        }
+        Item::Circle(circle) => {
+            let radius = circle.radius * at.scale;
+            if circle.fill.unwrap_or(false) {
+                return vec![paper::Item::disc(at.at(circle.center).into(), radius.max(SMALLEST_PIECE))];
+            }
+            let width = wide(circle.width_mm);
+            if radius < SMALLEST_PIECE {
+                return vec![dot(circle.center, width)];
+            }
+            let stroke = paper::Item::arc(at.at(circle.center).into(), radius, 0.0, std::f64::consts::TAU, width, None);
+            styled(Some(stroke), circle.style, width).into_iter().collect()
+        }
+        Item::Polygon(polygon) => {
+            let loops = std::iter::once(polygon.outline.as_slice()).chain(polygon.holes.iter().map(Vec::as_slice));
+            if polygon.fill.unwrap_or(true) {
+                let rings = loops.map(|numbers| pairs([numbers]).map(|point| at.at(point).into()));
+                return paper::Item::polygons(rings).into_iter().collect();
+            }
+            let width = wide(polygon.width_mm);
+            loops
+                .filter_map(|numbers| {
+                    let points = pairs([numbers]).map(|point| at.at(point).into());
+                    let stroke = styled(paper::Item::polyline(points, true, width, None), polygon.style, width);
+                    stroke.or_else(|| first(numbers).map(|point| dot(point, width)))
+                })
+                .collect()
+        }
+        Item::Text(_) => {
+            let runs = stored.text.as_ref().map(|text| text.runs.as_slice()).unwrap_or_default();
+            runs.iter()
+                .map(|run| {
+                    let mut run = run.clone();
+                    if at != Placement::PAGE {
+                        run.origin = at.at([run.origin.x, run.origin.y]).into();
+                        run.scale *= at.scale;
+                        for glyph in &mut run.glyphs {
+                            glyph.x *= at.scale;
+                            glyph.rise *= at.scale;
+                            glyph.advance *= at.scale;
+                        }
+                    }
+                    paper::Item::Text(run)
+                })
+                .collect()
+        }
+    }
+}
+
+/// The fonts a stored item's text uses; none for other kinds.
+fn fonts_of(stored: &StoredItem) -> &[Font] {
+    stored.text.as_ref().map(|text| text.fonts.as_slice()).unwrap_or_default()
+}
+
+/// The records a glyph of a font counts toward a paper scene's: itself, and each loop with its
+/// pieces.
+fn glyph_records(glyph: &FontGlyph) -> usize {
+    glyph.outline.iter().fold(1usize, |n, ring| n.saturating_add(1).saturating_add(ring.segs.len()))
+}
+
+/// The fonts a paper scene's table holds so far, by id, and the glyphs of each: what counts toward
+/// the scene's records once, however many runs use it.
+#[derive(Default)]
+struct Tally {
+    records: usize,
+    glyphs: BTreeMap<[u8; 32], BTreeSet<u16>>,
+}
+
+impl Tally {
+    /// The records `group` adds, with the fonts and glyphs of `fonts` the table does not hold yet.
+    fn adds(&self, group: &Group, fonts: &[Font]) -> usize {
+        let font = |font: &Font| {
+            let held = self.glyphs.get(&font.id);
+            let glyphs = font.glyphs.iter().filter(|(id, _)| held.is_none_or(|held| !held.contains(id)));
+            glyphs.map(|(_, glyph)| glyph_records(glyph)).fold(usize::from(held.is_none()), usize::saturating_add)
+        };
+        fonts.iter().map(font).fold(group.records(), usize::saturating_add)
+    }
+    fn take(&mut self, records: usize, fonts: &[Font]) {
+        self.records = self.records.saturating_add(records);
+        for font in fonts {
+            self.glyphs.entry(font.id).or_default().extend(font.glyphs.keys().copied());
+        }
+    }
+}
+
+/// A run of a layer's items drawn in one colour role, as one paper scene for the window: one group
+/// per item, the item's place in its layer as the group's object, in the order sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerScene {
+    /// The role of these items: their own, else the layer's; `None` is the page's ink.
+    pub role: Option<ColorRole>,
+    /// A page has no sheet: the scene's size only satisfies the scene's check, and its items lie
+    /// where the page has them.
+    pub scene: Scene,
+}
+
+/// A layer as paper scenes, in paint order: a new scene starts where the items' colour role changes
+/// and where the next item would take a scene past [`paper::MAX_RECORDS`].
+pub fn layer_scenes(layer: &StoredLayer) -> Vec<LayerScene> {
+    let mut scenes: Vec<LayerScene> = Vec::new();
+    let mut tally = Tally::default();
+    for (index, stored) in layer.items.iter().enumerate() {
+        let role = stored.item.role().or(layer.role);
+        let group = Group { object: index as u64, kind: ITEM_KIND, items: paper_items(stored, Placement::PAGE) };
+        let fonts = fonts_of(stored);
+        let fits =
+            |last: &LayerScene, tally: &Tally| last.role == role && tally.records.saturating_add(tally.adds(&group, fonts)) <= paper::MAX_RECORDS;
+        if !scenes.last().is_some_and(|last| fits(last, &tally)) {
+            scenes.push(LayerScene { role, scene: Scene::new([1.0, 1.0].into(), Vec::new()) });
+            tally = Tally::default();
+        }
+        let records = tally.adds(&group, fonts);
+        tally.take(records, fonts);
+        if let Some(last) = scenes.last_mut() {
+            last.scene.groups.push(group);
+            last.scene.add_fonts(fonts.iter().cloned());
+        }
+    }
+    scenes
+}
+
+/// The page `page` of `plugin` as the session holds it, unless the plugin is turned off.
+fn page_of<'a>(s: &'a Session, plugin: &str, page: &str) -> Option<&'a Page> {
+    s.plugin_state.panels.get(plugin).filter(|_| !s.disabled_plugins.contains(plugin)).and_then(|package| package.pages.get(page))
+}
+
+fn no_page(plugin: &str, page: &str) -> String {
+    format!("plugin {} has no page {} in this session", quoted(plugin), quoted(page))
+}
+
+/// `page.picture`: the visible layers of a page, or the named ones, in paint order, as one SVG or
+/// greyscale PNG framed to their boxes with a 5 mm margin. A page larger than a paper scene's
+/// longest side is drawn smaller to fit, by the reply's `scale`.
+pub fn picture(s: &Session, request: &PagePictureParams) -> Result<PagePicture> {
+    const CMD: &str = "page.picture";
+    let bad = |reason: String| crate::params::bad(CMD, reason);
+    let plugin = reader(s, CMD, request.plugin.as_deref())?;
+    let page = page_of(s, &plugin, &request.page).ok_or_else(|| bad(no_page(&plugin, &request.page)))?;
+    let format = request.format.unwrap_or_default();
+    let png = match (format, request.dpi) {
+        (PictureFormat::Svg, Some(_)) => return Err(bad("`dpi` is for png only".into())),
+        (PictureFormat::Svg, None) => None,
+        (PictureFormat::Png, None) => Some(PngOptions { colour: PngColour::Grey, ..PngOptions::default() }),
+        (PictureFormat::Png, Some(dpi @ contract::MIN_PICTURE_DPI..=contract::MAX_PICTURE_DPI)) => {
+            Some(PngOptions { dpi: f64::from(dpi), colour: PngColour::Grey })
+        }
+        (PictureFormat::Png, Some(dpi)) => {
+            return Err(bad(format!("`dpi` must be {} to {}, not {dpi}", contract::MIN_PICTURE_DPI, contract::MAX_PICTURE_DPI)));
+        }
+    };
+    let extension = match format {
+        PictureFormat::Svg => "svg",
+        PictureFormat::Png => "png",
+    };
+    match &request.path {
+        None if png.is_some() => return Err(bad("a PNG is written to a file: give `path`".into())),
+        None => {}
+        Some(path) => {
+            let named = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case(extension));
+            if path.len() > MAX_PATH_BYTES || !named {
+                return Err(bad(format!("`path` must be a .{extension} file")));
+            }
+            solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+        }
+    }
+    let painted = page.painted();
+    let layers: Vec<&Arc<StoredLayer>> = match &request.layers {
+        None => painted.into_iter().filter(|layer| layer.visible).collect(),
+        Some(names) => {
+            if let Some(missing) = names.iter().find(|name| !page.layers.contains_key(*name)) {
+                return Err(bad(format!("page {} has no layer {}", quoted(&request.page), quoted(missing))));
+            }
+            painted.into_iter().filter(|layer| names.contains(&layer.name)).collect()
+        }
+    };
+    let Some([min_x, min_y, max_x, max_y]) = layers.iter().flat_map(|layer| layer.items.iter().map(|item| item.reach)).reduce(union) else {
+        return Err(bad(format!("page {} has nothing to picture: no item on the layers asked for", quoted(&request.page))));
+    };
+    let side = (max_x - min_x).max(max_y - min_y);
+    let room = paper::MAX_SIDE_MM - 2.0 * PICTURE_MARGIN_MM;
+    let scale = if side > room { room / side } else { 1.0 };
+    let at = Placement { origin: [min_x - PICTURE_MARGIN_MM / scale, min_y - PICTURE_MARGIN_MM / scale], scale };
+    let size = [max_x - min_x, max_y - min_y].map(|length| (length * scale + 2.0 * PICTURE_MARGIN_MM).min(paper::MAX_SIDE_MM));
+
+    let mut groups = Vec::new();
+    let mut fonts: Vec<Font> = Vec::new();
+    let mut tally = Tally::default();
+    let mut counts = Vec::with_capacity(layers.len());
+    for layer in &layers {
+        let mut count = 0usize;
+        for stored in layer.items.iter() {
+            let group = Group { object: groups.len() as u64, kind: ITEM_KIND, items: paper_items(stored, at) };
+            let records = tally.adds(&group, fonts_of(stored));
+            tally.take(records, fonts_of(stored));
+            count = count.saturating_add(records);
+            if tally.records <= paper::MAX_RECORDS {
+                groups.push(group);
+                fonts.extend(fonts_of(stored).iter().cloned());
+            }
+        }
+        counts.push(format!("{} {count}", quoted(&layer.name)));
+    }
+    if tally.records > paper::MAX_RECORDS {
+        let (records, most, layers) = (tally.records, paper::MAX_RECORDS, counts.join(", "));
+        return Err(HostError::LimitExceeded {
+            limit: format!("paper records: page {} asks for {records}, at most {most}; picture fewer layers ({layers})", quoted(&request.page)),
+        }
+        .into());
+    }
+    let mut scene = Scene::new(size.into(), groups);
+    scene.add_fonts(fonts);
+    let prepared = scene.prepare().map_err(|e| bad(e.to_string()))?;
+    let (document, pixels) = match png {
+        None => (
+            solidcraft_io::paper::paper_svg(&prepared, &paper::NoPictures, solidcraft_doc::drawing::DEFAULT_DPI).map_err(|e| bad(e.to_string()))?.0,
+            None,
+        ),
+        Some(options) => {
+            let mut bytes = Vec::new();
+            let written = solidcraft_io::paper::paper_png(&prepared, options, &paper::NoPictures, &mut bytes).map_err(|e| bad(e.to_string()))?;
+            (bytes, Some(written.pixels))
+        }
+    };
+    let bytes = document.len() as u64;
+    let (path, svg) = match &request.path {
+        Some(path) => {
+            // Checked again just before writing, as `drawing.export` does.
+            solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+            solidcraft_io::write_atomic(Path::new(path), &document, false).map_err(|e| EngineError::Other(e.to_string()))?;
+            (Some(path.clone()), None)
+        }
+        None if document.len() > solidcraft_io::MAX_DRAWING_BYTES => {
+            return Err(bad(format!("over {} MiB for the reply: give a path", solidcraft_io::MAX_DRAWING_BYTES >> 20)));
+        }
+        None => (None, Some(String::from_utf8(document).map_err(|e| EngineError::Other(e.to_string()))?)),
+    };
+    Ok(PagePicture {
+        plugin,
+        page: request.page.clone(),
+        format,
+        bytes,
+        size_mm: size,
+        scale,
+        layers: layers.iter().map(|layer| layer.name.clone()).collect(),
+        path,
+        svg,
+        pixels,
+    })
+}
+
+/// Whether `point` lies on a stored item within `band` millimetres: on a stroke's line (its half
+/// width included), inside a fill by the even-odd rule or within the band of its edge, or in a
+/// text's box.
+fn touches(stored: &StoredItem, point: [f64; 2], band: f64) -> bool {
+    if stored.text.is_some() {
+        return holds(&stored.bounds, point, band);
+    }
+    let near = |item: &paper::Item, band: f64| crate::drawing_scene::nearest_stroke(std::slice::from_ref(item), point.into(), band).is_some();
+    paper_items(stored, Placement::PAGE).iter().any(|item| match item {
+        paper::Item::Stroke { width_mm, .. } => near(item, band + width_mm / 2.0),
+        paper::Item::Fill { region } => {
+            let inside = region.loops().filter(|ring| ring.contains(point.into())).count() % 2 == 1;
+            inside
+                || region.loops().any(|ring| near(&paper::Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 1.0, pattern: None }, band))
+        }
+        paper::Item::Text(_) | paper::Item::Picture(_) => false,
+    })
+}
+
+/// The topmost item of a page at `point_mm`, within `band_mm` of it: of the visible, pickable
+/// layers the one painted last (the highest `z`, then the last by name), and in it the item sent
+/// last. The layer's grid finds the items whose box holds the point; the exact item decides,
+/// never the drawn marks. A point or band that isn't a finite number, or a band below 0, hits
+/// nothing.
 pub fn hit(s: &Session, plugin: &str, page: &str, point_mm: [f64; 2], band_mm: f64) -> Result<Option<PageHit>> {
-    let _ = (s, plugin, page, point_mm, band_mm);
-    Err(not_yet("a page hit test"))
+    let page = page_of(s, plugin, page).ok_or_else(|| invalid("page", no_page(plugin, page)))?;
+    if !point_mm.iter().all(|value| value.is_finite()) || !band_mm.is_finite() || band_mm < 0.0 {
+        return Ok(None);
+    }
+    for layer in page.painted().into_iter().rev().filter(|layer| layer.visible && layer.pickable) {
+        for index in layer.near(point_mm, band_mm).into_iter().rev() {
+            if let Some(stored) = layer.items.get(index)
+                && touches(stored, point_mm, band_mm)
+            {
+                return Ok(Some(PageHit { layer: layer.name.clone(), item: stored.item.id().to_string() }));
+            }
+        }
+    }
+    Ok(None)
 }

@@ -178,6 +178,9 @@ pub struct PagePicture {
     pub bytes: u64,
     /// The picture's size in millimetres.
     pub size_mm: [f64; 2],
+    /// Picture millimetres per page millimetre: 1, or less when the page with its margin is larger
+    /// than 5,000 mm a side and is drawn smaller to fit.
+    pub scale: f64,
     /// The layers drawn, in paint order.
     pub layers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

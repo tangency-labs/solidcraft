@@ -27,7 +27,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("plugin?: plugin id (required outside a plugin's run; a plugin reads only its own); page?, layer?: only these; items?: bool (list the items of `layer`); after?: item id to continue after; limit?: 1 to 10000 (default 1000) → pages: [{plugin, page, workspace, shown, bounds_mm, points, layers: [{name, role, z, visible, pickable, items, points, bounds_mm, generation}], list?: [{id, kind, label?, bounds_mm}], more?}]; reads the open design's view state, runs no plugin code"),
     CommandSpec::new("page.picture", "Save Page Picture", crate::checked!("page.picture", picture)).icon("export").noundo().read_only().doc_only().any_part()
         .contract(&TypedContract::<PagePictureParams>::new()).output(output_schema_for::<PagePicture>)
-        .params("plugin?: plugin id (required outside a plugin's run); page: page id; layers?: [layer names] (default: every visible layer); format?: svg|png (default svg; a PNG needs path and is greyscale); path?: file to write; dpi?: 25 to 2400 → {plugin, page, format, bytes, size_mm, layers, path?, svg?, pixels?}; draws the visible layers in paint order, framed to their boxes with a 5 mm margin"),
+        .params("plugin?: plugin id (required outside a plugin's run); page: page id; layers?: [layer names] (default: every visible layer); format?: svg|png (default svg; a PNG needs path and is greyscale); path?: file to write; dpi?: 25 to 2400 → {plugin, page, format, bytes, size_mm, scale, layers, path?, svg?, pixels?}; draws the visible layers in paint order, framed to their boxes with a 5 mm margin, smaller by `scale` when over 5000 mm a side"),
 ];
 
 fn parse<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {

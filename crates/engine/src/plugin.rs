@@ -413,6 +413,7 @@ const FILE_COMMANDS: &[&str] = &[
     "inspect.where_used",
     "motion.export",
     "motion.export_animation",
+    "page.picture",
     "parameters.export",
     "parameters.import",
     "parts.insert",

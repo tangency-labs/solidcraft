@@ -7768,6 +7768,218 @@ mod page {
         set(&mut s, "sample", long(solidcraft_sketch::MAX_TEXT_CHARS)).unwrap();
         let error = set(&mut s, "sample", long(solidcraft_sketch::MAX_TEXT_CHARS + 1)).unwrap_err();
         assert_eq!(limit_of(&error), "text: item \"long\" asks for 1001 characters, at most 1000 characters");
+        let far = json!({"page":"plan","name":"long","items":[{"id":"far","kind":"text","at":[0, 0],"text":"x".repeat(1000),"height_mm":1000}]});
+        let error = set(&mut s, "sample", far).unwrap_err();
+        assert!(
+            matches!(error.host_error(), Some(HostError::InvalidInput { field, reason }) if field == "items.0.text" && reason.starts_with("item \"far\": can't be drawn: ")),
+            "a text further along its line than paper reaches is refused by name: {error}"
+        );
+    }
+
+    #[test]
+    fn page_hit_finds_the_topmost_visible_pickable_item_within_the_band() {
+        use crate::plugin::page::{PageHit, hit};
+        let mut s = page_session(&["sample"]);
+        let doors = json!([
+            {"id":"swing","kind":"arc","center":[0, 0],"radius":10,"start_deg":0,"sweep_deg":90},
+            {"id":"wall","kind":"polyline","points":[0, 50, 100, 50],"width_mm":2}
+        ]);
+        let court =
+            json!({"id":"court","kind":"polygon","outline":[100, 0, 140, 0, 140, 40, 100, 40],"holes":[[110, 10, 130, 10, 130, 30, 110, 30]]});
+        let everything = |id: &str| json!({"id":id,"kind":"polygon","outline":[-1000, -1000, 1000, -1000, 1000, 1000, -1000, 1000]});
+        for layer in [
+            json!({"page":"plan","name":"doors","items":doors}),
+            json!({"page":"plan","name":"rooms","items":[court, square("mat", 100.0, 0.0)]}),
+            json!({"page":"plan","name":"top","z":2,"items":[{"id":"lamp","kind":"circle","center":[102, 35],"radius":3,"fill":true}]}),
+            json!({"page":"plan","name":"hidden","z":5,"visible":false,"items":[everything("veil")]}),
+            json!({"page":"plan","name":"fixed","z":6,"pickable":false,"items":[everything("glass")]}),
+        ] {
+            set(&mut s, "sample", layer).unwrap();
+        }
+        let at = |s: &Session, x: f64, y: f64, band: f64| {
+            hit(s, "sample", "plan", [x, y], band).unwrap().map(|PageHit { layer, item }| format!("{layer}/{item}"))
+        };
+        let on_arc = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert_eq!(at(&s, on_arc, on_arc, 0.1).as_deref(), Some("doors/swing"), "on an arc's line");
+        assert_eq!(at(&s, 7.2, 7.2, 0.1).as_deref(), Some("doors/swing"), "0.18 mm off it: within the band and half the line");
+        assert_eq!(at(&s, 7.4, 7.4, 0.1), None, "0.47 mm off it");
+        assert_eq!(at(&s, 5.0, 5.0, 0.1), None, "inside the arc's box, off its line: the exact item decides");
+        assert_eq!(at(&s, 50.0, 50.9, 0.1).as_deref(), Some("doors/wall"), "a wide line is hit across its width");
+        assert_eq!(at(&s, 50.0, 51.2, 0.1), None);
+        assert_eq!(at(&s, 120.0, 20.0, 0.1), None, "inside the polygon's hole");
+        assert_eq!(at(&s, 105.0, 20.0, 0.1).as_deref(), Some("rooms/court"), "inside its filled part");
+        assert_eq!(at(&s, 99.5, 20.0, 0.1), None, "half a millimetre outside its outline");
+        assert_eq!(at(&s, 99.5, 20.0, 0.6).as_deref(), Some("rooms/court"), "within the band of its edge");
+        assert_eq!(at(&s, 102.0, 2.0, 0.1).as_deref(), Some("rooms/mat"), "of two overlapping items, the one sent later");
+        assert_eq!(at(&s, 102.0, 35.0, 0.1).as_deref(), Some("top/lamp"), "a layer of a higher z is over the others");
+        assert_eq!(at(&s, 500.0, 500.0, 0.1), None, "a hidden layer and an unpickable one are not hit");
+        assert_eq!(at(&s, f64::NAN, 0.0, 0.1), None);
+        assert_eq!(at(&s, 105.0, 20.0, -1.0), None);
+        let error = hit(&s, "sample", "elevation", [0.0, 0.0], 0.1).unwrap_err();
+        assert!(error.to_string().contains("has no page \"elevation\""), "{error}");
+
+        s.plugin_state.ui_caller = Some("sample".into());
+        s.execute("page.show_layer", &json!({"page":"plan","name":"hidden","visible":true})).unwrap();
+        s.plugin_state.ui_caller = None;
+        assert_eq!(at(&s, 500.0, 500.0, 0.1).as_deref(), Some("hidden/veil"), "shown again, it is hit, under the unpickable one");
+        s.disabled_plugins.insert("sample".into());
+        assert!(hit(&s, "sample", "plan", [105.0, 20.0], 0.1).is_err(), "a plugin turned off has no page");
+    }
+
+    #[test]
+    fn page_layers_turn_into_paper_scenes_one_group_per_item_by_colour() {
+        use crate::plugin::page::{Placement, layer_scenes, paper_items};
+        use solidcraft_geom::paper::{Dashes, Item as Paper};
+        let mut s = page_session(&["sample"]);
+        let items = json!([
+            {"id":"dashed","kind":"polyline","points":[0, 0, 10, 0],"width_mm":0.5,"style":"dashed"},
+            {"id":"dotted","kind":"polygon","outline":[0, 0, 10, 0, 10, 10],"fill":false,"width_mm":0.5,"style":"dotted"},
+            {"id":"alarm","kind":"circle","center":[5, 5],"radius":2,"role":"danger"},
+            {"id":"spot","kind":"polyline","points":[3, 3, 3, 3, 3, 3]},
+            {"id":"fine","kind":"polyline","points":[0, 0, 100000, 0],"width_mm":0.000001,"style":"dotted"},
+            {"id":"name","kind":"text","at":[0, 20],"text":"Hall","height_mm":5},
+            {"id":"flat","kind":"polygon","outline":[1, 1, 1, 1, 1, 1]}
+        ]);
+        set(&mut s, "sample", json!({"page":"plan","name":"marks","role":"series-1","items":items})).unwrap();
+        let marks = layer(&s, "sample", "marks").unwrap();
+        let scenes = layer_scenes(marks);
+        let shape = |scene: &crate::plugin::page::LayerScene| (scene.role, scene.scene.groups.iter().map(|group| group.object).collect::<Vec<_>>());
+        use craft_plugin::ui::ColorRole::{Danger, Series1};
+        assert_eq!(
+            scenes.iter().map(shape).collect::<Vec<_>>(),
+            vec![(Some(Series1), vec![0, 1]), (Some(Danger), vec![2]), (Some(Series1), vec![3, 4, 5, 6])],
+            "a new scene where the colour changes; each item one group, its place in the layer"
+        );
+        for scene in &scenes {
+            scene.scene.prepare().unwrap();
+        }
+        let pattern = |index: usize| match paper_items(&marks.items[index], Placement::PAGE).first() {
+            Some(Paper::Stroke { pattern, .. }) => pattern.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(pattern(0), Some(Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 }), "a dash of 6 widths and a gap of 3");
+        assert_eq!(pattern(1), Some(Dashes { lengths_mm: vec![0.5, 0.5], phase_mm: 0.0 }), "a dot every 2 widths");
+        assert_eq!(pattern(4), None, "a line that would need more dashes than paper takes is solid");
+        assert!(matches!(paper_items(&marks.items[3], Placement::PAGE).as_slice(), [Paper::Fill { .. }]), "a line of no length is a dot");
+        assert!(paper_items(&marks.items[6], Placement::PAGE).is_empty(), "a filled polygon that encloses nothing draws nothing");
+        assert_eq!(scenes[2].scene.fonts.len(), 1, "the text's font is in its scene");
+
+        set(&mut s, "sample", json!({"page":"plan","name":"dots","items":[]})).unwrap();
+        s.plugin_state.ui_caller = Some("sample".into());
+        let dots = (0..25_001).map(|n| dot(format!("d{n}"))).collect();
+        crate::plugin::page::set_layer(&mut s, &request("dots", false, dots)).unwrap();
+        let scenes = layer_scenes(layer(&s, "sample", "dots").unwrap());
+        assert_eq!(scenes.iter().map(|scene| scene.scene.groups.len()).collect::<Vec<_>>(), vec![25_000, 1], "4 records a dot: 100,000 a scene");
+        for scene in &scenes {
+            scene.scene.prepare().unwrap();
+        }
+        let lines: Vec<f64> = vec![0.0; 2 * craft_plugin::page::MAX_POINTS_PER_ITEM];
+        crate::plugin::page::set_layer(&mut s, &request("still", false, vec![polyline("still".into(), lines)])).unwrap();
+        let scenes = layer_scenes(layer(&s, "sample", "still").unwrap());
+        scenes[0].scene.prepare().unwrap();
+    }
+
+    #[test]
+    fn page_picture_writes_the_visible_layers_as_svg_and_png() {
+        let mut s = page_session(&["sample"]);
+        let shapes = json!([square("square", 0.0, 0.0), {"id":"ring","kind":"circle","center":[30, 5],"radius":5,"width_mm":0.5}]);
+        set(&mut s, "sample", json!({"page":"plan","name":"shapes","items":shapes})).unwrap();
+        let far = json!({"id":"far","kind":"polyline","points":[0, 500, 900, 500]});
+        set(&mut s, "sample", json!({"page":"plan","name":"notes","visible":false,"items":[far]})).unwrap();
+        let svg = s.execute("page.picture", &json!({"plugin":"sample","page":"plan"})).unwrap();
+        // The square and the ring, 0.25 mm outside it, framed with 5 mm: 45.25 by 20.5 mm.
+        assert_eq!(
+            (&svg["format"], &svg["size_mm"], &svg["scale"], &svg["layers"]),
+            (&json!("svg"), &json!([45.25, 20.5]), &json!(1.0), &json!(["shapes"])),
+            "the hidden layer is not pictured"
+        );
+        let text = svg["svg"].as_str().unwrap();
+        assert_eq!(svg["bytes"], json!(text.len()));
+        assert!(text.contains(r#"width="45.25mm" height="20.5mm" viewBox="0 0 45.25 20.5""#), "{text}");
+        assert!(
+            text.contains(r##"<path fill="#000" stroke="none" fill-rule="evenodd" d="M5 15.25L15 15.25L15 5.25L5 5.25Z"/>"##),
+            "the square: {text}"
+        );
+        assert!(
+            text.contains(r#"<path stroke-width="0.5" d="M40 10.25A5 5 0 0 0 35 5.25A5 5 0 0 0 30 10.25A5 5 0 0 0 35 15.25A5 5 0 0 0 40 10.25Z"/>"#),
+            "the ring: {text}"
+        );
+
+        let named = s.execute("page.picture", &json!({"plugin":"sample","page":"plan","layers":["notes"]})).unwrap();
+        assert_eq!((&named["layers"], &named["size_mm"]), (&json!(["notes"]), &json!([910.25, 10.25])), "a named layer is pictured, shown or not");
+
+        let root = solidcraft_io::vfs::temp_dir().join(format!("sc-page-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("plan.png").to_string_lossy().into_owned();
+        let png = s.execute("page.picture", &json!({"plugin":"sample","page":"plan","format":"png","path":path,"dpi":254})).unwrap();
+        // 10 pixels a millimetre: 45.25 by 20.5 mm is 453 by 205 pixels.
+        assert_eq!((&png["pixels"], &png["path"], png.get("svg")), (&json!([453, 205]), &json!(path), None));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(png["bytes"], json!(bytes.len()));
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(
+            (&bytes[16..20], &bytes[20..24], bytes[25]),
+            (&453u32.to_be_bytes()[..], &205u32.to_be_bytes()[..], 0),
+            "greyscale, its size from dpi and the box"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+
+        set(&mut s, "sample", json!({"page":"plan","name":"long","items":[{"id":"road","kind":"polyline","points":[0, 0, 20000, 0]}]})).unwrap();
+        let wide = s.execute("page.picture", &json!({"plugin":"sample","page":"plan","layers":["long"]})).unwrap();
+        let scale = wide["scale"].as_f64().unwrap();
+        assert!((scale - 4990.0 / 20000.25).abs() < 1e-12, "a page over 5,000 mm a side is drawn smaller to fit: {wide}");
+        assert!((wide["size_mm"][0].as_f64().unwrap() - 5000.0).abs() < 1e-9, "{wide}");
+        assert_eq!(crate::plugin::command_group("page.picture"), Some("file"), "a plugin needs the file group to write a picture");
+        assert_eq!(crate::plugin::command_group("page.layers"), None);
+    }
+
+    #[test]
+    fn page_picture_refuses_what_it_cannot_draw_and_stops_at_100000_records() {
+        let mut s = page_session(&["sample"]);
+        let picture = |s: &mut Session, params: Value| s.execute("page.picture", &params);
+        let error = picture(&mut s, json!({"plugin":"sample","page":"plan"})).unwrap_err();
+        assert!(error.to_string().contains("has nothing to picture"), "{error}");
+        set(&mut s, "sample", json!({"page":"plan","name":"rooms","items":[square("hall", 0.0, 0.0)]})).unwrap();
+        for (params, reason) in [
+            (json!({"page":"plan"}), "`plugin` is required outside a plugin's run"),
+            (json!({"plugin":"sample","page":"elevation"}), "has no page \"elevation\""),
+            (json!({"plugin":"sample","page":"plan","format":"png"}), "a PNG is written to a file: give `path`"),
+            (json!({"plugin":"sample","page":"plan","dpi":300}), "`dpi` is for png only"),
+            (json!({"plugin":"sample","page":"plan","format":"png","path":"plan.png","dpi":24}), "`dpi` must be 25 to 2400, not 24"),
+            (json!({"plugin":"sample","page":"plan","format":"png","path":"plan.png","dpi":2401}), "`dpi` must be 25 to 2400, not 2401"),
+            (json!({"plugin":"sample","page":"plan","path":"plan.png"}), "`path` must be a .svg file"),
+            (json!({"plugin":"sample","page":"plan","layers":["doors"]}), "has no layer \"doors\""),
+        ] {
+            let error = picture(&mut s, params.clone()).unwrap_err();
+            assert!(error.to_string().contains(reason), "{params}: {error}");
+        }
+        let root = solidcraft_io::vfs::temp_dir().join(format!("sc-page-picture-dpi-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // A square of 10 mm with its margin is 20 mm a side: 19.7 pixels at 25 dpi, 1889.8 at 2400.
+        for (dpi, side) in [(25, 20), (2400, 1890)] {
+            let path = root.join(format!("plan-{dpi}.png")).to_string_lossy().into_owned();
+            let png = picture(&mut s, json!({"plugin":"sample","page":"plan","format":"png","path":path,"dpi":dpi})).unwrap();
+            assert_eq!(png["pixels"], json!([side, side]), "{dpi} dpi");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        s.plugin_state.ui_caller = Some("sample".into());
+        let dots = (0..25_000).map(|n| dot(format!("d{n}"))).collect();
+        crate::plugin::page::set_layer(&mut s, &request("rooms", false, dots)).unwrap();
+        s.plugin_state.ui_caller = None;
+        let full = picture(&mut s, json!({"plugin":"sample","page":"plan"})).unwrap();
+        assert_eq!(full["layers"], json!(["rooms"]), "25,000 dots of 4 records each are 100,000 records, the most a picture takes");
+        s.plugin_state.ui_caller = Some("sample".into());
+        crate::plugin::page::set_layer(&mut s, &request("rooms", true, vec![dot("one-more".into())])).unwrap();
+        crate::plugin::page::set_layer(&mut s, &request("walls", false, vec![polyline("north".into(), vec![0.0, 0.0, 1.0, 0.0])])).unwrap();
+        s.plugin_state.ui_caller = None;
+        let error = picture(&mut s, json!({"plugin":"sample","page":"plan"})).unwrap_err();
+        assert_eq!(
+            limit_of(&error),
+            "paper records: page \"plan\" asks for 100007, at most 100000; picture fewer layers (\"rooms\" 100004, \"walls\" 3)"
+        );
+        let walls = picture(&mut s, json!({"plugin":"sample","page":"plan","layers":["walls"]})).unwrap();
+        assert_eq!(walls["layers"], json!(["walls"]), "fewer layers fit");
     }
 
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
