@@ -1242,8 +1242,9 @@ mod convert {
     }
 
     /// Leave out of `ir` the shells without faces (wire edges and free vertices) of each body that
-    /// also has shells with faces, and the regions left with no shell, and say what each body
-    /// touched is then: for each, its name and how many shells went.
+    /// also has shells with faces, with the edges and points only they held, and the regions left
+    /// with no shell, and say what each body touched is then: for each, its name and how many loose
+    /// edges and points went.
     fn drop_loose_shells(ir: &mut CadIr) -> Vec<(Option<String>, usize)> {
         use std::collections::HashSet;
         let faced: HashSet<&str> = ir.model.shells.iter().filter(|s| !s.faces().is_empty()).map(|s| s.region.as_str()).collect();
@@ -1256,11 +1257,38 @@ mod convert {
         if gone.is_empty() {
             return Vec::new();
         }
+        let members: std::collections::HashMap<&str, usize> = ir
+            .model
+            .shells
+            .iter()
+            .filter(|s| gone.contains(s.id.as_str()))
+            .map(|s| (s.id.as_str(), s.wire_edges().len() + s.free_vertices().len()))
+            .collect();
         let mut per_body: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         for r in ir.model.regions.iter().filter(|r| r.shells.iter().any(|s| gone.contains(s.as_str()))) {
-            *per_body.entry(r.body.as_str().to_string()).or_default() += r.shells.iter().filter(|s| gone.contains(s.as_str())).count();
+            *per_body.entry(r.body.as_str().to_string()).or_default() += r.shells.iter().filter_map(|s| members.get(s.as_str())).sum::<usize>();
         }
+        let gone_shells = ir.model.shells.iter().filter(|s| gone.contains(s.id.as_str()));
+        let wire_edges: HashSet<String> = gone_shells.clone().flat_map(|s| s.wire_edges()).map(|e| e.as_str().to_string()).collect();
+        let mut points: HashSet<String> = gone_shells.flat_map(|s| s.free_vertices()).map(|v| v.as_str().to_string()).collect();
         ir.model.shells.retain(|s| !gone.contains(s.id.as_str()));
+        // What only those shells held: their edges no face runs along, and the points no edge,
+        // face or other shell still uses.
+        let faced_edges: HashSet<&str> = ir.model.coedges.iter().map(|c| c.edge.as_str()).collect();
+        let lone = |e: &cadmpeg_ir::topology::Edge| wire_edges.contains(e.id.as_str()) && !faced_edges.contains(e.id.as_str());
+        points.extend(ir.model.edges.iter().filter(|e| lone(e)).flat_map(|e| [e.start.as_str().to_string(), e.end.as_str().to_string()]));
+        let lone_edges: HashSet<String> = ir.model.edges.iter().filter(|e| lone(e)).map(|e| e.id.as_str().to_string()).collect();
+        ir.model.edges.retain(|e| !lone_edges.contains(e.id.as_str()));
+        let used: HashSet<&str> = ir
+            .model
+            .edges
+            .iter()
+            .flat_map(|e| [e.start.as_str(), e.end.as_str()])
+            .chain(ir.model.loops.iter().flat_map(|l| l.vertices().map(|v| v.as_str())))
+            .chain(ir.model.shells.iter().flat_map(|s| s.free_vertices().iter().map(|v| v.as_str())))
+            .collect();
+        let lone_points: HashSet<String> = points.into_iter().filter(|v| !used.contains(v.as_str())).collect();
+        ir.model.vertices.retain(|v| !lone_points.contains(v.id.as_str()));
         for r in &mut ir.model.regions {
             r.shells.retain(|s| !gone.contains(s.as_str()));
         }
