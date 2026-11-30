@@ -24,9 +24,9 @@ pub(crate) use production::report_content_composer_height;
 pub(crate) use production::report_content_extent;
 pub(crate) use production::shared_content_composer_height;
 pub(crate) use production::shared_content_measurement;
-pub(crate) use production::toggle_notes;
 #[cfg(test)]
 pub(crate) use production::timeline_tall;
+pub(crate) use production::toggle_notes;
 pub use solidcraft_ui_kit::panel_runtime::*;
 pub use specimen::*;
 
