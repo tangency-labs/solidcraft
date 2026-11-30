@@ -353,7 +353,8 @@ fn trial(
         }
         let remove = if needs_remove {
             let remove_name = free(&doc, format!("Remove {name}"));
-            let id = doc.add_feature(FeatureKind::Remove { bodies: vec![BodyName(name.to_string())], body_features: Vec::new() }, Some(&remove_name))?;
+            let id =
+                doc.add_feature(FeatureKind::Remove { bodies: vec![BodyName(name.to_string())], body_features: Vec::new() }, Some(&remove_name))?;
             if let Some(f) = doc.feature_mut(id) {
                 f.component = frozen.component;
             }
