@@ -1194,13 +1194,68 @@ fn box_with_a_corner_cut(size: f64) -> R<Solid> {
     asm.finish(0, "box".into(), vec![shell], Kind::Solid)
 }
 
-/// A face of no size between its neighbours (three vertices at one point, three edges of no
-/// length, a triangle of no area in its own parameters: the read refuses it and names it) is left
-/// out, its vertices made one, so the faces beside it meet where it was: the box is the box, and
-/// the note names the face. One a micrometre wide is a face the part has, and stays.
+/// The box with a face of no size on its edge from corner 0 to corner 1: vertices 8 and 9 lie on
+/// that edge 0.1 and 0.2 µm from corner 0, the bottom face runs from corner 1 to 9 and on to 0,
+/// the y = 0 face from 0 to 8, 9 and on to 1, and the face between, on the bottom's plane, runs
+/// from 0 to 9, back to 8 and to 0: three edges no longer than the tolerance, none of them a line
+/// of one point, round a loop that encloses no (u, v) area.
+fn box_with_a_dot() -> R<Solid> {
+    let mut asm = Assembly::new(1e-6, None);
+    let point = |v: usize| match v {
+        0..8 => corner(v),
+        8 => [1e-7, 0.0, 0.0],
+        _ => [2e-7, 0.0, 0.0],
+    };
+    let mut vertices = Vec::new();
+    for v in 0..10 {
+        vertices.push(asm.add_vertex(point(v))?);
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut edge = |asm: &mut Assembly<'_>, a: usize, z: usize| -> R<(u32, bool)> {
+        let key = (a.min(z), a.max(z));
+        let e = match edges.get(&key) {
+            Some(e) => *e,
+            None => {
+                let line = BCurve::Line { start: point(key.0), end: point(key.1) };
+                let (e, _) = asm.add_edge(key.0 as u64 * 16 + key.1 as u64, line, [0.0, 1.0], [vertices[key.0], vertices[key.1]])?;
+                edges.insert(key, e);
+                e
+            }
+        };
+        Ok((e, a < z))
+    };
+    // Each face's corners counter-clockwise about its outward normal, and its plane's axes.
+    let faces: Vec<(Vec<usize>, [f64; 3], [f64; 3])> = vec![
+        (vec![0, 2, 3, 1, 9], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (vec![4, 5, 7, 6], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        (vec![0, 8, 9, 1, 5, 4], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        (vec![2, 6, 7, 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        (vec![0, 4, 6, 2], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        (vec![1, 3, 7, 5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        // The face of no size, last: file face #6.
+        (vec![0, 9, 8], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    let mut shell = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in faces.into_iter().enumerate() {
+        let mut uses = Vec::new();
+        for k in 0..corners.len() {
+            uses.push(edge(&mut asm, corners[k], corners[(k + 1) % corners.len()])?);
+        }
+        let plane = BSurface::Plane { origin: point(corners[0]), u_axis, v_axis };
+        shell.push((asm.add_face(f as u64, plane, vec![Bound::Edges(uses)], Some(0), true)?, true));
+    }
+    asm.finish(0, "box".into(), vec![shell], Kind::Solid)
+}
+
+/// A face of no size between its neighbours (three edges of 0.1 and 0.2 µm along one line, a loop
+/// of no area in its own parameters: the read refuses it for that and names it) is left out, its
+/// vertices made one, so the faces beside it meet where it was: the box is the box, and the note
+/// names the face. One a micrometre wide is a face the part has, and stays. A face whose edges
+/// are lines of one point is not reached: the faces beside it are refused first, their pcurves
+/// refusing those lines, and the body with them, as before.
 #[test]
 fn a_face_of_no_size_that_cannot_be_read_is_left_out_and_named() {
-    let solid = box_with_a_corner_cut(0.0).unwrap();
+    let solid = box_with_a_dot().unwrap();
     let brep = &solid.brep;
     assert_eq!((brep.faces.len(), brep.edges.len(), brep.vertices.len()), (6, 12, 8), "{:?}", solid.notes);
     assert!(!solid.sheet);
@@ -1214,18 +1269,23 @@ fn a_face_of_no_size_that_cannot_be_read_is_left_out_and_named() {
     let kept = box_with_a_corner_cut(1e-3).unwrap();
     assert_eq!((kept.brep.faces.len(), kept.brep.edges.len(), kept.brep.vertices.len()), (7, 15, 10));
     assert!(!kept.notes.iter().any(|n| n.contains("narrower than")), "{:?}", kept.notes);
+
+    let refused = box_with_a_corner_cut(0.0).unwrap_err();
+    assert!(refused.contains("collapsed line"), "{refused}");
 }
 
 /// The box whose bottom face's edges 0 to 1 and 1 to 3 (an L along y = 0 and x = 10) have a face of
-/// no width beside them: vertices 8 and 9 lie where 0 and 3 do, the y = 0 face and the x = 10 face
-/// run to them, and the face between is the L out and back, two pairs of coincident long edges
-/// ((0, 1) with (1, 8), (1, 3) with (1, 9)) and two edges of no length ((0, 8), (3, 9)).
+/// no width beside them: vertex 8 lies on the edge from 0 to 1 and 9 on the one from 1 to 3, each
+/// 0.1 µm from the end of the L, the y = 0 face runs from 0 to 8 and on to 1 and the x = 10 face
+/// from 1 to 9 and on to 3, and the face between is the L out and back along those lines, two
+/// pairs of long edges 0.1 µm apart at most ((0, 1) with (1, 8), (1, 3) with (1, 9)) and two
+/// edges of 0.1 µm ((0, 8), (3, 9)), none a line of one point, round a loop of no (u, v) area.
 fn box_with_an_l_sliver() -> R<Solid> {
     let mut asm = Assembly::new(1e-6, None);
     let point = |v: usize| match v {
         0..8 => corner(v),
-        8 => corner(0),
-        _ => corner(3),
+        8 => [1e-7, 0.0, 0.0],
+        _ => [10.0, 20.0 - 1e-7, 0.0],
     };
     let mut vertices = Vec::new();
     for v in 0..10 {
@@ -1248,10 +1308,10 @@ fn box_with_an_l_sliver() -> R<Solid> {
     let faces: Vec<(Vec<usize>, [f64; 3], [f64; 3])> = vec![
         (vec![0, 2, 3, 1], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
         (vec![4, 5, 7, 6], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
-        (vec![8, 1, 5, 4], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-        (vec![2, 6, 7, 9, 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
-        (vec![8, 4, 6, 2, 0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
-        (vec![1, 9, 7, 5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        (vec![0, 8, 1, 5, 4], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        (vec![2, 6, 7, 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        (vec![0, 4, 6, 2], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        (vec![1, 9, 3, 7, 5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
         // The face of no width, last: file face #6.
         (vec![0, 1, 3, 9, 1, 8], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
     ];
