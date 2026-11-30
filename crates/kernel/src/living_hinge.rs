@@ -3,8 +3,11 @@
 //! inside [`guard`], with its refusals as [`KernelError::Invalid`]. Computes nothing itself.
 
 use solidcore_ops::living_hinge as ops;
-use solidcore_record::living_hinge::{HingeSlot, LivingHingePlan, LivingHingeSpec};
-use solidcore_record::{Loop2, Plane, Region2, Vec2};
+use solidcore_record::living_hinge::HingeSlot;
+use solidcore_record::{Plane, Region2};
+
+pub use solidcore_record::living_hinge::{HingeClip, LivingHingePlan, LivingHingeSpec, SlotKind};
+pub use solidcore_record::{Loop2, Vec2, Vec3};
 
 pub use solidcore_ops::living_hinge::{MAX_SLOTS, PlateFace, PlateOutline};
 

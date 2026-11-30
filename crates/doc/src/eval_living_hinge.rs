@@ -3,8 +3,7 @@
 //! the prisms, apart from each other, are one tool: the plate is cut once, not once per slot.
 
 use super::*;
-use solidcore_record::Loop2;
-use solidcore_record::living_hinge::{LivingHingePlan, LivingHingeSpec, SlotKind};
+use solidcraft_kernel::living_hinge::{LivingHingePlan, LivingHingeSpec, Loop2, SlotKind};
 
 /// The most slots one living hinge cuts into a body. The kernel's boolean and its check take time
 /// that grows with the square of the faces they meet, as for a cell grid's cells.

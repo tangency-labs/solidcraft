@@ -7,8 +7,8 @@ use crate::{
     ui_kit::{BackingTooltipExt as _, choice_row, expr_row},
 };
 use serde_json::{Map, Value, json};
-use solidcore_record::living_hinge::HingeClip;
 use solidcraft_engine::{Sel, doc::FeatureKind};
+use solidcraft_kernel::living_hinge::HingeClip;
 
 const CMD: &str = "solid.living_hinge";
 /// The clip choices, in the order of the Clip row.
@@ -102,8 +102,8 @@ fn tipped<R>(ui: &mut egui::Ui, tip: &str, row: impl FnOnce(&mut egui::Ui) -> R)
 /// projected on the sketch plane, holds a point inside each picked profile. None when no profile
 /// is picked, or no body or more than one qualifies.
 fn plate_under(app: &SolveApp, inputs: &[SelInput]) -> Option<String> {
-    use solidcore_record::{Vec2, Vec3};
     use solidcraft_engine::geom::prelude::*;
+    use solidcraft_kernel::living_hinge::{Vec2, Vec3};
     let ps = crate::selection::items(inputs, 0).profiles();
     let sketch = ps.first()?.0;
     let st = crate::open_meshing::session_world(&app.session);
@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn living_hinge_anchor_takes_the_origin_and_snap_points() {
         use crate::viewport::Hit;
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::living_hinge::Vec3;
         let mut s = Session::default();
         let run = |s: &mut Session, id: &str, p: Value| {
             s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));

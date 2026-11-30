@@ -4,10 +4,9 @@
 //! `crates/doc/src/eval_living_hinge.rs`.
 
 use serde_json::Value;
-use solidcore_record::Loop2;
-use solidcore_record::living_hinge::HingeClip;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, Expr, FeatureKind, MAX_CUT_SLOTS, ProfileSel, SketchId};
+use solidcraft_kernel::living_hinge::{HingeClip, Loop2};
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, profiles};
