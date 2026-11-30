@@ -1,4 +1,4 @@
-//! Built-in model appearances: names, sRGB colours and metalness.
+//! Built-in model appearances: names, sRGB colours and opacity.
 pub const LIBRARY: &[(&str, [u8; 3], f64)] = &[
     ("Aluminum - Satin", [204, 208, 214], 1.0),
     ("Aluminum - Anodized Black", [44, 46, 50], 1.0),

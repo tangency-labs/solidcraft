@@ -311,6 +311,13 @@ impl State<'_> {
     fn is_line(&self, c: usize) -> bool {
         matches!(self.sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }))
     }
+    /// An ellipse's major and minor half-axes with trial values (#24228).
+    fn ellipse_axes(&self, c: usize) -> Option<(f64, f64)> {
+        match self.sk.curves.get(c).map(|x| &x.kind) {
+            Some(CurveKind::Ellipse { c: ci, m, .. }) => Some((self.p(*ci).dist(self.p(*m)), self.radius_of(c))),
+            _ => None,
+        }
+    }
     fn is_freeform(&self, c: usize) -> bool {
         self.sk.curves.get(c).is_some_and(|c| c.kind.is_freeform())
     }
@@ -779,6 +786,9 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                 let (a0, a1) = s.line(a);
                 let (b0, b1) = s.line(b);
                 out.push(a0.dist(a1) - b0.dist(b1));
+            } else if let (Some((major_a, minor_a)), Some((major_b, minor_b))) = (s.ellipse_axes(a), s.ellipse_axes(b)) {
+                // Two ellipses of one size: both half-axes alike (#24228).
+                out.extend([major_a - major_b, minor_a - minor_b]);
             } else {
                 out.push(s.round(a).1 - s.round(b).1);
             }
@@ -1171,6 +1181,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
     let is = |c: usize, f: fn(&CurveKind) -> bool| sk.curves.get(c).is_some_and(|x| f(&x.kind));
     let line = |c: usize| is(c, |k| matches!(k, CurveKind::Line { .. }));
     let arc = |c: usize| is(c, |k| matches!(k, CurveKind::Arc { .. }));
+    let ellipse = |c: usize| is(c, |k| matches!(k, CurveKind::Ellipse { .. }));
     let freeform = |c: usize| is(c, CurveKind::is_freeform);
     // A tangency reads a free-form curve as such, else a line and a round, or two rounds.
     let tangent = |a: usize, b: usize| {
@@ -1210,6 +1221,8 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             ArcSweep { c, .. } | Radius { c, .. } | Diameter { c, .. } | ArcLength { c, .. } => vec![C(c)],
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => vec![L(a), L(b)],
             Equal { a, b } if line(a) => vec![L(a), L(b)],
+            // Two ellipses compare their centres, major-axis ends and minor radii.
+            Equal { a, b } if ellipse(a) => vec![C(a), C(b)],
             Equal { a, b } | Concentric { a, b } | SlotOverallLength { a, b, .. } => vec![R(a), R(b)],
             Tangent { a, b } => tangent(a, b).to_vec(),
             Smooth { a, b } => vec![C(a), C(b)],
