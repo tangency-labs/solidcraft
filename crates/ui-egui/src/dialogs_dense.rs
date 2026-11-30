@@ -25,6 +25,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::InsertDrawing(p) => Some(if p.command.ends_with("dxf") { "sketch.insert_dxf" } else { "sketch.insert_svg" }),
         Kind::InsertAirfoil(_) => Some("sketch.insert_airfoil"),
         Kind::ShaftSpline(_) => Some(crate::dialogs_shaft_spline::COMMAND),
+        Kind::InsertDesign(_) => Some("component.insert_design"),
         Kind::Sketch => Some("sketch.create"),
         Kind::ScaleInk { .. } => Some(crate::brush_3d::SCALE),
         Kind::EditInk(_) => Some(crate::brush_3d::EDIT),
@@ -558,6 +559,9 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         // The cell's profile shows with the Sketch shape only.
         let shown = crate::dialogs_cell_grid::shown_picks(c);
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, shown);
+    } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. })) {
+        // A list of a network's curves names each curve, with its own continuity and strength (#24168).
+        enter |= crate::boundary_curves::input_rows(app, d, ui);
     } else if matches!(d.kind, Kind::Frame(_)) {
         // Corner Overrides shows among Frame Member's own rows, under the corner settings.
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..2);
@@ -568,9 +572,18 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         egui::ScrollArea::vertical().id_salt("loft_rails").max_height(rail_list_height).show(ui, |ui| {
             input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 1..d.inputs.len());
         });
-    } else {
-        input_rows(d, ui, &app.session, app.preferences.origin_plane_names);
+    } else if d.inputs.is_empty() {
         crate::command_sketch::offer_row(app, d, ui);
+    } else {
+        // One scope for the pick rows (#24287): egui numbers the widgets below them after the
+        // rows above, so a row that comes or goes (Extrude's Target Bodies, which follows the
+        // automatic operation as a value is typed) gave every field below a new id, and the
+        // field being typed in lost the keyboard to the shortcuts. A scope counts as one row,
+        // however many it holds.
+        ui.scope(|ui| {
+            input_rows(d, ui, &app.session, app.preferences.origin_plane_names);
+            crate::command_sketch::offer_row(app, d, ui);
+        });
     }
     // When a pick field is active (no widget holds keyboard focus), Tab enters the first
     // control after the pick inputs (e.g. Direction in Extrude) instead of jumping to the app bar.
@@ -616,6 +629,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             enter |= crate::dialogs_shaft_spline::rows(app, ui, k, &d.inputs)
         }
+        Kind::InsertDesign(f) => crate::dialogs_insert_design::rows(ui, f),
         Kind::Sketch => {
             let edge_on = edge_on_origin_planes(&app.cam);
             if !edge_on.is_empty() {
@@ -1842,7 +1856,14 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, ui, k),
         Kind::CapturePosition(k) => enter |= crate::dialogs_capture::rows(app, ui, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, ui, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, spacing, .. } => measure_rows(app, ui, result.as_ref(), show, dual_units, spacing),
+        Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
+            let drawn = labels.hovered_axis;
+            measure_rows(app, ui, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
+            // The view was painted before these rows: paint it again for the new hover.
+            if labels.hovered_axis != drawn {
+                ui.ctx().request_repaint();
+            }
+        }
         Kind::Section { offset, flip, hatch, add, edit } => {
             enter |= expr_row(ui, "Distance", offset);
             ui_kit::options(ui, "feature_options", &mut [("Flip", flip), ("Hatch", hatch)]);
@@ -1996,7 +2017,16 @@ fn measure_spacing_rows(app: &SolveApp, ui: &mut egui::Ui, sp: &Value, dual: boo
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]).
-fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut Option<Shown>, dual: &mut bool, spacing: &mut bool) {
+fn measure_rows(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    r: Option<&Value>,
+    show: &mut Option<Shown>,
+    dual: &mut bool,
+    spacing: &mut bool,
+    hovered_axis: &mut Option<usize>,
+) {
+    *hovered_axis = None;
     let toggle = ui_kit::checkbox(ui, tr!("measure.dual_units"), dual);
     crate::scenario::publish_handle("measure:dual_units", toggle.rect.center());
     let toggle = ui_kit::checkbox(ui, tr!("measure.spacing_option"), spacing);
@@ -2059,11 +2089,11 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
         }
         let delta = b - a;
         for (label, value) in [("ΔX", delta.x), ("ΔY", delta.y), ("ΔZ", delta.z)] {
-            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value.abs(), 1, *dual), None, false));
+            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value.abs(), 1, *dual), None, true));
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
-        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), format!("{angle:.3}°"), None, false));
+        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), format!("{angle:.3}°"), None, true));
     }
     if rows.is_empty() {
         return;
@@ -2072,6 +2102,7 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
     // and every coordinate visible even at high precision in a narrow tool panel.
     if *dual {
         for (key, name, value, choice, copy) in &rows {
+            let top = ui.cursor().top();
             if let Some(choice) = choice {
                 if ui_kit::list_picker(ui, key, name, Some(*choice) == current).clicked() {
                     *show = Some(*choice);
@@ -2082,12 +2113,14 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
                     let size = solidcraft_theme::Tokens::get().form_close_size;
                     let width = (ui.available_width() - size - ui.spacing().item_spacing.x).max(0.0);
                     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report("measure_distance", false));
+                        let report = if key == "distance" { "measure_distance".to_owned() } else { format!("measure_value_{name}") };
+                        let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report(&report, false));
                         crate::scenario::publish_rect(&format!("dialog:report:{key}"), text.rect);
                     });
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-                    let copy = ui_kit::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr_label("Copy"));
-                    crate::scenario::publish_target("measure:copy:distance", copy.rect);
+                    // The button's id comes from its `Ui`: each row's own.
+                    let copy = ui.push_id(key, |ui| ui_kit::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr_label("Copy"))).inner;
+                    crate::scenario::publish_target(&format!("measure:copy:{key}"), copy.rect);
                     if copy.clicked() {
                         ui.ctx().copy_text(value.clone());
                     }
@@ -2096,6 +2129,10 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
                 let legacy = format!("measure_value_{name}");
                 let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report(&legacy, false));
                 crate::scenario::publish_rect(&format!("dialog:report:{key}"), text.rect);
+            }
+            let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+            if let Some(axis) = offset_axis(key).filter(|_| ui.rect_contains_pointer(row)) {
+                *hovered_axis = Some(axis);
             }
         }
         return;
@@ -2116,8 +2153,8 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
                 crate::scenario::publish_rect(&format!("dialog:report:{key}"), cell.rect);
                 row.cell(|ui| {
                     if *copy {
-                        let button = ui_kit::StageBar::icon_action(ui, "copy", solidcraft_ui_text::tr_label("Copy"));
-                        crate::scenario::publish_target("measure:copy:distance", button.rect);
+                        let button = ui.push_id(key, |ui| ui_kit::StageBar::icon_action(ui, "copy", solidcraft_ui_text::tr_label("Copy"))).inner;
+                        crate::scenario::publish_target(&format!("measure:copy:{key}"), button.rect);
                         if button.clicked() {
                             ui.ctx().copy_text(value.clone());
                         }
@@ -2125,6 +2162,9 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
                 });
             });
             crate::scenario::publish_target(&format!("dialog:row:{name}"), response.rect);
+            if let Some(axis) = offset_axis(key).filter(|_| ui.rect_contains_pointer(response.rect)) {
+                *hovered_axis = Some(axis);
+            }
             if let Some(choice) = choice {
                 crate::scenario::publish_target(&format!("dialog:list:{key}"), response.rect);
                 if clicked || response.clicked() {
@@ -2133,6 +2173,11 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
             }
         }
     });
+}
+
+/// The axis (0, 1, 2) whose offset a Measure row with this key shows.
+fn offset_axis(key: &str) -> Option<usize> {
+    ["ΔX", "ΔY", "ΔZ"].iter().position(|axis| *axis == key)
 }
 
 /// The origin planes the view sees edge-on, as lines with nothing to click (#17606): in a top
@@ -2171,7 +2216,7 @@ mod tests {
                             time: Some(frame as f64 / 60.0),
                             ..Default::default()
                         },
-                        |ui| measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, &mut false),
+                        |ui| measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, &mut false, &mut None),
                     );
                     if frame != 2 {
                         continue;
@@ -2225,7 +2270,7 @@ mod tests {
                     },
                     |ui| {
                         ui.set_width(520.0);
-                        ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(result), shown, &mut dual, &mut false));
+                        ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(result), shown, &mut dual, &mut false, &mut None));
                     },
                 )
             };
@@ -2257,6 +2302,19 @@ mod tests {
                     |command| matches!(command, egui::OutputCommand::CopyText(text) if text == &crate::prefs::show_measure(&h.app, 4.0, 1, dual))
                 )
             );
+            // The offsets and the angle copy their own values.
+            let angled = json!({"items":[{"type":"edge"},{"type":"edge"}], "distance_mm":13,"from":[0,0,0],"to":[3,4,12],"angle_deg":30.0});
+            for _ in 0..3 {
+                draw(&mut shown, &angled, vec![]);
+            }
+            let length = |value| crate::prefs::show_measure(&h.app, value, 1, dual);
+            for (key, value) in [("ΔX", length(3.0)), ("ΔY", length(4.0)), ("ΔZ", length(12.0)), ("angle", "30.000°".to_owned())] {
+                let pos = scenario::handle_at(&format!("measure:copy:{key}")).unwrap();
+                draw(&mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, true));
+                let output = draw(&mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, false));
+                let copied = |command: &egui::OutputCommand| matches!(command, egui::OutputCommand::CopyText(text) if *text == value);
+                assert!(output.platform_output.commands.iter().any(copied), "{key}: {:?}", output.platform_output.commands);
+            }
         }
         assert_eq!(h.app.session.undo.len(), undo, "report interactions do not edit the design");
     }

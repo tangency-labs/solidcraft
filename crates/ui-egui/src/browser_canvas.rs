@@ -24,6 +24,8 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     // "Follow a frame in the sketch" clicked: Some(true) ties the image to a construction
     // rectangle in a sketch (Frame Sketch), Some(false) sets it free again (#18405).
     let mut follow: Option<bool> = None;
+    // Edit Sketch clicked: the sketch whose frame the image follows.
+    let mut open_sketch: Option<u64> = None;
     let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
     let title_id = if m.trace {
         "browser.trace_title"
@@ -86,12 +88,17 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Distance"), |ui| ui_kit::length_field(ui, &mut m.distance, &units, decimals));
                     m.distance = m.distance.clamp(0.001, 1e6);
                 }
-            } else if c.anchor.is_some() {
+            } else if let Some(anchor) = &c.anchor {
                 if ui_kit::checkbox_row(ui, "canvas_follow_frame", tr!("browser.canvas_follow_frame"), true) {
                     follow = Some(false);
                 }
                 // Its sketch's points place, turn and size it: only its look is edited here.
                 ui_kit::text(ui, tr!("browser.canvas_anchored"), ui_kit::Text::Note("canvas_anchored"));
+                // Off while its sketch is deleted.
+                let there = app.session.doc.feature(anchor.sketch).is_some();
+                if ui_kit::button(ui, tr!("cmd.sketch_edit"), ui_kit::Button::Enabled(there)).clicked() {
+                    open_sketch = Some(anchor.sketch);
+                }
                 let (mut op, mut flip) = (c.opacity, c.flip);
                 let mut changed =
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Opacity"), |ui| ui_kit::slider(ui, &mut op, 0.0..=1.0, Default::default()))
@@ -148,6 +155,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         None => {}
+    }
+    if let Some(sketch) = open_sketch {
+        app.tree.canvas_panel = None;
+        app.edit_sketch(sketch);
+        return;
     }
     if action == ui_kit::Action::Ok && m.trace {
         if !m.picked_both {
@@ -350,6 +362,24 @@ mod tests {
         png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let data = crate::scenario::image_file(&png);
         h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap()
+    }
+
+    /// An image that follows a sketch's frame offers to edit that sketch.
+    #[test]
+    fn an_anchored_canvas_opens_its_sketch_from_the_panel() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        let sketch = h.app.session.doc.canvases[0].anchor.as_ref().unwrap().sketch;
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(3);
+        h.step(&json!({"widget": "Edit Sketch"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.active_sketch, Some(sketch));
+        assert!(h.app.tree.canvas_panel.is_none());
     }
 
     #[test]

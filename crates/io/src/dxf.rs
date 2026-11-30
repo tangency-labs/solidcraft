@@ -68,16 +68,44 @@ fn pairs(text: &str) -> Vec<(i32, String)> {
     parse_pairs(text).pairs
 }
 
+/// Millimetres per drawing unit for every `$INSUNITS` code the DXF reference lists. 0
+/// (unitless) is taken as millimetres; a code the reference does not list is `None`.
+fn insunits_mm(code: i32) -> Option<f64> {
+    const US_SURVEY_FOOT: f64 = 1_200_000.0 / 3937.0;
+    Some(match code {
+        0 | 4 => 1.0,
+        1 => 25.4,
+        2 => 304.8,
+        3 => 1_609_344.0,
+        5 => 10.0,
+        6 => 1000.0,
+        7 => 1e6,
+        8 => 25.4e-6,
+        9 => 0.0254,
+        10 => 914.4,
+        11 => 1e-7,
+        12 => 1e-6,
+        13 => 1e-3,
+        14 => 100.0,
+        15 => 1e4,
+        16 => 1e5,
+        17 => 1e12,
+        // The astronomical unit (IAU 2012), the Julian light year and the parsec, in millimetres.
+        18 => 149_597_870_700_000.0,
+        19 => 9.460_730_472_580_8e18,
+        20 => 3.085_677_581_491_367e19,
+        21 => US_SURVEY_FOOT,
+        22 => US_SURVEY_FOOT / 12.0,
+        23 => US_SURVEY_FOOT * 3.0,
+        24 => US_SURVEY_FOOT * 5280.0,
+        _ => return None,
+    })
+}
+
 fn units_scale(p: &[(i32, String)]) -> f64 {
-    // $INSUNITS: 1 in, 2 ft, 4 mm, 5 cm, 6 m, 0 unitless (taken as mm).
+    // $INSUNITS; a missing or unlisted code is taken as millimetres.
     let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS");
-    match i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()) {
-        Some(1) => 25.4,
-        Some(2) => 304.8,
-        Some(5) => 10.0,
-        Some(6) => 1000.0,
-        _ => 1.0,
-    }
+    i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()).and_then(insunits_mm).unwrap_or(1.0)
 }
 
 #[derive(Default)]
@@ -322,9 +350,8 @@ fn layered_units_scale(p: &[(i32, String)]) -> Result<f64> {
         let Some((70, value)) = header.get(index + 1) else {
             return Err(IoError::Invalid("invalid DXF INSUNITS field".into()));
         };
-        match value.parse::<i16>() {
-            Ok(0 | 1 | 2 | 4 | 5 | 6) => {}
-            _ => return Err(IoError::Invalid("not supported yet: this DXF INSUNITS value".into())),
+        if value.parse::<i16>().ok().and_then(|code| insunits_mm(i32::from(code))).is_none() {
+            return Err(IoError::Invalid("this DXF INSUNITS value is not a unit the DXF reference lists".into()));
         }
     }
     // The existing helper owns the actual conversion factors; missing or
@@ -559,9 +586,18 @@ fn layered_polyline(entity: &Ent, k: f64, linetype: DxfLinetype, bytes: &mut usi
     // file counters before scanning values to select either representation.
     layered_array_budget::<Vec2>(count, bytes, work)?;
     let nonzero_bulge = entity.f.iter().any(|(code, value)| *code == 42 && *value != 0.0);
-    if flags == 129 || nonzero_bulge {
-        if !matches!(flags, 128 | 129) {
-            return Err(IoError::Invalid("not supported yet: bulged/closed DXF polyline requires flag128/129".into()));
+    // Flag 128 (the linetype pattern runs on through the vertices) matters only for a patterned
+    // linetype. On a continuous layer, a closed (flag 1) or bulged polyline without it is the
+    // same drawing, so it reads as flag 128/129 does.
+    let continuous = linetype == DxfLinetype::Continuous;
+    if flags & !129 != 0 {
+        return Err(IoError::Invalid("invalid layered DXF polyline flags".into()));
+    }
+    if flags & 1 == 1 || nonzero_bulge {
+        if flags & 128 == 0 && !continuous {
+            return Err(IoError::Invalid(
+                "not supported yet: a patterned DXF polyline whose dashes restart at every vertex (flag 128 not set)".into(),
+            ));
         }
         layered_array_count(entity, 10, count)?;
         layered_array_count(entity, 20, count)?;
@@ -578,13 +614,13 @@ fn layered_polyline(entity: &Ent, k: f64, linetype: DxfLinetype, bytes: &mut usi
             .checked_add(extra)
             .filter(|total| *total <= MAX_DRAWING_BYTES)
             .ok_or_else(|| IoError::Invalid("layered DXF geometry byte budget exceeded".into()))?;
-        let closed = flags == 129;
+        let closed = flags & 1 == 1;
         return Ok(DxfShape::BulgedPolyline { vertices: layered_bulged_vertices(entity, count, k, closed)?, closed });
     }
     // All-zero/open records keep the prior Polyline representation and flags.
     // Its wire cannot retain the original variant or signed-zero bulge bits.
-    if flags != 128 && !(flags == 0 && linetype == DxfLinetype::Continuous) {
-        return Err(IoError::Invalid("not supported yet: closed DXF polyline or unrepresented per-segment dash restart".into()));
+    if flags != 128 && !(flags == 0 && continuous) {
+        return Err(IoError::Invalid("not supported yet: a patterned DXF polyline whose dashes restart at every vertex (flag 128 not set)".into()));
     }
     layered_array_count(entity, 10, count)?;
     layered_array_count(entity, 20, count)?;
@@ -2223,7 +2259,16 @@ mod tests {
             let file = read_dxf_file(&text).unwrap();
             assert_eq!(file.entities()[0].geometry(), &DxfShape::Circle { c: Vec2::new(millimetres, 0.0), r: millimetres });
         }
-        for value in ["3", "7", "1.0", "nan", "32768"] {
+        // Every other unit the DXF reference lists reads too, in the layered reader and the sketch
+        // import; codes the reference does not list are still refused.
+        for (unit, millimetres) in [("3", 1_609_344.0), ("7", 1e6), ("9", 0.0254), ("13", 1e-3), ("21", 1_200_000.0 / 3937.0)] {
+            let text = format!(
+                "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{unit}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n10\n1\n20\n0\n40\n1\n0\nENDSEC\n0\nEOF\n"
+            );
+            assert_eq!(read_dxf_file(&text).unwrap().entities()[0].geometry(), &DxfShape::Circle { c: Vec2::new(millimetres, 0.0), r: millimetres });
+            assert_eq!(read_dxf(&text).unwrap(), vec![Geom2::Circle(Vec2::new(millimetres, 0.0), millimetres)], "{unit}");
+        }
+        for value in ["25", "-1", "1.0", "nan", "32768"] {
             let text = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{value}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n");
             assert!(read_dxf_file(&text).is_err(), "{value}");
         }
@@ -2596,6 +2641,35 @@ mod tests {
         }
     }
 
+    /// A sketch takes MTEXT's text, not its formatting codes; TEXT keeps its backslashes.
+    #[test]
+    fn sketch_import_reads_formatted_mtext_as_its_text() {
+        let mtext = |value: &str| {
+            format!(
+                "0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n1\n20\n2\n40\n3\n1\n{value}\n0\nTEXT\n10\n0\n20\n0\n40\n1\n1\n{value}\n0\nENDSEC\n0\nEOF\n"
+            )
+        };
+        let texts = |value: &str| -> Vec<String> {
+            read_dxf(&mtext(value)).unwrap().into_iter().filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text) } else { None }).collect()
+        };
+        assert_eq!(
+            texts("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d"),
+            vec!["Hello x/y\n50\u{b0}".to_string(), "{\\fArial|b1;Hello} \\Sx^y;\n50%%d".to_string()]
+        );
+        // A code the decoder does not take is left as it was read before.
+        assert_eq!(texts("\\Hbad\\Pnext")[0], "\\Hbad\nnext");
+        // The layered reader reads the same text.
+        let file = read_dxf_file(
+            &mtext("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d").replace("0\nTEXT\n10\n0\n20\n0\n40\n1\n1\n{\\fArial|b1;Hello} \\Sx^y;\\P50%%d\n", ""),
+        )
+        .unwrap();
+        assert!(
+            matches!(file.entities()[0].geometry(), DxfShape::Text { text, .. } | DxfShape::AlignedText { text, .. } if text == "Hello x/y\n50\u{b0}"),
+            "{:?}",
+            file.entities()[0].geometry()
+        );
+    }
+
     #[test]
     fn existing_input_byte_cap_is_inclusive_before_parsing() {
         let prefix = "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n999\n";
@@ -2792,6 +2866,27 @@ mod tests {
             let changed = text.replacen("40\n2\n40\n2\n40\n2\n40\n5\n40\n5\n40\n5\n", knots, 1);
             assert!(read_dxf_file(&changed).is_err());
         }
+    }
+
+    #[test]
+    fn layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128() {
+        // The slot of `round_trip_and_polyline_bulges`, flag 1 (closed) without 128, in inches.
+        let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n4\n70\n1\n10\n0\n20\n0\n10\n2\n20\n0\n42\n1\n10\n2\n20\n1\n10\n0\n20\n1\n42\n1\n0\nENDSEC\n0\nEOF\n";
+        let file = read_dxf_file(dxf).unwrap();
+        let v = |x: f64, y: f64, bulge: f64| crate::DxfVertex { at: Vec2::new(x * 25.4, y * 25.4), bulge };
+        assert_eq!(
+            file.entities()[0].geometry(),
+            &DxfShape::BulgedPolyline { vertices: vec![v(0.0, 0.0, 0.0), v(2.0, 0.0, 1.0), v(2.0, 1.0, 0.0), v(0.0, 1.0, 1.0)], closed: true }
+        );
+        // Open with a bulge, flag 0; and closed without bulges.
+        let open = dxf.replacen("70\n1\n10", "70\n0\n10", 1).replacen("42\n1\n0\nENDSEC", "0\nENDSEC", 1);
+        assert!(matches!(read_dxf_file(&open).unwrap().entities()[0].geometry(), DxfShape::BulgedPolyline { closed: false, .. }));
+        let square = dxf.replace("42\n1\n", "");
+        assert!(
+            matches!(read_dxf_file(&square).unwrap().entities()[0].geometry(), DxfShape::BulgedPolyline { closed: true, vertices } if vertices.len() == 4)
+        );
+        // Flags other than 1 and 128 are not polyline flags.
+        assert!(read_dxf_file(&dxf.replacen("70\n1\n10", "70\n3\n10", 1)).unwrap_err().to_string().contains("flags"));
     }
 
     #[test]
@@ -3509,7 +3604,9 @@ mod tests {
                     closed: true
                 }
             );
-            assert!(read_dxf_file(&text.replacen("70\n129\n", "70\n1\n", 1)).is_err());
+            // Flag 1 without 128 used to be refused. On a continuous layer it is the same drawing
+            // as 129 (`layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128`).
+            assert_eq!(read_dxf_file(&text.replacen("70\n129\n", "70\n1\n", 1)).unwrap().entities()[0].geometry(), file.entities()[0].geometry());
             assert!(read_dxf_file(&text.replacen("70\n129\n", "70\n128\n", 1)).is_err());
             assert!(read_dxf_file(&text.replacen("10\n2\n", "10\n-2\n", 1)).is_err());
         }
@@ -3564,9 +3661,9 @@ mod tests {
             ("90\n2\n", "90\n2\n90\n2\n"),
             ("90\n2\n", "90\n2.0000000000000001\n"),
             ("90\n2\n", "90\n2147483648\n"),
+            // Flags 0 and 1 used to be refused. On this continuous layer they read now
+            // (`layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128`).
             ("70\n128\n", ""),
-            ("70\n128\n", "70\n0\n"),
-            ("70\n128\n", "70\n1\n"),
             ("70\n128\n", "70\n130\n"),
             ("70\n128\n", "70\n128\n70\n128\n"),
             ("70\n128\n", "70\n128.0000000000000001\n"),

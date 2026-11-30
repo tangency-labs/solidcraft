@@ -1780,8 +1780,11 @@ impl On {
 
     /// Whether `uv` is at a pole along each direction, or within `reach` mm of one
     /// ([`SurfaceEval::pole_within`]): there the parameter is as free as at the pole itself.
+    /// A point a little past its patch whose pole certificate falls short of the reach is no
+    /// pole here ([`SurfaceEval::pole_if_certified`]): the offsets then follow from continuity
+    /// and a wrong loop is caught by the checks after.
     fn pole(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2]> {
-        Ok(self.surface.pole_within(uv, reach)?)
+        Ok(self.surface.pole_if_certified(uv, reach)?)
     }
 
     /// The loop's uses moved by whole periods so each starts where the one before it ends (in

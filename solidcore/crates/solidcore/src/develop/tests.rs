@@ -10,9 +10,10 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use super::plane::{from_angle, Box2, Planar, X, Y};
 use super::seg::{area, ccw, polygon, SegMeasure};
 use super::{
-    develop, flat_hole_masses, fold, hole_masses, Anchor, Bend, Corner, CornerRelief, Datum,
-    Development, EdgeFrom, HoleBend, HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap,
-    Panel, Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, ZoneEnds,
+    develop, flat_hole_masses, fold, hole_masses, overlap_across, shared_edge_ways, zone_middle,
+    zones_cross, Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, HoleBend,
+    HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap, Panel, Refusal, Relief, Rigid2,
+    Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, Zone, ZoneEnds,
 };
 use crate::eval::vec::VecExt;
 use crate::math::Vec2;
@@ -1134,7 +1135,9 @@ fn a_corner_relief_is_centered_where_the_bends_cross() {
 
 /// A bend relief: where the base runs on past the bend's end at x = 80, a slot 2 wide past it,
 /// from 1 inside the base's tangent line (y = 4) out through the base's edge. At the end at
-/// x = 20 the base runs on less far than a slot 30 wide, and none is cut.
+/// x = 20 the base runs on less far than a slot 30 wide: no slot is cut, and the base's band
+/// goes from its tangent line out, past its edge at x = 0, so nothing of it lies against the
+/// zone's end.
 #[test]
 fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     let mut b = bend(FRAC_PI_2, Datum::Sharp, (20.0, 80.0));
@@ -1153,6 +1156,15 @@ fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     let [slot] = cuts.as_slice() else {
         panic!("one relief: {:?}", dev.trims)
     };
+    let band = dev
+        .trims
+        .iter()
+        .find(|t| t.panel == 0)
+        .map(|t| bounds(&t.region));
+    assert!(
+        band.is_some_and(|b| b.min.x < 0.0 && (b.max.y - 4.0).abs() < 1e-9),
+        "{band:?}"
+    );
     let sb = bounds(slot);
     assert!(
         (sb.min.x - 80.0).abs() < 1e-9
@@ -1935,7 +1947,7 @@ fn slanted_bracket(relief: Relief) -> Sheet {
 }
 
 /// The points of a zone's outline at its start (x below 50), strictly between its tangent lines.
-fn zone_start_points(zone: &super::Zone, near_y: f64, far_y: f64) -> Vec<Vec2> {
+fn zone_start_points(zone: &Zone, near_y: f64, far_y: f64) -> Vec<Vec2> {
     zone.region
         .outer
         .segs
@@ -2125,12 +2137,7 @@ fn a_note_beside_a_hole_stands_level_with_its_centre_clear_of_its_rim() {
 
 /// A bracket's panels, their material in the flat, its bend's zone as holes reach it, and the
 /// zone itself ([`perforated_bracket`]).
-type PerforatedBracket = (
-    Vec<HolePanel>,
-    Vec<(usize, Region2)>,
-    Vec<HoleBend>,
-    super::Zone,
-);
+type PerforatedBracket = (Vec<HolePanel>, Vec<(usize, Region2)>, Vec<HoleBend>, Zone);
 
 /// The bracket's base and flange as panels a perforation hole may lie on (each panel's frame in
 /// space and its place in the flat), each panel's material in the flat, and its bend's zone: the
@@ -2338,7 +2345,7 @@ fn circle_loop(c: Vec2, r: f64) -> Loop2 {
 }
 
 /// The bracket's one zone, laid out from its base.
-fn only_zone(sheet: &Sheet) -> super::Zone {
+fn only_zone(sheet: &Sheet) -> Zone {
     let dev = match develop(sheet, &[(0, Rigid2::IDENTITY)]) {
         Ok(d) => d,
         Err(e) => panic!("the bracket lays out: {e:?}"),
@@ -2527,4 +2534,124 @@ fn a_hole_under_a_bend_laid_out_too_far_to_carry_is_refused() {
         })
     ));
     assert!(develop(&sheet, &[(0, Rigid2::IDENTITY)]).is_ok());
+}
+
+/// A bend's zone `w` wide along x from 0 to `len`, its near edge on y = 0.
+fn zone_along_x(len: f64, w: f64) -> Zone {
+    Zone {
+        joint: 0,
+        region: rect(0.0, 0.0, len, w),
+        near: [Vec2::new(0.0, 0.0), Vec2::new(len, 0.0)],
+        far: [Vec2::new(0.0, w), Vec2::new(len, w)],
+        panels: [0, 1],
+        cuts: Vec::new(),
+    }
+}
+
+/// A zone whose near edge has no length.
+fn zone_of_no_length() -> Zone {
+    Zone {
+        near: [Vec2::new(3.0, 3.0); 2],
+        ..zone_along_x(10.0, 2.0)
+    }
+}
+
+#[test]
+fn a_zones_middle_and_whether_two_bends_lines_cross() {
+    let z = zone_along_x(10.0, 2.0);
+    assert!(near(zone_middle(&z), Vec2::new(5.0, 1.0)));
+    // A bend across it crosses it; one along it, either way, does not, nor one of no length.
+    let across = Zone {
+        near: [Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0)],
+        far: [Vec2::new(-2.0, 0.0), Vec2::new(-2.0, 10.0)],
+        ..z.clone()
+    };
+    let back = Zone {
+        near: [Vec2::new(10.0, 5.0), Vec2::new(0.0, 5.0)],
+        far: [Vec2::new(10.0, 7.0), Vec2::new(0.0, 7.0)],
+        ..z.clone()
+    };
+    assert!(zones_cross(&z, &across) && zones_cross(&across, &z));
+    assert!(!zones_cross(&z, &back) && !zones_cross(&z, &z));
+    let none = zone_of_no_length();
+    assert!(!zones_cross(&z, &none) && !zones_cross(&none, &across));
+}
+
+#[test]
+fn a_piece_running_into_another_across_its_bend_reads_its_overrun_and_their_overlap() {
+    // A flange 10 long hanging from the zone, from y 2 to 12, meets the far side of a hole that
+    // holds y 9 to 11 of it: its far end lies 3 past where they first meet, and they overlap by 2.
+    let z = zone_along_x(10.0, 2.0);
+    let flange = rect(1.0, 2.0, 9.0, 12.0);
+    assert_eq!(
+        overlap_across(&flange, &[rect(1.0, 9.0, 9.0, 11.0)], &z),
+        Some((3.0, 2.0))
+    );
+    // A flange hanging the other way is read away from the bend on its own side.
+    let below = rect(1.0, -10.0, 9.0, 0.0);
+    assert_eq!(
+        overlap_across(&below, &[rect(1.0, -10.0, 9.0, -7.0)], &z),
+        Some((3.0, 3.0))
+    );
+    assert_eq!(
+        overlap_across(&flange, &[rect(1.0, 9.0, 9.0, 11.0)], &zone_of_no_length()),
+        None
+    );
+}
+
+#[test]
+fn a_curved_pieces_overrun_across_its_bend_is_read_off_the_curve_not_its_control_points() {
+    // A piece from y 2 to the top of a cubic whose control points reach y 22: the curve itself
+    // reaches only 17 (2 + ¾ × 20, at its middle), so where it meets a part held from y 3 to 4 its
+    // far end lies 14 past where they first meet, not 19.
+    let z = zone_along_x(10.0, 2.0);
+    let piece = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: Vec2::new(1.0, 2.0),
+                    b: Vec2::new(9.0, 2.0),
+                },
+                Seg2::Cubic {
+                    p0: Vec2::new(9.0, 2.0),
+                    p1: Vec2::new(9.0, 22.0),
+                    p2: Vec2::new(1.0, 22.0),
+                    p3: Vec2::new(1.0, 2.0),
+                },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let read = overlap_across(&piece, &[rect(4.0, 3.0, 6.0, 4.0)], &z);
+    assert!(
+        read.is_some_and(
+            |(past, overlap)| (past - 14.0).abs() < 1e-6 && (overlap - 1.0).abs() < 1e-12
+        ),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn the_edges_two_pieces_share_are_read_along_and_across_the_bend() {
+    let z = zone_along_x(10.0, 2.0);
+    let flange = rect(1.0, 2.0, 9.0, 12.0);
+    // Its tip on an edge along the bend: 8 along.
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(0.0, 12.0, 10.0, 20.0), &z),
+        Some((8.0, 0.0))
+    );
+    // Its side on an edge across the bend: 10 across; the corner they also touch at is no edge.
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(9.0, 0.0, 15.0, 12.0), &z),
+        Some((0.0, 10.0))
+    );
+    // Apart, they share nothing.
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(20.0, 0.0, 30.0, 12.0), &z),
+        Some((0.0, 0.0))
+    );
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(0.0, 12.0, 10.0, 20.0), &zone_of_no_length()),
+        None
+    );
 }
