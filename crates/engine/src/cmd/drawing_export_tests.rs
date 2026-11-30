@@ -289,6 +289,8 @@ fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
     // though not wanted, so every wanted edge is reported.
     let moved = Edge { at: (5e-4, 1e-4), ..all[0] };
     assert_eq!(unexcused_losses(&all, &[moved], tol, size), all.to_vec());
+    // The bound itself is excused: 100 tolerances = 2e-3 mm, on a part 1e-3 mm across.
+    assert!(unexcused_losses(&[edge(true, 0.0, 0.0, 2e-3)], &[], tol, size).is_empty());
     // An edge not wanted excuses nothing.
     assert_eq!(unexcused_losses(&all, &[edge(true, 0.0, 0.0, 0.3)], tol, size), all.to_vec());
 }
@@ -310,9 +312,15 @@ fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
 /// Which applies comes from the body's record tolerance `tol`, an absolute length (2e-5 mm for
 /// a box) and so the same rule at every size: a jog no longer than `tol` is closed, whatever the
 /// part's size, and the view says so, naming the step and the tolerance; a jog longer than ten
-/// times `tol` is cut. Between `tol` and ten times it the kernel may still merge the jog's ends,
-/// so the cut is either exact or refused in words naming the step. A lost outline edge is
-/// excused only by its length against the tolerance ([`unexcused_losses`]).
+/// times `tol` is cut; between `tol` and ten times it is cut too. A jog is classified by the
+/// value DECLARED, never by the difference of the coordinates placed: a declared `tol` is placed
+/// by [`place_jog`] no longer than `tol` (one ulp down at a time; `y + tol` rounds) and must be
+/// closed, at every size. A declared jog under [`MIN_LENGTH`] (the relative 1e-6 of the smallest
+/// boxes, 1e-9 mm) is not a line (a leg of the line is at least [`MIN_LENGTH`] long), so those are
+/// left out by that bound alone. No valid line here is refused: the legs lie inside the box, and
+/// the one refusal the kernel forces needs a part 1e4 mm across with a leg on its face y = 0,
+/// beyond this sweep's sizes. A lost outline edge is excused only by its length against the
+/// tolerance ([`unexcused_losses`]), and every section must draw some outline edge.
 #[test]
 fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
     use solidcore_record::Seg2;
@@ -352,10 +360,30 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             .collect()
     }
 
+    /// The upper leg's `y` for a jog declared above the leg at `y`, placed so the step the
+    /// coordinates hold is on the declared side of `tol` (no longer than `tol` when declared
+    /// `<= tol`, and at least [`MIN_LENGTH`]; longer than `tol` otherwise).
+    fn place_jog(y: f64, jog: f64, tol: f64) -> f64 {
+        let (down, up) = (|v: f64| f64::from_bits(v.to_bits() - 1), |v: f64| f64::from_bits(v.to_bits() + 1));
+        let mut y2 = y + jog;
+        if jog <= tol {
+            while y2 - y > tol {
+                y2 = down(y2);
+            }
+            while y2 - y < MIN_LENGTH {
+                y2 = up(y2);
+            }
+        } else {
+            while y2 - y <= tol {
+                y2 = up(y2);
+            }
+        }
+        y2
+    }
+
     #[derive(Debug)]
     enum Want {
         Closed,
-        CutOrRefused,
         Cut,
     }
     let mut failures = Vec::new();
@@ -364,7 +392,6 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             let (paper, model) = scale.split_once(':').unwrap();
             paper.parse::<f64>().unwrap() / model.parse::<f64>().unwrap()
         };
-        let absolute = [MIN_LENGTH, 3e-6, 1e-5, 2e-5, 3e-5, 1e-4, 1e-3];
         let relative = [1e-6, 1e-4, 1e-2, 0.25].map(|f| f * k);
         let y = 0.1 * k;
         let mut s0 = Session::default();
@@ -392,27 +419,28 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
             let drawn = outline_edges(&s, sheet, &section, ratio);
             let lost = unexcused_losses(&straight, &drawn, tol, k);
+            // At 1e-3 mm every edge may be excused, so the drawing must at least hold an outline.
+            if drawn.is_empty() {
+                failures.push(format!("box {k} mm: its straight section draws no outline edge"));
+            }
             if !lost.is_empty() {
                 failures.push(format!("box {k} mm: its straight section's outline loses {lost:?} (drawn {drawn:?})"));
             }
         }
-        // Each jog as the line's points hold it: y + jog rounds, most at the largest boxes.
-        let jogs = absolute.into_iter().chain(relative).map(|jog| (y + jog) - y);
-        for jog in jogs.filter(|&jog| (MIN_LENGTH..=0.3 * k).contains(&jog)) {
+        // Each jog by its declared value (the exact tolerance among them); a declared jog under
+        // MIN_LENGTH is no line (see the doc), one over 0.3k leaves the box's depth.
+        let absolute = [MIN_LENGTH, 3e-6, 1e-5, 0.5 * tol, tol, 3e-5, 1e-4, 1e-3];
+        for jog in absolute.into_iter().chain(relative).filter(|&jog| (MIN_LENGTH..=0.3 * k).contains(&jog)) {
+            let upper = place_jog(y, jog, tol);
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"length": k, "width": 0.5 * k, "height": 0.2 * k, "body_name": "Block"}));
-            let want = if jog <= tol {
-                Want::Closed
-            } else if jog <= 10.0 * tol {
-                Want::CutOrRefused
-            } else {
-                Want::Cut
-            };
+            // Declared jog <= tol closes; anything longer is cut, from tol to ten tol and beyond.
+            let want = if jog <= tol { Want::Closed } else { Want::Cut };
             run(&mut s, "drawing.create", json!({}));
             let sheet = s.drawing("test").unwrap().sheets[0].id;
             let top =
                 run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": scale, "position_mm": [150, 170]}));
-            let points = json!([[-0.1 * k, y], [0.5 * k, y], [0.5 * k, y + jog], [1.1 * k, y + jog]]);
+            let points = json!([[-0.1 * k, y], [0.5 * k, y], [0.5 * k, upper], [1.1 * k, upper]]);
             let section = run(
                 &mut s,
                 "drawing.view.section",
@@ -421,16 +449,16 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
             let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap().clone();
             let drawn = outline_edges(&s, sheet, &section, ratio);
+            if drawn.is_empty() {
+                failures.push(format!("box {k} mm, jog {jog:e}: the section draws no outline edge, {view}"));
+            }
             let hatched = view["hatches"].as_array().is_some_and(|h| h.len() == 1);
             let reason = view["reason"].as_str().unwrap_or_default().to_owned();
             let whole = |outline: &[Edge]| view["status"] == "drawn" && hatched && unexcused_losses(outline, &drawn, tol, k).is_empty();
             // A closed step is said: its length and the tolerance, and that it was closed.
             let says_closed = reason.contains("step") && reason.contains("tolerance") && reason.contains("closed") && !reason.contains("uncut");
-            let refused = view["status"] == "drawn" && !reason.is_empty() && !hatched;
-            let named_step = refused && reason.contains("drawn uncut") && reason.contains("step") && !reason.contains("SMLib");
             let ok = match want {
                 Want::Closed => whole(&straight) && says_closed,
-                Want::CutOrRefused => (whole(&jogged) && reason.is_empty()) || named_step,
                 Want::Cut => whole(&jogged) && reason.is_empty(),
             };
             if !ok {

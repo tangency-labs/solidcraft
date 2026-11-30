@@ -343,6 +343,31 @@ fn a_step_no_longer_than_the_tolerance_is_closed() {
     assert_eq!(two.closed_within(2e-6).unwrap(), want);
 }
 
+/// The upper leg's `y` for a step declared as `jog` above the leg at `y`, placed so that the step
+/// the coordinates hold is on the declared side of `tol`: no longer than `tol` when `jog <= tol`,
+/// longer when it is more. `y + jog` rounds (by half an ulp of `y`, 5e-13 mm at 2000 mm), so a
+/// step declared as exactly `tol` is generally not exactly representable; it is placed one ulp
+/// at a time down onto the closed side (never below [`MIN_LENGTH`]), which keeps the declared
+/// class and is the nearest placeable step to `tol` from within it.
+fn place_step(y: f64, jog: f64, tol: f64) -> f64 {
+    let step = |y2: f64| y2 - y;
+    let mut y2 = y + jog;
+    let (down, up) = (|v: f64| f64::from_bits(v.to_bits() - 1), |v: f64| f64::from_bits(v.to_bits() + 1));
+    if jog <= tol {
+        while step(y2) > tol {
+            y2 = down(y2);
+        }
+        while step(y2) < MIN_LENGTH {
+            y2 = up(y2);
+        }
+    } else {
+        while step(y2) <= tol {
+            y2 = up(y2);
+        }
+    }
+    y2
+}
+
 /// A step of an offset cutting line is closed by the body's tolerance, one rule at every part
 /// size: the record tolerance `tol` is an absolute length (2e-5 mm for a box), the same for a
 /// 1 micron part and a 10 m one, and two vertices closer than it are one vertex to the body.
@@ -357,10 +382,11 @@ fn a_step_no_longer_than_the_tolerance_is_closed() {
 ///   refusal the kernel forces needs a part 1e4 mm or more across with a leg on a body face
 ///   (`a_step_the_kernel_cannot_cut_on_a_large_part_is_refused_in_words`).
 ///
-/// The steps are `tol` less and more one part in a thousand, not `tol` itself: at `a` of 2000 mm
-/// a coordinate rounds by 5e-13 mm, so a step placed at exactly `tol` could land either side of
-/// it, while the part in a thousand (2e-8 mm) is far more than any rounding. Each case is
-/// judged by the step it is given, never by a difference of the coordinates placed.
+/// The steps include `tol` itself and `tol` less and more one part in a thousand (2e-8 mm, far
+/// more than the rounding of a coordinate, 5e-13 mm at 2000 mm). Each case is judged by the
+/// step DECLARED, never by a difference of the coordinates placed: [`place_step`] puts the
+/// upper leg so the placed step is on the declared side of `tol`, so a step declared as `tol`
+/// is placed no longer than `tol` and must be closed.
 ///
 /// The sizes run 1e-3 to 1e4 mm (the tolerance is 0.02 of the smallest and 2e-9 of the
 /// largest), the steps from [`MIN_LENGTH`] to ten tolerances; a thin wall (`d` 50 tolerances, 1 mm
@@ -377,16 +403,17 @@ fn an_offset_section_closes_a_step_within_the_tolerance_at_every_part_size() {
         assert_eq!(body.record().tolerance, tol, "the record tolerance is one absolute length");
         let block = crate::ModelBody::new("Block".into(), body, 1);
         let a = 0.2 * d;
-        for jog in [MIN_LENGTH, 3e-6, 0.5 * tol, tol * (1.0 - 1e-3), tol * (1.0 + 1e-3), 3e-5, 1e-4, 2e-4, 1e-3] {
-            // A step the coordinates cannot place (a is far larger) is not a step of the line.
-            if (a + jog) - a < MIN_LENGTH {
+        for jog in [MIN_LENGTH, 3e-6, 0.5 * tol, tol * (1.0 - 1e-3), tol, tol * (1.0 + 1e-3), 3e-5, 1e-4, 2e-4, 1e-3] {
+            let upper = place_step(a, jog, tol);
+            // Every declared step is placeable (a is at most 1e3 mm, an ulp of 1.2e-13 mm).
+            if upper - a < MIN_LENGTH || (jog <= tol) != (upper - a <= tol) {
+                failures.push(format!("box {w} x {d} x {h}, jog {jog:e}: the step cannot be placed ({a} to {upper})"));
                 continue;
             }
-            let stepped =
-                line(SectionKind::Offset, &[(-0.1 * w, a), (0.5 * w, a), (0.5 * w, a + jog), (1.1 * w, a + jog)], ArrowSide::Right).unwrap();
+            let stepped = line(SectionKind::Offset, &[(-0.1 * w, a), (0.5 * w, a), (0.5 * w, upper), (1.1 * w, upper)], ArrowSide::Right).unwrap();
             let cut = block.offset_section(&stepped, &parent);
             let kept = |y: f64| y.min(d);
-            let (closed, cut_exactly) = (h * w * kept(a), h * 0.5 * w * (kept(a) + kept(a + jog)));
+            let (closed, cut_exactly) = (h * w * kept(a), h * 0.5 * w * (kept(a) + kept(upper)));
             let want = if jog <= tol { closed } else { cut_exactly };
             match cut {
                 Ok(Some(section)) => {
@@ -437,34 +464,46 @@ fn a_closed_step_is_said_with_its_length_and_the_tolerance() {
     assert_eq!(block.section_note(&full((-1.0, 1.0), (11.0, 1.0), ArrowSide::Right)).unwrap(), None);
 }
 
-/// A step the kernel cannot hold as two ends on a part this large is refused in words naming the
-/// step, the tolerance and the part's size, never with the kernel's own message. A 10 m box cut
-/// along legs on its face y = 0 with a 1e-4 mm step (five tolerances, past what the body
-/// closes) fails in the kernel's boolean, as it does on upstream main.
+/// A step the kernel cannot hold as two ends on a part this large may be refused in words naming
+/// the step, the tolerance and the part's size, never with the kernel's own message. That is
+/// allowed in exactly one case: a part 1e4 mm across with a leg on its face y = 0 (a 10 m box cut
+/// along legs on y = 0 with a 1e-4 mm step, five tolerances, past what the body closes, fails in
+/// the kernel's boolean, as it does on upstream main). The same step on a smaller part (1e3 mm),
+/// or on the large part with its legs off the face, is cut exactly and never refused.
+///
+/// A box `s` cube, legs at `y = leg` then `y = leg + step`, arrows right (keep `y` from 0 to the
+/// leg), the step at `x = s / 2`: the kept volume is `s * (s/2 * leg + s/2 * (leg + step))`
+/// `= s * s * (leg + step / 2)`, which for `leg = 0` is `s * s/2 * step`.
 #[test]
 fn a_step_the_kernel_cannot_cut_on_a_large_part_is_refused_in_words() {
     let parent = NamedView::Top.basis();
-    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1e4, 1e4, 1e4)).unwrap();
-    let tol = body.record().tolerance;
-    let block = crate::ModelBody::new("Block".into(), body, 1);
     let step = 1e-4;
-    assert!(step > tol && step <= 10.0 * tol);
-    // The only case a refusal is allowed in: a part 1e4 mm across, a leg on its face y = 0.
-    let (size, leg) = (1e4, 0.0);
-    assert!(size >= 1e4 && leg == 0.0);
-    let stepped = line(SectionKind::Offset, &[(-1e3, 0.0), (5e3, 0.0), (5e3, step), (1.1e4, step)], ArrowSide::Right).unwrap();
-    // Cut exactly or refused in words; never closed (the step is past the tolerance), never an SMLib message.
-    match block.offset_section(&stepped, &parent) {
-        Ok(Some(section)) => {
-            let volume = section.body.volume_at(1e-6).unwrap();
-            let want = 1e4 * 0.5e4 * step;
-            assert!((volume - want).abs() <= 1e-9 * 1e12, "{volume} not {want}");
-        }
-        Ok(None) => panic!("nothing kept"),
-        Err(e) => {
-            let why = e.to_string();
-            assert!(why.contains("step of 1.000e-4 mm") && why.contains("tolerance") && why.contains("across"), "{why}");
-            assert!(!why.contains("SMLib") && !why.contains("imprint"), "{why}");
+    // (size, leg, may the kernel's limit refuse it)
+    for (size, leg, refusal_allowed) in [(1e4, 0.0, true), (1e3, 0.0, false), (1e4, 1e3, false)] {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(size, size, size)).unwrap();
+        let tol = body.record().tolerance;
+        assert!(step > tol && step <= 10.0 * tol, "{tol}");
+        assert_eq!(refusal_allowed, size >= 1e4 && leg == 0.0, "a refusal is for a 1e4 mm part with a leg on y = 0 only");
+        let block = crate::ModelBody::new("Block".into(), body, 1);
+        // The step is five tolerances, so a rounding of the coordinate cannot change its class.
+        let upper = leg + step;
+        let stepped =
+            line(SectionKind::Offset, &[(-0.1 * size, leg), (0.5 * size, leg), (0.5 * size, upper), (1.1 * size, upper)], ArrowSide::Right).unwrap();
+        // Cut exactly, or (where allowed) refused in words; never closed (the step is past the
+        // tolerance), never an SMLib message.
+        match block.offset_section(&stepped, &parent) {
+            Ok(Some(section)) => {
+                let volume = section.body.volume_at(1e-6).unwrap();
+                let want = size * size * (leg + 0.5 * (upper - leg));
+                assert!((volume - want).abs() <= 1e-9 * want, "size {size}, leg {leg}: {volume} not {want}");
+            }
+            Ok(None) => panic!("size {size}, leg {leg}: nothing kept"),
+            Err(e) => {
+                let why = e.to_string();
+                assert!(refusal_allowed, "size {size}, leg {leg}: a valid line was refused: {why}");
+                assert!(why.contains("step of 1.000e-4 mm") && why.contains("tolerance") && why.contains("across"), "{why}");
+                assert!(!why.contains("SMLib") && !why.contains("imprint"), "{why}");
+            }
         }
     }
 }
