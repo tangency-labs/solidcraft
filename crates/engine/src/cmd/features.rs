@@ -4330,6 +4330,7 @@ fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {
         start,
         start_fraction,
         follow_frame: true,
+        from_seed: true,
     };
     finish_pattern(s, p, features, pattern, bodies)
 }
