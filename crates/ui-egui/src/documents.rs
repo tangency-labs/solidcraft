@@ -2194,7 +2194,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     crate::design_properties::close_object(app);
     crate::sketch_attachment_ui::clear(app);
     app.session.replace_design(session);
-    app.sketch_last_views = Default::default();
+    forget_sketch_views(app);
     give_up_renames_of_other_designs(app);
     if fresh {
         reset_chat(app);
@@ -2555,7 +2555,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         app.bom = None;
         app.session.replace_design(Session::default());
         *app.forms_prototype = Default::default();
-        app.sketch_last_views = Default::default();
+        forget_sketch_views(app);
         give_up_renames_of_other_designs(app);
         if following {
             reset_chat(app);
@@ -2589,6 +2589,16 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     if app.docs.active > i {
         app.docs.active -= 1;
     }
+}
+
+/// What the window keeps about the design's sketches: the view each one opened from, the one
+/// it closed at and the component it was opened in. All of it is keyed by feature and view ids,
+/// so a design replaced in its tab drops it: the next design's first sketch gets the same ids,
+/// and a view left from a sketch never ended would stop that sketch turning to face it (#24377).
+pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
+    app.sketch_last_views = Default::default();
+    app.pre_sketch_cam = None;
+    app.pre_sketch_component = None;
 }
 
 /// A replacement starts a fresh conversation, unless the current chat itself requested it.

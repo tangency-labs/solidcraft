@@ -2615,7 +2615,7 @@ impl SolveApp {
                 if matches!(id, "file.new" | "doc.open" | "doc.recover" | "file.revert_saved") {
                     // Commands can replace the document inside this tab without switching
                     // tabs. Its feature ids must not inherit views from the old design.
-                    self.sketch_last_views = Default::default();
+                    documents::forget_sketch_views(self);
                     documents::reset_chat(self);
                     self.edit_in_place.active = None;
                     render_workspace::reset_document(self);
