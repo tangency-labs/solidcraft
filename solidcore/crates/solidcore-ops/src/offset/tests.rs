@@ -5481,11 +5481,17 @@ fn rounded_box_with_a_hole(r: f64) -> (Body, usize) {
 
 /// solidcraft#17882: [`rounded_box_with_a_hole`] shelled 1 inward, open at its top, for a round
 /// that keeps clear of the hole on the top face (r 3: its tangent edge y = 3 is past the hole's
-/// y = 2.5) or touches it at one point (r 3.5: y = 2.5). Each was refused before 0.52 (r 3.5 as
-/// "not a manifold solid").
+/// y = 2.5), touches it at one point (r 3.5: y = 2.5) or is cut into by the hole (r 4: y = 2).
+/// Each was refused before 0.52 (r 3.5 as "not a manifold solid", r 4 with status 1001); r 4 was
+/// still refused on main at d05069300b, its step wall's end found 0.014 off the round's tangent
+/// line (`OffsetRefusal::TangentGapUncertified`); it builds since #23976 (merge 1e85d38a58,
+/// "Shell: a cylinder with a notch on its top edge hollows at every angle around its axis").
 ///
-/// Closed form, round r <= 3.5 (the hole then misses the round), wall 1:
-/// - the part: 10 * 12 * 14 - 10 (1 - pi/4) r^2 - pi 2.5^2 14;
+/// Closed form, wall 1:
+/// - the part: 10 * 12 * 14 - 10 (1 - pi/4) r^2 less the hole, pi 2.5^2 14, where it is not in
+///   the round's corner already: for r > 3.5 the hole runs into the corner, and the part of the
+///   hole there, the integral over 6 - r <= y <= 2.5 of the hole's chord 2 sqrt(2.5^2 - y^2)
+///   times the corner's height r - sqrt(r^2 - (y - 6 + r)^2), is given back;
 /// - the cavity, in the section x = const between the walls (1 <= x <= 9): the rectangle
 ///   |y| <= 5, 1 <= z <= 14 (open at the top), less the round's corner: for y > 6 - r the cavity
 ///   stops at the inner round, the circle of radius r - 1 about (y, z) = (6 - r, 14 - r), and
@@ -5496,17 +5502,30 @@ fn rounded_box_with_a_hole(r: f64) -> (Body, usize) {
 ///   x = 1, 9 and y = -5, 5), 13 pi 3.5^2, where it is inside that section: past y = 6 - r the
 ///   tube also runs through the round's corner, which the section already left out, so that
 ///   part, the integral over 6 - r <= y <= 3.5 of the tube's chord 2 sqrt(3.5^2 - y^2) times
-///   the corner's height r - sqrt((r - 1)^2 - (y - 6 + r)^2), is given back.
+///   the corner's height r - sqrt((r - 1)^2 - (y - 6 + r)^2), is given back. (For r = 4 every
+///   point of the cavity past y = 2 drops onto the round's face, not onto the part the hole
+///   took: its foot is farther from the hole's axis than the point.)
 ///
-/// SolidCraft 0.52.0's CLI and main's give 867.724484031 (r 3) and 866.317646007 (r 3.5).
+/// SolidCraft 0.52.0's CLI and main's give 867.724484031 (r 3) and 866.317646007 (r 3.5);
+/// solidcore-ops on main at f5ee5283c5 gives 863.932065608 (r 4).
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_box_rounded_to_its_hole_s_edge_shells_open_at_its_top_to_its_closed_form() {
     all_fixes();
-    for r in [3.0, 3.5] {
-        let part = 1680.0 - 10.0 * (1.0 - PI / 4.0) * r * r - PI * 2.5 * 2.5 * 14.0;
-        let section = 130.0 - r * (r - 1.0) + PI * (r - 1.0) * (r - 1.0) / 4.0;
+    for r in [3.0, 3.5, 4.0] {
         let a = 6.0 - r;
+        let hole_in_corner = if a < 2.5 {
+            integral(a, 2.5, |y| {
+                let chord = 2.0 * (2.5 * 2.5 - y * y).max(0.0).sqrt();
+                let below = (r * r - (y - a) * (y - a)).max(0.0).sqrt();
+                chord * (r - below)
+            })
+        } else {
+            0.0
+        };
+        let part =
+            1680.0 - 10.0 * (1.0 - PI / 4.0) * r * r - PI * 2.5 * 2.5 * 14.0 + hole_in_corner;
+        let section = 130.0 - r * (r - 1.0) + PI * (r - 1.0) * (r - 1.0) / 4.0;
         let back = integral(a, 3.5, |y| {
             let chord = 2.0 * (3.5 * 3.5 - y * y).max(0.0).sqrt();
             let below = ((r - 1.0) * (r - 1.0) - (y - a) * (y - a)).max(0.0).sqrt();
@@ -5519,20 +5538,30 @@ fn a_box_rounded_to_its_hole_s_edge_shells_open_at_its_top_to_its_closed_form() 
     }
 }
 
-/// solidcraft#17882: with the round r 4 the hole cuts into it, and its tangent edge on the open
-/// top face (y = 2) runs into the hole. The step wall the shell puts between the open top and the
-/// inner round (the plane y = 2 from z = 13 to 14) ends where the hole's wall, the tube of
-/// radius 3.5, crosses it, at x = 5 +- sqrt(3.5^2 - 2^2); its top edge's end there is found where
-/// the open face and the round meet tangentially, only to about the square root of the residual,
-/// and lies 0.014 off the edge's line. The shell is refused by name for that
-/// (`OffsetRefusal::TangentGapUncertified`, not a bare status), and the part is left as it was.
-/// Building it is #17882's open part.
+/// solidcraft#17882, seed 12's assembly: the box 11.2 <= x <= 35.1, |y| <= 7.15, 0 <= z <= 11,
+/// its top edge at y = 7.15 rounded 3.3 (its tangent edge on the top at y = 3.85), joined to the
+/// boss of radius 4.3 about x = 16.5, y = 0 from z = 10.5 to 19.8, which crosses that edge,
+/// shelled 1.1 inward open at the top. Inset by 1.1 the boss's wall (radius 3.2) no longer meets
+/// the inner round, so the edge between them has no offset, and the step wall's end there is
+/// found 0.93 off the round's tangent line: refused by name
+/// (`OffsetRefusal::TangentGapUncertified`, not a bare status), the part left as it was. Building
+/// it is #17882's open part.
 #[test]
-fn a_box_rounded_past_its_hole_s_edge_is_refused_naming_the_tangent_step() {
+fn a_boss_crossing_a_rounds_edge_on_the_open_face_is_refused_naming_the_tangent_step() {
     all_fixes();
-    let (b, top) = rounded_box_with_a_hole(4.0);
+    let b = make_box([11.2, -7.15, 0.0], [23.9, 14.3, 11.0]).unwrap();
+    let edge = edge_at(&b, [23.15, 7.15, 11.0]);
+    blend(&b, Blend::Round, &[edge], &[3.3], &[], Corners::Filled).unwrap();
+    let boss = turned_cylinder([16.5, 0.0, 10.5], 4.3, 9.3);
+    let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
     let before = volume(&b);
-    let e = shell(&b, &order(&b), &[top], -1.0).unwrap_err();
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
+    });
+    let e = shell(&b, &o, &[top], -1.1).unwrap_err();
     assert!(
         matches!(
             e,
