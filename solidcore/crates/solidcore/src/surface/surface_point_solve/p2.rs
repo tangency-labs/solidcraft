@@ -2181,6 +2181,8 @@ mod tests {
     use super::*;
     use crate::geom::global_solver::SolutionRequested;
     use crate::geom::solution_array::ObjectKind;
+    use crate::math::det;
+    use crate::nurbs::math::CPoint;
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Srf;
@@ -2559,5 +2561,78 @@ mod tests {
         });
         assert!(r.is_err());
         assert!(!oob(&s));
+    }
+
+    /// A helical band (#22991): a quadratic rail of radius 10, 100 degrees and 0.5 / 3.6 mm of
+    /// rise a control point, and the rail moved 0.125 along the axis; its turns lie closer
+    /// together than its control net's cells are wide.
+    fn helical_band() -> Surface {
+        let rail: Vec<Point3> = (0..36)
+            .map(|i| {
+                let a = f64::from(i) * 100f64.to_radians();
+                Point3::new(
+                    10.0 * det::cos(a),
+                    10.0 * det::sin(a),
+                    0.5 * a / std::f64::consts::TAU,
+                )
+            })
+            .collect();
+        let rows: Vec<Vec<CPoint>> = [0.0, 0.125]
+            .into_iter()
+            .map(|w| {
+                rail.iter()
+                    .map(|p| CPoint::from_point(Point3::new(p.x, p.y, p.z + w)))
+                    .collect()
+            })
+            .collect();
+        let v: Vec<f64> = [
+            vec![0.0; 3],
+            (1..34).map(f64::from).collect(),
+            vec![34.0; 3],
+        ]
+        .concat();
+        Surface::from(
+            BSplineSurface::from_data(
+                1,
+                35,
+                1,
+                2,
+                3,
+                v.len() - 1,
+                &rows,
+                &[0.0, 0.0, 1.0, 1.0],
+                &v,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_point_on_a_helical_band_drops_onto_its_own_turn() {
+        let k = Kernel::default();
+        let s = helical_band();
+        let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+        for i in 0..20 {
+            let v = 15.0 + 3.6 * f64::from(i) / 19.0;
+            let p = s.evaluate_point(&k, Point2::new(0.5, v)).unwrap();
+            let found = s
+                .global_point_solve::<crate::surface::surface::p4::NoObject>(
+                    &k,
+                    None,
+                    &domain,
+                    SolverOperation::Minimize,
+                    p,
+                    1e-5,
+                    None,
+                    SolutionRequested::All,
+                )
+                .unwrap();
+            let nearest = found
+                .as_slice()
+                .iter()
+                .map(|x| x.start.solution_value)
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest < 1e-9, "v {v}: {nearest}");
+        }
     }
 }
