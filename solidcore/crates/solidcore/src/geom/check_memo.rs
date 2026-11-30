@@ -4,35 +4,49 @@
 //! geometry again and tested it again: on a body of 4400 faces it ran the same 45,000
 //! vertex use solves per check, with about 16 vertex uses new each time (T-1208).
 //!
-//! The geometric tests of a face, an edge or a vertex read only its neighbourhood: a face
-//! its surface, loops, trims, edges and vertices; an edge its curve, vertices and the faces
-//! round it; a vertex its point and the faces and edges at it. Each such neighbourhood has a
-//! content digest ([`crate::geom::content`]): what it is, not which entities it is made of,
-//! so the same neighbourhood in a later body, built anew by the operation in between, has
-//! the same digest. A check that finds a body valid with no report at all keeps every digest
-//! of it as clean; a later check skips the geometric tests of the entities whose digests are
-//! clean, since they would pass again. Its structural tests (links, owners, counts) and the
-//! body-wide tests still run every time.
+//! The geometric tests of a face, an edge or a vertex read only its neighbourhood: a
+//! face its surface, loops, trims, edges and vertices; an edge its curve, vertices, uses
+//! and the surfaces of the faces round it; a vertex its point and the faces and edges at
+//! it. Each such neighbourhood has a content digest ([`crate::geom::content`]): what it
+//! is, not which entities it is made of, so the same neighbourhood in a later body,
+//! built anew by the operation in between, has the same digest. A check that finds a
+//! body valid with no report at all keeps every digest of it as clean; a later check
+//! skips the geometric tests of the entities whose digests are clean, since they would
+//! pass again. Its structural tests (links, owners, counts) and the body-wide tests
+//! still run every time.
 //!
 //! A digest is taken under everything else the tests read: the check level and scope and
 //! the kernel's inputs. An entity whose geometry has no digest (a curve or surface holding
 //! other surfaces or volumes, a blend's definition) is never clean. The memo is off with
 //! [`Kernel::memoize_curve_caches`], which gives the check's full, uncached verify mode
 //! ([`crate::topology::brep::validation::check_brep_full`]).
+//!
+//! The clean digests are a set of facts about content, not about a kernel: each names a
+//! neighbourhood, under the salt of the kernel inputs it was tested with, that passed. So
+//! kernels may share one set ([`crate::kernel::SharedMemos`]): a check on one kernel then
+//! skips what a check on another found clean, as it skips what its own kernel found clean.
+//! An application that runs features on one pool of kernels and checks their bodies on
+//! another (each body on whichever kernel is free) shares it, or each check meets only the
+//! digests its own kernel happened to see.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::geom::content::{Content, ContentId, Digest};
 use crate::topology::{Brep, EdgeId, FaceId, LoopId, VertexId};
 use crate::Kernel;
 
-/// The most clean digests a kernel keeps (16 bytes each); past it the set starts again.
+/// The most clean digests a set keeps (16 bytes each); past it the set starts again.
 const MOST_CLEAN: usize = 1 << 20;
 
-/// The clean digests a kernel keeps, and the digests of the body its check is running on.
+/// The clean digests, shared by every kernel that holds the same [`CleanDigests`].
+pub type CleanDigests = Arc<Mutex<HashSet<ContentId>>>;
+
+/// The clean digests a kernel reads and keeps (its own, or a set it shares with other
+/// kernels: [`CheckMemo::share_clean`]), and the digests of the body its check is running on.
 #[derive(Default)]
 pub struct CheckMemo {
-    clean: HashSet<ContentId>,
+    clean: CleanDigests,
     current: Option<Stars>,
     last_clean: [usize; 3],
     update_skips: usize,
@@ -40,15 +54,44 @@ pub struct CheckMemo {
 
 impl std::fmt::Debug for CheckMemo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CheckMemo({} clean)", self.clean.len())
+        write!(f, "CheckMemo({} clean)", self.len())
     }
+}
+
+/// The set `clean` holds, locked; a panic elsewhere while it was held left only whole
+/// digests in it (each insert is one), so the set is read on.
+fn lock(clean: &CleanDigests) -> std::sync::MutexGuard<'_, HashSet<ContentId>> {
+    clean.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl CheckMemo {
     /// The clean digests the memo keeps.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.clean.len()
+        lock(&self.clean).len()
+    }
+
+    /// The clean digests this memo reads and keeps, to hand to another kernel's memo
+    /// ([`CheckMemo::share_clean`]).
+    #[must_use]
+    pub fn clean_digests(&self) -> CleanDigests {
+        Arc::clone(&self.clean)
+    }
+
+    /// A memo reading and keeping the clean digests in `clean`, with no check running.
+    #[must_use]
+    pub fn sharing(clean: &CleanDigests) -> Self {
+        CheckMemo {
+            clean: Arc::clone(clean),
+            ..CheckMemo::default()
+        }
+    }
+
+    /// Reads and keeps the clean digests in `clean` from now on, a set other kernels may
+    /// share. A digest is a fact about content under the kernel inputs in its salt, true on
+    /// any kernel, so a hit from another kernel's check skips only tests that would pass.
+    pub fn share_clean(&mut self, clean: &CleanDigests) {
+        self.clean = Arc::clone(clean);
     }
 
     /// How many faces, edges and vertices the last check began found clean, and so skipped
@@ -68,7 +111,7 @@ impl CheckMemo {
     /// Whether it keeps none.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.clean.is_empty()
+        lock(&self.clean).is_empty()
     }
 }
 
@@ -103,7 +146,7 @@ impl Stars {
             }
         }
         for e in b.edge_list().iter().copied() {
-            if let Some(d) = edge_digest(b, e, salt, &parts, &out.faces) {
+            if let Some(d) = edge_digest(b, e, salt, &parts) {
                 out.edges.insert(e, d);
             }
         }
@@ -178,7 +221,7 @@ fn body_salt(b: &Brep, salt: ContentId) -> ContentId {
 /// from the kernel's memo, for [`face_clean`], [`edge_clean`] and [`vertex_clean`].
 pub(crate) fn begin(k: &Kernel, mut stars: Stars) {
     let mut memo = k.check_memo.borrow_mut();
-    stars.mark(&memo.clean);
+    stars.mark(&lock(&memo.clean));
     memo.last_clean = [
         stars.clean_faces.len(),
         stars.clean_edges.len(),
@@ -187,23 +230,25 @@ pub(crate) fn begin(k: &Kernel, mut stars: Stars) {
     memo.current = Some(stars);
 }
 
-/// Ends the check begun by [`begin`]. When the body was found valid with no report at all,
-/// its digests as the check began on it and `after` (its digests as the check left it) are
-/// kept as clean: each describes everything the skipped tests read, and the check passed
+/// Ends the check begun by [`begin`]. When the body was found valid with no report at all
+/// (`passed`), its digests as the check began on it and those of `after` (its digests as the
+/// check left it, `None` when the check wrote nothing to it, so they are the same) are kept as
+/// clean: each describes everything the skipped tests read, and the check passed
 /// both. The first is the one the next operation's body usually shares: the gaps its kept
 /// entities cached are the ones the operation cached, not the ones a check filled in.
-pub(crate) fn end(k: &Kernel, after: Option<Stars>) {
+pub(crate) fn end(k: &Kernel, passed: bool, after: Option<&Stars>) {
     let mut memo = k.check_memo.borrow_mut();
     let before = memo.current.take();
-    if let Some(after) = after {
-        let mut ids: Vec<ContentId> = after.all().collect();
+    if passed {
+        let mut ids: Vec<ContentId> = after.into_iter().flat_map(Stars::all).collect();
         if let Some(before) = &before {
             ids.extend(before.all());
         }
-        if memo.clean.len() + ids.len() > MOST_CLEAN {
-            memo.clean.clear();
+        let mut clean = lock(&memo.clean);
+        if clean.len() + ids.len() > MOST_CLEAN {
+            clean.clear();
         }
-        memo.clean.extend(ids);
+        clean.extend(ids);
     }
 }
 
@@ -278,15 +323,13 @@ fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<Co
     Some(d.finish())
 }
 
-/// The digest of edge `e`'s neighbourhood: its curve, interval, tolerance and vertices, and
-/// use by use round it, the use's sense, trim and loop membership and its face's digest.
-fn edge_digest(
-    b: &Brep,
-    e: EdgeId,
-    salt: ContentId,
-    parts: &Parts,
-    faces: &HashMap<FaceId, ContentId>,
-) -> Option<ContentId> {
+/// The digest of edge `e`'s neighbourhood, as far as its tests read: its curve, interval,
+/// tolerance and vertices, and use by use round it, the use's sense, loop membership, radial
+/// and mate, trim, and its face use's sense and face's surface (with the face's tolerance and
+/// domain). Not the rest of the faces' boundaries, which no edge test reads (the curve, trim,
+/// gap, binormal and radial tests read each face at the edge, through the use's own trim), so
+/// a hole cut into a face leaves the face's other edges clean.
+fn edge_digest(b: &Brep, e: EdgeId, salt: ContentId, parts: &Parts) -> Option<ContentId> {
     use crate::topology::edgeuse::p1 as eu1;
     let mut d = Digest::new();
     d.tag(0xE);
@@ -307,8 +350,16 @@ fn edge_digest(
         d.hashed(&place(eu1::radial(b, eu).ok()?));
         d.hashed(&place(eu1::mate(b, eu).ok()?));
         parts.trim(b, eu, &mut d)?;
+        // the binormal's face normal takes the face use's sense
+        match eu1::faceuse(b, eu).ok()? {
+            Some(fu) => d.hashed(&b.faceuse(fu).ok()?.orientation),
+            None => d.bool(false),
+        }
         match eu1::face(b, eu).ok()? {
-            Some(f) => d.hashed(faces.get(&f)?),
+            Some(f) => {
+                d.bool(true);
+                parts.surface(b, f, &mut d)?;
+            }
             None => d.bool(false),
         }
     }
@@ -693,7 +744,7 @@ fn use_vertex(b: &Brep, vu: crate::topology::VertexuseId, d: &mut Digest) -> Opt
 /// gap over its tolerance before: the update then grows nothing there and reports nothing.
 pub(crate) fn update_clean(k: &Kernel, d: ContentId) -> bool {
     let mut memo = k.check_memo.borrow_mut();
-    let clean = memo.clean.contains(&d);
+    let clean = lock(&memo.clean).contains(&d);
     if clean {
         memo.update_skips = memo.update_skips.saturating_add(1);
     }
@@ -702,9 +753,10 @@ pub(crate) fn update_clean(k: &Kernel, d: ContentId) -> bool {
 
 /// Keeps `d` as an edge use pair a tolerance update found with no gap over its tolerance.
 pub(crate) fn keep_update_clean(k: &Kernel, d: ContentId) {
-    let mut memo = k.check_memo.borrow_mut();
-    if memo.clean.len() >= MOST_CLEAN {
-        memo.clean.clear();
+    let memo = k.check_memo.borrow();
+    let mut clean = lock(&memo.clean);
+    if clean.len() >= MOST_CLEAN {
+        clean.clear();
     }
-    memo.clean.insert(d);
+    clean.insert(d);
 }

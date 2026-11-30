@@ -1,7 +1,7 @@
 # Screw-swept surfaces in the body record
 
 Status: approved by the owner on 2026-11-27 ("threads faster and exact"). Kernel work, decided
-in solidcore. Linked from [kernel-layer.md §3](kernel-layer.md#3-the-body-exchange-format).
+in solidcore. Linked from [kernel-layer.md §3](kernel-layer.md#3-bodies-and-the-exchange-format).
 
 ## The problem
 
@@ -14,7 +14,7 @@ thread's flanks and crest, a coil) is written as its rational B-spline net alone
 - **It is large.** The net is the profile's control points times `2 × spans + 1` across the
   turns. An M30x1.5 thread 100 mm long has walls of about 13 000 × 2 control points.
 - **It hits the record's caps.** The record takes at most 4096 control points along a
-  direction, and solidcore reads a face that winds round its axis for at most 64 turns.
+  direction, and solidcore reads a face that winds round its axis for at most 511 turns.
 - **It loses what the wall is.** solidcore's walls keep their definition at run time
   (`solidcore::surface::procedural_sweep::ProceduralSweep`, #2572): the profile under a screw
   motion, and the net's certified distance from it. The record drops it, so a wall read back
