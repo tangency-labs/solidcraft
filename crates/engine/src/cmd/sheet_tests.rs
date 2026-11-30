@@ -11915,6 +11915,40 @@ fn hems_at_a_corner_whose_metal_cant_meet_keep_their_square_ends() {
     }
 }
 
+/// solidcore#3455, as reported: on the default rule (T 2.5, R = T, K 0.44, hem gap 0.01, so each
+/// hem's bend has an inside radius of 0.005), a 100 x 60 base with 10 long hems on its bottom and
+/// right edges, which meet at the corner (50, -30). Before, the sew refused them ("ambiguous edge
+/// contact"). They build as one valid shell with one inside and one outside cylinder per hem, no
+/// panel's metal lies in another's at the corner, and the sheet unfolds and refolds.
+///
+/// By hand, each mm of a square-ended hem holds the half ring π/2·((R + T)² − R²) and the leg
+/// (10 − R − T)·T. Mitred at the corner, the two hems hold less than square-ended hems the length
+/// of their edges (100 and 60), which would both fill the corner, and each gives up at most the
+/// other's length plus a thickness of its run.
+#[test]
+fn two_hems_on_the_default_rule_build_at_the_corner_they_share() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -30], "p1": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": 1}));
+    run(&mut s, "sheet.hem", json!({"flip": false, "edges": [[0, -30, 1], [50, 0, 1]], "length": "10"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(one_valid_shell(&s), "one valid shell");
+    assert_eq!(faces(&mut s).1, 4, "an inside and an outside cylinder for each hem");
+    let overlaps = panel_overlaps(&s, &[[50.0, -30.0, 0.0]], 15.0, 0.25);
+    assert!(overlaps.is_empty(), "{} points, first {:?}", overlaps.len(), overlaps.first());
+    let (t, r) = (2.5f64, 0.005f64);
+    let per_mm = PI / 2.0 * ((r + t).powi(2) - r * r) + (10.0 - r - t) * t;
+    let (base, square) = (100.0 * 60.0 * t, 160.0 * per_mm);
+    let folded = volume(&mut s);
+    assert!(folded < base + square, "{folded} vs square ends {}", base + square);
+    assert!(folded > base + square - 2.0 * (10.0 + t) * per_mm, "{folded}: a hem lost more than the corner");
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((volume(&mut s) - folded).abs() < 1e-6 * folded, "refolds");
+}
+
 /// #20417: a sheet metal sheet in a moved component folds where its sketch line lies in the
 /// world, not where the line would lie before the move. Sketched outside the moved sheet the
 /// fold is refused; sketched on the moved sheet the sheet folds there.
