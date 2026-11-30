@@ -1984,7 +1984,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
             if list.is_empty() {
                 if blocked.is_none() {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(drive_empty_message(s)).color(t.text_dim));
+                        crate::ui_kit::status_line(ui, drive_empty_message(s), crate::ui_kit::StatusTone::Dim);
                     });
                 }
                 return false;
