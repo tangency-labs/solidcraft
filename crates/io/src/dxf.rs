@@ -68,16 +68,44 @@ fn pairs(text: &str) -> Vec<(i32, String)> {
     parse_pairs(text).pairs
 }
 
+/// Millimetres per drawing unit for every `$INSUNITS` code the DXF reference lists. 0
+/// (unitless) is taken as millimetres; a code the reference does not list is `None`.
+fn insunits_mm(code: i32) -> Option<f64> {
+    const US_SURVEY_FOOT: f64 = 1_200_000.0 / 3937.0;
+    Some(match code {
+        0 | 4 => 1.0,
+        1 => 25.4,
+        2 => 304.8,
+        3 => 1_609_344.0,
+        5 => 10.0,
+        6 => 1000.0,
+        7 => 1e6,
+        8 => 25.4e-6,
+        9 => 0.0254,
+        10 => 914.4,
+        11 => 1e-7,
+        12 => 1e-6,
+        13 => 1e-3,
+        14 => 100.0,
+        15 => 1e4,
+        16 => 1e5,
+        17 => 1e12,
+        // The astronomical unit (IAU 2012), the Julian light year and the parsec, in millimetres.
+        18 => 149_597_870_700_000.0,
+        19 => 9.460_730_472_580_8e18,
+        20 => 3.085_677_581_491_367e19,
+        21 => US_SURVEY_FOOT,
+        22 => US_SURVEY_FOOT / 12.0,
+        23 => US_SURVEY_FOOT * 3.0,
+        24 => US_SURVEY_FOOT * 5280.0,
+        _ => return None,
+    })
+}
+
 fn units_scale(p: &[(i32, String)]) -> f64 {
-    // $INSUNITS: 1 in, 2 ft, 4 mm, 5 cm, 6 m, 0 unitless (taken as mm).
+    // $INSUNITS; a missing or unlisted code is taken as millimetres.
     let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS");
-    match i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()) {
-        Some(1) => 25.4,
-        Some(2) => 304.8,
-        Some(5) => 10.0,
-        Some(6) => 1000.0,
-        _ => 1.0,
-    }
+    i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()).and_then(insunits_mm).unwrap_or(1.0)
 }
 
 #[derive(Default)]
@@ -322,9 +350,8 @@ fn layered_units_scale(p: &[(i32, String)]) -> Result<f64> {
         let Some((70, value)) = header.get(index + 1) else {
             return Err(IoError::Invalid("invalid DXF INSUNITS field".into()));
         };
-        match value.parse::<i16>() {
-            Ok(0 | 1 | 2 | 4 | 5 | 6) => {}
-            _ => return Err(IoError::Invalid("not supported yet: this DXF INSUNITS value".into())),
+        if value.parse::<i16>().ok().and_then(|code| insunits_mm(i32::from(code))).is_none() {
+            return Err(IoError::Invalid("this DXF INSUNITS value is not a unit the DXF reference lists".into()));
         }
     }
     // The existing helper owns the actual conversion factors; missing or
@@ -2223,7 +2250,16 @@ mod tests {
             let file = read_dxf_file(&text).unwrap();
             assert_eq!(file.entities()[0].geometry(), &DxfShape::Circle { c: Vec2::new(millimetres, 0.0), r: millimetres });
         }
-        for value in ["3", "7", "1.0", "nan", "32768"] {
+        // Every other unit the DXF reference lists reads too, in the layered reader and the sketch
+        // import; codes the reference does not list are still refused.
+        for (unit, millimetres) in [("3", 1_609_344.0), ("7", 1e6), ("9", 0.0254), ("13", 1e-3), ("21", 1_200_000.0 / 3937.0)] {
+            let text = format!(
+                "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{unit}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n10\n1\n20\n0\n40\n1\n0\nENDSEC\n0\nEOF\n"
+            );
+            assert_eq!(read_dxf_file(&text).unwrap().entities()[0].geometry(), &DxfShape::Circle { c: Vec2::new(millimetres, 0.0), r: millimetres });
+            assert_eq!(read_dxf(&text).unwrap(), vec![Geom2::Circle(Vec2::new(millimetres, 0.0), millimetres)], "{unit}");
+        }
+        for value in ["25", "-1", "1.0", "nan", "32768"] {
             let text = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{value}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n");
             assert!(read_dxf_file(&text).is_err(), "{value}");
         }
