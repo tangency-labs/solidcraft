@@ -436,8 +436,8 @@ fn apply_selection(cache: &Cache, dialog: &mut Dialog, numbers: impl Iterator<It
 mod tests {
     use super::*;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_engine::geom::prelude::*;
+    use solidcraft_kernel::api::Vec3;
 
     fn pattern_dialog() -> Result<crate::scenario::Harness, Box<dyn std::error::Error>> {
         let mut h = crate::scenario::Harness::new();

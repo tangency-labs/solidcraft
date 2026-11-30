@@ -278,11 +278,21 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             spacing_list2: _,
             reference1,
             reference2,
-            ..
+            skip: _,
+            skip_members: _,
         } => reference1.is_none() && reference2.is_none(),
-        crate::PatternKind::Circular { origin: _, axis: _, count: _, angle: _, alignment: _, reversed: _, axis_ref, axis_feature, .. } => {
-            axis_ref.is_none() && axis_feature.is_none()
-        }
+        crate::PatternKind::Circular {
+            origin: _,
+            axis: _,
+            count: _,
+            angle: _,
+            alignment: _,
+            reversed: _,
+            axis_ref,
+            axis_feature,
+            skip: _,
+            skip_members: _,
+        } => axis_ref.is_none() && axis_feature.is_none(),
         crate::PatternKind::Path {
             path_sketch,
             path: _,
@@ -296,7 +306,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             start: _,
             start_fraction: _,
             follow_frame: _,
-            ..
+            skip: _,
+            skip_members: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),

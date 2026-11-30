@@ -11109,7 +11109,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     if let Some((msg, at, error)) =
         app.status.clone().filter(|(_, _, error)| *error || !app.status_is_tool_hint || crate::workspace::tool_receives_input(app))
     {
-        let shown_ms = crate::now_ms() - at;
+        let shown_ms = app.status_now_ms() - at;
         let sticky = app.status_sticky_at == Some(at);
         if sticky || shown_ms < STATUS_TOAST_MS {
             let undo = app.status_undo;

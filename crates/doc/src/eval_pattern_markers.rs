@@ -1,8 +1,7 @@
 //! Anchor pattern selection markers on the geometry of each tool.
 
-use solidcore_record::Vec3;
 use solidcraft_geom::{Aabb3, PlaneGeom as _};
-use solidcraft_kernel::{affine::distance_along, points};
+use solidcraft_kernel::{affine::distance_along, api::Vec3, points};
 
 use super::{
     Body, DocError, Document, Feature, FeatureKind, ModelState, Operation, Result, constructor_profile_in_frame, hole_drill_scope, hole_on_surface,

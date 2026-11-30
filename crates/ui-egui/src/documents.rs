@@ -53,6 +53,8 @@ pub struct DocSlot {
     pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
+    /// The folders the caller that opened it may use (`Documents::link_scope`).
+    link_scope: Option<solidcraft_engine::io::vfs::PathScope>,
     edit_in_place: Option<crate::edit_in_place::PartContext>,
     /// The dialog or tool it had open and its toolbar tab, kept while another design is shown.
     work: DocWork,
@@ -189,6 +191,7 @@ impl DocSlot {
             reveals: Default::default(),
             agent_chat: Default::default(),
             link_stamps: Vec::new(),
+            link_scope: None,
             edit_in_place: None,
             work: DocWork::default(),
             jobs: Default::default(),
@@ -265,6 +268,16 @@ pub struct Documents {
     /// The design being shown was opened through the control channel or by the assistant: it
     /// never asks whether to load linked files from other folders (`link_folders_prompt`).
     pub(crate) quiet_open: bool,
+    /// The folders the caller that opened the shown design may use, when a model that reaches
+    /// files only through the app opened it (`file_load::Request::link_scope`): the links it reads
+    /// by itself are read within them too. `None` for a design the user, an MCP client or an
+    /// agent program opened: those already have the machine.
+    pub(crate) link_scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    /// The scope of the open being adopted ([`adopt`]), handed to the design it shows.
+    pub(crate) opening_scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    /// The control request being handled comes from a model that reaches files only through the
+    /// app (`ControlRequest::app_only`): a design it puts in the tab keeps its folders.
+    pub(crate) app_only_caller: bool,
     /// The shown tab's number ([`DocSlot::tab`]); 0 until it is first asked for ([`active_tab`]).
     active_tab: u64,
     /// The shown design's views ([`DocSlot::views`] for the others); see [`apply_view`].
@@ -624,6 +637,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         reveals,
         agent_chat: outgoing_chat,
         link_stamps: std::mem::replace(&mut app.docs.link_stamps, slot.link_stamps),
+        link_scope: std::mem::replace(&mut app.docs.link_scope, slot.link_scope),
         edit_in_place: std::mem::replace(&mut app.edit_in_place.active, slot.edit_in_place),
         work,
         jobs: app.swap_jobs(slot.jobs),
@@ -2081,6 +2095,7 @@ pub(crate) fn open_tab_behind_at(app: &mut SolveApp, mut session: Session, at: u
     session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
     let mut slot = DocSlot::new(session);
     slot.fit = true;
+    slot.link_scope = app.docs.opening_scope.clone();
     app.docs.slots.insert(at, Some(slot));
     if at <= app.docs.active {
         app.docs.active += 1;
@@ -2127,7 +2142,9 @@ fn make_room(app: &mut SolveApp, at: usize) -> Result<usize, String> {
 pub fn open_tab_at(app: &mut SolveApp, mut session: Session, at: usize) -> Result<(), String> {
     let at = make_room(app, at)?;
     session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
-    app.docs.slots.insert(at, Some(DocSlot::new(session)));
+    let mut slot = DocSlot::new(session);
+    slot.link_scope = app.docs.opening_scope.clone();
+    app.docs.slots.insert(at, Some(slot));
     // The shown design's slot moves along with the tabs before it.
     if at <= app.docs.active {
         app.docs.active += 1;
@@ -2205,6 +2222,9 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     }
     // The blank design's record of its links goes with it; the new one's start now.
     app.docs.link_stamps.clear();
+    if fresh {
+        app.docs.link_scope = app.docs.opening_scope.clone();
+    }
     crate::history_folds::load(app);
     crate::timeline_scope::reset(app);
     crate::render_workspace::reset_document(app);
