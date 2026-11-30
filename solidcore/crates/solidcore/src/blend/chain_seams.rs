@@ -61,8 +61,9 @@ pub struct TurnedSeam {
 /// (both its sides on the face, [`edge::is_seam`]), whose seam edges share no vertex with an
 /// edge of the chain, and on which the chain's edges leave a gap: a cone's, sphere's or torus's
 /// ([`analytic_seam_in_gap`]), or a closed B-spline's or extrusion's ([`spline_seam_in_gap`],
-/// the gap across the seam counted). A face whose turned surface is its own surface
-/// ([`Surface::approx_eq`]: the seam already in the gap's middle) takes no turn.
+/// the gap across the seam counted). A face whose seam already lies within the kernel's angular
+/// tolerance of the gap's middle takes no turn: the two rulings are one direction, and a turn by
+/// less would split the edges the seam crosses into slivers beside the vertices it leaves.
 ///
 /// # Errors
 /// Those of the topology walks, the seam tests and the placements.
@@ -114,6 +115,8 @@ pub fn seam_turns_off_chain(
         let turned = match was.kind() {
             SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
                 analytic_seam_in_gap(k, b, f, &on)?
+                    .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
+                    .map(|(turned, _)| turned)
             }
             SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_) => {
                 spline_seam_in_gap(k, b, f, &on, true)?
@@ -123,9 +126,6 @@ pub fn seam_turns_off_chain(
         let Some(turned) = turned else {
             continue;
         };
-        if turned.approx_eq(k, &was)? {
-            continue;
-        }
         turns.push((f, TurnedSeam { was, turned }));
     }
     Ok(turns)
@@ -176,7 +176,8 @@ pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result
 /// The surface of face `f` (a cone, sphere or torus closed about its axis) turned about its
 /// axis so that its seam lies in the middle of the widest gap that the edges `arcs` on it leave
 /// ([`seam_into_widest_gap`], each arc there and back a closed boundary whose window is the
-/// arc's own). `None` where they leave no gap, or `f` has no surface.
+/// arc's own), with the turn in degrees, in `[0, 360)` from the input's seam. `None` where they
+/// leave no gap, or `f` has no surface.
 ///
 /// # Errors
 /// Those of reading the arcs and of [`seam_into_widest_gap`].
@@ -185,7 +186,7 @@ pub fn analytic_seam_in_gap(
     b: &Brep,
     f: FaceId,
     arcs: &[EdgeId],
-) -> Result<Option<Surface>> {
+) -> Result<Option<(Surface, f64)>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -208,16 +209,17 @@ pub fn analytic_seam_in_gap(
         })
         .collect();
     let placed = seam_into_widest_gap(k, surface, &loops, &[], None, tol)?;
-    Ok(placed.u.angle.map(|_| placed.surface))
+    Ok(placed.u.angle.map(|by| (placed.surface, by)))
 }
 
 /// The surface of face `f` (a closed B-spline or extrusion) with its seam on the u isoline in
 /// the middle of the widest gap that the edges `edges` on it leave in u, each edge's u enclosed
 /// by its trim curve's certified box ([`spline_seam_at`]). With `across_seam` the gap across
 /// the surface's seam (from the last edge to the first one period on) is one of the gaps;
-/// without, only the gaps inside the domain are. `None` where an edge on `f` has no trim curve
-/// or no certified box, no gap is left, the middle is the seam itself, or the surface is not one
-/// [`spline_seam_at`] takes.
+/// without, only the gaps inside the domain are, and with it a middle within the kernel's angular
+/// tolerance of the seam (as a share of the turn: the domain's length) is the seam's own place.
+/// `None` where an edge on `f` has no trim curve or no certified box, no gap is left, the middle
+/// is the seam's place, or the surface is not one [`spline_seam_at`] takes.
 ///
 /// # Errors
 /// Those of the trim curves' boxes and of [`spline_seam_at`].
@@ -301,7 +303,8 @@ fn widest_gap_middle(
         }
         _ => return Ok(None),
     };
-    Ok((middle > u0 && middle < u1).then_some(middle))
+    let near = (u1 - u0) * k.tolerances.ang_tol_deg / 360.0;
+    Ok((middle - u0 > near && u1 - middle > near).then_some(middle))
 }
 
 /// The u extent of a trim curve, from its certified box over its whole interval.
