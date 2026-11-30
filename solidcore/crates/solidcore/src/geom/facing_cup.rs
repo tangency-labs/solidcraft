@@ -403,7 +403,8 @@ pub const SAMPLES_PER_SPAN: usize = 4;
 /// two together are `1e-5` mm. Enlarging by at most [`MAX_CHECK_SCALE`] multiplies an ulp by that
 /// factor. With `ε = f64::EPSILON` (`2^-52 ≈ 2.22e-16`), one ulp of a length `L` from the
 /// enlargement centre is at most `1e4 L ε`. The `1.8e-4` mm margin stays above that ulp for `L`
-/// below about `8.1e7` mm, which contains the default size class (at most 500 mm).
+/// below about `8.1e7` mm, which contains the default size class (0.5 to 500 mm,
+/// `size_estimate_to_zone_tol_3d`).
 pub const CHECK_CLEARANCE: f64 = 10.0;
 
 /// The most [`check_scale`] enlarges the bodies by.
@@ -412,8 +413,9 @@ pub const CHECK_CLEARANCE: f64 = 10.0;
 /// keeps the intersection tolerance `t` strictly resolved (`ulp(S L) < t`) while `S < t / (L ε)`,
 /// where `ε = f64::EPSILON` (`2^-52 ≈ 2.22e-16`) and `ulp(x) ≤ ε |x|` for a normal `x`. At the
 /// kernel's record tolerance `t = 2e-5` mm and `S = 1e4`, that is `L` below 9007 mm for one ulp.
-/// On the default size class (at most 500 mm) the same tolerance is about `1.8e4` ulps, and the
-/// largest `S` that leaves one ulp there is about `1.8e8`. `1e4` is inside that bound.
+/// On the default size class (0.5 to 500 mm) the same tolerance is about `1.8e8` ulps of a
+/// 500 mm length (`t / (L ε)`), and that is also the largest `S` that leaves one ulp there.
+/// `1e4` is inside that bound.
 pub const MAX_CHECK_SCALE: f64 = 1.0e4;
 
 /// The factor two bodies are enlarged by, about any one point, so that two of their surfaces
