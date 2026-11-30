@@ -392,14 +392,14 @@ fn an_outline_with_sharp_and_rounded_corners_is_one_ring() {
     assert!(regions[0].outer.polyline(1e-2).iter().all(|p| !inside.contains(*p)));
     // Between straight neighbours a joint that turns by a to the left adds t² tan(a/2) to the
     // band along the curve (a mitre), and one that turns right takes as much (the cut); a
-    // curve that turns by b adds t² b/2. The shoulder curves at the notches and the mitres
-    // are short and tight, so this holds to a few hundredths of a mm² here.
+    // curve that turns by b adds t² b/2. The shoulder curves are short beside the wall, so
+    // this holds within the fit's 1e-4 mm along the outer side and 1e-3 mm² for the corners.
     let length: f64 = arrow.iter().flatten().map(|s| s.length()).sum();
     let bends: f64 = arrow.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).atan2(s.start_tangent().dot(s.end_tangent()))).sum();
     let corners: f64 = turns.iter().map(|a| (a / 2.0).tan()).sum();
     let expected = length * t + t * t * (corners + bends / 2.0);
     let area = regions[0].area();
-    assert!((area - expected).abs() < 0.05, "{area} mm², not {expected}");
+    assert!((area - expected).abs() < length * 1e-4 + 1e-3, "{area} mm², not {expected}");
 }
 
 #[test]
