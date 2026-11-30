@@ -9,7 +9,7 @@
 //! own component's coordinates, so a curve of a component placed elsewhere must be moved into
 //! this sketch's frame before the plane cuts it.
 
-use solidcore_record::{Plane, Vec3};
+use super::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, Sketch};
 
