@@ -909,10 +909,6 @@ const HEAD_KEPT: usize = 4 << 20;
 const TAIL_KEPT: usize = 4 << 20;
 /// The most one read takes, so a stream with no newline is cut into pieces and not held whole.
 const READ_CHUNK: u64 = 1 << 20;
-/// How much of the end of a line is carried from one read to the next to find [`MEASURING`] across
-/// a read boundary: the marker, and room for trailing white space after it.
-const LINE_END_KEPT: usize = MEASURING.len() + 64;
-
 /// The head and the tail of a byte stream, with a count of the bytes between them that were dropped.
 #[derive(Default)]
 struct HeadAndTail {
@@ -939,14 +935,31 @@ impl HeadAndTail {
         self.tail.extend(data);
     }
 
-    /// Decoded once, whole, so a character cut by a read is not two replacements.
+    /// Decoded once, whole, so a character cut by a read is not two replacements. With nothing
+    /// omitted the head and the tail are one buffer, so a character across the head's end is
+    /// whole. With bytes omitted, the head ends and the tail starts at character boundaries (the
+    /// half characters are counted as omitted), so the cut invents no replacement character.
     fn into_text(self) -> String {
-        let tail: Vec<u8> = self.tail.into_iter().collect();
-        let mut text = String::from_utf8_lossy(&self.head).into_owned();
-        if self.omitted > 0 {
-            text.push_str(&format!("\n[{} bytes omitted]\n", self.omitted));
+        let mut tail: Vec<u8> = self.tail.into_iter().collect();
+        if self.omitted == 0 {
+            let mut all = self.head;
+            all.append(&mut tail);
+            return String::from_utf8_lossy(&all).into_owned();
         }
-        text.push_str(&String::from_utf8_lossy(&tail));
+        let mut omitted = self.omitted;
+        let mut head = self.head;
+        if let Err(e) = std::str::from_utf8(&head)
+            && e.error_len().is_none()
+        {
+            omitted += (head.len() - e.valid_up_to()) as u64;
+            head.truncate(e.valid_up_to());
+        }
+        // A character is at most 4 bytes, so at most 3 continuation bytes start a cut tail.
+        let lead = tail.iter().take(3).take_while(|b| **b & 0xC0 == 0x80).count();
+        omitted += lead as u64;
+        let mut text = String::from_utf8_lossy(&head).into_owned();
+        text.push_str(&format!("\n[{omitted} bytes omitted]\n"));
+        text.push_str(&String::from_utf8_lossy(&tail[lead..]));
         text
     }
 }
@@ -967,38 +980,60 @@ fn drain_child(child: &mut OwnProcessChild, mut on_measuring: impl FnMut(&str)) 
     let errors = drain_pipe(child.take_stderr());
     let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
     let mut kept = HeadAndTail::default();
-    let (mut bytes, mut line_end) = (Vec::new(), Vec::new());
-    let mut line_open = false;
-    let mut check = |line_end: &mut Vec<u8>| {
+    let mut bytes = Vec::new();
+    // The end of the line so far with its trailing white space left out, and so never longer than
+    // the marker it is compared with: a line ends with the marker, and then only white space
+    // (any amount), exactly when this ends with it. White space between two reads is kept as one
+    // space, so the marker is not found across a gap.
+    let mut line_end: Vec<u8> = Vec::new();
+    let mut gap = false;
+    let mut check = |line_end: &mut Vec<u8>, gap: &mut bool| {
         // libtest's "test <name> ... " can open the line.
-        let line = String::from_utf8_lossy(line_end);
-        if line.trim_end().ends_with(MEASURING) {
-            on_measuring(&line);
+        if line_end.ends_with(MEASURING.as_bytes()) {
+            on_measuring(&String::from_utf8_lossy(line_end));
         }
         line_end.clear();
+        *gap = false;
     };
+    let mut line_open = false;
     loop {
         bytes.clear();
         if (&mut stdout).take(READ_CHUNK).read_until(b'\n', &mut bytes).unwrap_or(0) == 0 {
             break;
         }
         kept.push(&bytes);
-        line_end.extend_from_slice(&bytes);
-        if line_end.len() > LINE_END_KEPT {
-            line_end.drain(..line_end.len() - LINE_END_KEPT);
+        let core = bytes.trim_ascii_end();
+        if !core.is_empty() {
+            if gap {
+                line_end.push(b' ');
+            }
+            line_end.extend_from_slice(core);
+            if line_end.len() > MEASURING.len() {
+                line_end.drain(..line_end.len() - MEASURING.len());
+            }
+            gap = false;
         }
+        gap |= core.len() < bytes.len();
         line_open = !bytes.ends_with(b"\n");
         if !line_open {
-            check(&mut line_end);
+            check(&mut line_end, &mut gap);
         }
     }
     if line_open {
-        check(&mut line_end);
+        check(&mut line_end, &mut gap);
     }
     let status = child.wait().unwrap();
     let mut text = kept.into_text();
     text.push_str(&errors.join().unwrap());
     (status, text)
+}
+
+/// Whether an own-process child passed: it exited with success, it said it was measuring, and
+/// libtest reported its one test passed (that summary is the last thing written, so the kept tail has it). `measured` is what the stream scan saw (`on_measuring`
+/// ran), not a search of `text`, which has its middle dropped (see [`OUTPUT_KEPT`]); `--exact`
+/// matches nothing (and passes) if the name is wrong, so the child must have run the test.
+fn own_process_passed(success: bool, measured: bool, text: &str) -> bool {
+    success && measured && text.contains("1 passed")
 }
 
 /// `Some` only in the child this process spawned to run `test` alone (a leaked env value is not
@@ -1052,11 +1087,13 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
         }
     });
     drop(stdin);
+    // Whether the stream scan saw the measuring line (the neighbour is made then).
+    let measured = neighbour.is_some();
     if let Some(neighbour) = neighbour.take() {
         FREED_NEIGHBOURS.fetch_add(neighbour.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
     // `--exact` matches nothing (and passes) if the name is wrong: the child must have run it.
-    assert!(status.success() && text.contains(MEASURING) && text.contains("1 passed"), "{test} in its own process:\n{text}");
+    assert!(own_process_passed(status.success(), measured, &text), "{test} in its own process:\n{text}");
     None
 }
 
@@ -1165,6 +1202,68 @@ fn own_process_helper_keeps_a_character_split_at_a_read_boundary() {
     let script = format!("head -c {} /dev/zero | tr '\\0' a; printf '\\303\\251\\n'", READ_CHUNK - 1);
     let (text, _) = drain_script(&script);
     assert!(text.contains('\u{e9}') && !text.contains('\u{fffd}'), "the character was cut");
+}
+
+/// A passing child is reported as passed whether its measuring line is in the kept text or not:
+/// the verdict was read from the kept text, so a line in the dropped middle, or cut by the head's
+/// end, failed a child that passed.
+#[cfg(unix)]
+#[test]
+fn own_process_verdict_does_not_depend_on_the_kept_text() {
+    let summary = "echo 'test result: ok. 1 passed'";
+    let straddles = format!(
+        "head -c {} /dev/zero | tr '\\0' a; echo '{MEASURING}'; head -c {} /dev/zero | tr '\\0' b; echo; {summary}",
+        HEAD_KEPT - 5,
+        OUTPUT_KEPT
+    );
+    let in_middle = format!(
+        "head -c {} /dev/zero | tr '\\0' a; echo; echo '{MEASURING}'; head -c {} /dev/zero | tr '\\0' b; echo; {summary}",
+        HEAD_KEPT + 10,
+        TAIL_KEPT + 10
+    );
+    for (what, script) in [("straddling the head cut", straddles), ("in the omitted middle", in_middle)] {
+        let (text, calls) = drain_script(&script);
+        assert_eq!(calls, 1, "{what}: the measuring line was not seen");
+        assert!(own_process_passed(true, calls > 0, &text), "{what}: a passing child was reported as failed");
+        assert!(!own_process_passed(true, false, &text), "{what}: a child that never measured passed");
+    }
+}
+
+/// Output between one and two buffers long, with nothing omitted, is decoded as one text: a
+/// character across byte [`HEAD_KEPT`] was two replacements. When bytes are omitted, neither the
+/// head nor the tail ends or starts in a half character, so the cut makes no replacement.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_keeps_a_character_at_the_head_cut() {
+    let script = format!("head -c {} /dev/zero | tr '\\0' a; printf '\\303\\251\\n'", HEAD_KEPT - 1);
+    let (text, _) = drain_script(&script);
+    assert!(text.contains('\u{e9}') && !text.contains('\u{fffd}'), "the character was cut: {} replacements", text.matches('\u{fffd}').count());
+    assert!(!text.contains("omitted"), "nothing was omitted");
+    // Omitted: a character across the head cut and one across the tail's start.
+    let script = format!(
+        "head -c {} /dev/zero | tr '\\0' a; printf '\\303\\251'; head -c {} /dev/zero | tr '\\0' b; printf '\\303\\251'; head -c {} /dev/zero | tr '\\0' c; echo",
+        HEAD_KEPT - 1,
+        TAIL_KEPT,
+        TAIL_KEPT - 1
+    );
+    let (text, _) = drain_script(&script);
+    assert!(text.contains("bytes omitted"), "bytes were omitted");
+    assert!(!text.contains('\u{fffd}'), "a cut made {} replacements", text.matches('\u{fffd}').count());
+}
+
+/// The measuring line is seen with any amount of white space after it, also across a read
+/// boundary: only 64 bytes after the marker were carried, so 100 spaces hid it.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_sees_a_measuring_line_followed_by_long_white_space() {
+    for (before, spaces) in [(READ_CHUNK as usize, 100), (2_000_000, 100), (10, 100), (READ_CHUNK as usize - 5, 3 * READ_CHUNK as usize)] {
+        let script = format!("head -c {before} /dev/zero | tr '\\0' a; printf '\\n{MEASURING}'; head -c {spaces} /dev/zero | tr '\\0' ' '; echo");
+        let (_, calls) = drain_script(&script);
+        assert_eq!(calls, 1, "{before} bytes before and {spaces} spaces after: the line was not seen");
+    }
+    // White space inside the marker does not make one.
+    let (_, calls) = drain_script(&format!("printf 'own process:  measuring\\n'; printf '{MEASURING}x\\n'"));
+    assert_eq!(calls, 0);
 }
 
 /// Press/pull on the sensor enclosure's lid top: joining the pulled face's prism imprints the
