@@ -972,8 +972,10 @@ fn marked_moved(b: &Brep) -> Result<Vec<FaceId>> {
 /// The first distance, of the sign of `distance` and short of it by more than the
 /// tolerances (the body's `tol` and the face's vertices'), at which moving the faces
 /// `moved` closes a face beside one of them to nothing ([`closes_at`]); `None` when no face
-/// closes on the way, or when a moved face is not a plane (a plane moved by `e` and then by
-/// `d - e` is the plane moved by `d`).
+/// closes on the way, when a moved face is not a plane (a plane moved by `e` and then by
+/// `d - e` is the plane moved by `d`), or when a moved face meets a face that stays at that
+/// distance or before it, within the same tolerances: moved there, the moved face would
+/// merge with the face that stays and the next pass would carry both on.
 fn first_closing(b: &Brep, moved: &[FaceId], distance: f64, tol: f64) -> Result<Option<f64>> {
     let mut planes = Vec::new();
     for &f in moved {
@@ -983,17 +985,30 @@ fn first_closing(b: &Brep, moved: &[FaceId], distance: f64, tol: f64) -> Result<
         planes.push((f, p));
     }
     let mut first: Option<f64> = None;
+    let mut stays: Option<f64> = None;
     for &(f, p) in &planes {
         for e in face_edges(b, f)? {
             for c in edge::faces(b, e, None)? {
                 if moved.contains(&c) {
                     continue;
                 }
-                let Some((height, tolerance)) = closes_at(b, c, p, moved)? else {
+                let Some(Closing {
+                    height,
+                    tolerance,
+                    meets_staying,
+                }) = closes_at(b, c, p, moved)?
+                else {
                     continue;
                 };
-                if height * distance > 0.0
-                    && height.abs() + tol.max(tolerance) < distance.abs()
+                if height * distance <= 0.0 {
+                    continue;
+                }
+                let near = height.abs() - tol.max(tolerance);
+                if meets_staying {
+                    if stays.is_none_or(|x| near < x) {
+                        stays = Some(near);
+                    }
+                } else if height.abs() + tol.max(tolerance) < distance.abs()
                     && first.is_none_or(|x| height.abs() < x.abs())
                 {
                     first = Some(height);
@@ -1001,7 +1016,16 @@ fn first_closing(b: &Brep, moved: &[FaceId], distance: f64, tol: f64) -> Result<
             }
         }
     }
-    Ok(first)
+    Ok(first.filter(|x| stays.is_none_or(|s| x.abs() < s)))
+}
+
+/// A face beside a moved plane that closes to nothing as the plane moves ([`closes_at`]):
+/// the height along the plane's normal where it closes, the largest of its vertices'
+/// tolerances, and whether the moved plane meets a face that stays there.
+struct Closing {
+    height: f64,
+    tolerance: f64,
+    meets_staying: bool,
 }
 
 /// Vertex `v`'s height above the plane `p` along its normal, and how far the vertex may be
@@ -1025,15 +1049,11 @@ fn height(b: &Brep, p: consumed::Plane, v: VertexId) -> Result<(f64, f64)> {
 /// of a moved face, and no other edge of it is. Then the face lies between the two planes,
 /// its far edges stay where they are, and the moved plane at that height holds them: the
 /// edges on `p` move onto them and the face closes to an edge where the moved plane meets
-/// the face across. `None` for any other face, and where a face across a far edge is a
-/// plane lying in the moved plane at that height (a pocket's top beside its wall, the floor
-/// raised to the top): there the move meets a face that stays, and the faces would merge.
-fn closes_at(
-    b: &Brep,
-    c: FaceId,
-    p: consumed::Plane,
-    moved: &[FaceId],
-) -> Result<Option<(f64, f64)>> {
+/// the face across. `None` for any other face. Where a face across a far edge is a plane
+/// lying in the moved plane at that height (a pocket's top beside its wall, the floor
+/// raised to the top), the move meets a face that stays there and the faces would merge:
+/// the closing is marked `meets_staying`, no event, and a bound for the events beyond it.
+fn closes_at(b: &Brep, c: FaceId, p: consumed::Plane, moved: &[FaceId]) -> Result<Option<Closing>> {
     if consumed::plane(b, c)?.is_none() {
         return Ok(None);
     }
@@ -1075,6 +1095,7 @@ fn closes_at(
     if !on_p || !far.iter().all(|&x| at_top(x)) {
         return Ok(None);
     }
+    let mut meets_staying = false;
     for e in far_edges {
         for g in edge::faces(b, e, None)? {
             if g == c || consumed::plane(b, g)?.is_none() {
@@ -1087,12 +1108,14 @@ fn closes_at(
                     in_moved_plane &= at_top(height(b, p, v)?);
                 }
             }
-            if in_moved_plane {
-                return Ok(None);
-            }
+            meets_staying |= in_moved_plane;
         }
     }
-    Ok(Some((top, tolerance)))
+    Ok(Some(Closing {
+        height: top,
+        tolerance,
+        meets_staying,
+    }))
 }
 
 impl OffsetFacesExecutive {

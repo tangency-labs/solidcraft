@@ -445,7 +445,10 @@ the way on the body without it: one event at a time, as a straight skeleton's wa
 events [14]. Before each pass the next event is found again (`first_closing`, `offset_faces.rs`).
 A face across one of its far edges that lies in the moved plane at that height (a pocket's top,
 the floor raised to it) is not such an event: there the moved face meets a face that stays, and
-the move keeps one step.
+the move keeps one step. Nor is any closing at or beyond the height where another moved face meets
+a face that stays (a step's lower top raised with the floor reaches the upper top as the chamfer
+closes): moved there first, the two tops would merge and the next pass would carry the upper top
+on.
 
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
