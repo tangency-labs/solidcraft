@@ -134,20 +134,20 @@ pub(crate) fn tool_started(app: &mut SolveApp) {
     }
 }
 
-/// Tab while the 3D Line tool is active in a 3D sketch, with the keyboard in no box: the next
-/// drawing plane (true: the key was taken). Everywhere else Tab is left as it is.
-pub(crate) fn tab_shortcut(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+/// Tab while the 3D Line tool is active in a 3D sketch, with the keyboard in no box and no shortcut
+/// being recorded: the next drawing plane. Everywhere else Tab is left as it is. Only Tab is taken:
+/// the other keys of the frame go on to their own handlers.
+pub(crate) fn tab_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.tool.as_ref().is_some_and(|t| t.cmd == LINE3D)
         || app.dialog.is_some()
         || !active(app)
         || ctx.memory(|memory| memory.focused().is_some())
         || crate::ui_kit::input_blocked()
         || crate::ui_kit::Container::modal_input_blocked(ctx)
+        || crate::keymap::capturing(app)
+        || !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
     {
-        return false;
-    }
-    if !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
-        return false;
+        return;
     }
     // egui would otherwise move the keyboard into the first panel control.
     ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
@@ -156,7 +156,6 @@ pub(crate) fn tab_shortcut(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     let hint = plane_hint(app);
     app.set_tool_hint(hint);
     ctx.request_repaint();
-    true
 }
 
 /// A clicked drawn point's arrow length (screen px), under the Older sketch move handles preference.
