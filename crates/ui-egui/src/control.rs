@@ -4799,7 +4799,11 @@ pub(crate) mod tests {
         assert_eq!((&r["completed"], &r["failed"]), (&json!(1), &Value::Null), "every step went through: {v}");
         let failing = r["failing"].as_array().unwrap();
         assert_eq!(failing.len(), 1, "{v}");
-        assert_eq!((&failing[0]["name"], &failing[0]["type"], &failing[0]["new_feature"]), (&json!("Hollow"), &json!("ShellFeature"), &json!(false)), "{v}");
+        assert_eq!(
+            (&failing[0]["name"], &failing[0]["type"], &failing[0]["new_feature"]),
+            (&json!("Hollow"), &json!("ShellFeature"), &json!(false)),
+            "{v}"
+        );
         assert!(failing[0]["error"].as_str().is_some_and(|e| e.contains("too thick")), "{v}");
         // The shell already failed: a batch that leaves it so names nothing.
         let v = batch(&mut h, json!({"commands": [{"command": "solid.sphere", "params": {"radius": 2, "center": [50, 0, 0]}}]}));

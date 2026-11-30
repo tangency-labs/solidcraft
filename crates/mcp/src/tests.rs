@@ -1665,13 +1665,20 @@ fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
         assert_eq!(r["result"]["isError"], true, "{r}");
         let content = r["result"]["content"].as_array().unwrap();
         let first = content[0]["text"].as_str().unwrap().to_string();
-        assert!(first.starts_with("features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall is too thick"), "{first}");
+        assert!(
+            first.starts_with("features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall is too thick"),
+            "{first}"
+        );
         let body: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["ok"], true, "every step went through: {body}");
         assert_eq!(body["completed"], 1, "{body}");
         let listed = body["failing"].as_array().unwrap();
         assert_eq!(listed.len(), 1, "{body}");
-        assert_eq!((&listed[0]["name"], &listed[0]["type"], &listed[0]["new_feature"]), (&json!("Hollow"), &json!("ShellFeature"), &json!(false)), "{body}");
+        assert_eq!(
+            (&listed[0]["name"], &listed[0]["type"], &listed[0]["new_feature"]),
+            (&json!("Hollow"), &json!("ShellFeature"), &json!(false)),
+            "{body}"
+        );
         first
     };
     // A dry run says so too, and puts the design back.
@@ -1694,7 +1701,10 @@ fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
     let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}]}));
     assert_eq!(methods(&b), ["engine.batch"]);
     assert_eq!(r["isError"], true, "{r}");
-    assert!(r["content"][0]["text"].as_str().unwrap().starts_with("features fail after this batch that did not fail before it: Hollow (too thick)."), "{r}");
+    assert!(
+        r["content"][0]["text"].as_str().unwrap().starts_with("features fail after this batch that did not fail before it: Hollow (too thick)."),
+        "{r}"
+    );
     let body: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["failing"], json!([hollow]), "{body}");
 }
