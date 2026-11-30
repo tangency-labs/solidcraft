@@ -997,7 +997,9 @@ fn sides_wholly_off(
     let tolerance = target.tolerance();
     // a side rolling onto an edge is classified on the copy, and the sections too where no side
     // rolls over a smooth edge: the classifications build edge uses' UV trims
-    let onto = candidates.each_ref().map(|found| found.iter().any(|r| r.onto_edge));
+    let onto = candidates
+        .each_ref()
+        .map(|found| found.iter().any(|r| r.onto_edge));
     let over_smooth = candidates.iter().flatten().any(|r| !r.onto_edge);
     // the ball's own sections, solved one at a time while a side with candidates may still
     // have its contact off its face at every one
@@ -1005,7 +1007,11 @@ fn sides_wholly_off(
     let mut previous: Option<TsectPnt> = None;
     for &t in &ts {
         k.check_cancelled(OP)?;
-        let on: &mut Brep = if over_smooth { &mut *target } else { copy_of(&mut copy, target)? };
+        let on: &mut Brep = if over_smooth {
+            &mut *target
+        } else {
+            copy_of(&mut copy, target)?
+        };
         // on the trace's domain, as in [`sections`]
         let Some(section) = ball_section_at(
             k,
@@ -1024,7 +1030,11 @@ fn sides_wholly_off(
         }
         for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
             if *off_face {
-                let on: &mut Brep = if onto[rail] { copy_of(&mut copy, target)? } else { &mut *target };
+                let on: &mut Brep = if onto.get(rail) == Some(&true) {
+                    copy_of(&mut copy, target)?
+                } else {
+                    &mut *target
+                };
                 *off_face = off(classify(
                     k,
                     on,
