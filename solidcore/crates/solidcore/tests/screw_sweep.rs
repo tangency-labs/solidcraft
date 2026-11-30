@@ -367,7 +367,8 @@ fn a_section_with_an_edge_on_the_axis_builds_its_coil() {
 /// no closed manifold solid holds, at any pitch, turns or section. The issue's 4 x 2 rectangle
 /// across the axis (pitch 8 and -8, 3 turns; its two sides never meet off the axis), the same at
 /// pitch 1.5 (its sides overlap) and for an eighth of a turn, a triangle and a circle (one curve)
-/// across it and a rectangle 5e-4 past it are refused. A section that only comes near the axis
+/// across it, a rectangle 5e-4 past it and a curve that dips past it for a 1/64 of its parameter
+/// are refused. A section that only comes near the axis
 /// is not: an arc bulging towards it, whose middle control point lies 2 past it while the arc
 /// keeps 1/7 off it, builds its coil.
 #[test]
@@ -403,35 +404,66 @@ fn a_section_across_the_axis_is_refused_with_the_reason() {
         let err = screw_sweep(&mut k, &curves, O, Z, pitch, turns, tol).err();
         let text = err.map(|e| e.to_string()).unwrap_or_default();
         assert!(text.contains("crosses the axis"), "{what}: {text}");
-        let held = holds_axis(&k, &curves, O, Z).err();
+        let held = holds_axis(&curves, O, Z).err();
         let text = held.map(|e| e.to_string()).unwrap_or_default();
         assert!(text.contains("crosses the axis"), "{what}: {text}");
     }
+    // A quadratic in the plane y = 0 from `(r, z)` = `ends.0` to `ends.1` through the control
+    // point `mid` of weight `w`.
+    let quadratic = |ends: ((f64, f64), (f64, f64)), mid: (f64, f64), w: f64| {
+        let ((r0, z0), (r1, z1)) = ends;
+        let control = [
+            Point3::new(r0, 0.0, z0),
+            Point3::new(mid.0, 0.0, mid.1),
+            Point3::new(r1, 0.0, z1),
+        ];
+        let c = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &control,
+            form: BSplineCurveForm::default(),
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::default(),
+            weights: Some(&[1.0, w, 1.0]),
+            trim: None,
+        })
+        .unwrap();
+        Curve::from(c)
+    };
+    // A dip past the axis between any points one might sample (solidcraft#24481's review): the
+    // quadratic from (0.75, 1) through the control point (-63.25, 0) to (3968.75, -1) lies
+    // (64 t - 1)^2 - 0.25 from the axis, past it only for t within 1/128 of 1/64; lines through
+    // (4000, -1) and (4000, 1) close it. Refused too.
+    let mut dip = vec![quadratic(
+        ((0.75, 1.0), (3968.75, -1.0)),
+        (-63.25, 0.0),
+        1.0,
+    )];
+    dip.extend(
+        Meridian::Polygon(vec![
+            (3968.75, -1.0),
+            (4000.0, -1.0),
+            (4000.0, 1.0),
+            (0.75, 1.0),
+        ])
+        .curves(),
+    );
+    dip.pop();
+    let err = screw_sweep(&mut k, &dip, O, Z, 8.0, 3.0, 8e-4).err();
+    let text = err.map(|e| e.to_string()).unwrap_or_default();
+    assert!(text.contains("crosses the axis"), "the dip: {text}");
+    let held = holds_axis(&dip, O, Z).err();
+    let text = held.map(|e| e.to_string()).unwrap_or_default();
+    assert!(text.contains("crosses the axis"), "the dip: {text}");
     // The bulge: lines (1, -1) to (3, -1) to (3, 1) to (1, 1), then back to (1, -1) along the
     // rational quadratic through the control point (-2, 0) of weight 0.4, whose distance from
     // the axis is (1 - 3.6 t + 3.6 t^2) / (1 - 1.2 t + 1.2 t^2), at least 0.1 / 0.7 at t = 1/2.
     let mut bulge =
         Meridian::Polygon(vec![(1.0, -1.0), (3.0, -1.0), (3.0, 1.0), (1.0, 1.0)]).curves();
     bulge.pop();
-    let control = [
-        Point3::new(1.0, 0.0, 1.0),
-        Point3::new(-2.0, 0.0, 0.0),
-        Point3::new(1.0, 0.0, -1.0),
-    ];
-    let arc = BSplineCurve::create_canonical(&CanonicalData {
-        dim: 3,
-        degree: 2,
-        control_points: &control,
-        form: BSplineCurveForm::default(),
-        knot_multiplicities: &[3, 3],
-        knots: &[0.0, 1.0],
-        knot_type: KnotType::default(),
-        weights: Some(&[1.0, 0.4, 1.0]),
-        trim: None,
-    })
-    .unwrap();
-    bulge.push(Curve::from(arc));
-    assert!(!holds_axis(&k, &bulge, O, Z).unwrap());
+    bulge.push(quadratic(((1.0, 1.0), (1.0, -1.0)), (-2.0, 0.0), 0.4));
+    assert!(!holds_axis(&bulge, O, Z).unwrap());
     let mut b = screw_sweep(&mut k, &bulge, O, Z, 8.0, 3.0, 8e-4).unwrap();
     assert!(p2::is_manifold_solid(&b).unwrap());
     for level in [CheckLevel::Level0, CheckLevel::Level1, CheckLevel::Level2] {

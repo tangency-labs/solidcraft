@@ -934,7 +934,7 @@ fn axis_reach(walls: &[Nurbs], o: Point3, k: Vec3) -> (f64, Vec3) {
 /// [`SolidError::InvalidInput`] for an axis without a usable length, a curve the sweep cannot
 /// read, a profile on the axis, or one that crosses the axis on a plane through it (the sweep
 /// refuses it: its two sides' coils meet along the axis alone, #23808).
-pub fn holds_axis(k: &Kernel, profile: &[Curve], origin: Point3, axis: Vec3) -> Result<bool> {
+pub fn holds_axis(profile: &[Curve], origin: Point3, axis: Vec3) -> Result<bool> {
     let dir = unit_axis(axis)?;
     let walls = profile.iter().map(nurbs_of).collect::<Result<Vec<_>>>()?;
     let (reach, farthest) = axis_reach(&walls, origin, dir);
@@ -942,16 +942,18 @@ pub fn holds_axis(k: &Kernel, profile: &[Curve], origin: Point3, axis: Vec3) -> 
         return Err(bad("the profile lies on the axis"));
     }
     let e = farthest * (1.0 / reach);
-    refuse_crossing(k, profile, &walls, origin, dir, e, reach)?;
+    refuse_crossing(&walls, origin, dir, e, reach)?;
     Ok(plane_nearest(&walls, origin, dir, e, reach).is_some())
 }
 
-/// The steps [`refuse_crossing`] takes along a profile curve for each of its knot spans.
-const CROSSING_SAMPLES: usize = 32;
+/// The most halvings of one Bézier piece of a profile curve [`refuse_crossing`] takes.
+const CROSSING_HALVINGS: usize = 40;
+/// The most Bézier pieces [`refuse_crossing`] looks at in all (a resource bound).
+const CROSSING_PIECES: usize = 1 << 12;
 
 /// Refuses a profile that crosses the axis on a plane through it (#23808, not the fork's): every
 /// control point within [`holds_axis`]' bound, `1e-9 (1 + reach)`, of the plane through the axis
-/// (`o`, unit `dir`) along `e`, and points of the curves beyond that bound on both sides of the
+/// (`o`, unit `dir`) along `e`, and the curves reaching beyond that bound on both sides of the
 /// axis. Each side sweeps a coil that reaches the axis, the two half a turn apart. A point of
 /// the axis inside the section at the start has been carried only a little way round when the
 /// section has risen past it, so square to the axis there the two coils are thin wedges on
@@ -959,20 +961,14 @@ const CROSSING_SAMPLES: usize = 32;
 /// axis, which no closed manifold solid holds, at any pitch, turns or section. The port built
 /// the walls regardless, a body whose volume could not be measured.
 ///
-/// The points looked at are each curve's ends and the points between, evenly over its
-/// parameter in [`CROSSING_SAMPLES`] steps for each knot span: two of them on opposite sides
-/// prove the section crosses the axis (it is connected), so a section whose control points cross
-/// it while its curves keep clear (an arc bulging towards the axis) is never refused. A crossing
-/// that every point looked at misses is swept as before.
-fn refuse_crossing(
-    k: &Kernel,
-    profile: &[Curve],
-    walls: &[Nurbs],
-    o: Point3,
-    dir: Vec3,
-    e: Vec3,
-    reach: f64,
-) -> Result<()> {
+/// Each side is decided on the curves' Bézier pieces ([`reaches_past`]), never on control points
+/// alone: a section whose control points cross the axis while its curves keep clear (an arc
+/// bulging towards it) is not refused, and one that crosses between any points one might sample
+/// is.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a profile that crosses the axis; the Bézier decomposition's.
+fn refuse_crossing(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -> Result<()> {
     let bound = 1e-9 * (1.0 + reach);
     let n = dir.cross(e);
     if walls
@@ -982,16 +978,11 @@ fn refuse_crossing(
     {
         return Ok(());
     }
+    let mut budget = CROSSING_PIECES;
     let (mut near, mut far) = (false, false);
-    for (curve, wall) in profile.iter().zip(walls) {
-        let interval = curve.natural_interval();
-        let count = CROSSING_SAMPLES * wall.unique.len().saturating_sub(1).max(1);
-        for i in 0..=count {
-            let t = interval.evaluate(i as f64 / count as f64);
-            let along = (curve.evaluate_point(k, t)? - o).dot(e);
-            near |= along < -bound;
-            far |= along > bound;
-        }
+    for w in walls {
+        near = near || reaches_past(w, o, e * -1.0, bound, &mut budget)?;
+        far = far || reaches_past(w, o, e, bound, &mut budget)?;
     }
     if near && far {
         return Err(bad(
@@ -999,6 +990,90 @@ fn refuse_crossing(
         ));
     }
     Ok(())
+}
+
+/// Whether the curve `w` reaches more than `bound` past the axis's point `o` along the unit `e`.
+/// On each Bézier piece of `w` (its knots inserted to full multiplicity, `decompose_bez`) the
+/// distance along `e` past the bound is `h / W`, with `h = e . (X - o W) - bound W` over the
+/// homogeneous coefficients `(X, W)`, `W > 0`: `h` is a polynomial whose Bernstein coefficients
+/// enclose it (the convex hull). A piece whose end coefficient (a value of `h`) exceeds the
+/// rounding `err` proves the reach; one whose coefficients are all at most `err` has none
+/// beyond its rounding; any other is halved (de Casteljau, whose coefficients close on `h`), at
+/// most [`CROSSING_HALVINGS`] times and [`CROSSING_PIECES`] pieces in all, past which it counts
+/// as not reaching. `err` charges `gamma_(16 p + 2 CROSSING_HALVINGS + 8)` of the largest
+/// coefficient's terms: the knot insertion, the products and each halving's averaging.
+fn reaches_past(w: &Nurbs, o: Point3, e: Vec3, bound: f64, budget: &mut usize) -> Result<bool> {
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::{gamma, CPoint};
+    let mut net = Vec::with_capacity(w.points.len());
+    for (i, p) in w.points.iter().enumerate() {
+        let wt = w.weights.get(i).copied().unwrap_or(1.0);
+        if !(wt > 0.0) {
+            return Err(bad("a profile weight is not positive"));
+        }
+        net.push(CPoint {
+            x: p.x * wt,
+            y: p.y * wt,
+            z: p.z * wt,
+            w: wt,
+        });
+    }
+    let knots: Vec<f64> = w
+        .unique
+        .iter()
+        .zip(&w.mult)
+        .flat_map(|(&u, &m)| std::iter::repeat_n(u, m))
+        .collect();
+    let eo = e.dot(o - Point3::ZERO);
+    let terms = |c: &CPoint| c.x.abs() + c.y.abs() + c.z.abs() + (eo.abs() + bound) * c.w;
+    let size = net.iter().map(terms).fold(0.0, max2);
+    let err = gamma(16 * w.degree + 2 * CROSSING_HALVINGS + 8) * size;
+    let mut pieces: Vec<(Vec<f64>, usize)> = Vec::new();
+    for piece in NurbCurve::new(net, w.degree, knots)?.decompose_bez()? {
+        let h = piece
+            .cpts()
+            .iter()
+            .map(|c| e.x * c.x + e.y * c.y + e.z * c.z - (eo + bound) * c.w)
+            .collect();
+        pieces.push((h, 0));
+    }
+    while let Some((h, halvings)) = pieces.pop() {
+        let (Some(&first), Some(&last)) = (h.first(), h.last()) else {
+            continue;
+        };
+        if first > err || last > err {
+            return Ok(true);
+        }
+        if h.iter().all(|&c| c <= err) || halvings >= CROSSING_HALVINGS || *budget == 0 {
+            continue;
+        }
+        *budget -= 1;
+        let (left, right) = halve(&h);
+        pieces.push((left, halvings + 1));
+        pieces.push((right, halvings + 1));
+    }
+    Ok(false)
+}
+
+/// The Bernstein coefficients `c` of a polynomial on `[0, 1]` split at `1/2` (de Casteljau):
+/// those of its halves, each on `[0, 1]`.
+fn halve(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let mut row = c.to_vec();
+    let mut left = Vec::with_capacity(c.len());
+    let mut right = Vec::with_capacity(c.len());
+    while let Some(&head) = row.first() {
+        left.push(head);
+        if let Some(&tail) = row.last() {
+            right.push(tail);
+        }
+        row = row
+            .iter()
+            .zip(row.iter().skip(1))
+            .map(|(a, b)| 0.5 * (a + b))
+            .collect();
+    }
+    right.reverse();
+    (left, right)
 }
 
 /// Whether the wall `w` lies on the axis: every control point's distance from it no more than
@@ -1388,15 +1463,7 @@ fn sweep(
     if !(reach > 1e-6) {
         return Err(bad("the profile lies on the axis"));
     }
-    refuse_crossing(
-        k,
-        profile,
-        &walls,
-        m.o,
-        m.k,
-        farthest * (1.0 / reach),
-        reach,
-    )?;
+    refuse_crossing(&walls, m.o, m.k, farthest * (1.0 / reach), reach)?;
     // An offset moves the profile within its half-plane: every control point must lie
     // in the one the farthest of them spans with the axis, and stay off the axis moved.
     if !m.offsets.is_empty() {
