@@ -1764,6 +1764,67 @@ fn an_ambiguous_length_is_repaired_to_one_piece() {
     assert_eq!(s.undo.len(), steps + 1, "one undo step");
 }
 
+/// A face split into pieces names each piece after the faces around it, up to 512 bytes, and an
+/// edge after the faces on its sides, so an edge of such a piece has a longer name (#24361). A
+/// 100 x 20 x 10 block with 25 notches along its top front edge, then a slot that splits its top in
+/// two, names the left piece in 509 bytes and that piece's end edge in more than 512. A length and
+/// a note on that edge, a note on its corner and a linear dimension from the corner are taken, and
+/// after a save and an open each finds the same edge and corner again: the same value, the same
+/// place on the sheet. The right piece's end edge, whose name is short, is the control.
+#[test]
+fn an_edge_whose_name_is_past_512_bytes_is_dimensioned_and_found_again_after_reopening() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 10, "body_name": "Block"}));
+    for i in 0..25 {
+        let corner = [2.0 + 1.5 * f64::from(i), -1.0, 9.0];
+        run(&mut s, "solid.box", json!({"length": 1, "width": 2, "height": 2, "corner": corner, "operation": "cut", "body_name": "Block"}));
+    }
+    run(&mut s, "solid.box", json!({"length": 2, "width": 30, "height": 4, "corner": [49, -5, 8], "operation": "cut", "body_name": "Block"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let drawing = s.drawing("test").unwrap().id;
+    let left = add(&mut s, view, json!({"length": {"edge": [0, 10, 10]}}));
+    reads(&left, 20.0, "20.00");
+    let long = left["record"]["kind"]["length"]["edge"]["name"].as_str().unwrap().len();
+    assert!(long > 512, "the left end edge's name is {long} bytes");
+    let right = add(&mut s, view, json!({"length": {"edge": [100, 10, 10]}}));
+    reads(&right, 20.0, "20.00");
+    let short = right["record"]["kind"]["length"]["edge"]["name"].as_str().unwrap().len();
+    assert!(short < 512, "the right end edge's name is {short} bytes");
+    let across = add(&mut s, view, json!({"linear": {"a": [0, 20, 10], "b": [100, 20, 10], "direction": "horizontal"}}));
+    reads(&across, 100.0, "100.00");
+    let corner = across["record"]["kind"]["linear"]["a"]["edges"].as_array().unwrap();
+    assert!(corner.iter().any(|edge| edge.as_str().unwrap().len() > 512), "the left corner names the long edge: {corner:?}");
+    let note = |s: &mut Session, anchor: Value| {
+        let added = s.execute("drawing.note.add", &json!({"anchor": anchor, "at": [100, 250], "content": "Deburr"})).unwrap();
+        assert_eq!(added["status"], "ok", "{added}");
+        added["note"].clone()
+    };
+    let on_edge = note(&mut s, json!({"edge": {"view": ids::encode(view), "edge": [0, 10, 10]}}));
+    let on_corner = note(&mut s, json!({"corner": {"view": ids::encode(view), "corner": [0, 20, 10]}}));
+    let dimensions = [&left, &right, &across].map(|d| ids::decode(d["dimension"].as_str().unwrap()).unwrap());
+    let found = |s: &mut Session| {
+        let dimensions = dimensions.map(|d| {
+            let read = inspect_of(s, d);
+            assert_eq!(read["status"], "ok", "{read}");
+            // A save keeps the value it last read beside the record.
+            let mut record = read["record"].clone();
+            record.as_object_mut().unwrap().remove("last_good");
+            [read["value"].clone(), read["text"].clone(), read["exact"].clone(), read["layout"].clone(), record]
+        });
+        let notes = [&on_edge, &on_corner].map(|n| {
+            let read = s.execute("drawing.note.inspect", &json!({"note": n})).unwrap();
+            assert_eq!(read["status"], "ok", "{read}");
+            [&read["point"], &read["exact"], &read["record"]].map(Value::clone)
+        });
+        (dimensions, notes)
+    };
+    let before = found(&mut s);
+    let [x, y, z] = [0, 1, 2].map(|i| before.1[1][0][i].as_f64().unwrap());
+    assert!(Vec3::from([x, y, z]).dist(Vec3::from([0.0, 20.0, 10.0])) < 1e-9, "the corner note points at the left corner: {:?}", before.1[1][0]);
+    let mut opened = reopened(&mut s, drawing, "long-edge-names.sc");
+    assert_eq!(found(&mut opened), before, "each finds what it found before the save");
+}
+
 /// Each slot reaches its own reference of each kind of dimension, and every other slot is refused:
 /// `slot` on records made up for it, with no model.
 #[test]
