@@ -310,3 +310,23 @@ fn a_hole_key_out_of_range_is_refused_not_left_out() {
         assert!((got - want).abs() < 1e-3, "tip {tip}: volume {got}, want {want}");
     }
 }
+
+/// `timeline.edit` judges a new `tip_angle` as `solid.hole` does (#1652): 0.1 degrees is refused,
+/// 90 is taken, and an edit that leaves a saved odd tip alone still goes through.
+#[test]
+fn editing_a_hole_tip_angle_is_refused_as_the_command_refuses_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"B"}));
+    run(&mut s, "solid.hole", json!({"position":[10,10,20],"direction":[0,0,-1],"diameter":3,"type":"drilled","targets":["B"],"depth":5}));
+    let id = s.doc.features.last().map(|f| f.id).unwrap_or(0);
+    for bad in ["0.1 deg", "0 deg", "180.5 deg", "-30 deg"] {
+        let err = s
+            .execute("timeline.edit", &json!({"feature": id, "set": {"hole.tip_angle": bad}}))
+            .err()
+            .unwrap_or_else(|| panic!("{bad} was taken"))
+            .to_string();
+        assert!(err.contains("`tip_angle`"), "{bad}: {err}");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole.tip_angle": "90 deg"}}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole.tip_angle": "180 deg"}}));
+}

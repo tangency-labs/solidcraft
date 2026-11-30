@@ -1865,6 +1865,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_member(&f.kind, &nf.kind, cmd)?;
+    // A drill point the edit sets is judged as `solid.hole` judges it. One left as it was is not:
+    // a saved design replays as it always did.
+    if let (FeatureKind::Hole { hole: was, .. }, FeatureKind::Hole { hole: now, .. }) = (&f.kind, &nf.kind)
+        && was != now
+        && drill_tips(was) != drill_tips(now)
+    {
+        super::features::check_drill_points(s, now, cmd)?;
+    }
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -4010,6 +4018,15 @@ fn dependents(s: &mut Session, p: &Value) -> Result<Value> {
     let names = |ids: &[u64]| -> Vec<String> { ids.iter().filter(|x| **x != id).filter_map(|x| s.doc.feature(*x).map(|f| f.name.clone())).collect() };
     let broken: Vec<String> = newly_broken_in_history(&s.doc, &s.model, &next, &after).into_iter().map(|(n, _)| n).collect();
     reply(cmd, TimelineDependentsResult { deleted_with_it: names(&gone), would_fail: broken, param_warnings: Vec::new() })
+}
+
+/// The drill point a hole kind carries, as written, if it has one.
+fn drill_tips(kind: &solidcraft_doc::HoleKind) -> Option<&solidcraft_doc::Expr> {
+    match kind {
+        solidcraft_doc::HoleKind::Drilled { tip_angle } => Some(tip_angle),
+        solidcraft_doc::HoleKind::Counterbore { tip_angle, .. } | solidcraft_doc::HoleKind::Countersink { tip_angle, .. } => tip_angle.as_ref(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

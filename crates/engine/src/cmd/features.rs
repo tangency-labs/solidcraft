@@ -5417,6 +5417,29 @@ fn hole(s: &mut Session, p: &Value) -> Result<Value> {
     hole_with(s, p, "solid.hole", None)
 }
 
+/// Refuses a hole's drill point that the rebuild cannot draw as asked (`DrillPoint::Unbuildable`).
+/// `solid.hole` and `timeline.edit` both ask it, so one value is judged one way; a saved design
+/// is not asked, and replays as it was.
+pub(super) fn check_drill_points(s: &Session, kind: &solidcraft_doc::HoleKind, cmd: &str) -> Result<()> {
+    if let solidcraft_doc::HoleKind::Drilled { tip_angle: tip }
+    | solidcraft_doc::HoleKind::Counterbore { tip_angle: Some(tip), .. }
+    | solidcraft_doc::HoleKind::Countersink { tip_angle: Some(tip), .. } = kind
+    {
+        let radians = s.doc.eval(tip, Kind::Angle).map_err(|e| bad(cmd, format!("`tip_angle`: {e}")))?;
+        if solidcraft_doc::DrillPoint::of(radians) == solidcraft_doc::DrillPoint::Unbuildable {
+            let least = (2.0 * solidcraft_doc::DrillPoint::MIN_HALF_ANGLE).to_degrees();
+            return Err(bad(
+                cmd,
+                format!(
+                    "`tip_angle` must be more than {least:.4} and less than 180 degrees, or 180 for a flat bottom ({} degrees cannot be built)",
+                    radians.to_degrees()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A hole: `solid.hole`'s, or the mounting hole of press-in hardware (`sheet.hardware`, #17752),
 /// which names its `hardware` and has no thread of its own.
 pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware: Option<solidcraft_doc::Hardware>) -> Result<Value> {
@@ -5626,7 +5649,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         // A depth as long as a number can carry is no hole depth: refused in words here, not
         // left to the kernel to refuse as a bad record.
         let mm = s.doc.eval(d, Kind::Length).map_err(|e| bad(cmd, format!("`depth`: {e}")))?;
-        if mm.abs() >= 1e9 {
+        if mm.abs() >= crate::params::MAX_MAGNITUDE {
             return Err(bad(cmd, format!("`depth` must be a length between -1e9 and 1e9 mm ({mm} mm is out of range)")));
         }
     }
@@ -5693,22 +5716,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // A drill point is built as asked or refused: the rebuild's own rule (`DrillPoint::of`)
     // draws a cone, ends the bore flat at 180°, and would end it flat for any other angle too,
     // which is not what was asked.
-    if let solidcraft_doc::HoleKind::Drilled { tip_angle: tip }
-    | solidcraft_doc::HoleKind::Counterbore { tip_angle: Some(tip), .. }
-    | solidcraft_doc::HoleKind::Countersink { tip_angle: Some(tip), .. } = &kind
-    {
-        let radians = s.doc.eval(tip, Kind::Angle).map_err(|e| bad(cmd, format!("`tip_angle`: {e}")))?;
-        if solidcraft_doc::DrillPoint::of(radians) == solidcraft_doc::DrillPoint::Unbuildable {
-            let least = (2.0 * solidcraft_doc::DrillPoint::MIN_HALF_ANGLE).to_degrees();
-            return Err(bad(
-                cmd,
-                format!(
-                    "`tip_angle` must be more than {least:.4} and less than 180 degrees, or 180 for a flat bottom ({} degrees cannot be built)",
-                    radians.to_degrees()
-                ),
-            ));
-        }
-    }
+    check_drill_points(s, &kind, cmd)?;
     match (&kind, &bridge) {
         (solidcraft_doc::HoleKind::Counterbore { .. }, Some(b)) => check_expr(s, b, Kind::Length, cmd, "bridge")?,
         (_, Some(_)) => return Err(bad(cmd, "`bridge` needs `type: counterbore`")),

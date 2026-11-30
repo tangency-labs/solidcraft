@@ -206,10 +206,7 @@ fn the_check_names_what_is_wrong_with_a_key() {
     assert_eq!(go(json!({"from": "ORIGIN", "to": {"snap": "vertex"}})), ["`to.at` must be [x, y, z]"]);
     assert_eq!(go(json!({"from": "origin", "to": "origin", "axes": [false, false, false]})), ["`axes` must enable at least one of X, Y and Z"]);
     assert_eq!(go(json!({"from": "origin", "to": "origin", "axes": [true]})), ["`axes` must be [x, y, z] booleans"]);
-    assert_eq!(
-        go(json!({"from": "origin", "to": "origin", "angle": "x".repeat(5000)})),
-        ["`angle` must be an expression of at most 4096 characters"]
-    );
+    assert_eq!(go(json!({"from": "origin", "to": "origin", "angle": "x".repeat(5000)})), ["`angle` must be an expression of at most 4096 bytes"]);
     assert_eq!(go(json!({"from": "origin", "to": "origin", "participants": 5})), ["`participants` must be a list of names; it is 5"]);
     assert_eq!(go(json!({"from": "origin", "to": "origin", "bodies2": 1})).len(), 1);
     assert_eq!(go(json!({"from": "origin", "to": "origin", "flipp": true})), ["unknown key `flipp`; did you mean `flip`?"]);
