@@ -48,6 +48,18 @@ pub enum Carried {
         /// The tube's radius.
         minor: f64,
     },
+    /// A torus with its axis: the levels are where each line truly meets it, not the span of its
+    /// bounding sphere.
+    TorusAbout {
+        /// The centre.
+        center: [f64; 3],
+        /// The axis direction (unit).
+        axis: [f64; 3],
+        /// The distance from the centre to the middle of the tube.
+        major: f64,
+        /// The tube's radius.
+        minor: f64,
+    },
 }
 
 fn vec(a: [f64; 3]) -> Vec3 {
@@ -102,6 +114,17 @@ pub fn extended_levels(
             minor,
         } => KCarried::Torus {
             center: vec(center),
+            major,
+            minor,
+        },
+        Carried::TorusAbout {
+            center,
+            axis,
+            major,
+            minor,
+        } => KCarried::TorusAbout {
+            center: vec(center),
+            axis: vec(axis),
             major,
             minor,
         },

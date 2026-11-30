@@ -605,6 +605,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             InsertAirfoil(crate::dialogs_insert_airfoil::Airfoil),
             /// Shaft Spline: a splined shaft, its hub or both (`dialogs_shaft_spline`).
             ShaftSpline(Box<crate::dialogs_shaft_spline::Spline>),
+            /// Insert Design: how the picked design comes in (`dialogs_insert_design`).
+            InsertDesign(crate::dialogs_insert_design::InsertDesign),
             /// Plastic features (`dialogs_plastic`).
             Plastic(crate::dialogs_plastic::Pl),
             /// Frame members (`dialogs_frame`).
@@ -817,9 +819,10 @@ pub struct Dialog {
     /// Where the face that reopened this fillet or chamfer was clicked (Press Pull): its arrow
     /// sits on the edge nearest it. UI state only, never saved.
     pub(crate) anchor_hint: Option<Vec3>,
-    /// The open sketch an Extrude or Revolve ended on its way to opening (#14128). It stays
-    /// shown while this dialog is open, as an edited feature's sketch does, so its profiles can
-    /// be picked even when an earlier feature uses the sketch and hides it.
+    /// The sketch an Extrude or Revolve works from: the open sketch it ended on its way to opening
+    /// (#14128), or the one whose menu started it (#6940). It stays shown while this dialog is
+    /// open, as an edited feature's sketch does, so its profiles can be picked even when an
+    /// earlier feature uses the sketch and hides it. Apply keeps it for the next feature.
     pub(crate) started_from_sketch: Option<u64>,
     /// New Sketch was pressed: the dialog waits while the sketch is drawn ([`crate::command_sketch`]).
     pub(crate) new_sketch: bool,
@@ -1431,7 +1434,7 @@ impl Dialog {
             ),
             "solid.loft" => Dialog::new(Kind::Loft { operation: usize::from(has_bodies), rail_fit: 0 }, {
                 let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
-                vec![SelInput::new("Profiles", PROFILES | selection::POINTS, true), rail, rail2]
+                vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
             }),
             "solid.sweep" => Dialog::new(Kind::Sweep { operation: usize::from(has_bodies), opts: crate::dialogs_sweep::SweepOpts::default() }, {
                 let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
@@ -1823,6 +1826,14 @@ impl Dialog {
         Dialog::new(Kind::EditParam { name: name.into(), expr: s.doc.param(name).map(|p| p.expr.clone()).unwrap_or_default() }, vec![])
     }
 
+    /// An Extrude or Revolve works from `sketch`: it stays shown while the dialog is open, as an
+    /// edited feature's sketch does (#6940).
+    pub(crate) fn work_from_sketch(&mut self, sketch: u64) {
+        if matches!(self.kind, Kind::Extrude { .. } | Kind::Revolve { .. }) {
+            self.started_from_sketch = Some(sketch);
+        }
+    }
+
     /// The Name row's text (Extrude): what the feature is called, or will be.
     fn named(mut self, name: String) -> Self {
         self.extra.insert("name_default".into(), json!(name.clone()));
@@ -1937,6 +1948,12 @@ impl Dialog {
             Kind::Extrude { to_offset, .. } if to_object_on(&self.inputs) => ("To Offset", ValueKind::Length, to_offset),
             Kind::Extrude { distance, .. } => ("Distance", ValueKind::Length, distance),
             Kind::Revolve { angle, .. } => ("Angle", ValueKind::Angle, angle),
+            // Variable and spline fillets have several independent radii. Their dialog
+            // fields (and spline handles) remain available, but a single canvas radius
+            // field or arrow would misrepresent the feature.
+            Kind::Fillet { chamfer: false, .. } if matches!(self.extra.get("type").and_then(Value::as_str), Some("variable" | "spline")) => {
+                return None;
+            }
             Kind::Fillet { radius, chamfer, .. } => {
                 let label = if *chamfer {
                     "Distance"
@@ -2748,9 +2765,17 @@ impl Dialog {
             return rows.iter().filter_map(|r| r.first().and_then(|k| items.get(*k)).cloned()).collect();
         }
         let ordered = self.inputs.get(i).is_some_and(|inp| inp.ordered_points);
+        let places = self.inputs.get(i).is_some_and(|inp| inp.places);
         let mut rows: Vec<Sel> = Vec::new();
         let mut shown: Vec<Sel> = Vec::new();
         for item in self.inputs.get(i).map(|inp| inp.items.as_slice()).unwrap_or_default() {
+            // Where face picks are places, each point picked on one face is a row (#24384).
+            if places && matches!(item, Sel::Face { .. }) {
+                if !rows.iter().any(|x| selection::same_pick(true, x, item)) {
+                    rows.push(item.clone());
+                }
+                continue;
+            }
             if !ordered && shown.iter().any(|x| selection::same_item(x, item)) {
                 continue;
             }
@@ -2800,6 +2825,8 @@ impl Dialog {
                     m.remove_row(&mut inp.items, row);
                 }
             }
+            // A place on a face goes alone: the other points picked on that face stay (#24384).
+            (_, Sel::Face { .. }, _) if inp.places => inp.items.retain(|x| !selection::same_pick(true, x, item)),
             // Without the model to find the chain in, the row goes on its own.
             _ => {
                 inp.items.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
@@ -3094,8 +3121,9 @@ fn is_wire_point(s: &Session, sel: &Sel) -> bool {
 }
 
 /// Does an input take face places that snap to sketch points on the face (the Single hole's)?
+/// Not one that takes profiles: a loft's faces and sketch points are sections, each as picked.
 pub(crate) fn snaps_to_points(accept: Accept) -> bool {
-    accept & selection::POINTS != 0 && accept & PLANAR_FACES != 0
+    accept & selection::POINTS != 0 && accept & PLANAR_FACES != 0 && accept & PROFILES == 0
 }
 
 /// Which of a sketch's points a face place snaps to (the Single hole's): the points of geometry
@@ -3748,6 +3776,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::title(p),
         Kind::InsertAirfoil(_) => crate::dialogs_insert_airfoil::title(),
         Kind::ShaftSpline(_) => crate::dialogs_shaft_spline::title(),
+        Kind::InsertDesign(_) => crate::dialogs_insert_design::title(),
         Kind::Plastic(k) => k.title(),
         Kind::Frame(_) => "FRAME MEMBER",
         Kind::EndCap(_) => "ui.end_cap_title",
@@ -3772,6 +3801,40 @@ fn title(k: &Kind) -> &'static str {
         Kind::SketchModify(k) => k.title(),
         _ => k.simple_metadata().map_or("", |(_, title)| title),
     }
+}
+
+/// Whether a new feature of this dialog's kind can be applied and the dialog kept open for the
+/// next one (#6940): several extrusions from one sketch, fillets or holes in a row. Press Pull
+/// works on the face it was opened on, so it ends with OK.
+fn repeatable(d: &Dialog) -> bool {
+    match &d.kind {
+        Kind::SketchModify(k) => crate::sketch_modify_ui::repeatable(k),
+        Kind::Extrude { .. } => !press_pull_extrude(d),
+        Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } => true,
+        _ => false,
+    }
+}
+
+/// Starts an Extrude or Revolve on a sketch from its menu in the history tree, or from
+/// `ui.start` with `sketch` (#6940): the sketch's profiles start picked, as they always have
+/// from the menu, and the sketch stays shown while the dialog is open, even when an earlier
+/// feature uses it and hides it, so its regions can be clicked. With Apply, one sketch gives
+/// several features in a row.
+pub(crate) fn start_from_sketch(app: &mut SolveApp, command: &str, sketch: u64) {
+    let n = crate::open_meshing::session_world(&app.session).sketch(sketch).map_or(0, |s| s.profiles.len());
+    let items: Vec<Value> = (0..n).map(|i| json!({"type": "profile", "sketch": sketch, "index": i})).collect();
+    let _ = app.run("select.set", json!({ "items": items }));
+    app.start(command);
+    if let Some(d) = app.dialog.as_mut() {
+        if n == 0
+            && let Some(input) = d.inputs.first_mut()
+        {
+            // The sketch has no profile: drop the default pick from another sketch.
+            input.items.clear();
+        }
+        d.work_from_sketch(sketch);
+    }
+    sync_feature_edit(app);
 }
 
 /// Whether the dialog is an extrude opened by Press Pull (the Q shortcut), which says
@@ -4224,6 +4287,8 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         Sel::Plane { name } => names.label(name).to_string(),
         Sel::Axis { name } | Sel::ConstructionPoint { name } | Sel::Body { name } => name.clone(),
         Sel::Face { body, index, .. } if axis => format!("{body} · face {index} axis"),
+        // Points picked on one face are told apart by where they are (#24384).
+        Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
         Sel::Face { body, index, .. } => format!("{body} · face {index}"),
         Sel::Edge { body, .. } if axis => format!("{body} · circle axis"),
         Sel::Edge { body, index, .. } if d.edge_is_centre(inp) && edge_circle(s, body, *index).is_some() => {
@@ -4501,7 +4566,8 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 chain_set = Some((i, ticked));
             }
         }
-        if inp.multi && d.listed == Some(i) && !inp.items.is_empty() {
+        // Boundary Surface lists a network's curves, not its picks, among its own rows (#24168).
+        if inp.multi && d.listed == Some(i) && !inp.items.is_empty() && !crate::boundary_curves::lists_curves(ui.ctx(), s, &d.kind, &d.inputs, i) {
             let rows = d.listed_items(s, i);
             let labels = crate::dialogs_frame::row_labels(s, names, d, i);
             egui::ScrollArea::vertical().id_salt(("picked_items", i)).max_height(t.control_height * 6.5).show(ui, |ui| {
@@ -4520,7 +4586,10 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     }
     // The row under the pointer lights its item in the view; rows of inputs drawn elsewhere
     // keep theirs.
-    let ours = |h: &Option<(usize, Sel)>| h.as_ref().is_some_and(|(i, _)| range.contains(i));
+    let ctx = ui.ctx().clone();
+    let ours = |h: &Option<(usize, Sel)>| {
+        h.as_ref().is_some_and(|(i, _)| range.contains(i) && !crate::boundary_curves::lists_curves(&ctx, s, &d.kind, &d.inputs, *i))
+    };
     if hovered.is_some() || ours(&d.list_hover) {
         if d.list_hover != hovered {
             ui.ctx().request_repaint();
@@ -4777,7 +4846,12 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let setback_in_field = d.extra.get("setbacks").is_none();
             let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline"));
             let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) { fillet_plain_error(&error, setback_in_field) } else { None };
+            let repair_operand = dialog_commands(app, d).ok().and_then(|c| {
+                let names = crate::refused_part::operands(app, &c, &d.items());
+                crate::refused_part::needs_repair_among(&app.session.model, names.iter().map(String::as_str))
+            });
             let mut apply_fit: Option<String> = None;
+            let mut run_repair: Option<String> = None;
             let rect = ui
                 .vertical(|ui| {
                     match &plain {
@@ -4817,6 +4891,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                         if matches!(plain, Some(FilletRefusal::InField)) {
                             return;
                         }
+                        if let Some(body_name) = &repair_operand {
+                            let ready = solidcraft_engine::find_command(crate::refused_part::REPAIR).map(|c| c.info(&app.session));
+                            let enabled = ready.as_ref().is_some_and(|i| i.enabled);
+                            let repair = crate::ui_kit::button(ui, tr!("refused.repair"), crate::ui_kit::Button::Enabled(enabled));
+                            crate::scenario::publish_handle("dialog:repair_part", repair.rect.center());
+                            if repair.clicked() {
+                                run_repair = Some(body_name.clone());
+                            }
+                        }
                         let response = crate::ui_kit::button(ui, "Create Issue…", crate::ui_kit::Button::Normal);
                         crate::scenario::publish_handle("dialog:create_issue", response.rect.center());
                         if response.clicked() {
@@ -4826,6 +4909,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 })
                 .response
                 .rect;
+            if let Some(body_name) = run_repair {
+                crate::refused_part::repair(app, &body_name);
+                return;
+            }
             if let Some(fit_text) = apply_fit {
                 if let Kind::Fillet { radius, .. } = &mut d.kind {
                     *radius = fit_text;
@@ -5605,6 +5692,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         _ => !has_ok || !d.previews() || (built.unwrap_or_else(|| apply_commands(app, &d).is_ok()) && app.preview.error.is_none()),
     };
     let (ok_label, close_label) = action_labels(&d.kind);
+    // A window with Apply ends its run with Done, not OK (#6940); windows without Apply keep OK.
+    let repeatable = d.editing.is_none() && !d.extra.contains_key("pattern") && repeatable(&d);
+    let ok_label = if repeatable && ok_label == "OK" { tr("ui.dialog_done") } else { ok_label };
     // What the footer's OK takes, for the check in the view's corner too (#6709).
     let ok_enabled = valid && !ok_label.is_empty() && app.applying.is_none();
     // #10620: the card widens to fit its widest label in the current language. The body
@@ -5646,8 +5736,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         reset_scroll && matches!(d.kind, Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_)),
     );
     let window = panel.window(ctx);
-    let repeatable =
-        matches!(&d.kind, Kind::SketchModify(k) if crate::sketch_modify_ui::repeatable(k)) && d.editing.is_none() && !d.extra.contains_key("pattern");
     let mut painted = false;
     let mut resize = crate::card_resize::Resize::None;
     if let Kind::ConfirmDelete { with, fail, .. } = &d.kind {
@@ -5736,6 +5824,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     crate::ui_kit::Action::Apply => {
                         ok = true;
                         apply_again = true;
+                        // The click leaves the Apply button holding the keyboard, and Enter only
+                        // runs OK with nothing focused: hand it back so the next Enter or Done
+                        // after Apply ends the run (#6940).
+                        if let Some(id) = ctx.memory(|m| m.focused()) {
+                            ctx.memory_mut(|m| m.surrender_focus(id));
+                        }
                     }
                     crate::ui_kit::Action::None => {}
                 }
@@ -5976,6 +6070,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         for input in &mut d.inputs {
             input.items.clear();
         }
+        // The edges picked for the feature just applied belong to it: a Tangent Chain toggle must
+        // not bring them back into the next one.
+        d.picked_edges.clear();
         d.active = 0;
         d.error = None;
         d.refused = None;
@@ -5984,6 +6081,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if applied && d.editing.is_none() {
         remember(app, &d);
+        crate::hole_presets::remember_last(app, &d);
         if let Some(distance) = remembered_extrude_distance(app, &d) {
             app.preferences.extrude_last_distance = distance;
         }
@@ -6200,6 +6298,12 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
         }
+        // The Continuity row and Join come back; each curve's own continuity and strength were
+        // kept on that dialog's picks, so a new one starts with its own (#24168 review).
+        (
+            Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves, .. }),
+            Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves: fresh, .. }),
+        ) => curves.clone_from(fresh),
         (
             Kind::Surface(crate::dialogs_surface::Surf::Trim { direction, face_normal, .. }),
             Kind::Surface(crate::dialogs_surface::Surf::Trim { direction: fresh, face_normal: fresh_normal, .. }),
@@ -7058,6 +7162,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::UrdfExport(f) = &d.kind {
         return crate::dialogs_urdf::run(app, f);
     }
+    if let Kind::InsertDesign(f) = &d.kind {
+        return crate::dialogs_insert_design::run(app, f);
+    }
     if let Kind::ViewDxf { dashed, tolerance, zero_origin } = &d.kind {
         return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin);
     }
@@ -7306,7 +7413,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     let mut normalized = d.clone();
     // The Name row (#18668): left blank it is the default name when making a feature and the name
     // it has when editing one; an edit that gives another name renames it after the rebuild.
-    let rename = extrude_rename(app, &mut normalized)?;
+    let rename = feature_dialog_rename(app, &mut normalized)?;
     normalized.sync_material(&app.session);
     for value in crate::length_input::fields(&app.session.doc, &mut normalized.kind) {
         *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
@@ -7389,18 +7496,19 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     Ok(cmds)
 }
 
-/// An Extrude dialog's Name row: a blank name, or the default the window suggested, is not sent
-/// (making one, the engine names it, so a name taken meanwhile cannot collide; editing one, it
-/// keeps its name), and the new name of an edited feature is returned to be applied as a rename,
-/// which `timeline.redefine` does not do. A name another feature has is refused here, before any
-/// command runs, so the edit is not half done.
-fn extrude_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String>, String> {
-    if !matches!(d.kind, Kind::Extrude { .. }) {
+/// A feature dialog's Name row: blank keeps the name when editing. Extrude also suggests a
+/// name when creating a feature; an untouched suggestion is left to the engine. Edited names
+/// are applied with timeline.rename, since timeline.redefine does not rename a feature.
+/// Refuse a duplicate before the edit runs. Other dialogs keep the editor-only text separate
+/// from any command-specific parameter called "name".
+fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String>, String> {
+    let extrude = matches!(d.kind, Kind::Extrude { .. });
+    let key = if extrude { "name" } else { "feature_edit_name" };
+    if !extrude && d.editing.is_none() {
         return Ok(None);
     }
-    let name = d.extra.get("name").and_then(Value::as_str).map(|n| n.trim().to_string()).unwrap_or_default();
-    let suggested = d.extra.remove("name_default").and_then(|v| v.as_str().map(str::to_string));
-    d.extra.remove("name");
+    let name = d.extra.remove(key).and_then(|v| v.as_str().map(|n| n.trim().to_string())).unwrap_or_default();
+    let suggested = if extrude { d.extra.remove("name_default").and_then(|v| v.as_str().map(str::to_string)) } else { None };
     if name.is_empty() {
         return Ok(None);
     }
@@ -7934,13 +8042,13 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             ("solid.pattern.circular", p)
         }
         Kind::Loft { operation, rail_fit } => {
-            need(0, "profiles of two or more sketches")?;
+            need(0, "profiles of two or more sketches, or flat faces of bodies")?;
             // Sections follow the picks. Profiles picked one after another in one sketch are one
             // section, such as both halves of a split outline (#11720); a later return to that
             // sketch is a section of its own, so a loft can go there and back (#8221). A sketch
             // point is a section of its own, an apex the loft closes to (#4830).
             let mut sections: Vec<Value> = Vec::new();
-            let (mut profile_sketches, mut apexes) = (Vec::new(), 0);
+            let (mut profile_sketches, mut apexes, mut faces) = (Vec::new(), 0, 0);
             for x in sels(d, 0) {
                 match x {
                     Sel::Profile { sketch, index } => {
@@ -7962,13 +8070,18 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                             apexes += 1;
                         }
                     }
+                    // A planar body face is a section of its own, as in Extrude (#21216).
+                    Sel::Face { body, point, .. } => {
+                        sections.push(json!({"face": pt(*point), "body": body}));
+                        faces += 1;
+                    }
                     _ => {}
                 }
             }
             profile_sketches.sort_unstable();
             profile_sketches.dedup();
-            if profile_sketches.len() + apexes < 2 {
-                return Err("pick profiles in two or more sketches, or a profile and a sketch point".into());
+            if profile_sketches.len() + apexes + faces < 2 {
+                return Err("pick profiles in two or more sketches or flat faces of bodies, or a profile and a sketch point".into());
             }
             let mut p = json!({"sections": sections, "operation": OPS.get(*operation).copied().unwrap_or("new")});
             let rails: Vec<&[Sel]> = (1..d.inputs.len()).map(|i| sels(d, i)).collect();
@@ -8938,7 +9051,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),
         Kind::SketchModify(k) => return crate::sketch_modify_ui::commands(app, k, &d.inputs, &d.extra),
         Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands(k, &d.inputs),
-        Kind::UrdfExport(_) | Kind::ViewDxf { .. } | Kind::ViewNavigator(_) => return Ok(Vec::new()),
+        Kind::UrdfExport(_) | Kind::ViewDxf { .. } | Kind::ViewNavigator(_) | Kind::InsertDesign(_) => return Ok(Vec::new()),
         Kind::InsertDrawing(p) => return crate::dialogs_insert_drawing::commands(p),
         Kind::InsertAirfoil(a) => return crate::dialogs_insert_airfoil::commands(a),
         Kind::ShaftSpline(k) => return crate::dialogs_shaft_spline::commands_with(app, k, &d.inputs),
@@ -9124,21 +9237,30 @@ fn source_features(s: &Session, bodies: &[String]) -> Vec<String> {
 /// to the next, so a named sketch wins (#3726); picks in different sketches, or only in `not`, have
 /// none.
 pub(crate) fn picks_sketch(app: &SolveApp, sels: &[Sel], not: Option<u64>) -> Option<u64> {
+    picks_sketch_in(&app.session, sels, not)
+}
+
+/// [`picks_sketch`] for a caller that has the session and not the app.
+pub(crate) fn picks_sketch_in(s: &Session, sels: &[Sel], not: Option<u64>) -> Option<u64> {
     let named: Vec<Option<u64>> = sels.iter().filter_map(|x| if let Sel::SketchCurve { sketch, .. } = x { Some(*sketch) } else { None }).collect();
     if named.iter().all(Option::is_none) {
-        return curves_sketch(app, &sels.curve_ids(), not);
+        return curves_sketch_in(s, &sels.curve_ids(), not);
     }
     // A curve of the sketch being edited names none: it is in the active sketch.
-    let active = app.session.active_sketch;
+    let active = s.active_sketch;
     let first = named.iter().find_map(|k| k.or(active))?;
     named.iter().all(|k| k.or(active) == Some(first)).then_some(first).filter(|k| Some(*k) != not)
 }
 
 pub(crate) fn curves_sketch(app: &SolveApp, ids: &[String], not: Option<u64>) -> Option<u64> {
-    let st = crate::open_meshing::session_world(&app.session);
+    curves_sketch_in(&app.session, ids, not)
+}
+
+fn curves_sketch_in(s: &Session, ids: &[String], not: Option<u64>) -> Option<u64> {
+    let st = crate::open_meshing::session_world(s);
     let has =
         |sid: u64| st.sketch(sid).is_some_and(|ss| ids.iter().all(|id| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some()));
-    if let Some(a) = app.session.active_sketch
+    if let Some(a) = s.active_sketch
         && Some(a) != not
         && has(a)
     {
@@ -11491,10 +11613,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     {
         d.extra.insert("body_name".into(), json!(name));
     }
-    // Extrude shows the name it has, to read and to change (#18668).
-    if matches!(f.kind, FeatureKind::Extrude { .. }) {
-        d.extra.insert("name".into(), json!(f.name));
-    }
+    // Every feature with an edit dialog can be named there (#16088). Extrude's
+    // existing Name row also works when creating the feature.
+    let key = if matches!(f.kind, FeatureKind::Extrude { .. }) { "name" } else { "feature_edit_name" };
+    d.extra.insert(key.into(), json!(f.name));
     d.editing = Some((id, marker));
     d.active = 0;
     d.error = None;
