@@ -135,7 +135,8 @@ pub(crate) fn offer_pill(
     crate::scenario::publish_target(handle, chip);
     let lift = ui.ctx().animate_bool_with_time(ui.scope_id().with(("sc_offer_lift", handle)), response.hovered() || response.has_focus(), 0.1);
     let fill = if quiet { egui::Color32::TRANSPARENT } else { t.accent };
-    app_bar::paint_chip(ui, chip, fill, icon, label.map(|(text, _)| text), lift, 0.0);
+    let ink = if quiet { t.app_bar_text } else { t.on_accent };
+    app_bar::paint_chip_with_ink(ui, chip, fill, ink, icon, label.map(|(text, _)| text), lift, 0.0);
     if quiet {
         ui.painter().rect_stroke(chip, app_bar::ITEM_PILL_RADIUS, Stroke::new(1.0, t.app_bar_separator), egui::StrokeKind::Inside);
     }
@@ -255,11 +256,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let (undo_keys, redo_keys): (Vec<&str>, Vec<&str>) =
                 (undo_keys.iter().map(String::as_str).collect(), redo_keys.iter().map(String::as_str).collect());
             let (save_tip, undo_tip, redo_tip) = (tip("ui.save", &["Ctrl+S"]), tip("ui.undo", &undo_keys), tip("ui.redo", &redo_keys));
-            let prefs_tip = if cfg!(target_os = "macos") {
-                format!("{} (Cmd+,)", tr!(app, "ui.preferences"))
-            } else {
-                format!("{} (Ctrl+,)", tr!(app, "ui.preferences"))
-            };
+            let prefs_tip = format!("{} ({})", tr!(app, "ui.preferences"), crate::ui_kit::chord_label("Ctrl+,"));
             let version = format!("v{}", crate::update::current_version());
             let url = crate::update::release_notes_url(crate::update::current_version(), crate::update::release_build());
             let file_open = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_file_menu")).unwrap_or(false));
@@ -723,19 +720,22 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     };
     // Insert, Save and Export act on the design, which Home hides.
     let shown = design_shown(app);
-    let mut rows = vec![row("new", tr!(app, "ui.new_design"), "Ctrl+N", "new", true)];
+    // The rows name their keys as the platform names them (Cmd on macOS), like every other menu.
+    let (new_key, open_key, save_key) =
+        (crate::ui_kit::chord_label("Ctrl+N"), crate::ui_kit::chord_label("Ctrl+O"), crate::ui_kit::chord_label("Ctrl+S"));
+    let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
     // The icon `drawing.create` itself uses.
     rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
-    rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), "Ctrl+O", "open", true));
+    rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
     let mut recent: Vec<Item> = app
         .home
         .recent
         .iter()
         .enumerate()
         .map(|(i, path)| {
-            let missing = !crate::home::available(app, path);
-            let shown = crate::display_user_path(path);
-            button(&format!("recent:{i}"), &format!("{shown}{}", if missing { " (missing)" } else { "" }), "open", None)
+            let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
+            let (label, full) = recent_row_text(path, missing);
+            button(&format!("recent:{i}"), &label, "open", Some(&full))
         })
         .collect();
     recent.push(Item::sep());
@@ -745,8 +745,8 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         rows.push(row("browser_files", tr!(app, "file_menu.browser_files"), "", "open", true));
     }
     rows.push(Item::sep());
-    rows.push(row("save", tr!(app, "ui.save"), "Ctrl+S", "save", shown));
-    let key = |id: &str| crate::keymap::effective(app, id).unwrap_or_default();
+    rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
+    let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
     if app.services.download_design.is_some() {
@@ -852,6 +852,20 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     rows.push(row("quit", tr!(app, "ui.quit"), "", "close", true));
     rows
+}
+
+/// An Open Recent row's label and hover text: the file name first, so a long folder can't cut it
+/// off, then its folder; the hover says the whole path.
+fn recent_row_text(path: &str, note: &str) -> (String, String) {
+    let full = crate::display_user_path(path);
+    let file = std::path::Path::new(full);
+    let label = match (file.file_name(), file.parent().filter(|folder| !folder.as_os_str().is_empty())) {
+        (Some(name), Some(folder)) => {
+            format!("{}{note} — {}", name.to_string_lossy(), crate::home::friendly_path(&folder.to_string_lossy()))
+        }
+        _ => format!("{full}{note}"),
+    };
+    (label, full.to_string())
 }
 
 /// The File menu row that starts command `id` the way the menu does (a picker for the file), for
@@ -2934,18 +2948,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if ui_kit::Menu::any_open(ctx) {
         // Contextual keys still act on the menu's target; other global commands stay blocked.
         if app.viewport.context_menu.is_some() && !ctx.text_edit_focused() {
-            let presses = ctx.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            });
+            // AltGr on Windows is Ctrl+Alt here too (#23867); the event is consumed as egui sent it.
+            let presses = ctx.input(|input| crate::keymap::chord_keys(input).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
             let mut ran = Vec::new();
-            for (index, (key, modifiers)) in presses.into_iter().enumerate() {
+            for (index, press) in presses.into_iter().enumerate() {
+                let (key, modifiers) = (press.key, press.modifiers);
                 let chord = crate::keymap::key_name(key, modifiers);
                 // Availability comes from the contextual row, not the unrelated selection.
                 let visibility =
@@ -2963,7 +2970,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 if let Some(tag) = tag
                     && crate::context_menu::press_shortcut(app, tag)
                 {
-                    ctx.input_mut(|input| input.consume_key(modifiers, key));
+                    ctx.input_mut(|input| input.consume_key(press.raw, key));
                     ran.push(index);
                 }
             }
@@ -3085,14 +3092,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // A quick chord can press and release all modifiers in one frame. Dispatch each key
     // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
-    let keys: Vec<_> = ctx.input(|i| {
-        i.events
-            .iter()
-            .filter_map(
-                |e| if let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = e { Some((*key, *repeat, *modifiers)) } else { None },
-            )
-            .collect()
-    });
+    // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867).
+    let keys: Vec<_> =
+        ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // A theme pasted on the Interface page is a theme, not copied components (#8226).
     crate::prefs::take_theme_paste(app, ctx);
     // Home hides the design: only New, Open and Preferences work there.
@@ -3180,8 +3182,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             match k {
                 // An editing embed's host has its own New, Open, Save, Close and settings.
                 Key::N | Key::O | Key::S | Key::W | Key::Comma if app.embed_editor => {}
-                Key::N => crate::documents::new_design(app),
-                Key::Comma => crate::prefs::open_at(app, 0),
+                // Not with Alt: Ctrl+Alt+N, also AltGr+N on Windows (#23867), goes to the keymap.
+                Key::N if !mods.alt => crate::documents::new_design(app),
+                Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),
                 Key::O if !mods.alt => {
                     app.pick_open(|app, path| {
                         if let Some(path) = path {
@@ -3231,8 +3234,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 Key::V if !mods.alt => {}
                 // Ctrl+Shift+S is Save As; Ctrl+S keeps saving over the current file (#6558).
                 Key::S if mods.shift && !mods.alt => save_as(app),
-                Key::S => save(app),
-                _ => crate::keymap::press(app, &crate::keymap::key_name(k, mods), repeat),
+                Key::S if !mods.alt => save(app),
+                _ => {
+                    // A key that ran a command doesn't type: AltGr+Q's `@` goes nowhere (#23867).
+                    let key = crate::keymap::key_name(k, mods);
+                    if !crate::keymap::commands_for(app, &key).is_empty() {
+                        ran.push(index);
+                    }
+                    crate::keymap::press(app, &key, repeat);
+                }
             }
             continue;
         }
@@ -3897,6 +3907,19 @@ mod header_report_tests {
     }
 
     #[test]
+    fn file_menu_rows_name_their_keys_as_the_platform_names_them() {
+        // The File menu rows spell their keys the way every other menu does — Cmd on macOS,
+        // Ctrl elsewhere — through the shared chord label, not a literal.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let want = [("new", "Ctrl+N"), ("open", "Ctrl+O"), ("save", "Ctrl+S"), ("save_as", "Ctrl+Shift+S")];
+        for (id, chord) in want {
+            let row = file_rows(&h.app).into_iter().find(|item| item.id == id).expect("the File menu has the row");
+            assert_eq!(row.shortcut, crate::ui_kit::chord_label(chord), "the {id} row names its key for the platform");
+        }
+    }
+
+    #[test]
     fn file_menu_groups_preserve_formats_accents_and_home_enablement() {
         fn collect(rows: &[crate::ui_kit::Item], result: &mut Vec<crate::ui_kit::Item>) {
             for item in rows {
@@ -3954,6 +3977,23 @@ mod header_report_tests {
         }) {
             assert!(!item.enabled, "design action stays visible and off on Home: {}", item.id);
         }
+    }
+
+    /// A long folder must not push a recent design's file name out of its row; the hover keeps
+    /// the whole path.
+    #[test]
+    fn open_recent_rows_lead_with_the_file_name_and_hover_the_whole_path() {
+        let mut h = crate::scenario::Harness::new();
+        let path = "/work/a very long folder name/and another one/Long filename of a design.sc";
+        h.app.home.recent = vec![path.into(), "/opfs/plate.sc".into()];
+        let rows = file_rows(&h.app);
+        let recent = &rows.iter().find(|row| row.id == "file.open_recent").unwrap().children;
+        assert!(recent[0].label.starts_with("Long filename of a design.sc"), "{}", recent[0].label);
+        // The folder reads as Home shows it, with the home folder as `~`, wherever that is.
+        let folder = crate::home::friendly_path("/work/a very long folder name/and another one");
+        assert!(recent[0].label.ends_with(&format!("— {folder}")), "{}", recent[0].label);
+        assert_eq!(recent[0].tip.as_deref(), Some(path));
+        assert!(recent[1].label.starts_with("plate.sc") && !recent[1].label.contains('—'), "{}", recent[1].label);
     }
 
     #[test]
@@ -5673,6 +5713,100 @@ mod app_bar_tests {
     use super::*;
 
     #[test]
+    fn update_chip_uses_on_accent_for_text_and_icon_in_every_state() {
+        use crate::ui_kit::app_bar_layout::application::{CONTENT_PADDING, GAP};
+        use crate::ui_kit::test_support::{raster, textures_update};
+        for theme in ["green-phosphor", "dark", "light"] {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.prefs", json!({"theme": theme}));
+            h.frames(3);
+            let t = Tokens::get();
+            if let Some(dir) = std::env::var_os("SOLIDCRAFT_UPDATE_CHIP_EVIDENCE") {
+                h.app.home.open = false;
+                h.app.custom_titlebar = true;
+                h.app.updater.kind = Some(crate::update::InstallKind::WindowsExe);
+                h.app.updater.release = Some(
+                    crate::update::Release::parse(
+                        &serde_json::to_vec(&json!({
+                            "tag_name": "v99.0.0", "name": "SolidCraft 99.0.0", "body": "", "assets": [],
+                            "html_url": "https://github.com/tangency-labs/solidcraft/releases/tag/v99.0.0"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                );
+                let ctx = crate::fonts::test_context();
+                let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+                let mut textures = std::collections::HashMap::new();
+                for frame in 0..5 {
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64), ..Default::default() }, |ui| {
+                        h.app.logic(ui.ctx());
+                        h.app.ui(ui);
+                    });
+                    textures_update(&mut textures, &output.textures_delta);
+                    output.textures_delta.clear();
+                    if frame == 4 {
+                        std::fs::create_dir_all(&dir).unwrap();
+                        raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures)
+                            .save(std::path::Path::new(&dir).join(format!("{theme}-window.png")))
+                            .unwrap();
+                    }
+                }
+            }
+            for (state, hover, focus) in [("normal", false, false), ("hover", true, false), ("focus", false, true)] {
+                for labeled in [true, false] {
+                    let ctx = crate::fonts::test_context();
+                    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 80.0));
+                    let span = Rect::from_min_size(pos2(20.0, 20.0), vec2(270.0, 26.0));
+                    let mut textures = std::collections::HashMap::new();
+                    let mut chip = Rect::NOTHING;
+                    for frame in 0..3 {
+                        let events = if hover && frame > 0 { vec![egui::Event::PointerMoved(chip.center())] } else { vec![] };
+                        let mut output = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64), events, focused: true, ..Default::default() },
+                            |ui| {
+                                ui.painter().rect_filled(bounds, 0.0, t.app_bar);
+                                if focus {
+                                    ui.memory_mut(|m| m.request_focus(ui.scope_id().with(("sc_offer_pill", "test:update"))));
+                                }
+                                let (rect, response) = offer_pill(ui, span, labeled, &["Update"], 0.0, "update", "test:update", false).unwrap();
+                                chip = rect;
+                                if frame > 0 {
+                                    assert_eq!(response.hovered(), hover);
+                                    assert_eq!(response.has_focus(), focus);
+                                }
+                            },
+                        );
+                        textures_update(&mut textures, &output.textures_delta);
+                        output.textures_delta.clear();
+                        let image = raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+                        if frame == 2 {
+                            let glyph_x = if labeled { chip.left() + CONTENT_PADDING + app_bar::PILL_ICON_SIZE / 2.0 } else { chip.center().x };
+                            let glyph =
+                                Rect::from_center_size(pos2(glyph_x, chip.center().y), vec2(app_bar::PILL_ICON_SIZE, app_bar::PILL_ICON_SIZE));
+                            if let Some(dir) = std::env::var_os("SOLIDCRAFT_UPDATE_CHIP_EVIDENCE") {
+                                std::fs::create_dir_all(&dir).unwrap();
+                                image.save(std::path::Path::new(&dir).join(format!("{theme}-{state}-{labeled}.png"))).unwrap();
+                            }
+                            for area in [Some(glyph), labeled.then(|| Rect::from_min_max(pos2(glyph.right() + GAP, chip.top()), chip.right_bottom()))]
+                                .into_iter()
+                                .flatten()
+                            {
+                                assert!(
+                                    image
+                                        .enumerate_pixels()
+                                        .any(|(x, y, p)| area.contains(pos2(x as f32, y as f32)) && p.0[..3] == t.on_accent.to_array()[..3]),
+                                    "{theme}/{state}: on_accent ink in {area:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn toolbar_focus_rings_hug_bar_bodies_and_follow_lifted_tile_cells() {
         use crate::scenario::{Harness, rect_of};
         let mut h = Harness::new();
@@ -6982,7 +7116,7 @@ mod ribbon_label_tests {
         // Japanese is measured with the bundled Japanese face, as a Japanese UI draws it: without it
         // the glyphs are missing and their width says nothing.
         let ctx = crate::fonts::test_context();
-        let cjk = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf"));
+        let cjk = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf"));
         assert!(crate::fonts::install_cjk_font_for(&ctx, cjk.to_vec(), "ja"));
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {

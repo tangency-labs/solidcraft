@@ -210,7 +210,7 @@ fn drivable_joints_exclude_rigid_suppressed_self_and_zero_dof_pairs() {
         j.limits = vec![Some((-1.0, 1.0)); limits];
         j
     };
-    let link = |a: u64, b: u64| MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new() };
+    let link = |a: u64, b: u64| MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false };
     let pair = (ground.min(part), ground.max(part));
     let other_pair = (part.min(other), part.max(other));
     let dof = BTreeMap::from([(ground, 0), (part, 1), (other, 2)]);

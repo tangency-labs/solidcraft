@@ -3143,6 +3143,83 @@ fn joint_origins_follow_their_component() {
     assert!(at(&app).dist(Vec3::new(45.0, 10.0, 25.0)) < 1e-6, "{:?}", at(&app));
 }
 
+#[test]
+fn dragging_an_aligned_joint_reuses_its_face_frame() {
+    let mut app = two_boxes();
+    let s = &mut app.session;
+    s.execute("component.activate", &json!({"component": "B"})).unwrap();
+    let axis = s.execute("construct.axis.two_points", &json!({"a":{"point":[0,0,0]},"b":{"point":[1,0,0]},"name":"Alignment"})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute(
+        "joint.create",
+        &json!({
+            "type":"revolute", "a":{"occurrence":"B:1","face":[40,10,10]}, "b":{"occurrence":"A:1","face":[10,10,0]},
+            "a_alignment":{"reference":{"type":"construction","feature":axis["feature"]}}
+        }),
+    )
+    .unwrap();
+    let occurrence = s.doc.occurrence_of(s.doc.find_component("B").unwrap()).unwrap();
+    let (id, base) = (occurrence.id, occurrence.transform);
+    let frame = joint_frames_world(s)[0].1;
+    let state = s.model.state();
+    let resolved = state.origin_resolutions();
+    for dx in [1.0, 2.0, 3.0] {
+        let mut pose = base;
+        pose[3][0] += dx;
+        s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
+        assert!((joint_frames_world(s)[0].1[3][0] - frame[3][0] - dx).abs() < 1e-8);
+        assert_eq!(state.origin_resolutions(), resolved, "the alignment and face are fixed on the moving part");
+    }
+}
+
+#[test]
+fn joint_origin_markers_belong_to_the_displayed_design() {
+    let mut first = two_boxes();
+    let mut second = two_boxes();
+    for (app, name) in [(&mut first, "First origin"), (&mut second, "Second origin")] {
+        app.session.execute("joint.origin", &json!({"name": name, "face": [40, 10, 10]})).unwrap();
+    }
+    assert_eq!(first.session.revision, second.session.revision);
+    assert_eq!(origins_world(&first.session)[0].0, "First origin");
+    assert_eq!(origins_world(&second.session)[0].0, "Second origin");
+}
+
+#[test]
+fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
+    use solidcraft_engine::doc::construct::{DatumItem, DatumRef};
+    use solidcraft_engine::doc::joints::NamedOrigin;
+    use solidcraft_engine::doc::{Document, PlaneRef, apply_point, rigid};
+
+    let translation = |x, z| rigid(Vec3::new(x, 0.0, z), Vec3::ZERO, Vec3::Z, 0.0);
+    let mut doc = Document::new("Assembly");
+    let assembly = doc.add_component(Some("Assembly"), 0).unwrap();
+    let leaf = doc.add_component(Some("Part"), assembly).unwrap();
+    let inner = doc.occurrence_of(leaf).unwrap().id;
+    let copy = doc.add_occurrence(assembly, 0, translation(0.0, 20.0)).unwrap();
+    let part_point = JointOrigin { occurrence: copy, inside: vec![inner], snap: Snap::Point { point: Vec3::X, z: None, x: None } };
+    let plane = PlaneRef::Datum { datum: DatumRef { path: vec![copy, inner], item: DatumItem::XY } };
+    let root_datum = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
+    for (name, origin) in [("On the part", part_point), ("Datum on the copy", root_datum)] {
+        doc.assembly.origins.push(NamedOrigin { name: name.into(), origin, export_frame: false });
+    }
+    let mut s = Session::new(doc);
+    let check = |s: &Session, x, z| {
+        let points: Vec<_> = origins_world(s).iter().map(|(_, m)| apply_point(m, Vec3::ZERO)).collect();
+        assert_eq!(points, [Vec3::new(x + 1.0, 0.0, z), Vec3::new(x, 0.0, z)]);
+    };
+    check(&s, 0.0, 20.0);
+    s.pending_moves.insert(copy, translation(0.0, 25.0));
+    s.drag_preview = Some(solidcraft_engine::DragPreview {
+        design: s.doc.clone(),
+        moves: [(copy, translation(0.0, 30.0)), (inner, translation(7.0, 0.0))].into(),
+    });
+    check(&s, 7.0, 30.0);
+    s.drag_preview = None;
+    check(&s, 0.0, 25.0);
+    s.pending_moves.clear();
+    check(&s, 0.0, 20.0);
+}
+
 /// A named joint origin on a hidden occurrence draws no triad; nor does one in a hidden Joints
 /// folder (the design's or the placement's). Showing it again brings the triad back.
 #[test]
