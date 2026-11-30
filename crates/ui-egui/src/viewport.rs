@@ -2416,6 +2416,9 @@ struct BodyDraw {
     /// Drawn without its edge lines in every style (`body.edge_lines`): an overlay body such as
     /// a thin label keeps no outline while the others keep theirs.
     no_edges: bool,
+    /// The edge ends that are no vertex ([`solidcraft_engine::doc::ModelBody::running_on`]),
+    /// which its vertex markers leave out; none unless markers are drawn.
+    running_on: std::sync::Arc<solidcraft_engine::kernel::RunningOn>,
 }
 
 impl BodyDraw {
@@ -2507,7 +2510,7 @@ impl BodyDraw {
         // Vertex markers follow the edges: drawn where they are, faint behind the model where
         // hidden edges are, and not in plain shaded (#7834).
         if edges && markers {
-            for p in vertex_markers(m) {
+            for p in vertex_markers(m, &self.running_on) {
                 let p = at(p);
                 out.marker(p, self.edge, VERTEX_MARKER_PX, false);
                 if hidden_edges {
@@ -2522,23 +2525,31 @@ impl BodyDraw {
 /// well inside the hover ring drawn over a vertex that can be picked.
 const VERTEX_MARKER_PX: f32 = 4.0;
 
-/// Where `mesh`'s vertices are: the ends of the edges a vertex can be picked from, each once. A
-/// mesh body's outlines (no B-rep edges) have none; ends of tangent edges the shaded view leaves
-/// out are kept, as they can still be picked.
-fn vertex_markers(mesh: &solidcraft_engine::geom::Mesh) -> Vec<Vec3> {
+/// Where `mesh`'s vertices are: the ends of the edges a vertex can be picked from, each once,
+/// but not where one piece of an edge runs on into the next (`running_on`), as a pick finds no
+/// vertex there. A mesh body's outlines (no B-rep edges) have none; ends of tangent edges the
+/// shaded view leaves out are kept, as they can still be picked.
+fn vertex_markers(mesh: &solidcraft_engine::geom::Mesh, running_on: &solidcraft_engine::kernel::RunningOn) -> Vec<Vec3> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (ei, e) in mesh.edges.iter().enumerate() {
         if !mesh.edge_pickable(ei) {
             continue;
         }
-        for p in [e.first(), e.last()].into_iter().flatten() {
+        for p in vertex_ends(e, ei, running_on) {
             if [p.x, p.y, p.z].iter().all(|v| v.is_finite()) && seen.insert([p.x, p.y, p.z].map(|v| (v + 0.0).to_bits())) {
                 out.push(*p);
             }
         }
     }
     out
+}
+
+/// The ends of display edge `ei` (polyline `e`) that are vertices: not one where it runs on into
+/// another piece of one edge (`running_on`). Picks, `view.pick` and the vertex markers all take
+/// a body's vertices from here.
+pub(crate) fn vertex_ends<'a>(e: &'a [Vec3], ei: usize, running_on: &solidcraft_engine::kernel::RunningOn) -> impl Iterator<Item = &'a Vec3> {
+    [e.first(), e.last()].into_iter().enumerate().filter(move |(end, _)| !running_on.at(ei, *end)).filter_map(|(_, p)| p)
 }
 
 /// Add a block of bodies to the scene: the bytes built for the same bodies last time when
@@ -3628,6 +3639,8 @@ fn body_scene(
         if edges_shared && let Some((mesh, place)) = &instanced {
             edge_placements.insert(b.name.clone(), (mesh.clone(), *place));
         }
+        // Only the markers ask where pieces of one edge run on, so only they work it out.
+        let running_on = if markers { b.running_on() } else { Default::default() };
         let body = match instanced {
             Some((mesh, place)) => BodyDraw {
                 name,
@@ -3649,6 +3662,7 @@ fn body_scene(
                 edges_shared,
                 wire,
                 no_edges,
+                running_on: running_on.clone(),
             },
             None => BodyDraw {
                 name,
@@ -3670,6 +3684,7 @@ fn body_scene(
                 edges_shared: false,
                 wire,
                 no_edges,
+                running_on,
             },
         };
         let key = body.key(shaded, edges, hidden_edges, markers);
@@ -5973,6 +5988,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         // A ghosted frame member's vertices are picked, its edges are not.
         let ghosted = frame_ghosted(app, b);
+        // Worked out once per body ([`ModelBody::running_on`] keeps it), asked for edges near the cursor.
+        let running_on = || b.running_on();
         let mut body_slack = slack;
         if let Some(bb) = body_box(i, b) {
             // Only bodies whose outline on screen is near the cursor can have an edge under it.
@@ -6000,7 +6017,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
             if last_edge != Some(ei) {
                 last_edge = Some(ei);
-                for v in [e.first(), e.last()].into_iter().flatten().map(|v| at(*v)) {
+                for v in vertex_ends(e, ei, &running_on()).map(|v| at(*v)) {
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
                         if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) {
@@ -16034,6 +16051,7 @@ mod tests {
             edges_shared: false,
             wire: false,
             no_edges: false,
+            running_on: Default::default(),
         };
         let lines = |d: &BodyDraw| {
             let block = build_block(std::slice::from_ref(d), true, &|d, out| d.build(out, true, true, false, false));
