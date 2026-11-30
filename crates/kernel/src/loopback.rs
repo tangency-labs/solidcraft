@@ -160,7 +160,9 @@ impl HeldBody for Loopback {
 
     fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
         let curve = usize::try_from(edge).ok().and_then(|e| self.body.edge_curve(e));
-        Some(curve.map(|c| Box::new(LoopbackCurve(c)) as Box<dyn HeldCurve>).ok_or_else(|| BackendError::Invalid(format!("no curve for edge {edge}"))))
+        Some(
+            curve.map(|c| Box::new(LoopbackCurve(c)) as Box<dyn HeldCurve>).ok_or_else(|| BackendError::Invalid(format!("no curve for edge {edge}"))),
+        )
     }
 
     fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {

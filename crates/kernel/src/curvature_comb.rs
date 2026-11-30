@@ -89,9 +89,7 @@ pub fn edge_distance(body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> 
     if !at.is_finite() {
         return Err(KernelError::Invalid("the point must be finite".into()));
     }
-    crate::guard("edge distance", || {
-        Ok(coarse_near(body, edge, at).and_then(|(curve, _, k)| nearest_on(&curve, k, at)))
-    })
+    crate::guard("edge distance", || Ok(coarse_near(body, edge, at).and_then(|(curve, _, k)| nearest_on(&curve, k, at))))
 }
 
 /// The point of edge `edge` of `body` (its index in the body's edge order) at the middle of its
