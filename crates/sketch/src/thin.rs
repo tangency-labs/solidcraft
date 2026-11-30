@@ -5,16 +5,29 @@
 //! bends to the left (its inside is the side it curls toward, as a U's inside), and a straight
 //! one runs the way its first listed curve was drawn.
 //!
-//! The wall is the union of a band along every segment and, where segments meet at a corner, a
-//! mitred piece that closes the outer side of the corner. A band is squared off at its ends,
-//! except where it meets one other segment at an angle: there it ends on the line from the
-//! vertex to where the two walls' inner sides cross, so the inner side is mitred too. The
-//! bands' outlines (offsets and end lines) and the mitres are laid out as sketch curves, the
-//! sketch's profile detection splits them where they cross, and the faces inside the wall are
-//! merged into regions. Walls that cross or meet (a honeycomb, a ring and a cross) come out as
-//! one region where they touch.
+//! A chain that no other curve meets is built from its own two sides. Each side is the chain's
+//! segments moved over by the wall's thickness there, joined once at every joint: on the inner
+//! side of a corner the two offsets are cut where they cross, on the outer side they are run on
+//! to meet in a mitre (two short straight legs where curves cannot be run on closely enough,
+//! one straight line past [`MITRE_LIMIT`]), and where the segments are tangent nothing is added.
+//! A closed chain's sides are the region's outline and its hole; an open chain's sides are
+//! joined by a square end at each end of the chain. So a slight kink between two curves leaves
+//! one corner on each side of the wall and no small faces (#15246).
+//!
+//! That outline is used only when it is clean: no part of it crosses or nearly touches another
+//! part, it runs the right way round, it keeps the wall's thickness from the chain, and it
+//! stays clear of every other chain's wall. Every other chain (walls that cross or meet, a
+//! honeycomb, a ring and a cross, a wall thick enough to fold onto itself or to swallow an arc)
+//! is built as before, as a union: a band along every segment and, where segments meet at a
+//! corner, a mitred piece that closes the outer side of the corner. A band is squared off at
+//! its ends, except where it meets one other segment at an angle: there it ends on the line
+//! from the vertex to where the two walls' inner sides cross, so the inner side is mitred too.
+//! The bands' outlines (offsets and end lines) and the mitres are laid out as sketch curves,
+//! the sketch's profile detection splits them where they cross, and the faces inside the wall
+//! are merged into regions. Walls that cross or meet come out as one region where they touch.
 
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb2, regions_apart};
 use std::f64::consts::{PI, TAU};
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
@@ -35,6 +48,16 @@ const MAX_CORNER_CUT: f64 = 64.0;
 const FIT_TOL: f64 = 1e-4;
 /// Most cubic pieces the offset of one free-form segment is approximated with.
 const MAX_FIT_PIECES: usize = 256;
+/// Parts of a wall's outline closer than this (mm), and separate walls closer than this, are
+/// not built from a chain's own sides: the union builds them.
+const CLEAR_GAP: f64 = 1e-3;
+/// Parts of an outline closer than this along it (mm) are neighbours: they may come close to
+/// each other, but not cross.
+const CLEAR_SKIP: f64 = 1e-2;
+/// Most chord pairs the checks of one outline compare before they give up.
+const MAX_CHECK_WORK: usize = 4_000_000;
+/// Chords for finding where two pieces of an outline cross lie this close to them (mm).
+const CROSS_TOL: f64 = 1e-5;
 
 fn bad(message: impl Into<String>) -> SketchError {
     SketchError::Invalid(message.into())
@@ -72,11 +95,38 @@ pub fn thin_wall_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64) -> Res
         return Err(bad("a thin wall needs at least one curve"));
     }
     let chains = chains(&segs)?;
+    // Every segment's offsets, both sides: a wall thicker than a free-form curve bends is
+    // refused here, whichever way its chain is then built.
+    let mut offsets: Vec<[Vec<Vec<Seg2>>; 2]> = Vec::with_capacity(chains.len());
+    for chain in &chains {
+        let (mut left, mut right) = (Vec::with_capacity(chain.segs.len()), Vec::with_capacity(chain.segs.len()));
+        for s in &chain.segs {
+            left.push(offset_seg(s, inside)?);
+            right.push(offset_seg(s, -outside)?);
+        }
+        offsets.push([left, right]);
+    }
+    // Each chain's wall from its own two sides where that gives a clean outline.
+    let mut direct: Vec<Option<Region2>> =
+        chains.iter().zip(&offsets).map(|(chain, [left, right])| chain_wall(chain, left, right, inside, outside)).collect();
+    keep_walls_apart(&chains, &mut direct, inside.max(outside));
+    let rest: Vec<&Chain> = chains.iter().zip(&direct).filter(|(_, d)| d.is_none()).map(|(c, _)| c).collect();
+    let mut regions: Vec<Region2> = direct.into_iter().flatten().collect();
+    if !rest.is_empty() {
+        regions.extend(union_wall(&rest, inside, outside)?);
+    }
+    Ok(regions)
+}
+
+/// The wall along `chains` as the union of a band along every segment and a mitred piece at
+/// every corner (see the module docs): for chains whose walls meet, cross or fold onto
+/// themselves.
+fn union_wall(chains: &[&Chain], inside: f64, outside: f64) -> Result<Vec<Region2>> {
     let (mut bands, mut boundary) = (Vec::new(), Vec::new());
     // Each vertex's segment ends: (vertex, end point, direction away from it, thickness to the
     // left of that direction, to its right, the band's index, whether it is the band's start).
     let mut ends: Vec<(usize, Vec2, Vec2, f64, f64, usize, bool)> = Vec::new();
-    for chain in &chains {
+    for chain in chains {
         for (k, s) in chain.segs.iter().enumerate() {
             let (start_v, end_v) = chain.vertices.get(k).copied().ok_or_else(|| bad("wall chain"))?;
             for side in [inside, -outside] {
@@ -206,6 +256,10 @@ struct Chain {
     segs: Vec<Seg2>,
     /// The vertex at each segment's start and end.
     vertices: Vec<(usize, usize)>,
+    /// Whether the last segment ends where the first starts.
+    closed: bool,
+    /// Whether no other segment meets the chain: it is closed, or both its ends are free.
+    alone: bool,
 }
 
 /// The segments walked into chains: maximal runs through vertices where exactly two segments
@@ -304,7 +358,8 @@ fn chains(segs: &[(usize, Seg2)]) -> Result<Vec<Chain>> {
             .map(|(e, rev)| ends.get(*e).map(|&(a, b)| if *rev { (b, a) } else { (a, b) }))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| bad("wall chain"))?;
-        out.push(Chain { segs: oriented(&run), vertices });
+        let alone = closed || matches!((vertices.first(), vertices.last()), (Some(first), Some(last)) if degree(first.0) == 1 && degree(last.1) == 1);
+        out.push(Chain { segs: oriented(&run), vertices, closed, alone });
     }
     Ok(out)
 }
@@ -478,4 +533,474 @@ fn outline_sketch(boundary: &[Seg2]) -> Result<Sketch> {
         }
     }
     Ok(sk)
+}
+
+/// One side of a chain's wall: its pieces in the chain's direction, and for each whether it is
+/// part of a segment's offset (not a mitre or a bevel).
+#[derive(Default)]
+struct Side {
+    pieces: Vec<Seg2>,
+    offset: Vec<bool>,
+}
+
+/// A chain's wall built from its two sides (see the module docs), or `None` when the union
+/// has to build it. `left` and `right` are each segment's offset to that side.
+fn chain_wall(chain: &Chain, left: &[Vec<Seg2>], right: &[Vec<Seg2>], inside: f64, outside: f64) -> Option<Region2> {
+    if !chain.alone {
+        return None;
+    }
+    let left = side_path(chain, left, inside)?;
+    let right = side_path(chain, right, -outside)?;
+    let back = left.pieces.iter().rev().map(Seg2::reversed);
+    let region = if chain.closed {
+        Region2 { outer: Loop2 { segs: right.pieces.clone() }, holes: vec![Loop2 { segs: back.collect() }] }
+    } else {
+        // Square ends where the chain starts and ends.
+        let (r0, r1) = (right.pieces.first()?.start(), right.pieces.last()?.end());
+        let (l0, l1) = (left.pieces.first()?.start(), left.pieces.last()?.end());
+        let mut segs = right.pieces.clone();
+        segs.push(Seg2::Line { a: r1, b: l1 });
+        segs.extend(back);
+        segs.push(Seg2::Line { a: l0, b: r0 });
+        Region2 { outer: Loop2 { segs }, holes: Vec::new() }
+    };
+    outline_is_clean(chain, &region, [(&left, inside), (&right, outside)]).then_some(region)
+}
+
+/// The side of a chain's wall `d` to its left (to its right when `d` is negative), from each
+/// segment's offset `runs`: joined at every joint as the module docs say. `None` when a joint
+/// cannot be made that way: an offset is missing or is cut away whole, or two offsets that
+/// should cross do not.
+fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
+    let n = runs.len();
+    if n == 0 || n != chain.segs.len() || runs.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let mut side = Side::default();
+    if d == 0.0 {
+        side.pieces = runs.iter().flatten().copied().collect();
+        side.offset = vec![false; side.pieces.len()];
+        return Some(side);
+    }
+    // Where each run starts and where it ends: (the piece, the parameter on it, the point to
+    // start or end at exactly).
+    let mut starts: Vec<(usize, f64, Option<Vec2>)> = vec![(0, 0.0, None); n];
+    let mut ends: Vec<(usize, f64, Option<Vec2>)> = runs.iter().map(|r| (r.len().saturating_sub(1), 1.0, None)).collect();
+    // The mitre or bevel after each run.
+    let mut corners: Vec<Vec<Seg2>> = vec![Vec::new(); n];
+    for i in 0..if chain.closed { n } else { n - 1 } {
+        let j = (i + 1) % n;
+        let (ra, rb) = (runs.get(i)?, runs.get(j)?);
+        let (a, b) = (ra.last()?, rb.first()?);
+        let (pa, pb) = (a.end(), b.start());
+        if pa.dist(pb) <= MERGE_TOL {
+            // Tangent: nothing to add. Fitted ends are moved onto each other.
+            let at = match (a, b) {
+                (Seg2::Cubic { .. }, Seg2::Cubic { .. }) => pa.lerp(pb, 0.5),
+                (Seg2::Cubic { .. }, _) => pb,
+                (_, Seg2::Cubic { .. }) => pa,
+                _ => continue,
+            };
+            ends.get_mut(i)?.2 = Some(at);
+            starts.get_mut(j)?.2 = Some(at);
+            continue;
+        }
+        let (ta, tb) = (a.end_tangent(), b.start_tangent());
+        let turn = ta.cross(tb);
+        if i == j || !(turn.abs() > 1e-9) {
+            // A curve closing on itself at a corner; ends apart without an angle, or a cusp.
+            return None;
+        }
+        if d * turn > 0.0 {
+            // The corner's inner side: the offsets overlap, and end where they cross.
+            let (ia, u, ib, w, x) = run_crossing(ra, rb)?;
+            *ends.get_mut(i)? = (ia, u, Some(x));
+            *starts.get_mut(j)? = (ib, w, Some(x));
+            continue;
+        }
+        // Its outer side: the offsets leave a gap. The mitre point is where their end tangents
+        // meet, ahead of `a`'s end and behind `b`'s start.
+        let (ahead, behind) = ((pb - pa).cross(tb) / turn, (pb - pa).cross(ta) / turn);
+        if !(ahead >= 0.0 && behind <= 0.0) {
+            return None;
+        }
+        let mitre = pa + ta * ahead;
+        if mitre.dist(chain.segs.get(i)?.end()) > MITRE_LIMIT * d.abs() {
+            corners.get_mut(i)?.push(Seg2::Line { a: pa, b: pb });
+        } else if let Some((u, w, x)) = carrier_crossing(a, b, mitre) {
+            // The two offsets run on along their own curves to where they meet.
+            *ends.get_mut(i)? = (ra.len() - 1, u, Some(x));
+            *starts.get_mut(j)? = (0, w, Some(x));
+        } else {
+            // Straight legs to the mitre point; a line runs on to it instead.
+            let legs = corners.get_mut(i)?;
+            if matches!(a, Seg2::Line { .. }) {
+                ends.get_mut(i)?.2 = Some(mitre);
+            } else {
+                legs.push(Seg2::Line { a: pa, b: mitre });
+            }
+            if matches!(b, Seg2::Line { .. }) {
+                starts.get_mut(j)?.2 = Some(mitre);
+            } else {
+                legs.push(Seg2::Line { a: mitre, b: pb });
+            }
+        }
+    }
+    for (((run, start), end), corner) in runs.iter().zip(&starts).zip(&ends).zip(corners) {
+        let (&(first, t0, from), &(last, t1, to)) = (start, end);
+        if first > last || (first == last && !(t0 < t1)) {
+            // Cut away whole: the neighbours meet past it.
+            return None;
+        }
+        let mut kept: Vec<Seg2> = Vec::with_capacity(last + 1 - first);
+        for (k, piece) in run.iter().enumerate().take(last + 1).skip(first) {
+            let (u, w) = (if k == first { t0 } else { 0.0 }, if k == last { t1 } else { 1.0 });
+            kept.push(if u == 0.0 && w == 1.0 { *piece } else { extended(piece, u, w)? });
+        }
+        // A cut that lands on the end of a piece leaves no stub of the next one.
+        while kept.len() > 1 && kept.first().is_some_and(|s| s.start().dist(s.end()) <= MERGE_TOL) {
+            kept.remove(0);
+        }
+        while kept.len() > 1 && kept.last().is_some_and(|s| s.start().dist(s.end()) <= MERGE_TOL) {
+            kept.pop();
+        }
+        if kept.iter().all(|s| s.start().dist(s.end()) <= MERGE_TOL) {
+            return None;
+        }
+        if let (Some(p), Some(s)) = (from, kept.first_mut()) {
+            *s = with_start(s, p);
+        }
+        if let (Some(p), Some(s)) = (to, kept.last_mut()) {
+            *s = with_end(s, p);
+        }
+        side.offset.extend(std::iter::repeat_n(true, kept.len()).chain(std::iter::repeat_n(false, corner.len())));
+        side.pieces.extend(kept);
+        side.pieces.extend(corner);
+    }
+    Some(side)
+}
+
+/// Where run `a`, followed back from its end, and run `b`, followed on from its start, cross
+/// nearest the joint between them (the least length of both cut away): (the piece of `a`, the
+/// parameter on it, the piece of `b`, the parameter on it, the point).
+fn run_crossing(a: &[Seg2], b: &[Seg2]) -> Option<(usize, f64, usize, f64, Vec2)> {
+    let mut best: Option<(f64, (usize, f64, usize, f64, Vec2))> = None;
+    let mut walked_a = 0.0;
+    for (ia, pa) in a.iter().enumerate().rev() {
+        if best.is_some_and(|(cost, _)| cost <= walked_a) {
+            break;
+        }
+        let la = pa.length();
+        let mut walked_b = 0.0;
+        for (ib, pb) in b.iter().enumerate() {
+            if best.is_some_and(|(cost, _)| cost <= walked_a + walked_b) {
+                break;
+            }
+            let lb = pb.length();
+            for (u, w, x) in piece_crossings(pa, pb, ia + 1 == a.len() && ib == 0) {
+                let cost = walked_a + (1.0 - u) * la + walked_b + w * lb;
+                if best.is_none_or(|(c, _)| cost < c) {
+                    best = Some((cost, (ia, u, ib, w, x)));
+                }
+            }
+            walked_b += lb;
+        }
+        walked_a += la;
+    }
+    best.map(|(_, crossing)| crossing)
+}
+
+/// Where pieces `a` and `b` cross within their extents: (the parameter on `a`, on `b`, the
+/// point). `joint` also looks from `a`'s end and `b`'s start, where two offsets that meet at a
+/// slight angle cross closer together than their chords tell.
+fn piece_crossings(a: &Seg2, b: &Seg2, joint: bool) -> Vec<(f64, f64, Vec2)> {
+    let mut out: Vec<(f64, f64, Vec2)> = Vec::new();
+    let mut look = |u: f64, w: f64| {
+        let Some((u, w, x)) = refine_crossing(a, b, u, w) else { return };
+        let within = |t: f64| (-1e-9..=1.0 + 1e-9).contains(&t);
+        if within(u) && within(w) && out.iter().all(|(u2, w2, _)| (u - u2).abs() > 1e-9 || (w - w2).abs() > 1e-9) {
+            out.push((u.clamp(0.0, 1.0), w.clamp(0.0, 1.0), x));
+        }
+    };
+    if joint {
+        look(1.0, 0.0);
+    }
+    if !a.bounds().inflated(4.0 * CROSS_TOL).meets(&b.bounds()) {
+        return out;
+    }
+    let (pa, pb) = (a.polyline(CROSS_TOL), b.polyline(CROSS_TOL));
+    let (na, nb) = ((pa.len().max(2) - 1) as f64, (pb.len().max(2) - 1) as f64);
+    for (i, (p, q)) in pa.iter().zip(pa.iter().skip(1)).enumerate() {
+        for (j, (r, s)) in pb.iter().zip(pb.iter().skip(1)).enumerate() {
+            if chord_distance(*p, *q, *r, *s) > 2.0 * CROSS_TOL {
+                continue;
+            }
+            // From where the chords' lines meet, or from their middles when they are parallel.
+            let (dp, dr) = (*q - *p, *s - *r);
+            let den = dp.cross(dr);
+            let (tp, tr) = if den.abs() > 1e-12 * dp.len() * dr.len() {
+                (((*r - *p).cross(dr) / den).clamp(0.0, 1.0), ((*r - *p).cross(dp) / den).clamp(0.0, 1.0))
+            } else {
+                (0.5, 0.5)
+            };
+            look((i as f64 + tp) / na, (j as f64 + tr) / nb);
+        }
+    }
+    out
+}
+
+/// Where `a` near its parameter `u` meets `b` near its parameter `w` (either may lie past the
+/// piece's ends, on the line, circle or polynomial it is part of), by Newton's method on both
+/// parameters: (the parameter on `a`, on `b`, the point). `None` where the two run parallel or
+/// the search does not settle.
+fn refine_crossing(a: &Seg2, b: &Seg2, mut u: f64, mut w: f64) -> Option<(f64, f64, Vec2)> {
+    for _ in 0..50 {
+        let gap = a.point_at(u) - b.point_at(w);
+        let (da, db) = (a.derivative(u), b.derivative(w));
+        let det = da.cross(db);
+        if !(det.abs() > 1e-14 * da.len() * db.len()) {
+            return None;
+        }
+        let (du, dw) = (-gap.cross(db) / det, da.cross(gap) / det);
+        u += du;
+        w += dw;
+        if !(u.abs() < 1e6 && w.abs() < 1e6) {
+            return None;
+        }
+        if du.abs() + dw.abs() < 1e-15 {
+            break;
+        }
+    }
+    let (p, q) = (a.point_at(u), b.point_at(w));
+    (p.dist(q) <= 1e-9 * (1.0 + p.len())).then(|| (u, w, p.lerp(q, 0.5)))
+}
+
+/// Where `a` run on past its end meets `b` run back past its start, when that is within
+/// [`FIT_TOL`] of the mitre point `mitre` and neither is run on further than twice as far as
+/// to that point: (the parameter on `a`, on `b`, the point). Two lines always meet at the
+/// mitre point itself.
+fn carrier_crossing(a: &Seg2, b: &Seg2, mitre: Vec2) -> Option<(f64, f64, Vec2)> {
+    let (pa, pb) = (a.end(), b.start());
+    let (la, lb) = (pa.dist(mitre), pb.dist(mitre));
+    let (da, db) = (a.derivative(1.0).len(), b.derivative(0.0).len());
+    if !(da > 1e-300 && db > 1e-300) {
+        return None;
+    }
+    let (u, w, x) = refine_crossing(a, b, 1.0 + la / da, -lb / db)?;
+    // How far past its end a piece may be run on: a line as far as it takes, a curve its own
+    // length again, an arc less than its whole circle.
+    let reach = |s: &Seg2| match *s {
+        Seg2::Line { .. } => f64::INFINITY,
+        Seg2::Arc { sweep, .. } => (TAU / sweep.abs().max(1e-300) - 1.0).clamp(0.0, 1.0),
+        _ => 1.0,
+    };
+    let slack = 1e-12 * (1.0 + la + lb);
+    let ok = u >= 1.0 - 1e-12
+        && u - 1.0 <= reach(a)
+        && w <= 1e-12
+        && -w <= reach(b)
+        && x.dist(mitre) <= FIT_TOL
+        && x.dist(pa) <= 2.0 * la + slack
+        && x.dist(pb) <= 2.0 * lb + slack;
+    ok.then_some((u.max(1.0), w.min(0.0), x))
+}
+
+/// The part of `s` over the parameters `t0` to `t1`, on the line, circle or polynomial it is
+/// part of: `t0` below 0 or `t1` above 1 runs it on past its ends.
+fn extended(s: &Seg2, t0: f64, t1: f64) -> Option<Seg2> {
+    match *s {
+        Seg2::Line { a, b } => Some(Seg2::Line { a: a.lerp(b, t0), b: a.lerp(b, t1) }),
+        Seg2::Arc { center, radius, start, sweep } => Some(Seg2::Arc { center, radius, start: start + sweep * t0, sweep: sweep * (t1 - t0) }),
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            // The cubic's blossom: its control points over [t0, t1] are its values at
+            // (t0, t0, t0), (t0, t0, t1), (t0, t1, t1) and (t1, t1, t1).
+            let blossom = |u: f64, v: f64, w: f64| {
+                let (q0, q1, q2) = (p0.lerp(p1, u), p1.lerp(p2, u), p2.lerp(p3, u));
+                q0.lerp(q1, v).lerp(q1.lerp(q2, v), w)
+            };
+            Some(Seg2::Cubic { p0: blossom(t0, t0, t0), p1: blossom(t0, t0, t1), p2: blossom(t0, t1, t1), p3: blossom(t1, t1, t1) })
+        }
+        _ => None,
+    }
+}
+
+/// `s` starting at `p` instead: a line's start, or a cubic's start and its handle together. An
+/// arc stays as it is.
+fn with_start(s: &Seg2, p: Vec2) -> Seg2 {
+    match *s {
+        Seg2::Line { b, .. } => Seg2::Line { a: p, b },
+        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: p, p1: p1 + (p - p0), p2, p3 },
+        _ => *s,
+    }
+}
+
+/// `s` ending at `p` instead (see [`with_start`]).
+fn with_end(s: &Seg2, p: Vec2) -> Seg2 {
+    match *s {
+        Seg2::Line { a, .. } => Seg2::Line { a, b: p },
+        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0, p1, p2: p2 + (p - p3), p3: p },
+        _ => *s,
+    }
+}
+
+/// Whether segments `ab` and `cd` cross, each strictly between the other's ends.
+fn chords_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let side = |p: Vec2, q: Vec2, r: Vec2| (q - p).cross(r - p);
+    let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+/// The distance between segments `ab` and `cd` (0 where they cross).
+fn chord_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+    if chords_cross(a, b, c, d) {
+        return 0.0;
+    }
+    let to = |p: Vec2, s: Vec2, e: Vec2| {
+        let v = e - s;
+        let len2 = v.len2();
+        let t = if len2 > 0.0 { ((p - s).dot(v) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        p.dist(s + v * t)
+    };
+    to(a, c, d).min(to(b, c, d)).min(to(c, a, b)).min(to(d, a, b))
+}
+
+/// Whether a chain's wall built from its two sides is a sound outline: it runs the right way
+/// round, every offset keeps its distance from the chain, and no two parts of it cross or come
+/// within [`CLEAR_GAP`] of each other (parts within [`CLEAR_SKIP`] along the outline may come
+/// close, but not cross). `sides` are the left and right side with the wall's thickness there.
+fn outline_is_clean(chain: &Chain, region: &Region2, sides: [(&Side, f64); 2]) -> bool {
+    let outer = region.outer.signed_area();
+    if !(outer > 1e-10 && region.area() > 1e-10) {
+        return false;
+    }
+    for hole in &region.holes {
+        let area = hole.signed_area();
+        if !(area < 0.0 && -area < outer) || !hole.segs.first().is_some_and(|s| region.outer.contains(s.start())) {
+            return false;
+        }
+    }
+    // Clearance: a side that folded through the wall, or was cut at the wrong crossing, comes
+    // nearer the chain than the wall is thick.
+    let boxes: Vec<Aabb2> = chain.segs.iter().map(Seg2::bounds).collect();
+    for (side, d) in sides {
+        let least = d - 10.0 * FIT_TOL;
+        if least <= 0.0 {
+            continue;
+        }
+        for (piece, _) in side.pieces.iter().zip(&side.offset).filter(|(_, offset)| **offset) {
+            for t in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                let p = piece.point_at(t);
+                let near = |(s, bounds): (&Seg2, &Aabb2)| bounds.inflated(d + 1e-3).contains(p) && s.point_at(s.closest_param(p)).dist(p) < least;
+                if !p.is_finite() || chain.segs.iter().zip(&boxes).any(near) {
+                    return false;
+                }
+            }
+        }
+    }
+    // Crossings and near-touches, on chords within FIT_TOL of the outline: (the chord's ends,
+    // its loop, where along the loop it starts and ends).
+    let mut chords: Vec<(Vec2, Vec2, usize, f64, f64)> = Vec::new();
+    let mut lengths: Vec<f64> = Vec::new();
+    for (k, lp) in region.loops().enumerate() {
+        let mut along = 0.0;
+        for seg in &lp.segs {
+            let pts = seg.polyline(FIT_TOL);
+            for (p, q) in pts.iter().zip(pts.iter().skip(1)) {
+                let len = p.dist(*q);
+                if !len.is_finite() {
+                    return false;
+                }
+                if len > 0.0 {
+                    chords.push((*p, *q, k, along, along + len));
+                    along += len;
+                }
+            }
+        }
+        lengths.push(along);
+    }
+    chords.sort_by(|a, b| a.0.x.min(a.1.x).total_cmp(&b.0.x.min(b.1.x)));
+    let mut work = 0usize;
+    for (i, &(a, b, loop_a, a0, a1)) in chords.iter().enumerate() {
+        let (right, low, high) = (a.x.max(b.x) + CLEAR_GAP, a.y.min(b.y) - CLEAR_GAP, a.y.max(b.y) + CLEAR_GAP);
+        for &(c, d, loop_c, c0, c1) in chords.iter().skip(i + 1) {
+            if c.x.min(d.x) > right {
+                break;
+            }
+            work += 1;
+            if work > MAX_CHECK_WORK {
+                return false;
+            }
+            if c.y.min(d.y) > high || c.y.max(d.y) < low {
+                continue;
+            }
+            // How far apart along their loop (the shorter way round).
+            let along = match lengths.get(loop_a) {
+                Some(total) if loop_a == loop_c => {
+                    let ((first0, first1), (second0, second1)) = if a0 <= c0 { ((a0, a1), (c0, c1)) } else { ((c0, c1), (a0, a1)) };
+                    (second0 - first1).min(total - second1 + first0)
+                }
+                _ => f64::INFINITY,
+            };
+            if along <= 0.0 {
+                // One follows the other: they share an end.
+                continue;
+            }
+            let meet = if along <= CLEAR_SKIP { chords_cross(a, b, c, d) } else { chord_distance(a, b, c, d) <= CLEAR_GAP };
+            if meet {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Leaves only walls that stand clear of every other chain's wall built from their own sides:
+/// chains whose walls could reach each other (their boxes, grown by the furthest a mitre
+/// reaches, meet) are built that way only when all of them are and no two of their walls come
+/// within [`CLEAR_GAP`] of each other or hold one another. The rest are cleared, for the union
+/// to build together.
+fn keep_walls_apart(chains: &[Chain], direct: &mut [Option<Region2>], thickness: f64) {
+    let n = chains.len();
+    if n < 2 {
+        return;
+    }
+    let reach: Vec<Aabb2> = chains
+        .iter()
+        .map(|c| c.segs.iter().fold(Aabb2::default(), |all, s| all.union(&s.bounds())).inflated(MITRE_LIMIT * thickness + 2e-3))
+        .collect();
+    // Groups of chains whose boxes meet, directly or through others.
+    let mut group: Vec<usize> = (0..n).collect();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, a) in reach.iter().enumerate() {
+        for (j, b) in reach.iter().enumerate().skip(i + 1) {
+            if a.meets(b) {
+                pairs.push((i, j));
+                let (from, to) = (group.get(j).copied().unwrap_or(j), group.get(i).copied().unwrap_or(i));
+                if from != to {
+                    for g in &mut group {
+                        if *g == from {
+                            *g = to;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut together = vec![false; n];
+    for (wall, g) in direct.iter().zip(&group) {
+        if let (None, Some(t)) = (wall, together.get_mut(*g)) {
+            *t = true;
+        }
+    }
+    for (i, j) in pairs {
+        let Some(t) = group.get(i).and_then(|g| together.get_mut(*g)) else { continue };
+        if let (false, Some(Some(a)), Some(Some(b))) = (*t, direct.get(i), direct.get(j)) {
+            *t = !regions_apart(&[a.clone(), b.clone()], CLEAR_GAP);
+        }
+    }
+    for (wall, g) in direct.iter_mut().zip(&group) {
+        if together.get(*g).copied().unwrap_or(true) {
+            *wall = None;
+        }
+    }
 }

@@ -97,6 +97,380 @@ fn walls_inside_sharp_corners_stay_inside_the_outline() {
     close(area(&cap, 1.0, 0.0), segment(10.0, 5.0) - segment(9.0, 6.0));
 }
 
+fn v(p: [f64; 2]) -> Vec2 {
+    Vec2::new(p[0], p[1])
+}
+
+/// #15246's eye as `sketch.insert_svg` builds it: ten cubics end to end in a closed curve
+/// 35.198 mm long, drawn counter-clockwise, that turns by 0.0165° to 13.5° where they meet
+/// (to the right, toward the outside, at nine joints, and to the left at one).
+fn eye() -> Vec<Vec<Seg2>> {
+    let p = [
+        [-54.790763141449986, -53.14733414819793],
+        [-56.380451835902065, -52.643633155083336],
+        [-58.29869570096665, -52.478519551531235],
+        [-60.025909396858324, -52.95713999727084],
+        [-61.07553030450207, -53.159456412762495],
+        [-62.239267702702065, -53.24765633769792],
+        [-63.07361391204374, -53.99463864035002],
+        [-64.19555039795206, -54.59949784121045],
+        [-64.52870366891665, -55.981017992450035],
+        [-64.52452357768749, -57.16398381030419],
+        [-64.55921833488956, -58.605697275243756],
+        [-64.09731825406665, -60.09840785317917],
+        [-63.05480350151248, -61.126292286431266],
+        [-62.32454156377706, -62.00327542631041],
+        [-61.442124305299984, -62.80794298792503],
+        [-60.32394990149791, -63.135662140291686],
+        [-59.225003917349994, -63.480937675820854],
+        [-58.011523433522896, -63.30077574384376],
+        [-56.991581173606235, -62.79749275985208],
+        [-56.27762159166457, -62.53790909452084],
+        [-55.473790048295825, -62.22273021584169],
+        [-55.15652112400208, -61.46738773073125],
+        [-54.291660248687506, -59.972587107181255],
+        [-53.14965932487917, -58.48823671170416],
+        [-53.10367832135833, -56.68703540105625],
+        [-53.0280186701104, -56.00860659456251],
+        [-53.06898356415624, -55.28461479367081],
+        [-53.48782870531875, -54.716122386504196],
+        [-53.84480849628957, -54.13425368740417],
+        [-54.17001959391874, -53.34421644509166],
+    ];
+    let q = |i: usize| v(p[i % 30]);
+    (0..10).map(|k| vec![Seg2::Cubic { p0: q(3 * k), p1: q(3 * k + 1), p2: q(3 * k + 2), p3: q(3 * k + 3) }]).collect()
+}
+
+/// #15246's arrow as `sketch.insert_svg` builds it: seven lines and four rounded shoulder
+/// curves (quadratic, as its cubics with one handle of no length come in), with two notches of
+/// 107° and 108°, a 112° tip, and two joints between shoulder curves that turn by 0.02° and
+/// 0.04°.
+fn arrow() -> Vec<Vec<Seg2>> {
+    vec![
+        vec![Seg2::Line { a: v([56.94098536856046, -69.28875642962501]), b: v([56.94098536856046, -76.04461987420416]) }],
+        vec![Seg2::Line { a: v([56.94098536856046, -76.04461987420416]), b: v([82.27610029941673, -76.04461987420416]) }],
+        vec![Seg2::Line { a: v([82.27610029941673, -76.04461987420416]), b: v([80.7980200407834, -80.84754469651665]) }],
+        vec![Seg2::Conic {
+            a: v([80.7980200407834, -80.84754469651665]),
+            apex: v([80.80261814113547, -81.52848155774791]),
+            b: v([81.06679990681883, -81.84533247291876]),
+            w: 1.0,
+        }],
+        vec![Seg2::Conic {
+            a: v([81.06679990681883, -81.84533247291876]),
+            apex: v([81.33056366337922, -82.16218338808955]),
+            b: v([82.38185660751464, -81.85034858239376]),
+            w: 1.0,
+        }],
+        vec![Seg2::Line { a: v([82.38185660751464, -81.85034858239376]), b: v([96.4219470280396, -72.66627014279166]) }],
+        vec![Seg2::Line { a: v([96.4219470280396, -72.66627014279166]), b: v([82.48761291561252, -62.95508219919168]) }],
+        vec![Seg2::Conic {
+            a: v([82.48761291561252, -62.95508219919168]),
+            apex: v([81.48480902973543, -62.84890788197083]),
+            b: v([81.00995066610216, -63.16575879714168]),
+            w: 1.0,
+        }],
+        vec![Seg2::Conic {
+            a: v([81.00995066610216, -63.16575879714168]),
+            apex: v([80.53467429334592, -63.482609712312524]),
+            b: v([80.5873434428334, -64.22123183250625]),
+            w: 1.0,
+        }],
+        vec![Seg2::Line { a: v([80.5873434428334, -64.22123183250625]), b: v([82.27651830853966, -69.28875642962501]) }],
+        vec![Seg2::Line { a: v([82.27651830853966, -69.28875642962501]), b: v([56.94098536856046, -69.28875642962501]) }],
+    ]
+}
+
+/// #15246's wave: a straight start and twelve cubics, tangent at every joint, left open.
+fn wave() -> Vec<Vec<Seg2>> {
+    let p = [
+        [-0.8778204654058828, -23.710139435634414],
+        [-1.8162523145349536, -22.377106366122984],
+        [-1.3798501493613389, -20.85973101439335],
+        [0.022572525920700144, -20.1273779511747],
+        [1.126492615194089, -19.55090462884669],
+        [2.2509824460142207, -18.153535962308396],
+        [0.7273369463588092, -17.33841697067937],
+        [-0.510250962558102, -16.67633290414501],
+        [-2.4140062443336423, -15.276374926842248],
+        [-1.0755390591784448, -13.85597783275405],
+        [-0.10558249300372756, -12.826648534832872],
+        [1.0558926014198926, -11.887569970498797],
+        [1.317984707948103, -10.47218899329855],
+        [1.634794098371709, -8.761317229384082],
+        [-1.8074741126556608, -8.32863505027034],
+        [-1.308788493658302, -6.542479434339541],
+        [-0.9171531089866247, -5.139748505112084],
+        [0.5220941643600251, -4.457028845067183],
+        [1.196761883557061, -3.2510707472459317],
+        [2.146639147391175, -1.5531798512350958],
+        [-1.0441883287200948, -0.8454246976926642],
+        [-1.6093374962259321, 0.7116615811233109],
+        [-2.2194107512823606, 2.39252169583126],
+        [0.8876060674870478, 2.897871800080932],
+        [1.1528708608951825, 4.519312296226006],
+        [1.4463136979247118, 6.3129920874650765],
+        [-1.4801724867885615, 6.942932764562143],
+        [-1.66409677207152, 8.78593770504525],
+        [-1.854673436599864, 10.695602509375867],
+        [2.1498240891316764, 11.75506088316096],
+        [0.7749900565846538, 13.503595622522191],
+        [-0.3164743887899918, 14.891736630335025],
+        [-1.6632795911791503, 15.740602089987103],
+        [-0.527528290970701, 17.83208647279194],
+        [-0.38247891144073853, 18.099194696191525],
+        [-0.23784754165003377, 18.365884909851808],
+        [-0.09321617185935117, 18.63299313325137],
+    ];
+    let mut curves: Vec<Vec<Seg2>> =
+        (0..12).map(|k| vec![Seg2::Cubic { p0: v(p[3 * k]), p1: v(p[3 * k + 1]), p2: v(p[3 * k + 2]), p3: v(p[3 * k + 3]) }]).collect();
+    curves.push(vec![Seg2::Line { a: v(p[0]), b: v([-0.014351731459775863, -24.936688148689672]) }]);
+    curves
+}
+
+/// How far `p` is from the nearest of `curves`.
+fn distance(curves: &[Vec<Seg2>], p: Vec2) -> f64 {
+    curves.iter().flatten().map(|s| s.point_at(s.closest_param(p)).dist(p)).fold(f64::INFINITY, f64::min)
+}
+
+/// The turn (radians, counter-clockwise positive) at each joint of a chain of curves that
+/// follow each other end to end (the last back to the first when `closed`).
+fn turns(curves: &[Vec<Seg2>], closed: bool) -> Vec<f64> {
+    let segs: Vec<Seg2> = curves.iter().flatten().copied().collect();
+    let n = segs.len();
+    (0..if closed { n } else { n - 1 })
+        .map(|i| segs[i].end_tangent().cross(segs[(i + 1) % n].start_tangent()).atan2(segs[i].end_tangent().dot(segs[(i + 1) % n].start_tangent())))
+        .collect()
+}
+
+/// A wall that is one sound outline: one region, no edge shorter than a micrometre, no corner
+/// of a loop within a micrometre of another that is not its neighbour, no two corners nearer
+/// than a tenth of the wall's thickness unless they are less than the thickness apart along
+/// the loop (a slit or a notch into the wall), and every point of every loop as far from the
+/// curves as a side of the wall is: `near` to `far` (mm), within a micrometre.
+fn sound_wall(regions: &[solidcore_record::Region2], curves: &[Vec<Seg2>], thickness: f64, near: f64, far: f64, what: &str) {
+    assert_eq!(regions.len(), 1, "{what}: one region");
+    for lp in regions[0].loops() {
+        let n = lp.segs.len();
+        let corners: Vec<Vec2> = lp.segs.iter().map(|s| s.start()).collect();
+        let lengths: Vec<f64> = lp.segs.iter().map(|s| s.length()).collect();
+        let total: f64 = lengths.iter().sum();
+        let mut along = 0.0;
+        for i in 0..n {
+            assert!(lengths[i] > 1e-3, "{what}: an edge of {} mm at {:?}", lengths[i], corners[i]);
+            assert!(lp.segs[i].end().dist(corners[(i + 1) % n]) <= 1e-6, "{what}: the outline is open at {:?}", corners[i]);
+            let mut run = 0.0;
+            for j in i + 1..n {
+                run += lengths[j - 1];
+                let (gap, apart) = (corners[i].dist(corners[j]), run.min(total - run));
+                if j > i + 1 && (i, j) != (0, n - 1) {
+                    assert!(gap > 1e-3, "{what}: the outline touches itself at {:?}", corners[i]);
+                }
+                assert!(gap >= thickness / 10.0 || apart < thickness, "{what}: a slit or a notch at {:?}, {gap} mm wide", corners[i]);
+            }
+            along += lengths[i];
+        }
+        assert!((along - total).abs() < 1e-9);
+        for p in lp.polyline(1e-4).iter() {
+            let d = distance(curves, *p);
+            assert!(d > near - 1e-3 && d < far + 1e-3, "{what}: the outline is {d} mm from the curve at {p:?}, not {near} to {far}");
+        }
+    }
+}
+
+#[test]
+fn a_closed_curve_with_slight_kinks_makes_one_ring() {
+    // #15246: each side of the wall is one outline with one corner at each kink (cut where
+    // the two offsets cross on the kink's inner side, mitred on its outer side), with no
+    // slivers, slits or notches where the curves meet.
+    let eye = eye();
+    let length: f64 = eye.iter().flatten().map(|s| s.length()).sum();
+    assert!((length - 35.19818).abs() < 1e-5, "{length}");
+    let turns = turns(&eye, true);
+    let sharpest = turns.iter().fold(0.0f64, |m, t| m.max(t.abs()));
+    assert!((sharpest.to_degrees() - 13.51).abs() < 0.01 && turns.iter().all(|t| t.abs() > 2e-4));
+    // What the joints add to an outside wall of thickness 1 over a curve that turns smoothly:
+    // between straight neighbours a mitre adds tan(a/2) - a/2 at a joint that turns left by a,
+    // and the cut takes as much at one that turns right. An inside wall loses what an outside
+    // one gains, and a centred wall gains on one side what it loses on the other.
+    let kinks: f64 = turns.iter().map(|a| (a / 2.0).tan() - a / 2.0).sum();
+    for (side, t) in [
+        ("outside", 0.2),
+        ("outside", 0.5),
+        ("outside", 0.8),
+        ("outside", 1.2),
+        ("centre", 0.2),
+        ("centre", 0.5),
+        ("centre", 0.8),
+        ("centre", 1.2),
+        ("inside", 0.2),
+        ("inside", 0.5),
+        ("inside", 0.8),
+    ] {
+        let what = format!("{side} {t} mm");
+        let (inside, outside, expected) = match side {
+            // A band along a closed curve that turns once round: its length times the
+            // thickness, plus (outside) or less (inside) a circle of the thickness as radius.
+            "outside" => (0.0, t, length * t + (PI + kinks) * t * t),
+            "inside" => (t, 0.0, length * t - (PI + kinks) * t * t),
+            _ => (t / 2.0, t / 2.0, length * t),
+        };
+        let regions = thin_wall_regions(&eye, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(regions[0].holes.len(), 1, "{what}");
+        // A mitre's corner is the thickness over the cosine of half the turn from the kink.
+        let far = (sharpest / 2.0).cos().recip();
+        sound_wall(&regions, &eye, t, 0.0, inside.max(outside) * far, &what);
+        for p in regions[0].outer.polyline(1e-4).iter() {
+            let d = distance(&eye, *p);
+            assert!(d > outside - 1e-3 && d < outside * far + 1e-3, "{what}: the outer side is {d} mm from the curve at {p:?}");
+        }
+        for p in regions[0].holes[0].polyline(1e-4).iter() {
+            let d = distance(&eye, *p);
+            assert!(d > inside - 1e-3 && d < inside * far + 1e-3, "{what}: the inner side is {d} mm from the curve at {p:?}");
+        }
+        // The side that is the curve itself keeps its ten curves.
+        if outside == 0.0 {
+            assert_eq!(regions[0].outer.segs.len(), 10, "{what}");
+        }
+        if inside == 0.0 {
+            assert_eq!(regions[0].holes[0].segs.len(), 10, "{what}");
+        }
+        // Within the fit's 1e-4 mm along both sides, and 1e-3 mm² for the kinks' neighbours
+        // being curved, not straight.
+        let area = regions[0].area();
+        assert!((area - expected).abs() < 2.0 * length * 1e-4 + 1e-3, "{what}: {area} mm², not {expected}");
+    }
+    // An inside wall thicker than the eye's tightest bend is still refused.
+    assert!(thin_wall_regions(&eye, 1.2, 0.0).is_err());
+}
+
+#[test]
+fn a_wall_along_tangent_curves_has_no_corner_pieces() {
+    // #15246's wave: every joint is tangent, so each side is the curves' offsets end to end,
+    // and the only straight edges are the two square ends and the two sides of the straight
+    // start.
+    let wave = wave();
+    let length: f64 = wave.iter().flatten().map(|s| s.length()).sum();
+    for t in [0.8, 1.599981] {
+        let what = format!("{t} mm");
+        let regions = thin_wall_regions(&wave, t / 2.0, t / 2.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(regions[0].holes.is_empty(), "{what}");
+        assert_eq!(regions[0].outer.segs.iter().filter(|s| matches!(s, Seg2::Line { .. })).count(), 4, "{what}");
+        // Square ends: the outline is as far from the curve as half the thickness, up to the
+        // ends' corners.
+        sound_wall(&regions, &wave, t, 0.0, t / 2.0, &what);
+        for s in regions[0].outer.segs.iter().filter(|s| !matches!(s, Seg2::Line { .. })) {
+            for p in s.polyline(1e-4) {
+                assert!(distance(&wave, p) > t / 2.0 - 1e-3, "{what}: the wall is thinner at {p:?}");
+            }
+        }
+        let area = regions[0].area();
+        assert!((area - length * t).abs() < 2.0 * length * 1e-4, "{what}: {area} mm², not {}", length * t);
+    }
+}
+
+#[test]
+fn an_outline_with_sharp_and_rounded_corners_is_one_ring() {
+    // #15246's arrow: one closed curve, so one ring. The union of bands split it in two where
+    // two shoulder curves meet at 0.02° and 0.04° (before #8175), or left a slit through it
+    // there (since). Its outer side is cut at the two notches and mitred at the other corners.
+    let arrow = arrow();
+    let t = 0.8;
+    let regions = thin_wall_regions(&arrow, 0.0, t).unwrap();
+    assert_eq!(regions[0].holes.len(), 1);
+    // The hole is the arrow itself, curve for curve.
+    assert_eq!(regions[0].holes[0].segs.len(), 11);
+    let turns = turns(&arrow, true);
+    let sharpest = turns.iter().fold(0.0f64, |m, a| m.max(*a));
+    assert!((sharpest.to_degrees() - 112.0).abs() < 1.0, "{}", sharpest.to_degrees());
+    sound_wall(&regions, &arrow, t, 0.0, t / (sharpest / 2.0).cos(), "arrow");
+    for p in regions[0].outer.polyline(1e-4).iter() {
+        assert!(distance(&arrow, *p) > t - 1e-3, "the wall is thinner than {t} mm at {p:?}");
+    }
+    // The wall is outside the arrow: nothing of it lies inside the outline.
+    let inside = solidcore_record::Loop2 { segs: arrow.iter().flatten().copied().collect() };
+    assert!(regions[0].outer.polyline(1e-2).iter().all(|p| !inside.contains(*p)));
+    // Between straight neighbours a joint that turns by a to the left adds t² tan(a/2) to the
+    // band along the curve (a mitre), and one that turns right takes as much (the cut); a
+    // curve that turns by b adds t² b/2. The shoulder curves at the notches and the mitres
+    // are short and tight, so this holds to a few hundredths of a mm² here.
+    let length: f64 = arrow.iter().flatten().map(|s| s.length()).sum();
+    let bends: f64 = arrow.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).atan2(s.start_tangent().dot(s.end_tangent()))).sum();
+    let corners: f64 = turns.iter().map(|a| (a / 2.0).tan()).sum();
+    let expected = length * t + t * t * (corners + bends / 2.0);
+    let area = regions[0].area();
+    assert!((area - expected).abs() < 0.05, "{area} mm², not {expected}");
+}
+
+#[test]
+fn a_kinked_polyline_wall_has_one_corner_per_kink() {
+    // Six lines that turn by 0.01°, 1°, 13.5°, -5° and 60°: each side of the wall is six lines
+    // (every cut and every mitre ends on the lines themselves), whatever the angle.
+    let mut curves = Vec::new();
+    let (mut at, mut heading, mut tans) = (Vec2::ZERO, 0.0f64, 0.0);
+    for (k, turn) in [0.0f64, 0.01, 1.0, 13.5, -5.0, 60.0].iter().enumerate() {
+        heading += turn.to_radians();
+        tans += (turn.to_radians() / 2.0).tan();
+        let next = at + Vec2::from_angle(heading) * (4.0 + k as f64);
+        curves.push(vec![Seg2::Line { a: at, b: next }]);
+        at = next;
+    }
+    let length: f64 = curves.iter().flatten().map(|s| s.length()).sum();
+    for (inside, outside) in [(0.5, 0.5), (0.3, 0.0), (0.0, 0.3), (0.2, 0.7)] {
+        let regions = thin_wall_regions(&curves, inside, outside).unwrap();
+        assert_eq!(regions.len(), 1);
+        assert!(regions[0].holes.is_empty());
+        assert_eq!(regions[0].outer.segs.len(), 2 * 6 + 2, "{inside} + {outside}");
+        // It bends left, so its inside is on the left: a joint that turns left by a takes
+        // d² tan(a/2) from a side d to the left (the cut) and adds as much to one on the right
+        // (the mitre).
+        close(regions[0].area(), length * (inside + outside) + tans * (outside * outside - inside * inside));
+    }
+}
+
+#[test]
+fn joints_that_are_almost_tangent_get_no_corner_piece() {
+    // A line into an arc of radius 10 that leaves it at a slight angle instead of tangent.
+    for (angle, tol) in [(1e-8f64, 1e-6), (1e-3, 1e-3)] {
+        let curves = vec![
+            line([-10.0, 0.0], [0.0, 0.0]),
+            vec![Seg2::Arc { center: Vec2::from_angle(PI / 2.0 + angle) * 10.0, radius: 10.0, start: -PI / 2.0 + angle, sweep: 1.0 }],
+        ];
+        for (inside, outside) in [(0.5, 0.5), (1.0, 0.0), (0.0, 1.0)] {
+            let regions = thin_wall_regions(&curves, inside, outside).unwrap();
+            assert_eq!(regions.len(), 1);
+            // Two sides of a line and an arc each, and two square ends.
+            assert_eq!(regions[0].outer.segs.len(), 6, "{angle} rad, {inside} + {outside}");
+            assert!(regions[0].outer.segs.iter().all(|s| s.length() > 0.5));
+            // A band along an arc of radius r that turns left by b: its length times the
+            // thickness, less b/2 (r² - (r - d)²) - b r d = -b d²/2 on the inside, plus as much
+            // outside; the joint adds or takes less than its angle times the thickness squared.
+            let expected = 20.0 * (inside + outside) + 0.5 * (outside * outside - inside * inside);
+            assert!((regions[0].area() - expected).abs() < tol + 2.0 * angle, "{angle} rad: {} mm², not {expected}", regions[0].area());
+        }
+    }
+}
+
+#[test]
+fn walls_that_run_into_each_other_or_themselves_are_still_one_region() {
+    // Two rings whose walls overlap: one ring from the inner one's inside to the outer one's
+    // outside.
+    let rings = vec![solidcore_record::Loop2::circle(Vec2::ZERO, 10.0).segs, solidcore_record::Loop2::circle(Vec2::ZERO, 10.4).segs];
+    let regions = thin_wall_regions(&rings, 0.25, 0.25).unwrap();
+    assert_eq!((regions.len(), regions[0].holes.len()), (1, 1));
+    close(regions[0].area(), PI * (10.65f64.powi(2) - 9.75f64.powi(2)));
+    // Two rings that stay apart are two rings.
+    let rings = vec![solidcore_record::Loop2::circle(Vec2::ZERO, 10.0).segs, solidcore_record::Loop2::circle(Vec2::ZERO, 11.0).segs];
+    let regions = thin_wall_regions(&rings, 0.25, 0.25).unwrap();
+    assert_eq!(regions.len(), 2);
+    close(regions.iter().map(|r| r.area()).sum(), PI * (10.25f64.powi(2) - 9.75f64.powi(2) + 11.25f64.powi(2) - 10.75f64.powi(2)));
+    // A U whose arms are closer together than the wall is thick: a solid block.
+    let u = vec![line([0.0, 10.0], [0.0, 0.0]), line([0.0, 0.0], [1.0, 0.0]), line([1.0, 0.0], [1.0, 10.0])];
+    let regions = thin_wall_regions(&u, 1.0, 1.0).unwrap();
+    assert_eq!((regions.len(), regions[0].holes.len()), (1, 0));
+    close(regions[0].area(), 3.0 * 11.0);
+}
+
 #[test]
 fn a_straight_wall_takes_its_side_from_the_drawn_direction() {
     let up = thin_wall_regions(&[line([0.0, 0.0], [10.0, 0.0])], 2.0, 0.0).unwrap();
