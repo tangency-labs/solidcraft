@@ -113,10 +113,10 @@ impl AppearanceSettings {
 
 /// The day (`night` false) or night theme's id: `light` and `dark`, and an id `known` accepts, as
 /// they are; any other (a hand-edited or removed theme) the base of its slot. Never
-/// [`SYSTEM_THEME`], so following the system cannot follow itself.
+/// [`SYSTEM_THEME`], even when `known` accepts it, so following the system cannot follow itself.
 pub fn theme_slot<'a>(day: &'a str, night_theme: &'a str, night: bool, known: impl Fn(&str) -> bool) -> &'a str {
     let (id, fallback) = if night { (night_theme, "dark") } else { (day, "light") };
-    if matches!(id, "light" | "dark") || known(id) { id } else { fallback }
+    if matches!(id, "light" | "dark") || (id != SYSTEM_THEME && known(id)) { id } else { fallback }
 }
 
 /// The id of the theme in use: `theme`, or while it follows the system the day or night theme

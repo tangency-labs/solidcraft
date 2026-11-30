@@ -163,6 +163,16 @@ fn the_pages_words_are_in_the_shared_catalogue() {
 }
 
 #[test]
+fn a_slot_never_follows_the_system_even_when_the_host_knows_it() {
+    let known = |_: &str| true;
+    let s = AppearanceSettings { theme: SYSTEM_THEME.into(), theme_day: SYSTEM_THEME.into(), theme_night: SYSTEM_THEME.into(), ..Default::default() };
+    assert_eq!((s.slot(false, known), s.slot(true, known)), ("light", "dark"));
+    assert_eq!((s.active_theme(false, known), s.active_theme(true, known)), ("light", "dark"));
+    assert_eq!(theme_slot(SYSTEM_THEME, "gruvbox-dark", false, known), "light");
+    assert_eq!(theme_slot("akari", SYSTEM_THEME, true, known), "dark");
+}
+
+#[test]
 fn the_day_and_night_themes_fall_back_to_their_base_and_never_to_system() {
     let known = |id: &str| id == "gruvbox-dark";
     let mut s =
