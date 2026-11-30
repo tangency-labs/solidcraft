@@ -29,6 +29,7 @@
 
 pub mod finish;
 pub mod font;
+pub mod mesh_section;
 pub mod nest;
 pub mod region;
 mod relief;
