@@ -160,8 +160,14 @@ diagonal) would depend on itself, and is refused as a circular reference. Points
 expressions, patterns, texts and equation curves of the sketch can't use its own driven
 dimensions.
 
+In the app, edit the sketch and double-click the driven dimension. The box shows what it
+measures, greyed out, and takes a name: type `width` (or `width =`) and press Enter. Esc, or
+Enter with the box empty, leaves it as it was. Double-click it again to rename it; expressions
+that use it follow the new name.
+
 While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
-does for a driving one.
+does for a driving one. Clicking an unnamed one first opens the box for its name; once you
+press Enter there, the name goes into the value you were typing.
 
 ## Checking a design across a parameter's range
 

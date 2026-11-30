@@ -171,6 +171,151 @@ fn clicking_a_named_driven_dimension_inserts_its_name() {
     crate::dim_view::cancel();
 }
 
+/// A sketch with a 20 mm line (`d1`), a 12 mm line below it (`d2`) and an unnamed driven
+/// dimension across the first line's ends, which has no parameter (#5582). Returns the driven
+/// dimension's id.
+fn with_unnamed_driven(h: &mut Harness) -> String {
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    assert!(r["param"].is_null(), "an unnamed driven dimension has no parameter: {r}");
+    h.settle();
+    r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned()
+}
+
+/// The name a driven dimension of the open sketch was given (None: unnamed).
+fn driven_name(h: &Harness, id: &str) -> Option<String> {
+    let sketch = h.app.session.active_sketch?;
+    h.app.session.doc.sketch(sketch).ok()?.constraints.iter().find(|c| c.id == id)?.driven_param.clone()
+}
+
+/// The value `parameters.list` gives parameter `name` (mm), as the last solve left it.
+fn listed_value(h: &mut Harness, name: &str) -> f64 {
+    let list = h.app.run("parameters.list", json!({})).unwrap();
+    list["parameters"].as_array().and_then(|rows| rows.iter().find(|r| r["name"] == name)).and_then(|r| r["value"].as_f64()).unwrap_or(f64::NAN)
+}
+
+/// #5582: a double-click on a driven dimension opens the value box for a name, with what it
+/// measures shown read-only. Enter makes the name a read-only parameter, in one undo step, and
+/// other values that use it follow the sketch. A taken name is refused with the box kept open,
+/// Esc leaves it as it was, and a second naming renames it.
+#[test]
+fn double_clicking_a_driven_dimension_names_it() {
+    let mut h = line([20., 0.]);
+    let driven = with_unnamed_driven(&mut h);
+    let undo = h.app.session.undo.len();
+    let double_click = |h: &mut Harness| {
+        h.frames(40);
+        h.step(&json!({"click":{"dimension":driven},"double":true})).unwrap();
+        h.frames(3);
+    };
+
+    double_click(&mut h);
+    assert!(crate::dim_view::naming(), "{:?}", h.app.status);
+    assert!(h.widget("Driven dimension: 20.00 mm").is_some(), "{}", h.call("ui.inspect", json!({})));
+    // A taken name is refused and the box stays open; Esc then leaves the dimension unnamed.
+    let before = h.app.session.doc.to_json();
+    type_value(&mut h, "d1");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(crate::dim_view::naming(), "a refused name keeps the box open");
+    assert!(h.app.status.as_ref().is_some_and(|s| s.2 && s.0.contains("d1")), "{:?}", h.app.status);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(!crate::dim_view::editing());
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(driven_name(&h, &driven), None);
+
+    // `span =` is taken as `span`.
+    double_click(&mut h);
+    type_value(&mut h, "span =");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(driven_name(&h, &driven).as_deref(), Some("span"));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "naming is one undo step");
+
+    // Another dimension uses it, and follows when the line it measures changes.
+    h.app.run("parameters.change", json!({"name":"d2","expression":"span / 2"})).unwrap();
+    assert!((listed_value(&mut h, "d2") - 10.).abs() < 1e-6);
+    h.app.run("parameters.change", json!({"name":"d1","expression":"30"})).unwrap();
+    assert!((listed_value(&mut h, "span") - 30.).abs() < 1e-6);
+    assert!((listed_value(&mut h, "d2") - 15.).abs() < 1e-6);
+
+    // Naming it again renames it, and what used it follows the new name.
+    double_click(&mut h);
+    assert!(crate::dim_view::naming());
+    type_value(&mut h, "reach");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert_eq!(driven_name(&h, &driven).as_deref(), Some("reach"));
+    assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "reach / 2");
+    crate::dim_view::cancel();
+}
+
+/// #5582, #9913: a click on an unnamed driven dimension while another value is typed opens the
+/// box for its name; once named, the name goes in at the value's caret and the value stays
+/// open. Esc in the name box goes back to the value as it was.
+#[test]
+fn clicking_an_unnamed_driven_dimension_names_it_and_inserts_the_name() {
+    let mut h = line([20., 0.]);
+    let driven = with_unnamed_driven(&mut h);
+    crate::dim_view::edit_param(&h.app, "d2");
+    h.frames(5);
+    type_value(&mut h, "( ) / 4");
+    h.step(&json!({"key":"Home"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.frames(3);
+
+    // Esc in the name box: back to the value, nothing named.
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::naming(), "{:?}", h.app.status);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing() && !crate::dim_view::naming(), "Esc ends only the naming");
+    assert_eq!(driven_name(&h, &driven), None);
+
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::naming());
+    h.step(&json!({"text":"span"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing() && !crate::dim_view::naming(), "the value opens again");
+    assert_eq!(driven_name(&h, &driven).as_deref(), Some("span"));
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "( span) / 4");
+    assert!((listed_value(&mut h, "d2") - 5.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
+/// #5582: the same while a new dimension's value is typed: naming changes the design, and the
+/// new dimension is placed on the design as naming left it.
+#[test]
+fn naming_a_driven_dimension_while_placing_one_keeps_the_new_value() {
+    let mut h = line([20., 0.]);
+    let driven = with_unnamed_driven(&mut h);
+    h.app.run("sketch.line", json!({"points":[[0,-20],[8,-20]],"infer":false})).unwrap();
+    h.settle();
+    place(&mut h, &[[4., -20.]], [4., -26.]);
+    type_value(&mut h, "2 * ");
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::naming(), "{:?}", h.app.status);
+    h.step(&json!({"text":"span"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing() && !crate::dim_view::naming(), "{:?}", h.app.status);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    let added = h.app.session.doc.params.iter().find(|p| p.expr == "2 * span").map(|p| p.name.clone());
+    let added = added.unwrap_or_else(|| panic!("{:?}", h.app.session.doc.params));
+    assert!((listed_value(&mut h, &added) - 40.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
 #[test]
 fn clicking_another_dimension_appends_its_name_to_the_typed_text() {
     for (typed, expected) in [("2 * ", "2 * d1"), ("10 + ", "10 + d1")] {
@@ -1158,8 +1303,10 @@ fn a_driven_dimension_nothing_fixes_any_more_takes_a_value() {
     // The Coincident still fixes the circle: the dimension only measures.
     let fixed = h.app.session.doc.to_json();
     double_click(&mut h);
-    assert!(!crate::dim_view::editing(), "a dimension the sketch determines has no value to edit");
-    assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains("driven")), "{:?}", h.app.status);
+    h.frames(3);
+    assert!(crate::dim_view::naming(), "a dimension the sketch determines has no value to edit, only a name (#5582)");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(!crate::dim_view::editing());
     assert_eq!(h.app.session.doc.to_json(), fixed);
 
     // Without it, the value opens at what the dimension measures, named as the parameter it gets.

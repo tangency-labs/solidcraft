@@ -1,0 +1,58 @@
+{
+  "en": {
+    "dialog.dimension_driven_name": "Driven dimension: {measured}",
+    "dialog.dimension_driven_name_hint": "Name",
+    "dialog.dimension_driven_name_note": "Type a name, then other values can use what it measures",
+    "sketch.driven_dimension_name_in_sketch": "A driven dimension only measures. To name it, edit its sketch and double-click it",
+    "sketch.driven_dimension_named": "Driven dimension named `{name}`; other values can use it"
+  },
+  "ar": {
+    "dialog.dimension_driven_name": "بُعد مُشتق: {measured}",
+    "dialog.dimension_driven_name_hint": "الاسم",
+    "dialog.dimension_driven_name_note": "اكتب اسمًا، وبعدها يمكن للقيم الأخرى استخدام ما يقيسه",
+    "sketch.driven_dimension_name_in_sketch": "البُعد المُشتق يقيس فقط. لتسميته، حرّر الرسم الخاص به وانقر عليه نقرًا مزدوجًا",
+    "sketch.driven_dimension_named": "سُمّي البُعد المُشتق `{name}`؛ يمكن للقيم الأخرى استخدامه"
+  },
+  "de": {
+    "dialog.dimension_driven_name": "Abhängiges Maß: {measured}",
+    "dialog.dimension_driven_name_hint": "Name",
+    "dialog.dimension_driven_name_note": "Geben Sie einen Namen ein, dann können andere Werte das Gemessene verwenden",
+    "sketch.driven_dimension_name_in_sketch": "Ein abhängiges Maß misst nur. Um es zu benennen, bearbeiten Sie seine Skizze und doppelklicken Sie darauf",
+    "sketch.driven_dimension_named": "Abhängiges Maß `{name}` benannt; andere Werte können es verwenden"
+  },
+  "he": {
+    "dialog.dimension_driven_name": "מידה מונעת: {measured}",
+    "dialog.dimension_driven_name_hint": "שם",
+    "dialog.dimension_driven_name_note": "הקלידו שם, ואז ערכים אחרים יוכלו להשתמש במה שהיא מודדת",
+    "sketch.driven_dimension_name_in_sketch": "מידה מונעת רק מודדת. כדי לתת לה שם, ערכו את הסקיצה שלה ולחצו עליה לחיצה כפולה",
+    "sketch.driven_dimension_named": "המידה המונעת נקראה `{name}`; ערכים אחרים יכולים להשתמש בה"
+  },
+  "ja": {
+    "dialog.dimension_driven_name": "従動寸法: {measured}",
+    "dialog.dimension_driven_name_hint": "名前",
+    "dialog.dimension_driven_name_note": "名前を入力すると、ほかの値がこの測定値を使えます",
+    "sketch.driven_dimension_name_in_sketch": "従動寸法は測定するだけです。名前を付けるには、スケッチを編集して寸法をダブルクリックします",
+    "sketch.driven_dimension_named": "従動寸法に `{name}` という名前を付けました。ほかの値で使えます"
+  },
+  "ko": {
+    "dialog.dimension_driven_name": "종속 치수: {measured}",
+    "dialog.dimension_driven_name_hint": "이름",
+    "dialog.dimension_driven_name_note": "이름을 입력하면 다른 값에서 이 측정값을 사용할 수 있습니다",
+    "sketch.driven_dimension_name_in_sketch": "종속 치수는 측정만 합니다. 이름을 지정하려면 스케치를 편집하고 치수를 두 번 클릭하세요",
+    "sketch.driven_dimension_named": "종속 치수 이름을 `{name}`(으)로 지정했습니다. 다른 값에서 사용할 수 있습니다"
+  },
+  "vi": {
+    "dialog.dimension_driven_name": "Kích thước tham chiếu: {measured}",
+    "dialog.dimension_driven_name_hint": "Tên",
+    "dialog.dimension_driven_name_note": "Nhập tên, sau đó các giá trị khác có thể dùng giá trị nó đo",
+    "sketch.driven_dimension_name_in_sketch": "Kích thước tham chiếu chỉ đo. Để đặt tên, hãy sửa bản phác thảo của nó và nhấp đúp vào nó",
+    "sketch.driven_dimension_named": "Đã đặt tên kích thước tham chiếu là `{name}`; các giá trị khác có thể dùng nó"
+  },
+  "zh": {
+    "dialog.dimension_driven_name": "被驱动尺寸：{measured}",
+    "dialog.dimension_driven_name_hint": "名称",
+    "dialog.dimension_driven_name_note": "输入名称后，其他值即可使用它的测量值",
+    "sketch.driven_dimension_name_in_sketch": "被驱动尺寸只做测量。要为其命名，请编辑其草图并双击该尺寸",
+    "sketch.driven_dimension_named": "已将被驱动尺寸命名为 `{name}`；其他值可以使用它"
+  }
+}

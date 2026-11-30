@@ -9,7 +9,10 @@
 //! in place with parameter completion. A finished sketch's shown dimensions (Show Dimensions,
 //! drawn by `crate::browser::dims_overlay`) take the same double-click from the model view: the
 //! value is edited without editing the sketch. A driven dimension that nothing else fixes any
-//! more opens at its measured value too, and the value makes it driving.
+//! more opens at its measured value too, and the value makes it driving. Any other driven
+//! dimension of the sketch being edited opens the same box for a name (#5582): it shows what the
+//! dimension measures, read-only, and the name becomes a read-only parameter. A click on an
+//! unnamed one while another value is typed asks for its name, then inserts it.
 //! Everything acts through commands: `sketch.dimension_text`, `sketch.delete`,
 //! `sketch.toggle_driven`, `parameters.change`.
 
@@ -98,6 +101,27 @@ struct Edit {
     /// Which opening of the box or window this is, new each time one opens (a refused value
     /// keeps it): where it was dragged belongs to this opening only (#22388).
     opened: u64,
+    /// A driven dimension being named instead of a value being typed (#5582): `param` is its
+    /// constraint id and `expr` the name typed.
+    naming: Option<Naming>,
+}
+
+/// A driven (reference) dimension being named in the value box (#5582). The box shows what it
+/// measures, read-only, and takes a name. Enter makes the name a read-only parameter that other
+/// values can use (`sketch.toggle_driven` with `name`).
+#[derive(Clone, Debug)]
+struct Naming {
+    /// The driven dimension's constraint id.
+    constraint: String,
+    /// The name it had when the box opened ("" when it had none).
+    was: String,
+    /// What it measures, as its label shows it.
+    measured: String,
+    /// Why the name typed last was refused.
+    error: Option<String>,
+    /// The value that was being typed when this unnamed driven dimension was clicked. It opens
+    /// again when the naming ends, with the new name inserted at its caret.
+    resume: Option<Box<Edit>>,
 }
 
 /// A new [`Edit::opened`].
@@ -355,6 +379,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2) -> R
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -400,6 +425,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -646,7 +672,7 @@ pub fn model_double_click(app: &mut SolveApp, pos: Pos2) -> bool {
 /// Open a finished sketch's shown dimension in the inline editor (true: always).
 fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
     let Some(param) = d.param else {
-        app.set_status("A driven dimension measures the sketch; it has no value to edit", false);
+        app.set_status(tr!("sketch.driven_dimension_name_in_sketch"), false);
         return true;
     };
     let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
@@ -671,6 +697,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
     true
@@ -751,8 +778,11 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
         }
         None => match freed(app, &d.id) {
             Some((param, expr)) => (param, expr, Some(d.id.clone())),
+            // It only measures: the box takes a name for it instead (#5582).
             None => {
-                app.set_status("A driven dimension measures the sketch; it has no value to edit", false);
+                if !open_naming(app, &d.id, d.text.center(), None) {
+                    app.set_status(tr!("sketch.driven_dimension_name_in_sketch"), false);
+                }
                 return true;
             }
         },
@@ -778,9 +808,110 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
     true
+}
+
+/// Open the value box on driven dimension `constraint` of the sketch being edited, to name it
+/// (#5582): what it measures shows read-only, and the field holds its name, empty when it has
+/// none. `resume` is the value that was being typed, which opens again when the naming ends.
+/// False when there is no such driven dimension (and nothing opened).
+fn open_naming(app: &SolveApp, constraint: &str, at: Pos2, resume: Option<Box<Edit>>) -> bool {
+    let Some(sketch) = app.session.active_sketch else { return false };
+    let world = crate::open_meshing::shown_world(app);
+    let Some(c) = world.sketch(sketch).and_then(|s| s.sketch.constraints.iter().find(|c| c.id == constraint && c.driven).cloned()) else {
+        return false;
+    };
+    let measured = label(&c.kind, None, false, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals);
+    let was = c.driven_param.clone().unwrap_or_default();
+    EDIT.with(|e| {
+        *e.borrow_mut() = Some(Edit {
+            param: c.id.clone(),
+            expr: was.clone(),
+            at: Some(at),
+            fresh: FRESH,
+            wait: 0,
+            draft: None,
+            live: None,
+            selection: None,
+            owned: false,
+            typed: false,
+            shown: None,
+            pending: None,
+            caret: None,
+            sketch: None,
+            driven: None,
+            params: Default::default(),
+            sheet: None,
+            create_variable: None,
+            opened: next_opened(),
+            naming: Some(Naming { constraint: c.id.clone(), was, measured, error: None, resume }),
+        })
+    });
+    true
+}
+
+/// The name typed in the naming box: `width` and `width =` both name it `width`.
+fn typed_name(typed: &str) -> &str {
+    let name = typed.trim();
+    name.strip_suffix('=').map_or(name, str::trim_end)
+}
+
+/// The naming box answered (`done`: Some(true) names the dimension, Some(false) leaves it as it
+/// was, None keeps the box open). A refused name keeps the box open with the reason. When it
+/// ends, the value that was being typed opens again, given the name when there is one.
+fn settle_naming(app: &mut SolveApp, mut e: Edit, done: Option<bool>) {
+    e.fresh = e.fresh.saturating_sub(1);
+    let Some(mut naming) = e.naming.take() else { return };
+    match done {
+        None => {
+            e.naming = Some(naming);
+            EDIT.with(|x| *x.borrow_mut() = Some(e));
+        }
+        Some(false) => resume_value(app, naming.resume.take(), None),
+        Some(true) => {
+            let name = typed_name(&e.expr).to_string();
+            if name.is_empty() || name == naming.was {
+                let given = (!name.is_empty()).then_some(name);
+                return resume_value(app, naming.resume.take(), given);
+            }
+            let result = app
+                .run("sketch.toggle_driven", json!({"constraint": naming.constraint, "driven": true, "name": name}))
+                .map_err(|err| shown_error("sketch.toggle_driven", &err));
+            match result {
+                Ok(_) => {
+                    app.set_status(tr!("sketch.driven_dimension_named", name = &name), false);
+                    resume_value(app, naming.resume.take(), Some(name));
+                }
+                Err(err) => {
+                    app.set_status(err.clone(), true);
+                    naming.error = Some(err);
+                    e.naming = Some(naming);
+                    EDIT.with(|x| *x.borrow_mut() = Some(Edit { fresh: FRESH, owned: false, ..e }));
+                }
+            }
+        }
+    }
+}
+
+/// Open again the value that was being typed before a driven dimension was named, with `name`
+/// inserted at its caret on the next frame. A new dimension's draft is made again on the design
+/// as naming left it; when the sketch no longer takes it, the value is dropped.
+fn resume_value(app: &SolveApp, edit: Option<Box<Edit>>, name: Option<String>) {
+    let Some(mut edit) = edit.map(|e| *e) else { return };
+    if let Some(draft) = edit.draft.as_ref().filter(|d| !d.valid(app)) {
+        let Ok((param, _, redone)) = draft_of(app, draft.sketch, &draft.entities, draft.at, draft.driven) else { return };
+        edit.param = param;
+        edit.draft = Some(redone);
+    }
+    if let Some(name) = name {
+        // Long past egui's double-click window, so `flush_pending` inserts it straight away.
+        edit.pending = Some(Pending { name, at: f64::NEG_INFINITY, selection: edit.caret.or(edit.selection) });
+    }
+    edit.fresh = FRESH;
+    EDIT.with(|x| *x.borrow_mut() = Some(edit));
 }
 
 /// Open the inline editor on a drawing's dimension or note, as a double-click opens it on a
@@ -808,6 +939,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             sheet: Some(target),
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
 }
@@ -1398,6 +1530,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
 }
@@ -1487,10 +1620,36 @@ pub(super) fn hit_while_editing(pos: Pos2) -> Option<Hit> {
 /// box open with its error, and nothing switches.
 pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double: bool) -> bool {
     let Some(target) = hit_while_editing(pos) else { return false };
+    let naming = EDIT.with(|e| e.borrow().as_ref().is_some_and(|e| e.naming.is_some()));
     let Hit::Other { param, model, id } = target else {
         EDIT.with(|e| e.borrow_mut().as_mut().map(|e| e.fresh = FRESH - 1));
         return true;
     };
+    // A name is typed, not picked: a click on a dimension keeps the naming box as it is.
+    if naming {
+        EDIT.with(|e| e.borrow_mut().as_mut().map(|e| e.fresh = FRESH - 1));
+        return true;
+    }
+    // An unnamed driven dimension has no name to insert yet: the box asks for one first, then
+    // puts it into the value being typed (#5582). A finished sketch's is named in its sketch.
+    if !double && param.is_none() && model.as_ref().is_none_or(|m| m.driven.is_none()) {
+        let Some(constraint) = id.or_else(|| model.map(|m| m.id)) else { return true };
+        let at = text_at(&constraint);
+        let in_sketch = EDIT.with(|e| e.borrow().as_ref().is_some_and(|e| e.sheet.is_none() && e.sketch.is_none()));
+        if !in_sketch {
+            app.set_status(tr!("sketch.driven_dimension_name_in_sketch"), false);
+            EDIT.with(|e| e.borrow_mut().as_mut().map(|e| e.fresh = FRESH - 1));
+            return true;
+        }
+        let Some(mut outer) = EDIT.with(|e| e.borrow_mut().take()) else { return true };
+        outer.selection = outer.caret.or(outer.selection);
+        outer.pending = None;
+        let back = outer.clone();
+        if !at.is_some_and(|at| open_naming(app, &constraint, at, Some(Box::new(outer)))) {
+            EDIT.with(|e| *e.borrow_mut() = Some(back));
+        }
+        return true;
+    }
     if double {
         let Some(mut edit) = EDIT.with(|e| e.borrow_mut().take()) else { return false };
         edit.pending = None;
@@ -1677,7 +1836,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     };
-    if e.sheet.is_none() && window::on(app) {
+    if e.sheet.is_none() && e.naming.is_none() && window::on(app) {
         let (done, escaped) = window::show(app, ctx, &mut e, at);
         return settle(app, e, done, escaped);
     }
@@ -1710,7 +1869,9 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                 crate::ui_kit::scope(ui, |ui| {
                     ui.set_max_width(popup_width);
                     let name_line = |ui: &mut egui::Ui| {
-                        if e.sheet.is_some() {
+                        if let Some(naming) = &e.naming {
+                            crate::ui_kit::text(ui, &tr!("dialog.dimension_driven_name", measured = &naming.measured), crate::ui_kit::Text::Inline)
+                        } else if e.sheet.is_some() {
                             crate::ui_kit::text(ui, &e.param, crate::ui_kit::Text::Inline)
                         } else {
                             crate::ui_kit::text(ui, &tr!("dialog.dimension_name", name = &e.param), crate::ui_kit::Text::Inline)
@@ -1740,7 +1901,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         let focused = ui.memory(|m| m.has_focus(id));
                         e.owned = focused && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
                     }
-                    let r = crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false);
+                    let hint = if e.naming.is_some() { tr!("dialog.dimension_driven_name_hint").to_string() } else { String::new() };
+                    let r = crate::ui_kit::cell_editor(ui, id, &mut e.expr, &hint, false);
                     if held {
                         r.request_focus();
                     }
@@ -1753,7 +1915,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         e.selection = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range());
                     }
                     // A sheet's text is words, not an expression: no parameter names are offered.
-                    let completed = e.sheet.is_none() && crate::params_dialog::complete(ui, &r, &mut e.expr);
+                    let completed = e.sheet.is_none() && e.naming.is_none() && crate::params_dialog::complete(ui, &r, &mut e.expr);
                     if completed {
                         e.selection = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range());
                     }
@@ -1772,10 +1934,21 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         let expr = e.expr.clone();
                         reevaluate(app, draft, &expr);
                     }
-                    if let Some(error) =
-                        e.create_variable.as_ref().map(|offer| &offer.error).or_else(|| e.draft.as_ref().and_then(|d| d.error.as_ref()))
+                    if r.changed()
+                        && let Some(naming) = e.naming.as_mut()
+                    {
+                        naming.error = None;
+                    }
+                    if let Some(error) = e
+                        .create_variable
+                        .as_ref()
+                        .map(|offer| &offer.error)
+                        .or_else(|| e.draft.as_ref().and_then(|d| d.error.as_ref()))
+                        .or_else(|| e.naming.as_ref().and_then(|n| n.error.as_ref()))
                     {
                         crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
+                    } else if e.naming.is_some() {
+                        crate::ui_kit::text(ui, &tr!("dialog.dimension_driven_name_note"), crate::ui_kit::Text::Note("dimension_driven_name"));
                     }
                     let create = create_variable_button(ui, e.create_variable.as_ref());
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1827,6 +2000,10 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
 /// Apply or drop the edit as the box or the window answered (`done`: Some(true) applies, Some(false)
 /// drops it, and `escaped` the Dimension tool's picks with it), or keep it open.
 fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
+    if e.naming.is_some() {
+        // Esc ends the naming only: the value it was opened from stays, picks and all.
+        return settle_naming(app, e, done);
+    }
     e.fresh = e.fresh.saturating_sub(1);
     match done {
         Some(true) => {
@@ -1933,6 +2110,12 @@ pub fn previewed_sketch(app: &SolveApp) -> Option<u64> {
 /// Is the inline editor open (it has the keyboard)?
 pub fn editing() -> bool {
     EDIT.with(|e| e.borrow().is_some())
+}
+
+/// Is the value box open to name a driven dimension (#5582)?
+#[cfg(test)]
+pub(crate) fn naming() -> bool {
+    EDIT.with(|e| e.borrow().as_ref().is_some_and(|e| e.naming.is_some()))
 }
 
 /// The open draft's typed text and the text its preview was solved for (tests).
