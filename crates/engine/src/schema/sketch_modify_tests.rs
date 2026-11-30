@@ -369,7 +369,7 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 0})), ["`factor` must be a positive number"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 1e6})), ["`factor` must be a positive number"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "angle": "90"})), ["`angle` must be a number (degrees)"]);
-    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})), ["`translate` must be a point [x, y]"]);
+    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})), ["`translate` must be a move [x, y]"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "center": 7})), ["`center` must be [x, y] or a point id"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "sketch": false})), ["`sketch` must be an id or a name"]);
     // Mirror: a curve id, an axis, or an origin axis as an object.
