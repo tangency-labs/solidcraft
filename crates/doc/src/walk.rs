@@ -43,6 +43,26 @@ impl Walk for f64 {}
 impl Walk for usize {}
 impl Walk for u32 {}
 impl Walk for crate::newer_file::RawFeature {}
+impl<T: Walk> Walk for Box<T> {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        self.as_ref().walk_exprs(f)
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        self.as_mut().walk_exprs_mut(f)
+    }
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        self.as_ref().walk_refs(f)
+    }
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        self.as_mut().walk_refs_mut(f)
+    }
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        self.as_ref().walk_geometry(f)
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        self.as_mut().walk_geometry_mut(f)
+    }
+}
 impl Walk for ProfileSel {}
 impl Walk for std::collections::BTreeMap<String, String> {}
 impl Walk for crate::frame::Anchor {}
@@ -55,7 +75,7 @@ impl Walk for solidcraft_sketch::Sketch {}
 impl Walk for solidcraft_sketch::PatternAlignment {}
 impl Walk for solidcraft_kernel::StepNode {}
 // An import kept as records holds no expressions, references or names to walk.
-impl Walk for Option<std::sync::Arc<solidcraft_kernel::ImportRecords>> {}
+impl Walk for Option<solidcraft_kernel::SharedRecords> {}
 impl Walk for crate::document::Operation {}
 impl Walk for crate::hardware_catalog::HardwareKind {}
 impl Walk for solidcraft_kernel::Continuity {}
@@ -64,6 +84,8 @@ impl Walk for crate::MorphMapMode {}
 impl Walk for crate::MorphProjection {}
 impl Walk for crate::document::Direction {}
 impl Walk for crate::document::PatternDistance {}
+// A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
+impl Walk for crate::document::SheetPick {}
 impl Walk for crate::document::CellGridMode {}
 impl Walk for solidcore_record::cell_grid::CellShape {}
 impl Walk for solidcore_record::cell_grid::DotGrid {}
@@ -99,7 +121,38 @@ impl Walk for crate::thread_forms::ThreadTip {}
 impl Walk for crate::thread_forms::SteepFlank {}
 impl Walk for crate::MoveSpace {}
 // An Align frame's joint origin: picks in its component's coordinates, found by their names.
-impl Walk for Box<crate::joints::JointOrigin> {}
+/// A joint origin's expressions: those of the plane it is on (an offset plane's distance
+/// can name a parameter), so a rename reaches a Combine's placement references and a joint origin
+/// feature (#23542). Its faces and edges are persistent names, not feature references.
+impl Walk for crate::joints::JointOrigin {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        self.snap.walk_exprs(f)
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        self.snap.walk_exprs_mut(f)
+    }
+}
+
+impl Walk for crate::joints::Snap {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        use crate::joints::Snap;
+        match self {
+            Snap::Plane { plane, .. } => plane.walk_exprs(f),
+            Snap::BetweenFaces { snap: Some(inner), .. } => inner.walk_exprs(f),
+            _ => {}
+        }
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        use crate::joints::Snap;
+        match self {
+            Snap::Plane { plane, .. } => plane.walk_exprs_mut(f),
+            Snap::BetweenFaces { snap: Some(inner), .. } => inner.walk_exprs_mut(f),
+            _ => {}
+        }
+    }
+}
+// A Combine placement's rule (#23542).
+impl Walk for crate::joints::Constraint {}
 
 /// A reference walks itself: a sketch, a feature or a body.
 macro_rules! reference {
