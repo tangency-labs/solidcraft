@@ -4,7 +4,7 @@
 //! a mesh's triangles and one over its edge segments, for picking.
 
 use crate::prelude::*;
-use crate::{Aabb3, Mesh, RaycastStart};
+use crate::{Aabb3, Mesh};
 use serde::{Deserialize, Serialize};
 use solidcore_record::Vec3;
 
@@ -608,13 +608,9 @@ impl MeshIndex {
         self.first_triangle(mesh, o, dir)
     }
 
-    /// [`Mesh::pick_ray`] through the index with an explicit start rule. The ordinary rule keeps
-    /// the current kernel-service path; a clipping-boundary ray includes a hit at its origin.
-    pub fn raycast_with_start(&self, mesh: &Mesh, o: Vec3, dir: Vec3, start: RaycastStart) -> Option<(f64, usize)> {
-        if matches!(start, RaycastStart::SkipSelfHit) {
-            return self.first_triangle(mesh, o, dir);
-        }
-        let ray = mesh.pick_ray(o, dir, start)?;
+    /// [`Mesh::pick_ray_including_origin`] through the index, for rays starting on a clip boundary.
+    pub fn raycast_including_origin(&self, mesh: &Mesh, o: Vec3, dir: Vec3) -> Option<(f64, usize)> {
+        let ray = mesh.pick_ray_including_origin(o, dir)?;
         if mesh.triangle_count() != self.triangle_count {
             return ray.nearest();
         }

@@ -83,14 +83,14 @@ impl HeldCell {
 }
 
 /// A held body's triangles as the mesh a viewport draws: positions and edges as points, the
-/// seams it names (every other edge drawn), no edge a tangent join or a protected crease.
+/// seams, tangent joins and kept creases it names (none, where it names none).
 /// Checked as a mesh from outside is: every index in range, one face per triangle, one normal
 /// per position, the faces of every edge, finite points, and every face number below `faces`
 /// when the kernel gives its face count; an error naming what does not hold.
 pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) -> crate::Result<solidcraft_geom::Mesh> {
     let bad = |what: &str| Err(crate::KernelError::Invalid(format!("a held body's mesh: {what}")));
     // Checked and copied as the kernel gave it: no geometry is worked out here.
-    let solidcraft_kernel_api::HeldMesh { positions, normals, triangles: corners, tri_face, edges, edge_faces, seams } = m;
+    let solidcraft_kernel_api::HeldMesh { positions, normals, triangles: corners, tri_face, edges, edge_faces, seams, smooth, sharp } = m;
     let n = positions.len();
     if normals.len() != n {
         return bad("not one normal per position");
@@ -98,7 +98,8 @@ pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) 
     if tri_face.len() != corners.len() {
         return bad("not one face per triangle");
     }
-    if edge_faces.len() != edges.len() || (!seams.is_empty() && seams.len() != edges.len()) {
+    let per_edge = |flags: &[bool]| flags.is_empty() || flags.len() == edges.len();
+    if edge_faces.len() != edges.len() || !per_edge(&seams) || !per_edge(&smooth) || !per_edge(&sharp) {
         return bad("not one entry per edge");
     }
     if corners.iter().flatten().any(|&i| i as usize >= n) {
@@ -115,8 +116,10 @@ pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) 
     }
     let point = |p: [f64; 3]| solidcore_record::Vec3::new(p[0], p[1], p[2]);
     let count = edges.len();
-    let mut seams = seams;
-    seams.resize(count, false);
+    let flags = |mut f: Vec<bool>| {
+        f.resize(count, false);
+        f
+    };
     Ok(solidcraft_geom::Mesh {
         positions: positions.into_iter().map(point).collect(),
         normals: normals.into_iter().map(point).collect(),
@@ -124,9 +127,9 @@ pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) 
         tri_face,
         edges: edges.into_iter().map(|e| e.into_iter().map(point).collect()).collect(),
         display_only_edges: false,
-        seams,
-        smooth_edges: vec![false; count],
-        sharp_edges: vec![false; count],
+        seams: flags(seams),
+        smooth_edges: flags(smooth),
+        sharp_edges: flags(sharp),
         edge_faces,
     })
 }

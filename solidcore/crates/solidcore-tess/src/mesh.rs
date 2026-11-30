@@ -60,7 +60,7 @@ pub struct Mesh {
 
 /// Where a mesh ray starts accepting intersections.
 #[derive(Clone, Copy)]
-pub enum RaycastStart {
+enum RaycastStart {
     /// Ignore the ray's origin and the usual self-intersection margin just ahead of it.
     SkipSelfHit,
     /// Include the origin itself, for a ray starting on a kept clipping boundary.
@@ -102,9 +102,19 @@ impl MeshRay<'_> {
 }
 
 impl Mesh {
-    /// Prepare a ray to pick this mesh, with an explicit rule for hits at its origin.
+    /// Prepare a picking ray that skips self-hits near its origin.
     #[must_use]
-    pub fn pick_ray(
+    pub fn pick_ray(&self, origin: Vec3, direction: Vec3) -> Option<MeshRay<'_>> {
+        self.pick_ray_with_start(origin, direction, RaycastStart::SkipSelfHit)
+    }
+
+    /// Prepare a picking ray that includes hits at its origin on a clipping boundary.
+    #[must_use]
+    pub fn pick_ray_including_origin(&self, origin: Vec3, direction: Vec3) -> Option<MeshRay<'_>> {
+        self.pick_ray_with_start(origin, direction, RaycastStart::IncludeOrigin)
+    }
+
+    fn pick_ray_with_start(
         &self,
         origin: Vec3,
         direction: Vec3,
@@ -235,6 +245,26 @@ impl Mesh {
             *self.positions.get(t[1] as usize)?,
             *self.positions.get(t[2] as usize)?,
         ])
+    }
+
+    /// The triangles as the indexed mesh exchange formats carry: positions and triangles, no
+    /// normals, edges or face ids.
+    #[must_use]
+    pub fn faceted(&self) -> solidcore::faceted_exchange::mesh::Mesh {
+        solidcore::faceted_exchange::mesh::Mesh::new(
+            self.positions.iter().map(|p| [p.x, p.y, p.z]).collect(),
+            self.triangles.clone(),
+        )
+    }
+
+    /// How many B-rep faces have triangles: fewer than the body's faces when one could not
+    /// be meshed.
+    #[must_use]
+    pub fn faces_with_triangles(&self) -> usize {
+        self.tri_face
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
     }
 }
 
