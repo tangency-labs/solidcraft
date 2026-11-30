@@ -481,7 +481,7 @@ fn a_staircase_of_short_steps_says_the_step_it_adds_up_to() {
     let parent = NamedView::Top.basis();
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 0.5, 0.2)).unwrap();
     let tol = body.record().tolerance;
-    assert!(9e-6 <= tol && 27e-6 > tol && 18e-6 <= tol);
+    assert!((18e-6..27e-6).contains(&tol), "9e-6 and 18e-6 close, 27e-6 stays: {tol:e}");
     let block = crate::ModelBody::new("Block".into(), body, 1);
     let a = 0.1;
     let stairs = line(
