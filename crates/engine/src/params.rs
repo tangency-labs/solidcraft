@@ -288,7 +288,7 @@ fn plain_number(cmd: &str, p: &Value, k: &str, optional: bool) -> Result<Option<
 
 /// `s` is the text of a number of 1e9 or more in size (`1e10`, `1e400`). `NaN` and `inf` have no
 /// digits: they stay texts like any other.
-fn text_out_of_range(s: &str) -> bool {
+pub(crate) fn text_out_of_range(s: &str) -> bool {
     s.bytes().any(|b| b.is_ascii_digit()) && s.parse::<f64>().is_ok_and(|x| !x.is_nan() && x.abs() >= MAX_MAGNITUDE)
 }
 
