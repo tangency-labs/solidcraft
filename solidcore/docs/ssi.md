@@ -321,7 +321,11 @@ closed form against the other surface's kind first (§5). Each special case retu
 flag saying whether the general intersector is still needed; when it is, `do_intersection`
 (`intersect/surface_intersector/p5.rs`) runs on an `AdvSurfaceIntersector` and resets the output
 first. Any other pair, and every B-spline, procedural blend, offset or curve-bounded surface, goes
-straight to the general intersector.
+straight to the general intersector. A sphere takes a cylinder as it takes a cone, and a sphere,
+cone, cylinder or surface of revolution first runs the torus's cases against a torus second, with
+the UV curves swapped, so these pairs take the same closed form in either order. A surface of
+revolution or an extrusion first still sends a cylinder to the general intersector, though the
+cylinder first takes the closed form.
 
 `ssi` orders its own paths the same way (`ssi/src/intersect.rs`, `intersect_bodies`): closed forms for
 a plane against a sphere or a degree-2 form (`quadric`), then the field path where one side has an
@@ -421,7 +425,7 @@ point. The fork's fixes, all always on:
 
 | fix (record, issue) | what it adds | file |
 |---|---|---|
-| singular-point splits (WR-77, #393) | samples \|n1 × n2\| along each crossing curve, refines each sharp minimum by golden section, and splits the curve where the sine is below 1e-6 and rises above 1e-3 on both sides, more than ten approximation tolerances from its ends | `surface_intersector/singular_splits.rs` |
+| singular-point splits (WR-77, #393) | samples \|n1 × n2\| along each crossing curve, refines each sharp minimum by golden section, and splits the curve where the sine is below 1e-6 and rises above 1e-3 on both sides, more than ten approximation tolerances from its ends. Not the fork's: the split is at the singular point itself, the contact (the surfaces meeting with parallel normals) the tangent tracer solves from the minimum, and both pieces are moved onto it by the move's blend along each piece (each control point by its Greville abscissa's share, times its weight on a rational curve with positive weights), which moves no point further than the move; a minimum with no contact within the tracer's node reach is not split. The minimum is only where the traced approximation passes closest to the point: two branches crossing there, each split at its own minimum, ended apart by more than the tolerance and met at no vertex | `surface_intersector/singular_splits.rs` |
 | tangent curve tracer (WR-75, #395) | traces tangent curves the marcher cannot follow: Levenberg-Marquardt on S1 − S2 = 0 with n1 ∥ n2, directions probed on a small circle in the tangent plane; traces crossing branches through tangent contact nodes and reports the nodes. Not in a self intersection whose two domains overlap or touch, where every point solves these equations at equal parameters | `surface_intersector/tangent_curves.rs`, `tangent_tracer.rs` |
 | tangential contact points (WR-74, #394) | Newton on a 4 × 4 system (the gap along S2's tangents, S1's tangents against n2) from the leaf pairs the interior search skips, plus the poles; a root is a touch point when the gap is below 1e-7 of the tolerance and the normals agree to 1e-4 rad | `adv_surface_intersector/tangent_contacts.rs` |
 | tangent curves traced once (WR-76, #392) | one start point per cluster of tangent boundary start points, so an open tangent curve is traced once | `surface_intersector/p5.rs` |
@@ -509,11 +513,12 @@ These are the pairs solved in closed form; every other pair is traced.
 | plane/cone | parabola or hyperbola section, or parallel off-axis | the general intersector | same |
 | plane/sphere | \|d\| < R | a circle; a touch point at \|d\| = R | `surface/sphere.rs`, `Sphere::intersect_with_plane` |
 | sphere/sphere | not concentric | a circle, or a touch point | `Sphere::intersect_with_sphere` |
-| sphere/cone | centre on the cone's axis | circles of the cone | `Sphere::intersect_with_cone` |
+| sphere/cone or cylinder | centre on the axis | circles of the cone or cylinder | `Sphere::intersect_with_cone` |
 | cylinder/cylinder | parallel axes | lines from the circle/circle section | `Cone::intersect_with_cone` |
 | cylinder/cylinder | equal radii, axes meeting | two ellipses | same |
 | plane/surface of revolution | plane through the axis; square to it | the generator rotated in; circles | `surface/surf_of_revolution/p1.rs` |
 | revolution/revolution | same axis, planar generators | circles at the generators' intersections | `surf_of_revolution/p3.rs` |
+| torus/sphere, cone, cylinder or revolution | same axis, planar generators | circles at the generators' intersections, in either order | `surface/surface/p2.rs`, `torus_special_cases_into` |
 | plane/extrusion, extrusion/extrusion or cylinder | extrusion parallel to the plane or to the other | lines along the extrusion | `surface/surf_of_extrusion/p2.rs` |
 | plane/torus | square to the axis; through it | circles; meridian circles | `surface/torus.rs` (plane side: `surface/plane/p2.rs`, WR-721) |
 

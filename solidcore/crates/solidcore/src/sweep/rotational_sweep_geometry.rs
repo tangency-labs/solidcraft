@@ -67,6 +67,11 @@
 //!   [`cover_axis_chords`] covers that chord. A plain revolve leaves the scale
 //!   unset: on-axis tests use `eps` and side curves use `start_curve_tol`.
 //!   The walls are not moved. Not upstream.
+//! - **A plane covering its trims' control points.** The plane a line square to the axis
+//!   sweeps is upstream's square of half side 1.1 times the far vertex's radius, grown to 1.1
+//!   times the largest coordinate along its sides of its surface of revolution's control
+//!   points where one lies outside it, so that the plane's drop of each trim arc stays its
+//!   exact control point projection (tangency-labs/solidcore#3382). Not upstream.
 //! - **Recursion.** None.
 
 use crate::curve::curve::p8::CurveIntersectOptions;
@@ -81,6 +86,7 @@ use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{size_estimate_to_zone_tol_3d, zone_tol3d, TOL_GAP_GAIN};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -241,7 +247,7 @@ pub(crate) fn omitted_corner_band(feature_scale: f64) -> f64 {
 /// twice that chord times [`TOL_GAP_GAIN`].
 #[must_use]
 pub(crate) fn chord_cover_tolerance(k: &Kernel, dist: f64, angle: f64) -> f64 {
-    let chord = dist * 2.0 * (angle * 0.5).sin().abs();
+    let chord = dist * 2.0 * det::sin(angle * 0.5).abs();
     zone_tol3d(k, 2.0 * chord * TOL_GAP_GAIN)
 }
 
@@ -463,6 +469,29 @@ fn check_edge_on_axis(
         ));
     }
     Ok(true)
+}
+
+/// The farthest coordinate of `surface`'s control points about `center` along `x` and along
+/// `y`, each in lengths of that vector (not upstream, tangency-labs/solidcore#3382): for the
+/// surface swept by a line square to the axis, with `x` from the axis to its far vertex, the
+/// far vertex is at 1, and the middle control points of the later arc pieces reach up to
+/// 1 / cos 45.5 degrees, about 1.43. A non-finite coordinate adds nothing (`f64::max` drops
+/// NaN), which keeps upstream's square.
+///
+/// # Errors
+///
+/// Those of [`BSplineSurface::control_point_net`].
+fn control_reach(surface: &BSplineSurface, center: Point3, x: Vec3, y: Vec3) -> Result<f64> {
+    let (xx, yy) = (x.dot(x), y.dot(y));
+    Ok(surface
+        .control_point_net()?
+        .points
+        .iter()
+        .map(|&p| {
+            let d = p - center;
+            (d.dot(x) / xx).abs().max((d.dot(y) / yy).abs())
+        })
+        .fold(0.0, f64::max))
 }
 
 /// `sm_CreateRotSrf`: the B-spline surface of revolution of `curve` (which must be of
@@ -1030,8 +1059,19 @@ impl RotationalSweepGeometry {
 
             let mut y_vect = z_dir.cross(x_vect);
 
-            x_vect = 1.1 * x_vect;
-            y_vect = 1.1 * y_vect;
+            // Not upstream (tangency-labs/solidcore#3382): the plane's drop of a trim arc is
+            // its control points projected, exact only while none is clamped to the plane's
+            // domain. An arc of up to 91 degrees has its middle control point at its radius over
+            // the cosine of half its angle, outside the square of half side 1.1 times the far
+            // vertex's radius at 120 degrees (two arcs of 60): the drop was then fitted at the
+            // edge's tolerance, and the face's area off by up to 1e-6 relative. Where a control
+            // point of the surface the plane is trimmed by lies outside that square, the half
+            // side is 1.1 times the farthest one's coordinate along the sides; otherwise it is
+            // upstream's.
+            let reach = control_reach(&surf_to_trim, rot_center, x_vect, y_vect)?;
+            let swell = if reach > 1.1 { 1.1 * reach } else { 1.1 };
+            x_vect = swell * x_vect;
+            y_vect = swell * y_vect;
 
             // The 4 corners of the plane (swollen a bit to avoid numerics)
             let plane_uv00 = rot_center - x_vect - y_vect;
@@ -1443,7 +1483,6 @@ fn remove_first(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::det;
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::topology::{
         Edge, Edgeuse, EdgeuseId, EdgeuseOwner, Region, Shell, Vertex, Vertexuse, VertexuseOwner,

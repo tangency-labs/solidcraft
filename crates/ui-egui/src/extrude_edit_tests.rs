@@ -96,6 +96,42 @@ fn start_is_a_main_row_under_profiles_with_its_pick_and_offset_under_it() {
     assert!(crate::scenario::rect_of("dialog:row:Taper Angle").is_none(), "Advanced stays folded");
 }
 
+/// The Offset field keeps the keyboard while a value is typed into it key by key, with the
+/// preview rebuilding between the keys (#24287): its keys never reach the shortcuts.
+#[test]
+fn typing_an_extrude_offset_key_by_key_keeps_the_field_focused() {
+    // The profile starts on the 10 mm block, so the automatic operation changes (Join while the
+    // offset keeps it in the block, New past it) as the value is typed.
+    let mut h = make(json!({}));
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.frames(8);
+    h.step(&json!({"click":{"handle":"dialog:Start"}})).unwrap();
+    h.step(&json!({"widget":"Offset"})).unwrap();
+    h.frames_after_preview(4);
+    h.step(&json!({"click":{"handle":"dialog:Offset"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    h.frames_after_preview(4);
+    assert!(
+        h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|i| i.label == "Target Bodies")),
+        "the profile starts in the block: Join or Cut"
+    );
+    let mut typed = String::new();
+    for c in "12.5 mm".chars() {
+        typed.push(c);
+        h.step(&json!({"text": c.to_string()})).unwrap();
+        h.frames_after_preview(4);
+        let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { start, .. }, .. }) = h.app.dialog.as_ref() else {
+            panic!("the Extrude dialog closed after {typed:?}");
+        };
+        assert_eq!(start, &typed, "every key goes into the Offset field");
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the Offset field keeps the keyboard after {typed:?}");
+    }
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().all(|i| i.label != "Target Bodies")), "past the block the operation is New");
+}
+
 #[test]
 fn undoing_the_edited_feature_closes_its_editor_and_preserves_redo() {
     let mut h = make(json!({}));
@@ -785,6 +821,13 @@ fn value_box_hint(h: &Harness) -> String {
 /// A 20 x 20 x 40 box that runs 10 mm above the sketch plane and 30 mm below it, cut by a
 /// circle with `params`, its dialog open on the cut.
 fn open_cut(params: Value) -> Harness {
+    let mut h = build_cut(params);
+    open(&mut h);
+    h
+}
+
+/// [`open_cut`] with the dialog closed.
+fn build_cut(params: Value) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":20,"width":20,"height":40,"corner":[0,0,-30],"body_name":"Main"})).unwrap();
@@ -795,7 +838,6 @@ fn open_cut(params: Value) -> Harness {
     cut.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
     h.app.run("solid.extrude", cut).unwrap();
     h.frames(4);
-    open(&mut h);
     h
 }
 
@@ -908,6 +950,32 @@ fn with_extent_all_the_second_arrow_points_where_the_second_side_goes() {
     // 30 mm of box below the sketch and 3 mm above it: the second side is above.
     let depth = (16000.0 - volume(&h, "Main")) / (std::f64::consts::PI * 4.0);
     assert!((depth - 33.0).abs() < 0.05, "{depth}");
+}
+
+/// How deep the cut of [`build_cut`] goes: 30 mm below the sketch, 10 mm above it.
+fn cut_depth(h: &Harness) -> f64 {
+    (16000.0 - volume(h, "Main")) / (std::f64::consts::PI * 4.0)
+}
+
+/// A Through All of a design saved before #13207 (`through_all_by_direction`) takes its side from
+/// Direction, whatever the sign of the saved Distance (#13198), and the arrow in the window
+/// points to the side of the cut that was built, through an unchanged OK as well.
+#[test]
+fn an_older_through_all_arrow_points_where_the_cut_goes() {
+    for (direction, distance, side, depth) in
+        [("negative", "-44 mm", -1.0, 30.0), ("positive", "-44 mm", 1.0, 10.0), ("negative", "44 mm", -1.0, 30.0), ("positive", "44 mm", 1.0, 10.0)]
+    {
+        let case = format!("{direction}, {distance}");
+        let mut h = build_cut(json!({"through_all":true,"direction":direction,"distance":distance}));
+        h.app.run("timeline.edit", json!({"feature":"Depth","set":{"extent":{"through_all_by_direction":true}}})).unwrap();
+        assert!((cut_depth(&h) - depth).abs() < 0.05, "{case}: the cut is {} deep", cut_depth(&h));
+        open(&mut h);
+        assert_eq!(arrow_side(&mut h, "arrow"), side, "{case}: the arrow");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.session.log);
+        assert!(extent(&h).through_all_by_direction, "{case}: the edit keeps the old side");
+        assert!((cut_depth(&h) - depth).abs() < 0.05, "{case}: after OK the cut is {} deep", cut_depth(&h));
+    }
 }
 
 /// With value stepping on, the box that names the extent is an empty box: Up and Down have no
@@ -1161,6 +1229,9 @@ fn the_extrude_arrow_passes_faces_beside_the_profile_and_in_a_free_drag() {
     let mut h = cut_into_block();
     // The other block's underside at -7.777 is not under the square.
     assert_eq!(hold_arrow_at(&mut h, json!({"world":[5,5,-7.75]})), None);
+    // Its box, seen along the arrow, misses the square: its faces are never looked at.
+    let faced = crate::extrude_face_snap::bodies_faced();
+    assert!(faced.iter().any(|b| b == "Block") && !faced.iter().any(|b| b == "Beside"), "{faced:?}");
     assert!((dialog_distance(&h) - 7.777).abs() > 1e-6, "{}", dialog_distance(&h));
     let_go(&mut h);
     hold_free_drag_key(&mut h);
@@ -1977,7 +2048,7 @@ fn floating_extrude_second_field_types_into_its_own_distance() {
 fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     use crate::dialogs::{Kind, apply_commands};
     let shows = |h: &Harness| {
-        let label = solidcraft_ui_text::tr("ui.body_name");
+        let label = tr!("ui.body_name");
         h.output
             .accesskit_update
             .as_ref()

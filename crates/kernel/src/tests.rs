@@ -1231,6 +1231,87 @@ fn chamfer_top_loop_mitres() {
     assert_eq!(m.merged.faces, 10);
 }
 
+/// #655: chamfers of the square-to-circle loft (`loft_and_sweep`, tests/oracle/17-loft) stay
+/// accepted. The action-matrix baseline records every `edge.chamfer` of that body as passing.
+/// Each edge is chamfered alone at the matrix distance
+/// `round3((min(own length, lengths of the edges that share an endpoint) * 0.1).max(0.01))`
+/// (`apps/solidcraft-cli/tests/action_matrix.rs`), the length being the display polyline.
+///
+/// The square's side is 40, and the creases that meet it are longer (`√(2500 − 400√2)`, from a
+/// corner `(±20, ±20, 0)` to the circle point in that direction `(±10/√2, ±10/√2, 40)`), so a
+/// bottom edge's distance is 4. Each top edge is a quarter of the radius-10 circle. The display
+/// mesh bisects that quarter until a chord sags at most the body's size / 1000 (the box diagonal
+/// `40√3`) and turns at most 20°: eight chords, `160 sin(π/32)`. A tenth of that rounds to 1.568,
+/// and a crease meets that arc, so it takes 1.568 too. The side faces are ruled, so the chamfer
+/// has no closed volume: one valid lump, strictly less than the loft, is the whole check.
+#[test]
+fn chamfer_square_to_circle_loft() {
+    let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+    let body = loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+    let loft_volume = measure(&body).unwrap().volume;
+    assert!(rel(loft_volume, 35080.725116) < 1e-6, "{loft_volume}");
+
+    // Same `round3` as the action matrix.
+    let round3 = |x: f64| {
+        let r = (x * 1000.0).round() / 1000.0;
+        if r == 0.0 { 0.0 } else { r }
+    };
+    let side = 40.0;
+    let quarter = 10.0 * std::f64::consts::FRAC_PI_2;
+    let inset = 20.0 - 5.0 * std::f64::consts::SQRT_2;
+    let crease_len = (2.0 * inset * inset + side * side).sqrt();
+    // Eight equal chords of the quarter: bisection stops at 11.25°, where the sag
+    // `10 (1 − cos(π/32))` is under `40√3 / 1000` and the turn is under 20°.
+    let chords = 8.0 * 20.0 * (std::f64::consts::PI / 32.0).sin();
+    assert!(crease_len > side && side > quarter && quarter > chords, "crease {crease_len}, arc {quarter}, chords {chords}");
+    let bottom_d = round3((side * 0.1).max(0.01));
+    let top_d = round3((chords * 0.1).max(0.01));
+    assert!((bottom_d - 4.0).abs() < 1e-12 && (top_d - 1.568).abs() < 1e-12, "{bottom_d} {top_d}");
+
+    let on_circle = 5.0 * std::f64::consts::SQRT_2;
+    let crease_mid = |x: f64, y: f64| Vec3::new((x + x.signum() * on_circle) * 0.5, (y + y.signum() * on_circle) * 0.5, 20.0);
+    // Bottoms, then the quarter-circle edges, then the creases (the matrix chamfers each alone).
+    let edges = [
+        (Vec3::new(0.0, -20.0, 0.0), bottom_d),
+        (Vec3::new(20.0, 0.0, 0.0), bottom_d),
+        (Vec3::new(0.0, 20.0, 0.0), bottom_d),
+        (Vec3::new(-20.0, 0.0, 0.0), bottom_d),
+        (Vec3::new(10.0, 0.0, 40.0), top_d),
+        (Vec3::new(0.0, 10.0, 40.0), top_d),
+        (Vec3::new(-10.0, 0.0, 40.0), top_d),
+        (Vec3::new(0.0, -10.0, 40.0), top_d),
+        (crease_mid(-20.0, 20.0), top_d),
+        (crease_mid(20.0, 20.0), top_d),
+        (crease_mid(20.0, -20.0), top_d),
+        (crease_mid(-20.0, -20.0), top_d),
+    ];
+    for (point, distance) in edges {
+        let made = chamfer(&body, &[point], distance).unwrap_or_else(|e| panic!("{point:?} at {distance}: {e}"));
+        assert!(made.validity().is_empty(), "{point:?} at {distance}: {:?}", made.validity());
+        assert_eq!(made.lumps().unwrap_or_else(|e| panic!("{point:?}: {e}")).len(), 1, "{point:?}");
+        let volume = measure(&made).unwrap().volume;
+        assert!(volume < loft_volume, "{point:?} at {distance}: {volume} is not below {loft_volume}");
+    }
+}
+
+/// #655: the four creases of that loft, chamfered together at the same 1.568 mm, stay
+/// accepted. Each ends on-vertex at a different point of the circle, so each trace
+/// still starts at its tip. Two edges that meet at one point are the tangent bore
+/// seam (`fillets/14283-chamfer-tangent-bore-edges`), which starts at the regular end.
+#[test]
+fn chamfer_square_to_circle_loft_creases_together() {
+    let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+    let body = loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+    let on_circle = 5.0 * std::f64::consts::SQRT_2;
+    let crease_mid = |x: f64, y: f64| Vec3::new((x + x.signum() * on_circle) * 0.5, (y + y.signum() * on_circle) * 0.5, 20.0);
+    let edges = [crease_mid(-20.0, 20.0), crease_mid(20.0, 20.0), crease_mid(20.0, -20.0), crease_mid(-20.0, -20.0)];
+    let made = chamfer(&body, &edges, 1.568).unwrap_or_else(|e| panic!("{e}"));
+    assert!(made.validity().is_empty(), "{:?}", made.validity());
+    assert_eq!(made.lumps().unwrap_or_else(|e| panic!("{e}")).len(), 1);
+    let volume = measure(&made).unwrap().volume;
+    assert!(volume < measure(&body).unwrap().volume, "{volume}");
+}
+
 #[test]
 fn chamfer_sloped_basin_rim() {
     let slab = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 30.0)).unwrap();
@@ -2279,6 +2360,66 @@ fn fillet_partial_mixed_arc_and_line_perimeter_run() {
             assert!((p.x - 20.0).hypot(p.y - 20.0) <= 10.0 + tol, "outside the source semicircle: {p:?}");
         }
     }
+}
+
+/// Issue #23570: a ring sector with a screwed groove, cut by the screw sweep of a disc lying
+/// square to the axis at the groove's top or bottom wall. The swept disc's wall touches the
+/// groove's corner helices exactly; the two walls' nets disagree there by more than the boolean's
+/// resolution, the intersection loop stays open, and main returned the sector unchanged
+/// (volume 20π) as success. The right cut is 479π/24 (kernel cases
+/// `booleans/23570-sector-groove-cut-by-screwed-disc-*`); until it is built (a filed follow-up)
+/// the cut is refused by name, never returned unchanged.
+#[test]
+fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged() {
+    let (lead, a0, turns) = (0.5, (-140f64).to_radians(), 280.0 / 360.0);
+    let lift = lead * a0 / (2.0 * PI);
+    let turned = |v: Vec3| Vec3::new(a0.cos() * v.x - a0.sin() * v.y, a0.sin() * v.x + a0.cos() * v.y, v.z);
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let sector = revolve(&xz, &[rect(8.0, 12.0, -1.0, 1.0)], Vec2::ZERO, Vec2::new(0.0, 1.0), PI / 3.0).unwrap().pop().unwrap();
+    let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x: turned(Vec3::X), y: Vec3::Z };
+    let groove = sweep_helix(&section, &rect(9.0, 11.0, -0.5, 0.5), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+    let cut1 = boolean(&sector, &groove, BoolOp::Cut).unwrap().unwrap();
+    // the screw walls are nets within the sweep's tolerance, 5e-5 (|pitch| 1e-4), of their exact
+    // surfaces: about 62.8 mm^2 of them in the sector (helicoids 2 x 20 x pi/3, walls (9 + 11) x 1
+    // x pi/3) move the volume by at most 3.1e-3 mm^3, 5e-5 of 20 pi
+    assert!(rel(measure(&cut1).unwrap().volume, 20.0 * PI) < 5e-5);
+    for wall in [0.5, -0.5] {
+        let at = Plane { origin: Vec3::new(0.0, 0.0, wall + lift), x: turned(Vec3::X), y: turned(Vec3::Y) };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
+        let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        match boolean(&cut1, &ramp, BoolOp::Cut) {
+            Err(e) => assert!(e.to_string().contains("the intersection loop is left open across the cut"), "wall {wall}: {e}"),
+            Ok(r) => {
+                let v = r.map(|b| measure(&b).unwrap().volume);
+                // a built cut: the same 5e-5 nets over about 85 mm^2 of walls, 6.8e-5 relative
+                assert!(v.is_some_and(|v| rel(v, 479.0 * PI / 24.0) < 1e-4), "wall {wall}: {v:?}");
+            }
+        }
+    }
+}
+
+/// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
+/// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
+/// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
+/// solidcore's test `a_section_with_an_edge_on_the_axis_builds_its_coil`): here the coil also
+/// takes its names and passes the check a feature's body passes.
+#[test]
+fn a_coil_with_an_edge_on_the_axis_builds() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, -1.0), Vec2::new(4.0, -1.0), Vec2::new(4.0, 1.0), Vec2::new(0.0, 1.0)]), holes: Vec::new() };
+    let coil = sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0).unwrap();
+    crate::validation::check_kept(&coil).unwrap();
+    let m = measure(&coil).unwrap();
+    assert_eq!(m.shells, 1);
+    // the walls are within 8e-4 (|pitch| 1e-4) of their screw surfaces, under 600 mm^2 of them
+    // (the helicoids 2 x 3 x 2 pi x 9.9, the cylinder 3 x 2 pi x 4 x 2): within 0.48 mm^3, 1.6e-3
+    // of 96 pi
+    assert!(rel(m.volume, 96.0 * PI) < 1.6e-3, "{}", m.volume);
 }
 
 #[test]

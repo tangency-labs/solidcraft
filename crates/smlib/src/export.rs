@@ -1597,24 +1597,31 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
             .collect()
     };
     let edge_new = placed_edges(&edge_new)?;
-    // SMLib's edges split where solids touch: every piece, with the faces it bounds.
+    // SMLib's edges split where solids touch: every piece, with the faces it bounds. How many
+    // pieces each edge became, counted once rather than by a search of every edge for each.
+    let mut copies: HashMap<usize, usize> = HashMap::new();
+    for &s in &edge_source {
+        *copies.entry(s).or_default() += 1;
+    }
     let mut pieces = Vec::new();
     for (e, &canonical) in edge_new.iter().enumerate() {
         if canonical == usize::MAX {
             continue;
         }
         let edge = edge_source.get(e).copied().ok_or_else(|| invalid("edge"))?;
-        if edge_source.iter().filter(|s| **s == edge).count() > 1 {
+        if copies.get(&edge).is_some_and(|n| *n > 1) {
             let record = brep.edges.get(canonical).ok_or_else(|| invalid("edge"))?;
             let faces: std::collections::BTreeSet<usize> = record.uses.iter().map(|u| u.face as usize).collect();
             pieces.push(Piece { edge, canonical, faces: faces.into_iter().collect() });
         }
     }
     pieces.sort_by_key(|p| (p.edge, p.canonical));
+    // Each split edge's first piece, as the sorted list has it (later ones collected first).
+    let first: HashMap<usize, usize> = pieces.iter().rev().map(|p| (p.edge, p.canonical)).collect();
     let mut edges_out = Vec::with_capacity(n_edges);
     for e in 0..n_edges {
-        let canonical_edge = match pieces.iter().find(|p| p.edge == e) {
-            Some(p) => p.canonical,
+        let canonical_edge = match first.get(&e) {
+            Some(&canonical) => canonical,
             None => match edge_new.get(e).copied() {
                 Some(idx) => idx,
                 None => return Err(invalid("edge")),

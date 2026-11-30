@@ -41,6 +41,7 @@ mod dome;
 mod draft_corners;
 pub mod drawing_centre_mark;
 mod emboss;
+mod eval_geometry;
 pub mod exact;
 mod face_flux;
 #[cfg(test)]
@@ -52,9 +53,11 @@ mod fill;
 mod fillet_setback_tests;
 pub mod finger_joint;
 mod form_cell;
+pub use solidcore_ops::form_curves;
 mod freeform;
 pub mod fuzz;
 mod heal;
+mod held;
 mod helix;
 pub mod history;
 pub mod hlr;
@@ -104,16 +107,20 @@ mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
 mod native;
-pub mod network;
 mod numbered;
 mod offset;
 mod offset_backend;
+mod offset_curve;
+#[cfg(test)]
+mod offset_curve_tests;
 mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
 #[cfg(test)]
 mod split_cone_tests;
+#[cfg(test)]
+mod split_curves3d_tests;
 pub use memory::{available_memory_bytes, with_available_memory_for_test};
 pub use par::KERNEL_STACK;
 pub use par::for_each_on_threads;
@@ -159,9 +166,11 @@ mod splitface;
 mod step;
 mod step_in;
 mod step_out;
+mod stitch_split;
 mod surface_extend;
 mod surface_kind;
 mod surface_offset;
+mod surface_replace;
 mod surface_ruled;
 #[cfg(test)]
 mod surface_second_derivative_tests;
@@ -172,7 +181,9 @@ mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
+pub mod tab_slot;
 mod tangent_edge;
+mod text;
 #[cfg(test)]
 mod thin_face_tests;
 #[cfg(test)]
@@ -248,6 +259,8 @@ pub use body::PlanStats;
 pub use body::PointClass;
 pub use body::RayPick;
 pub use body::Refusal;
+pub use body::SeamExtreme;
+pub use body::SeamExtremes;
 pub use body::ShapeLimit;
 pub use body::SketchPlane;
 pub use body::SurfaceKind;
@@ -263,6 +276,9 @@ pub use boundary_network::BoundaryCurve;
 pub use boundary_network::CurveSource;
 pub use boundary_network::MAX_CHAIN_CURVES;
 pub use boundary_network::MAX_EDGE_PICKS;
+pub use boundary_network::MAX_NETWORK_CURVES;
+pub use boundary_network::MAX_TANGENT_STRENGTH;
+pub use boundary_network::MIN_TANGENT_STRENGTH;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_surface;
 pub use bridge::Frame;
@@ -336,6 +352,16 @@ pub use emboss::emboss_cylinder_at;
 pub use emboss::emboss_project_face;
 pub use emboss::has_cylinder_emboss_wall;
 pub use emboss::infer_cylinder_emboss;
+pub use eval_geometry::BoundaryEdge;
+pub use eval_geometry::CurveGeometry;
+pub use eval_geometry::FaceGeometry;
+pub use eval_geometry::edge_geometry;
+pub use eval_geometry::edge_wire_plane;
+pub use eval_geometry::face_boundaries;
+pub use eval_geometry::face_geometry;
+pub use eval_geometry::face_parameter_span;
+pub use eval_geometry::has_rectangular_trim;
+pub use eval_geometry::trimmed_guides;
 pub use failure::ErrorCode;
 pub use fair::FairCurve;
 pub use fair::FairNet;
@@ -354,9 +380,13 @@ pub use fair::fair_surface;
 pub use fill::PATCH_ANGLE_TOL_DEG;
 pub use fill::PatchReport;
 pub use fill::PatchSpec;
+pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
+pub use held::RecordReadSite;
+pub use held::RecordReads;
+pub use held::record_reads;
 pub use helix::MAX_HELIX_TURNS;
 pub use helix::require_unfolded_screw_section;
 pub use helix::sweep_helix_mesh;
@@ -399,6 +429,9 @@ pub use native::encode_native_body;
 pub use native::native_preview_mesh;
 pub use native::smlib_body;
 pub use offset::with_same_surface;
+pub use offset_curve::FaceOffset;
+pub use offset_curve::OffsetFrom;
+pub use offset_curve::offset_on_face;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::half_space;
@@ -427,10 +460,11 @@ pub use polyhedron::convex_polyhedron;
 pub use polyhedron::offset_solid;
 pub use polyhedron::offset_tool;
 pub use prism::PLANAR_FIT_TOL;
+pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
-pub use prism::planar_regions_boolean;
-pub use prism::{ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history};
+pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
 pub use prism_measure::PrismSection;
@@ -463,6 +497,7 @@ pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
 pub use route::check_bend_clearance;
+pub use route::cope_gap_moves;
 pub use route::curves;
 pub use route::cylinder;
 pub use route::default_cell_grid;
@@ -493,6 +528,7 @@ pub use route::member_along;
 pub use route::member_axes;
 pub use route::member_axis;
 pub use route::member_extent;
+pub use route::member_run_on;
 pub use route::mesh;
 pub use route::offset_faces;
 pub use route::orient_stock;
@@ -544,12 +580,16 @@ pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::dome::DomeRefusal;
 pub use solidcore_ops::dome::DomeShape;
+pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::directions_aligned;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
 pub use solidcore_ops::measure::{Straight, StraightBy};
+pub use solidcore_tess::DisplayGuide;
+pub use solidcore_tess::DisplayGuidePoint;
+pub use solidcore_tess::GuidedMesh;
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;
@@ -576,15 +616,17 @@ pub use route::trim_keep;
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::profiled;
-pub use splitface::SplitTool;
 pub use splitface::face_split_extended;
 pub use splitface::face_split_if_on_face;
 pub use splitface::has_cap_at;
 pub use splitface::split_at_facing_side;
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
+pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
 pub use step_in::HealedBody;
+pub use step_in::ImportCheckProgress;
+pub use step_in::ImportCheckStage;
 pub use step_in::ImportChecks;
 pub use step_in::ImportHeals;
 pub use step_in::ImportIssue;
@@ -608,9 +650,13 @@ pub use step_in::p21::memory_to_spare as step_memory_to_spare;
 pub use step_in::p21::set_max_bytes as set_step_max_bytes;
 pub use step_in::p21::with_memory_to_spare as step_with_memory_to_spare;
 pub use step_in::records::ImportRecords;
+pub use step_in::records::NativeRecordBody;
 pub use step_in::records::RecordBody;
 pub use step_in::records::RecordMesh;
+pub use step_in::records::RecordsDigest;
+pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
 pub use step_in::records::records_import_shared_with_workers;
@@ -629,23 +675,29 @@ pub use step_out::StepHeader;
 pub use step_out::step_export_bodies;
 pub use step_out::step_export_bodies_with_face_ids;
 pub use step_out::step_export_products;
+pub use stitch_split::stitch_split;
 pub use surface_extend::ExtendLimit;
 pub use surface_extend::ExtendMode;
 pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
 pub use surface_kind::AxialPiece;
+pub use surface_kind::CommonAxis;
 pub use surface_kind::EdgeCircle;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::axial_face_section;
+pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
 pub use surface_kind::face_edge_indices;
 pub use surface_kind::face_surface;
+pub use surface_kind::revolved_face_section;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
+pub use surface_kind::turns_about;
 pub use surface_offset::offset_surface;
+pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
@@ -675,6 +727,7 @@ pub use surfaces::loft_sheet_with_rails;
 pub use surfaces::loft_sheet_with_rails_legacy_sides;
 pub use surfaces::morph_surface;
 pub use surfaces::patch_edges;
+pub use surfaces::patch_edges_on_face;
 pub use surfaces::patch_region;
 pub use surfaces::remove_faces;
 pub use surfaces::reverse_faces;
@@ -686,7 +739,9 @@ pub use surfaces::sweep_sheet_point_path_with;
 pub use surfaces::sweep_sheet_points;
 pub use surfaces::sweep_sheet_points_with;
 pub use surfaces::sweep_sheet_with;
+pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
+pub use surfaces::{check_round_picks, rounded_parts};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
@@ -710,6 +765,11 @@ pub use topo::material_in_ring;
 pub use topo::merged_topology;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
+pub use tspline::fitted_nurbs_region_sheet;
+pub use tspline::fitted_nurbs_sheet;
+pub use tspline::nurbs_region_sheet;
+pub use tspline::nurbs_region_sheet_with_planar_support;
+pub use tspline::nurbs_sheet;
 pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
 pub use validation::FailedTest;
@@ -755,6 +815,17 @@ pub enum KernelError {
     /// A dome the face or the height cannot take.
     #[error("the operation failed: {0}")]
     Dome(#[from] DomeRefusal),
+    /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
+    /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
+    /// largest wall that works where the kernel names one. The same words as an invalid input.
+    #[error("invalid input: {}", fold_words(.op, .largest))]
+    WallFolds { op: String, largest: Option<f64> },
+}
+
+/// The words of [`KernelError::WallFolds`] after "invalid input: ".
+pub(crate) fn fold_words(op: &str, largest: &Option<f64>) -> String {
+    let largest = largest.map(|w| format!("; the largest wall that works is {} mm", blend::trimmed_mm(w))).unwrap_or_default();
+    format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}")
 }
 
 pub type Result<T> = std::result::Result<T, KernelError>;
@@ -958,3 +1029,21 @@ mod trimmed_face_mesh_tests;
 // A second kernel compiled in beside solidcore, for measurement (`backend-occt`): choosing it.
 #[cfg(feature = "backend-occt")]
 pub use route::foreign;
+
+/// Shared compile-time input: `tests/step-regressions/block_edge_off_its_face.step`.
+pub const STEP_BLOCK_EDGE_OFF_ITS_FACE: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-regressions/block_edge_off_its_face.step"));
+/// Path for file-based readers of `tests/step-regressions/block_edge_off_its_face.step`.
+pub const STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_edge_off_its_face.step");
+/// Shared compile-time input: `tests/step-conformance/cylinder_seam.step`.
+pub const STEP_CYLINDER_SEAM: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/cylinder_seam.step"));
+/// Path for file-based readers of `tests/step-conformance/cylinder_seam.step`.
+pub const STEP_CYLINDER_SEAM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+/// Shared compile-time input: `tests/step-conformance/plate_100_holes.step`.
+pub const STEP_PLATE_100_HOLES: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/plate_100_holes.step"));
+/// Path for file-based readers of `tests/step-conformance/plate_100_holes.step`.
+pub const STEP_PLATE_100_HOLES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/plate_100_holes.step");
+/// Shared compile-time input: `tests/step-conformance/washer.step`.
+pub const STEP_WASHER: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/washer.step"));
+/// Path for file-based readers of `tests/step-conformance/washer.step`.
+pub const STEP_WASHER_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step");
