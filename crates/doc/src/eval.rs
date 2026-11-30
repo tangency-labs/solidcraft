@@ -11211,65 +11211,90 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
 /// the hole's own bodies (`scope`, see [`hole_drill_scope`]) pass through the spot, only they
 /// count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
-fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Vec3 {
+fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Result<Vec3> {
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let tol = size * 1e-5;
     // The face's own outward normal, not a display facet. A revolved face's mesh is a coarse
     // polygon inside the true surface, so a point on that surface is within `tol` of a facet
     // only near a mesh vertex.
     let raw = if scope.is_empty() {
-        hole_faces_outward(st, p, tol, scope)
+        hole_faces_outward(st, p, tol, scope)?
     } else {
-        match hole_faces_outward(st, p, tol, scope) {
+        match hole_faces_outward(st, p, tol, scope)? {
             Some(own) => Some(own),
-            None => hole_faces_outward(st, p, tol, &[]),
+            None => hole_faces_outward(st, p, tol, &[])?,
         }
     };
     let normals: Vec<Vec3> = raw.into_iter().flatten().filter_map(|n| n.normalized()).collect();
     if normals.is_empty() || normals.iter().any(|n| n.dot(dir) < -1e-9) {
-        return dir;
+        return Ok(dir);
     }
-    match normals.into_iter().max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir))) {
+    Ok(match normals.into_iter().max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir))) {
         Some(n) if n.dot(dir) > 1e-9 => (dir - n * (2.0 * n.dot(dir))).normalized().unwrap_or(dir),
         _ => dir,
-    }
+    })
 }
 
 /// Exact outward normals of the faces within `tol` of `p` on the bodies in `scope` (every
 /// non-mesh body when `scope` is empty). `None` when no such face is that close. A body whose
-/// exact box misses `p` is skipped, as is a body or face the kernel refuses.
-fn hole_faces_outward(st: &ModelState, p: Vec3, tol: f64, scope: &[String]) -> Option<Vec<Vec3>> {
+/// exact box misses `p` is skipped. A body the kernel can't answer for at `p` fails the hole,
+/// naming the body: skipping it would drill the saved direction past a face it never looked at.
+fn hole_faces_outward(st: &ModelState, p: Vec3, tol: f64, scope: &[String]) -> Result<Option<Vec<Vec3>>> {
     let mut on_face = false;
     let mut normals = Vec::new();
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
-        let Ok(bb) = b.body.exact_bounds() else { continue };
-        if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(p) {
-            continue;
-        }
-        let Ok(faces) = b.body.faces_within(p, tol) else { continue };
-        for (face, _) in faces {
+        let found = hole_body_normals(b.body.exact_bounds(), || b.body.faces_within(p, tol), |face| hole_face_normal(&b.body, face, p, tol), p, tol)
+            .map_err(|e| DocError::Invalid(format!("the hole can't tell which way the faces of {} face at its point: {e}", b.name)))?;
+        if let Some(found) = found {
             on_face = true;
-            let Some(n) = hole_face_normal(&b.body, face, p, tol) else { continue };
+            normals.extend(found);
+        }
+    }
+    Ok(on_face.then_some(normals))
+}
+
+/// One body's outward normals at the faces within `tol` of `p`: `None` when its exact box
+/// rules `p` out or no face is that close. A box the kernel can't measure only loses that
+/// shortcut, so the faces are still asked for; a refusal to name the faces, or the normal of
+/// one of them, is the error.
+fn hole_body_normals(
+    bounds: kernel::Result<solidcraft_geom::Aabb3>,
+    faces: impl FnOnce() -> kernel::Result<Vec<(usize, f64)>>,
+    mut normal: impl FnMut(usize) -> kernel::Result<Option<Vec3>>,
+    p: Vec3,
+    tol: f64,
+) -> kernel::Result<Option<Vec<Vec3>>> {
+    if let Ok(bb) = bounds
+        && !bb.is_empty()
+        && bb.min.is_finite()
+        && bb.max.is_finite()
+        && !bb.inflated(tol).contains(p)
+    {
+        return Ok(None);
+    }
+    let faces = faces()?;
+    if faces.is_empty() {
+        return Ok(None);
+    }
+    let mut normals = Vec::new();
+    for (face, _) in faces {
+        if let Some(n) = normal(face)? {
             normals.push(n);
         }
     }
-    on_face.then_some(normals)
+    Ok(Some(normals))
 }
 
 /// The outward normal of `face` at `p`, or at the nearest point of the face when `p` is within
-/// `tol` of it but outside the band [`Body::face_normal_at`] samples. `None` when the kernel
-/// has no normal there.
-fn hole_face_normal(body: &Body, face: usize, p: Vec3, tol: f64) -> Option<Vec3> {
-    match body.face_normal_at(face, p) {
-        Ok(Some(n)) => Some(n),
-        Ok(None) => {
-            let Ok(Some(foot)) = body.point_lies_on_face(face, p, tol) else { return None };
-            match body.face_normal_at(face, foot) {
-                Ok(Some(n)) => Some(n),
-                _ => None,
-            }
-        }
-        Err(_) => None,
+/// `tol` of it but outside the band [`Body::face_normal_at`] samples. `Ok(None)` when the face
+/// has no normal there (an apex); `Err` when the kernel refuses.
+fn hole_face_normal(body: &Body, face: usize, p: Vec3, tol: f64) -> kernel::Result<Option<Vec3>> {
+    match body.face_normal_at(face, p)? {
+        Some(n) => Ok(Some(n)),
+        None => match body.point_lies_on_face(face, p, tol)? {
+            Some(foot) => body.face_normal_at(face, foot),
+            None => Ok(None),
+        },
     }
 }
 
@@ -12791,7 +12816,7 @@ pub(crate) fn hole_spots<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st:
             let dir = self::direction(vals, direction, "direction")?;
             let at = hole_start(st, f, single_hole_position(vals, st, position, at, points)?, dir);
             let at = with_references(vals, st, f, at, dir, true)?;
-            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f));
+            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f))?;
             return Ok((vec![HoleSpot { at: hole_start(st, f, at, dir), point: None }], dir));
         }
     };
@@ -12872,7 +12897,7 @@ fn hole_spots_raw<'a>(vals: &BTreeMap<String, Value>, st: &ModelState, f: &'a Fe
             // body or the bottom of a blind bore (#23221). Resolve the reference frame from `p`
             // and the reference edges directly.
             let p = if hole_references(f).is_empty() { p } else { with_references(vals, st, f, p, dir, false)? };
-            Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))))
+            Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))?))
         }
     }
 }

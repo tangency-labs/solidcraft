@@ -10625,3 +10625,32 @@ fn combined_mirror_thread_dedup_preserves_distinct_markings() {
     super::dedup_threads(&mut state);
     assert_eq!(state.threads.len(), 8);
 }
+
+/// A hole's direction never skips a body silently. A body whose exact box the kernel can't
+/// measure is still asked for its faces at the hole's point, and a body that can't name its
+/// faces there, or the normal of one of them, fails the hole instead of being left out (a body
+/// left out keeps the saved direction, which may drill away from its face into the air).
+#[test]
+fn a_hole_direction_never_skips_a_body_the_kernel_cant_answer_for() {
+    let p = Vec3::new(1.0, 2.0, 3.0);
+    let tol = 1e-5;
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let refused = || kernel::KernelError::Failed("refused".into());
+    // No exact box: the faces are still asked for, and the face found gives its normal.
+    let got = super::hole_body_normals(Err(refused()), || Ok(vec![(4, 0.0)]), |f| Ok((f == 4).then_some(up)), p, tol).unwrap();
+    assert_eq!(got, Some(vec![up]), "a body without an exact box is still asked for its faces");
+    // A box that rules the point out skips the body without asking.
+    let far = solidcraft_geom::Aabb3 { min: Vec3::new(10.0, 10.0, 10.0), max: Vec3::new(11.0, 11.0, 11.0) };
+    let got = super::hole_body_normals(Ok(far), || Err(refused()), |_| Err(refused()), p, tol).unwrap();
+    assert_eq!(got, None, "a box away from the point needs no face query");
+    // A box that holds the point, and the kernel refuses the faces: an error, not a skip.
+    let near = solidcraft_geom::Aabb3 { min: Vec3::ZERO, max: Vec3::new(5.0, 5.0, 5.0) };
+    assert!(super::hole_body_normals(Ok(near), || Err(refused()), |_| Ok(Some(up)), p, tol).is_err(), "refused faces fail the hole");
+    assert!(super::hole_body_normals(Err(refused()), || Err(refused()), |_| Ok(Some(up)), p, tol).is_err(), "no box and refused faces fail the hole");
+    // A face found whose normal the kernel refuses: an error too.
+    assert!(super::hole_body_normals(Ok(near), || Ok(vec![(0, 0.0)]), |_| Err(refused()), p, tol).is_err(), "a refused normal fails the hole");
+    // No face that close: the body has nothing to say, and that is not an error.
+    assert_eq!(super::hole_body_normals(Ok(near), || Ok(Vec::new()), |_| Err(refused()), p, tol).unwrap(), None);
+    // A face with no normal at the point (an apex) is on the face but adds no normal.
+    assert_eq!(super::hole_body_normals(Ok(near), || Ok(vec![(2, 0.0)]), |_| Ok(None), p, tol).unwrap(), Some(Vec::new()));
+}
