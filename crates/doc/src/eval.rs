@@ -20143,15 +20143,20 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
     near.len() > 1 && normals.iter().any(|fnrm| fnrm.dot(n).abs() < 1e-6) && !normals.iter().any(|fnrm| fnrm.cross(n).len() < 1e-6)
 }
 
-/// How near an edge a To pick lies for it to be on it: the body's own tolerance `t`
-/// ([`crate::name_lookup::on_tolerance`]), once. Designs saved before exact picks (marked
-/// `Extent::pick_clamped` and, with an extended To, `Extent::to_snapped_face`) never ask. A pick that does is
-/// either where it was made ([`crate::name_lookup::FaceHit::exact_pick`] keeps one within `t` of its face),
-/// and one made at a point of an edge's exact curve is off that curve only by the rounding of the kernel's
-/// closest-point solve, far under `t`; or its face moved, and `exact_pick` put it on the face more than `t`
-/// from each of the face's edges. A reach of `t` takes the first for the edge and never the second; a wider
-/// one would read a pick that `exact_pick` has just moved off an edge as on it. No share of the body's size
-/// counts: the pick tolerance (5% of it) is wider than `t` on any body more than 20 `t` across.
+/// How near an edge a To pick must lie to count as on it: the body's own tolerance `t`
+/// ([`crate::name_lookup::on_tolerance`]). Designs saved before exact picks (marked
+/// `Extent::pick_clamped` and, with an extended To, `Extent::to_snapped_face`) never ask.
+///
+/// A pick that asks is in one of two states:
+/// - It is still where it was made ([`crate::name_lookup::FaceHit::exact_pick`] keeps it within `t`
+///   of its face). A pick made on an edge's exact curve is then off that curve only by the rounding
+///   of the kernel's closest-point solve, far under `t`.
+/// - Its face moved, and `exact_pick` put it on the face more than `t` from every edge of that face.
+///
+/// A reach of `t` counts the first as on the edge and never the second. A wider reach would read a
+/// pick that `exact_pick` has just moved off an edge as still on it. The reach does not scale with
+/// the body's size: the pick tolerance (5% of the size) is wider than `t` on any body more than 20 `t`
+/// across.
 fn pick_reach(st: &ModelState, face: (usize, usize)) -> f64 {
     st.bodies.get(face.0).map_or(0.0, crate::name_lookup::on_tolerance)
 }
