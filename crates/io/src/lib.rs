@@ -513,10 +513,10 @@ pub struct StepFeature {
 }
 
 /// Bytes the encoding detector sees at most: the lines with 8-bit bytes in the strings that are
-/// not UTF-8, which in a STEP or IGES file are names and descriptions.
+/// not UTF-8, which in a STEP file are names and descriptions.
 const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
 
-/// STEP or IGES bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
+/// STEP bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
 /// legacy encoding instead of Part 21 escapes (GBK from Chinese vendors, Shift_JIS from Japanese
 /// ones), so a name reads `圆角` rather than U+FFFD noise (#2344). The syntax itself is ASCII in
 /// every such encoding. The file is decoded string by string ([`step_pieces`]), and the legacy
@@ -568,12 +568,48 @@ fn step_text(bytes: &[u8]) -> String {
     text
 }
 
+/// Guess from the same data columns the IGES parser joins. A code point may be split by a
+/// card's sequence number and newline. Decoding the physical file would count those as text.
+fn iges_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    if std::str::from_utf8(bytes).is_ok() {
+        return encoding_rs::UTF_8;
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    let mut sample = 0;
+    for line in bytes.split(|b| *b == b'\n') {
+        let data = match line.get(72) {
+            Some(b'G' | b'D') => &line[..72],
+            Some(b'P') => &line[..64],
+            Some(b'T') => break,
+            _ => continue,
+        };
+        detector.feed(data, false);
+        if !data.is_ascii() {
+            sample += data.len();
+        }
+        if sample >= ENCODING_SAMPLE_BYTES {
+            let guess = detector.guess(None, true);
+            if guess != encoding_rs::UTF_8 {
+                return guess;
+            }
+            // Keep validating UTF-8 in case a later name needs the legacy decoder.
+            sample = 0;
+        }
+    }
+    detector.feed(&[], true);
+    detector.guess(None, true)
+}
+
+fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
+    let encoding = iges_encoding(bytes);
+    move |value| encoding.decode_without_bom_handling(value).0.into_owned()
+}
+
 /// `bytes` cut so that each quoted string (with its quotes) and each `/* */` comment is a piece
 /// of its own; the pieces put together are `bytes`. A `''` inside a string is a quote, and an
 /// unclosed string or comment runs to the end. No byte of a GBK, GB18030, Big5, Shift_JIS, EUC or
 /// UTF-8 character outside ASCII is `'`, `/` or `*`, so the cuts fall between characters. This
-/// only cuts the bytes for decoding; the STEP reader parses the text. IGES strings are not quoted
-/// (`12HJane O'Brien`), so an IGES file gets coarser pieces, down to one for the whole file.
+/// only cuts the bytes for decoding; the STEP reader parses the text.
 fn step_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = bytes;
     std::iter::from_fn(move || {
@@ -654,9 +690,10 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
     // are restated as STEP (the feature keeps that STEP text).
     let (text, iges_warnings) = if is_native_cad_path(file) {
         native_cad_to_step(bytes, file).map_err(IoError::Invalid)?
+    } else if is_iges_path(file) {
+        solidcraft_kernel::iges_to_step_bytes(bytes, &iges_decoder(bytes)).map_err(IoError::Invalid)?
     } else {
-        let text = step_text(bytes);
-        if is_iges_path(file) { solidcraft_kernel::iges_to_step(&text).map_err(IoError::Invalid)? } else { (text, Vec::new()) }
+        (step_text(bytes), Vec::new())
     };
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
