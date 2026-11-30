@@ -222,7 +222,7 @@ pub struct TabSlotJoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSlotLeftOut {
     /// The reason id of design 11.3 (`too_short`, `spacing_too_small`, `at_edge`, `over_hole`,
-    /// `uneven_far_side`, `no_far_side`, `tab_too_short`).
+    /// `uneven_far_side`, `no_far_side`, `bit_too_wide`, `reliefs_meet`, `tab_too_short`).
     pub reason: String,
     /// Why, in the user's words ("the tab at 12.0 mm: its slot would open the slot plate's edge").
     pub text: String,
@@ -252,6 +252,8 @@ fn slot_skip_text(skip: &kernel_ts::SlotSkip) -> String {
         S::OverHole { web } => format!("its slot comes {web:.2} mm from a hole of the slot plate"),
         S::UnevenFarSide => "the slot plate steps under its slot".into(),
         S::NoFarSide => "no flat far face of the slot plate lies under its slot".into(),
+        S::BitTooWide => "the router bit is wider than its slot".into(),
+        S::ReliefsMeet => "its slot's corner reliefs would meet; a smaller bit or a T-bone on the other side leaves room".into(),
     }
 }
 
@@ -802,6 +804,8 @@ mod tests {
         let text = stretch_skip_text((20.0, 140.0), &short);
         assert!(text.contains("from 20.0 to 140.0 mm") && text.contains("too short") && text.contains("1 tab would fit"), "{text}");
         assert!(slot_skip_text(&kernel_ts::SlotSkip::OverHole { web: 0.25 }).contains("0.25 mm from a hole"));
+        assert!(slot_skip_text(&kernel_ts::SlotSkip::BitTooWide).contains("wider than its slot"));
+        assert!(slot_skip_text(&kernel_ts::SlotSkip::ReliefsMeet).contains("smaller bit"));
         assert!(tab_skip_text(&kernel_ts::TabSkip::TooShort { length: -1.0 }).contains("too short"));
     }
 

@@ -530,12 +530,15 @@ pub struct SlotRelief {
 /// `(u_k − c, w_A − c_t)`'s arc. The corners are lifted to `(x, y, 0)` about `+z`, so a T-bone's
 /// tie break between equal walls turns the same way round at every corner.
 ///
+/// `Ok(Err(_))` skips the slot (relief design 4.1): [`SlotSkip::BitTooWide`] when the bit's
+/// diameter is more than the slot's shorter side, [`SlotSkip::ReliefsMeet`] when two corners'
+/// chords meet on a wall (no straight stretch of it left between them).
+///
 /// # Errors
 ///
 /// Those of [`slot_outline_split`] and [`dogbone::Options::checked`];
 /// [`SolidError::InvalidInput`] for a [`dogbone::Style::Minimal`] relief (its circle does not
-/// pass through the corner), a corner the options do not relieve, or reliefs whose chords meet on
-/// a wall (no straight stretch of it left between them).
+/// pass through the corner) or a corner the options do not relieve.
 pub fn relieved_slot_outline(
     start: f64,
     width: f64,
@@ -543,7 +546,7 @@ pub fn relieved_slot_outline(
     clearance: f64,
     thickness_clearance: f64,
     relief: &SlotRelief,
-) -> Result<Region2> {
+) -> Result<std::result::Result<Region2, SlotSkip>> {
     let options = relief.options.checked()?;
     if matches!(options.style, dogbone::Style::Minimal { .. }) {
         return Err(invalid("a slot relief is a dogbone or a T-bone"));
@@ -552,6 +555,14 @@ pub fn relieved_slot_outline(
     let corners: Vec<Point2> = rect.outer.segs.iter().map(Seg2::start).collect();
     let n = corners.len();
     let r = options.radius;
+    let shortest = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&p, &q)| wall(p, q).1)
+        .fold(f64::INFINITY, f64::min);
+    if 2.0 * r > shortest {
+        return Ok(Err(SlotSkip::BitTooWide));
+    }
     let axis = Vec3::new(0.0, 0.0, 1.0);
     let mut arcs = Vec::new();
     // Corner i: walls out to corner i + 1 (`a`) and back to corner i − 1 (`b`).
@@ -594,7 +605,7 @@ pub fn relieved_slot_outline(
         arcs.iter().zip(arcs.iter().cycle().skip(1))
     {
         if la - far_a - next_far_b <= LENGTH_SLACK * la {
-            return Err(invalid("two slot reliefs meet on a wall"));
+            return Ok(Err(SlotSkip::ReliefsMeet));
         }
         segs.push(*arc);
         segs.push(Seg2::Line {
@@ -602,10 +613,10 @@ pub fn relieved_slot_outline(
             b: next.start(),
         });
     }
-    Ok(Region2 {
+    Ok(Ok(Region2 {
         outer: Loop2 { segs },
         holes: Vec::new(),
-    })
+    }))
 }
 
 /// The unit direction from `p` to `q` lifted to `(x, y, 0)`, and the distance.
@@ -632,11 +643,18 @@ pub enum SlotSkip {
     UnevenFarSide,
     /// `no_far_side`: no far face of S lies under the slot (design 5.6).
     NoFarSide,
+    /// `bit_too_wide`: the router bit is wider than the slot's shorter side, so it cannot cut
+    /// the slot (relief design 4.1).
+    BitTooWide,
+    /// `reliefs_meet`: two corners' reliefs meet on a wall of the slot; a smaller bit or a
+    /// T-bone on the other side leaves room (relief design 4.1).
+    ReliefsMeet,
 }
 
 impl SlotSkip {
     /// The skip's reason id of design v2 11.3 (tab level): `at_edge`, `over_hole`,
-    /// `uneven_far_side` or `no_far_side`.
+    /// `uneven_far_side`, `no_far_side`, or relief design 4.1's `bit_too_wide` or
+    /// `reliefs_meet`.
     #[must_use]
     pub const fn reason_id(&self) -> &'static str {
         match self {
@@ -644,6 +662,8 @@ impl SlotSkip {
             Self::OverHole { .. } => "over_hole",
             Self::UnevenFarSide => "uneven_far_side",
             Self::NoFarSide => "no_far_side",
+            Self::BitTooWide => "bit_too_wide",
+            Self::ReliefsMeet => "reliefs_meet",
         }
     }
 }

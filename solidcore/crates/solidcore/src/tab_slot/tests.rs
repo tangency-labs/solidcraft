@@ -533,7 +533,7 @@ fn relief(style: dogbone::Style, radius: f64) -> SlotRelief {
     }
 }
 
-fn relieved(style: dogbone::Style, radius: f64) -> Result<Region2> {
+fn relieved(style: dogbone::Style, radius: f64) -> Result<std::result::Result<Region2, SlotSkip>> {
     relieved_slot_outline(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &relief(style, radius))
 }
 
@@ -570,7 +570,7 @@ fn shape_and_area(region: &Region2) -> f64 {
 
 #[test]
 fn a_dogbone_relieved_slot_is_the_rectangle_and_four_half_circles() {
-    let area = shape_and_area(&relieved(dogbone::Style::Normal, 1.5).unwrap());
+    let area = shape_and_area(&relieved(dogbone::Style::Normal, 1.5).unwrap().unwrap());
     // 63.24 + 4 r² (π/2 − 1) = 63.24 + 9 (π/2 − 1) (relief design 8 rounds a corner to 1.28434
     // and the area to 68.3774; r² (π/2 − 1) is 1.28429, the area 68.37717).
     let want = 63.24 + 9.0 * (std::f64::consts::FRAC_PI_2 - 1.0);
@@ -580,7 +580,7 @@ fn a_dogbone_relieved_slot_is_the_rectangle_and_four_half_circles() {
 
 #[test]
 fn a_dogbone_arc_runs_between_its_chord_ends_on_both_walls() {
-    let region = relieved(dogbone::Style::Normal, 1.5).unwrap();
+    let region = relieved(dogbone::Style::Normal, 1.5).unwrap().unwrap();
     let Seg2::Arc { center, .. } = region.outer.segs[0] else {
         panic!("{:?}", region.outer.segs[0]);
     };
@@ -603,7 +603,7 @@ fn a_t_bone_relieved_slot_bites_the_chosen_walls() {
     // 63.24 + 4 π r² / 2 = 63.24 + 4.5 π, whichever wall each bite goes into (3 + 3 < 6.2).
     let want = 63.24 + 4.5 * std::f64::consts::PI;
     for (style, centre) in [(TBONE_LONGER, (1.4, -0.1)), (TBONE_SHORTER, (-0.1, 1.4))] {
-        let region = relieved(style, 1.5).unwrap();
+        let region = relieved(style, 1.5).unwrap().unwrap();
         let area = shape_and_area(&region);
         assert!((area - want).abs() < 1e-9, "{style:?}: {area} vs {want}");
         assert!((area - 77.3772).abs() < 5e-5, "{area}");
@@ -625,12 +625,44 @@ fn a_t_bone_relieved_slot_bites_the_chosen_walls() {
 }
 
 #[test]
-fn a_minimal_relief_or_reliefs_that_meet_are_refused() {
+fn a_minimal_relief_or_a_bit_of_no_size_is_refused() {
     assert!(relieved(dogbone::Style::Minimal { gap: 0.1 }, 1.5).is_err());
-    // Normal d = 4.4: chords 2 √2 · 2.2 = 6.22 on the 6.2 walls.
-    assert!(relieved(dogbone::Style::Normal, 2.2).is_err());
-    // T-bone shorter d = 3.2: 4 · 1.6 = 6.4 on the 6.2 walls; longer leaves 10.2 − 6.4.
-    assert!(relieved(TBONE_SHORTER, 1.6).is_err());
-    assert!(relieved(TBONE_LONGER, 1.6).is_ok());
     assert!(relieved(dogbone::Style::Normal, 0.0).is_err());
+}
+
+#[test]
+fn a_bit_wider_than_the_slot_skips_it_as_bit_too_wide() {
+    // d = 6.3 > 6.2, the slot's shorter side, whatever the style.
+    for style in [dogbone::Style::Normal, TBONE_LONGER, TBONE_SHORTER] {
+        assert_eq!(
+            relieved(style, 3.15).unwrap(),
+            Err(SlotSkip::BitTooWide),
+            "{style:?}"
+        );
+    }
+    // d = 6 fits across: T-bone longer bites only the 10.2 walls, where 6 + 6 > 10.2 meets,
+    // so it is reliefs_meet, not bit_too_wide.
+    assert_eq!(
+        relieved(TBONE_LONGER, 3.0).unwrap(),
+        Err(SlotSkip::ReliefsMeet)
+    );
+    assert_eq!(SlotSkip::BitTooWide.reason_id(), "bit_too_wide");
+}
+
+#[test]
+fn reliefs_whose_chords_meet_on_a_wall_skip_the_slot_as_reliefs_meet() {
+    // Normal d = 4.4: chords 2 √2 · 2.2 = 6.22 on the 6.2 walls.
+    assert_eq!(
+        relieved(dogbone::Style::Normal, 2.2).unwrap(),
+        Err(SlotSkip::ReliefsMeet)
+    );
+    // T-bone shorter d = 3.2: 4 · 1.6 = 6.4 on the 6.2 walls; longer leaves 10.2 − 6.4.
+    assert_eq!(
+        relieved(TBONE_SHORTER, 1.6).unwrap(),
+        Err(SlotSkip::ReliefsMeet)
+    );
+    assert!(relieved(TBONE_LONGER, 1.6).unwrap().is_ok());
+    // Just below: Normal d = 4.3 leaves 6.2 − 2 √2 · 2.15 = 0.119 of each short wall.
+    assert!(relieved(dogbone::Style::Normal, 2.15).unwrap().is_ok());
+    assert_eq!(SlotSkip::ReliefsMeet.reason_id(), "reliefs_meet");
 }
