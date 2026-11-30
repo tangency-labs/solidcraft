@@ -707,7 +707,6 @@ mod tests {
         assert!(bad_plate_key(&[pick(None, "A")], &[]).unwrap().contains("no key"));
     }
 
-
     /// Fixture F (design 16): Bottom (0,0,0)-(160,100,6), Wall (20,30,6)-(140,36,66) on its top;
     /// E1 laser (count 3, W 20, e 10, c 0.1) through the eval: Wall 45 360 and Bottom 93 745.68 mm³.
     #[test]
