@@ -1918,9 +1918,13 @@ impl Dialog {
     }
 
     /// Make the first single input still empty (after the filled ones) active. Coil's Axis is
-    /// optional and stays unvisited, so another profile click replaces the profile.
+    /// optional and stays unvisited, so another profile click replaces the profile. A Hole's or
+    /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
+    /// moves the place again.
     fn advance(&mut self) {
-        let optional = |index: usize| index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
+        let optional = |index: usize| {
+            (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. })) || crate::hole_refs::hidden_input(self, index)
+        };
         if let Some(i) = self.inputs.iter().enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
             self.active = i;
         } else {

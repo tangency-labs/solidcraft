@@ -517,12 +517,16 @@ fn a_round_edge_puts_the_hole_on_its_centre() {
     assert!(picked_edge(&h, "Reference 1").is_some());
     assert_eq!(offsets(&h)[0], "3.00 mm");
     assert!(place(&h).dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
-    // The hole moved on its face: the offsets are measured again.
-    if let Some(Sel::Face { point, .. }) = h.app.dialog.as_mut().and_then(|d| d.inputs.first_mut()).and_then(|i| i.items.first_mut()) {
-        *point = Vec3::new(18.0, 19.0, 15.0);
+    // A click on the face moves the hole and measures the offsets again, and so does the next
+    // one: the Face pick stays active, as Reference 2 is hidden.
+    for (p, want) in [(Vec3::new(18.0, 19.0, 15.0), ["-2.00 mm", "4.00 mm"]), (Vec3::new(22.0, 12.0, 15.0), ["2.00 mm", "-3.00 mm"])] {
+        let at = screen(&mut h, p);
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(3);
+        assert_eq!(offsets(&h), want, "a click at {p:?} moves the hole there");
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[d.active].label, "Face", "the next face click moves it again");
     }
-    h.frames(2);
-    assert_eq!(offsets(&h), ["-2.00 mm", "4.00 mm"]);
 }
 
 #[test]

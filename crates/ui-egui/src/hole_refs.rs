@@ -279,6 +279,11 @@ pub(crate) fn circle(s: &Session, d: &mut Dialog) -> Option<CircleFrame> {
 
 /// Whether Reference 1 was a circle when the dialog last checked (see [`circle`], which `sync`
 /// runs before the commands are made).
+/// Is the input at `index` Reference 2 while Reference 1 is a circle, so hidden and skipped?
+pub(crate) fn hidden_input(d: &Dialog, index: usize) -> bool {
+    takes(d) && d.inputs.get(index).is_some_and(|i| i.label == REFERENCES[1]) && circled(d)
+}
+
 fn circled(d: &Dialog) -> bool {
     let edge = edges(d)[0];
     refs(d).and_then(|r| r.circled.as_ref()).is_some_and(|c| c.frame.is_some() && Some(c.edge) == edge)
