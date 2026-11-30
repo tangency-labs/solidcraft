@@ -1401,6 +1401,36 @@ impl FaceHit {
             _ => point,
         }
     }
+
+    /// Where a pick `p` that stands for a place on the face found again lies now, on the exact
+    /// trimmed face: `p` itself while it lies on the face within the body's modelling tolerance (the
+    /// face did not move, or the pick was made on one of its edges); else the face's point nearest
+    /// `p`, so a move of any size is followed. A nearest point on an edge of the face (the face
+    /// moved off the pick sideways, or shrank) picks the face beside it as well: then the point of
+    /// the face nearest `p` clear of its edges ([`pick_point`](Self::pick_point)). `None` for a mesh
+    /// body or when the exact query refuses.
+    pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
+        use solidcraft_kernel::{Members, point_closest};
+        let b = st.bodies.get(self.body)?;
+        let record = b.body.record();
+        let tolerance = on_tolerance(b);
+        let nearest = point_closest(p, &b.body, Members::Faces(&[self.face])).ok()??;
+        if nearest.distance <= tolerance {
+            return Some(p);
+        }
+        let edges: Vec<usize> =
+            record.edges.iter().enumerate().filter(|(_, e)| e.uses.iter().any(|u| u.face as usize == self.face)).map(|(i, _)| i).collect();
+        let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
+        Some(if clear { nearest.to } else { self.pick_point(st, p) })
+    }
+}
+
+/// How near an exact face or edge of body `b` a pick lies for it to be on it: the body's own tolerance
+/// (the record's intersection tolerance, to which the kernel meets its faces in its edges), and no less than
+/// 1e-7. [`FaceHit::exact_pick`] keeps a pick this near its face and moves one this near an edge of it clear
+/// of the edge; the extrude's edge pick reads a pick this near an edge as on it, so the two agree.
+pub(crate) fn on_tolerance(b: &ModelBody) -> f64 {
+    b.body.record().tolerance.max(1e-7)
 }
 
 /// The incentre and inradius of triangle abc (`None`: degenerate).

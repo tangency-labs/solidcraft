@@ -2066,6 +2066,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to2: to2.and_then(vec3).map(FacePick),
         to_offset2,
         from_level: false,
+        pick_clamped: false,
         from_curved_level: false,
         picked_placements: Vec::new(),
         one_sided_direction: None,
