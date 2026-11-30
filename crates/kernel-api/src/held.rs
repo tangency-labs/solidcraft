@@ -225,6 +225,12 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Where vertex `vertex` (its id in [`HeldBody::topology`]) is. `None`: the router reads the
+    /// record's.
+    fn vertex_point(&self, _vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
+        None
+    }
+
     /// The plane face `face` (its id in [`HeldBody::topology`]) lies on, with its frame, when the
     /// face is flat: a plane, or a B-spline face the kernel finds flat. `Some(Ok(None))`: the face
     /// is not flat. `None`: the router reads the record's.

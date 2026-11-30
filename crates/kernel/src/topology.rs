@@ -639,6 +639,10 @@ mod tests {
         fn tolerance(&self) -> Option<f64> {
             Some(self.0.tolerance())
         }
+        fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], solidcraft_kernel_api::BackendError>> {
+            let vertex = usize::try_from(vertex.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.vertex_point(vertex).map(|p| Ok([p.x, p.y, p.z]))
+        }
         fn face_surface(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel_api::HeldSurface, solidcraft_kernel_api::BackendError>> {
             // the inverse of `scrambled`'s ids
             let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
@@ -659,7 +663,7 @@ mod tests {
 
     /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
     /// its topology, with no record read: the same surface, kind and plane, face by face, as the
-    /// record's, and the same tolerance and count of lumps.
+    /// record's, the same vertex points, and the same tolerance and count of lumps.
     #[test]
     fn a_held_body_gives_its_face_surfaces_and_planes_without_its_record() {
         let mut all = bodies();
@@ -672,6 +676,9 @@ mod tests {
                 assert_eq!(crate::surface_kind::face_surface_kind(&held, f), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(crate::FaceSurfaceKind::of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(held.planar_face(f), body.planar_face(f), "{what}: face {f}");
+            }
+            for v in 0..=body.record().vertices.len() {
+                assert_eq!(held.vertex_point(v), body.vertex_point(v), "{what}: vertex {v}");
             }
             assert_eq!(held.tolerance().to_bits(), body.tolerance().to_bits(), "{what}");
             assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");

@@ -145,6 +145,11 @@ impl HeldBody for Loopback {
         }))
     }
 
+    fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
+        let point = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_point(v));
+        Some(point.map(|p| [p.x, p.y, p.z]).ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
     fn face_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
         let Ok(face) = usize::try_from(face) else {
             return Some(Err(BackendError::Invalid(format!("no face {face}"))));

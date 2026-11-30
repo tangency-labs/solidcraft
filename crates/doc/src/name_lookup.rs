@@ -671,12 +671,11 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     if b.body.is_mesh() {
         return Err(format!("vertex `{name}` cannot be found on a mesh body"));
     }
-    let record = b.body.record();
     let vertices = naming::vertex_name_index(b);
     let incident = &vertices.incident;
     let faces = naming::names(b);
     let reach = pick_reach(b);
-    let pos = |v: usize| record.vertices.get(v).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).filter(|p| p.is_finite());
+    let pos = |v: usize| b.body.vertex_point(v).filter(|p| p.is_finite());
     let verified = |v: usize| {
         incident.get(v).is_some_and(|fs| !fs.is_empty() && fs.iter().all(|f| faces.verified(*f as usize)))
             && vertices.names.get(v).is_some_and(|n| strip_edge_number(n).len() == n.len())
@@ -710,9 +709,9 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     };
     let Some((_, cands)) = best else {
         let picked = if loose {
-            resuffixed_vertex(record, incident, &faces, &wanted_parsed, reach, near)
+            resuffixed_vertex(&b.body, incident, &faces, &wanted_parsed, reach, near)
         } else {
-            renamed_vertex(record, incident, &faces, &wanted, reach, near)
+            renamed_vertex(&b.body, incident, &faces, &wanted, reach, near)
         };
         return picked.and_then(at_pick).ok_or_else(|| format!("vertex `{name}` no longer exists"));
     };
@@ -720,7 +719,7 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     match cands.as_slice() {
         [v] if numbered && !vertex_near(*v) => Err(format!("vertex `{name}` was one of several between its faces, and the one left is elsewhere")),
         [v] => hit(*v),
-        _ => resuffixed_vertex(record, incident, &faces, &wanted_parsed, reach, near)
+        _ => resuffixed_vertex(&b.body, incident, &faces, &wanted_parsed, reach, near)
             .and_then(at_pick)
             .ok_or_else(|| format!("vertex `{name}` is no longer one vertex")),
     }
@@ -843,7 +842,7 @@ fn match_assign(rows: &[Vec<(usize, Match)>], order: &[usize], depth: usize, use
 }
 
 fn resuffixed_vertex(
-    record: &solidcore_record::brep::Brep,
+    body: &solidcraft_kernel::Body,
     incident: &[Vec<u32>],
     faces: &Names,
     wanted: &[(String, Option<crate::persistent_name::FaceName>)],
@@ -863,7 +862,7 @@ fn resuffixed_vertex(
             .then_some(true)
     };
     let mut on = incident.iter().enumerate().filter_map(|(v, fs)| {
-        let pt = record.vertices.get(v).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))?;
+        let pt = body.vertex_point(v)?;
         if !pt.is_finite() || pt.dist(near) > reach || fs.len() != wanted.len() || fs.len() > 64 {
             return None;
         }
@@ -898,7 +897,7 @@ fn resuffixed_vertex(
 }
 
 fn renamed_vertex(
-    record: &solidcore_record::brep::Brep,
+    body: &solidcraft_kernel::Body,
     incident: &[Vec<u32>],
     faces: &Names,
     wanted: &[String],
@@ -937,7 +936,7 @@ fn renamed_vertex(
     let lost_by = lost_by?;
     let made_by = |f: usize| faces.faces.get(f).and_then(|name| crate::persistent_name::made_by(name));
     let mut on = incident.iter().enumerate().filter_map(|(v, fs)| {
-        let pt = record.vertices.get(v).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))?;
+        let pt = body.vertex_point(v)?;
         if !pt.is_finite() || pt.dist(near) > reach || fs.len() != wanted.len() {
             return None;
         }

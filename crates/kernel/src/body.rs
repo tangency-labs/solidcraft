@@ -1041,6 +1041,26 @@ impl Body {
         })
     }
 
+    /// Where vertex `vertex` (canonical index) is; `None` past the body's vertices. A body
+    /// another kernel holds asks its kernel ([`solidcraft_kernel_api::HeldBody::vertex_point`]),
+    /// finding the vertex's id through its topology, and reads its record (counted here) only
+    /// when its kernel gives no topology or no answer (an error or a panic is logged).
+    #[track_caller]
+    pub fn vertex_point(&self, vertex: usize) -> Option<Vec3> {
+        if let RecordCell::Held(cell) = &self.record
+            && let Some(numbering) = cell.numbering()
+        {
+            let id = numbering.vertex_id(vertex)?;
+            let given = crate::guard("held vertex point", || cell.body.vertex_point(id).transpose().map_err(KernelError::from));
+            match given {
+                Ok(Some(p)) => return Some(Vec3::from(p)),
+                Ok(None) => {}
+                Err(e) => log::warn!("the body {} holds gives no point for vertex {vertex} ({e}); its record answers", cell.body.backend()),
+            }
+        }
+        self.record().vertices.get(vertex).map(|v| Vec3::from(v.point))
+    }
+
     /// What its kernel says face `face` (canonical index) lies on, when another kernel holds the
     /// body and answers ([`solidcraft_kernel_api::HeldBody::face_surface`]); `None`: the caller
     /// reads the record ([`Body::held_face_answer`]).
