@@ -160,18 +160,28 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
     let extracted = solidcraft_kernel::map_on_threads(&candidates, crate::mesh_lines::WORKERS, |&(_, body, telling)| {
         // The planes this body was cut along: an offset line's steps shorter than its tolerance closed.
         let own = if offset { body.section_line(&cut.line).and_then(|line| line.planes(&cut.parent)).ok() } else { None };
-        let faces = faces_on(&body.body, telling, own.as_deref().unwrap_or(&planes), &basis);
-        if faces.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
+        let faces = faces_on(&body.body, telling, own.as_deref().unwrap_or(&planes), &basis)?;
         let regions: Vec<Region2> = faces.iter().map(|r| similar(r, &map)).collect();
         let segs = outline(&regions);
-        (regions, segs)
+        Ok::<_, String>((regions, segs))
     });
     let mut cut_faces: Vec<(usize, &str, Vec<Region2>)> = Vec::new();
     let mut outlines: Vec<Vec<(Vec3, Vec3)>> = Vec::new();
     for ((at, body, telling), result) in candidates.into_iter().zip(extracted) {
-        let Some((regions, segs)) = result.filter(|(regions, _)| !regions.is_empty()) else { continue };
+        let (regions, segs) = match result {
+            Some(Ok(read)) => read,
+            Some(Err(why)) => {
+                out.refused.push((at, why));
+                continue;
+            }
+            None => {
+                out.refused.push((at, "hatch worker failed".into()));
+                continue;
+            }
+        };
+        if regions.is_empty() {
+            continue;
+        }
         if *telling == CutFaces::InDoubt {
             out.doubted.push((at, DOUBT.into()));
         }
@@ -459,8 +469,9 @@ fn facing_out_on_plane(on: &Plane, plane: &Plane, tol: f64) -> bool {
 
 /// The cut faces of `body`, a section, told as `telling` says ([`cut_faces`]): its faces that lie in
 /// a leg's plane and face against its normal (out of the side the section keeps), each as a region
-/// in `basis`'s coordinates ([`region`]). A face with an edge that doesn't read exactly is left out.
-fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[Plane], basis: &Plane) -> Vec<Region2> {
+/// in `basis`'s coordinates ([`region`]). A cut face with an edge that doesn't read exactly is
+/// refused, in words: hatching the others, or none, would draw the cut as less than it is.
+fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[Plane], basis: &Plane) -> Result<Vec<Region2>, String> {
     let telling = telling.borrow();
     let tol = body.planar_edges_tolerance();
     let history = traced(body).filter(|_| matches!(telling, CutFaces::Traced | CutFaces::Coplanar(_)));
@@ -480,9 +491,12 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
         if history.is_some_and(|h| !made_by_cut(h, index)) || !planes.iter().step_by(2).any(|plane| facing_out_on(body, index, plane, tol)) {
             continue;
         }
-        out.extend(face_region(body, index, basis, false));
+        out.push(
+            face_region(body, index, basis, false)
+                .ok_or_else(|| format!("a cut face's outline does not lie on its plane to within this part's precision ({tol:.3e} mm)"))?,
+        );
     }
-    out
+    Ok(out)
 }
 
 /// Read the trimmed face in plane coordinates. Exact curves are required before a Boolean;
@@ -682,7 +696,7 @@ mod tests {
         let stepped = boolean(&block(-10.0, 10.0, 5.0), &block(0.0, 10.0, 10.0), BoolOp::Union).unwrap().unwrap();
         assert_eq!(cut_faces(&stepped, &untraced, &[plane]), Some(CutFaces::InDoubt));
         // In doubt, the faces on the plane are hatched as before: the section's face there.
-        let faces = faces_on(&untraced, CutFaces::InDoubt, &[plane], &plane);
+        let faces = faces_on(&untraced, CutFaces::InDoubt, &[plane], &plane).unwrap();
         assert!(faces.len() == 1 && (faces[0].area() - 100.0).abs() < 1e-9, "{faces:?}");
     }
 
@@ -733,7 +747,7 @@ mod tests {
         let mut serial_faces: Vec<(usize, &str, Vec<Region2>)> = Vec::new();
         for (at, shown) in set.bodies.iter().enumerate() {
             let Some((body, telling)) = set.body(shown).filter(|_| !shown.reference).zip(set.cut.get(&shown.index)) else { continue };
-            let faces = faces_on(&body.body, telling, std::slice::from_ref(&plane), &basis);
+            let faces = faces_on(&body.body, telling, std::slice::from_ref(&plane), &basis).unwrap();
             if faces.is_empty() {
                 continue;
             }

@@ -217,11 +217,11 @@ impl CuttingLine {
         }
     }
 
-    /// The line a body whose tolerance is `tol` is cut along: this one with each step no longer
-    /// than `tol` closed (solidcore's [`solidcraft_kernel::section::close_short_segments`]). The
-    /// body cannot tell such a step from none, and the kernel would merge its two ends into one
-    /// vertex, so the leg after it is moved onto the line of the leg before (by `tol` at most)
-    /// and the cut is made as if the step were not there. A line closed to two points is one
+    /// The line a body is cut along when it cannot tell a step no longer than `tol` from none
+    /// (`ModelBody::section_closing`, scaled to the part): this one with each such step closed
+    /// (solidcore's [`solidcraft_kernel::section::close_short_segments`]). The leg after it is
+    /// moved onto the line of the leg before (by `tol` at most) and the cut is made as if the
+    /// step were not there. A line closed to two points is one
     /// straight cut, a full section's. A line whose closed points no longer make a cutting line
     /// is refused, in those words.
     pub fn closed_within(&self, tol: f64) -> Result<CuttingLine> {
@@ -232,9 +232,7 @@ impl CuttingLine {
         }
         let kind = if closed.len() == 2 { SectionKind::Full } else { self.kind };
         CuttingLine::new(kind, closed.into_iter().map(|[x, y]| Vec2::new(x, y)).collect(), self.arrows).map_err(|why| {
-            DocError::Invalid(format!(
-                "a cutting line with steps no longer than the body's tolerance ({tol} mm) closed is no longer a cutting line: {why}"
-            ))
+            DocError::Invalid(format!("a cutting line with its steps no longer than {tol:.3e} mm closed is no longer a cutting line: {why}"))
         })
     }
 

@@ -218,18 +218,38 @@ impl ModelBody {
         self.cached_section(plane, None, || Ok(kernel::half_space(&self.body, plane, true)?.0))
     }
 
-    /// The cutting line this body is cut along: `line` with each step no longer than the body's
-    /// tolerance closed ([`CuttingLine::closed_within`]), as [`Self::offset_section`] cuts it and
-    /// its cut faces are found on.
+    /// How far a step of a cutting line may be closed on this body ([`Self::section_line`]): the
+    /// finer of the body's own tolerance and the precision its drawing reads its faces to
+    /// ([`Body::planar_edges_tolerance`], scaled to the part). Closing a step moves a leg by up to
+    /// this, so on a part small next to the body's tolerance (whose tolerance is an absolute
+    /// length) a step is closed only where the part's own faces could not tell it from none.
+    pub fn section_closing(&self) -> f64 {
+        self.body.record().tolerance.min(self.body.planar_edges_tolerance())
+    }
+
+    /// The cutting line this body is cut along: `line` with each step no longer than
+    /// [`Self::section_closing`] closed ([`CuttingLine::closed_within`]), as
+    /// [`Self::offset_section`] cuts it and its cut faces are found on.
     pub fn section_line(&self, line: &CuttingLine) -> Result<CuttingLine> {
-        line.closed_within(self.body.record().tolerance)
+        line.closed_within(self.section_closing())
     }
 
     /// What an offset section draws of this body. Intersect the exact body with the prism of
-    /// the cutting line's kept region, enclosing the body in the parent plane's depth direction.
+    /// the cutting line's kept region ([`Self::section_line`]), enclosing the body in the parent
+    /// plane's depth direction. A step the line keeps that is still no longer than the body's
+    /// own tolerance is refused, in words: the body cannot hold its two ends apart, so the cut
+    /// along it cannot be exact, and it is too long, next to the part, to close.
     pub fn offset_section(&self, line: &CuttingLine, parent: &Plane) -> Result<Option<ModelBody>> {
         self.cached_section(parent, Some(line), || {
             let line = self.section_line(line)?;
+            let tolerance = self.body.record().tolerance;
+            let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
+            if let Some(step) = kernel::section::inner_segment_within(&points, tolerance) {
+                return Err(DocError::Invalid(format!(
+                    "the cutting line has a step of {step:.3e} mm, no longer than the body's tolerance ({tolerance:.3e} mm), so it cannot be cut exactly, and longer than the {:.3e} mm a part this size can close: lengthen the step or remove it",
+                    self.section_closing()
+                )));
+            }
             let bounds = self.body.exact_bounds()?;
             let half = bounds.size() * 0.5;
             let span = |axis: Vec3| kernel::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);

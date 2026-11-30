@@ -212,47 +212,130 @@ fn a_sheet_with_an_offset_section_exports_both_cuts() {
     }
 }
 
-/// Every jog the cutting line accepts is cut, and hatched. Both legs of `[[-10, 5], [50, 5],
-/// [50, 5 + jog], [110, 5 + jog]]` lie inside the 100 x 50 x 20 block's y = 0..50, so for any jog
-/// the cut faces are the block's whole 100 x 20 side, seen along the cut's depth the same
-/// wherever the legs cross it. A jog within the block's tolerance (2e-5 mm) is closed, the line
-/// cut as the straight one along y = 5: one face, hatched the same for every such jog. A longer
-/// jog is cut: two faces, x = 0..50 and 50..100, hatched the same for every jog, as the jog only
-/// moves them along the depth. That holds down to the shortest jog the line accepts,
-/// `MIN_LENGTH`, and for the block and line a hundredth the size drawn at 100:1, whose faces lie
-/// on a plane to a far finer tolerance than the jogs its own tolerance closes.
+/// An offset section of a box is cut exactly, closed, or refused in words, at every part size
+/// and jog, and never drawn as less than it is with nothing said.
+///
+/// The box is `k` x `0.5k` x `0.2k` (`k` from 1e-3 to 1e3 mm), seen from the top at a scale that
+/// makes it about 100 mm on paper or as large as a view goes, and cut along `[[-0.1k, y],
+/// [0.5k, y], [0.5k, y + jog], [1.1k, y + jog]]` with `y = 0.1k`. Both legs lie inside the box,
+/// so the section's outline follows from the exact box alone:
+/// - a jog the line closes is one straight cut: the cut face is the box's `k` x `0.2k` side, a
+///   rectangle of 4 edges, hatched;
+/// - a jog that is cut makes two cut faces, `x = 0..0.5k` and `0.5k..k`, one each side of the
+///   jog. The jog is seen end on and its shoulder is left out, so the outline is the same
+///   rectangle with its top and bottom edges each split at the jog: 6 edges, hatched.
+///
+/// Which applies comes from the body's exact numbers, its record tolerance `tol` (an absolute
+/// length, the same at every size) and the precision its faces are read to, `precision`
+/// (`Body::planar_edges_tolerance`, scaled to the part). A jog no longer than both is closed: it
+/// moves the second leg by less than the part's own faces could show. A jog longer than
+/// `precision` but no longer than `tol` can be neither cut (the body cannot hold its two ends
+/// apart) nor closed without moving a leg visibly for the part's size: it is refused, the body
+/// drawn uncut and the view saying why. A jog longer than ten times `tol` is cut. Between `tol`
+/// and ten times it the kernel may still merge the jog's ends, so the cut is either exact or
+/// refused in words.
 #[test]
-fn an_offset_section_with_a_jog_shorter_than_the_tolerance_is_still_cut() {
+fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
+    use solidcore_record::Seg2;
     use solidcraft_doc::drawing::cutting_line::MIN_LENGTH;
+    use solidcraft_geom::paper::{Item, ObjectKind};
 
-    for (k, scale) in [(1.0, "1:1"), (0.01, "100:1")] {
-        let hatched = |points: Value| {
+    /// The section view's outline edges: level or upright on paper; the hatch lines run at 45
+    /// degrees.
+    fn outline_edges(s: &Session, sheet: u64, section: &Value) -> usize {
+        const EPS: f64 = 1e-9;
+        let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+        let paper = sheet_scene(s, sheet);
+        let group = paper.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+        group
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stroke { path, .. } => Some(path),
+                _ => None,
+            })
+            .flatten()
+            .filter(|seg| matches!(seg, Seg2::Line { a, b } if (a.x - b.x).abs() < EPS || (a.y - b.y).abs() < EPS))
+            .count()
+    }
+
+    #[derive(Debug)]
+    enum Want {
+        Closed,
+        Refused,
+        CutOrRefused,
+        Cut,
+    }
+    let mut failures = Vec::new();
+    for (k, scale) in [(1e-3, "1000:1"), (1e-2, "1000:1"), (0.1, "1000:1"), (1.0, "100:1"), (10.0, "10:1"), (100.0, "1:1"), (1e3, "1:10")] {
+        let absolute = [MIN_LENGTH, 3e-6, 1e-5, 2e-5, 3e-5, 1e-4, 1e-3];
+        let relative = [1e-6, 1e-4, 1e-2, 0.25].map(|f| f * k);
+        let y = 0.1 * k;
+        // The straight section of the same box, whose outline is its 4-edge side. At 1e-3 mm the
+        // view's hidden-line pass leaves one edge of even this out (upstream main does the same,
+        // with no cutting line closed or merged), so that box's count is checked net of the edges
+        // its plain section loses; at every other size none may be lost.
+        let lost = {
             let mut s = Session::default();
-            run(&mut s, "solid.box", json!({"length": 100.0 * k, "width": 50.0 * k, "height": 20.0 * k, "body_name": "Block"}));
+            run(&mut s, "solid.box", json!({"length": k, "width": 0.5 * k, "height": 0.2 * k, "body_name": "Block"}));
             run(&mut s, "drawing.create", json!({}));
             let sheet = s.drawing("test").unwrap().sheets[0].id;
             let top =
                 run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": scale, "position_mm": [150, 170]}));
-            let line = json!({"kind": "offset", "points": points, "arrows": "right"});
+            let line = json!({"kind": "full", "points": [[-0.1 * k, y], [1.1 * k, y]], "arrows": "right"});
             let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+            4usize.saturating_sub(outline_edges(&s, sheet, &section))
+        };
+        if lost > 0 && k > 1e-3 {
+            failures.push(format!("box {k} mm: its straight section's outline loses {lost} of its 4 edges"));
+        }
+        // Each jog as the line's points hold it: y + jog rounds, most at the largest boxes.
+        let jogs = absolute.into_iter().chain(relative).map(|jog| (y + jog) - y);
+        for jog in jogs.filter(|&jog| (MIN_LENGTH..=0.3 * k).contains(&jog)) {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": k, "width": 0.5 * k, "height": 0.2 * k, "body_name": "Block"}));
+            let block = s.model.state().body("Block").unwrap().body.clone();
+            let (tol, precision) = (block.record().tolerance, block.planar_edges_tolerance());
+            let want = if jog <= tol.min(precision) {
+                Want::Closed
+            } else if jog <= tol {
+                Want::Refused
+            } else if jog <= 10.0 * tol {
+                Want::CutOrRefused
+            } else {
+                Want::Cut
+            };
+            run(&mut s, "drawing.create", json!({}));
+            let sheet = s.drawing("test").unwrap().sheets[0].id;
+            let top =
+                run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": scale, "position_mm": [150, 170]}));
+            let points = json!([[-0.1 * k, y], [0.5 * k, y], [0.5 * k, y + jog], [1.1 * k, y + jog]]);
+            let section = run(
+                &mut s,
+                "drawing.view.section",
+                json!({"parent": top["view"], "line": {"kind": "offset", "points": points, "arrows": "right"}, "place": {"at": [150, 80]}}),
+            );
             let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
             let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap().clone();
-            assert_eq!(view["status"], "drawn", "{view}");
-            assert!(view["reason"].is_null(), "{view}");
-            let hatches = view["hatches"].as_array().cloned().unwrap_or_default();
-            assert_eq!(hatches.len(), 1, "{view}");
-            hatches[0]["strokes"].as_u64().unwrap()
-        };
-        let stepped = |jog: f64| {
-            let (y, x) = (5.0 * k, [-10.0 * k, 50.0 * k, 110.0 * k]);
-            hatched(json!([[x[0], y], [x[1], y], [x[1], y + jog], [x[2], y + jog]]))
-        };
-        for jogs in [[MIN_LENGTH, 2.0 * MIN_LENGTH, 1e-5], [1e-4, 0.1 * k, k]] {
-            let strokes = jogs.map(stepped);
-            assert!(strokes[0] > 0, "block {k}, jogs {jogs:?}");
-            assert_eq!(strokes, [strokes[0]; 3], "block {k}, jogs {jogs:?}");
+            let edges = outline_edges(&s, sheet, &section);
+            let hatched = view["hatches"].as_array().is_some_and(|h| h.len() == 1);
+            let reason = view["reason"].as_str().unwrap_or_default().to_owned();
+            let exact = |outline: usize| view["status"] == "drawn" && reason.is_empty() && hatched && edges + lost == outline;
+            let refused = view["status"] == "drawn" && !reason.is_empty() && !hatched;
+            let named_step = refused && reason.contains("drawn uncut") && reason.contains("step");
+            let ok = match want {
+                Want::Closed => exact(4),
+                Want::Refused => named_step,
+                Want::CutOrRefused => exact(6) || refused,
+                Want::Cut => exact(6),
+            };
+            if !ok {
+                failures
+                    .push(format!("box {k} mm, jog {jog:e} (tol {tol:e}, precision {precision:e}): want {want:?}, {edges} outline edges, {view}"));
+            }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The jog through a rectangular block is a change of cutting plane. The resulting section

@@ -140,3 +140,10 @@ pub fn jog_edge(ends: [f64; 2], covered: &[[f64; 2]], tol: f64) -> JogEdge {
 pub fn close_short_segments(points: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
     kernel::close_short_segments(points, tol)
 }
+
+/// The length of the shortest inner segment of a cutting line no longer than `tol`, if one is
+/// ([`kernel::inner_segment_within`]).
+#[must_use]
+pub fn inner_segment_within(points: &[[f64; 2]], tol: f64) -> Option<f64> {
+    kernel::inner_segment_within(points, tol)
+}

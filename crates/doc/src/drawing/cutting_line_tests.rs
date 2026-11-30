@@ -343,24 +343,31 @@ fn a_step_no_longer_than_the_tolerance_is_closed() {
     assert_eq!(two.closed_within(2e-6).unwrap(), want);
 }
 
-/// An offset section of a block is cut for every step the line accepts. With legs along
-/// y = 0.05 and y = 0.05 + jog through the 1 x 0.5 x 0.2 block at the origin and arrows to the
-/// right (towards -y), what is kept is y = 0..0.05 under the first half (x = 0..0.5) and
-/// y = 0..0.05 + jog under the second: 0.2 * (0.5 * 0.05 + 0.5 * (0.05 + jog)) = 0.01 + 0.1 * jog.
-/// A step no longer than the block's tolerance is closed, the second leg moved onto the first,
-/// which keeps 0.01.
+/// An offset section of a block is cut, closed or refused in words for every step the line
+/// accepts. With legs along y = 0.05 and y = 0.05 + jog through the 1 x 0.5 x 0.2 block at the
+/// origin and arrows to the right (towards -y), what is kept is y = 0..0.05 under the first half
+/// (x = 0..0.5) and y = 0..0.05 + jog under the second: 0.2 * (0.5 * 0.05 + 0.5 * (0.05 + jog))
+/// = 0.01 + 0.1 * jog. A step no longer than both the block's tolerance and the precision its
+/// faces are read to (scaled to the block) is closed, the second leg moved onto the first, which
+/// keeps 0.01. A longer step still within the block's tolerance cannot be cut exactly and is
+/// refused, naming the step; a step longer than the tolerance is cut.
 #[test]
-fn an_offset_section_is_cut_for_every_step_the_line_accepts() {
+fn an_offset_section_is_cut_closed_or_refused_for_every_step_the_line_accepts() {
     let parent = NamedView::Top.basis();
     let body = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.5, 0.2)).unwrap();
-    let tol = body.record().tolerance;
+    let (tol, precision) = (body.record().tolerance, body.planar_edges_tolerance());
     let block = crate::ModelBody::new("Block".into(), body, 1);
     for jog in [MIN_LENGTH, 0.5 * tol, tol, 1e-4, 0.1] {
         let y = 0.05;
         let stepped = line(SectionKind::Offset, &[(-0.1, y), (0.5, y), (0.5, y + jog), (1.1, y + jog)], ArrowSide::Right).unwrap();
-        let cut = block.offset_section(&stepped, &parent).unwrap().unwrap();
-        let volume = cut.body.volume_at(1e-6).unwrap();
-        let want = if jog <= tol { 0.01 } else { 0.01 + 0.1 * jog };
+        let cut = block.offset_section(&stepped, &parent);
+        if jog > tol.min(precision) && jog <= tol {
+            let why = cut.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(why.contains("step") && why.contains("tolerance"), "jog {jog}: {why}");
+            continue;
+        }
+        let volume = cut.unwrap().unwrap().body.volume_at(1e-6).unwrap();
+        let want = if jog <= tol.min(precision) { 0.01 } else { 0.01 + 0.1 * jog };
         assert!((volume - want).abs() <= 1e-9, "jog {jog}: {volume} not {want}");
     }
 }

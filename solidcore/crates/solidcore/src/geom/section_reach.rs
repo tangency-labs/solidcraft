@@ -312,6 +312,25 @@ pub fn close_short_segments(points: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
     join_straight_runs(out, tol)
 }
 
+/// The length of the shortest inner segment of a cutting line's `points` (one with both ends
+/// inner points) that is no longer than `tol`, if one is. A body whose own tolerance is `tol`
+/// cannot hold a step that short as two vertices, so neither a cut along it nor its cut faces
+/// can be exact.
+#[must_use]
+pub fn inner_segment_within(points: &[[f64; 2]], tol: f64) -> Option<f64> {
+    let inner = points
+        .get(1..points.len().saturating_sub(1))
+        .unwrap_or_default();
+    inner
+        .windows(2)
+        .filter_map(|w| match *w {
+            [a, b] => Some(hypot(b[0] - a[0], b[1] - a[1])),
+            _ => None,
+        })
+        .filter(|length| *length <= tol)
+        .min_by(f64::total_cmp)
+}
+
 /// `points` without the inner points that lie, within `tol`, on the straight run from the
 /// point before them to the point after.
 fn join_straight_runs(points: Vec<[f64; 2]>, tol: f64) -> Vec<[f64; 2]> {
@@ -573,6 +592,30 @@ mod tests {
             close_short_segments(&line, 0.001),
             vec![[0.0, 0.0], [7.0, 0.0], [7.0, 4.0], [9.0, 4.0]]
         );
+    }
+
+    #[test]
+    fn the_shortest_inner_segment_within_the_tolerance_is_found() {
+        // Inner segments 0.003 (the step at x = 5) and 2 (the middle leg) and 0.002 (the step at
+        // x = 7); the end segments, 5 and 2 long, do not count.
+        let line = [
+            [0.0, 0.0],
+            [5.0, 0.0],
+            [5.0, 0.003],
+            [7.0, 0.003],
+            [7.0, 0.005],
+            [9.0, 0.005],
+        ];
+        let found = inner_segment_within(&line, 0.0025);
+        assert!(
+            found.is_some_and(|l| (l - 0.002).abs() < 1e-15),
+            "{found:?}"
+        );
+        assert_eq!(inner_segment_within(&line, 0.001), None);
+        // A short end segment is not inner.
+        let ends = [[0.0, 0.0], [0.001, 0.0], [0.001, 3.0], [0.002, 3.0]];
+        assert_eq!(inner_segment_within(&ends, 0.01), None);
+        assert_eq!(inner_segment_within(&[[0.0, 0.0], [1.0, 0.0]], 1.0), None);
     }
 
     #[test]
