@@ -904,13 +904,11 @@ impl std::fmt::Display for OffsetRefusal {
                 clear,
             } => write!(
                 f,
-                // `clear` is a proved bound, so it is printed rounded down: the shorter claim
-                // still holds, and the text is the same on every platform.
-                "{} beside it never meets its new surface within {:.4} of {}, where their \
+                "{} beside it never meets its new surface within {} of {}, where their \
                  edge ends: no extension of that face reaches it there, and the offset does \
                  not cut the face back",
                 named("face", *side, "a face"),
-                (clear * 1e4).floor() / 1e4,
+                down_to_4_places(*clear),
                 named("vertex", *vertex, "a vertex")
             ),
             OffsetRefusal::TangentGapUncertified => write!(
@@ -931,6 +929,17 @@ impl std::fmt::Display for OffsetRefusal {
 /// "face 3" for a record index, else `none` ("a face").
 fn named(kind: &str, index: Option<usize>, none: &str) -> String {
     index.map_or_else(|| none.to_owned(), |i| format!("{kind} {i}"))
+}
+
+/// A proved distance bound for a message, cut to 4 decimal places: written to 12 places, then
+/// truncated, which rounds a non-negative bound down, so the shorter claim still holds. The text
+/// is the same on every platform, where the full value's last digit is not.
+fn down_to_4_places(bound: f64) -> String {
+    let full = format!("{bound:.12}");
+    match full.find('.') {
+        Some(dot) => full.get(..dot + 5).unwrap_or(&full).to_owned(),
+        None => full,
+    }
 }
 
 /// What a body built by an offset, a shell or a local operation fails that its input did not
