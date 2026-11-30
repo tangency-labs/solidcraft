@@ -26,8 +26,8 @@
 //! | [`spline_seam_in_gap`]    | a closed B-spline's or extrusion's, by the chain's trim curves' certified boxes ([`spline_seam_at`]); for `seam_pieces` |
 //!
 //! The Roll-over's second pass (`blend_corner::rollover::chain_off_seams`, #19505) and the
-//! short seam pieces of a chamfer's chain (`blend::seam_pieces`, #19691) take a chain off a seam
-//! that meets it, joining the chain's pieces the seam split; they use the gap and the turns
+//! short seam pieces of a blend's chain (`blend::seam_pieces`, #19691, #23648) take a chain off a
+//! seam that meets it, joining the chain's pieces the seam split; they use the gaps and the turns
 //! here. The turn here takes no chain edge off: the seam does not meet the chain, so the chain's
 //! edges stay as they are.
 //!

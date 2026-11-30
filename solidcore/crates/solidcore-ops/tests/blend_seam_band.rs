@@ -175,9 +175,13 @@ fn sweep(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], tw
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// The refusal main gives a round on a true cone's or a sphere's opening beside its seam: the
-/// pre-turn takes cylinders only (a turned cone or sphere builds an invalid blend, #3459).
-const CORNER_EDGE: &str = "BlendFailed { class: Failed, status: 1001, phrase: \"failed: a step     of the fillet executive failed (the error info says which): Fillet Corner Error: Corner Edge     Computation Failure\" }";
+/// The refusal main gives a round on a true cone's opening beside its seam (a sphere's is status
+/// 1006): the pre-turn takes cylinders only (a turned cone or sphere builds an invalid blend,
+/// #3459).
+const CORNER_EDGE: &str = concat!(
+    "BlendFailed { class: Failed, status: 1001, phrase: \"failed: a step of the fillet executive ",
+    "failed (the error info says which): Fillet Corner Error: Corner Edge Computation Failure\" }"
+);
 
 /// A sweep of the seam through the band beside the opening: every placement refuses a round of
 /// `size` with `want` (its `Debug` text) and leaves the body as it was given, valid and of its
