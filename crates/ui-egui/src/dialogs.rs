@@ -7330,7 +7330,12 @@ fn section_base(s: &Session, d: &Dialog) -> Result<solidcore_record::Plane, Stri
 /// Angle turned it (Y Angle), at the point picked, about which the plane turns.
 pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::Triad> {
     let base = section_base(&app.session, d).ok()?;
-    let [a, _] = section_angles(&app.session, d).ok()?;
+    // While a ring is dragged the rings keep the turn they had when the drag began: a ring drawn
+    // on a frame that turns with its own angle follows the pointer only half way.
+    let a = match d.extra.get("turn0").and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok()) {
+        Some([a0, _]) => a0,
+        None => section_angles(&app.session, d).ok()?[0],
+    };
     let (x, y) = (base.x, crate::gizmo::apply(&crate::gizmo::rotation(base.x, a), base.y));
     Some(crate::gizmo::Triad {
         center: base.origin,
