@@ -494,10 +494,10 @@ fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// with the folded tab, loose beside it (#24259).
 fn sort_zones(dev: &Development, pieces: Pieces, work: &mut FlatWork) -> Result<Pieces> {
     /// What a piece of the flat is, once sorted: anything but a tab as it is, or a tab of zone
-    /// `z` riding with panel `rides` along `line`, `other` the zone's other panel.
+    /// `z` riding with panel `rides`, `other` the zone's other panel.
     enum Kind {
         Is(Piece),
-        Tab { z: usize, rides: usize, other: usize, line: [Vec2; 2] },
+        Tab { z: usize, rides: usize, other: usize },
     }
     let Regions { geometry, origins } = pieces;
     let mut kinds = Vec::with_capacity(geometry.len());
@@ -509,8 +509,8 @@ fn sort_zones(dev: &Development, pieces: Pieces, work: &mut FlatWork) -> Result<
         let zone = dev.zones.get(z).ok_or_else(|| DocError::Invalid(format!("the flat has no bend {}", z + 1)))?;
         kinds.push(match (along(region, zone.near), along(region, zone.far)) {
             (true, true) => Kind::Is(Piece::Zone(z)),
-            (true, false) => Kind::Tab { z, rides: zone.panels[0], other: zone.panels[1], line: zone.near },
-            (false, true) => Kind::Tab { z, rides: zone.panels[1], other: zone.panels[0], line: zone.far },
+            (true, false) => Kind::Tab { z, rides: zone.panels[0], other: zone.panels[1] },
+            (false, true) => Kind::Tab { z, rides: zone.panels[1], other: zone.panels[0] },
             (false, false) => {
                 return Err(DocError::Invalid(format!("a cut leaves a piece of bend {} joined to neither of its panels: not supported yet", z + 1)));
             }
@@ -519,12 +519,17 @@ fn sort_zones(dev: &Development, pieces: Pieces, work: &mut FlatWork) -> Result<
     // For each tab that shares no edge with its panel: what the rest of the flat leaves of it.
     let mut left: Vec<Option<Pieces>> = Vec::with_capacity(geometry.len());
     for (k, ((_, region), kind)) in geometry.iter().zip(&kinds).enumerate() {
-        let &Kind::Tab { z, rides, other, line } = kind else {
+        let &Kind::Tab { z, rides, other } = kind else {
             left.push(None);
             continue;
         };
-        let pieces_of = |p: usize| geometry.iter().filter(move |(x, _)| *x == Piece::Panel(p)).map(|(_, r)| r);
-        if pieces_of(rides).any(|r| beside_along(region, r, line)) {
+        let Some(zone) = dev.zones.get(z) else {
+            left.push(None);
+            continue;
+        };
+        // Joined to its panel: an edge along the bend the two share, for more than a rounding.
+        let joined = |r: &Region2| shared_edge_ways(region, r, zone).is_some_and(|(along, _)| along > SHARED);
+        if geometry.iter().any(|(x, r)| *x == Piece::Panel(rides) && joined(r)) {
             left.push(None);
             continue;
         }
@@ -572,27 +577,6 @@ fn sort_zones(dev: &Development, pieces: Pieces, work: &mut FlatWork) -> Result<
         out.origins.push(source);
     }
     Ok(out)
-}
-
-/// Whether `tab` and `panel` share more than [`SHARED`] of an edge on the line from `a` to `b`.
-fn beside_along(tab: &Region2, panel: &Region2, [a, b]: [Vec2; 2]) -> bool {
-    let Some(u) = (b - a).normalized() else { return false };
-    // Each line segment of `r`'s loops on the line, as its span along it.
-    let spans = |r: &Region2| -> Vec<(f64, f64)> {
-        std::iter::once(&r.outer)
-            .chain(&r.holes)
-            .flat_map(|l| &l.segs)
-            .filter_map(|s| match *s {
-                Seg2::Line { a: p, b: q } if (p - a).cross(u).abs() <= ON_LINE && (q - a).cross(u).abs() <= ON_LINE => {
-                    let (x, y) = ((p - a).dot(u), (q - a).dot(u));
-                    Some((x.min(y), x.max(y)))
-                }
-                _ => None,
-            })
-            .collect()
-    };
-    let theirs = spans(panel);
-    spans(tab).iter().any(|&(lo, hi)| theirs.iter().any(|&(l, h)| hi.min(h) - lo.max(l) > SHARED))
 }
 
 /// Whether an edge of `region`'s outline runs along the line from `a` to `b` for more than a
