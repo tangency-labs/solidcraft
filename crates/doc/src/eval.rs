@@ -244,9 +244,16 @@ impl ModelBody {
         let tolerance = self.section_closing()?;
         let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
         Ok(kernel::section::inner_segment_within(&points, tolerance).map(|step| {
-            format!(
+            let mut note = format!(
                 "the cutting line has a step of {step:.3e} mm, no longer than the body's tolerance ({tolerance:.3e} mm), so it was closed: the cut is made as if the step were not there"
-            )
+            );
+            // Closing is per step, so steps that are each within the tolerance can add up to a longer one.
+            if let Some(kept) = kernel::section::accumulated_step(&points, tolerance) {
+                note.push_str(&format!(
+                    "; the steps closed add up to a step of {kept:.3e} mm, longer than the tolerance, so that one is kept and cut"
+                ));
+            }
+            note
         }))
     }
 

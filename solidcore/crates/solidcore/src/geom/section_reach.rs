@@ -331,6 +331,39 @@ pub fn inner_segment_within(points: &[[f64; 2]], tol: f64) -> Option<f64> {
         .min_by(f64::total_cmp)
 }
 
+/// The length of the step that closing a cutting line's `points` ([`close_short_segments`]) with
+/// `tol` leaves where steps that were each no longer than `tol` add up to one longer than it,
+/// if there is one. Closing is per step: each short step moves the leg after it, and the step
+/// after that takes up the difference, so a staircase of short steps (each at most `tol`) is
+/// closed until the running difference passes `tol`, and that difference is kept as one step.
+/// It is the shortest inner segment of the closed line longer than `tol`, no longer than the
+/// short steps together, and not one of the line's own inner segments (a step the line had
+/// keeps its length).
+#[must_use]
+pub fn accumulated_step(points: &[[f64; 2]], tol: f64) -> Option<f64> {
+    let inner = |points: &[[f64; 2]]| -> Vec<f64> {
+        points
+            .get(1..points.len().saturating_sub(1))
+            .unwrap_or_default()
+            .windows(2)
+            .filter_map(|w| match *w {
+                [a, b] => Some(hypot(b[0] - a[0], b[1] - a[1])),
+                _ => None,
+            })
+            .collect()
+    };
+    let own = inner(points);
+    let together: f64 = own.iter().filter(|l| **l <= tol).sum();
+    if together <= 0.0 {
+        return None;
+    }
+    inner(&close_short_segments(points, tol))
+        .into_iter()
+        .filter(|l| *l > tol && *l <= together * (1.0 + 1e-9))
+        .filter(|l| !own.iter().any(|o| (o - l).abs() <= 1e-12 * (1.0 + l)))
+        .min_by(f64::total_cmp)
+}
+
 /// `points` without the inner points that lie, within `tol`, on the straight run from the
 /// point before them to the point after.
 fn join_straight_runs(points: Vec<[f64; 2]>, tol: f64) -> Vec<[f64; 2]> {
@@ -592,6 +625,34 @@ mod tests {
             close_short_segments(&line, 0.001),
             vec![[0.0, 0.0], [7.0, 0.0], [7.0, 4.0], [9.0, 4.0]]
         );
+    }
+
+    #[test]
+    fn short_steps_that_add_up_to_a_longer_one_are_reported() {
+        // Steps of 9, 9 and 9 millionths with a tolerance of 20 millionths: the first closes, the
+        // second (now 18 millionths from the first leg) closes, the third (27) is kept.
+        let stair = [
+            [0.0, 0.1],
+            [1.0, 0.1],
+            [1.0, 0.1 + 9e-6],
+            [2.0, 0.1 + 9e-6],
+            [2.0, 0.1 + 18e-6],
+            [3.0, 0.1 + 18e-6],
+            [3.0, 0.1 + 27e-6],
+            [4.0, 0.1 + 27e-6],
+            [5.0, 0.1 + 27e-6 + 1.0],
+        ];
+        let found = accumulated_step(&stair, 2e-5);
+        assert!(
+            found.is_some_and(|l| (l - 27e-6).abs() < 1e-12),
+            "{found:?}"
+        );
+        // One short step, closed whole: nothing accumulates.
+        let one = [[0.0, 0.0], [5.0, 0.0], [5.0, 1e-5], [9.0, 1e-5]];
+        assert_eq!(accumulated_step(&one, 2e-5), None);
+        // A kept step the line had is not an accumulated one.
+        let kept = [[0.0, 0.0], [5.0, 0.0], [5.0, 3e-5], [9.0, 3e-5]];
+        assert_eq!(accumulated_step(&kept, 2e-5), None);
     }
 
     #[test]

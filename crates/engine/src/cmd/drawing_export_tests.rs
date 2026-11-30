@@ -212,52 +212,85 @@ fn a_sheet_with_an_offset_section_exports_both_cuts() {
     }
 }
 
-/// The edges of `want` (model lengths) that `drawn` does not hold, by length, each drawn edge
-/// matching one wanted edge to within a part in 1e9; `None` when the drawing holds an edge that
-/// is not wanted (an extra or a wrong one). A lost edge is a defect of the drawing; whether it
-/// is excused is [`unexcused_losses`]'s decision, by its length.
-fn lost_edges(want: &[f64], drawn: &[f64]) -> Option<Vec<f64>> {
+/// An outline edge of a section, in the model: whether it runs level on paper, its midpoint
+/// measured from the outline's lower left corner, and its length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Edge {
+    level: bool,
+    at: (f64, f64),
+    length: f64,
+}
+
+/// The edges of `want` that `drawn` does not hold, each drawn edge matching one wanted edge of
+/// the same direction, to within a part in 1e9 of its length and `place` (a length, scaled to
+/// the part) of its midpoint; `None` when the drawing holds an edge that is not wanted (an
+/// extra, a wrong one, or one in the wrong place). A lost edge is a defect of the drawing;
+/// whether it is excused is [`unexcused_losses`]'s decision.
+fn lost_edges(want: &[Edge], drawn: &[Edge], place: f64) -> Option<Vec<Edge>> {
     let mut left = want.to_vec();
     for d in drawn {
-        let at = left.iter().position(|w| (w - d).abs() <= 1e-9 * w.max(*d))?;
+        let at = left.iter().position(|w| {
+            w.level == d.level
+                && (w.length - d.length).abs() <= 1e-9 * w.length.max(d.length)
+                && (w.at.0 - d.at.0).abs() <= place
+                && (w.at.1 - d.at.1).abs() <= place
+        })?;
         left.swap_remove(at);
     }
     Some(left)
 }
 
-/// How many of the body's tolerances long a lost outline edge may be and still be excused. The
-/// one defect it excuses is observed, not derived: a plain full section of the 1e-3 mm box
-/// (50 tolerances across) loses its 1e-3 mm edge in the hidden-line pass, an upstream main bug
-/// on a part of that size; 100 is twice that edge, so an edge of a 2e-3 mm part's size or more
-/// is always reported, at every part size. Remove it when that is fixed.
+/// How many of the body's tolerances a lost outline edge may be, and a part it is lost from may
+/// be across, and still be excused. The one defect it excuses is observed, not derived: a plain
+/// full section of the 1e-3 mm box (50 tolerances across) loses an edge in the hidden-line pass,
+/// an upstream main bug on a part of that size; 100 is twice that part. Remove it when that is
+/// fixed.
 const LOST_EDGE_TOLERANCES: f64 = 100.0;
 
-/// The lost edges ([`lost_edges`]) too long to be excused ([`LOST_EDGE_TOLERANCES`] of the
-/// body's tolerance `tol`), or every wanted edge when the drawing holds one that is not wanted.
-/// A lost edge is judged by its length against the tolerance, never counted: any number of
-/// edges at most that long may be lost, and one longer is a drawing defect whatever the size of
-/// the part it is on.
-fn unexcused_losses(want: &[f64], drawn: &[f64], tol: f64) -> Vec<f64> {
-    match lost_edges(want, drawn) {
-        Some(lost) => lost.into_iter().filter(|length| *length > LOST_EDGE_TOLERANCES * tol * (1.0 + 1e-9)).collect(),
+/// The lost edges ([`lost_edges`]) that are not excused, or every wanted edge when the drawing
+/// holds one that is not wanted. A lost edge is excused only when it is at most
+/// [`LOST_EDGE_TOLERANCES`] of the body's tolerance `tol` long AND the part it is lost from
+/// (`size` across) is itself no more than that many tolerances: an edge as short on a larger
+/// part is a drawing defect. Any number of such edges may be lost; none is counted. Positions
+/// match to a millionth of the part.
+fn unexcused_losses(want: &[Edge], drawn: &[Edge], tol: f64, size: f64) -> Vec<Edge> {
+    let bound = LOST_EDGE_TOLERANCES * tol * (1.0 + 1e-9);
+    let excused = |e: &Edge| e.length <= bound && size <= bound;
+    match lost_edges(want, drawn, 1e-6 * size) {
+        Some(lost) => lost.into_iter().filter(|e| !excused(e)).collect(),
         None => want.to_vec(),
     }
 }
 
-/// A lost edge is excused by its length against the tolerance, never by a count: 1e-3 mm edges
-/// (50 tolerances of 2e-5 mm) may be lost, as many as there are; a 1 mm edge, or one just past
-/// the bound, is reported even when it is the only one.
+/// A lost edge is excused by its length and its part's size against the tolerance, never by a
+/// count: on a part 1e-3 mm across (50 tolerances of 2e-5 mm), edges of 1e-3 mm may be lost, as
+/// many as there are; a lost edge of 1.9e-3 mm on a 100 mm part, a 1 mm edge, one just past the
+/// bound, or an edge of equal length drawn in the wrong place is reported.
 #[test]
 fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
     let tol = 2e-5;
-    let (short, long) = (1e-3, 1.0);
-    assert!(unexcused_losses(&[long, long, short, short], &[long, long], tol).is_empty());
-    assert_eq!(unexcused_losses(&[long, long, short, short], &[long, short, short], tol), vec![long]);
-    assert_eq!(unexcused_losses(&[long, short], &[short], tol), vec![long]);
-    assert_eq!(unexcused_losses(&[2.1e-3], &[], tol), vec![2.1e-3]);
-    assert!(unexcused_losses(&[2e-3], &[], tol).is_empty());
-    // An edge drawn that is not wanted excuses nothing.
-    assert_eq!(unexcused_losses(&[long, short], &[long, 0.3], tol), vec![long, short]);
+    let edge = |level: bool, x: f64, y: f64, length: f64| Edge { level, at: (x, y), length };
+    // A 1e-3 mm part: its two level edges and its two upright ones (2e-4 mm).
+    let size = 1e-3;
+    let all = [edge(true, 5e-4, 0.0, 1e-3), edge(true, 5e-4, 2e-4, 1e-3), edge(false, 0.0, 1e-4, 2e-4), edge(false, 1e-3, 1e-4, 2e-4)];
+    assert!(unexcused_losses(&all, &all[2..], tol, size).is_empty());
+    assert!(unexcused_losses(&all, &[], tol, size).is_empty());
+    // The same edges lost from a part past the bound are reported.
+    assert_eq!(unexcused_losses(&all, &all[1..], tol, 2.5e-3), vec![all[0]]);
+    // A 1.9e-3 mm edge on a 100 mm part, and a 1 mm edge on a 1 mm part, are reported.
+    let small = edge(true, 0.0, 0.0, 1.9e-3);
+    assert_eq!(unexcused_losses(&[small], &[], tol, 100.0), vec![small]);
+    let long = edge(true, 0.5, 0.0, 1.0);
+    assert_eq!(unexcused_losses(&[long], &[], tol, 1.0), vec![long]);
+    // One just past the bound is reported even on a part within it.
+    let past = edge(true, 0.0, 0.0, 2.1e-3);
+    assert_eq!(unexcused_losses(&[past], &[], tol, 1e-3), vec![past]);
+    // An edge of equal length drawn in the wrong place is not the wanted one: it is drawn
+    // though not wanted, so every wanted edge is reported.
+    let moved = Edge { at: (5e-4, 1e-4), ..all[0] };
+    assert_eq!(unexcused_losses(&all, &[moved], tol, size), all.to_vec());
+    // An edge not wanted excuses nothing.
+    assert_eq!(unexcused_losses(&all, &[edge(true, 0.0, 0.0, 0.3)], tol, size), all.to_vec());
 }
 
 /// An offset section of a box is cut exactly, closed with the view saying so, or refused in
@@ -286,14 +319,15 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
     use solidcraft_doc::drawing::cutting_line::MIN_LENGTH;
     use solidcraft_geom::paper::{Item, ObjectKind};
 
-    /// The section view's outline edges, as lengths in the model: level or upright on paper; the
-    /// hatch lines run at 45 degrees. `ratio` is the view's scale as paper over model.
-    fn outline_edges(s: &Session, sheet: u64, section: &Value, ratio: f64) -> Vec<f64> {
+    /// The section view's outline edges, in the model: level or upright on paper (the hatch
+    /// lines run at 45 degrees), their midpoints from the outline's lower left corner. `ratio`
+    /// is the view's scale as paper over model.
+    fn outline_edges(s: &Session, sheet: u64, section: &Value, ratio: f64) -> Vec<Edge> {
         const EPS: f64 = 1e-9;
         let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
         let paper = sheet_scene(s, sheet);
         let group = paper.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
-        group
+        let lines: Vec<_> = group
             .items
             .iter()
             .filter_map(|item| match item {
@@ -302,8 +336,18 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             })
             .flatten()
             .filter_map(|seg| match seg {
-                Seg2::Line { a, b } if (a.x - b.x).abs() < EPS || (a.y - b.y).abs() < EPS => Some((*b - *a).len() / ratio),
+                Seg2::Line { a, b } if (a.x - b.x).abs() < EPS || (a.y - b.y).abs() < EPS => Some((*a, *b)),
                 _ => None,
+            })
+            .collect();
+        let x0 = lines.iter().flat_map(|(a, b)| [a.x, b.x]).fold(f64::INFINITY, f64::min);
+        let y0 = lines.iter().flat_map(|(a, b)| [a.y, b.y]).fold(f64::INFINITY, f64::min);
+        lines
+            .iter()
+            .map(|(a, b)| Edge {
+                level: (a.y - b.y).abs() < EPS,
+                at: ((0.5 * (a.x + b.x) - x0) / ratio, (0.5 * (a.y + b.y) - y0) / ratio),
+                length: (*b - *a).len() / ratio,
             })
             .collect()
     }
@@ -327,8 +371,16 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
         run(&mut s0, "solid.box", json!({"length": k, "width": 0.5 * k, "height": 0.2 * k, "body_name": "Block"}));
         let tol = s0.model.state().body("Block").unwrap().body.record().tolerance;
         // The straight section of the same box, whose outline is its 4-edge side.
-        let straight = [k, k, 0.2 * k, 0.2 * k];
-        let jogged = [0.5 * k, 0.5 * k, 0.5 * k, 0.5 * k, 0.2 * k, 0.2 * k];
+        // The outline's edges by midpoint and length, from its lower left corner: the box's side
+        // is `k` across and `0.2k` up, and the jog at `0.5k` splits the level edges in two. Both
+        // shapes are the same top to bottom and left to right, so a mirrored view is the same.
+        let edge = |level: bool, x: f64, y: f64, length: f64| Edge { level, at: (x * k, y * k), length: length * k };
+        let sides = [edge(false, 0.0, 0.1, 0.2), edge(false, 1.0, 0.1, 0.2)];
+        let straight: Vec<Edge> = sides.into_iter().chain([edge(true, 0.5, 0.0, 1.0), edge(true, 0.5, 0.2, 1.0)]).collect();
+        let jogged: Vec<Edge> = sides
+            .into_iter()
+            .chain([edge(true, 0.25, 0.0, 0.5), edge(true, 0.75, 0.0, 0.5), edge(true, 0.25, 0.2, 0.5), edge(true, 0.75, 0.2, 0.5)])
+            .collect();
         {
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"length": k, "width": 0.5 * k, "height": 0.2 * k, "body_name": "Block"}));
@@ -339,7 +391,7 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             let line = json!({"kind": "full", "points": [[-0.1 * k, y], [1.1 * k, y]], "arrows": "right"});
             let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
             let drawn = outline_edges(&s, sheet, &section, ratio);
-            let lost = unexcused_losses(&straight, &drawn, tol);
+            let lost = unexcused_losses(&straight, &drawn, tol, k);
             if !lost.is_empty() {
                 failures.push(format!("box {k} mm: its straight section's outline loses {lost:?} (drawn {drawn:?})"));
             }
@@ -371,7 +423,7 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             let drawn = outline_edges(&s, sheet, &section, ratio);
             let hatched = view["hatches"].as_array().is_some_and(|h| h.len() == 1);
             let reason = view["reason"].as_str().unwrap_or_default().to_owned();
-            let whole = |outline: &[f64]| view["status"] == "drawn" && hatched && unexcused_losses(outline, &drawn, tol).is_empty();
+            let whole = |outline: &[Edge]| view["status"] == "drawn" && hatched && unexcused_losses(outline, &drawn, tol, k).is_empty();
             // A closed step is said: its length and the tolerance, and that it was closed.
             let says_closed = reason.contains("step") && reason.contains("tolerance") && reason.contains("closed") && !reason.contains("uncut");
             let refused = view["status"] == "drawn" && !reason.is_empty() && !hatched;

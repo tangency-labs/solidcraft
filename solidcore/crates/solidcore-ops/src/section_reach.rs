@@ -147,3 +147,10 @@ pub fn close_short_segments(points: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
 pub fn inner_segment_within(points: &[[f64; 2]], tol: f64) -> Option<f64> {
     kernel::inner_segment_within(points, tol)
 }
+
+/// The step left where steps that were each no longer than `tol` add up to a longer one, if
+/// there is one ([`kernel::accumulated_step`]).
+#[must_use]
+pub fn accumulated_step(points: &[[f64; 2]], tol: f64) -> Option<f64> {
+    kernel::accumulated_step(points, tol)
+}
