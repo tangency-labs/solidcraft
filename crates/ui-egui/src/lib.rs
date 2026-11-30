@@ -1933,6 +1933,11 @@ impl SolveApp {
             if !prefs::MSAA.contains(&p.msaa) {
                 p.msaa = prefs::Prefs::default().msaa;
             }
+            // Before the selection menu existed, the stock bar was saved as an explicit slot list.
+            // Newer saves record pick_mode even if the user deliberately removed the menu.
+            if v.get("pick_mode").is_none() && flag("pick_bodies").is_some() {
+                navigation_slots::upgrade_legacy_bar(&mut p.navigation_bar);
+            }
             self.ui.layout = p.layout;
             self.preferences = p;
         }
