@@ -148,7 +148,10 @@ mod tests {
         assert_eq!(a.triangles, b.triangles);
         assert_eq!(a.tri_face, b.tri_face);
         assert_eq!(a.edge_faces, b.edge_faces);
-        assert_eq!((a.seams.clone(), a.smooth_edges.clone(), a.sharp_edges.clone()), (b.seams.clone(), b.smooth_edges.clone(), b.sharp_edges.clone()));
+        assert_eq!(
+            (a.seams.clone(), a.smooth_edges.clone(), a.sharp_edges.clone()),
+            (b.seams.clone(), b.smooth_edges.clone(), b.sharp_edges.clone())
+        );
         assert_eq!((held.face_count(), held.edge_count()), (6, 12));
         assert_eq!(held.size().to_bits(), solid.size().to_bits(), "the same size, so the same tolerances");
         assert_eq!(
