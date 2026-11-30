@@ -7,10 +7,12 @@
 //! Not upstream (SolidCraft's tongue check, `crates/doc`'s `refuse_overlaps` and `meeting`, moved
 //! into the kernel so the layers above compute no geometry, docs/layers.md §1).
 //!
-//! Deviations: none (no upstream counterpart). No recursion. Each call reads every segment of its
-//! regions once, and [`shared_edge_ways`] each pair of their lines once.
+//! Deviations: none (no upstream counterpart). No recursion. [`shared_edge_ways`] reads each pair
+//! of its regions' lines once; [`overlap_across`] reads each segment of its regions' outer loops
+//! once, halving a curve's span until its reach is known to [`REACH`]
+//! ([`Region2::extent_along`], at most [`crate::prism::profile::MAX_EXTENT_PIECES`] pieces).
 
-use super::layout::{extremes, loop_box};
+use super::layout::loop_box;
 use super::plane::Planar;
 use super::Zone;
 use crate::math::Vec2;
@@ -19,6 +21,10 @@ use crate::prism::profile::{Region2, Seg2};
 /// How far (mm) a point may lie off a line and still lie on it, and how long a stretch two
 /// edges share must be to count: the planar booleans' rounding of the edges they cut.
 const ON_LINE: f64 = 1e-7;
+
+/// How closely (mm) [`overlap_across`] measures how far a curved edge reaches across a bend: well
+/// inside [`ON_LINE`], the planar booleans' rounding.
+const REACH: f64 = 1e-9;
 
 /// The sine of the angle below which two bends' lines are parallel ([`zones_cross`]).
 const PARALLEL: f64 = 1e-6;
@@ -54,8 +60,9 @@ pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
 /// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs into another piece
 /// where they overlap (`common`, their common part): measured across the bend, away from it on
 /// `a`'s side (the side its box's middle lies on), how far `a`'s far end lies past where `common`
-/// begins (its overrun), and how far `common` reaches (their overlap). Each is 0 at least. `None`
-/// for a zone of no length.
+/// begins (its overrun), and how far `common` reaches (their overlap). Each is 0 at least, and
+/// read off the regions' own edges, curves included, not a curve's control points. `None` for a
+/// zone of no length, or a region whose reach is not measured ([`Region2::extent_along`]).
 #[must_use]
 pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
     let e = way(zone)?;
@@ -68,17 +75,14 @@ pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f
         1.0
     };
     let n = e.perp() * side;
-    let span = |rs: &[Region2]| {
-        rs.iter()
-            .flat_map(Region2::loops)
-            .flat_map(|l| &l.segs)
-            .flat_map(|s| extremes(s, &[n]))
-            .map(|p| (p - m).dot(n))
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(v), hi.max(v))
-            })
-    };
-    let ((_, far), (lo, hi)) = (span(std::slice::from_ref(a)), span(common));
+    // Along `n`: where `a` ends, and where `common` begins and ends (holes lie inside an outline).
+    let (_, far) = a.extent_along(n, REACH)?;
+    let (lo, hi) = common
+        .iter()
+        .try_fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
+            let (l, h) = r.extent_along(n, REACH)?;
+            Some((lo.min(l), hi.max(h)))
+        })?;
     Some(((far - lo).max(0.0), (hi - lo).max(0.0)))
 }
 

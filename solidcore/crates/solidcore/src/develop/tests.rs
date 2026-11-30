@@ -2359,6 +2359,38 @@ fn a_piece_running_into_another_across_its_bend_reads_its_overrun_and_their_over
 }
 
 #[test]
+fn a_curved_pieces_overrun_across_its_bend_is_read_off_the_curve_not_its_control_points() {
+    // A piece from y 2 to the top of a cubic whose control points reach y 22: the curve itself
+    // reaches only 17 (2 + ¾ × 20, at its middle), so where it meets a part held from y 3 to 4 its
+    // far end lies 14 past where they first meet, not 19.
+    let z = zone_along_x(10.0, 2.0);
+    let piece = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: Vec2::new(1.0, 2.0),
+                    b: Vec2::new(9.0, 2.0),
+                },
+                Seg2::Cubic {
+                    p0: Vec2::new(9.0, 2.0),
+                    p1: Vec2::new(9.0, 22.0),
+                    p2: Vec2::new(1.0, 22.0),
+                    p3: Vec2::new(1.0, 2.0),
+                },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let read = overlap_across(&piece, &[rect(4.0, 3.0, 6.0, 4.0)], &z);
+    assert!(
+        read.is_some_and(
+            |(past, overlap)| (past - 14.0).abs() < 1e-6 && (overlap - 1.0).abs() < 1e-12
+        ),
+        "{read:?}"
+    );
+}
+
+#[test]
 fn the_edges_two_pieces_share_are_read_along_and_across_the_bend() {
     let z = zone_along_x(10.0, 2.0);
     let flange = rect(1.0, 2.0, 9.0, 12.0);
