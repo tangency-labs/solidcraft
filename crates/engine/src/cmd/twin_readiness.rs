@@ -67,13 +67,16 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Twin Readiness", 
          severity, then the shallower level), counts {errors, warnings, hints}, caps: [{kind, limit, found, detail}] (limits reached: \
          occurrences 5000, linked files read 16, joints 10000, levels 500, issues 500, motion link hints 50; the first three leave parts unjudged \
          and add a warning), notes. Mass: a body is doubtful with the \
-         Default material or when it adds 0 kg (open or not measured), unless its component has a physical override. Motion: an occurrence \
+         Default material or when it adds 0 kg (open or not measured), unless its component has a physical override (not a linked \
+         subassembly's own, whose parts are weighed on their own). Motion: an occurrence \
          at the top of an assembly with no joint and not grounded, a group joined to nothing grounded, and a part held only by relation \
          joints or assembly constraints; a moving joint value without limits, or without effort and velocity (joint.dynamics); a hint \
          where a revolute and a slider joint on one base move two parts no other joint chain connects and neither has a motion link (a pinion \
-         and a rack; a crank-slider needs none); a joint made as an assembly constraint is a hint at most. Links: a \
-         linked file that changed since this design read it (or has no bodies yet), a component whose bodies have another material than \
-         the file's, a linked design that defines joints this design does not show, a file that can't be reached; the files are read within \
+         and a rack; a crank-slider needs none); a joint made as an assembly constraint, or one a flexible occurrence of a linked \
+         subassembly carries from its design (given its limits there), is a hint at most. Links: a \
+         linked file that changed since this design read it (or has no bodies yet), a component whose bodies (or those of the components a \
+         linked subassembly keeps) have another material than the file's, a linked design that defines joints this design does not show \
+         (those its flexible occurrences carry excepted), a file that can't be reached; the files are read within \
          the design's folder scope. Read-only; pending moves are not looked at",
     )];
 
@@ -341,8 +344,14 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
                 format!("the mass analysis (assembly.mass_properties) failed, so mass reliability was not judged: {e}"),
             )),
             Ok(masses) => {
-                let overrides: HashSet<u64> =
-                    doc.components.iter().filter(|c| c.physical_override.as_ref().is_some_and(|p| p.is_sane())).map(|c| c.id).collect();
+                // A linked subassembly's own component keeps no replacing mass: its parts are
+                // weighed on their own (`Document::mass_values_of`).
+                let overrides: HashSet<u64> = doc
+                    .components
+                    .iter()
+                    .filter(|c| c.physical_override.as_ref().is_some_and(|p| p.is_sane()) && !doc.keeps_linked_components(c.id))
+                    .map(|c| c.id)
+                    .collect();
                 let mut placed: HashMap<u64, usize> = HashMap::new();
                 for o in &scoped {
                     *placed.entry(o.component).or_default() += 1;
@@ -518,6 +527,15 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
         }
     }
 
+    // The joints flexible occurrences of linked subassemblies carry from their linked designs
+    // (#5526), with the linked component they come from: they are changed in that design only.
+    let carried: HashMap<u64, u64> = doc
+        .links
+        .iter()
+        .filter_map(|(&top, link)| link.tree.as_ref().map(|tree| (top, tree)))
+        .flat_map(|(top, tree)| tree.flexible.values().flat_map(move |joints| joints.values().map(move |&joint| (joint, top))))
+        .collect();
+
     // Joint completeness: limits and dynamics of every value a joint moves.
     for j in doc.assembly.joints.iter().filter(|j| !j.suppressed && moves(j)).take(MAX_JOINTS) {
         let level = ctx.level_of(if j.a.occurrence != 0 { j.a.occurrence } else { j.b.occurrence });
@@ -527,8 +545,14 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
         accs.entry(level).or_default().motion.moving_joints += 1;
         let mut no_limit: Vec<&str> = Vec::new();
         let mut no_dynamics: Vec<&str> = Vec::new();
-        // A joint made as an assembly constraint is a mate more than a drive: a hint at most.
-        let made = j.constraint.is_some();
+        // A joint made as an assembly constraint is a mate more than a drive: a hint at most. So
+        // is a joint a linked design gives a flexible occurrence: what it lacks is given there.
+        let from = carried.get(&j.id).map(|top| ctx.name_of(*top));
+        let made = j.constraint.is_some() || from.is_some();
+        let there = from
+            .as_ref()
+            .map(|top| format!(". It is the linked subassembly `{top}`'s own joint: give it them in that design, then component.update_links"))
+            .unwrap_or_default();
         let mut limit_severity = Severity::Hint;
         for (i, dof) in j.kind.dofs().iter().enumerate() {
             if j.limits.get(i).copied().flatten().is_none() {
@@ -549,7 +573,7 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
                 IssueKind::MissingLimits,
                 limit_severity,
                 level,
-                format!("joint `{}` has no limits for: {}. A joint meant to turn without end can stay as it is", j.name, no_limit.join(", ")),
+                format!("joint `{}` has no limits for: {}. A joint meant to turn without end can stay as it is{there}", j.name, no_limit.join(", ")),
             );
             f.location.joint = Some(j.id);
             founds.push(f);
@@ -561,7 +585,7 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
                 IssueKind::MissingDynamics,
                 if made { Severity::Hint } else { Severity::Warning },
                 level,
-                format!("joint `{}` has no effort and velocity limits (joint.dynamics) for: {}", j.name, no_dynamics.join(", ")),
+                format!("joint `{}` has no effort and velocity limits (joint.dynamics) for: {}{there}", j.name, no_dynamics.join(", ")),
             );
             f.location.joint = Some(j.id);
             founds.push(f);
@@ -758,27 +782,40 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
                 founds.push(f);
             }
             let Some(design) = &child.design else { continue };
-            let defined: Vec<&Joint> = design.assembly.joints.iter().filter(|j| !j.suppressed).collect();
+            // A flexible occurrence of a linked subassembly carries the linked design's joints
+            // (#5526): only those none of its occurrences carries are hidden here.
+            let tree = link.tree.as_ref();
+            let flexible = tree.is_some_and(|tree| !tree.flexible.is_empty());
+            let carried_here: HashSet<u64> =
+                tree.into_iter().flat_map(|tree| tree.flexible.values().flat_map(|joints| joints.keys().copied())).collect();
+            let defined: Vec<&Joint> = design.assembly.joints.iter().filter(|j| !j.suppressed && !carried_here.contains(&j.id)).collect();
             if !defined.is_empty() {
                 accs.entry(level).or_default().links.hidden_child_joints += 1;
                 let moving = defined.iter().filter(|j| moves(j)).count();
-                let mut f = ctx.found(
-                    Category::Links,
-                    IssueKind::HiddenChildJoints,
-                    Severity::Warning,
-                    level,
+                let what = if flexible {
+                    format!(
+                        "the design linked as `{name}` defines {} joints ({moving} of them moving) that its flexible occurrences do not carry: \
+                         they are not solved, limited or exported here",
+                        defined.len()
+                    )
+                } else {
+                    let how = if tree.is_some() { " (component.link_mode with flexible: true carries them)" } else { "" };
                     format!(
                         "the design linked as `{name}` defines {} joints ({moving} of them moving) that this design does not show: they are \
-                         not solved, limited or exported here",
+                         not solved, limited or exported here{how}",
                         defined.len()
-                    ),
-                );
+                    )
+                };
+                let mut f = ctx.found(Category::Links, IssueKind::HiddenChildJoints, Severity::Warning, level, what);
                 f.location.component = Some(comp);
                 f.location.file = Some(shown.clone());
                 founds.push(f);
             }
             let mut differing: Vec<String> = Vec::new();
-            for body in bodies_by_owner.get(&comp).into_iter().flatten().copied() {
+            // A linked subassembly's bodies belong to the components it keeps for the design's (#5526).
+            let kept = link.tree.as_ref().into_iter().flat_map(|tree| tree.components.values().copied());
+            let owners_here: BTreeSet<u64> = std::iter::once(comp).chain(kept).collect();
+            for body in owners_here.iter().filter_map(|owner| bodies_by_owner.get(owner)).flatten().copied() {
                 if design.materials.contains_key(body)
                     && doc.body_material(body) != design.body_material(body)
                     && !differing.iter().any(|d| d == body)

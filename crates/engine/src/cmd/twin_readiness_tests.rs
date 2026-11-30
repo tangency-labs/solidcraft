@@ -413,6 +413,77 @@ fn a_copy_with_another_material_than_its_file_has_diverged() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A linked subassembly's bodies belong to the components it keeps for its design's (#5526):
+/// one of them given another material than the file's has diverged too.
+#[test]
+fn a_kept_part_with_another_material_than_its_file_has_diverged() {
+    let dir = temp("diverged-kept");
+    let path = dir.join("pair.sc");
+    let mut c = Session::default();
+    part(&mut c, "Left", [0.0, 0.0, 0.0], "Brass");
+    part(&mut c, "Right", [20.0, 0.0, 0.0], "Brass");
+    run(&mut c, "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    let made = run(&mut s, "component.insert_design", json!({"path": path, "name": "Pair", "structure": true}));
+    ground(&mut s, "Pair");
+    let comp = made["component"].as_u64().unwrap();
+    let left = s.doc.find_component("Left").unwrap();
+    assert_eq!(s.doc.link_keeping_component(left), Some(comp), "the part is kept for the design's: {made}");
+    assert_eq!(kinds(&readiness(&mut s), "links"), Vec::<String>::new());
+
+    run(&mut s, "material.assign", json!({"bodies": ["LeftBody"], "material": "Copper"}));
+    let r = readiness(&mut s);
+    assert_eq!(kinds(&r, "links"), ["diverged_link"], "{r}");
+    let i = issue(&r, "diverged_link");
+    assert_eq!(i["where"]["component"], comp, "{r}");
+    assert!(i["what"].as_str().unwrap().contains("LeftBody"), "{r}");
+    assert_eq!(r["levels"][0]["links"]["diverged"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A grounded part and an arm on a hinge with neither limits nor dynamics, in the Default material.
+fn save_bare_mechanism(path: &Path) {
+    let mut c = Session::default();
+    part(&mut c, "Base", [0.0, 0.0, 0.0], "Default");
+    part(&mut c, "Arm", [20.0, 0.0, 0.0], "Default");
+    ground(&mut c, "Base");
+    pin(&mut c, "revolute", "Hinge", "Base", "Arm", [15.0, 5.0, 0.0], [0.0, 0.0, 1.0]);
+    run(&mut c, "file.save", json!({"path": path}));
+}
+
+/// The joints a flexible occurrence of a linked subassembly carries from its design (#5526) are
+/// not hidden, and what they lack is given in that design: a hint that says so, not a warning.
+/// Made rigid, the occurrence carries none and the design's joint is hidden again.
+#[test]
+fn the_joints_a_flexible_occurrence_carries_are_not_hidden_and_are_completed_in_their_design() {
+    let dir = temp("flexible");
+    let path = dir.join("mechanism.sc");
+    save_bare_mechanism(&path);
+    let mut s = Session::default();
+    let made = run(&mut s, "component.insert_design", json!({"path": path, "name": "Child", "flexible": true}));
+    ground(&mut s, "Child");
+    let comp = made["component"].as_u64().unwrap();
+    assert!(s.doc.links[&comp].tree.as_ref().is_some_and(|tree| !tree.flexible.is_empty()), "flexible: {made}");
+    let hinge = joint_id(&s, "Hinge");
+    assert_ne!(hinge, 0, "the design's hinge is a joint here: {:?}", s.doc.assembly.joints);
+
+    let r = readiness(&mut s);
+    assert_eq!(kinds(&r, "links"), Vec::<String>::new(), "{r}");
+    assert_eq!(r["levels"][0]["links"]["hidden_child_joints"], 0, "{r}");
+    for kind in ["missing_limits", "missing_dynamics"] {
+        let i = issue(&r, kind);
+        assert_eq!((i["severity"].clone(), i["where"]["joint"].clone()), (json!("hint"), json!(hinge)), "{r}");
+        assert!(i["what"].as_str().unwrap().contains("linked subassembly `Child`"), "{r}");
+    }
+
+    run(&mut s, "component.link_mode", json!({"component": comp, "flexible": false}));
+    let r = readiness(&mut s);
+    assert_eq!(kinds(&r, "links"), ["hidden_child_joints"], "{r}");
+    assert!(issue(&r, "hidden_child_joints")["what"].as_str().unwrap().contains("flexible: true carries them"), "{r}");
+    assert!(kinds(&r, "motion").iter().all(|k| k != "missing_dynamics"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_cap_that_is_reached_is_reported() {
     // Occurrences: the mass analysis, which cannot be cut down, is left out and says so.

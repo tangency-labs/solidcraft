@@ -540,9 +540,16 @@ fn parts(
         }
         let decals = decal_files(&options.decals, c, &format!("{stem}-{label}"), names, out);
         let saved = doc.components.iter().find(|x| x.id == c).and_then(|x| x.physical_override);
-        let physical_override = saved.filter(PhysicalOverride::is_sane);
+        let mut physical_override = saved.filter(PhysicalOverride::is_sane);
         if saved.is_some() && physical_override.is_none() {
             out.warnings.push(format!("the physical override of `{label}` is not usable numbers: ignored"));
+        }
+        // A linked subassembly's parts are weighed on their own: a replacing mass would count them twice.
+        if physical_override.is_some() && doc.keeps_linked_components(c) {
+            physical_override = None;
+            out.warnings.push(format!(
+                "the physical override of `{label}` is left out: it keeps the components of its linked design, which are weighed on their own"
+            ));
         }
         if physical_override.is_some_and(|o| o.inertia.is_none()) && masses.is_empty() {
             out.warnings.push(format!("the physical override of `{label}` has no inertia and no closed body to work one out from: ignored"));

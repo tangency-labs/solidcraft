@@ -5655,6 +5655,27 @@ impl DesignLink {
 }
 
 impl Document {
+    /// Whether component `component` is a linked subassembly's own component: its link keeps the
+    /// linked design's components as components of their own here ([`LinkTree::components`]),
+    /// each weighed by its own bodies.
+    pub fn keeps_linked_components(&self, component: u64) -> bool {
+        self.links.get(&component).and_then(|link| link.tree.as_ref()).is_some_and(|tree| !tree.components.is_empty())
+    }
+
+    /// The mass values a mass report applies for component `c` ([`Component::mass_values`]),
+    /// except a replacing mass saved for a linked subassembly's own component
+    /// ([`Self::keeps_linked_components`]): its parts are weighed on their own, so a mass that
+    /// stands for the whole subassembly would count them twice. `component.physical_override`
+    /// refuses to save one; one saved before is left out, and the reports that can say so do.
+    pub fn mass_values_of(&self, c: &Component) -> Option<(PhysicalOverride, OverrideMode)> {
+        c.mass_values().filter(|(_, mode)| !(*mode == OverrideMode::Replace && self.keeps_linked_components(c.id)))
+    }
+
+    /// The components whose replacing mass values [`Self::mass_values_of`] leaves out.
+    pub fn ignored_replacing_masses(&self) -> impl Iterator<Item = &Component> + '_ {
+        self.components.iter().filter(|c| c.mass_values().is_some() && self.mass_values_of(c).is_none())
+    }
+
     /// The linked component that keeps component `component` for one of its linked design's own
     /// components ([`LinkTree`]): the linked design decides what it is and where it sits.
     /// `None` for any other component, a linked one included.
@@ -6695,7 +6716,7 @@ impl Document {
                 continue;
             }
             let replaced =
-                self.components.iter().find(|c| c.id == owner).and_then(Component::mass_values).is_some_and(|(_, m)| m == OverrideMode::Replace);
+                self.components.iter().find(|c| c.id == owner).and_then(|c| self.mass_values_of(c)).is_some_and(|(_, m)| m == OverrideMode::Replace);
             if replaced {
                 continue;
             }

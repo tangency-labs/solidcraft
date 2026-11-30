@@ -808,7 +808,7 @@ impl<'a> Tree<'a> {
         if holds == Holds::Own {
             // Mass values saved for the component replace its bodies' mass, or come on top of it;
             // only a list asked to apply them looks.
-            let values = if self.overrides { self.components.get(&id).and_then(|c| c.mass_values()) } else { None };
+            let values = if self.overrides { self.components.get(&id).and_then(|c| self.doc.mass_values_of(c)) } else { None };
             if !matches!(values, Some((_, OverrideMode::Replace))) {
                 for body in self.own_bodies(id) {
                     add(&mut total, self.measure(body));

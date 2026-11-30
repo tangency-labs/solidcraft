@@ -474,6 +474,58 @@ fn a_step_insert_can_carry_the_catalogue_mass() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A linked subassembly's own component (#5526: its link keeps the linked design's three parts as
+/// components, each weighed by its own bodies) takes no replacing mass, which would count them
+/// twice: the call is refused, and one saved before is left out by the mass report (with a
+/// warning), the properties and the bill of materials.
+#[test]
+fn a_linked_subassembly_takes_no_replacing_mass_and_one_saved_before_is_left_out() {
+    let dir = folder("subassembly");
+    let unit = dir.join("unit.sc");
+    let mut child = Session::default();
+    block(&mut child, "A", [10.0, 10.0, 10.0], Some("Steel"));
+    block(&mut child, "B", [10.0, 20.0, 10.0], Some("Steel"));
+    block(&mut child, "C", [10.0, 10.0, 30.0], Some("Steel"));
+    run(&mut child, "file.save", json!({"path": unit}));
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": true}))["component"].as_u64().unwrap();
+    assert!(s.doc.keeps_linked_components(top), "three parts kept: {:?}", s.doc.links.get(&top).and_then(|l| l.tree.as_ref()));
+    let total = |r: &Value| r["occurrences"].as_array().into_iter().flatten().filter_map(|o| o["mass"]["mass_kg"].as_f64()).sum::<f64>();
+    let bodies = total(&run(&mut s, "assembly.mass_properties", apply()));
+    assert!(bodies > 0.0);
+    let properties = run(&mut s, "component.properties", json!({"component": top}));
+    let bom = run(&mut s, "assembly.bom", json!({"mass": true}));
+
+    // Refused, inertia given or not.
+    for params in [json!({"component": top, "mass": 5.0, "inertia": [0.1, 0.1, 0.1, 0, 0, 0]}), json!({"component": top, "mass": 5.0})] {
+        let refused = s.execute("component.physical_override", &params).expect_err("a replacing mass on a linked subassembly");
+        assert!(refused.to_string().contains("keeps the components of its linked design"), "{refused}");
+    }
+    assert!(s.doc.components.iter().all(|c| c.physical_override.is_none()));
+
+    // Saved before (an older file): left out wherever the overrides apply.
+    let at = s.doc.components.iter().position(|c| c.id == top).unwrap();
+    s.doc_mut().components[at].physical_override =
+        Some(solidcraft_doc::PhysicalOverride { mass: 5.0, com: None, inertia: Some([0.1, 0.1, 0.1, 0.0, 0.0, 0.0]) });
+    let r = run(&mut s, "assembly.mass_properties", apply());
+    near(total(&r), bodies, 1e-12);
+    assert!(of_component(&r, top).get("mass_override").is_none(), "{r}");
+    let warned = |r: &Value| r["warnings"].as_array().into_iter().flatten().any(|w| w.as_str().is_some_and(|w| w.contains("override is left out")));
+    assert!(warned(&r), "{r}");
+    assert!(!warned(&run(&mut s, "assembly.mass_properties", json!({}))), "only a call that applies overrides says so");
+    let flagged = run(&mut s, "component.properties", json!({"component": top, "apply_overrides": true}));
+    assert_eq!(flagged["total"]["mass_g"], properties["total"]["mass_g"], "{flagged}");
+    // The properties say so too, for a component they count, and only when asked to apply overrides.
+    assert!(warned(&flagged), "{flagged}");
+    assert!(!warned(&run(&mut s, "component.properties", json!({"component": top}))), "only a call that applies overrides says so");
+    assert!(warned(&run(&mut s, "component.properties", json!({"component": "root", "apply_overrides": true}))));
+    let occurrence = s.doc.occurrences.iter().find(|o| o.component == top).map(|o| o.id).expect("an occurrence of the subassembly");
+    assert!(warned(&run(&mut s, "occurrence.properties", json!({"occurrence": occurrence, "apply_overrides": true}))));
+    let bom_flagged = run(&mut s, "assembly.bom", json!({"mass": true, "apply_overrides": true}));
+    assert_eq!(bom_flagged["total_mass_g"], bom["total_mass_g"], "{bom_flagged}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn the_new_parameters_are_in_the_published_schemas() {
     for (command, key) in [

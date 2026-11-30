@@ -10,7 +10,7 @@
 //! joints become linear links at their ratio, keeping the offset they have now. The run starts
 //! where the assembly is, at rest; the design does not move.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
 use serde_json::Value;
@@ -148,6 +148,10 @@ pub(crate) fn model_of_with(s: &Session, gravity: Vec3, options: MassOptions) ->
     let mass = assembly_with(&doc, &state, options)?;
     let group_of: BTreeMap<u64, usize> = mass.occurrences.iter().map(|o| (o.occurrence, o.group)).collect();
     let mut model = Model { gravity, ..Model::default() };
+    let fixed_groups: BTreeSet<usize> = mass.groups.iter().filter(|g| g.fixed).map(|g| g.group).collect();
+    let moving_components: BTreeSet<u64> = mass.occurrences.iter().filter(|o| !fixed_groups.contains(&o.group)).map(|o| o.component).collect();
+    let incomplete: Vec<IncompleteMassBody> =
+        mass.incomplete_mass_bodies.iter().filter(|b| moving_components.contains(&b.component)).cloned().collect();
     let mut map = Mapping {
         bodies: BTreeMap::new(),
         joints: Vec::new(),
@@ -159,7 +163,7 @@ pub(crate) fn model_of_with(s: &Session, gravity: Vec3, options: MassOptions) ->
         group_of: group_of.clone(),
         names: BTreeMap::new(),
         dynamics: BTreeMap::new(),
-        incomplete: mass.incomplete_mass_bodies.clone(),
+        incomplete,
     };
     for g in &mass.groups {
         if g.fixed {

@@ -431,7 +431,7 @@ type MassNotes = HashMap<u64, (Option<String>, Option<String>)>;
 fn mass_notes(doc: &solidcraft_doc::Document) -> MassNotes {
     doc.components
         .iter()
-        .filter(|c| c.mass_values().is_some())
+        .filter(|c| doc.mass_values_of(c).is_some())
         .filter_map(|c| {
             let (source, reference) = c.mass_provenance();
             (source.is_some() || reference.is_some()).then(|| (c.id, (source.map(|s| s.as_str().to_string()), reference.map(str::to_string))))

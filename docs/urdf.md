@@ -99,7 +99,11 @@ set. In a chain, each step uses the values of the joint value it follows.
   values at every placement. `mode: "add"` saves values that come on top of the bodies' instead;
   an exported robot adds its mass to the link's, by the parallel-axis rule. `source` (catalogue, weighed, computed) and
   `reference` record where the values come from, and `fit_density` / `fit_material` work out the
-  density one material would need to weigh `mass`.
+  density one material would need to weigh `mass`. A linked subassembly's own component (a link
+  that keeps its design's components) takes no replacing mass: its parts are weighed on their own,
+  so the call is refused, and one saved before is left out by the properties, the bill of
+  materials, the mass report and the exports (with a warning in the mass report and the exports).
+  Give the mass to its parts, or save what comes on top with `mode: "add"`.
 - **Open surfaces** are drawn but add no mass or collision, with a warning naming them.
 - **A link with no mass** (only surfaces, no bodies, or a chain's in-between link) gets a token
   mass of 1e-6 kg and inertia of 1e-12 kg m², because Gazebo drops massless links and breaks

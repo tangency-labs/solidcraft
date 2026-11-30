@@ -11,7 +11,7 @@ use solidcraft_doc::{
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::inertia::{self, Tensor3};
 
-use super::super::mass_properties::{MassBody, gap_reason, overridden};
+use super::super::mass_properties::{MassBody, gap_reason, ignored_override, overridden};
 use crate::params::bad;
 use crate::schema::component::{
     BodyProperties, BoundingBox, InertiaAbout, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties,
@@ -406,6 +406,17 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
                     ),
                 ));
             }
+            // A linked subassembly's parts are weighed on their own: a mass standing for all of it
+            // would count them twice (#5526 made such components; reports leave one saved before out).
+            if mode == OverrideMode::Replace && s.doc.keeps_linked_components(id) {
+                let name = s.doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "{name} keeps the components of its linked design, each weighed by its own bodies: a replacing mass would count them twice. Give the mass to its parts (component.physical_override on each, or in the linked design), save what comes on top with mode add, or make it one component (component.link_mode with structure: false)"
+                    ),
+                ));
+            }
             // An addition is a point mass without an inertia of its own; only a replacement needs the bodies'.
             if mode == OverrideMode::Replace
                 && inertia.is_none()
@@ -749,7 +760,7 @@ fn measure(
         let records: HashMap<u64, &Component> = doc.components.iter().map(|c| (c.id, c)).collect();
         let mut changed = false;
         for (at, (component, transform)) in active_placements.iter().enumerate() {
-            let Some((values, mode)) = records.get(component).copied().and_then(Component::mass_values) else { continue };
+            let Some((values, mode)) = records.get(component).copied().and_then(|c| doc.mass_values_of(c)) else { continue };
             let own: Vec<MassBody> = parts
                 .iter()
                 .zip(&part_placement)
@@ -782,6 +793,8 @@ fn measure(
             moment = parts.iter().fold(Vec3::ZERO, |sum, part| sum + part.1 * part.0);
         }
         let counted: HashSet<u64> = active_placements.iter().map(|(component, _)| *component).collect();
+        // A linked subassembly's component counted here whose saved replacing mass is left out.
+        warnings.extend(doc.ignored_replacing_masses().filter(|c| counted.contains(&c.id)).map(|c| ignored_override(&c.name)));
         mass_gaps = doc
             .mass_gaps(&state, |component| counted.contains(&component))
             .into_iter()

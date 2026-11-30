@@ -56,7 +56,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
          groups as at the first; refused for a design of 100000 placements or more); apply_overrides?: bool (default false: the \
          bodies' mass alone, as before; true: a component with mass values saved by component.physical_override (replace: they \
          stand for its own bodies; add: they come on top) counts by them at every depth, with its centre of mass and inertia when \
-         given) → occurrences: \
+         given; a replacing mass saved for a linked subassembly's own component, whose parts are weighed on their own, is left out \
+         with a warning) → occurrences: \
          [{occurrence (0: the design's own bodies), name, component, path, group, fixed, frame \
          {origin, x, y, z}, bodies: [{name, material, density_g_cm3, closed, volume_mm3, mass_kg}], open_bodies_skipped, mass, \
          mass_override? (with apply_overrides: {mode, source?, reference?})}], \
@@ -226,6 +227,14 @@ pub struct MassOptions {
     /// List an occurrence inside a subassembly placed more than once at each of its placements
     /// (`every_placement`), not at the first one only.
     pub every_placement: bool,
+}
+
+/// The warning for a linked subassembly's component whose replacing mass values are left out
+/// ([`Document::mass_values_of`]).
+pub(crate) fn ignored_override(component: &str) -> String {
+    format!(
+        "`{component}` keeps the components of its linked design, which are weighed on their own: its replacing mass override is left out, as it would count them twice. Give the mass to its parts here or in the linked design, or use mode add for what comes on top"
+    )
 }
 
 /// How a [`MassGapReason`] reads in a reply.
@@ -576,6 +585,9 @@ pub fn assembly_with(doc: &Document, state: &ModelState, options: MassOptions) -
     // Only a call that applies overrides looks at the components' saved mass values.
     let component_by_id: HashMap<u64, &Component> =
         if options.apply_overrides { doc.components.iter().map(|c| (c.id, c)).collect() } else { HashMap::new() };
+    if options.apply_overrides {
+        warnings.extend(doc.ignored_replacing_masses().map(|c| ignored_override(&c.name)));
+    }
     let mut occurrences = Vec::with_capacity(ids.len());
     let mut totals: Vec<Option<MassBody>> = Vec::with_capacity(ids.len());
     // Per occurrence, its bodies whose inertia is known taken as one (all of them when none is
@@ -594,7 +606,7 @@ pub fn assembly_with(doc: &Document, state: &ModelState, options: MassOptions) -
             return Err(out_of_range());
         }
         let record = component_by_id.get(&component).copied();
-        let values = record.and_then(Component::mass_values);
+        let values = record.and_then(|c| doc.mass_values_of(c));
         // Values that replace the bodies' mass make what the bodies lack (an open body, an
         // unknown inertia) beside the point.
         let replaced = matches!(values, Some((_, OverrideMode::Replace)));
