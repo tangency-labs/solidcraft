@@ -1740,9 +1740,8 @@ type Miss = (usize, usize, f64, f64);
 ///   `TANGENT_TOL`, and larger ones in the first spans from an end, can be fitted past `K`. The
 ///   polyline, not the chord, so that a hairpin is split;
 /// - it is an end span at an end where a target gives two derivatives and its half width is
-///   below [`G2_END_FLOOR`] (the mesh is shared, so a miss of any target there counts, and
-///   grading leaves such an end span as it is), or any span whose half width is below
-///   `2 BREAK_GAP` ([`BREAK_GAP`]).
+///   below [`G2_END_FLOOR`] (the mesh is shared, so a miss of any target there counts), or
+///   any span whose half width is below `2 BREAK_GAP` ([`BREAK_GAP`]).
 ///
 /// More than [`MAX_SPANS`] spans refuse as the worst misfit of the round. Each round that does
 /// not return splits a span or refuses, so at most `MAX_SPANS` rounds run; the kernel's cancel
