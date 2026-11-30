@@ -2,8 +2,9 @@
 //! work ([`entry_state`]), and the compact card under the button that lists them ([`show`]).
 //!
 //! The card opens while the pointer rests on the button (or on the card, or on the gap between
-//! them) when there is something to look at, and on a right click, which keeps it until a click
-//! elsewhere, Escape or a pick. A row names a design and opens the Assistant there.
+//! them) when there is something to look at. A right click on the button stays the bar's item menu,
+//! as for every other item, and puts the card away. A row names a design and opens the Assistant
+//! there.
 
 use super::tab_status::{AssistantOverview, TabStatus, assistant_overview, busy_text, tab_status_text};
 use super::{AssistantMark, assistant_mark, assistant_state_text, reveal, shown};
@@ -19,8 +20,8 @@ const GAP: f32 = 4.0;
 
 /// The button's mark for these facts, most pressing first: requests waiting for an answer, then
 /// several Assistants (or one in another design) working, then the shown design alone working (the
-/// spinner), then a finished turn nobody has looked at, a failure in any design, a sign-in any
-/// design needs, and last the shown design's own mark.
+/// spinner), then a failure in any design, a sign-in any design needs, a finished turn nobody has
+/// looked at, and last the shown design's own mark (Waiting > Working > Error > NeedsAuth > Done).
 pub(crate) fn state_for(
     mark: AssistantMark,
     waiting_total: usize,
@@ -39,14 +40,14 @@ pub(crate) fn state_for(
     if busy_tabs == 1 && mark == AssistantMark::Busy {
         return AssistantEntryState::Busy;
     }
-    if unread_done_tabs > 0 {
-        return AssistantEntryState::UnreadDone;
-    }
     if any_error {
         return AssistantEntryState::Stopped;
     }
     if any_needs_auth {
         return AssistantEntryState::NeedsAuth;
+    }
+    if unread_done_tabs > 0 {
+        return AssistantEntryState::UnreadDone;
     }
     match mark {
         AssistantMark::Quiet => AssistantEntryState::Quiet,
@@ -86,9 +87,8 @@ fn worth_a_look(overview: &AssistantOverview) -> bool {
 /// What the card remembers between frames.
 #[derive(Clone, Copy, Default)]
 struct Card {
-    /// A right click opened it: it stays until a click elsewhere, Escape or a pick.
-    pinned: bool,
-    /// A pick or a click elsewhere closed it: it stays shut until the pointer leaves.
+    /// A pick, a click on the button or elsewhere, or a right click closed it: it stays shut until
+    /// the pointer leaves.
     dismissed: bool,
     /// Where it was drawn last frame.
     rect: Option<Rect>,
@@ -122,18 +122,14 @@ pub(crate) fn show(
 ) -> bool {
     let id = card_id(ctx);
     let mut card = ctx.data(|data| data.get_temp::<Card>(id)).unwrap_or_default();
-    if customizing || !shown(app) {
+    // An open menu (the bar's item menu after a right click on the button, or any other) is on the
+    // same layer: the card stays away rather than cover it.
+    if customizing || !shown(app) || app.viewport.context_menu.is_some() {
         ctx.data_mut(|data| data.remove::<Card>(id));
         return false;
     }
-    if response.secondary_clicked() {
-        card.pinned = true;
-        card.dismissed = false;
-        // The card answers this right click: the bar's item menu stays shut (it opens while customizing).
-        crate::app_bar::claim_tab_context_click(ctx);
-    } else if response.clicked() {
-        // A left click toggles the panel; the card has done its job.
-        card.pinned = false;
+    // A left click toggles the panel and a right click opens the bar's item menu: the card gives way.
+    if response.clicked() || response.secondary_clicked() {
         card.dismissed = true;
     }
     // The pointer is on the button, on the card, or between them.
@@ -147,7 +143,7 @@ pub(crate) fn show(
     if !near {
         card.dismissed = false;
     }
-    if !(card.pinned || (near && !card.dismissed && worth_a_look(overview))) {
+    if !(near && !card.dismissed && worth_a_look(overview)) {
         card.rect = None;
         ctx.data_mut(|data| data.insert_temp(id, card));
         return false;
@@ -175,13 +171,10 @@ pub(crate) fn show(
     card.rect = Some(rect);
     let pressed_elsewhere = ctx.input(|input| input.pointer.any_pressed())
         && ctx.input(|input| input.pointer.interact_pos()).is_some_and(|at| !rect.contains(at) && !button.contains(at));
-    // Escape that closes the card is the card's: no other handler gets it too.
-    let escape = card.pinned && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     // A file loading into the window keeps the tabs as they are: the pick waits.
     let pick = pick.filter(|_| !app.file_load_holds());
-    let closing = pick.is_some() || pressed_elsewhere || escape;
+    let closing = pick.is_some() || pressed_elsewhere;
     if closing {
-        card.pinned = false;
         card.dismissed = true;
         card.rect = None;
     }
@@ -189,10 +182,12 @@ pub(crate) fn show(
     if let Some(index) = pick {
         // Also for the shown design: it leaves the start page, as a click on its tab does.
         crate::documents::switch(app, index);
-        // `switch` does nothing while a file dialog or a save is open.
+        // `switch` does nothing while a file dialog or a save is open, and the pick then waits.
         if app.docs.active == index {
             reveal(app);
-            // Looking at the design's Assistant is seeing what it finished.
+            // Looking at the design's Assistant is seeing what it finished. `switch` clears the mark
+            // only on a change of tab or over the start page; a row for the design already in view
+            // shows its Assistant too, so the mark goes here as well.
             app.agent_chat.unread_done = false;
         }
     }

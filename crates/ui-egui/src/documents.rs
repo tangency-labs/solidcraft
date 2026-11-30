@@ -728,8 +728,17 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     if app.file_picker_busy() {
         return;
     }
-    app.home.open = false;
-    if i == app.docs.active || i >= app.docs.slots.len() {
+    let over_home = std::mem::replace(&mut app.home.open, false);
+    // A single design has no slots: its tab is still tab 0.
+    if i >= app.docs.count() {
+        return;
+    }
+    if i == app.docs.active {
+        // Only over the start page does this show the design again: what its Assistant finished is
+        // then seen. A design already in view (a click on its tab, a save prompt) keeps the mark.
+        if over_home {
+            app.agent_chat.unread_done = false;
+        }
         return;
     }
     let Some(incoming) = app.docs.slots.get_mut(i).and_then(Option::take) else {

@@ -1831,9 +1831,7 @@ pub fn tab_context_click_claimed(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(key)) == Some(ctx.cumulative_frame_nr())
 }
 
-/// Takes this frame's secondary click for the caller's own menu or card: the bar's item menu
-/// ([`tab_context_click_claimed`]) then stays shut. Per window and per frame; nothing carries over.
-pub fn claim_tab_context_click(ctx: &egui::Context) {
+fn claim_tab_context_click(ctx: &egui::Context) {
     let key = egui::Id::unique(("sc_tab_context_click", ctx.viewport_id()));
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| d.insert_temp(key, frame));
