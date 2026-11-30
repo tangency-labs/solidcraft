@@ -12,7 +12,7 @@ use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Ske
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, str_, vec3};
+use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
     IsoCurveParams, LinkMade, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink, SketchBreakLinkParams,
@@ -646,6 +646,13 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
 /// edit's solve the other side to keep. A sketch that does not solve that way keeps its stored
 /// geometry, with the links moved.
 pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> Vec<String> {
+    refresh_detail(s, doc, id, sk, &mut Vec::new())
+}
+
+/// [`refresh`], also saying in `lost` which links the sketch fails for because the name of their
+/// face, edge or vertex finds nothing any more (the sketch is then not solved further, and the
+/// warning says so).
+pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
     // A 3D sketch's curves may be held to its 2D geometry and to model planes (#10616): their
     // places are refreshed with the links.
     if sk.links.is_empty() && sk.wires.is_empty() {
@@ -675,7 +682,12 @@ pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> 
     // edited, that is what the refresh says.
     let warnings = match refreshed {
         Ok(warnings) => warnings,
-        Err(e) => return vec![e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string()],
+        Err(e) => {
+            if let solidcraft_doc::DocError::LostProjections { links, .. } = &e {
+                lost.extend(links.iter().cloned());
+            }
+            return vec![e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string()];
+        }
     };
     if let Ok(stored) = sketch_store::read(&doc, id)
         && sk.positions_in(stored).is_some()
@@ -1203,7 +1215,7 @@ fn iso_curve(s: &mut Session, p: &Value) -> Result<Value> {
         None => "u".to_string(),
         Some(Value::String(d)) if d.eq_ignore_ascii_case("u") || d.eq_ignore_ascii_case("v") => d.to_ascii_lowercase(),
         Some(v) => {
-            let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
+            let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
             format!("{},{},{}", d.x, d.y, d.z)
         }
     };
