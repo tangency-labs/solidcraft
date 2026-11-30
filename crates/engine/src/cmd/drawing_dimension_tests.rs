@@ -3525,3 +3525,81 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
     }
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
 }
+
+/// A drawing whose units are micrometres spelled with Greek mu (`\u{3bc}m`) scales dimension
+/// numbers, `{value}` templates, layout boxes, undo/redo and saved drawings identically to `\u{b5}m`
+/// and `um`: 25.4 mm reads 25400.00 and a 6 mm hole reads Ø6000.00.
+#[test]
+fn dimensions_follow_greek_mu_drawing_units_across_templates_undo_and_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 25.4, "width": 20, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 22, "base": [12.7, -1, 5], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+
+    let plain_length = add(&mut s, view, json!({"length": {"edge": [12.7, 0, 10]}}))["dimension"].clone();
+    let templated_linear = run(
+        &mut s,
+        ADD,
+        json!({
+            "view": ids::encode(view),
+            "kind": {"linear": {"a": [0, 0, 0], "b": [25.4, 0, 0], "direction": "horizontal"}},
+            "override_text": "L = {value}",
+        }),
+    )["dimension"]
+        .clone();
+    let hole = json!({"body": "Box", "index": round_index(&s, [12.7, 0.0, 5.0], 3.0)});
+    let templated_radial = run(
+        &mut s,
+        ADD,
+        json!({
+            "view": ids::encode(view),
+            "kind": {"radial": {"edge": hole}},
+            "override_text": "2× {value} THRU",
+        }),
+    )["dimension"]
+        .clone();
+
+    let assert_texts = |s: &mut Session, plain: &str, linear: &str, radial_num: &str, radial: &str| {
+        let len_reply = run(s, INSPECT, json!({"dimension": plain_length}));
+        reads(&len_reply, 25.4, plain);
+        assert_eq!(len_reply["measured_text"], json!(plain), "{len_reply}");
+
+        let lin_reply = run(s, INSPECT, json!({"dimension": templated_linear}));
+        reads(&lin_reply, 25.4, linear);
+        assert_eq!(lin_reply["measured_text"], json!(plain), "{lin_reply}");
+
+        let rad_reply = run(s, INSPECT, json!({"dimension": templated_radial}));
+        reads(&rad_reply, 6.0, radial);
+        assert_eq!(rad_reply["measured_text"], json!(radial_num), "{rad_reply}");
+    };
+
+    assert_texts(&mut s, "25.40", "L = 25.40", "Ø6.00", "2× Ø6.00 THRU");
+
+    for unit in ["\u{3bc}m", "\u{b5}m", "um"] {
+        run(&mut s, "drawing.set", json!({"units": unit}));
+        assert_eq!(run(&mut s, "drawing.inspect", json!({}))["units"], json!({"fixed": {"unit": unit}}));
+        assert_texts(&mut s, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
+    }
+
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    assert_texts(&mut s, "25.40", "L = 25.40", "Ø6.00", "2× Ø6.00 THRU");
+
+    run(&mut s, "drawing.set", json!({"units": "\u{3bc}m"}));
+    let microns = run(&mut s, INSPECT, json!({"dimension": plain_length}));
+    let corners = &layout_boxes(&microns)[0];
+    assert!(((corners[1].x - corners[0].x) - measured("25400.00")).abs() < 1e-9, "{microns}");
+    assert_texts(&mut s, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_texts(&mut s, "25.40", "L = 25.40", "Ø6.00", "2× Ø6.00 THRU");
+
+    run(&mut s, "edit.redo", json!({}));
+    assert_texts(&mut s, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
+
+    let mut opened = reopened(&mut s, drawing, "greek-mu-units.solidcraft");
+    assert_eq!(run(&mut opened, "drawing.inspect", json!({}))["units"], json!({"fixed": {"unit": "\u{3bc}m"}}));
+    assert_texts(&mut opened, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
+}
