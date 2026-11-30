@@ -947,10 +947,8 @@ fn a_byte_counted_legacy_file_name_preserves_the_iges_producer_and_solid() {
 
 #[test]
 fn an_iges_body_keeps_a_utf8_character_split_between_parameter_cards() {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(2.0, 3.0, 4.0)).unwrap();
     let prefix = "a".repeat(60);
-    let body = solidcraft_kernel::ExportBody { name: format!("{prefix}XX end"), body: &block, color: None };
-    let mut bytes = solidcraft_kernel::iges_export_bodies(&[body], &Default::default()).unwrap().into_bytes();
+    let mut bytes = named_box_iges(&format!("{prefix}XX end")).into_bytes();
     let mut cards = bytes.split_mut(|b| *b == b'\n').filter(|line| line.get(72) == Some(&b'P'));
     let first = cards.find(|card| card[63] == b'X').unwrap();
     first[63] = 0xc3;
@@ -985,14 +983,18 @@ fn box_step(description: &str, preprocessor: &str, system: &str) -> String {
     text.replacen(described, &format!("FILE_DESCRIPTION(('{description}')"), 1).replacen(named, &format!("'{preprocessor}','{system}'"), 1)
 }
 
+fn named_box_iges(name: &str) -> String {
+    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let body = solidcraft_kernel::ExportBody { name: name.into(), body: &block, color: None };
+    let header = solidcraft_kernel::StepHeader { file_name: "box.igs".into(), ..Default::default() };
+    solidcraft_kernel::iges_export_bodies(&[body], &header).unwrap()
+}
+
 /// The same box as SolidCraft's IGES export writes it, its global section's native system ID
 /// (field 5) `native` as a Hollerith string (left out when empty). The global section is
 /// rewritten whole: its fields run on from line to line, 72 columns each.
 fn box_iges(native: &str) -> String {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
-    let body = solidcraft_kernel::ExportBody { name: "Block".into(), body: &block, color: None };
-    let header = solidcraft_kernel::StepHeader { file_name: "box.igs".into(), ..Default::default() };
-    let text = solidcraft_kernel::iges_export_bodies(&[body], &header).unwrap();
+    let text = named_box_iges("Block");
     let section = |l: &str| l.get(72..73).unwrap_or("").to_string();
     let global: String = text.lines().filter(|l| section(l) == "G").map(|l| l[..72].trim_end()).collect();
     // Field 4 (the file name) then field 5 (the native system ID) then 6 (the preprocessor).
