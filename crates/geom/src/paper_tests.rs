@@ -722,3 +722,36 @@ fn a_pattern_under_round_caps_keeps_each_dash_where_it_was() {
     // A width past every dash leaves only dots, and the period whole.
     close(&under(&[1.0, 1.0], 0.0, 5.0), &[0.0, 2.0], 1.5);
 }
+
+/// Items made from points, an arc or polygons are scenes the writers take: a repeated point makes
+/// no piece, a closed stroke runs back to its first point once, a loop that encloses nothing is
+/// left out, and a whole turn is closed.
+#[test]
+fn items_made_from_points_arcs_and_polygons_pass_the_scene_check() {
+    let pieces = |item: &Item| match item {
+        Item::Stroke { path, closed, .. } => (path.clone(), *closed),
+        other => panic!("{other:?}"),
+    };
+    let open = Item::polyline([p(0.0, 0.0), p(0.0, 0.0), p(10.0, 0.0), p(10.0, 5.0)], false, 0.25, None).unwrap();
+    assert_eq!(pieces(&open), (vec![line(p(0.0, 0.0), p(10.0, 0.0)), line(p(10.0, 0.0), p(10.0, 5.0))], false));
+    let shut = Item::polyline([p(0.0, 0.0), p(10.0, 0.0), p(10.0, 5.0), p(0.0, 0.0)], true, 0.25, None).unwrap();
+    assert_eq!(pieces(&shut).0.len(), 3, "a closed line that repeats its first point runs back to it once");
+    let back = Item::polyline([p(0.0, 0.0), p(10.0, 0.0)], true, 0.25, None).unwrap();
+    assert_eq!(pieces(&back).0, vec![line(p(0.0, 0.0), p(10.0, 0.0)), line(p(10.0, 0.0), p(0.0, 0.0))]);
+    assert_eq!(Item::polyline([p(1.0, 1.0); 3], true, 0.25, None), None, "one point in three draws no line");
+    assert_eq!(Item::polyline([], false, 0.25, None), None);
+
+    let ring = Item::arc(p(50.0, 50.0), 10.0, 1.0, TAU, 0.5, None);
+    assert!(pieces(&ring).1, "a whole turn is closed");
+    assert!(!pieces(&Item::arc(p(50.0, 50.0), 10.0, 1.0, -PI, 0.5, None)).1);
+
+    let square = [p(0.0, 0.0), p(20.0, 0.0), p(20.0, 20.0), p(0.0, 20.0)];
+    let hole = [p(5.0, 5.0), p(15.0, 5.0), p(15.0, 15.0), p(5.0, 15.0), p(5.0, 5.0)];
+    let court = Item::polygons([square.to_vec(), vec![p(7.0, 7.0); 2], hole.to_vec()]).unwrap();
+    let Item::Fill { region } = &court else { panic!("{court:?}") };
+    assert_eq!((region.outer.segs.len(), region.holes.len(), region.holes[0].segs.len()), (4, 1, 4), "the empty loop is left out");
+    assert_eq!(Item::polygons([vec![p(3.0, 3.0); 4]]), None);
+
+    let items = vec![open, shut, back, ring, court, Item::disc(p(80.0, 80.0), 3.0)];
+    sheet(items).validate().unwrap();
+}
