@@ -115,6 +115,7 @@
 //! tangency-labs/smlib 66b02de passes on (`SER`) are returned (WR-661); upstream drops them.
 //!
 
+use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_classification::{FilletClassObject, LegacyClassificationObjects};
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::{InitialValues, JacobianLoad, OffsetSurface, SurfaceId};
@@ -631,6 +632,16 @@ impl Default for FilletSolverOffsetsData {
 
 // ---- the solver ------------------------------------------------------------------------
 
+/// A sharp edge a rail rolled onto: its support is the edge's pipe, over the fan the parameter
+/// `fan` runs along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RolledEdge {
+    /// The edge.
+    pub edge: EdgeId,
+    /// The parameter of the support that runs over the fan between the edge's faces.
+    pub fan: FanParameter,
+}
+
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
 pub struct FilletSolver {
@@ -727,7 +738,7 @@ pub struct FilletSolver {
     pub rolled_faces: [Option<FaceId>; 2],
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
-    pub rolled_edges: [Option<EdgeId>; 2],
+    pub rolled_edges: [Option<RolledEdge>; 2],
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,

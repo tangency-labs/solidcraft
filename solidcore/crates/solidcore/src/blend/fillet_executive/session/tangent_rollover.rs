@@ -34,15 +34,17 @@
 
 use super::ball_regular::ball_section_at;
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
+use crate::blend::edge_support::{
+    edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
+};
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
-    FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolloverProof, SeamDomain,
+    FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
-use crate::blend::edge_support::{edge_support, EdgeSupport, FanParameter};
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
@@ -51,13 +53,13 @@ use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
+use crate::query::api_queries::face_normal_at_uv;
+use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
-use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face_p4;
-use crate::query::api_queries::face_normal_at_uv;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
 const OP: &str = "blend::fillet_executive::session::tangent_rollover";
@@ -84,11 +86,13 @@ const SOLVER_OFFSETS: &str = "a round's solver has no offset surface on a side: 
 /// # Errors
 /// Those of the curve lookup, interval lookup, and evaluations.
 fn edge_is_curved(k: &Kernel, target: &Brep, edge: EdgeId) -> Result<bool> {
-    const LINE_TOL: f64 = 1.0e-8;
     let Some(curve) = edge::evaluation_curve(target, edge)? else {
         return Ok(false);
     };
-    if probe(curve.is_line(k, 3, LINE_TOL))?.flatten().is_some() {
+    if probe(curve.is_line(k, LINE_SAMPLES, CURVE_TOL))?
+        .flatten()
+        .is_some()
+    {
         return Ok(false);
     }
     let ivl = edge::interval(target, edge)?;
@@ -154,9 +158,6 @@ enum Apart {
 /// The intervals a round's edge is cut into to tell where its ball's contacts lie: the ball's
 /// section is solved at each cut, the edge's ends among them.
 const SAMPLES: u32 = 16;
-
-/// The sample count and angle tolerance of the convexity test on a sharp far edge (as the cliff
-/// rollover test uses).
 
 /// What a solver rolls over with: its filleted edge, the face of each rail's edge use, each
 /// rail's signed offset and the tangency tolerance.
@@ -271,7 +272,9 @@ impl FilletSession<'_> {
             } else {
                 None
             };
-            let rollovers = if let Some(rollovers) = closed.filter(|r| !lone || r.iter().any(Option::is_some)) {
+            let rollovers = if let Some(rollovers) =
+                closed.filter(|r| !lone || r.iter().any(Option::is_some))
+            {
                 // the section is every section only on a face beyond that is prismatic
                 // along the edge too; elsewhere the rolled rails are proved after the trace
                 // (a lone round's as on main)
@@ -491,7 +494,7 @@ impl FilletSession<'_> {
     ) -> Result<()> {
         let geoms = self.objects.solver(id)?.base().fillet_geoms();
         // a rail rolled onto an edge takes the support its trial carried, from the same inputs
-        let (support, rollover) = if rollover.onto_edge {
+        let (support, rollover, fan) = if rollover.onto_edge {
             let inputs = self.rollover_inputs(id)?.ok_or_else(|| {
                 defect(
                     "a round rolled onto an edge has no roll-over inputs: its sections were \
@@ -499,7 +502,7 @@ impl FilletSession<'_> {
                     SM_ERR,
                 )
             })?;
-            let (surface, _, rolled) =
+            let (surface, fan, rolled) =
                 onto_edge_roll(k, &*self.objects.target, &inputs, rail, rollover)?.ok_or_else(
                     || {
                         defect(
@@ -508,7 +511,7 @@ impl FilletSession<'_> {
                         )
                     },
                 )?;
-            (surface, rolled)
+            (surface, rolled, Some(fan))
         } else {
             let face_surface =
                 crate::topology::face::p2::surface(self.objects.target, rollover.face)?
@@ -519,10 +522,10 @@ impl FilletSession<'_> {
                             .into_error()
                     })?
                     .clone_for_evaluation()?;
-            (face_surface, rollover)
+            (face_surface, rollover, None)
         };
         let solver = self.objects.solver_mut(id)?.base_mut();
-        roll_solver_surface(k, solver, rail, &support, rollover)?;
+        roll_solver_surface(k, solver, rail, &support, rollover, fan)?;
         let sign = if rollover.opposite_normals { -1.0 } else { 1.0 };
         for &g in &geoms {
             let Some(slot) = self.objects.pseudo.geom_mut(g)?.off_surfs.get_mut(rail) else {
@@ -552,13 +555,15 @@ impl FilletSession<'_> {
 /// `solver`'s offset surface on side `rail` replaced by one of the same offset on `support`,
 /// the surface of `rollover.face`, owned by that face (its sign, and the solver's orientation on
 /// that side, turned where the faces' normals are opposite across the edge), and that face
-/// noted as the one the rail rolls on.
+/// noted as the one the rail rolls on, with the edge and its `fan` parameter for a roll onto an
+/// edge.
 fn roll_solver_surface(
     k: &Kernel,
     solver: &mut FilletSolver,
     rail: usize,
     support: &crate::surface::surface::Surface,
     rollover: Rollover,
+    fan: Option<FanParameter>,
 ) -> Result<()> {
     let sign = if rollover.opposite_normals { -1.0 } else { 1.0 };
     let old = solver
@@ -591,7 +596,10 @@ fn roll_solver_surface(
         *slot = Some(rollover.face);
     }
     if let Some(slot) = solver.rolled_edges.get_mut(rail) {
-        *slot = rollover.onto_edge.then_some(rollover.edge);
+        *slot = fan.map(|fan| RolledEdge {
+            edge: rollover.edge,
+            fan,
+        });
     }
     if rollover.opposite_normals {
         if let Some(o) = solver.orientations.get_mut(rail) {
@@ -1123,7 +1131,7 @@ fn carried_rolled(
                 return Ok(false);
             };
             *rollover = rolled;
-            roll_solver_surface(k, solver.base_mut(), rail, &surface, *rollover)?;
+            roll_solver_surface(k, solver.base_mut(), rail, &surface, *rollover, Some(axis))?;
             let domain = surface.natural_uv_domain_with_nurb(k)?;
             let (lo, hi) = match axis {
                 FanParameter::U => (domain.min().x, domain.max().x),
@@ -1138,7 +1146,7 @@ fn carried_rolled(
             return Ok(false);
         };
         let surface = surface.clone_for_evaluation()?;
-        roll_solver_surface(k, solver.base_mut(), rail, &surface, *rollover)?;
+        roll_solver_surface(k, solver.base_mut(), rail, &surface, *rollover, None)?;
     }
     let Some(rolled) = sections(k, target, solver, &inputs.offsets, &sides.curve, &sides.ts)?
     else {
@@ -1177,12 +1185,8 @@ fn carried_rolled(
                     return Ok(false);
                 };
                 let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
-                let centre = crate::blend::fillet_solver::p2::eval_offset(
-                    k,
-                    solver.base_mut(),
-                    rail,
-                    uv,
-                )?;
+                let centre =
+                    crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
                 if !in_fan(centre - contact, n0, n1, inputs.tangency)? {
                     return Ok(false);
                 }
@@ -1538,7 +1542,9 @@ impl SessionObjects<'_> {
                     None => None,
                 };
                 let within = match rolled_edges.get(which).copied().flatten() {
-                    Some(edge) => rail_on_edge(k, &*self.target, &self.pseudo, rail, edge, fit),
+                    Some(rolled) => {
+                        rail_on_edge(k, &*self.target, &self.pseudo, rail, rolled.edge, fit)
+                    }
                     None => {
                         rail_within_face(k, self.target, &self.pseudo, rail, onto, orig_face, fit)
                     }
