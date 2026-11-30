@@ -1843,8 +1843,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::CapturePosition(k) => enter |= crate::dialogs_capture::rows(app, ui, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, ui, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, .. } => measure_rows(app, ui, result.as_ref(), show, dual_units, spacing),
-        Kind::Section { offset, flip, hatch, add, edit } => {
+        Kind::Section { offset, flip, hatch, add, edit, rx, ry } => {
             enter |= expr_row(ui, "Distance", offset);
+            enter |= expr_row(ui, "X Angle", rx);
+            enter |= expr_row(ui, "Y Angle", ry);
             ui_kit::options(ui, "feature_options", &mut [("Flip", flip), (tr!("section.hatch_lines"), hatch)]);
             if edit.is_some() {
                 ui_kit::text(ui, tr!("section.edit_hint"), ui_kit::Text::Hint("section_edit"));
@@ -1896,8 +1898,9 @@ fn add_plane_row(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
 /// The dialog empty, adding the next plane to the section.
 fn next_plane(app: &SolveApp, d: &mut Dialog) {
     let offset = length_default(&app.session, "0");
-    if let Kind::Section { offset: o, flip, add, edit, .. } = &mut d.kind {
+    if let Kind::Section { offset: o, flip, add, edit, rx, ry, .. } = &mut d.kind {
         (*o, *flip, *add, *edit) = (offset, false, true, None);
+        (*rx, *ry) = ("0 deg".into(), "0 deg".into());
     }
     if let Some(input) = d.inputs.first_mut() {
         input.items.clear();

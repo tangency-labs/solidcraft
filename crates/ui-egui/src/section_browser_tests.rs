@@ -962,3 +962,72 @@ fn the_new_plane_row_takes_a_name_an_origin_plane_and_its_box() {
     assert!(h.app.session.section.is_empty(), "the unticked plane cuts nothing");
     assert_eq!(h.app.session.section_hidden.len(), 1, "but it is in the section");
 }
+
+/// The X and Y Angle of the dialog's plane.
+fn section_angles(h: &Harness) -> (String, String) {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Section { rx, ry, .. }) => (rx.clone(), ry.clone()),
+        other => panic!("not the section dialog: {other:?}"),
+    }
+}
+
+/// X Angle turns the plane about its own x, then Y Angle about its y as X Angle left it, and the
+/// distance runs along the turned normal (SolidWorks' X and Y Rotation, Reference Plane offset).
+#[test]
+fn the_angles_turn_the_plane_about_its_own_axes() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    // XZ: x = +X, y = -Z, normal +Y.
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into() }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    if let Some(crate::dialogs::Kind::Section { offset, rx, ry, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (*offset, *rx, *ry) = ("5 mm".into(), "30 deg".into(), "30 deg".into());
+    }
+    ok(&mut h);
+    let (origin, normal) = only_cut(&h);
+    let want = solidcore_record::Vec3::new(0.5, 0.75, 0.75_f64.sqrt() / 2.0);
+    assert!((normal - want).len() < 1e-9, "turned normal: {normal:?}");
+    assert!((normal.dot(origin) + 5.0).abs() < 1e-9, "5 mm against the turned normal: {origin:?}");
+}
+
+/// Edit brings the angles back with the plane.
+#[test]
+fn edit_brings_the_angles_back() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    if let Some(crate::dialogs::Kind::Section { rx, ry, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (*rx, *ry) = ("20 deg".into(), "-10 deg".into());
+    }
+    ok(&mut h);
+    crate::dialogs::edit_section_plane(&mut h.app, None);
+    h.frames(3);
+    assert_eq!(section_angles(&h), ("20 deg".into(), "-10 deg".into()));
+}
+
+/// A drag on the plane's x ring sets X Angle.
+#[test]
+fn the_x_ring_sets_x_angle() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.cam = h.app.cam.looking_from(solidcore_record::Vec3::new(1.0, 0.8, 0.6));
+    h.app.cam.target = solidcore_record::Vec3::ZERO;
+    h.app.cam.distance = 220.0;
+    // XY: the x ring turns about +X, through Y and Z.
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let radius = crate::gizmo::ring_radius(&proj, solidcore_record::Vec3::ZERO).unwrap();
+    // The scenario handle sits 60 degrees round the ring: turn it on by 30.
+    let target = solidcore_record::Vec3::Z * radius;
+    h.step(&json!({"drag": [{"handle": "move_rx"}, {"world": [target.x, target.y, target.z]}], "steps": 12})).unwrap();
+    h.frames(2);
+    assert_eq!(section_angles(&h).0, "30 deg");
+}

@@ -474,6 +474,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 add: bool,
                 /// Move this plane of the section, keeping the others (Edit on several planes).
                 edit: Option<u64>,
+                /// Turn of the plane about its own x, then its turned y axis ([`section_cut`]).
+                rx: String,
+                ry: String,
             },
             /// Measure one or two picked items (vertices, edges, faces), or the spacing of several
             /// round ones: the result of the last measurement and the items it was for.
@@ -1384,7 +1387,15 @@ impl Dialog {
                 Dialog::new(Kind::Material { index: usize::MAX, editor: Default::default() }, vec![SelInput::new("Bodies", BODIES, true)])
             }
             "inspect.section" => Dialog::new(
-                Kind::Section { offset: length_default(s, "0"), flip: false, hatch: true, add: false, edit: None },
+                Kind::Section {
+                    offset: length_default(s, "0"),
+                    flip: false,
+                    hatch: true,
+                    add: false,
+                    edit: None,
+                    rx: "0 deg".into(),
+                    ry: "0 deg".into(),
+                },
                 vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
             ),
             "inspect.measure" => Dialog::new(
@@ -7110,7 +7121,7 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     }
     let made = crate::hole_place::holes_made(&replies);
     crate::hole_place::group_made(app, d, made);
-    if let Kind::Section { offset, flip, hatch, edit, .. } = &d.kind {
+    if let Kind::Section { offset, flip, hatch, edit, rx, ry, .. } = &d.kind {
         // The plane made: the one edited, else the one the command says it made (an added plane
         // takes the lowest free id, so it need not be the last).
         let replied =
@@ -7129,6 +7140,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
                 offset: offset.clone(),
                 flip: *flip,
                 hatch: *hatch,
+                rx: rx.clone(),
+                ry: ry.clone(),
                 plane: sels(d, 0).to_vec(),
                 cut: (c.origin, c.normal),
             });
@@ -7233,14 +7246,22 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
     match last {
         Some(last) => {
             let hatch = if edit.is_some() { section_hatch } else { last.hatch };
-            d.kind = Kind::Section { offset: last.offset, flip: last.flip, hatch, add: false, edit };
+            d.kind = Kind::Section { offset: last.offset, flip: last.flip, hatch, add: false, edit, rx: last.rx, ry: last.ry };
             if let Some(input) = d.inputs.first_mut() {
                 input.items = last.plane;
             }
         }
         None if geometry => section_from_geometry(d, plane, section_hatch, edit),
         None if edit.is_some() => {
-            d.kind = Kind::Section { offset: length_default(&app.session, "0"), flip: false, hatch: section_hatch, add: false, edit }
+            d.kind = Kind::Section {
+                offset: length_default(&app.session, "0"),
+                flip: false,
+                hatch: section_hatch,
+                add: false,
+                edit,
+                rx: "0 deg".into(),
+                ry: "0 deg".into(),
+            }
         }
         None => {}
     }
@@ -7251,6 +7272,97 @@ pub(crate) fn section_draft(app: &SolveApp, plane: solidcraft_engine::SectionPla
     app.tree.section_dialog.iter().rev().find(|last| last.id == plane.id && same_cut((plane.origin, plane.normal), last.cut))
 }
 
+/// The plane the Section Analysis dialog cuts on, turned by its X and Y Angle, and whether it is
+/// turned. Unturned it is the plane picked, with its own axes: an origin or construction plane's
+/// sketch x and y, a face's or a reloaded plane's as `Plane::from_normal` picks them. X Angle
+/// turns it about that x, then Y Angle about its y as X Angle left it (right-handed, as
+/// SolidWorks' X and Y Rotation); the offset then runs along the turned normal.
+pub(crate) fn section_cut(s: &Session, d: &Dialog) -> Result<(solidcore_record::Plane, bool), String> {
+    let base = section_base(s, d)?;
+    let [a, b] = section_angles(s, d)?;
+    let m = crate::gizmo::mul(&crate::gizmo::rotation(base.x, a), &crate::gizmo::rotation(base.y, b));
+    let x = crate::gizmo::apply(&m, base.x);
+    let y = crate::gizmo::apply(&m, base.y);
+    Ok((solidcore_record::Plane { x, y, ..base }, a != 0.0 || b != 0.0))
+}
+
+/// The dialog's X and Y Angle, in radians.
+fn section_angles(s: &Session, d: &Dialog) -> Result<[f64; 2], String> {
+    let Kind::Section { rx, ry, .. } = &d.kind else { return Err("not a section".into()) };
+    let ang = |v: &str| match crate::length_input::eval(&s.doc, v, ValueKind::Angle) {
+        Ok(a) if a.is_finite() => Ok(a),
+        Ok(_) => Err("the angle is not a number".to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    Ok([ang(rx)?, ang(ry)?])
+}
+
+/// The plane picked (or reloaded) for the section, before its angles.
+fn section_base(s: &Session, d: &Dialog) -> Result<solidcore_record::Plane, String> {
+    let on = |o: Vec3, n: Vec3| solidcore_record::Plane::from_normal(o, n).ok_or_else(|| "the plane needs a normal".to_string());
+    match sels(d, 0).first() {
+        None => {
+            let p = d.extra.get("plane").ok_or("select a plane first")?;
+            let v = |k: &str| p.get(k).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|[x, y, z]| Vec3::new(x, y, z));
+            on(v("origin").unwrap_or(Vec3::ZERO), v("normal").ok_or("select a plane first")?)
+        }
+        Some(Sel::Plane { name }) if matches!(name.as_str(), "XY" | "XZ" | "YZ") => {
+            solidcore_record::Plane::named(name).ok_or_else(|| "unknown plane".into())
+        }
+        Some(Sel::Face { body, index, point }) => {
+            let (_, n) = planar_face(s, body, *index).ok_or("the face must be planar")?;
+            on(*point, n)
+        }
+        // A construction plane keeps the reach it always had here: a feature answers to its own
+        // name before the world planes do (an older design can hold a plane named `Top`), then a
+        // datum key, then the origin aliases (#7313 review).
+        Some(Sel::Plane { name }) => solidcraft_engine::view::construction_planes(s)
+            .into_iter()
+            .find(|(_, n, _)| n == name)
+            .map(|(_, _, pl)| pl)
+            .or_else(|| plane_by_name(s, name))
+            .ok_or_else(|| "unknown plane".into()),
+        _ => Err("pick a plane or a planar face".into()),
+    }
+}
+
+/// SolidWorks' orbit rings on the section's plane: about its x (X Angle) and about its y as X
+/// Angle turned it (Y Angle), at the point picked, about which the plane turns.
+pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::Triad> {
+    let base = section_base(&app.session, d).ok()?;
+    let [a, _] = section_angles(&app.session, d).ok()?;
+    let (x, y) = (base.x, crate::gizmo::apply(&crate::gizmo::rotation(base.x, a), base.y));
+    Some(crate::gizmo::Triad {
+        center: base.origin,
+        translate: false,
+        rotate: true,
+        frame: [x, y, x.cross(y)],
+        axes: [false; 3],
+        rings: [true, true, false],
+    })
+}
+
+/// A drag on a section ring: its angle is what it was when the drag began plus the turn.
+pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo::Drag) {
+    let crate::gizmo::Change::Rotate { axis, angle } = g.change else { return };
+    if (g.started || !d.extra.contains_key("turn0"))
+        && let Ok(a) = section_angles(&app.session, d)
+    {
+        d.extra.insert("turn0".into(), json!(a));
+    }
+    let a0: [f64; 2] = d.extra.get("turn0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if let Kind::Section { rx, ry, .. } = &mut d.kind
+        && let (Some(field), Some(from)) = ([rx, ry].into_iter().nth(axis), a0.get(axis))
+    {
+        let s = format!("{:.4}", (from + angle).to_degrees());
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        *field = format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s });
+    }
+    if g.done {
+        d.extra.remove("turn0");
+    }
+}
+
 /// The Section Analysis dialog on a plane's actual geometry: its distance from the parallel
 /// plane through the origin, as the Section status shows it, and no plane picked.
 fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
@@ -7259,7 +7371,7 @@ fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane,
     let Some((_, distance, canonical)) = crate::viewport_status::section_coordinates(o, n) else { return };
     let flip = n.iter().zip(canonical).map(|(a, b)| a * b).sum::<f64>() < 0.0;
     // A positive distance moves the cut against the normal.
-    d.kind = Kind::Section { offset: format!("{} mm", 0.0 - distance), flip, hatch, add: false, edit };
+    d.kind = Kind::Section { offset: format!("{} mm", 0.0 - distance), flip, hatch, add: false, edit, rx: "0 deg".into(), ry: "0 deg".into() };
     if let Some(input) = d.inputs.first_mut() {
         input.items.clear();
     }
@@ -7276,6 +7388,8 @@ pub struct SectionDraft {
     pub offset: String,
     pub flip: bool,
     pub hatch: bool,
+    pub rx: String,
+    pub ry: String,
     pub plane: Vec<Sel>,
     pub cut: (Vec3, Vec3),
 }
@@ -8532,33 +8646,18 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             let name = s.doc.material_names().get(*index).cloned().ok_or_else(|| tr!("material.selection.choose").to_string())?;
             ("material.assign", json!({"bodies": sels(d, 0).body_names(), "material": name}))
         }
-        Kind::Section { offset, flip, hatch, add, edit } => {
+        Kind::Section { offset, flip, hatch, add, edit, .. } => {
             if section_turns_off(s, *add || edit.is_some() || d.extra.contains_key("plane"), &d.inputs) {
                 return Ok(vec![("inspect.section".into(), json!({"clear": true}))]);
             }
             if !d.extra.contains_key("plane") {
                 need(0, "a plane or planar face")?;
             }
+            let (cut, turned) = section_cut(s, d)?;
+            // An origin plane goes by name while it is not turned: the reply then gives its axis.
             let plane = match sels(d, 0).first() {
-                None if d.extra.contains_key("plane") => d.extra.get("plane").cloned().ok_or("select a plane first")?,
-                Some(Sel::Plane { name }) if matches!(name.as_str(), "XY" | "XZ" | "YZ") => json!(name),
-                Some(Sel::Face { body, index, point }) => {
-                    let (_, n) = planar_face(s, body, *index).ok_or("the face must be planar")?;
-                    json!({"origin": pt(*point), "normal": pt(n)})
-                }
-                Some(Sel::Plane { name }) => {
-                    // A construction plane keeps the reach it always had here: a feature answers
-                    // to its own name before the world planes do (an older design can hold a
-                    // plane named `Top`), then a datum key, then the origin aliases (#7313 review).
-                    let pl = solidcraft_engine::view::construction_planes(s)
-                        .into_iter()
-                        .find(|(_, n, _)| n == name)
-                        .map(|(_, _, pl)| pl)
-                        .or_else(|| plane_by_name(s, name))
-                        .ok_or("unknown plane")?;
-                    json!({"origin": pt(pl.origin), "normal": pt(pl.normal())})
-                }
-                _ => return Err("pick a plane or a planar face".into()),
+                Some(Sel::Plane { name }) if !turned && matches!(name.as_str(), "XY" | "XZ" | "YZ") => json!(name),
+                _ => json!({"origin": pt(cut.origin), "normal": pt(cut.normal())}),
             };
             let mut p = json!({"plane": plane, "offset": offset, "flip": flip, "hatch": hatch});
             if let Some(id) = edit {
