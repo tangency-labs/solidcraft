@@ -6,7 +6,15 @@
 // them (the CJK font) aren't kept: they come from the network. Every download is checked
 // against its SHA-256: a deployment that lands mid-download (another build's `index.html`) fails
 // the download instead of mixing into the kept build. A new build changes this file, so the
-// browser installs the new worker, which keeps the whole new build before taking over.
+// browser installs the new worker, which keeps the new build before taking over.
+//
+// The compute worker's files (`workers/`, over 100 MB unpacked, used only by Forms checks) are
+// kept later: once a page of the build reports that the app has started (index.html), or when a
+// page first starts the compute worker, whichever is earlier. On a first visit the browser is
+// still compiling the app's wasm, and downloading and hashing both at once ran small devices out of
+// memory. A build holding all but those is usable (USABLE): launches start it. Offline, a compute
+// worker not kept yet fails to start with a message saying so; one kept is used. Its files, too,
+// only go into a build's cache with the SHA-256 that build lists, so builds never mix.
 //
 // A launch only ever starts a build whose every file is kept, so a half-downloaded update can't
 // break it. It asks for `build.json` (waiting at most NAVIGATE_TIMEOUT_MS): offline, slow or
@@ -42,6 +50,14 @@ const NAVIGATE_TIMEOUT_MS = 4000;
 const UPDATE_TIMEOUT_MS = 20000;
 /** The entry that marks a cache as holding its whole build. */
 const COMPLETE = "build-complete";
+/** The entry that marks a cache as holding all of its build but the files kept later (LATER). */
+const USABLE = "build-usable";
+/** The entry with a kept build's files and their SHA-256 (for keeping the LATER ones). */
+const MANIFEST = "build-files";
+/** The files kept once the app has started, not with the rest: the compute worker's. */
+const later = (file) => file.startsWith("workers/");
+/** What a page sends once the app has started: keep the compute worker's files now. */
+const KEEP_LATER = "keep-compute-worker";
 /** The entry that marks a build replaced by a newer worker. */
 const RETIRED = "build-retired";
 /** A page remembered this recently may still be loading (not yet listed among the clients). A slow
@@ -51,6 +67,8 @@ const PAGE_LOADING_MS = 10 * 60 * 1000;
 
 const url = (file) => new URL(file, self.registration.scope).href;
 const has = (name, entry) => caches.match(url(entry), { cacheName: name }).then(Boolean);
+/** A kept build's app can start: it holds every file but maybe the LATER ones. */
+const usable = async (name) => (await has(name, USABLE)) || has(name, COMPLETE);
 
 /** Run `fn` while using the cache `name`: it isn't deleted meanwhile. */
 const using = (name, fn) => navigator.locks.request(name, { mode: "shared" }, fn);
@@ -61,37 +79,89 @@ const drop = (name, unwanted) =>
 
 const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
 
+/** A file's bytes and headers, fetched with HTTP cache mode `mode`; fails unless they are this build's. */
+async function download(file, sha256, mode, signal) {
+  const response = await fetch(new Request(url(file), { cache: mode }), { signal });
+  if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
+  const body = await response.arrayBuffer();
+  if (hex(await crypto.subtle.digest("SHA-256", body)) !== sha256) throw new Error(`${file}: not this build's`);
+  return [body, response.headers];
+}
+
+/** Downloads in progress, by cache and file: a file asked for twice at once is downloaded once. */
+const fetching = new Map();
+
+/** Keep one file of the build in `cache` (named `name`) unless it is there already. */
+async function keepFile(name, cache, { file, sha256 }, signal) {
+  const key = `${name}\n${file}`;
+  const pending = fetching.get(key);
+  // Another download of it that failed (it may only have been cancelled with its own batch) is tried again.
+  if (pending && (await pending.then(() => true, () => false))) return;
+  if (await cache.match(url(file))) return;
+  const keeping = (async () => {
+    // The browser's HTTP cache first (the page has just loaded most files), which saves asking
+    // the server. A copy only counts when its SHA-256 is this build's, so a stale one never mixes
+    // builds; anything else is revalidated with the server (`no-cache`).
+    const cached = await download(file, sha256, "force-cache", signal).catch(() => null);
+    const [body, headers] = cached || (await download(file, sha256, "no-cache", signal));
+    await cache.put(url(file), new Response(body, { headers }));
+  })();
+  fetching.set(key, keeping);
+  try {
+    await keeping;
+  } finally {
+    if (fetching.get(key) === keeping) fetching.delete(key);
+  }
+}
+
+/** Keep `files` in `cache` (named `name`); the first file that fails cancels the others. */
+async function keepAll(name, cache, files) {
+  const cancel = new AbortController();
+  const results = await Promise.allSettled(
+    files.map((f) =>
+      keepFile(name, cache, f, cancel.signal).catch((error) => {
+        cancel.abort();
+        throw error;
+      }),
+    ),
+  );
+  const failed = results.find((r) => r.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
 /**
- * Keep every file of a build (an earlier partial download is resumed); resolves to its cache's
- * name. The first file that fails cancels the others.
+ * Keep every file of a build but the LATER ones (an earlier partial download is resumed, and what a
+ * first visit's page already kept is used: index.html puts only files with this build's SHA-256
+ * here), marking it USABLE (and COMPLETE when it has no LATER files); resolves to its cache's name.
  */
 function keep(version, files) {
   const name = CACHE_PREFIX + version;
   return using(name, async () => {
     const cache = await caches.open(name);
     await cache.delete(url(RETIRED)); // Back in use (a rollback).
-    if (await has(name, COMPLETE)) return name;
-    const cancel = new AbortController();
-    const results = await Promise.allSettled(
-      files.map(async ({ file, sha256 }) => {
-        try {
-          if (await cache.match(url(file))) return;
-          // `no-cache`: revalidate with the server, so a stale HTTP-cached page never mixes builds.
-          const response = await fetch(new Request(url(file), { cache: "no-cache" }), { signal: cancel.signal });
-          if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
-          const body = await response.arrayBuffer();
-          if (hex(await crypto.subtle.digest("SHA-256", body)) !== sha256) throw new Error(`${file}: not this build's`);
-          await cache.put(url(file), new Response(body, { headers: response.headers }));
-        } catch (error) {
-          cancel.abort();
-          throw error;
-        }
-      }),
-    );
-    const failed = results.find((r) => r.status === "rejected");
-    if (failed) throw failed.reason;
-    await cache.put(url(COMPLETE), new Response(version));
+    if (await usable(name)) return name;
+    await cache.put(url(MANIFEST), new Response(JSON.stringify(files)));
+    await keepAll(name, cache, files.filter((f) => !later(f.file)));
+    await cache.put(url(USABLE), new Response(version));
+    if (!files.some((f) => later(f.file))) await cache.put(url(COMPLETE), new Response(version));
     return name;
+  });
+}
+
+/** The kept build `name`'s files (MANIFEST), or null. */
+async function manifest(name) {
+  const response = await caches.match(url(MANIFEST), { cacheName: name });
+  return response ? response.json() : null;
+}
+
+/** Keep the LATER files of the usable build `name` too, marking it COMPLETE. */
+function finish(name) {
+  return using(name, async () => {
+    if (!(await caches.has(name)) || (await has(name, COMPLETE)) || !(await has(name, USABLE))) return;
+    const files = await manifest(name);
+    if (!files) return;
+    await keepAll(name, await caches.open(name), files);
+    await (await caches.open(name)).put(url(COMPLETE), new Response(name.slice(CACHE_PREFIX.length)));
   });
 }
 
@@ -131,7 +201,7 @@ async function inUse() {
 async function sweep() {
   for (const name of await caches.keys()) {
     if (!name.startsWith(CACHE_PREFIX) || name === CACHE) continue;
-    await drop(name, async () => !(await has(name, COMPLETE)) || ((await has(name, RETIRED)) && !(await inUse()).has(name)));
+    await drop(name, async () => !(await usable(name)) || ((await has(name, RETIRED)) && !(await inUse()).has(name)));
   }
 }
 
@@ -164,6 +234,17 @@ self.addEventListener("activate", (event) => {
           if (!(await startedBy(client.id).catch(() => null))) await started(client.id, NETWORK).catch(() => {});
         }
       }
+    })(),
+  );
+});
+
+// A page's app has started: keep the LATER files of its build and of this worker's.
+self.addEventListener("message", (event) => {
+  if (RETIRE || event.data !== KEEP_LATER) return;
+  event.waitUntil(
+    (async () => {
+      const build = await startedBy(event.source && event.source.id).catch(() => null);
+      for (const name of new Set([build, CACHE])) if (name && name !== NETWORK) await finish(name).catch(() => {});
     })(),
   );
 });
@@ -244,15 +325,36 @@ async function asset(event) {
     if (kept) return kept;
   }
   // Imports by a dedicated worker can arrive without a page's build record.
-  // All three assets share a content digest, so a complete retained build
+  // All three assets share a content digest, so a kept build
   // can answer for that exact bundle without mixing glue and Wasm.
   const prefix = url("workers/");
   const workerFile = event.request.url.startsWith(prefix) && event.request.url.slice(prefix.length).split(/[?#]/)[0];
   if (workerFile && /^[a-f0-9]{64}\/solidcraft-compute-worker(?:_loader\.js|\.js|_bg\.wasm)$/.test(workerFile)) {
-    for (const name of await caches.keys()) {
-      if (name === build || !name.startsWith(CACHE_PREFIX) || !(await has(name, COMPLETE))) continue;
+    const builds = [];
+    for (const name of await caches.keys()) if (name.startsWith(CACHE_PREFIX) && (await usable(name))) builds.push(name);
+    builds.sort((a, b) => (b === build) - (a === build)); // The page's own build first.
+    for (const name of builds) {
       const part = await caches.match(event.request, { cacheName: name, ignoreSearch: true });
       if (part) return part;
+    }
+    // Not kept yet (a build keeps them once its app has started): the first use downloads them into
+    // a kept build that lists this one, checked against its SHA-256, and keeps the others with it.
+    const file = `workers/${workerFile}`;
+    for (const name of builds) {
+      const entry = (await manifest(name).catch(() => null))?.find((f) => f.file === file);
+      if (!entry) continue;
+      extend(event, finish(name));
+      const part = await using(name, async () => {
+        if (!(await caches.has(name))) return null;
+        const cache = await caches.open(name);
+        await keepFile(name, cache, entry);
+        return cache.match(url(file));
+      }).catch(() => null);
+      if (part) return part;
+      return new Response("SolidCraft's compute worker isn't kept for offline use yet. Connect to the internet and try again.", {
+        status: 503,
+        headers: { "Content-Type": "text/plain" },
+      });
     }
     return fetch(event.request);
   }

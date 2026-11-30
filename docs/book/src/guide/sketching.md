@@ -447,6 +447,16 @@ While drawing a fit spline, click its starting point after three distinct sample
 it smoothly. Right-click finishes an ordinary natural fit. Offset accepts both ellipse
 handles and dense fitted curves; the second click sets the side and distance from the curve.
 
+**Control Point Spline** draws a cubic unless you give it another degree. While the tool runs,
+the sketch palette's **Feature Options** has a **Degree** row: type a whole number from 1 to 9, or
+use its arrows. The preview follows it, also for a spline already being drawn, and the degree stays
+for the next spline until you change it. A spline with fewer than degree + 1 control points takes
+the highest degree its points allow. Clicking the first control point again closes the spline
+into a loop once it has degree + 1 points; a closed spline takes degree 3 to 9, so at degree 1 or 2
+it does not close. In a 3D sketch, a spline that leaves the plane is a 3D control point spline,
+which is always a cubic. In a script, `sketch.spline.control_point` takes the same `degree`
+(default 3).
+
 **Fit Spline Within Tolerance** turns a contour of many points into one smooth spline: give
 the points (2 to 10000, plain coordinates, in order along the contour) and a tolerance
 (default 0.01 mm), and it fits the spline through as few of the points as keep every point
@@ -665,8 +675,12 @@ selection leaves the tool ready for ordinary picking.
 Coincident accepts an exact selection of two points or a point and a curve. Midpoint
 accepts one point and one line, in either selection order, or two lines: the second line
 moves (keeping its length) until its midpoint sits on the first line's midpoint,
-and stays centred there as either line changes. Symmetry accepts two distinct
-points and one symmetry line, regardless of where the line occurs in the selection.
+and stays centred there as either line changes. Symmetry takes two entities that
+mirror each other (two points, two lines, or two circles or arcs) and the line or point they
+mirror about, in any order: what each pick is decides its role. Two points or two circles and
+a line mirror about the line. Two lines or two circles and a point mirror about the point. With three lines,
+the one construction line or centerline among them is the symmetry line. With three lines
+without one, or three points, the last pick is the symmetry line or centre.
 Successful constraints clear the selection; rejected constraints preserve it.
 
 Under-constrained geometry is blue and fully constrained geometry turns dark, and the status

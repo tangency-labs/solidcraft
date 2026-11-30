@@ -2194,7 +2194,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     crate::design_properties::close_object(app);
     crate::sketch_attachment_ui::clear(app);
     app.session.replace_design(session);
-    app.sketch_last_views = Default::default();
+    forget_sketch_views(app);
     give_up_renames_of_other_designs(app);
     if fresh {
         reset_chat(app);
@@ -2318,6 +2318,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         return reply(serde_json::to_value(DocumentListResult {
             active_document_id: app.session.document_id.clone(),
             documents,
+            // The File / Start page hides every design tab (#24254).
+            start_page: app.home.open,
             param_warnings: Vec::new(),
         }));
     }
@@ -2345,6 +2347,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             return Err("document.activate: the design could not be shown".into());
         }
     }
+    // Shown means on screen: the File / Start page steps aside, as Back to the design does (#24254).
+    app.home.open = false;
     let s = &app.session;
     reply(serde_json::to_value(DocumentActivateResult {
         document_id: s.document_id.clone(),
@@ -2555,7 +2559,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         app.bom = None;
         app.session.replace_design(Session::default());
         *app.forms_prototype = Default::default();
-        app.sketch_last_views = Default::default();
+        forget_sketch_views(app);
         give_up_renames_of_other_designs(app);
         if following {
             reset_chat(app);
@@ -2589,6 +2593,16 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     if app.docs.active > i {
         app.docs.active -= 1;
     }
+}
+
+/// What the window keeps about the design's sketches: the view each one opened from, the one
+/// it closed at and the component it was opened in. All of it is keyed by feature and view ids,
+/// so a design replaced in its tab drops it: the next design's first sketch gets the same ids,
+/// and a view left from a sketch never ended would stop that sketch turning to face it (#24377).
+pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
+    app.sketch_last_views = Default::default();
+    app.pre_sketch_cam = None;
+    app.pre_sketch_component = None;
 }
 
 /// A replacement starts a fresh conversation, unless the current chat itself requested it.
@@ -3821,7 +3835,7 @@ fn revert_now(app: &mut SolveApp) {
         return;
     }
     if !solidcraft_engine::io::vfs::is_file(&path) {
-        app.set_status(format!("{path}: the file is not there to revert to"), true);
+        app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
         return;
     }
     let active = app.docs.active;
@@ -7324,6 +7338,23 @@ mod tests {
         assert_eq!(a.docs.active, 1);
     }
 
+    /// #24254: while the File / Start page covers the designs, `document.list` says so, and
+    /// `document.activate` on the active design brings it into view without changing tabs.
+    #[test]
+    fn document_list_says_the_start_page_covers_the_designs_and_activate_closes_it() {
+        let (mut a, ids) = three_sheets();
+        assert_eq!(a.run("document.list", json!({})).unwrap()["start_page"], false);
+        let revision = a.session.revision;
+        a.home.show(revision);
+        assert!(a.home.open);
+        let listed = a.run("document.list", json!({})).unwrap();
+        assert_eq!(listed["start_page"], true, "{listed}");
+        a.run("document.activate", json!({"document_id": ids[2]})).unwrap();
+        assert!(!a.home.open, "showing the design closes the Start page");
+        assert_eq!(a.docs.active, 2, "the active design stays active");
+        assert_eq!(a.run("document.list", json!({})).unwrap()["start_page"], false);
+    }
+
     /// A caller kept to some folders sees no path for a design saved outside them and cannot show
     /// it; a design inside them, or one never saved, is listed and shown as before.
     #[test]
@@ -8084,5 +8115,24 @@ mod tests {
         crate::dialogs::cancel(&mut h.app);
         assert!(h.app.dialog.is_none());
         assert_eq!((h.app.session.doc.features.len(), h.app.session.doc.marker), (features, None), "Cancel puts the history back");
+    }
+
+    /// Reverting to a file that is gone names the file as it is in German: a file named like an
+    /// engine sentence is not translated.
+    #[test]
+    fn german_revert_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let path = h.dir.join(format!("{sentence}sc")).to_string_lossy().into_owned();
+        h.app.session.path = Some(path.clone());
+        revert(&mut h.app);
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(said, format!("{path}: the file is not there to revert to"));
+        assert!(!said.contains(&stitch), "{said}");
     }
 }

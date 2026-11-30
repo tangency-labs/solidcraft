@@ -510,6 +510,34 @@ fn version_uses_the_backend_found_during_automatic_discovery() {
     assert_eq!(seen.lock().unwrap().1, ["ui.help"]);
 }
 
+/// #24255: a bridged auto-mode server whose app stopped listening asks again where the app is
+/// (`current.port`) and calls it there, instead of failing until the server restarts; while the
+/// app reports no other port, the call fails as before.
+#[test]
+fn an_auto_bridge_follows_the_app_to_its_new_port() {
+    use crate::Backend;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
+    let port = Rc::new(Cell::new(Some(gone)));
+    let discover = port.clone();
+    let token = Some("0123456789abcdef0123456789abcdef");
+    let mut auto = crate::Auto::new(Headless::default(), Box::new(move || discover.get()), token);
+    let error = auto.call("ui.help", json!({})).unwrap_err();
+    assert!(error.starts_with(crate::backend::NOT_RUNNING) && error.contains(&gone.to_string()), "{error}");
+    assert!(auto.has_ui(), "bridged to the app's first port");
+    // The app restarts on another port and says so in current.port: the same call reaches it.
+    port.set(Some(moved));
+    assert_eq!(auto.call("ui.help", json!({})).unwrap()["version"], "0.52.0");
+    assert_eq!(seen.lock().unwrap().1, ["ui.help"], "sent once, to the new port");
+    assert!(auto.describe().contains(&moved.to_string()), "{}", auto.describe());
+}
+
 #[test]
 fn version_is_refused_in_batches_including_execute_wrappers() {
     for step in [json!({"command": "version"}), json!({"command": "execute", "params": {"command": "version"}})] {
@@ -592,17 +620,29 @@ fn handshake_and_tools_list() {
 fn skill_reference_returns_bundled_text_without_backend_calls() {
     let mut b = Recorder { calls: Vec::new(), batch: Err("unused".into()) };
     let docs = [
-        ("solidcraft-modeling", "reference.md", include_str!("../../../skills/solidcraft-modeling/reference.md")),
-        ("solidcraft-mechanisms", "reference.md", include_str!("../../../skills/solidcraft-mechanisms/reference.md")),
-        ("solidcraft-checking", "reference/porting.md", include_str!("../../../skills/solidcraft-checking/reference/porting.md")),
-        ("solidcraft-modeling", "SKILL.md", include_str!("../../../skills/solidcraft-modeling/SKILL.md")),
-        ("solidcraft-mechanisms", "SKILL.md", include_str!("../../../skills/solidcraft-mechanisms/SKILL.md")),
-        ("solidcraft-checking", "SKILL.md", include_str!("../../../skills/solidcraft-checking/SKILL.md")),
-        ("solidcraft-editing", "SKILL.md", include_str!("../../../skills/solidcraft-editing/SKILL.md")),
-        ("solidcraft-reporting", "SKILL.md", include_str!("../../../skills/solidcraft-reporting/SKILL.md")),
-        ("solidcraft-reporting", "reference/report-template.md", include_str!("../../../skills/solidcraft-reporting/reference/report-template.md")),
-        ("solidcraft-sheetmetal", "SKILL.md", include_str!("../../../skills/solidcraft-sheetmetal/SKILL.md")),
-        ("solidcraft-sheetmetal", "reference.md", include_str!("../../../skills/solidcraft-sheetmetal/reference.md")),
+        ("solidcraft-modeling", "reference.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md"))),
+        (
+            "solidcraft-mechanisms",
+            "reference.md",
+            include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md")),
+        ),
+        (
+            "solidcraft-checking",
+            "reference/porting.md",
+            include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
+        ),
+        ("solidcraft-modeling", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md"))),
+        ("solidcraft-mechanisms", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/SKILL.md"))),
+        ("solidcraft-checking", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md"))),
+        ("solidcraft-editing", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md"))),
+        ("solidcraft-reporting", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md"))),
+        (
+            "solidcraft-reporting",
+            "reference/report-template.md",
+            include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md")),
+        ),
+        ("solidcraft-sheetmetal", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/SKILL.md"))),
+        ("solidcraft-sheetmetal", "reference.md", solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE),
     ];
     for (skill, file, expected) in docs {
         let args = json!({"skill": skill, "file": file});
@@ -620,9 +660,9 @@ fn skill_reference_returns_bundled_text_without_backend_calls() {
 fn skill_reference_falls_back_to_skill_md_when_reference_md_is_absent() {
     let mut s = server();
     for (skill, expected) in [
-        ("solidcraft-editing", include_str!("../../../skills/solidcraft-editing/SKILL.md")),
-        ("solidcraft-checking", include_str!("../../../skills/solidcraft-checking/SKILL.md")),
-        ("solidcraft-reporting", include_str!("../../../skills/solidcraft-reporting/SKILL.md")),
+        ("solidcraft-editing", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md"))),
+        ("solidcraft-checking", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md"))),
+        ("solidcraft-reporting", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md"))),
     ] {
         let r = raw_tool(&mut s, "skill_reference", json!({"skill": skill}));
         assert!(r.get("error").is_none(), "{skill}: {r}");
@@ -633,12 +673,18 @@ fn skill_reference_falls_back_to_skill_md_when_reference_md_is_absent() {
     let modeling = raw_tool(&mut s, "skill_reference", json!({"skill": "solidcraft-modeling"}));
     assert!(modeling.get("error").is_none(), "{modeling}");
     assert_ne!(modeling["result"]["isError"], json!(true), "{modeling}");
-    assert_eq!(modeling["result"]["content"][0]["text"], include_str!("../../../skills/solidcraft-modeling/reference.md"));
+    assert_eq!(
+        modeling["result"]["content"][0]["text"],
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md"))
+    );
     // Explicit lookup for `solidcraft-reporting`'s template works as well.
     let template = raw_tool(&mut s, "skill_reference", json!({"skill": "solidcraft-reporting", "file": "reference/report-template.md"}));
     assert!(template.get("error").is_none(), "{template}");
     assert_ne!(template["result"]["isError"], json!(true), "{template}");
-    assert_eq!(template["result"]["content"][0]["text"], include_str!("../../../skills/solidcraft-reporting/reference/report-template.md"));
+    assert_eq!(
+        template["result"]["content"][0]["text"],
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md"))
+    );
 }
 
 #[test]
@@ -3379,7 +3425,7 @@ fn compact_execute_uses_one_backend_call_and_keeps_removed_bodies() {
 /// to keep building with the volume the file documents, and follow a parameter change.
 #[test]
 fn skill_reference_example_builds_as_documented() {
-    let doc = include_str!("../../../skills/solidcraft-modeling/reference.md");
+    let doc = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md"));
     let start = doc.find("{\"commands\":[").expect("the reference has a worked example");
     let end = start + doc[start..].find("```").expect("the example's code block ends");
     let example: Value = serde_json::from_str(&doc[start..end]).expect("the example is JSON");
@@ -3517,7 +3563,7 @@ fn instructions_recipe_builds_a_parametric_shelled_box() {
 /// request in words, one flange feature with segments, and the numbers the file states.
 #[test]
 fn sheetmetal_skill_example_builds_as_documented() {
-    let doc = include_str!("../../../skills/solidcraft-sheetmetal/reference.md");
+    let doc = solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE;
     let start = doc.find("{\"commands\":[").expect("the reference has a worked example");
     let end = start + doc[start..].find("```").expect("the example's code block ends");
     let example: Value = serde_json::from_str(&doc[start..end]).expect("the example is JSON");
@@ -3610,7 +3656,7 @@ fn sketch_plane_axes_match_the_skill_reference() {
 /// and the drive has to stop where the rod reaches its limit.
 #[test]
 fn mechanisms_skill_example_moves_as_documented() {
-    let doc = include_str!("../../../skills/solidcraft-mechanisms/reference.md");
+    let doc = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md"));
     let start = doc.find("{\"commands\":[").expect("the reference has a worked example");
     let end = start + doc[start..].find("```").expect("the example's code block ends");
     let example: Value = serde_json::from_str(&doc[start..end]).expect("the example is JSON");
@@ -3657,6 +3703,74 @@ fn mechanisms_skill_example_moves_as_documented() {
     assert!(value(&list, "Stroke") <= 10.0 + 1e-6 && (value(&list, "Stroke") - stroke(hinge)).abs() < 1e-6, "{list}");
 }
 
+/// The second worked example in `skills/solidcraft-mechanisms/reference.md`: a hinge design
+/// placed twice in a machine comes in as two rigid occurrences whose components the bill of
+/// materials counts; each made flexible, it has the hinge's joint for itself and its own pose.
+#[test]
+fn mechanisms_skill_linked_subassembly_example_moves_as_documented() {
+    let doc = include_str!("../../../skills/solidcraft-mechanisms/reference.md");
+    let section = doc.find("## Worked example: a hinge as a linked subassembly").expect("the reference has the linked subassembly example");
+    let start = section + doc[section..].find("{\"commands\":[").expect("the example's commands");
+    let end = start + doc[start..].find("```").expect("the example's code block ends");
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-linked-example-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let example: Value = serde_json::from_str(&doc[start..end].replace("DIR", &folder)).expect("the example is JSON");
+    let mut s = server();
+    tool(&mut s, "batch", example);
+    let exec = |s: &mut Server, command: &str, params: Value| tool(s, "execute", json!({"command": command, "params": params}));
+    let centre = |p: &Value| -> Vec<f64> { p["total"]["center_of_mass"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+    let hinge = |s: &mut Server, occurrence: &str| centre(&exec(s, "occurrence.properties", json!({"occurrence": occurrence})));
+    // What the reference states, to its three decimals.
+    let stated = |got: &[f64], want: [f64; 3]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 5e-4);
+    let volume = |s: &mut Server| exec(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let names = |s: &mut Server| -> Vec<String> {
+        exec(s, "joint.list", json!({}))["joints"].as_array().unwrap().iter().map(|j| j["name"].as_str().unwrap().to_string()).collect()
+    };
+    const SAVED: [f64; 3] = [19.464, 10.0, 52.982];
+
+    // The machine's two hinges, counted through; both rigid, as the design was saved.
+    let bom = exec(&mut s, "assembly.bom", json!({}));
+    let rows: Vec<(&str, u64)> =
+        bom["rows"].as_array().unwrap().iter().map(|r| (r["part_number"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
+    assert_eq!(rows, [("AR-1", 2), ("BS-1", 2)], "{bom}");
+    assert!((volume(&mut s) - 8960.0).abs() < 1e-6);
+    assert!(names(&mut s).is_empty());
+    let saved = hinge(&mut s, "hinge:1");
+    assert!(stated(&saved, SAVED), "{saved:?}");
+    let refused = raw_tool(&mut s, "execute", json!({"command": "occurrence.properties", "params": {"occurrence": "arm:1"}}));
+    assert!(refused["result"]["content"][0]["text"].as_str().is_some_and(|t| t.contains("`path`")), "the arm is in both hinges: {refused}");
+
+    // The first flexible: the hinge's own joint, for that occurrence, and nothing else.
+    let mode = exec(&mut s, "component.link_mode", json!({"component": "hinge", "occurrence": "hinge:1", "flexible": true}));
+    assert_eq!((mode["joints"].clone(), mode["flexible"].as_array().map(Vec::len)), (json!(1), Some(1)), "{mode}");
+    assert_eq!(names(&mut s), ["Hinge"]);
+    let driven = exec(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    assert_eq!(driven["moved"], true, "{driven}");
+    let (one, two) = (hinge(&mut s, "hinge:1"), hinge(&mut s, "hinge:2"));
+    assert!(stated(&one, [17.857, 11.607, 52.982]), "{one:?}");
+    assert!(stated(&two, [19.464, 110.0, 52.982]), "the rigid one stays as saved: {two:?}");
+
+    // The second flexible too, in a pose of its own.
+    exec(&mut s, "component.link_mode", json!({"component": "hinge", "occurrence": "hinge:2", "flexible": true}));
+    assert_eq!(names(&mut s), ["Hinge", "hinge:2: Hinge"]);
+    exec(&mut s, "occurrence.ground", json!({"occurrence": "hinge:2", "grounded": true}));
+    let driven = exec(&mut s, "joint.drive", json!({"joint": "hinge:2: Hinge", "value": -90}));
+    assert_eq!(driven["moved"], true, "{driven}");
+    let (one, two) = (hinge(&mut s, "hinge:1"), hinge(&mut s, "hinge:2"));
+    assert!(stated(&one, [17.857, 11.607, 52.982]), "{one:?}");
+    assert!(stated(&two, [17.857, 108.393, 52.982]), "{two:?}");
+    assert!((volume(&mut s) - 8960.0).abs() < 1e-6);
+
+    // Rigid again: both as the hinge design was saved, and its joints are gone from here.
+    exec(&mut s, "component.link_mode", json!({"component": "hinge", "flexible": false}));
+    assert!(names(&mut s).is_empty());
+    let (one, two) = (hinge(&mut s, "hinge:1"), hinge(&mut s, "hinge:2"));
+    assert!(stated(&one, SAVED) && stated(&two, [19.464, 110.0, 52.982]), "{one:?} {two:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every tool the server offers has a name for the person watching an agent use it (the UI shows
 /// that name, never the tool's id).
 #[test]
@@ -3673,17 +3787,17 @@ fn every_tool_has_a_name_for_the_person_watching() {
 #[test]
 fn skills_name_only_real_tools_and_commands() {
     let docs = [
-        include_str!("../../../skills/solidcraft-modeling/SKILL.md"),
-        include_str!("../../../skills/solidcraft-modeling/reference.md"),
-        include_str!("../../../skills/solidcraft-editing/SKILL.md"),
-        include_str!("../../../skills/solidcraft-checking/SKILL.md"),
-        include_str!("../../../skills/solidcraft-checking/reference/porting.md"),
-        include_str!("../../../skills/solidcraft-mechanisms/SKILL.md"),
-        include_str!("../../../skills/solidcraft-mechanisms/reference.md"),
-        include_str!("../../../skills/solidcraft-reporting/SKILL.md"),
-        include_str!("../../../skills/solidcraft-reporting/reference/report-template.md"),
-        include_str!("../../../skills/solidcraft-sheetmetal/SKILL.md"),
-        include_str!("../../../skills/solidcraft-sheetmetal/reference.md"),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/SKILL.md")),
+        solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE,
     ];
     let mut s = server();
     let tools: Vec<String> = tool_definitions().iter().filter_map(|t| t["name"].as_str()).map(str::to_owned).collect();
@@ -6284,12 +6398,12 @@ fn resource_templates_list_and_read_body_sketch_feature_command_and_skill() {
     let skill_reply = call(&mut s, 8, "resources/read", json!({"uri": "solidcraft://skill/solidcraft-modeling/SKILL.md"}));
     let skill_block = &skill_reply["result"]["contents"][0];
     assert_eq!(skill_block["mimeType"], "text/markdown");
-    assert_eq!(skill_block["text"], include_str!("../../../skills/solidcraft-modeling/SKILL.md"));
+    assert_eq!(skill_block["text"], include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md")));
 
     let nested_reply = call(&mut s, 9, "resources/read", json!({"uri": "solidcraft://skill/solidcraft-checking/reference/porting.md"}));
     let nested_block = &nested_reply["result"]["contents"][0];
     assert_eq!(nested_block["mimeType"], "text/markdown");
-    assert_eq!(nested_block["text"], include_str!("../../../skills/solidcraft-checking/reference/porting.md"));
+    assert_eq!(nested_block["text"], include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")));
 
     // Existing static resources remain intact.
     let static_design = read_json(&mut s, 10, "solidcraft://design");
@@ -6609,6 +6723,173 @@ fn batch_dry_run_default_and_false_preserve_normal_behavior() {
     assert!(saved.exists(), "save should write when dry_run is false");
     assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 2);
     assert_eq!(tool(&mut s, "inspect_design", json!({"measure": false}))["undo"], 2);
+}
+
+#[test]
+fn batch_report_lists_an_added_body_and_a_volume_change_and_a_dry_run_still_restores_the_design() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0]}}));
+    let before = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
+    let steps = json!([
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "cut"}},
+        {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Probe"}},
+    ]);
+    let r = tool(&mut s, "batch", json!({"dry_run": true, "report": true, "commands": steps}));
+    assert_eq!((&r["ok"], &r["dry_run"], &r["rolled_back"]), (&json!(true), &json!(true), &json!(true)), "{r}");
+    let bodies = &r["report"]["bodies"];
+    assert_eq!((&bodies["before"], &bodies["after"], &r["report"]["changed"]), (&json!(1), &json!(2), &json!(true)), "{r}");
+    assert_eq!(bodies["added"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(rel(bodies["added"][0]["volume_mm3"].as_f64().unwrap(), 125.0) < 1e-6, "{r}");
+    assert_eq!((&bodies["removed"], &bodies["renamed"]), (&json!([]), &json!([])), "{r}");
+    let changed = bodies["changed"].as_array().unwrap();
+    assert_eq!(changed.len(), 1, "{r}");
+    assert!(rel(changed[0]["volume_mm3"]["before"].as_f64().unwrap(), 2000.0) < 1e-6, "{r}");
+    assert!(rel(changed[0]["volume_mm3"]["after"].as_f64().unwrap(), 1000.0) < 1e-6, "{r}");
+    assert!((changed[0]["volume_mm3"]["delta"].as_f64().unwrap() + 1000.0).abs() < 1e-3, "{r}");
+    assert!(changed[0]["mass_g"]["delta"].as_f64().unwrap() < 0.0, "{r}");
+    assert!(changed[0].get("turned_or_mirrored").is_none(), "a cut is not a flip: {r}");
+    assert_eq!((&r["report"]["features"]["newly_in_error"], &r["report"]["joints"]["newly_in_error"]), (&json!([]), &json!([])), "{r}");
+
+    // The report was built before the rollback, and the design is back exactly as it was.
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1);
+    assert!(rel(volume(&mut s), 2000.0) < 1e-9);
+    let after = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
+    assert_eq!((&after["undo"], &after["redo"], &after["params"]), (&before["undo"], &before["redo"], &before["params"]), "{after}");
+    assert_eq!(after["timeline"].as_array().map(Vec::len), before["timeline"].as_array().map(Vec::len), "{after}");
+
+    // Without `dry_run` the same steps stay in the design, and the report says the same.
+    let kept = tool(&mut s, "batch", json!({"report": true, "commands": steps}));
+    assert!(kept.get("dry_run").is_none(), "{kept}");
+    assert_eq!(kept["report"]["bodies"]["added"].as_array().map(Vec::len), Some(1), "{kept}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 2);
+}
+
+#[test]
+fn batch_report_false_or_absent_leaves_the_reply_as_it_was() {
+    let def = tool_definitions().into_iter().find(|d| d["name"] == "batch").unwrap();
+    assert_eq!(def["inputSchema"]["properties"]["report"]["type"], "boolean", "{def}");
+    let steps = json!([{"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Probe"}}]);
+    let run = |report: Option<Value>, dry_run: bool| {
+        let mut s = server();
+        tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0]}}));
+        let mut args = json!({"commands": steps, "dry_run": dry_run});
+        if let Some(report) = report {
+            args["report"] = report;
+        }
+        let mut reply = tool(&mut s, "batch", args);
+        // Independent runs have different timings: the feature's wall-clock `ms` is left out.
+        for result in reply["results"].as_array_mut().into_iter().flatten() {
+            if let Some(o) = result.as_object_mut() {
+                o.remove("ms");
+            }
+        }
+        reply
+    };
+    for dry_run in [false, true] {
+        let plain = run(None, dry_run);
+        assert!(plain.get("report").is_none(), "{plain}");
+        assert_eq!(run(Some(json!(false)), dry_run), plain);
+        let mut with = run(Some(json!(true)), dry_run);
+        let report = with.as_object_mut().unwrap().remove("report");
+        assert!(report.is_some_and(|r| r["bodies"]["added"].as_array().is_some_and(|a| a.len() == 1)), "{with}");
+        assert_eq!(with, plain, "report only adds its key");
+    }
+    let mut s = server();
+    let bad = raw_tool(&mut s, "batch", json!({"report": "yes", "commands": []}));
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+}
+
+#[test]
+fn batch_report_names_a_renamed_body_and_a_removed_one() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0]}}));
+    tool(
+        &mut s,
+        "execute",
+        json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Probe"}}),
+    );
+    let r = tool(
+        &mut s,
+        "batch",
+        json!({"report": true, "commands": [
+            {"command": "body.rename", "params": {"body": "Body1", "name": "Base"}},
+            {"command": "selection.delete", "params": {"items": [{"type": "body", "name": "Probe"}]}},
+        ]}),
+    );
+    let bodies = &r["report"]["bodies"];
+    assert_eq!((&bodies["renamed"][0]["from"], &bodies["renamed"][0]["to"]), (&json!("Body1"), &json!("Base")), "{r}");
+    assert_eq!(bodies["removed"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(bodies["removed"][0]["name"], "Probe", "{r}");
+    assert_eq!((&bodies["added"], &bodies["changed"]), (&json!([]), &json!([])), "{r}");
+}
+
+#[test]
+fn batch_report_gives_the_volume_a_parameter_moved_and_the_feature_it_broke() {
+    let mut s = server();
+    parametric_box_with_cylinder(&mut s);
+    let wider = tool(
+        &mut s,
+        "batch",
+        json!({"dry_run": true, "report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 60}}]}),
+    );
+    let changed = &wider["report"]["bodies"]["changed"][0];
+    assert!((changed["volume_mm3"]["delta"].as_f64().unwrap() - 20.0 * 30.0 * 20.0).abs() < 1.0, "{wider}");
+    assert!((changed["center_of_mass"]["delta"][0].as_f64().unwrap() - 10.0).abs() < 1.0, "{wider}");
+    assert_eq!(wider["report"]["features"]["newly_in_error"], json!([]), "{wider}");
+    assert!(rel(volume(&mut s), box_with_cylinder_volume(40.0)) < 5e-4, "the dry run was rolled back");
+
+    let broken = tool(&mut s, "batch", json!({"report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 0}}]}));
+    let failing = broken["report"]["features"]["newly_in_error"].as_array().unwrap();
+    assert!(!failing.is_empty(), "{broken}");
+    assert!(failing.iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty()) && f["id"].is_u64() && f["type"].is_string()), "{broken}");
+    assert_eq!(broken["report"]["changed"], true, "{broken}");
+}
+
+#[test]
+fn batch_report_on_a_bridged_app_reads_the_design_around_the_one_engine_batch_call() {
+    let reply = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0});
+    let steps = json!([{"command": "solid.box"}, {"command": "inspect.measure"}]);
+    let reads = ["document.inspect", "engine.execute", "engine.execute", "engine.execute"];
+    let read_commands = ["inspect.measure", "joint.list", "component.properties"];
+    let commands = |b: &Recorder| -> Vec<String> {
+        b.calls.iter().filter(|(m, _)| m == "engine.execute").map(|(_, p)| p["command"].as_str().unwrap_or_default().to_string()).collect()
+    };
+
+    // `report: true` with `dry_run`: checkpoint, the reads, the one batch, the same reads, and only then the restore.
+    let (b, body, is_error) = recorded_batch(Ok(reply.clone()), json!({"dry_run": true, "report": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    let mut expected = vec!["engine.execute"];
+    expected.extend(reads);
+    expected.push("engine.batch");
+    expected.extend(reads);
+    expected.push("engine.execute");
+    assert_eq!(methods(&b), expected);
+    let mut expected_commands = vec!["edit.checkpoint"];
+    expected_commands.extend(read_commands);
+    expected_commands.extend(read_commands);
+    expected_commands.push("edit.restore_checkpoint");
+    assert_eq!(commands(&b), expected_commands);
+    assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(true)), "{body}");
+    assert!(body["report"]["bodies"].is_object() && body["report"]["changed"] == json!(false), "{body}");
+
+    // Without `dry_run`: the reads, the batch, the reads.
+    let (b, body, is_error) = recorded_batch(Ok(reply.clone()), json!({"report": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    let mut expected = reads.to_vec();
+    expected.push("engine.batch");
+    expected.extend(reads);
+    assert_eq!(methods(&b), expected);
+    assert!(body["report"].is_object(), "{body}");
+
+    // `report` absent or false: no read at all.
+    for args in [json!({"commands": steps}), json!({"report": false, "commands": steps})] {
+        let (b, body, _) = recorded_batch(Ok(reply.clone()), args);
+        assert_eq!(methods(&b), ["engine.batch"]);
+        assert!(body.get("report").is_none(), "{body}");
+    }
+    let (b, body, _) = recorded_batch(Ok(reply), json!({"dry_run": true, "commands": steps}));
+    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
+    assert!(body.get("report").is_none(), "{body}");
 }
 
 #[test]
