@@ -2624,8 +2624,10 @@ impl SolveApp {
                     documents::forget_sketch_views(self);
                     documents::reset_chat(self);
                     // The design in the tab now reads its links by itself within the folders of
-                    // whoever replaced it: none for the user, not those of who opened the last one.
-                    self.docs.link_scope = solidcraft_engine::io::vfs::current_scope();
+                    // whoever replaced it, when that is a model that reaches files only through the
+                    // app; none for the user, an MCP client or an agent program, and never those
+                    // of who opened the last one.
+                    self.docs.link_scope = solidcraft_engine::io::vfs::current_scope().filter(|_| self.docs.app_only_caller);
                     self.edit_in_place.active = None;
                     render_workspace::reset_document(self);
                     drawing_workspace::reset_document(self);

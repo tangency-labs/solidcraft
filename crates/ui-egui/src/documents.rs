@@ -268,12 +268,16 @@ pub struct Documents {
     /// The design being shown was opened through the control channel or by the assistant: it
     /// never asks whether to load linked files from other folders (`link_folders_prompt`).
     pub(crate) quiet_open: bool,
-    /// The folders the caller that opened the shown design may use, when a program opened it
-    /// within some (`file_load::Request::scope`): the links it reads by itself are read within
-    /// them too. `None` for a design the user opened.
+    /// The folders the caller that opened the shown design may use, when a model that reaches
+    /// files only through the app opened it (`file_load::Request::link_scope`): the links it reads
+    /// by itself are read within them too. `None` for a design the user, an MCP client or an
+    /// agent program opened: those already have the machine.
     pub(crate) link_scope: Option<solidcraft_engine::io::vfs::PathScope>,
     /// The scope of the open being adopted ([`adopt`]), handed to the design it shows.
     pub(crate) opening_scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    /// The control request being handled comes from a model that reaches files only through the
+    /// app (`ControlRequest::app_only`): a design it puts in the tab keeps its folders.
+    pub(crate) app_only_caller: bool,
     /// The shown tab's number ([`DocSlot::tab`]); 0 until it is first asked for ([`active_tab`]).
     active_tab: u64,
     /// The shown design's views ([`DocSlot::views`] for the others); see [`apply_view`].

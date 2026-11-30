@@ -91,6 +91,11 @@ pub struct Request {
     pub design: Option<String>,
     /// The chat turn that requested the load. It must still be current when the file lands.
     pub(crate) chat_turn: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Asked for by a model that reaches files only through the app (`ControlRequest::app_only`):
+    /// the design it opens reads its links again later within [`Request::scope`]. Any other
+    /// caller's folder limits end with the open: an MCP client or an agent program has the
+    /// machine already, so its design updates its links as one the user opened does.
+    pub(crate) app_only: bool,
     /// Insert the file as a mesh whatever its extension says: a PLY goes to `pointcloud.insert`
     /// unless the person chose Insert Mesh for it (then it needs its faces).
     pub mesh: bool,
@@ -131,6 +136,13 @@ pub struct Request {
 }
 
 impl Request {
+    /// The folders the design this request opens reads its links again within later, by itself:
+    /// those of a model that reaches files only through the app ([`Request::app_only`]), none for
+    /// anyone else.
+    pub(crate) fn link_scope(&self) -> Option<solidcraft_engine::io::vfs::PathScope> {
+        self.scope.clone().filter(|_| self.app_only)
+    }
+
     pub fn new(path: &str, kind: Kind) -> Self {
         Request {
             path: path.into(),
@@ -141,6 +153,7 @@ impl Request {
             allow_hosts: Vec::new(),
             design: None,
             chat_turn: None,
+            app_only: false,
             mesh: false,
             gerber: false,
             param_check: None,
@@ -924,6 +937,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         allow_hosts: Vec::new(),
         design: None,
         chat_turn: req.chat_turn,
+        app_only: req.app_only,
         mesh: false,
         gerber: false,
         param_check,
@@ -1767,8 +1781,13 @@ fn show_provisional(app: &mut SolveApp) {
         return;
     }
     let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&session.doc.name);
+    // The rebuilt design takes this one's place and keeps its folders (`replace_provisional`).
+    let scope = r.request.link_scope();
     app.open_meshing_next = true;
-    if !crate::documents::adopt(app, session) {
+    app.docs.opening_scope = scope;
+    let shown = crate::documents::adopt(app, session);
+    app.docs.opening_scope = None;
+    if !shown {
         app.open_meshing_next = false;
         return;
     }
@@ -1952,7 +1971,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
     let key = format!("file:{}", request.serial);
     let uid = made.session.uid;
     // The design keeps the folders its caller may use, as one shown at once does (`land_now`).
-    app.docs.opening_scope = request.scope.clone();
+    app.docs.opening_scope = request.link_scope();
     let opened = match request.new_tab_at {
         Some(at) => crate::documents::open_tab_behind_at(app, made.session, at),
         None => crate::documents::open_tab_behind(app, made.session),
@@ -2111,6 +2130,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 crate::frame_watch::step(app, "before the open");
                 let tabs = app.docs.count();
                 if request.insert() {
+                    let before = app.session.doc.clone();
                     if let Err(error) = app.session.accept_computed(made.session) {
                         app.open_meshing_next = false;
                         let error = error.to_string();
@@ -2118,13 +2138,18 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         request.answer(Err(error));
                         break 'open;
                     }
+                    // A link a model that reaches files only through the app inserted is read
+                    // again later within its folders (`linked_source::remember_links_brought_in`).
+                    if let Some(scope) = request.link_scope() {
+                        crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
+                    }
                     app.big_operation = true;
                 } else {
                     // A tab of its own at the place asked for, or the blank design's place.
                     // Opened by a program, not the user: nothing is asked about its links.
                     app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
                     // The design keeps the folders its caller may use: what it reads by itself stays within them.
-                    app.docs.opening_scope = request.scope.clone();
+                    app.docs.opening_scope = request.link_scope();
                     let shown = if provisional.is_some() {
                         crate::documents::replace_provisional(app, made.session)
                     } else {

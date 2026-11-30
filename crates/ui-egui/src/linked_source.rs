@@ -331,6 +331,22 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     read_unasked(app, changed);
 }
 
+/// Remember the links in `after` that `before` did not have, or that name another file now, as
+/// brought in within `scope`: a model that reaches files only through the app inserted or relinked
+/// them, so they are read again later within its folders, as links a plugin brings in are
+/// (`solidcraft_engine::plugin::link_read_scope`).
+pub(crate) fn remember_links_brought_in(
+    before: &std::collections::BTreeMap<u64, solidcraft_engine::doc::DesignLink>,
+    after: &std::collections::BTreeMap<u64, solidcraft_engine::doc::DesignLink>,
+    scope: &solidcraft_engine::io::vfs::PathScope,
+) {
+    for (c, link) in after {
+        if before.get(c).is_none_or(|was| was.path != link.path) {
+            solidcraft_engine::plugin::remember_link_scope(&link.path, scope.clone());
+        }
+    }
+}
+
 /// Read `components`, links of the shown design, again off the window thread (Update Links for
 /// those alone), as the user asked to (Load in the linked-folders question).
 pub(crate) fn read(app: &mut SolveApp, components: Vec<u64>) {
@@ -1545,12 +1561,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A design a program opened within some folders reads its links by itself within those
-    /// folders too: a link whose file resolves outside them is left as it was.
+    /// The folders the opener was limited to, then a link folder of the saved design `a/case`
+    /// made a link to a folder outside them, where its part changed (`a/b` → `elsewhere`).
     #[cfg(unix)]
-    #[test]
-    fn links_read_by_themselves_stay_within_the_opening_callers_folders() {
-        let root = std::env::temp_dir().join(format!("solidcraft-links-scope-{}", std::process::id()));
+    fn design_whose_link_moved_outside(name: &str) -> (std::path::PathBuf, std::path::PathBuf, solidcraft_engine::io::vfs::PathScope) {
+        let root = std::env::temp_dir().join(format!("solidcraft-links-scope-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("a").join("b")).unwrap();
         let part = root.join("a").join("b").join("part.solidcraft");
@@ -1560,20 +1575,60 @@ mod tests {
         app.run("component.insert_design", json!({"path": part})).unwrap();
         app.run("file.save", json!({"path": case})).unwrap();
         drop(app);
-        // The link's folder becomes a link to a folder outside, where its file changed.
         std::fs::rename(root.join("a").join("b"), root.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), root.join("a").join("b")).unwrap();
         save_part(&part, [10.0, 20.0, 30.0], true);
+        let scope = solidcraft_engine::io::vfs::PathScope::new([root.join("a").canonicalize().unwrap()]);
+        (root, case, scope)
+    }
+
+    /// A design an MCP client (or an agent program) opened, which always sends its folders,
+    /// updates its changed links by itself as one the user opened does: no folder limit, refusal
+    /// or error status afterwards, since such a client has the machine already.
+    #[cfg(unix)]
+    #[test]
+    fn a_design_an_mcp_client_opened_updates_its_links_quietly() {
+        let (root, case, scope) = design_whose_link_moved_outside("mcp");
         let mut app = SolveApp::new(Session::default(), Default::default());
         let mut request = crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open);
         request.reply = Some(std::sync::mpsc::channel().0);
-        request.scope = Some(solidcraft_engine::io::vfs::PathScope::new([root.join("a").canonicalize().unwrap()]));
+        request.scope = Some(scope);
         crate::file_load::begin_request(&mut app, request).unwrap();
         settle(&mut app);
-        assert!(app.docs.link_scope.is_some(), "the design keeps its caller's folders");
+        assert!(app.docs.link_scope.is_none(), "an MCP client's folders end with its open");
+        assert!((volume(&app) - 6250.0).abs() < 1e-6, "the changed link is read: {}", volume(&app));
+        assert!(!app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", app.status);
+        // So does a design an MCP client puts in the tab with a command of its own.
+        let _ = solidcraft_engine::io::vfs::scoped(Some(solidcraft_engine::io::vfs::PathScope::new([root.join("a")])), || {
+            app.run("doc.open", json!({"path": case}))
+        });
+        assert!(app.docs.link_scope.is_none(), "an MCP client's command leaves no folders behind");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A design a model that reaches files only through the app (an endpoint's model in the agent
+    /// chat) opened reads its links by itself within that model's folders: a link whose file now
+    /// resolves outside them is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn links_read_by_themselves_stay_within_an_endpoint_models_folders() {
+        let (root, case, scope) = design_whose_link_moved_outside("endpoint");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let mut request = crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open);
+        request.reply = Some(std::sync::mpsc::channel().0);
+        request.scope = Some(scope.clone());
+        request.app_only = true;
+        crate::file_load::begin_request(&mut app, request).unwrap();
+        settle(&mut app);
+        assert!(app.docs.link_scope.is_some(), "the design keeps the model's folders");
         assert!((volume(&app) - 6000.0).abs() < 1e-6, "the file outside the folders is not read: {}", volume(&app));
+        // The same model putting a design in the tab with a command of its own keeps them too.
+        app.docs.app_only_caller = true;
+        let _ = solidcraft_engine::io::vfs::scoped(Some(scope), || app.run("doc.open", json!({"path": case})));
+        app.docs.app_only_caller = false;
+        assert!(app.docs.link_scope.is_some(), "the model's own command keeps its folders");
         // A design the user opens in that tab (the Browser runs `doc.open` in it) reads its links
-        // as the user's: the caller's folders went with the design it opened.
+        // as the user's: the model's folders went with the design it opened.
         app.run("doc.open", json!({"path": case})).unwrap();
         assert!(app.docs.link_scope.is_none(), "the folders of the caller that opened the last design stay with it");
         // The same design opened by the user reads it.
