@@ -901,6 +901,46 @@ impl Drop for OwnProcessChild {
     }
 }
 
+/// The most of a child's stdout [`drain_child`] keeps; the rest is read and dropped, so a child that
+/// never stops writing cannot fill this process's memory.
+const OUTPUT_KEPT: usize = 8 << 20;
+/// The most one read takes, so a stream with no newline is cut into pieces and not held whole.
+const READ_CHUNK: u64 = 1 << 20;
+
+/// Reads `child`'s stdout and stderr to their ends and waits for it, returning its status and
+/// both outputs as text. Both pipes are drained as they fill (a child that writes more than a
+/// pipe holds, 64 KiB, blocks until they are). Bytes are read, not text: output that is not UTF-8
+/// is decoded lossily, and is not the end of the output (`read_line` fails on it, the pipe is then
+/// left unread, and a child that writes more waits for ever). `on_measuring` runs when a stdout
+/// line ends with [`MEASURING`].
+///
+/// There is no time limit here: a limit that kills the child (see [`wait_child_output`]) does not
+/// stop a grandchild that inherited the pipes and keeps them open, and the pipes are read to their
+/// ends, so such a grandchild holds this up until it exits or closes them.
+fn drain_child(child: &mut OwnProcessChild, mut on_measuring: impl FnMut(&str)) -> (std::process::ExitStatus, String) {
+    use std::io::{BufRead, Read};
+    let errors = drain_pipe(child.take_stderr());
+    let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
+    let (mut text, mut bytes) = (String::new(), Vec::new());
+    loop {
+        bytes.clear();
+        if (&mut stdout).take(READ_CHUNK).read_until(b'\n', &mut bytes).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&bytes);
+        // libtest's "test <name> ... " can open the line.
+        if line.trim_end().ends_with(MEASURING) {
+            on_measuring(&line);
+        }
+        if text.len() < OUTPUT_KEPT {
+            text.push_str(&line);
+        }
+    }
+    let status = child.wait().unwrap();
+    text.push_str(&errors.join().unwrap());
+    (status, text)
+}
+
 /// `Some` only in the child this process spawned to run `test` alone (a leaked env value is not
 /// enough). Otherwise runs that child, fails unless it passed, and returns `None`. A test that
 /// bounds its own work by the whole process's peak memory or CPU time measures only that work
@@ -911,7 +951,6 @@ impl Drop for OwnProcessChild {
 /// growth is bounded too, so a reading of this process still fails when the peak was already
 /// higher than the cap.
 fn in_own_process(test: &str) -> Option<OwnProcess> {
-    use std::io::{BufRead, Write};
     if is_own_process_child(test) {
         return Some(OwnProcess);
     }
@@ -942,31 +981,52 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let errors = drain_pipe(child.take_stderr());
     let mut stdin = child.take_stdin();
-    let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
-    let (mut text, mut line, mut neighbour) = (String::new(), String::new(), None);
-    while stdout.read_line(&mut line).unwrap_or(0) > 0 {
-        // libtest's "test <name> ... " can open the line.
-        if line.trim_end().ends_with(MEASURING) {
-            // Held until the child exits, so this process's neighbour stays inside the measurement.
-            neighbour = Some(std::hint::black_box(vec![1u8; neighbour_len()]));
-            if let Some(mut stdin) = stdin.take() {
-                let _ = stdin.write_all(b"go\n");
-            }
+    let mut neighbour = None;
+    let (status, text) = drain_child(&mut child, |_| {
+        // Held until the child exits, so this process's neighbour stays inside the measurement.
+        neighbour = Some(std::hint::black_box(vec![1u8; neighbour_len()]));
+        if let Some(mut stdin) = stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(b"go\n");
         }
-        text.push_str(&line);
-        line.clear();
-    }
+    });
     drop(stdin);
-    let status = child.wait().unwrap();
     if let Some(neighbour) = neighbour.take() {
         FREED_NEIGHBOURS.fetch_add(neighbour.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    text.push_str(&errors.join().unwrap());
     // `--exact` matches nothing (and passes) if the name is wrong: the child must have run it.
     assert!(status.success() && text.contains(MEASURING) && text.contains("1 passed"), "{test} in its own process:\n{text}");
     None
+}
+
+/// A child that writes bytes that are not UTF-8 and then more than a pipe holds on stdout and on
+/// stderr is read to its end: reading stopped at the first such byte, so the child blocked on a
+/// full pipe for ever and `in_own_process` waited for it for ever.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_drains_non_utf8_and_large_output() {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "printf '\\377\\n'; head -c 300000 /dev/zero | tr '\\0' x; echo; printf '\\377' >&2; head -c 300000 /dev/zero | tr '\\0' y >&2"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.child.id();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(drain_child(&mut child, |_| {}));
+    });
+    let Ok((status, text)) = receiver.recv_timeout(std::time::Duration::from_secs(20)) else {
+        // Hung: kill the child (by its pid only) so the test ends and leaves nothing behind.
+        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        panic!("the child's output was not read to its end within 20 s");
+    };
+    assert!(status.success(), "{status}");
+    assert_eq!(text.matches('x').count(), 300_000, "stdout was cut short");
+    assert_eq!(text.matches('y').count(), 300_000, "stderr was cut short");
 }
 
 /// Press/pull on the sensor enclosure's lid top: joining the pulled face's prism imprints the
@@ -3123,12 +3183,21 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
 }
 
 /// Reads `pipe` to its end on its own thread, so a child that fills a pipe's buffer (about 64 KiB)
-/// is never left blocked on a write. Bytes that are not UTF-8 are replaced, not an error.
+/// is never left blocked on a write. Bytes that are not UTF-8 are replaced, not an error, and past
+/// [`OUTPUT_KEPT`] they are read and dropped.
 fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+            let mut chunk = [0u8; 64 << 10];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if bytes.len() < OUTPUT_KEPT {
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+            }
         }
         String::from_utf8_lossy(&bytes).into_owned()
     })
@@ -3136,6 +3205,8 @@ fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread
 
 /// The exit status of `child` (`None` if it did not exit within `limit` and was killed and reaped),
 /// with its stdout and stderr, both read while it runs. The 20 ms sleep is only how a hang is noticed.
+/// Only `child` is killed: a grandchild that inherited the pipes and keeps them open holds the
+/// reads, and so this call, up past `limit` until it exits.
 fn wait_child_output(child: &mut std::process::Child, limit: std::time::Duration) -> (Option<std::process::ExitStatus>, String, String) {
     let stdout = drain_pipe(child.stdout.take());
     let stderr = drain_pipe(child.stderr.take());
