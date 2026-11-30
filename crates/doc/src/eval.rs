@@ -91,6 +91,10 @@ pub struct ModelBody {
     cam_mesh: Arc<OnceLock<Arc<Mesh>>>,
     /// The body's edges as polylines ([`ModelBody::edge_lines`]), drawn once and shared by clones.
     edge_lines: Arc<OnceLock<kernel::EdgeLines>>,
+    /// Where two pieces of one edge run on into each other ([`ModelBody::running_on`]), worked
+    /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
+    /// is worked out from, guard direct replacement.
+    running_on: Arc<OnceLock<(Body, Arc<kernel::RunningOn>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
@@ -261,6 +265,7 @@ impl ModelBody {
             mesh_placement: None,
             cam_mesh: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
+            running_on: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
@@ -480,6 +485,16 @@ impl ModelBody {
             }
         }
         out
+    }
+
+    /// The display edges' ends where one piece of an edge runs on into the next
+    /// ([`kernel::running_on_vertices`]): no vertex to the user, as where a sphere's seam ends on
+    /// a slot's rim (#18508). Hover, click, `view.pick`, the vertex markers and an edge's snap
+    /// points leave them out, as [`ModelBody::whole_edge`] takes those pieces for one edge.
+    pub fn running_on(&self) -> Arc<kernel::RunningOn> {
+        let work = || Arc::new(kernel::RunningOn::of(&self.body));
+        let (body, points) = self.running_on.get_or_init(|| (self.body.clone(), work()));
+        if placed_mesh::same_triangles(body, &self.body) { points.clone() } else { work() }
     }
 
     /// The display edges that are one edge to the user with display edge `edge`, sorted, `edge`
