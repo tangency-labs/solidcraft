@@ -170,6 +170,12 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body's tolerance (mm): how far apart two of its points may be and still be one, as
+    /// the record it exports holds it. `None`: the router reads the record's.
+    fn tolerance(&self) -> Option<f64> {
+        None
+    }
+
     /// How many faces and edges the body has, numbered as in its record. `None`: the router
     /// counts the record's.
     fn counts(&self) -> Option<(usize, usize)> {

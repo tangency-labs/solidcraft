@@ -26,6 +26,9 @@ pub struct Topology {
     pub edges: Vec<TopoEdge>,
     /// How many vertices the body has.
     pub vertices: usize,
+    /// How many bounded material regions (lumps) the body has: regions past the infinite one
+    /// that are not voids.
+    pub material_regions: usize,
 }
 
 /// A face's loop in canonical indices.
@@ -203,6 +206,7 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
         faces: Vec::with_capacity(face_order.walked.len()),
         edges: Vec::with_capacity(edge_order.walked.len()),
         vertices: vertex_order.walked.len(),
+        material_regions: t.regions.iter().skip(1).filter(|r| !r.void).count(),
     };
     for e in &edge_order.walked {
         let held = edges.get(e).ok_or_else(|| bad("an edge lost"))?;
@@ -312,6 +316,15 @@ impl<'a> BodyTopology<'a> {
         match self {
             BodyTopology::Record(r) => r.vertices.len(),
             BodyTopology::Held(t) => t.vertices,
+        }
+    }
+
+    /// How many bounded material regions (lumps): regions past the infinite one that are not
+    /// voids.
+    pub fn material_region_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.material_regions().len(),
+            BodyTopology::Held(t) => t.material_regions,
         }
     }
 
@@ -504,6 +517,7 @@ pub fn record_topology(r: &Brep) -> Topology {
             })
             .collect(),
         vertices: r.vertices.len(),
+        material_regions: r.material_regions().len(),
     }
 }
 
@@ -622,6 +636,9 @@ mod tests {
         fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
             Some(Ok(scrambled(&of_record(self.0.record()))))
         }
+        fn tolerance(&self) -> Option<f64> {
+            Some(self.0.tolerance())
+        }
         fn face_surface(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel_api::HeldSurface, solidcraft_kernel_api::BackendError>> {
             // the inverse of `scrambled`'s ids
             let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
@@ -642,7 +659,7 @@ mod tests {
 
     /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
     /// its topology, with no record read: the same surface, kind and plane, face by face, as the
-    /// record's.
+    /// record's, and the same tolerance and count of lumps.
     #[test]
     fn a_held_body_gives_its_face_surfaces_and_planes_without_its_record() {
         let mut all = bodies();
@@ -656,6 +673,9 @@ mod tests {
                 assert_eq!(crate::FaceSurfaceKind::of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(held.planar_face(f), body.planar_face(f), "{what}: face {f}");
             }
+            assert_eq!(held.tolerance().to_bits(), body.tolerance().to_bits(), "{what}");
+            assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");
+            assert_eq!(held.material_region_count(), body.record().material_regions().len(), "{what}");
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
         }
     }

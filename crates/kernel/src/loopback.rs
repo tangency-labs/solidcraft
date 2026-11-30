@@ -100,6 +100,10 @@ impl HeldBody for Loopback {
         self
     }
 
+    fn tolerance(&self) -> Option<f64> {
+        Some(self.body.tolerance())
+    }
+
     fn counts(&self) -> Option<(usize, usize)> {
         Some((self.body.face_count(), self.body.edge_count()))
     }

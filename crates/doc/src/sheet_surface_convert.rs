@@ -5081,7 +5081,7 @@ impl SurfaceSheet {
             // Past the opening face by a hair, as `recessed` does, so no face of the tool lies on
             // the sheet's; above the face the tool stays at `outer_radius` (a cylinder, #5041) so
             // it cuts nothing beside the rim.
-            let margin = t * 1e-3 + 2.0 * body.record().tolerance;
+            let margin = t * 1e-3 + 2.0 * body.tolerance();
             // When the cone meets a through-hole or exits the far face, run it a little past its
             // inner rim into air so the cone crosses the bore or exits the sheet cleanly rather
             // than ending on an existing edge. Stop at `depth` when a flat floor sits there.
@@ -5206,7 +5206,7 @@ impl SurfaceSheet {
             // made at the kernel's (2e-5), no larger. A sheet's body is held to a millionth of
             // its size (1.02e-3 for a 1000 x 200 plate), past a thousandth of a 1 mm thickness
             // (#20769).
-            let margin = t * 1e-3 + 2.0 * body.record().tolerance;
+            let margin = t * 1e-3 + 2.0 * body.tolerance();
             let frame = frames.get(r.panel).copied().flatten().ok_or_else(|| DocError::Invalid("a recessed panel has no place".into()))?;
             let plane = Plane::new(frame.shift, frame.x, frame.y).ok_or_else(|| DocError::Invalid("a recessed panel has no plane".into()))?;
             let (from, to) = if r.far { (t - r.depth, t + margin) } else { (-margin, r.depth) };

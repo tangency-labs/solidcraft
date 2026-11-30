@@ -2087,7 +2087,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             continue;
         }
         let source_faces = solidcraft_doc::naming::face_names(body);
-        let multi_lump = painted_b.body.record().material_regions().len() >= 2;
+        let multi_lump = painted_b.body.material_region_count() >= 2;
         let lumps = if multi_lump { painted_b.body.lumps().map_err(|e| EngineError::Other(format!("{shown}: {e}")))? } else { Vec::new() };
         if lumps.len() <= 1 {
             record_bodies.push((body.name.clone(), painted_b.body.clone()));

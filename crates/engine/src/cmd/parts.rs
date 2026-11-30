@@ -1794,7 +1794,7 @@ fn hole_wall(s: &Session, a: Vec3) -> Option<(HoleWall, Vec<u64>)> {
         .bodies
         .iter()
         .filter(|b| {
-            b.body.is_mesh() || b.body.exact_bounds().map_or(true, |bb| bb.inflated(reach + 1e-3 + 2.0 * b.body.record().tolerance).contains(a))
+            b.body.is_mesh() || b.body.exact_bounds().map_or(true, |bb| bb.inflated(reach + 1e-3 + 2.0 * b.body.tolerance()).contains(a))
         })
         .map(|b| (b.body.keeping_meshes(), body_paths.get(&b.name).cloned().unwrap_or_default()))
         .collect();
