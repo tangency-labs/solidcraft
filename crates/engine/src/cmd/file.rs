@@ -1532,6 +1532,7 @@ fn read_board(path: &str, options: &solidcraft_io::KicadOptions, paths: &KicadPa
 fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io::KicadOptions, paths: &KicadPaths) -> Result<KicadRead> {
     let model_dir = std::path::Path::new(&board_path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     let libraries = paths.libraries();
+    let paths = paths.for_board(&board_path);
     let access = KicadModelAccess { board: board_path.as_str(), libraries: &libraries };
     // The folders of the models the agent's folders refused: the warning a model gets is a few
     // words, so the folders and how to allow them are told once, by the caller.
@@ -1701,18 +1702,30 @@ fn at_origin(s: &mut Session, placed: &import::Placed, corner: [f64; 2]) {
 ///
 /// The names are the board's, not ours: a board drawn in KiCad 8 says `${KICAD8_3DMODEL_DIR}`
 /// while KiCad 10 may be installed, so the version in a name decides nothing. A variable is
-/// looked up in the shell first (it wins), then in KiCad's own variable table (Preferences →
+/// looked up in the shell first (it wins), then in the project's own `text_variables` (more
+/// specific than a machine-wide setting), then in KiCad's own variable table (Preferences →
 /// Configure Paths, which is the only place KiCad defines them on Linux: it sets no environment
 /// variable), and any `KICAD<n>_3DMODEL_DIR`/`KISYS3DMOD` finally lands in the 3D library that is
-/// actually installed here.
+/// actually installed here. A value may name further variables as `${NAME}`.
+#[derive(Clone, Default)]
 struct KicadPaths {
+    /// `text_variables` of the board's `.kicad_pro` ([`KicadPaths::for_board`]).
+    project: Vec<(String, String)>,
     configured: Vec<(String, String)>,
     library: Option<std::path::PathBuf>,
 }
 
 impl KicadPaths {
     fn current() -> Self {
-        Self { configured: kicad_configured_variables(), library: installed_kicad_3dmodel_dir() }
+        Self { project: Vec::new(), configured: kicad_configured_variables(), library: installed_kicad_3dmodel_dir() }
+    }
+
+    /// These paths with the variables of the project beside `board_path`. A project that is
+    /// missing, refused or malformed defines none.
+    fn for_board(&self, board_path: &str) -> Self {
+        let project = std::path::Path::new(board_path).with_extension("kicad_pro").to_string_lossy().into_owned();
+        let bytes = solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20));
+        Self { project: bytes.map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
     }
 
     fn get(&self, name: &str) -> Option<String> {
@@ -1721,6 +1734,10 @@ impl KicadPaths {
         {
             return Some(value);
         }
+        // KiCad's text variable names are case-sensitive.
+        if let Some((_, value)) = self.project.iter().find(|(key, _)| key == name) {
+            return Some(value.clone());
+        }
         if let Some((_, value)) = self.configured.iter().find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty()) {
             return Some(value.clone());
         }
@@ -1728,6 +1745,37 @@ impl KicadPaths {
             return self.library.as_ref().map(|dir| dir.to_string_lossy().into_owned());
         }
         None
+    }
+
+    /// The value of the variable `name`, with the `${…}` references inside it put in. `depth`
+    /// stops a cycle, and `budget` stops values that name each other many times over.
+    fn value(&self, name: &str, model_dir: &std::path::Path, depth: usize, budget: &mut usize) -> std::io::Result<String> {
+        if name == "KIPRJMOD" {
+            return Ok(model_dir.to_string_lossy().into_owned());
+        }
+        let unresolved = || std::io::Error::new(std::io::ErrorKind::NotFound, format!("unresolved environment variable `{name}`"));
+        if depth >= MAX_KICAD_VARIABLE_DEPTH {
+            return Err(unresolved());
+        }
+        *budget = budget.checked_sub(1).ok_or_else(unresolved)?;
+        let value = self.get(name).ok_or_else(unresolved)?;
+        let mut rest = value.as_str();
+        let mut out = String::new();
+        // Only `${…}` is read inside a value: a lone `$` or `%` can be part of a folder's name.
+        while let Some((before, after)) = rest.split_once("${") {
+            let Some((inner, after)) = after.split_once('}') else { break };
+            out.push_str(before);
+            out.push_str(&self.value(inner, model_dir, depth + 1, budget)?);
+            if out.len() > MAX_KICAD_VARIABLE_BYTES {
+                return Err(unresolved());
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        if out.len() > MAX_KICAD_VARIABLE_BYTES {
+            return Err(unresolved());
+        }
+        Ok(out)
     }
 
     /// The folders a board's model references may lead to even when an agent's scope does not
@@ -1747,6 +1795,7 @@ impl KicadPaths {
     }
 
     fn resolve(&self, path: &str, model_dir: &std::path::Path) -> std::io::Result<String> {
+        let mut budget = MAX_KICAD_VARIABLE_USES;
         let mut expanded = String::with_capacity(path.len());
         let mut chars = path.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -1775,14 +1824,9 @@ impl KicadPaths {
                 if name.is_empty() {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty environment variable in model path"));
                 }
-                if name == "KIPRJMOD" {
-                    expanded.push_str(&model_dir.to_string_lossy());
-                } else {
-                    expanded.push_str(
-                        &self
-                            .get(&name)
-                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("unresolved environment variable `{name}`")))?,
-                    );
+                expanded.push_str(&self.value(&name, model_dir, 0, &mut budget)?);
+                if expanded.len() > MAX_KICAD_VARIABLE_BYTES {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "model path is too long once its variables are put in"));
                 }
             } else {
                 expanded.push(ch);
@@ -1792,6 +1836,22 @@ impl KicadPaths {
         let resolved = if resolved.is_absolute() { resolved.to_path_buf() } else { model_dir.join(resolved) };
         Ok(resolved.to_string_lossy().into_owned())
     }
+}
+
+/// How deeply variables may name variables in a model path, how many may be put into one path,
+/// and how long the result may grow.
+const MAX_KICAD_VARIABLE_DEPTH: usize = 8;
+const MAX_KICAD_VARIABLE_USES: usize = 64;
+const MAX_KICAD_VARIABLE_BYTES: usize = 32 * 1024;
+
+/// The `text_variables` table of a `.kicad_pro`, as text; anything unexpected is no variable.
+fn kicad_project_variables_of(bytes: &[u8]) -> Vec<(String, String)> {
+    let Ok(json) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
+    let Some(vars) = json.get("text_variables").and_then(Value::as_object) else { return Vec::new() };
+    vars.iter()
+        .filter_map(|(name, value)| value.as_str().filter(|text| !text.is_empty()).map(|text| (name.clone(), text.to_string())))
+        .take(256)
+        .collect()
 }
 
 /// KiCad's own variable table — `environment.vars` in `kicad_common.json` — from the newest
@@ -2223,7 +2283,8 @@ fn lock_file_advice(path: &str) -> Option<EngineError> {
     let file = std::path::Path::new(path);
     let name = file.file_name()?.to_str()?.strip_prefix(".~")?.strip_suffix(".lock")?;
     let lock = solidcraft_io::design_lock::read(&file.with_file_name(name))?;
-    let held = !lock.is_stale(solidcraft_io::design_lock::now_secs()) && !lock.owner_is_gone();
+    let now = solidcraft_io::design_lock::now_secs();
+    let held = !lock.is_stale(now) && !matches!(lock.status(now), solidcraft_io::design_lock::LockStatus::Stale(_));
     let holder = if held { format!(" (open in SolidCraft on {})", lock.host) } else { String::new() };
     Some(EngineError::Other(format!("{path}: this is SolidCraft's lock file for {name}{holder}. Open {name} instead.")))
 }
@@ -2284,6 +2345,9 @@ fn opened_design(
     }
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
+    // A lock left behind by an app that is gone is cleared before the question of who has the
+    // design open, and the reply says so (#24214).
+    let stale_lock = stale_lock_warning(path, read_only, now);
     let open_elsewhere = solidcraft_io::design_lock::held_elsewhere(std::path::Path::new(path), now).map(|lock| OpenElsewhere {
         host: lock.host,
         user: lock.user,
@@ -2304,21 +2368,53 @@ fn opened_design(
             not_understood: file.not_understood.clone(),
             notice: file.notice(),
         }),
-        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), s.doc.load_warnings.iter().cloned().chain(linked).collect()),
+        warnings: opened_warnings(
+            s.doc.newer_file.as_ref().map(|file| file.warnings()),
+            s.doc.load_warnings.iter().cloned().chain(linked).collect(),
+            stale_lock,
+        ),
         signature: s.provenance.as_ref().map(signature_report),
         param_warnings: Vec::new(),
     }))
 }
 
 /// `doc.open`'s warnings: a newer file's, then what reading the bodies of linked designs
-/// said (`linked`, of a design saved without them).
-fn opened_warnings(newer: Option<Vec<String>>, linked: Vec<String>) -> Option<Vec<String>> {
-    if linked.is_empty() {
+/// said (`linked`, of a design saved without them), then what became of a stale lock (`stale`).
+fn opened_warnings(newer: Option<Vec<String>>, linked: Vec<String>, stale: Option<String>) -> Option<Vec<String>> {
+    if linked.is_empty() && stale.is_none() {
         return newer;
     }
     let mut warnings = newer.unwrap_or_default();
     warnings.extend(linked);
+    warnings.extend(stale);
     Some(warnings)
+}
+
+/// What `doc.open` says about a stale lock file beside the design at `path` (the app that wrote it
+/// is gone: its process ended, its pid now belongs to another program, or it was not refreshed
+/// for too long), `None` when there is none. A live lock, one that can't be judged, and this
+/// app's own are never touched. The stale lock is removed, unless the design is opened read-only
+/// or the caller may not change that file; the desktop app writes its own lock next, replacing a
+/// file atomically.
+fn stale_lock_warning(path: &str, read_only: bool, now: u64) -> Option<String> {
+    use solidcraft_io::design_lock as lock;
+    let design = std::path::Path::new(path);
+    let (found, reason) = lock::stale_lock(design, now)?;
+    let who = if found.user.is_empty() { found.host.clone() } else { format!("{} ({})", found.host, found.user) };
+    let description = format!("A stale lock on {path} was left by {who}, pid {}: {}", found.pid, reason.describe());
+    if read_only {
+        return Some(format!("{description}; it was left in place because the design is open read-only"));
+    }
+    let lock_file = lock::lock_path(design);
+    if let Err(e) = solidcraft_io::vfs::check_design_path(&lock_file.to_string_lossy(), Some(path)) {
+        return Some(format!("{description}; it was not removed ({e})"));
+    }
+    match lock::reclaim_stale(design, now) {
+        Ok(Some(_)) => Some(format!("{description}; it was removed")),
+        // Refreshed or replaced since: it is no longer stale, and was left alone.
+        Ok(None) => None,
+        Err(e) => Some(format!("{description}; it could not be removed ({e})")),
+    }
 }
 
 /// `doc.open`'s reply, as JSON.
@@ -2621,9 +2717,24 @@ fn missing_save_cache(
 /// Note when a partial model cache was saved around failing features: valid features are kept in
 /// the cache, and only the failing features were left out so reopening re-evaluates them (#18815).
 fn partial_save_cache_note(s: &Session, cache: bool, reader: Option<&DesignContainerReader<Cursor<&[u8]>>>) -> Option<String> {
+    // Also taken when no note is due, so one never outlives its save.
+    let unstorable = solidcraft_io::take_last_cache_partial();
     if !cache || !reader.is_some_and(DesignContainerReader::has_model_cache) {
         return None;
     }
+    // Bodies that did not survive the cache's round-trip: named with their feature and the reason,
+    // not a size budget (#21610).
+    let unstorable = unstorable.map(|note| format!("Model cache saved partially: {note}."));
+    match (errored_cache_note(s), unstorable) {
+        (Some(errored), Some(unstorable)) => {
+            Some(format!("{unstorable} {}", errored.strip_prefix("Model cache saved partially: ").unwrap_or(&errored)))
+        }
+        (note, other) => note.or(other),
+    }
+}
+
+/// The part of [`partial_save_cache_note`] for features with errors, left out of the cache.
+fn errored_cache_note(s: &Session) -> Option<String> {
     let mut errored = s.model.results.iter().filter(|r| r.error.is_some());
     let first = errored.next()?;
     let count = 1 + errored.count();
@@ -3410,8 +3521,14 @@ pub(super) fn saved_geometry_now(s: &Session, design: &Document) -> Option<(soli
 
 /// Cache only warm display geometry. A save never waits for an unevaluated mesh.
 fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
-    // Nor while a joint drag shows a frame: the world placed for it is not the design's.
-    if s.active_sketch.is_some() || !s.pending_moves.is_empty() || !s.drag_moves().is_empty() || s.model.results.iter().any(|r| r.error.is_some()) {
+    // Nor while a joint drag shows a frame, or a motion preview shows its poses: the world
+    // placed for them is not the design's.
+    if s.active_sketch.is_some()
+        || !s.pending_moves.is_empty()
+        || s.pending_poses.is_some()
+        || !s.drag_moves().is_empty()
+        || s.model.results.iter().any(|r| r.error.is_some())
+    {
         return None;
     }
     let world = s.cached_world_state()?;
@@ -4758,7 +4875,7 @@ mod tests {
             )
             .unwrap();
         };
-        let paths = KicadPaths { configured: vec![("KICAD9_3DMODEL_DIR".into(), library.to_string_lossy().into_owned())], library: None };
+        let paths = KicadPaths { configured: vec![("KICAD9_3DMODEL_DIR".into(), library.to_string_lossy().into_owned())], ..Default::default() };
         let open = |model: &str| {
             write_board(model);
             let scope = PathScope::new([]).with_design_file(&board.to_string_lossy());
@@ -4785,6 +4902,69 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A model path may use the project's own `text_variables`, whose values may name further
+    /// variables (`${KIPRJMOD}/..` is the usual one).
+    #[test]
+    fn a_models_path_may_use_the_projects_text_variables() {
+        let base = std::env::temp_dir().join(format!("solidcraft-kicad-project-vars-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (project, library) = (base.join("hw").join("board"), base.join("hw").join("lib"));
+        for dir in [&project, &library] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            library.join("part.wrl"),
+            b"#VRML V2.0 utf8
+Shape { geometry Box { size 2 2 2 } }",
+        )
+        .unwrap();
+        let board = project.join("board.kicad_pcb");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (general (thickness 1.6))
+  (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\"))
+  (footprint \"part\" (at 5 5) (layer \"F.Cu\") (property \"Reference\" \"U1\")
+    (model \"${SC_TEST_PROJECT_LIB}/part.wrl\")))",
+        )
+        .unwrap();
+        std::fs::write(base.join("hw").join("board").join("board.kicad_pro"), r#"{"text_variables": {"SC_TEST_PROJECT_LIB": "${KIPRJMOD}/../lib"}}"#)
+            .unwrap();
+        let mut s = Session::default();
+        let options = solidcraft_io::KicadOptions::default();
+        let reply = add_kicad_with(&mut s, &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
+        let warnings = reply["warnings"].to_string();
+        assert!(!warnings.contains("part.wrl") && !warnings.contains("SC_TEST_PROJECT_LIB"), "{warnings}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The shell beats the project and the project beats KiCad's own table; variables that name
+    /// each other, without end or many times over, are an error; a damaged project defines none.
+    #[test]
+    fn project_variables_have_their_precedence_and_their_limits() {
+        let vars = |list: &[(&str, &str)]| list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let paths = KicadPaths {
+            project: vars(&[
+                ("PATH", "project"),
+                ("SC_TEST_BOTH", "project"),
+                ("A", "${B}"),
+                ("B", "${A}"),
+                ("SELF", "${SELF}"),
+                ("WIDE", "${W1}${W1}${W1}${W1}${W1}${W1}${W1}${W1}"),
+                ("W1", "${W2}${W2}${W2}${W2}${W2}${W2}${W2}${W2}"),
+                ("W2", "x"),
+            ]),
+            configured: vars(&[("SC_TEST_BOTH", "configured")]),
+            library: None,
+        };
+        assert_eq!(paths.get("PATH"), std::env::var("PATH").ok());
+        assert_eq!(paths.get("SC_TEST_BOTH").as_deref(), Some("project"));
+        for model in ["${A}/part.wrl", "${SELF}/part.wrl", "${WIDE}/part.wrl"] {
+            assert!(paths.resolve(model, std::path::Path::new("board")).is_err(), "{model}");
+        }
+        assert!(kicad_project_variables_of(b"{not json").is_empty());
+        assert!(kicad_project_variables_of(br#"{"text_variables": [1]}"#).is_empty());
     }
 
     /// The KiCad options of `doc.open`'s schema are the ones the format table offers for a board.
@@ -6311,6 +6491,55 @@ mod tests {
         Ok(())
     }
 
+    /// One body that fails the cache's round-trip leaves out only the states that hold it: the save
+    /// says which body, in which feature and why (not the design file budget), and the rest of the
+    /// cache is there on reopening (#21610).
+    #[test]
+    fn a_body_failing_the_round_trip_is_named_in_a_partial_cache_note() -> Result<()> {
+        let mut s = Session::default();
+        for _ in 0..3 {
+            s.execute("solid.box", &json!({"length":10,"width":20,"height":5}))?;
+        }
+        let healthy = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 10., 10.))?;
+        let broken = healthy.clone().with_paint(Some(solidcraft_kernel::Paint {
+            opacity: 1.0,
+            faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
+            name: None,
+            layer: None,
+        }));
+        // Feature 1 makes a healthy body, feature 2 one that cannot be stored, feature 3 merges it away.
+        let state = |n: usize| json!({"bodies": [[0, n]], "sketches": [], "body_counter": 1, "sheets": [], "construct": [], "threads": [], "sketch_key_set": 0, "blend_edges": {}, "fitted": {}, "tapered": {}, "named_faces": []});
+        let feature = |id: u64, state: usize| json!({"id": id, "fingerprint": "0000000000000000", "ms": 0.0, "skipped": false, "state": state});
+        let model = solidcraft_doc::SavedModel {
+            records: json!({
+                "features": [feature(1, 0), feature(2, 1), feature(3, 2)],
+                "states": [state(1), state(2), state(1)],
+                "model_bodies": [
+                    json!({"name": "Base", "feature": 1, "component": 0, "key": "0000000000000001", "names": 0, "body": 0}),
+                    json!({"name": "CoolingFin", "feature": 2, "component": 0, "key": "0000000000000002", "names": 0, "body": 1}),
+                ],
+                "names": [{"faces": [], "info": []}], "sketches": [], "sheets": [], "threads": [], "rounds": [], "sketch_key_sets": [{"set": [], "drop": []}], "named_faces": [],
+            }),
+            bodies: vec![healthy, broken],
+        };
+        let mut doc = (*s.doc).clone();
+        for ((f, id), name) in doc.features.iter_mut().zip(1..).zip(["Base", "Fin Import", "Merge"]) {
+            f.id = id;
+            f.name = name.into();
+        }
+        let bytes = solidcraft_io::write_design_container_with_cache(&doc, solidcraft_io::DesignCompression::Fast, None, Some(&model))?;
+        let reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(bytes.as_slice()))?;
+        assert!(reader.has_model_cache(), "the healthy states keep the cache");
+        assert!(missing_save_cache(&s, true, None, Some(&reader)).is_none());
+        let note = partial_save_cache_note(&s, true, Some(&reader)).ok_or_else(|| EngineError::Other("expected a partial cache note".into()))?;
+        assert!(note.starts_with("Model cache saved partially: "), "{note}");
+        assert!(note.contains("body 'CoolingFin' in feature 'Fin Import' could not be stored exactly"), "{note}");
+        assert!(!note.contains("design file budget"), "{note}");
+        // Taken once: a later save does not repeat it.
+        assert!(partial_save_cache_note(&s, true, Some(&reader)).is_none());
+        Ok(())
+    }
+
     #[test]
     fn ordinary_save_refusals_name_the_requested_command_while_a_form_is_active() {
         let mut session = Session::default();
@@ -7161,7 +7390,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-open-steps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("steps.sc").to_string_lossy().to_string();
-        let step = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+        let step = solidcraft_kernel::STEP_CYLINDER_SEAM_PATH;
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
         s.execute("file.insert_step", &json!({"path": step})).unwrap();

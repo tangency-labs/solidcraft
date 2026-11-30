@@ -259,6 +259,19 @@ mod tests {
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::MeshGeom;
 
+    /// The placements as they are after a resize (#24143): the ones named `{from}:{n}` follow the part's
+    /// default name to `{to}:{n}`; everything else about them is as it was.
+    fn renamed(occurrences: &[solidcraft_engine::doc::Occurrence], from: &str, to: &str) -> Vec<solidcraft_engine::doc::Occurrence> {
+        let mut out = occurrences.to_vec();
+        for o in &mut out {
+            let n = o.name.strip_prefix(from).and_then(|r| r.strip_prefix(':')).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if let Some(n) = n.map(str::to_string) {
+                o.name = format!("{to}:{n}");
+            }
+        }
+        out
+    }
+
     fn part(family: &str, size: &str, length: Option<f64>) -> (SolveApp, u64) {
         let mut app = SolveApp::new(Session::default(), crate::Services::default());
         let mut p = json!({"family":family,"size":size,"point":[10,20,30]});
@@ -371,7 +384,7 @@ mod tests {
         apply(&mut h.app);
         h.frames(3);
         assert_eq!(crate::browser::drawn_rows().iter().filter(|(label, _, _, _)| label.ends_with("[M8×25]")).count(), 2);
-        assert_eq!(h.app.session.doc.occurrences, occurrences);
+        assert_eq!(h.app.session.doc.occurrences, renamed(&occurrences, "SHCS M6x20", "SHCS M8x25"));
         assert_eq!(h.app.session.doc.assembly.joints, joints);
         assert_eq!(h.app.session.undo.len(), undo + 1);
         assert_eq!(h.app.session.active_occurrence_path, Some(vec![second]));
@@ -386,7 +399,7 @@ mod tests {
         reopened.execute("doc.open", &json!({"path":file})).unwrap();
         let reopened = SolveApp::new(reopened, Default::default());
         assert_eq!(configuration(&reopened, component).as_deref(), Some("M8×25"));
-        assert_eq!(reopened.session.doc.occurrences, occurrences);
+        assert_eq!(reopened.session.doc.occurrences, renamed(&occurrences, "SHCS M6x20", "SHCS M8x25"));
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(file.with_extension("solidcraft.bak"));
     }
@@ -419,7 +432,7 @@ mod tests {
         assert_eq!(app.session.undo.len(), undo);
         change(&mut app, "M6", Some(30.0));
         apply(&mut app);
-        assert_eq!(app.session.doc.occurrences, occurrences);
+        assert_eq!(app.session.doc.occurrences, renamed(&occurrences, "SHCS M5x20.5", "SHCS M6x30"));
         assert_eq!(app.session.doc.parts[&id].size, "M6");
         assert_eq!(app.session.doc.parts[&id].length, Some(30.0));
         assert_eq!(app.session.undo.len(), undo + 1);
@@ -444,7 +457,7 @@ mod tests {
         change(&mut app, "M8", Some(25.0));
         apply(&mut app);
         assert_eq!(app.session.doc.assembly.joints, joints);
-        assert_eq!(app.session.doc.occurrences, occurrences);
+        assert_eq!(app.session.doc.occurrences, renamed(&occurrences, "SHCS M6x20", "SHCS M8x25"));
         let state = app.session.world_state().unwrap();
         let body = state.bodies.iter().find(|b| app.session.doc.model_body_component(b) == id).unwrap();
         let bounds = body.mesh().bounds();

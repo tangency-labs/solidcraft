@@ -3946,3 +3946,35 @@ fn cpu_quality_limits_refuse_before_input_io_and_scene_capture() {
         }
     }
 }
+
+/// #23754: a fixed-sampling CPU request over its profile's camera-sample envelope is refused
+/// where the request is checked, naming the profile that admits it, instead of queueing a job
+/// that its cumulative work budget stops part way through the image.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn a_saved_cpu_job_over_its_camera_envelope_is_refused_where_the_request_is_checked() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Chapa","body_name":"Chapa"})).unwrap();
+    let setup = |name: &str, samples: u8, budget: &str| {
+        json!({"name":name,"set":{"width":2400,"height":1600,"job":{"method":"cpu_raytrace",
+            "options":{"budget":budget,"primary_samples":samples,"shadows":true,"lights":[]}}}})
+    };
+    s.execute("render.settings.set", &setup("over", 16, "compact")).unwrap();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("render.scene", &json!({})).unwrap();
+    let error = s.execute("render.preflight", &json!({"setup":"over"})).unwrap_err().to_string();
+    assert!(error.contains("admits at most 16777216 camera samples"), "{error}");
+    assert!(error.contains("choose the Studio CPU resource profile, fewer samples or a smaller image"), "{error}");
+    assert!(s.execute("render.start", &json!({"setup":"over"})).unwrap_err().to_string().contains("camera samples"));
+    // The saved setup stays as authored: the refusal is at the job, not at the file.
+    assert_eq!(s.doc.render.setups["over"].width, 2400);
+    assert_eq!(serde_json::to_value(&s.doc.render.setups["over"]).unwrap()["job"]["options"]["primary_samples"], 16);
+    // The same image inside the envelope, and the same request under the profile that admits
+    // it, both still check with nothing to report.
+    s.execute("render.settings.set", &setup("inside", 4, "compact")).unwrap();
+    assert!(s.execute("render.preflight", &json!({"setup":"inside"})).unwrap()["resolved"]["warnings"].as_array().unwrap().is_empty());
+    s.execute("render.settings.set", &setup("admitted", 16, "studio")).unwrap();
+    let admitted = s.execute("render.preflight", &json!({"setup":"admitted"})).unwrap();
+    assert_eq!(admitted["cpu_budget"], "studio");
+    assert!(admitted["resolved"]["warnings"].as_array().unwrap().is_empty());
+}
