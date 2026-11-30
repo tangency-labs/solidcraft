@@ -3,17 +3,18 @@
 //! installed ([`crate::capture`]) and written as an animated GIF or a folder of PNG frames. Sampled
 //! on a copy, as a trace is: the design is not changed, nor its placements.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value};
 use solidcore_record::Vec3;
 use solidcraft_doc::Mat;
 
 use super::{Plan, drive_with_contact, explode_moves, exploded_at, motion_plan, sample_count, view_index};
-use crate::capture::{self, Renderer};
+use crate::capture::{self, Renderer, Sequence, SequenceRenderer, SlotMotion};
 use crate::params::{bad, str_};
 use crate::schema::motion_analysis::StudyStop;
 use crate::schema::motion_animation::{AnimationExported, CAMERA_FIELDS, MAX_FRAMES, MAX_GIF_PIXELS, MAX_PNG_PIXELS, MAX_SIDE};
+use crate::view::TrackedOccurrence;
 use crate::{Result, Session};
 use solidcraft_viewport::Camera;
 
@@ -26,11 +27,18 @@ enum Motion {
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    export_with(s, p, capture::installed().as_deref())
+    export_with_sequence(s, p, capture::installed().as_deref(), capture::installed_sequence().as_deref())
 }
 
 /// [`export`] drawn by `renderer`.
+#[cfg(test)]
 pub(super) fn export_with(s: &Session, p: &Value, renderer: Option<&Renderer>) -> Result<Value> {
+    export_with_sequence(s, p, renderer, None)
+}
+
+/// [`export`] drawn by `seq_renderer` (reusing the uploaded GPU scene across frames) when
+/// supported, or falling back to `renderer` per frame.
+pub(super) fn export_with_sequence(s: &Session, p: &Value, renderer: Option<&Renderer>, seq_renderer: Option<&SequenceRenderer>) -> Result<Value> {
     let cmd = "motion.export_animation";
     let path = str_(p, "path")
         .filter(|x| !x.trim().is_empty() && x.len() <= 4096 && !x.chars().any(char::is_control))
@@ -99,19 +107,13 @@ pub(super) fn export_with(s: &Session, p: &Value, renderer: Option<&Renderer>) -
     // At least 4 frames fit even at the largest size.
     let max = MAX_FRAMES.min(if gif { MAX_GIF_PIXELS } else { MAX_PNG_PIXELS } / (width as usize * height as usize));
     let n = sample_count(p, default.min(max), max, cmd).map_err(|_| bad(cmd, format!("`samples` must be 2…{max} for {width} × {height} frames")))?;
-    let renderer = renderer.ok_or_else(|| bad(cmd, "no renderer is installed to draw pictures in this process"))?;
+    if renderer.is_none() && (seq_renderer.is_none() || !s.section.is_empty()) {
+        return Err(bad(cmd, "no renderer is installed to draw pictures in this process"));
+    }
     // A destination outside an agent's folders is refused before anything is drawn.
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
-    if !gif {
-        solidcraft_io::vfs::create_dir_all(path).map_err(io)?;
-        // The frames of an earlier export here go first, so the folder never mixes two
-        // animations: not after a shorter one, nor when this one fails part way.
-        for stale in (1..=MAX_FRAMES).map(frame_path).filter(|f| solidcraft_io::vfs::exists(f)) {
-            solidcraft_io::vfs::remove(&stale).map_err(|e| bad(cmd, format!("{stale}: {e}")))?;
-        }
-    }
     let mut t = s.scratch();
     // From where the parts are placed: moves only shown (an exploded view, the pose an open
     // Motion Study dialog shows) are not where the joints are solved, nor the assembled placement.
@@ -119,6 +121,7 @@ pub(super) fn export_with(s: &Session, p: &Value, renderer: Option<&Renderer>) -
     let (mut frames, mut bytes, mut drawn_by) = (Vec::new(), 0, "");
     // The frame where the motion stopped short, and what stopped it: a loop, or a contact set.
     let mut stop: Option<(usize, Option<Map<String, Value>>, Option<Map<String, Value>>)> = None;
+    let mut active_seq: Option<(Box<dyn Sequence>, Vec<TrackedOccurrence>)> = None;
     for k in 0..n {
         match &motion {
             Motion::Drive(given, plan) => {
@@ -134,18 +137,64 @@ pub(super) fn export_with(s: &Session, p: &Value, renderer: Option<&Renderer>) -
                 t.pending_moves = exploded_at(moves, if *back { 1.0 - (2.0 * u - 1.0).abs() } else { u });
             }
         }
-        let scene = crate::view::scene_with_guides(&t, &cam, &s.section, guides)?;
-        let picture = capture::rgba_with(Some(renderer), &scene, &cam, width, height).map_err(|e| bad(cmd, e))?;
+        let picture = if k == 0
+            && let Some(sr) = seq_renderer
+        {
+            let (base_scene, tracked) = crate::view::scene_with_motion_slots(&t, &cam, &s.section, &crate::view::Palette::DEFAULT, guides)?;
+            let seq_pic = if let Some(tracked) = tracked {
+                match sr(&base_scene, width, height) {
+                    Ok(Some(mut seq)) => match capture::render_sequence_frame(&mut *seq, &cam, &[], width, height) {
+                        Ok(pic) => {
+                            active_seq = Some((seq, tracked));
+                            Some(pic)
+                        }
+                        Err(_) if renderer.is_some() => None,
+                        Err(e) => return Err(bad(cmd, e)),
+                    },
+                    Ok(None) => None,
+                    Err(_) if renderer.is_some() => None,
+                    Err(e) => return Err(bad(cmd, e)),
+                }
+            } else {
+                None
+            };
+            match seq_pic {
+                Some(pic) => pic,
+                None => capture::rgba_with(renderer, &base_scene, &cam, width, height).map_err(|e| bad(cmd, e))?,
+            }
+        } else if let Some((seq, tracked)) = active_seq.as_mut() {
+            let motions = compute_slot_motions(&t, tracked);
+            match capture::render_sequence_frame(&mut **seq, &cam, &motions, width, height) {
+                Ok(pic) => pic,
+                Err(_) if renderer.is_some() => {
+                    active_seq = None;
+                    let scene = crate::view::scene_with_guides(&t, &cam, &s.section, guides)?;
+                    capture::rgba_with(renderer, &scene, &cam, width, height).map_err(|e| bad(cmd, e))?
+                }
+                Err(e) => return Err(bad(cmd, e)),
+            }
+        } else {
+            let scene = crate::view::scene_with_guides(&t, &cam, &s.section, guides)?;
+            capture::rgba_with(renderer, &scene, &cam, width, height).map_err(|e| bad(cmd, e))?
+        };
         drawn_by = picture.renderer;
         if gif {
             frames.push(picture.rgba);
         } else {
+            if k == 0 {
+                solidcraft_io::vfs::create_dir_all(path).map_err(io)?;
+                // Remove prior frames only once frame 0 renders so a failed start leaves existing PNGs intact.
+                for stale in (1..=MAX_FRAMES).map(frame_path).filter(|f| solidcraft_io::vfs::exists(f)) {
+                    solidcraft_io::vfs::remove(&stale).map_err(|e| bad(cmd, format!("{stale}: {e}")))?;
+                }
+            }
             let png = solidcraft_viewport::png(width as usize, height as usize, picture.rgba).ok_or_else(|| bad(cmd, "PNG encoding failed"))?;
             let file = frame_path(k + 1);
             solidcraft_io::vfs::write(&file, &png).map_err(|e| bad(cmd, format!("{file}: {e}")))?;
             bytes += png.len();
         }
     }
+    drop(active_seq);
     let fps = if gif {
         // GIF counts in hundredths of a second: frame lengths that add up to the rate asked for.
         let delays = crate::render::gif_delays(frames.len(), fps);
@@ -210,4 +259,30 @@ fn camera(s: &Session, home: impl FnOnce() -> Result<Camera>, given: Option<&Val
     let lim = std::f64::consts::FRAC_PI_2 - 1e-6;
     cam.pitch = cam.pitch.clamp(-lim, lim);
     Ok(cam)
+}
+
+fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotMotion> {
+    let transforms: HashMap<u64, Mat> =
+        s.doc.occurrences.iter().map(|o| (o.id, s.pending_moves.get(&o.id).copied().unwrap_or(o.transform))).collect();
+    let mut out = Vec::new();
+    for tr in tracked {
+        let mut world_now = solidcraft_doc::IDENTITY;
+        let mut valid = true;
+        for id in &tr.path {
+            let Some(m) = transforms.get(id) else {
+                valid = false;
+                break;
+            };
+            world_now = solidcraft_doc::mat_mul(&world_now, m);
+        }
+        if !valid {
+            continue;
+        }
+        let delta = solidcraft_doc::mat_mul(&world_now, &tr.inv_base);
+        if !solidcraft_doc::is_identity(&delta) {
+            let rows: [[f32; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| delta[c][r] as f32));
+            out.push((tr.slot, rows));
+        }
+    }
+    out
 }

@@ -1324,6 +1324,239 @@ fn hostile_animation_params_are_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn export_animation_reuses_sequence_with_slot_motions_for_study_and_explode() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
+    let dir = out_dir("seq_reuse");
+    let gif = dir.join("seq.gif");
+
+    #[derive(Default)]
+    struct Log {
+        begins: usize,
+        slots: Vec<u32>,
+        frames: Vec<Vec<crate::capture::SlotMotion>>,
+    }
+    struct MockSeq {
+        log: Arc<Mutex<Log>>,
+        w: u32,
+        h: u32,
+    }
+    impl crate::capture::Sequence for MockSeq {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            self.log.lock().unwrap().frames.push(motions.to_vec());
+            Ok(crate::capture::Picture { rgba: vec![200; (self.w * self.h * 4) as usize], renderer: "gpu" })
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let log = Arc::clone(&log);
+        move |scene, w, h| {
+            let mut g = log.lock().unwrap();
+            g.begins += 1;
+            g.slots = scene.meshes.iter().map(|m| m.motion_slot).collect();
+            Ok(Some(Box::new(MockSeq { log: Arc::clone(&log), w, h })))
+        }
+    });
+
+    // Study playback: 1 sequence begin, 3 frames; B slides -10 mm along X.
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    {
+        let mut g = log.lock().unwrap();
+        assert_eq!(g.begins, 1);
+        assert!(g.slots.iter().all(|&slot| slot > 0), "both occurrences get slots: {:?}", g.slots);
+        assert_eq!(g.frames.len(), 3);
+        assert!(g.frames[0].is_empty(), "frame 0 is unmoved");
+        let last_dx: Vec<f32> = g.frames[2].iter().map(|(_, m)| m[0][3]).collect();
+        assert!(last_dx.iter().any(|&dx| (dx + 10.0).abs() < 1e-3), "B moved -10 mm: {last_dx:?}");
+        g.begins = 0;
+        g.frames.clear();
+    }
+
+    // Exploded view: 1 sequence begin, 3 frames; A and B move apart and back together.
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"view": "Apart", "back": true, "path": gif.to_string_lossy(), "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    {
+        let g = log.lock().unwrap();
+        assert_eq!(g.begins, 1);
+        assert_eq!(g.frames.len(), 3);
+        assert!(g.frames[0].is_empty());
+        assert_eq!(g.frames[1].len(), 2, "both A and B move at the middle exploded frame");
+        assert!(g.frames[2].is_empty(), "assembled again at the end");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_animation_falls_back_on_sequence_setup_or_frame_error() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("seq_fallback");
+
+    let fallback_calls = Arc::new(Mutex::new(0usize));
+    let counted_cpu = {
+        let calls = Arc::clone(&fallback_calls);
+        move |scene: &solidcraft_viewport::Scene, cam: &solidcraft_viewport::Camera, w: u32, h: u32| {
+            *calls.lock().unwrap() += 1;
+            cpu(scene, cam, w, h)
+        }
+    };
+    let assert_visible_pngs = |folder: &std::path::Path, count: usize| -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(count);
+        for k in 1..=count {
+            let bytes = std::fs::read(folder.join(format!("frame-{k:04}.png"))).unwrap();
+            let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(img.dimensions(), (32, 32));
+            let raw = img.into_raw();
+            let (pixels, _) = raw.as_chunks::<4>();
+            assert!(pixels.iter().all(|px| px[3] > 0), "frame {k} must be opaque");
+            let colors: BTreeSet<[u8; 4]> = pixels.iter().copied().collect();
+            assert!(colors.len() > 2, "frame {k} should show rendered geometry, got {} colors", colors.len());
+            out.push(raw);
+        }
+        assert_ne!(out[0], out[out.len() - 1], "motion should advance across fallback frames");
+        out
+    };
+
+    // 1) Sequence creation error (device lost) falls back to CPU renderer for all frames.
+    let setup_dir = dir.join("setup_device_lost");
+    let fail_setup = |_scene: &solidcraft_viewport::Scene,
+                      _w: u32,
+                      _h: u32|
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Err("GPU device lost".into()) };
+    let r = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": setup_dir.to_string_lossy(), "samples": 3, "width": 32, "height": 32}),
+        Some(&counted_cpu),
+        Some(&fail_setup),
+    )
+    .unwrap();
+    assert_eq!(r["frames"], 3, "{r}");
+    assert_eq!(*fallback_calls.lock().unwrap(), 3);
+    assert_visible_pngs(&setup_dir, 3);
+
+    // 2) A sequence that rejects a fully transparent readback drops the sequence and renders visible CPU frames.
+    *fallback_calls.lock().unwrap() = 0;
+    let transparent_dir = dir.join("transparent_frame");
+    struct TransparentFrameSeq;
+    impl crate::capture::Sequence for TransparentFrameSeq {
+        fn render(
+            &mut self,
+            _cam: &solidcraft_viewport::Camera,
+            _motions: &[crate::capture::SlotMotion],
+        ) -> std::result::Result<crate::capture::Picture, String> {
+            Err("GPU picture was fully transparent".into())
+        }
+    }
+    let fail_transparent = |_scene: &solidcraft_viewport::Scene,
+                            _w: u32,
+                            _h: u32|
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Ok(Some(Box::new(TransparentFrameSeq))) };
+    let r_trans = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": transparent_dir.to_string_lossy(), "samples": 3, "width": 32, "height": 32}),
+        Some(&counted_cpu),
+        Some(&fail_transparent),
+    )
+    .unwrap();
+    assert_eq!(r_trans["frames"], 3, "{r_trans}");
+    assert_eq!(*fallback_calls.lock().unwrap(), 3);
+    assert_visible_pngs(&transparent_dir, 3);
+
+    // 3) Mid-export DeviceLost on frame 1 drops the sequence and renders remaining frames visibly via fallback.
+    *fallback_calls.lock().unwrap() = 0;
+    let mid_dir = dir.join("mid_device_lost");
+    struct FailSecondFrame(usize);
+    impl crate::capture::Sequence for FailSecondFrame {
+        fn render(
+            &mut self,
+            cam: &solidcraft_viewport::Camera,
+            motions: &[crate::capture::SlotMotion],
+        ) -> std::result::Result<crate::capture::Picture, String> {
+            let _ = (cam, motions);
+            self.0 += 1;
+            if self.0 >= 2 {
+                Err("GPU device lost".into())
+            } else {
+                // Non-zero-alpha sentinel pixel mixed with opaque shades for frame 0; frames 1+ fall back to CPU.
+                let mut rgba = vec![120u8; 32 * 32 * 4];
+                rgba[0] = 200;
+                rgba[4] = 80;
+                Ok(crate::capture::Picture { rgba, renderer: "gpu" })
+            }
+        }
+    }
+    let fail_mid = |_scene: &solidcraft_viewport::Scene,
+                    _w: u32,
+                    _h: u32|
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Ok(Some(Box::new(FailSecondFrame(0)))) };
+    let r2 = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": mid_dir.to_string_lossy(), "samples": 3, "width": 32, "height": 32}),
+        Some(&counted_cpu),
+        Some(&fail_mid),
+    )
+    .unwrap();
+    assert_eq!(r2["frames"], 3, "{r2}");
+    assert_eq!(*fallback_calls.lock().unwrap(), 2, "frame 0 used sequence, frames 1 and 2 fell back");
+    let mid_frames = assert_visible_pngs(&mid_dir, 3);
+    assert_ne!(mid_frames[1], mid_frames[2], "fallback frames 1 and 2 should advance motion");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn png_dir_sequence_only_section_preserves_existing_frames() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    s.section.push(crate::SectionPlane { id: 1, origin: Vec3::new(0.0, 0.0, 5.0), normal: Vec3::Z });
+    let dir = out_dir("png_preserve");
+    std::fs::create_dir_all(&dir).unwrap();
+    let existing = dir.join("frame-0001.png");
+    std::fs::write(&existing, b"keep-me").unwrap();
+
+    struct NoopSeq;
+    impl crate::capture::Sequence for NoopSeq {
+        fn render(
+            &mut self,
+            _cam: &solidcraft_viewport::Camera,
+            _motions: &[crate::capture::SlotMotion],
+        ) -> std::result::Result<crate::capture::Picture, String> {
+            Ok(crate::capture::Picture { rgba: vec![200u8; 16 * 16 * 4], renderer: "gpu" })
+        }
+    }
+    let seq_only = |_scene: &solidcraft_viewport::Scene,
+                    _w: u32,
+                    _h: u32|
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Ok(Some(Box::new(NoopSeq))) };
+    let err = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": dir.to_string_lossy(), "samples": 2, "width": 16, "height": 16}),
+        None,
+        Some(&seq_only),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no renderer is installed"), "{err}");
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A grounded Base plate, an Arm turning on it about Z (joint `Pivot`) and a Head fixed to the
 /// arm. The Arm's slot sketch projects the arm's own edge and its axis, the Head's bore sketch
 /// an edge of the arm (they move together). With `in_context`, the slot sketch also projects an

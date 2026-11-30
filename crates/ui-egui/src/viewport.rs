@@ -19821,6 +19821,7 @@ mod tests {
                                 alpha: 1.0,
                                 width: 1.2,
                                 on_top: false,
+                                motion_slot: 0,
                             });
                         }
                     }
