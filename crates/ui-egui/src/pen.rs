@@ -125,6 +125,8 @@ pub struct PenSample {
     /// Radians about the barrel, 0 to 2π.
     pub twist: Option<f32>,
     pub tool: PenTool,
+    /// In contact and at the lift, every button held since the contact began: a lift is the
+    /// lift of the contact, whatever the platform reports as it lets go.
     pub buttons: PenButtons,
 }
 
@@ -151,17 +153,38 @@ pub enum InputKind {
     Finger,
 }
 
-/// What this frame says the app is used with, if anything: a pen in range or in contact, a
-/// finger down, or a press that is neither's.
+/// What this frame says the app is used with, if anything: a pen in contact, a finger down, a
+/// press that is neither's, or else a pen in range. A pen hovering nearby doesn't make a mouse
+/// click or a finger tap in the same frame the pen's.
 pub fn input_kind(pen: &PenFrame, events: &[Event]) -> Option<InputKind> {
-    if pen.samples.iter().any(|s| !matches!(s.phase, PenPhase::Leave | PenPhase::Cancel)) {
+    if pen.samples.iter().any(|s| matches!(s.phase, PenPhase::Down | PenPhase::Move | PenPhase::Up)) {
         return Some(InputKind::Pen);
     }
     let finger = |e: &Event| matches!(e, Event::Touch { id, phase: egui::TouchPhase::Start, .. } if !pen.pen_touches.contains(id));
     if pen.finger_down.is_some() || events.iter().any(finger) {
         return Some(InputKind::Finger);
     }
-    events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })).then_some(InputKind::Mouse)
+    if events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })) {
+        return Some(InputKind::Mouse);
+    }
+    pen.samples.iter().any(|s| matches!(s.phase, PenPhase::Enter | PenPhase::Hover)).then_some(InputKind::Pen)
+}
+
+/// Whether this frame is part of a bare tip's press, given whether one went on from the last
+/// frame, and whether it goes on after this frame. A press runs from the frame the tip lands in
+/// to the frame it lifts or is cancelled in, the frames between without samples too; a mouse or
+/// finger press ends it.
+pub(crate) fn tip_press_frames(pen: &PenFrame, events: &[Event], was: bool) -> (bool, bool) {
+    let lands = pen.samples.iter().any(|s| s.phase == PenPhase::Down && s.plain_tip());
+    let other = matches!(input_kind(pen, events), Some(InputKind::Mouse | InputKind::Finger));
+    let now = lands || (was && !other);
+    (now, now && pen.samples.last().is_none_or(|s| s.contact))
+}
+
+/// Keep at most `MAX_SAMPLES`, the newest: what the pen did last (a lift, a leave) is what counts.
+fn keep_newest(samples: &mut Vec<PenSample>) {
+    let over = samples.len().saturating_sub(MAX_SAMPLES);
+    samples.drain(..over);
 }
 
 /// What the platform knows about this frame's pen and contacts and egui doesn't.
@@ -184,12 +207,10 @@ pub struct PenFrame {
 }
 
 impl PenFrame {
-    /// Add a sample. A full frame keeps its newest: the sample takes the last one's place.
+    /// Add a sample. A full frame keeps its newest: the oldest makes room.
     pub fn push(&mut self, sample: PenSample) {
-        if self.samples.len() >= MAX_SAMPLES {
-            self.samples.pop();
-        }
         self.samples.push(sample);
+        keep_newest(&mut self.samples);
     }
 
     /// Name an egui touch a pen's.
@@ -240,7 +261,7 @@ impl PenFrame {
     /// A backend's numbers are a device's: keep what is finite and in range, within the caps.
     pub(crate) fn sanitize(&mut self) {
         self.samples.retain(|s| s.pos.is_finite() && s.time.is_finite());
-        self.samples.truncate(MAX_SAMPLES);
+        keep_newest(&mut self.samples);
         for s in &mut self.samples {
             s.pressure = s.pressure.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0));
             s.tilt = s.tilt.filter(|t| t.is_finite());
@@ -339,22 +360,98 @@ mod tests {
         assert_eq!(f.pen_touches.len(), MAX_PEN_TOUCHES);
     }
 
+    /// A frame over the cap drops its oldest samples, whether they come one by one or in a batch:
+    /// a lift with samples after it still counts.
+    #[test]
+    fn a_frame_over_the_cap_keeps_its_lift() {
+        let q = P + egui::vec2(0.5, 300.0);
+        let moves = (0..MAX_SAMPLES).map(|i| sample(PenPhase::Move, P + egui::vec2(i as f32 * 0.01, 0.0)));
+        let hovers = (0..10).map(|i| sample(PenPhase::Hover, q + egui::vec2(0.0, i as f32)));
+        let all: Vec<PenSample> = std::iter::once(sample(PenPhase::Down, P)).chain(moves).chain([sample(PenPhase::Up, q)]).chain(hovers).collect();
+        let mut pushed = PenFrame::default();
+        for s in &all {
+            pushed.push(*s);
+        }
+        let mut batch = PenFrame { samples: all.clone(), ..Default::default() };
+        batch.sanitize();
+        for f in [pushed, batch] {
+            assert_eq!(f.samples.len(), MAX_SAMPLES);
+            assert_eq!(f.samples.last(), all.last());
+            assert_eq!(f.tip_lift(), Some(q));
+        }
+    }
+
+    /// The first pen turns touchscreen navigation on while the user hasn't set it; a setting they
+    /// changed, off or on, stays theirs; no pen changes nothing.
+    #[test]
+    fn a_pen_turns_on_touch_navigation_until_the_user_chooses() {
+        let pen = frame(vec![sample(PenPhase::Hover, P)]);
+        let gone = frame(vec![sample(PenPhase::Leave, P)]);
+        let mut prefs = crate::prefs::Prefs::default();
+        let mut seen = None;
+        crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &PenFrame::default());
+        crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &gone);
+        assert!(!prefs.touchscreen_navigation, "no pen");
+        crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &pen);
+        assert!(prefs.touchscreen_navigation, "a pen, and nothing chosen");
+        assert!(!prefs.touchscreen_navigation_chosen);
+        prefs.touchscreen_navigation = false;
+        crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &pen);
+        assert!(!prefs.touchscreen_navigation && prefs.touchscreen_navigation_chosen, "turned off by the user, it stays off");
+        let mut chosen = crate::prefs::Prefs { touchscreen_navigation_chosen: true, ..Default::default() };
+        crate::pencil::pen_turns_on_touch(&mut chosen, &mut None, &pen);
+        assert!(!chosen.touchscreen_navigation, "chosen off in an earlier launch");
+    }
+
     /// The pen in range, a finger down and a press of neither each say what the app is used with;
     /// a frame of none of them says nothing, and a pen's own touch is not a finger.
     #[test]
     fn a_frame_says_what_the_app_is_used_with() {
         let press = Event::PointerButton { pos: P, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
         let touch = |id| Event::Touch { device_id: egui::TouchDeviceId(0), id, phase: egui::TouchPhase::Start, pos: P, force: None };
-        assert_eq!(input_kind(&frame(vec![sample(PenPhase::Hover, P)]), std::slice::from_ref(&press)), Some(InputKind::Pen));
+        assert_eq!(input_kind(&frame(vec![sample(PenPhase::Hover, P)]), &[]), Some(InputKind::Pen));
+        assert_eq!(input_kind(&frame(vec![sample(PenPhase::Down, P)]), std::slice::from_ref(&press)), Some(InputKind::Pen));
+        assert_eq!(input_kind(&frame(vec![sample(PenPhase::Hover, P)]), std::slice::from_ref(&press)), Some(InputKind::Mouse), "a pen nearby");
         assert_eq!(input_kind(&frame(vec![sample(PenPhase::Leave, P)]), &[]), None);
         let finger = PenFrame { finger_down: Some(P), ..Default::default() };
         assert_eq!(input_kind(&finger, std::slice::from_ref(&press)), Some(InputKind::Finger));
+        let hovering_finger = PenFrame { finger_down: Some(P), ..frame(vec![sample(PenPhase::Enter, P), sample(PenPhase::Hover, P)]) };
+        assert_eq!(input_kind(&hovering_finger, &[]), Some(InputKind::Finger), "a pen nearby");
         assert_eq!(input_kind(&PenFrame::default(), &[touch(egui::TouchId(1))]), Some(InputKind::Finger));
         let mut stylus = PenFrame::default();
         stylus.mark_touch(egui::TouchId(1));
         assert_eq!(input_kind(&stylus, &[touch(egui::TouchId(1))]), None);
         assert_eq!(input_kind(&PenFrame::default(), &[press, release(P)]), Some(InputKind::Mouse));
         assert_eq!(input_kind(&PenFrame::default(), &[release(P), Event::PointerMoved(P)]), None);
+    }
+
+    /// A pen press, and only a pen press, gets `PEN_CLICK_DIST`: from the frame it lands to the
+    /// frame it lifts in. A mouse click while a pen hovers nearby keeps the click distance the app
+    /// had, which comes back after the pen's press.
+    #[test]
+    fn only_a_pen_press_gets_the_wider_click_distance() {
+        let mut h = crate::scenario::Harness::new();
+        let ctx = h.ctx.clone();
+        ctx.options_mut(|o| o.input_options.max_click_dist = 7.0);
+        let press = Event::PointerButton { pos: P, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+        let mut step = |events: Vec<Event>, samples: Vec<PenSample>| {
+            let mut raw = egui::RawInput { events, ..Default::default() };
+            h.app.raw_input_hook_with_pen(&ctx, &mut raw, frame(samples));
+            ctx.options(|o| o.input_options.max_click_dist)
+        };
+        assert_eq!(step(vec![press.clone()], vec![sample(PenPhase::Hover, P)]), 7.0, "a mouse click by a hovering pen");
+        assert_eq!(step(vec![release(P)], vec![sample(PenPhase::Hover, P)]), 7.0);
+        assert_eq!(step(vec![press.clone()], vec![sample(PenPhase::Down, P)]), PEN_CLICK_DIST, "the pen lands");
+        assert_eq!(step(vec![Event::PointerMoved(P)], vec![sample(PenPhase::Move, P)]), PEN_CLICK_DIST);
+        assert_eq!(step(vec![], vec![]), PEN_CLICK_DIST, "still in contact");
+        assert_eq!(step(vec![release(P)], vec![sample(PenPhase::Up, P)]), PEN_CLICK_DIST, "the lift");
+        assert_eq!(step(vec![press.clone()], vec![]), 7.0, "the next mouse click");
+        let tap = vec![sample(PenPhase::Down, P), sample(PenPhase::Up, P)];
+        assert_eq!(step(vec![press.clone(), release(P)], tap), PEN_CLICK_DIST, "a tap in one frame");
+        assert_eq!(step(vec![], vec![sample(PenPhase::Hover, P)]), 7.0);
+        let cancelled = vec![sample(PenPhase::Down, P), sample(PenPhase::Cancel, P)];
+        assert_eq!(step(vec![press], cancelled), PEN_CLICK_DIST);
+        assert_eq!(step(vec![], vec![]), 7.0, "a cancelled press ends too");
     }
 
     /// Taps of the HP Envy x360's pen in Chrome, recorded on a beta: each tap's moves and lift
@@ -378,11 +475,16 @@ mod tests {
             let _ = ctx.run_ui(raw, |ui| clicked = ui.add_sized(ui.available_size(), egui::Button::new("tap")).clicked());
             clicked
         };
-        let mut clicks = |h: &mut crate::scenario::Harness, pen: bool| {
+        // `pen`: the taps are the pen's; otherwise a mouse's, with a pen hovering nearby in every
+        // frame when `hovering`.
+        let mut clicks = |h: &mut crate::scenario::Harness, pen: bool, hovering: bool| {
             let mut n = 0;
             for tap in &taps {
                 time += 2.0;
-                let sample = |phase, pos, t| pen.then(|| PenSample::new(PenId(1), phase, pos, t));
+                let sample = |phase, pos, t| {
+                    let phase = if pen { phase } else { PenPhase::Hover };
+                    (pen || hovering).then(|| PenSample::new(PenId(1), phase, pos + egui::vec2(40.0, 0.0) * f32::from(!pen), t))
+                };
                 frame(h, Event::PointerMoved(P), sample(PenPhase::Hover, P, time), time);
                 frame(
                     h,
@@ -401,8 +503,9 @@ mod tests {
         };
         let within = |dist: f32| taps.iter().filter(|tap| tap["moves"].as_array().unwrap().iter().all(|m| at(m).0.distance(P) <= dist)).count();
         assert_eq!(within(PEN_CLICK_DIST), 23);
-        assert_eq!(clicks(&mut h, true), within(PEN_CLICK_DIST), "a pen tap");
-        assert_eq!(clicks(&mut h, false), 7, "a mouse that moves as much");
+        assert_eq!(clicks(&mut h, true, false), within(PEN_CLICK_DIST), "a pen tap");
+        assert_eq!(clicks(&mut h, false, false), 7, "a mouse that moves as much");
+        assert_eq!(clicks(&mut h, false, true), 7, "a mouse that moves as much, by a hovering pen");
         assert_eq!(within(egui::InputOptions::default().max_click_dist), 7);
     }
 
@@ -418,18 +521,20 @@ mod tests {
         };
         let heavy = PenSample { pressure: Some(7.0), ..sample(PenPhase::Move, P) };
         let mut f = PenFrame {
-            samples: vec![sample(PenPhase::Down, bad), PenSample { time: f64::NAN, ..sample(PenPhase::Down, P) }, wild, heavy],
+            samples: std::iter::repeat_n(sample(PenPhase::Move, P), MAX_SAMPLES * 4)
+                .chain([sample(PenPhase::Down, bad), PenSample { time: f64::NAN, ..sample(PenPhase::Down, P) }, wild, heavy])
+                .collect(),
             actions: vec![PenAction::Aux1; MAX_ACTIONS * 4],
             pen_touches: (0..1000).map(egui::TouchId).collect(),
             pen_release: Some(bad),
             finger_down: Some(bad),
             ..Default::default()
         };
-        f.samples.extend(std::iter::repeat_n(sample(PenPhase::Move, P), MAX_SAMPLES * 4));
         f.sanitize();
         assert_eq!(f.samples.len(), MAX_SAMPLES);
-        assert_eq!((f.samples[0].pressure, f.samples[0].tilt, f.samples[0].twist), (None, None, None));
-        assert_eq!(f.samples[1].pressure, Some(1.0));
+        let [.., wild, heavy] = f.samples.as_slice() else { panic!("two samples at least") };
+        assert_eq!((wild.pressure, wild.tilt, wild.twist), (None, None, None));
+        assert_eq!(heavy.pressure, Some(1.0));
         assert_eq!(f.tip_press(), None, "the presses at no place and at no time are gone");
         assert_eq!((f.actions.len(), f.pen_touches.len()), (MAX_ACTIONS, MAX_PEN_TOUCHES));
         assert_eq!((f.pen_release, f.finger_down), (None, None));

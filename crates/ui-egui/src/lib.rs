@@ -1193,6 +1193,12 @@ pub struct SolveApp {
     held_pen_release: Option<egui::Pos2>,
     /// What the app was last used with ([`SolveApp::last_input`]).
     last_input: pen::InputKind,
+    /// A bare pen tip's press goes on from the last frame (`pen::tip_press_frames`).
+    pen_pressing: bool,
+    /// egui's click distance before a pen press widened it, to put back when the press ends.
+    click_dist_before_pen: Option<f32>,
+    /// Touchscreen navigation as the last pen frame left it (`pencil::pen_turns_on_touch`).
+    touch_nav_seen: Option<bool>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -1518,6 +1524,9 @@ impl SolveApp {
             pen: pen::PenFrame::default(),
             held_pen_release: None,
             last_input: pen::InputKind::default(),
+            pen_pressing: false,
+            click_dist_before_pen: None,
+            touch_nav_seen: None,
             synthetic_press: false,
             control_rx: None,
             control_switch: Default::default(),
@@ -5263,12 +5272,26 @@ impl SolveApp {
     /// first keeps a finger in the view from clicking there.
     pub fn raw_input_hook_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut pen: pen::PenFrame) {
         pen.sanitize();
+        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &pen);
         pencil::filter(self, ctx, raw, &pen);
+        // A pen press gets more room to wobble than a mouse click, from the frame it lands until
+        // the frame it lifts in, and the click distance goes back to what it was after. egui has
+        // one distance for a click and for a double click's nearness, so a pen's double tap gets
+        // the room too; a mouse's never does.
+        let (pressing, after) = pen::tip_press_frames(&pen, &raw.events, self.pen_pressing);
+        self.pen_pressing = after;
+        match (pressing, self.click_dist_before_pen) {
+            (true, None) => {
+                self.click_dist_before_pen = Some(ctx.options(|o| o.input_options.max_click_dist));
+                ctx.options_mut(|o| o.input_options.max_click_dist = pen::PEN_CLICK_DIST);
+            }
+            (false, Some(before)) => {
+                self.click_dist_before_pen = None;
+                ctx.options_mut(|o| o.input_options.max_click_dist = before);
+            }
+            _ => {}
+        }
         self.input_hook(raw, pen);
-        // The pen tip gets more room to wobble in a tap than a mouse, for the whole press: a pen
-        // in contact sends samples every frame, so it stays the last input until it lifts.
-        let click = if self.last_input == pen::InputKind::Pen { pen::PEN_CLICK_DIST } else { egui::InputOptions::default().max_click_dist };
-        ctx.options_mut(|o| o.input_options.max_click_dist = click);
     }
 
     /// What the app was last used with: a mouse, a pen or a finger.

@@ -50,6 +50,20 @@ pub(crate) fn is_pen_release(pen: Option<Pos2>, at: Pos2) -> bool {
     pen.is_some_and(|pen| pen.is_finite() && at.is_finite() && pen.distance(at) <= PEN_RELEASE_SLOP)
 }
 
+/// The first pen turns touchscreen navigation on, so fingers move the view on a device with a pen,
+/// until the user has set it themselves. `seen` is the setting as the last frame left it: a change
+/// since then is the user's, and from then on their choice stays.
+pub(crate) fn pen_turns_on_touch(prefs: &mut crate::prefs::Prefs, seen: &mut Option<bool>, pen: &PenFrame) {
+    if seen.is_some_and(|s| s != prefs.touchscreen_navigation) {
+        prefs.touchscreen_navigation_chosen = true;
+    }
+    let pen_here = pen.samples.iter().any(|s| !matches!(s.phase, crate::pen::PenPhase::Leave | crate::pen::PenPhase::Cancel));
+    if pen_here && !prefs.touchscreen_navigation_chosen {
+        prefs.touchscreen_navigation = true;
+    }
+    *seen = Some(prefs.touchscreen_navigation);
+}
+
 /// One finger on the screen.
 #[derive(Clone, Copy, Debug)]
 struct Contact {

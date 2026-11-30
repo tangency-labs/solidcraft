@@ -136,6 +136,10 @@ macro_rules! unpaged_preferences {
             space_mouse_offered: std::collections::BTreeSet<String> = Default::default();
             /// Oldest-first bounded file answers; resetting settings preserves user history.
             stand_up_answers: crate::stand_up::Answers = Default::default();
+            /// The user has set touchscreen navigation themselves (in Preferences, or another way
+            /// that changed it). Until they have, the first pen turns it on (`pencil::pen_turns_on_touch`),
+            /// so fingers move the view on a device with a pen; once they have, their choice stays.
+            touchscreen_navigation_chosen: bool = false;
             /// When the last update check ran, and the versions skipped or put off (`update::Memo`).
             update: crate::update::Memo = crate::update::Memo::default();
             /// URDF export writes motion links as `<mimic>`. Default false: each joint is free, as

@@ -81,6 +81,9 @@ struct Active {
     /// When it was last heard of, in seconds.
     time: f64,
     tool: PenTool,
+    /// The buttons held at any point of the contact: the lift is that contact's, whatever the lift
+    /// itself reports (a tip and a barrel button let go together report none).
+    held: PenButtons,
 }
 
 /// Turns a browser's pen events into the model's samples.
@@ -128,7 +131,14 @@ impl Mapper {
             RawKind::Down | RawKind::Move | RawKind::Up => {}
         }
         let time = e.time / 1000.0;
-        let Some(pos) = here.filter(|_| time.is_finite()) else { return };
+        let Some(pos) = here.filter(|_| time.is_finite()) else {
+            // A lift at no place or time still ends the contact, without counting as one.
+            if let Some(a) = active.filter(|a| a.contact && e.kind == RawKind::Up) {
+                self.active = Some(Active { contact: false, held: PenButtons::default(), ..a });
+                out.push(PenSample::new(a.pen, PenPhase::Cancel, a.at, ended(a)));
+            }
+            return;
+        };
         let pressure = Some(e.pressure).filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0));
         // shortcut: a pen's buttons and its eraser set `buttons` the same hovering as in contact
         // (the tip's bit may be missing), and only the pressure tells the two apart. Hardware
@@ -192,9 +202,15 @@ impl Mapper {
         self.caps.twist |= twist.is_some_and(|t| t != 0.0);
         self.caps.eraser |= tool == PenTool::Eraser;
         let (barrel, side) = if self.linux { (SIDE, BARREL) } else { (BARREL, SIDE) };
-        let buttons = PenButtons { barrel: e.buttons & barrel != 0, side: e.buttons & side != 0 };
-        self.caps.barrel |= buttons.barrel;
-        self.caps.side |= buttons.side;
+        let pressed = PenButtons { barrel: e.buttons & barrel != 0, side: e.buttons & side != 0 };
+        self.caps.barrel |= pressed.barrel;
+        self.caps.side |= pressed.side;
+        // A contact's samples carry every button held since it began, its lift too.
+        let held = match (was_contact, active) {
+            (true, Some(a)) => PenButtons { barrel: a.held.barrel || pressed.barrel, side: a.held.side || pressed.side },
+            _ => pressed,
+        };
+        let buttons = if was_contact || contact { held } else { pressed };
         out.push(PenSample {
             pen,
             phase,
@@ -208,7 +224,7 @@ impl Mapper {
             buttons,
         });
         out.caps = self.caps;
-        self.active = Some(Active { pointer: e.id, pen, contact, at: pos, time, tool });
+        self.active = Some(Active { pointer: e.id, pen, contact, at: pos, time, tool, held: if contact { held } else { PenButtons::default() } });
     }
 
     /// Where the pen is in contact, if it is.
@@ -651,6 +667,50 @@ mod tests {
         assert_eq!(frame.caps, PenCaps::default());
         assert_eq!((frame.tip_press(), frame.tip_lift()), (Some(P), Some(P)));
         assert!(frame.samples.iter().all(|s| s.pressure.is_none() && s.tilt.is_none() && s.twist.is_none()));
+    }
+
+    /// A lift the browser reports at no place or time still ends the contact, as a cancel: the
+    /// pen is no longer in contact, a finger where it was is a finger, and the next press is a
+    /// press.
+    #[test]
+    fn a_lift_at_no_place_ends_the_contact() {
+        for bad in [RawPointerEvent { x: f32::NAN, ..lift(1, P) }, RawPointerEvent { time: f64::NAN, ..lift(1, P) }] {
+            let mut b = Backend::default();
+            b.note(&press(1, true, P));
+            b.note(&bad);
+            let frame = b.take(&[release(P)]);
+            assert_eq!(frame.samples.last().map(|s| s.phase), Some(PenPhase::Cancel));
+            assert_eq!((frame.tip_press(), frame.tip_lift(), frame.pen_release), (None, None, None), "cancelled");
+            b.note_touch(egui::TouchId(5), P, false);
+            assert!(b.take(&[]).pen_touches.is_empty(), "a finger where the pen was");
+            b.note(&press(1, true, P));
+            assert_eq!(b.take(&[]).tip_press(), Some(P), "the next press");
+        }
+    }
+
+    /// A tip pressed with a barrel button held, then both let go together (the lift reports no
+    /// buttons), is not a tap of the bare tip: the lift carries the contact's buttons.
+    #[test]
+    fn a_chord_let_go_together_is_not_a_tip_tap() {
+        for linux in [false, true] {
+            let mut b = Backend { mapper: Mapper { linux, ..Default::default() }, ..Default::default() };
+            let barrel = if linux { SIDE } else { BARREL };
+            b.note(&raw(RawKind::Down, 1, P, TIP | barrel, true));
+            b.note(&raw(RawKind::Move, 1, P, TIP | barrel, true));
+            b.note(&lift(1, P));
+            let frame = b.take(&[release(P)]);
+            assert_eq!(frame.samples.last().map(|s| (s.phase, s.buttons.barrel)), Some((PenPhase::Up, true)));
+            assert_eq!((frame.tip_press(), frame.tip_lift(), frame.pen_release), (None, None, None), "linux: {linux}");
+            // Pressed mid-stroke counts too; the next plain tap is a tap again.
+            b.note(&press(1, true, P));
+            b.note(&raw(RawKind::Move, 1, P, TIP | barrel, true));
+            b.note(&raw(RawKind::Move, 1, P, TIP, true));
+            b.note(&lift(1, P));
+            assert_eq!(b.take(&[release(P)]).pen_release, None);
+            b.note(&press(1, true, P));
+            b.note(&lift(1, P));
+            assert_eq!(b.take(&[release(P)]).pen_release, Some(P));
+        }
     }
 
     /// A contact dragged onto the canvas from elsewhere on the page is not a press in the app,
