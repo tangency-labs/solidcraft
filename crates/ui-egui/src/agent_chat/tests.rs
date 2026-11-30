@@ -7910,6 +7910,10 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     // UI flow: pick folder, verify chip, add second folder, remove first chip, then clear all.
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
+    // Which agents are installed is found on a background thread, and the cards it adds push the
+    // Allowed folders section down on whichever frame the answer lands. Fix the answer (none
+    // installed) so the page stays still while the test clicks on it.
+    h.app.agent_chat.detection = Some(Default::default());
     let picked = std::sync::Arc::new(std::sync::Mutex::new(Some(a_str.clone())));
     let p_clone = std::sync::Arc::clone(&picked);
     h.app.services.pick_folder = Some(Box::new(move |_| {

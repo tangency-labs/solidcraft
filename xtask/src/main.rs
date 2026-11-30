@@ -111,13 +111,14 @@ commands:
                   kernel operations, operand records, fix set and expected values in
                   DIR/<area>/<case>.json and DIR/manifest.json, every case not expressible as
                   kernel input listed with its reasons; with --ladder too
-  known-failing --junit PATH... [--list FILE] [--quarantine FILE]
+  known-failing --junit PATH... [--nextest-exit CODE] [--list FILE] [--quarantine FILE]
                   grade a nextest run's junit report (a file, or every .xml under a directory)
                   against the tests known to fail today on the default kernel,
                   tests/KNOWN_FAILING_TESTS (or FILE): fails
                   on a test that failed and is not listed, and on a listed test that passed
-                  (fixed: take its line off); a listed test that did not run is neither. CI's
-                  test jobs run it after nextest
+                  (fixed: take its line off); a listed test that did not run is neither. An empty
+                  or cut-short report fails, and with --nextest-exit (nextest's exit code) so does
+                  a report that disagrees with it. CI's test jobs run it after nextest
   action-matrix [--bless] [--results FILE] [--from DIR]
                   try every ordinary action on every face, edge, vertex and body of the design
                   corpus and compare with tests/action_matrix/baseline.json (--bless rewrites it;

@@ -2422,6 +2422,25 @@ fn a_coil_with_an_edge_on_the_axis_builds() {
     assert!(rel(m.volume, 96.0 * PI) < 1.6e-3, "{}", m.volume);
 }
 
+/// Issue #23808: a coil whose section crosses the axis on a plane through it (a 4 x 2 rectangle
+/// centred on the axis, pitch 8, 3 turns) built a body whose volume could not be measured, and
+/// the coil feature's check refused it as folding, asking for a plane through the axis it was
+/// already on. Its two sides' coils meet along the axis alone where the sweep starts and ends,
+/// which no solid holds (solidcore's test `a_section_across_the_axis_is_refused_with_the_reason`):
+/// both refuse it, saying it crosses the axis.
+#[test]
+fn a_coil_across_the_axis_is_refused_with_the_reason() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = Region2 {
+        outer: Loop2::polygon(&[Vec2::new(-2.0, -1.0), Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0), Vec2::new(-2.0, 1.0)]),
+        holes: Vec::new(),
+    };
+    let swept = sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0).map(|b| measure(&b).map(|m| m.volume));
+    assert!(matches!(&swept, Err(e) if e.to_string().contains("crosses the axis")), "{swept:?}");
+    let checked = require_unfolded_screw_section(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0);
+    assert!(matches!(&checked, Err(e) if e.to_string().contains("crosses the axis")), "{checked:?}");
+}
+
 #[test]
 fn booleans_found_by_the_survey() {
     // A tool wholly inside: a void (the solid keeps an inner shell).
