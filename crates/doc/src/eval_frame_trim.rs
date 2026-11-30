@@ -182,18 +182,28 @@ pub(super) fn record(feature: u64, line: &str, body: &str, ends: [Option<Plane>;
     MemberRecord { feature, line: line.to_string(), body: body.to_string(), ends, built: Some(built.clone()) }
 }
 
-/// Each end of the member `rec` as a trim starts from it (normals out of the member): its record's
-/// plane, else as its Frame Member finished it ([`ModelState::member_ends`]): a corner's plane (a
-/// mitre, a butt), or square at its line's end (also an end coped or fitted to the tube it meets).
-fn current_ends(st: &ModelState, rec: &MemberRecord) -> [Option<Plane>; 2] {
+/// Each end of the member `rec`, laid as `laid`, as a trim starts from it (normals out of the member):
+/// its record's plane, else as its Frame Member finished it ([`ModelState::member_ends`]): a corner's
+/// plane (a mitre, a butt), square at its line's end, or for an end that is no plane (coped or fitted
+/// to the tube it meets, or where a tube split the line into pieces) square at the body's own tip.
+fn current_ends(st: &ModelState, rec: &MemberRecord, laid: &Laid) -> [Option<Plane>; 2] {
     let finished = st.member_ends(rec.feature).iter().find(|e| e.body == rec.body).map(|e| e.ends);
+    // How far the body reaches along its line, from the line's start.
+    let levels = st.body(&rec.body).and_then(|b| kernel::levels_along(&b.body, &laid.plane).ok());
+    let dir = laid.member.dir;
     let mut ends = rec.ends;
-    for (end, finished) in ends.iter_mut().zip(finished.into_iter().flatten()) {
-        if end.is_none()
-            && let EndCut::Plane { origin, normal } = finished
-        {
-            *end = Plane::from_normal(origin, -normal);
+    for (k, (end, finished)) in ends.iter_mut().zip(finished.into_iter().flatten()).enumerate() {
+        if end.is_some() {
+            continue;
         }
+        *end = match finished {
+            EndCut::Square => None,
+            EndCut::Plane { origin, normal } => Plane::from_normal(origin, -normal),
+            EndCut::Coped | EndCut::Fitted => levels.and_then(|[lo, hi]| {
+                let (level, out) = if k == 0 { (lo, -dir) } else { (hi, dir) };
+                Plane::from_normal(laid.plane.origin + dir * level, out)
+            }),
+        };
     }
     ends
 }
@@ -337,14 +347,18 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let rec = st.frame_members.get(m.record).cloned().ok_or_else(|| DocError::Invalid("member record".into()))?;
         let lay = layouts.get(&m.feature).ok_or_else(|| DocError::Invalid("member layout".into()))?;
         let laid = lay.member(&rec.line).ok_or_else(|| DocError::Unknown(format!("line `{}` of {}", rec.line, r.feature)))?;
-        let current = current_ends(st, &rec);
+        let current = current_ends(st, &rec, laid);
         // Its own ends are checked before its targets, as they always were.
         laid.axis(&current)?;
         // A member target's ends as they are now, as its own.
         let target_ends: Vec<[Option<Plane>; 2]> = tools
             .iter()
             .map(|t| match t {
-                Tool::Member { at, .. } => st.frame_members.get(at.record).map_or([None, None], |r| current_ends(st, r)),
+                Tool::Member { at, .. } => st
+                    .frame_members
+                    .get(at.record)
+                    .and_then(|r| Some(current_ends(st, r, layouts.get(&at.feature)?.member(&r.line)?)))
+                    .unwrap_or([None, None]),
                 _ => [None, None],
             })
             .collect();

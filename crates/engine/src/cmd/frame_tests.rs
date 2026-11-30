@@ -8523,6 +8523,41 @@ fn trimming_the_free_end_of_a_coped_member_keeps_its_cope() {
     assert!(near3(tb.2, b.2) && near3(tb.3, [b.3[0], 200.0, b.3[2]]), "{tb:?} from {b:?}");
 }
 
+/// In a channel frame (600 x 400, Auto, Fit Ends), I-beams (Butt, Fit Ends) up x = 300 and along the
+/// diagonal (0, 0)-(600, 400): the post is split where the diagonal crosses it, its first piece from
+/// the top channel down to the diagonal. Trimmed to the diagonal it is cut there, its fitted top
+/// end kept, whichever end it is told to move or Nearer End: read as the piece it is, not its line.
+#[test]
+fn a_piece_split_where_a_beam_crosses_trims_to_that_beam() {
+    for end in [None, Some("end")] {
+        let mut s = Session::default();
+        rectangle_frame(&mut s);
+        let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+        run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+        run(&mut s, "sketch.line", json!({"points": [[300, 400], [300, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 400]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+        run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+        let bs = bodies(&mut s);
+        // The post's top piece: up x = 300, from the top channel down to the diagonal.
+        let post = bs
+            .iter()
+            .find(|b| (b.2[0] - 275.0).abs() < 1e-6 && (b.3[0] - 325.0).abs() < 1e-6 && b.3[1] > 350.0)
+            .cloned()
+            .unwrap_or_else(|| panic!("{bs:?}"));
+        let diagonal = bs.iter().find(|b| b.3[0] - b.2[0] > 400.0 && b.3[1] - b.2[1] > 300.0).cloned().unwrap_or_else(|| panic!("{bs:?}"));
+        let mut p = json!({"members": [post.0], "to": diagonal.0});
+        if let Some(end) = end {
+            p["end"] = json!(end);
+        }
+        run(&mut s, "frame.trim", p);
+        let cut = measured(&mut s, &post.0);
+        assert!(near3(cut.3, post.3) && cut.1 > 0.0 && cut.2[1] > 150.0 && cut.2[1] < 250.0, "{end:?}: {cut:?} from {post:?}");
+    }
+}
+
 /// A channel frame (Auto, Fit Ends) with an I-beam butted across it (Butt, Fit Ends): both of the
 /// I-beam's ends are fitted to the channels. It is trimmed back at one end, then extended there
 /// past the frame; its other end keeps its fit throughout.
