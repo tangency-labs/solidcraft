@@ -2102,6 +2102,48 @@ pub enum Analysis {
     PairFreedom,
 }
 
+/// Why a joint is reported as a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// The joint joins two held parts (grounded, or the root), so nothing can move to close it.
+    BothPartsHeld,
+    /// The joint closes a loop of joints that places its parts elsewhere: the loop is over-constrained.
+    OverConstrainedLoop,
+    /// The loop meets at the values but would have to come apart on the way to them.
+    LoopCannotStayClosed,
+}
+
+/// An origin on a joint of a conflicting loop, with the persistent names (faces, edges) it holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictOrigin {
+    /// The joint the origin belongs to.
+    pub joint: u64,
+    /// Its side of the joint: "a" or "b".
+    pub side: &'static str,
+    /// The occurrence the origin is on.
+    pub occurrence: u64,
+    /// That occurrence's name (`root` for the root).
+    pub occurrence_name: String,
+    /// The persistent names the origin holds, each with the feature that made it when found.
+    pub references: Vec<String>,
+}
+
+/// The loop behind one conflict, from the solver's own joint graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictDetail {
+    /// The conflicting joint (the one that closes the loop).
+    pub joint: u64,
+    pub kind: ConflictKind,
+    /// The joints of the loop (id, name), around it, the closing joint last.
+    pub joints: Vec<(u64, String)>,
+    /// The occurrences of the loop (id, name), around it.
+    pub occurrences: Vec<(u64, String)>,
+    /// The origins of the loop's joints that hold persistent names.
+    pub origins: Vec<ConflictOrigin>,
+    /// The loop in words, with why it conflicts.
+    pub message: String,
+}
+
 /// The result of placing occurrences by their joints.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Solution {
@@ -2113,6 +2155,11 @@ pub struct Solution {
     pub values: BTreeMap<u64, Vec<f64>>,
     /// Joints that disagree with the placement found through others: (joint id, name, why).
     pub conflicts: Vec<(u64, String, String)>,
+    /// What each conflict is made of: the joints and occurrences of its loop and the origins that
+    /// close it (one entry per conflicting joint, in the order of `conflicts`). Empty for a
+    /// placement-only solve, which names nothing.
+    #[serde(skip)]
+    pub conflict_details: Vec<ConflictDetail>,
     /// Joints that could not be applied (bad origin…): (joint id, name, why).
     pub errors: Vec<(u64, String, String)>,
     /// Remaining degrees of freedom per occurrence (6 = free, 0 = fixed): how many independent
@@ -3188,7 +3235,7 @@ fn free_motion(
 
 /// How many ways each pair of occurrences can still move against each other, with every loop kept
 /// closed: 0 when the joints have locked them together, however they move as one against the
-/// fixed parts. A pair over the solver's caps is left out.
+/// fixed parts. A pair with an unplaced side or over the solver's caps is left out.
 fn pair_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, pairs: &BTreeSet<(u64, u64)>) -> BTreeMap<(u64, u64), usize> {
     let mut out = BTreeMap::new();
     if closing.len() > MAX_CLOSING {
@@ -3203,8 +3250,13 @@ fn pair_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, pairs: 
         if spent > MAX_LOOP_WORK {
             break;
         }
-        let mut path: Vec<u64> = tree.path(a).1.iter().map(|(k, _)| *k).collect();
-        for (k, _) in tree.path(b).1 {
+        let (root_a, path_a) = tree.path(a);
+        let (root_b, path_b) = tree.path(b);
+        if !tree.fixed.contains_key(&root_a) || !tree.fixed.contains_key(&root_b) {
+            continue;
+        }
+        let mut path: Vec<u64> = path_a.into_iter().map(|(k, _)| k).collect();
+        for (k, _) in path_b {
             if !path.contains(&k) {
                 path.push(k);
             }
@@ -3574,6 +3626,110 @@ fn bounded_step(damped: &linalg::Mat, g: &[f64], x: &[f64], bounds: &[(f64, f64)
     last
 }
 
+/// The occurrences and joints around the loop the closing joint `id` closes, from the tree's
+/// parent links: each side's way up to the occurrence where they meet, the closing joint last.
+fn loop_members(tree: &Tree, id: u64) -> (Vec<u64>, Vec<u64>) {
+    let Some(j) = tree.joints.get(&id) else { return (Vec::new(), vec![id]) };
+    let climb = |start: u64| {
+        let (mut occs, mut joints, mut at) = (vec![start], Vec::new(), start);
+        while let Some(&(from, joint, _)) = tree.parent.get(&at) {
+            if occs.len() > tree.order.len() {
+                break;
+            }
+            joints.push(joint);
+            occs.push(from);
+            at = from;
+        }
+        (occs, joints)
+    };
+    let (occ_a, joints_a) = climb(j.a.occurrence);
+    let (occ_b, joints_b) = climb(j.b.occurrence);
+    let meet = occ_a.iter().enumerate().find_map(|(i, o)| occ_b.iter().position(|x| x == o).map(|k| (i, k)));
+    let (na, nb) = meet.unwrap_or((occ_a.len().saturating_sub(1), occ_b.len()));
+    let mut occurrences: Vec<u64> = occ_a.iter().take(na + 1).copied().collect();
+    occurrences.extend(occ_b.iter().take(nb).rev());
+    let mut joints: Vec<u64> = joints_a.iter().take(na).copied().collect();
+    joints.extend(joints_b.iter().take(nb).rev());
+    joints.push(id);
+    (occurrences, joints)
+}
+
+/// The persistent names a snap holds (faces, edges), each with the feature that made it.
+fn snap_names(doc: &Document, snap: &Snap, out: &mut Vec<String>) {
+    use crate::persistent_name::{EdgeName, FaceName};
+    let face = |name: &str| -> String {
+        let bare = crate::naming::legacy_name(name).unwrap_or(name);
+        match FaceName::parse(bare).ok().and_then(|f| f.made_by()).and_then(|id| doc.feature(id.0)) {
+            Some(f) => format!("{} ({name})", f.name),
+            None => name.to_string(),
+        }
+    };
+    let edge = |name: &str| -> String {
+        let bare = crate::naming::legacy_name(name).unwrap_or(name);
+        match EdgeName::parse(bare) {
+            Ok(e) if !e.faces.is_empty() => e.faces.iter().map(|f| face(&f.to_string())).collect::<Vec<_>>().join(" | "),
+            _ => name.to_string(),
+        }
+    };
+    match snap {
+        Snap::FaceCenter { face: f, .. } => out.extend(f.as_deref().map(face)),
+        Snap::CircleCenter { face: f, end, .. } => {
+            out.extend(f.as_deref().map(face));
+            out.extend(end.as_deref().map(face));
+        }
+        Snap::Edge { edge: e, face: f, corner, .. } => {
+            out.extend(e.as_deref().map(edge));
+            out.extend(f.as_deref().map(face));
+            out.extend(corner.as_deref().map(edge));
+        }
+        Snap::BetweenFaces { a, b, snap } => {
+            out.push(face(&a.face));
+            out.push(face(&b.face));
+            if let Some(inner) = snap {
+                snap_names(doc, inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The loop behind the conflict of closing joint `j`: its joints, occurrences and origins, named.
+fn conflict_detail(doc: &Document, tree: &Tree, j: &Joint, kind: ConflictKind, why: &str) -> ConflictDetail {
+    let occ_name = |o: u64| -> String {
+        if o == 0 { "root".to_string() } else { doc.occurrences.iter().find(|x| x.id == o).map_or_else(|| o.to_string(), |x| x.name.clone()) }
+    };
+    let (occ_ids, mut joint_ids) = loop_members(tree, j.id);
+    // The rigid groups' own joints have no id of the design's to be addressed by: left out.
+    joint_ids.retain(|id| doc.assembly.joints.iter().any(|x| x.id == *id));
+    let joints: Vec<(u64, String)> =
+        joint_ids.iter().map(|id| (*id, tree.joints.get(id).map_or_else(|| id.to_string(), |x| x.name.clone()))).collect();
+    let occurrences: Vec<(u64, String)> = occ_ids.iter().map(|o| (*o, occ_name(*o))).collect();
+    let mut origins = Vec::new();
+    for id in &joint_ids {
+        let Some(joint) = tree.joints.get(id) else { continue };
+        for (side, o) in [("a", &joint.a), ("b", &joint.b)] {
+            let mut references = Vec::new();
+            snap_names(doc, &o.snap, &mut references);
+            if !references.is_empty() {
+                origins.push(ConflictOrigin { joint: *id, side, occurrence: o.occurrence, occurrence_name: occ_name(o.occurrence), references });
+            }
+        }
+    }
+    let list = |v: &[(u64, String)]| v.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+    let message = match (kind, occurrences.first(), occurrences.last()) {
+        (ConflictKind::BothPartsHeld, Some((_, first)), Some((_, last))) => {
+            let between = occurrences.get(1..occurrences.len().saturating_sub(1)).unwrap_or_default();
+            if between.is_empty() {
+                format!("joint {} joins held parts {first} and {last}: {why}", j.name)
+            } else {
+                format!("joint {} joins held parts {first} and {last} through {} (joints {}): {why}", j.name, list(between), list(&joints))
+            }
+        }
+        _ => format!("joint {} closes a loop of {} joint(s) ({}) through {}: {why}", j.name, joints.len(), list(&joints), list(&occurrences)),
+    };
+    ConflictDetail { joint: j.id, kind, joints, occurrences, origins, message }
+}
+
 /// Why joint `j` can move neither of its parts when both are held in place, the root or grounded
 /// occurrences (`None` otherwise): "both its parts are grounded (Bin:1, Cover:1), so it can move
 /// neither".
@@ -3671,13 +3827,22 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
         if dt > CONFLICT_MM || da > CONFLICT_RAD {
             // Two grounded parts (or a grounded part and the root) close a loop with nothing on
             // it to move: that, not the other joints, is why it doesn't hold (#12867).
-            let why = both_held(doc, j)
-                .unwrap_or_else(|| format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees()));
+            let held_by = both_held(doc, j);
+            let why =
+                held_by.clone().unwrap_or_else(|| format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees()));
+            if analysis != Analysis::Placement {
+                let kind = if held_by.is_some() { ConflictKind::BothPartsHeld } else { ConflictKind::OverConstrainedLoop };
+                sol.conflict_details.push(conflict_detail(doc, &tree, j, kind, &why));
+            }
             sol.conflicts.push((j.id, j.name.clone(), why));
         } else if stuck.contains(id) {
             // It meets there, but the loop would have to come apart on the way (a rocker
             // driven a full turn ends where it started).
-            sol.conflicts.push((j.id, j.name.clone(), "the loop can't stay closed on the way to these values".into()));
+            let why = "the loop can't stay closed on the way to these values";
+            if analysis != Analysis::Placement {
+                sol.conflict_details.push(conflict_detail(doc, &tree, j, ConflictKind::LoopCannotStayClosed, why));
+            }
+            sol.conflicts.push((j.id, j.name.clone(), why.into()));
         }
     }
     if analysis == Analysis::PairFreedom {

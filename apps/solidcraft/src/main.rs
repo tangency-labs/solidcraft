@@ -414,10 +414,13 @@ impl eframe::App for App {
         let quiet = matches!(event, winit::event::DeviceEvent::MouseMotion { .. }) && self.solve.viewport.quiet_motion.is_some();
         quiet.then_some(false)
     }
-    /// The frame's input before egui reads it: the release of a press handed to a window move
-    /// or resize, the macOS menu and full-screen fixes, the 3D mouse, then the app's own hook.
+    /// The frame's input before egui reads it: queued pointer motion joined, the release of a
+    /// press handed to a window move or resize, the macOS menu and full-screen fixes, the 3D
+    /// mouse, then the app's own hook.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // First: the release of a press the last frame handed to a window move or resize (#13334).
+        // Before anything adds events: the platform's queued pointer motion, joined.
+        solidcraft_ui_egui::window_chrome::collapse_pointer_motion(ctx, raw);
+        // Then the release of a press the last frame handed to a window move or resize (#13334).
         solidcraft_ui_egui::window_chrome::release_press_taken_by_os(ctx, raw);
         // A native dialog or lost focus may have kept a release (#16460).
         solidcraft_ui_egui::window_chrome::release_stale_input(ctx, raw);

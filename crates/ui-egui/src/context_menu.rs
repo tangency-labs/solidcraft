@@ -258,6 +258,8 @@ pub struct MenuState {
     pub props: Option<(String, Value)>,
     /// Its measurement while it runs beside the window (#5203).
     pub props_measuring: Option<crate::design_properties::Measuring>,
+    /// The selection the Properties window last looked at: it follows a new one.
+    pub props_follows: Option<Vec<solidcraft_engine::Sel>>,
     /// The viewport menu opened over something: it offers Select Other.
     pub over_geometry: bool,
     /// The plane under the cursor when the viewport menu opened: it offers a sketch on it.
@@ -1460,8 +1462,8 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         if solid {
             v.push(cmd(app, "body.remove_history", "Remove History").with(json!({ "body": b })).on(!locked));
         }
-        // A part the modelling kernel refuses can be repaired.
-        if crate::open_meshing::session_world(&app.session).body(&b).is_some_and(|m| m.body.smlib_refused().is_some()) {
+        // A part the modelling kernel refuses or flags as needing repair can be repaired.
+        if crate::open_meshing::session_world(&app.session).body(&b).is_some_and(|m| crate::refused_part::needs_repair(&app.session.model, m)) {
             v.push(Item::sep());
             v.push(cmd(app, crate::refused_part::REPAIR, "Repair Part").with(json!({ "body": b })));
         }
@@ -1574,7 +1576,7 @@ fn replace_sketch_from_file(app: &mut SolveApp, sketch: u64, at: Pos2) {
         let sketches: Vec<(u64, String)> = match solidcraft_engine::io::read_design_file(&path, None::<fn(solidcraft_engine::io::DesignPreview)>) {
             Ok((doc, _)) => doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| (f.id, f.name.clone())).collect(),
             Err(e) => {
-                app.set_status(format!("{}: {e}", crate::display_user_path(&path)), true);
+                app.set_localized_status(format!("{}: {}", crate::display_user_path(&path), crate::i18n::tr_diagnostic(&e.to_string())), true);
                 return;
             }
         };
@@ -5667,5 +5669,40 @@ mod workspace_menu_tests {
         let rows = items(&h.app, &Target::ViewGizmo);
         let set_as = rows.iter().find(|i| i.label == "Set as").expect("a Set as row");
         assert!(set_as.children.iter().all(|c| !c.enabled), "off midway between faces");
+    }
+
+    #[test]
+    fn body_menu_shows_repair_part_when_import_warns_needs_repair() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-repair-menu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.step");
+        std::fs::write(&path, include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let imported = h.app.run("file.insert_step", json!({"path": path.to_string_lossy()})).unwrap();
+        let id = imported["feature"].as_u64().unwrap();
+        h.app.session.model.result(id).and_then(|r| r.import_report.clone()).expect("import report").settled().expect("check finishes");
+        h.app.session.model.settle_import_checks();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Clean", "operation": "new"})).unwrap();
+        h.frames(2);
+
+        let st = h.app.session.model.state();
+        let bloco = st.body("Bloco").expect("imported body");
+        assert!(bloco.body.smlib_refused().is_none());
+        assert!(crate::browser_defects::body_tip(&h.app.session.model, bloco).is_some());
+        assert!(crate::refused_part::needs_repair(&h.app.session.model, bloco));
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, ["Bloco"]), Some("Bloco".to_string()));
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, ["Clean"]), None);
+
+        for in_browser in [true, false] {
+            let bloco_menu = body_items(&h.app, &["Bloco".to_string()], in_browser);
+            let repair = bloco_menu.iter().find(|i| i.id == crate::refused_part::REPAIR).expect("Repair Part in menu");
+            assert_eq!(repair.label, "Repair Part");
+            let clean_menu = body_items(&h.app, &["Clean".to_string()], in_browser);
+            assert!(clean_menu.iter().all(|i| i.id != crate::refused_part::REPAIR), "clean box should not offer Repair Part");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
