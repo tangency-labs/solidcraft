@@ -151,7 +151,7 @@
   "tolerance": {
    "rel": 1e-08
   },
-  "method": "The weld inside the hull in closed form, as for 24194-hull-intersect-weld: V = int W(u) L(u) du over the weld's disc, L piecewise linear, integrated with the antiderivatives of sqrt(R^2 - u^2) and u sqrt(R^2 - u^2) at 50 digits. Tolerance: the volume is measured to 1e-9 relative, and the edges lie within 1e-9 of the exact surfaces (the lines' sagitta 2e-10; the ellipse's ends to its rounding) over about 1e5 mm^2 of the weld's wall: 1e-4 mm^3, 4e-10 relative of 237981 mm^3."
+  "method": "The weld inside the hull in closed form, as for 24194-hull-intersect-weld: V = int W(u) L(u) du over the weld's disc, L piecewise linear, integrated with the antiderivatives of sqrt(R^2 - u^2) and u sqrt(R^2 - u^2) at 50 digits. Tolerance: the volume is measured to 1e-9 relative; this geometry rebuilt by extrusion has its edges within 1.1e-10 of the exact surfaces (measured with this fix), which over about 1e5 mm^2 of the weld's wall is 1.1e-5 mm^3, 5e-11 relative of 237981 mm^3."
  },
  "operation_expressible": true,
  "expressible": true,

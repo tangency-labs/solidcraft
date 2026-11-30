@@ -151,7 +151,9 @@ pub fn from_parameters(k: &Kernel, record: &Record, interval: [f64; 2]) -> Resul
 /// of `record` over `interval`, where `at` is the kernel curve's point at `t`: the inverse of its
 /// map. On a circle or ellipse the kernel's conic is a rational quadratic, whose parameter in
 /// degrees is not the angle, so the record's parameter is the angle of `at` on the record's frame
-/// (`atan2(y / ry, x / rx)`, the angle the record evaluates `at` at), taken in the turn of the
+/// (on a circle `atan2(y / r, x / r)`, the angle the record evaluates `at` at; on an ellipse the
+/// angle of `at`'s nearest point, [`foot_angle`], which is that angle for a point of the curve
+/// and does not move it along the curve for a point a rounding off it), taken in the turn of the
 /// interval: the whole turn nearest `t` in radians, moved back by the turns [`from_parameters`]
 /// moved the interval by (the two differ by less than a quarter turn). On the other kinds `t`
 /// itself.
@@ -745,7 +747,10 @@ fn quadrics(o: Point3, x: Vec3, y: Vec3, rx: f64, ry: f64, circle: bool) -> [Qua
 
 /// The angles, degrees, of a conic's NURBS form from its start to its end about the frame's z
 /// (`ConicDomainOfNurbs`): its start's angle and the angle it turns, certified anticlockwise
-/// segment by segment from its Bernstein coefficients ([`conic_turn`]). A form turning back
+/// segment by segment from its Bernstein coefficients ([`conic_turn`]). The start is its nearest
+/// point's angle ([`foot_angle`]); the turn is read in the affine frame, so on a very eccentric
+/// ellipse the end keeps that reading's rounding along the curve (`Ellipse::new` re-derives the
+/// ends from the form). A form turning back
 /// anywhere, or more than a whole turn (past [`QUARTER_SNAP_DEG`]), is `None`; a form turning
 /// a whole turn to that snap is the whole turn.
 ///

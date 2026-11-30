@@ -35,6 +35,11 @@
 //!   where both surfaces are faces': a point at which the curve lies inside the domain on
 //!   both sides is no crossing, so a meridian a hair outside a side it is tangent to stays
 //!   one curve (upstream split it at the lens's one crossing inside the curve).
+//! - **Ellipse trim ends at their feet (not upstream).** `MakeNewPlaneEllipse` reads a crossing
+//!   point's angle on the section ellipse as its nearest point's ([`foot_angle`]), where upstream
+//!   reads the affine `atan2(rx / ry * y, x)`: on the very eccentric section of a plane nearly
+//!   parallel to a cylinder's axis that affine angle lies millimetres along the curve from a
+//!   crossing a rounding off it, and the trimmed arc stops short of its neighbours (#24194).
 //! - **Plane first with a torus (not upstream).** `GlobalSurfaceIntersect` takes a torus's
 //!   own plane section (`Torus::intersect_with_plane_owned_into`, its orders and UV curves
 //!   swapped as for a surface of revolution; WR-721, #2405); upstream has no torus case and
@@ -1774,6 +1779,7 @@ impl Plane {
             // trim arc to input circle domain (status ignored)
             let trim_ivls =
                 ignored(anal_ivl.intersect_periodic(&arc_ivl, 360.0, true))?.unwrap_or_default();
+
             // for every trimmed arc interval
             for trim_ivl in trim_ivls {
                 // Check for degenerate.
