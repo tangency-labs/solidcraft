@@ -821,7 +821,11 @@ fn a_key_shows_the_hidden_body_under_the_cursor() {
     h.step(&json!({"move": {"world": [15, 15, 30]}})).unwrap();
     h.call("ui.key", json!({"key":"H", "shift":true}));
     assert_eq!(h.app.session.visibility.hidden_bodies, ["Hidden"]);
-    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("no hidden body")), "{:?}", h.app.status);
+    assert!(
+        h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("Show Hidden Body Under Cursor: no hidden body")),
+        "{:?}",
+        h.app.status
+    );
     // Over it: shown, one undo step.
     h.step(&json!({"move": {"world": [5, 5, 30]}})).unwrap();
     h.call("ui.key", json!({"key":"H", "shift":true}));

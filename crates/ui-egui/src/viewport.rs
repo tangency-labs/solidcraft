@@ -12888,9 +12888,8 @@ pub fn show_hidden_under_cursor(app: &mut SolveApp) {
         return;
     };
     let params = json!({"origin": [origin.x, origin.y, origin.z], "direction": [direction.x, direction.y, direction.z]});
-    if let Err(e) = app.run("browser.show_hidden_at", params) {
-        app.set_status(e, true);
-    }
+    // A miss is reported by `run` itself, under the command's label.
+    let _ = app.run("browser.show_hidden_at", params);
 }
 
 pub fn look_at_selection(app: &mut SolveApp) {
