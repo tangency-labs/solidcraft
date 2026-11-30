@@ -17,7 +17,12 @@
 //! row); drives add a rheonomic equation `value − f(t) = 0` (so `J u = ḟ`, `J u̇ = f̈ − J̇ u`),
 //! and motion links a linear one between two values. The values they use are also kept in the
 //! state, so an angle counts whole turns.
+//!
+//! A stop adds the same equation while its value is beyond its limit (`value − limit = 0`), and
+//! a one-sided velocity projection when the value sits at a limit moving further out. A drive
+//! asking past a stop follows it to the limit and no further.
 
+use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 use solidcore_record::Vec3;
@@ -180,6 +185,10 @@ pub(crate) struct System {
     /// (value, motion).
     drives: Vec<(usize, Profile)>,
     links: Vec<LinkConst>,
+    /// (value index, lower, upper): the joint value ranges.
+    stops: Vec<(usize, f64, f64)>,
+    /// The same ranges by the joint and value they stop.
+    stops_by_value: BTreeMap<(usize, usize), (f64, f64)>,
 }
 
 /// `θ` turned by whole turns to lie nearest `near`.
@@ -189,6 +198,18 @@ fn unwrap_angle(theta: f64, near: f64) -> f64 {
     }
     let turns = ((near - theta) / TAU).round();
     if turns.is_finite() { theta + TAU * turns } else { theta }
+}
+
+/// The position of a tracked value in its joint's values ([`JointKind::values`]).
+fn value_dof(kind: JointKind, c: CoordKind) -> Option<usize> {
+    match (kind, c) {
+        (JointKind::Revolute | JointKind::Cylindrical, CoordKind::Angle) => Some(0),
+        (JointKind::Planar, CoordKind::Angle) => Some(2),
+        (JointKind::Slider, CoordKind::Along(_)) => Some(0),
+        (JointKind::Cylindrical, CoordKind::Along(_)) => Some(1),
+        (JointKind::Planar, CoordKind::Along(k)) => Some(k),
+        _ => None,
+    }
 }
 
 /// Accelerations and multipliers at one state.
@@ -241,6 +262,8 @@ impl System {
             motors: Vec::new(),
             drives: Vec::new(),
             links: Vec::new(),
+            stops: Vec::new(),
+            stops_by_value: BTreeMap::new(),
         };
         let mut found: Vec<Coord> = Vec::new();
         let mut index = |c: Coord, sys: &mut System| -> Result<usize> {
@@ -291,6 +314,21 @@ impl System {
                 index(Coord::new(joint, dof), &mut sys)?;
             }
         }
+        // Stops go last, so they reuse the values above and add any a slider or a planar joint
+        // only stops.
+        let mut stops = Vec::new();
+        let mut stops_by_value = BTreeMap::new();
+        for s in &model.stops {
+            let i = index(s.at, &mut sys)?;
+            stops.push((i, s.lower, s.upper));
+            if let Some(c) = sys.coords.get(i)
+                && let Some(dof) = sys.joints.get(c.joint).map(|j| j.kind).and_then(|kind| value_dof(kind, c.kind))
+            {
+                stops_by_value.insert((c.joint, dof), (s.lower, s.upper));
+            }
+        }
+        sys.stops = stops;
+        sys.stops_by_value = stops_by_value;
         // A link without an offset keeps the one that holds at the start.
         let y = sys.initial_state(model)?;
         let kin = sys.kinematics(&y);
@@ -407,6 +445,13 @@ impl System {
         }
         for (i, motion) in &self.drives {
             let (f, fd, fdd) = motion.eval(t);
+            // A drive asking past a stop follows it to the stop and no further: while it asks
+            // beyond, its target sits at the limit and moves no more.
+            let (f, fd, fdd) = match self.stop_of(*i) {
+                Some((_, hi)) if f > hi => (hi, 0.0, 0.0),
+                Some((lo, _)) if f < lo => (lo, 0.0, 0.0),
+                _ => (f, fd, fdd),
+            };
             let mut r = self.coord_row(kin, y, *i);
             r.phi -= f;
             r.jdot_u -= fdd;
@@ -425,7 +470,28 @@ impl System {
                 rate_target: 0.0,
             });
         }
+        // A stop holds its value at the limit it went beyond.
+        for &(i, lo, hi) in &self.stops {
+            let mut r = self.coord_row(kin, y, i);
+            let limit = if r.phi > hi {
+                Some(hi)
+            } else if r.phi < lo {
+                Some(lo)
+            } else {
+                None
+            };
+            if let Some(limit) = limit {
+                r.phi -= limit;
+                r.rate_target = 0.0;
+                rows.push(r);
+            }
+        }
         rows
+    }
+
+    /// The stop range of a tracked value, if it has one.
+    fn stop_of(&self, coord: usize) -> Option<(f64, f64)> {
+        self.stops.iter().find(|&&(i, _, _)| i == coord).map(|&(_, lo, hi)| (lo, hi))
     }
 
     fn joint_row_count(&self) -> usize {
@@ -661,7 +727,24 @@ impl System {
     /// drives).
     pub(crate) fn project_velocities(&self, t: f64, y: &mut [f64]) -> Result<()> {
         let kin = self.kinematics(y);
-        let rows = self.rows(&kin, t, y);
+        let mut rows = self.rows(&kin, t, y);
+        // A value sitting at a stop and moving further out: the stop takes that rate out.
+        // One-sided, so a value moving back in leaves the stop untouched; a value already
+        // beyond its limit already has its row above.
+        for &(i, lo, hi) in &self.stops {
+            let r = self.coord_row(&kin, y, i);
+            if r.phi > hi || r.phi < lo {
+                continue;
+            }
+            let eps = 1e-9 * (1.0 + hi.abs().max(lo.abs()));
+            let rate = r.rate(&kin);
+            if (r.phi >= hi - eps && rate > 0.0) || (r.phi <= lo + eps && rate < 0.0) {
+                let mut r = r;
+                r.phi = 0.0;
+                r.rate_target = 0.0;
+                rows.push(r);
+            }
+        }
         if rows.is_empty() {
             return Ok(());
         }
@@ -746,7 +829,9 @@ impl System {
                 let xa = Self::kin_of(&kin, a.body).x;
                 (-fa, -(ta + (xa - b.p).cross(fa)))
             };
-            out.push(JointResult { values, rates, force, torque });
+            let has_stop = (0..values.len()).any(|d| self.stops_by_value.contains_key(&(out.len(), d)));
+            let at_stop = if has_stop { vec![false; values.len()] } else { Vec::new() };
+            out.push(JointResult { values, rates, force, torque, at_stop });
         }
         // Track accepted steps because output intervals can span several whole turns.
         for (i, c) in self.coords.iter().enumerate().filter(|(_, c)| c.kind == CoordKind::Angle) {
@@ -757,6 +842,15 @@ impl System {
             };
             if let Some(value) = out.get_mut(c.joint).and_then(|j| j.values.get_mut(dof)) {
                 *value = self.coord_row(&kin, y, i).phi;
+            }
+        }
+        // Say which values sit at a stop.
+        for (&(joint, dof), &(lo, hi)) in &self.stops_by_value {
+            let eps = 1e-9 * (1.0 + lo.abs().max(hi.abs()));
+            let Some(value) = out.get(joint).and_then(|j| j.values.get(dof)) else { continue };
+            let at_limit = *value >= hi - eps || *value <= lo + eps;
+            if let Some(flag) = out.get_mut(joint).and_then(|j| j.at_stop.get_mut(dof)) {
+                *flag = at_limit;
             }
         }
         out

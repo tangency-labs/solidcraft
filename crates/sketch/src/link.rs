@@ -1045,6 +1045,41 @@ impl Sketch {
         })
     }
 
+    /// Curve `ci` as a link layout reads it: its kind with the numbers that are not points, and
+    /// its points where they are now, for comparing two readings of the same curve.
+    fn curve_reading(&self, ci: usize) -> Option<(LCurve, Vec<Vec2>)> {
+        let p = |i: &usize| self.point(*i);
+        Some(match &self.curves.get(ci)?.kind {
+            CurveKind::Line { a, b } => (LCurve::Line(0, 0), vec![p(a)?, p(b)?]),
+            CurveKind::Circle { c, r } => (LCurve::Circle(0, *r), vec![p(c)?]),
+            CurveKind::Arc { c, a, b } => (LCurve::Arc(0, 0, 0), vec![p(c)?, p(a)?, p(b)?]),
+            CurveKind::Conic { a, b, apex, rho } => (LCurve::Conic(0, 0, 0, *rho), vec![p(a)?, p(b)?, p(apex)?]),
+            CurveKind::Ellipse { c, m, r } => (LCurve::Ellipse(0, 0, *r), vec![p(c)?, p(m)?]),
+            CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } => {
+                (LCurve::Spline(0, 0, 0, 0, *control, *degree, *periodic, nurbs.clone()), pts.iter().map(p).collect::<Option<Vec<_>>>()?)
+            }
+        })
+    }
+
+    /// The ids of the curves of link `id` that read differently in `fresh`, the same sketch read
+    /// again (where the link's source is now, say): a curve `fresh` no longer has, or one whose
+    /// geometry differs by more than a link read again tolerates (the tolerance that keeps its
+    /// curves when it is updated). Other links and unlinked geometry are not looked at.
+    pub fn link_curves_differing(&self, fresh: &Sketch, id: &str) -> Vec<String> {
+        self.link_curves(id)
+            .into_iter()
+            .filter_map(|ci| {
+                let held = self.curve_reading(ci)?;
+                let curve = self.curves.get(ci)?;
+                let same = fresh
+                    .curve_index(&curve.id)
+                    .and_then(|fi| fresh.curve_reading(fi))
+                    .is_some_and(|now| same_geometry(std::slice::from_ref(&held), std::slice::from_ref(&now)));
+                (!same).then(|| curve.id.clone())
+            })
+            .collect()
+    }
+
     /// Points owned by a link, in creation order.
     pub fn link_points(&self, id: &str) -> Vec<usize> {
         self.points.iter().enumerate().filter(|(_, p)| p.link.as_deref() == Some(id)).map(|(i, _)| i).collect()
