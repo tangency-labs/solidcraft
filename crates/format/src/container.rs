@@ -203,13 +203,28 @@ impl Writer {
 
     /// The bytes `entries` more optional parts may hold together ([`Writer::room`]).
     pub fn space(&self, entries: usize, budget: usize) -> usize {
+        self.file_space(entries, budget).min(self.expanded_space(entries))
+    }
+
+    /// The compressed bytes `entries` more optional parts may add and still keep the container
+    /// file within `budget` (#18815).
+    pub fn file_space(&self, entries: usize, budget: usize) -> usize {
         if self.names.len().saturating_add(entries) > self.limits.max_entries {
             return 0;
         }
         // The bytes written so far, plus what the open compressed part may still hold back.
         let written = self.zip.get_ref().map_or(usize::MAX, |c| c.get_ref().len()).saturating_add(1 << 20);
         let directory = self.names.len().saturating_add(entries).saturating_mul(256).saturating_add(65_536);
-        budget.saturating_sub(written.saturating_add(directory)).min((self.open_expanded_limit)().saturating_sub(self.expanded))
+        budget.saturating_sub(written.saturating_add(directory))
+    }
+
+    /// The uncompressed bytes `entries` more optional parts may add and still keep the container's
+    /// expanded contents within the reader's opening budget (#18815).
+    pub fn expanded_space(&self, entries: usize) -> usize {
+        if self.names.len().saturating_add(entries) > self.limits.max_entries {
+            return 0;
+        }
+        (self.open_expanded_limit)().saturating_sub(self.expanded)
     }
 
     /// Add a payload as a blob, `blobs/<sha256>.<extension>`, and say its name, for the JSON that
@@ -440,10 +455,22 @@ impl<R: Read + Seek> Reader<R> {
         self.limited_blob(value, field, extension, limit)
     }
 
+    /// The blob named `name`, of this extension, within its part limit.
+    pub fn blob_named(&mut self, name: &str, extension: &str) -> Result<&[u8], FormatError> {
+        let limit = (self.limits.part_limit)(&format!("blob.{extension}"));
+        self.limited_blob_named(name, extension, limit)
+    }
+
     /// [`Reader::blob`] within `limit` bytes. Its hash is checked when it is first read, and every
     /// reference counts against the resolved budget.
     pub fn limited_blob(&mut self, value: &Value, field: &str, extension: &str, limit: usize) -> Result<&[u8], FormatError> {
         let name = value.get(field).and_then(Value::as_str).ok_or_else(|| invalid(format!("missing `{field}` reference")))?;
+        self.limited_blob_named(name, extension, limit)
+    }
+
+    /// [`Reader::blob_named`] within `limit` bytes. Its hash is checked when it is first read, and
+    /// every reference counts against the resolved budget.
+    pub fn limited_blob_named(&mut self, name: &str, extension: &str, limit: usize) -> Result<&[u8], FormatError> {
         let hash = name
             .strip_prefix("blobs/")
             .and_then(|n| n.strip_suffix(&format!(".{extension}")))

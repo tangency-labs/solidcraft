@@ -40,6 +40,7 @@ These are the shapes of the commands a part build needs, so an agent rarely has 
 - **Circles:** `sketch.circle.center` creates `c1` and `c1.center`, and no `p` point.
 - **Dimensions** share the `k` counter with constraints.
 - **Constraints can add curves:** a constraint about an axis, such as `sketch.constraint.symmetry` with `line:"y"`, adds a construction line and so takes the next `l` id. Read `created` before you count further.
+- **Symmetry of two lines:** pass `mode:"lines"` to mirror the lines while letting their endpoints slide. Pass `mode:"endpoints"` or omit `mode` to mirror the endpoints in pairs.
 - **Over-constraining** is refused with `that conflicts with the sketch: neither entity can move to satisfy it`. For example, symmetry already makes two circles equal.
 
 ## Dimensions
@@ -75,7 +76,7 @@ Distances are unsigned. Draw the geometry on the correct side first, and the dim
 
 | Command | Minimal params | Traps |
 |---|---|---|
-| `solid.extrude` | `distance` | `profiles` defaults to **every region**, with a region inside another as a hole in it: two concentric circles give a ring. Pick regions with `[{"point":[x,y]}]` or `[index]`. Other options: `operation` (new/join/cut/intersect/auto), `direction` (positive/negative/symmetric), `through_all: true`, `start_offset`. A cut that misses reports success. |
+| `solid.extrude` | `distance` | `profiles` defaults to **every region**, with a region inside another as a hole in it: two concentric circles give a ring. Pick regions with `[{"point":[x,y]}]` or `[index]`. Other options: `operation` (new/join/cut/intersect/auto), `direction` (positive/negative/symmetric), `through_all: true`, `start_offset`, `to`/`from` (To/From Object: a point `[x,y,z]`, or `{"plane":"Name"}` / `{"construct_point":"Name"}`, which the extrude follows when a parameter moves it; a slanted plane cuts the end along it, a plane the extrusion runs along is refused). A cut that misses reports success. |
 | `solid.box` | `length`, `width`, `height` | `center:[x,y,z]` or `corner`. The quickest way to block out a part. `body_name` names the body it makes. With `operation:"cut"`, `targets:["Top"]` cuts only the bodies listed, so the cutter can pass through other bodies. |
 | `solid.cylinder` | `radius` or `diameter`, `height` | `base` is the centre of the bottom (default origin), `axis` defaults to `Z`. Expressions work in `base`, and unitless ones in `axis`, which the cylinder follows: use `sin`/`cos` of an angle parameter (`["0", "-sin(t)", "-cos(t)"]`), or divide a parameter added as a plain number by its unit, since such a parameter is a length (`["n / 1 mm", 0, 1]`, not `["n", 0, 1]`). To tie a cylinder standing on a flat face to the part, give `base` as numbers on that face and add `references: [{edge:[x,y,z], distance}]` (up to two straight edges of the face, as for `solid.hole`): the base centre then sits at those distances from the edges and follows them. Always pass `operation`. `body_name` and `targets` work as for `solid.box`. |
 | `sketch.slot.overall` / `sketch.slot.center_to_center` | `p0`, `p1` (overall ends / arc centres), `width` | Ids and dof are in the "Ids" section above. |

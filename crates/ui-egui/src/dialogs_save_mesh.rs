@@ -48,13 +48,13 @@ const MAX_CUSTOM: usize = 24;
 /// The dialog's values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveMesh {
-    format: usize,
+    pub(crate) format: usize,
     /// Send to Slicer: bodies, slicer and format are asked (no quality row).
     open: bool,
     /// Index into [`QUALITIES`] (Save As Mesh; Send to Slicer has no quality row).
-    quality: usize,
+    pub(crate) quality: usize,
     /// The chosen slicer: an installed one's id, or the path of one the user added.
-    slicer: String,
+    pub(crate) slicer: String,
     /// Send to Slicer: the format to send, as `file.send_to_slicer` names it. Empty until a slicer
     /// is chosen; 3MF is then sent.
     send_format: String,
@@ -151,6 +151,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let p = &app.preferences;
     let format = FORMATS.iter().position(|f| f.1 == p.save_mesh_format).unwrap_or(0);
     let slicer = match id {
+        // The organization's slicer stays, from Open in EasyPrint too.
+        _ if open && app.policy.locks("send_slicer") => p.send_slicer.clone(),
         "file.open_in_easyprint" => EASYPRINT.into(),
         _ if open => p.send_slicer.clone(),
         _ => String::new(),
@@ -223,13 +225,17 @@ fn send_to_slicer(app: &mut SolveApp, params: Value) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if let Some(wait) = &app.slicer_wait {
         // Whatever was picked this time (another slicer, other bodies): nothing else is sent.
-        let line = solidcraft_ui_text::format("ui.slicer_still_starting", &[("slicer", &wait.slicer.name)]);
+        let line = tr!("ui.slicer_still_starting", slicer = &wait.slicer.name);
         app.set_status(line, false);
         return;
     }
     let mut params = params;
     params["single_instance"] = json!(app.preferences.slicer_single_instance);
     params["wait"] = json!("return");
+    // The Send to Slicer file name preference names the file; empty, the command names it as before.
+    if let Some(name) = crate::export_name::sent(app, params["bodies"][0].as_str()) {
+        params["name"] = json!(name);
+    }
     let Ok(result) = app.run("file.send_to_slicer", params.clone()) else { return };
     if result.get("starting").is_none() {
         return report(app, &result);
@@ -244,7 +250,7 @@ fn begin_wait(app: &mut SolveApp, params: Value, result: &Value) {
     let spec = params["slicer"].as_str().unwrap_or_default().to_string();
     let Some(slicer) = slicers::resolve(&spec) else {
         // Started, but it can't be found again to be sent the file: say so rather than go quiet.
-        app.set_status(solidcraft_ui_text::format("ui.slicer_lost", &[("slicer", &name), ("path", &path)]), true);
+        app.set_localized_status(tr!("ui.slicer_lost", slicer = &name, path = &path), true);
         return;
     };
     // Same reading as `slicers::wait_for_ready`: when `busctl` is missing or fails, send; when it is
@@ -253,7 +259,7 @@ fn begin_wait(app: &mut SolveApp, params: Value, result: &Value) {
     let done =
         spawn_wait(move |left| probe.is_ready_within(left.min(slicers::PROBE_LIMIT)) != Some(false), slicers::READY_LIMIT, slicers::READY_POLL);
     app.slicer_wait = Some(SlicerWait { done, slicer, result: result.clone() });
-    app.set_status(solidcraft_ui_text::format("ui.slicer_starting", &[("slicer", &name)]), false);
+    app.set_status(tr!("ui.slicer_starting", slicer = &name), false);
 }
 
 /// Per frame: when the slicer being waited for is ready, send the file; when the wait ran out, say so.
@@ -270,7 +276,7 @@ pub fn tick_wait(app: &mut SolveApp, ctx: &egui::Context) {
     let path = wait.result.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     if ready && path.is_empty() {
         // Nothing was written to send (the answer had no path): say so, rather than open "".
-        app.set_status(solidcraft_ui_text::format("ui.slicer_no_file", &[("slicer", &wait.slicer.name)]), true);
+        app.set_status(tr!("ui.slicer_no_file", slicer = &wait.slicer.name), true);
     } else if ready {
         // The file is already written: open that one, rather than export the design again.
         let mut result = wait.result;
@@ -285,7 +291,7 @@ pub fn tick_wait(app: &mut SolveApp, ctx: &egui::Context) {
         }
         report(app, &result);
     } else {
-        app.set_status(solidcraft_ui_text::format("ui.slicer_no_response", &[("slicer", &wait.slicer.name), ("path", &path)]), true);
+        app.set_localized_status(tr!("ui.slicer_no_response", slicer = &wait.slicer.name, path = &path), true);
     }
 }
 
@@ -293,7 +299,9 @@ pub fn tick_wait(app: &mut SolveApp, ctx: &egui::Context) {
 /// File › Export STL… and Export 3MF…. The user can still change it in the dialog.
 pub fn start_with_format(app: &mut SolveApp, format: &str) {
     app.start("file.save_mesh");
-    if let Some(index) = FORMATS.iter().position(|f| f.1 == format)
+    // A format the organization set stays: Export STL… opens the dialog with it.
+    if !app.policy.locks("save_mesh_format")
+        && let Some(index) = FORMATS.iter().position(|f| f.1 == format)
         && let Some(Kind::SaveMesh(k)) = app.dialog.as_mut().map(|d| &mut d.kind)
     {
         k.format = index;
@@ -347,7 +355,8 @@ fn paint_icon(ui: &egui::Ui, rect: egui::Rect, tex: Option<egui::TextureId>, nam
             let t = Tokens::get();
             ui.painter().rect_filled(rect, t.radius_sm.saturating_sub(1), t.chip);
             let letter = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-            ui.painter().text(
+            crate::ui_kit::paint_anchored(
+                ui.painter(),
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 letter,
@@ -380,7 +389,7 @@ fn sync_print_face(app: &mut SolveApp, k: &mut SaveMesh, inputs: &mut [SelInput]
             for face in picked.iter().filter(|f| !shown.contains(f)) {
                 let Sel::Face { body, .. } = face else { continue };
                 if !bodies.contains(body) {
-                    app.set_status(solidcraft_ui_text::tr("ui.print_face_body_not_sent"), true);
+                    app.set_status(tr!("ui.print_face_body_not_sent"), true);
                 } else if !done.contains(body) {
                     crate::print_face_ui::set(app, body, Some(face));
                     done.push(body.clone());
@@ -444,9 +453,37 @@ fn send_format_row(app: &SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
     }
     let labels: Vec<&str> = offered.iter().map(|f| f.0).collect();
     let mut i = offered.iter().position(|f| f.1 == k.send_format).unwrap_or(0);
-    choice_row(ui, "Format", "sm_format", &mut i, &labels);
-    if let Some(f) = offered.get(i) {
-        k.send_format = f.1.to_string();
+    let policy = policy_send_format(format_policy(app), &k.slicer, &app.slicer_menu.entries());
+    crate::policy::row_below(ui, policy.is_some(), |ui| choice_row(ui, "Format", "sm_format", &mut i, &labels));
+    if let Some(f) = policy.or_else(|| offered.get(i).map(|f| f.1)) {
+        k.send_format = f.to_string();
+    }
+}
+
+/// The format an organization's MeshExportFormat policy sets, when it is set.
+fn format_policy(app: &SolveApp) -> Option<&str> {
+    app.policy.locks("save_mesh_format").then_some(app.preferences.save_mesh_format.as_str())
+}
+
+/// The format a design is sent to `slicer` in under the MeshExportFormat policy: the policy's,
+/// when the slicer takes it. A slicer that does not take it (a resin slicer and 3MF, EasyPrint and
+/// STL) keeps its own, as with no policy.
+fn policy_send_format(policy: Option<&str>, slicer: &str, entries: &[Entry]) -> Option<&'static str> {
+    let policy = policy?;
+    if slicer == EASYPRINT {
+        return None;
+    }
+    let target = entries.iter().find(|e| e.key == slicer).map(|e| e.slicer.target());
+    offered_formats(target).into_iter().map(|f| f.1).find(|f| *f == policy)
+}
+
+/// Preselect the active slicer's format ([`preselect_format`]), the policy's when it sets one the
+/// slicer takes.
+fn preselect(app: &SolveApp, k: &mut SaveMesh) {
+    let entries = app.slicer_menu.entries();
+    preselect_format(k, &entries, &app.preferences.send_formats);
+    if let Some(f) = policy_send_format(format_policy(app), &k.slicer, &entries) {
+        k.send_format = f.to_string();
     }
 }
 
@@ -466,8 +503,18 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
         });
     }
     if !k.open {
-        choice_row(ui, "Format", "sm_format", &mut k.format, &FORMATS.map(|f| f.0));
-        choice_row(ui, "Quality", "sm_quality", &mut k.quality, &QUALITIES.map(|q| q.0));
+        // An organization's MeshExportFormat and MeshExportQuality policies set these.
+        // Greyed out and noted; a pick in a locked row changes nothing.
+        let (format_locked, quality_locked) = (app.policy.locks("save_mesh_format"), app.policy.locks("save_mesh_quality"));
+        let (mut format, mut quality) = (k.format, k.quality);
+        crate::policy::row_below(ui, format_locked, |ui| choice_row(ui, "Format", "sm_format", &mut format, &FORMATS.map(|f| f.0)));
+        crate::policy::row_below(ui, quality_locked, |ui| choice_row(ui, "Quality", "sm_quality", &mut quality, &QUALITIES.map(|q| q.0)));
+        if !format_locked {
+            k.format = format;
+        }
+        if !quality_locked {
+            k.quality = quality;
+        }
         return false;
     }
     if k.stale {
@@ -479,7 +526,14 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
         app.slicer_menu.refresh(&app.preferences.custom_slicers);
         let entries = app.slicer_menu.entries();
         let easyprint = crate::easyprint_ui::available(app);
-        k.slicer = if easyprint && k.slicer == EASYPRINT {
+        k.slicer = if app.policy.locks("send_slicer") {
+            // The organization's slicer, the install of it when there is one, never another in its place.
+            let base = app.preferences.send_slicer.clone();
+            app.slicer_menu
+                .key_for(&base)
+                .or_else(|| entries.iter().find(|e| !e.user && e.slicer.base_id() == base).map(|e| e.key.clone()))
+                .unwrap_or(base)
+        } else if easyprint && k.slicer == EASYPRINT {
             EASYPRINT.into()
         } else {
             app.slicer_menu
@@ -488,21 +542,26 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
                 .or_else(|| easyprint.then(|| EASYPRINT.to_string()))
                 .unwrap_or_default()
         };
-        preselect_format(k, &entries, &app.preferences.send_formats);
+        preselect(app, k);
     }
 
-    form_row(ui, "Slicer", |ui| {
-        if let Some(path) = app.slicer_menu.picked.take() {
-            match add_custom(app, &path) {
-                Ok(()) => {
-                    k.slicer = path;
-                    preselect_format(k, &app.slicer_menu.entries(), &app.preferences.send_formats);
+    // The note goes under the whole row, as Format's and Quality's do: beside it, the panel has no
+    // room left for the combo.
+    let locked = app.policy.locks("send_slicer");
+    crate::policy::row_below(ui, locked, |ui| {
+        form_row(ui, "Slicer", |ui| {
+            if let Some(path) = app.slicer_menu.picked.take() {
+                match add_custom(app, &path) {
+                    Ok(()) => {
+                        k.slicer = path;
+                        preselect(app, k);
+                    }
+                    Err(e) => app.set_status(e, true),
                 }
-                Err(e) => app.set_status(e, true),
             }
-        }
-        let choosing = app.file_picker_busy();
-        ui.add_enabled_ui(!choosing, |ui| slicer_combo(app, ui, k));
+            let choosing = app.file_picker_busy();
+            ui.add_enabled_ui(!choosing, |ui| slicer_combo(app, ui, k));
+        })
     });
     if k.slicer != EASYPRINT {
         send_format_row(app, ui, k);
@@ -517,21 +576,21 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
 /// Keep the file in a folder of the user's (#18311): the choice, the folder, and whether each send
 /// replaces the file or adds a version.
 fn copy_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
-    form_row(ui, "", |ui| crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("ui.send_copy_keep"), &mut k.copy));
+    form_row(ui, "", |ui| crate::ui_kit::checkbox(ui, tr!("ui.send_copy_keep"), &mut k.copy));
     if !k.copy {
         return;
     }
     if let Some(folder) = app.slicer_menu.picked_folder.take() {
         k.copy_folder = folder;
     }
-    form_row(ui, solidcraft_ui_text::tr("ui.send_copy_folder"), |ui| {
+    form_row(ui, tr!("ui.send_copy_folder"), |ui| {
         let busy = app.file_picker_busy();
-        if crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.send_copy_choose"), crate::ui_kit::Button::Small).clicked() && !busy {
+        if crate::ui_kit::button(ui, tr!("ui.send_copy_choose"), crate::ui_kit::Button::Small).clicked() && !busy {
             app.pick_folder(&k.copy_folder, |app, path| app.slicer_menu.picked_folder = path);
         }
         ui.add(egui::Label::new(k.copy_folder.as_str()).truncate());
     });
-    form_row(ui, "", |ui| crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("ui.send_copy_replace"), &mut k.copy_overwrite));
+    form_row(ui, "", |ui| crate::ui_kit::checkbox(ui, tr!("ui.send_copy_replace"), &mut k.copy_overwrite));
 }
 
 fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
@@ -540,7 +599,7 @@ fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
     let current = entries.iter().find(|e| e.key == k.slicer);
     let pad = "\u{2003}\u{2003}";
     let easyprint = crate::easyprint_ui::available(app);
-    let easyprint_label = solidcraft_ui_text::tr("ui.easyprint_row");
+    let easyprint_label = tr!("ui.easyprint_row");
     let text = match current {
         Some(e) => format!("{pad}{}", e.slicer.name),
         None if easyprint && k.slicer == EASYPRINT => format!("{pad}{easyprint_label}"),
@@ -566,11 +625,12 @@ fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
             }
             paint_icon(ui, egui::Rect::from_min_size(rect.left_center() + vec2(3.0, -ICON / 2.0), vec2(ICON, ICON)), tex, &e.slicer.name);
             let text = fitted(ui, &e.slicer.name, rect.width() - (ICON + 9.0) - 6.0, Tokens::get().text);
-            let (elided, at) = (text.elided, rect.left_center() + vec2(ICON + 9.0, -text.size().y / 2.0));
+            let rise = egui::galley_cap_ink_rise(ui.painter(), &text);
+            let (elided, at) = (text.elided, rect.left_center() + vec2(ICON + 9.0, -text.size().y / 2.0 - rise));
             ui.painter().galley(at, text, Tokens::get().text);
             crate::scenario::publish_handle(&format!("dialog:Slicer:{}", e.slicer.name), rect.center());
             if e.user {
-                let hint = solidcraft_ui_text::format("ui.slicer_delete_tip", &[("program", e.slicer.command.first().map_or("", String::as_str))]);
+                let hint = tr!("ui.slicer_delete_tip", program = e.slicer.command.first().map_or("", String::as_str));
                 resp.clone().backing_on_hover_text(if elided { format!("{}\n{hint}", e.slicer.name) } else { hint });
                 if resp.hovered() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
                     delete = Some(e.key.clone());
@@ -590,7 +650,8 @@ fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
                 ui.painter().rect_filled(rect, 2.0, fill);
             }
             let text = fitted(ui, easyprint_label, rect.width() - (ICON + 9.0) - 6.0, Tokens::get().text);
-            ui.painter().galley(rect.left_center() + vec2(ICON + 9.0, -text.size().y / 2.0), text, Tokens::get().text);
+            let rise = egui::galley_cap_ink_rise(ui.painter(), &text);
+            ui.painter().galley(rect.left_center() + vec2(ICON + 9.0, -text.size().y / 2.0 - rise), text, Tokens::get().text);
             crate::scenario::publish_handle("dialog:Slicer:EasyPrint", rect.center());
             if resp.clicked() {
                 chosen = Some(EASYPRINT.to_string());
@@ -608,7 +669,8 @@ fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
         if resp.hovered() {
             ui.painter().rect_filled(rect, Tokens::get().radius_sm / 2, Tokens::get().hover);
         }
-        ui.painter().text(
+        crate::ui_kit::paint_anchored(
+            ui.painter(),
             rect.left_center() + vec2(ICON + 9.0, 0.0),
             egui::Align2::LEFT_CENTER,
             solidcraft_ui_text::tr_label("Custom…"),
@@ -616,7 +678,7 @@ fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
             Tokens::get().text,
         );
         crate::scenario::publish_handle("dialog:Slicer:Custom", rect.center());
-        if resp.backing_on_hover_text(solidcraft_ui_text::tr("ui.custom_program_tip")).clicked() {
+        if resp.backing_on_hover_text(tr!("ui.custom_program_tip")).clicked() {
             pick_custom = true;
             ui.close();
         }
@@ -635,14 +697,14 @@ fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
         && k.slicer != key
     {
         k.slicer = key;
-        preselect_format(k, &entries, &app.preferences.send_formats);
+        preselect(app, k);
     }
     if let Some(key) = delete {
         app.preferences.custom_slicers.retain(|p| *p != key);
         app.slicer_menu.set_custom(&app.preferences.custom_slicers);
         if k.slicer == key {
             k.slicer = app.slicer_menu.entries().first().map(|e| e.key.clone()).unwrap_or_default();
-            preselect_format(k, &app.slicer_menu.entries(), &app.preferences.send_formats);
+            preselect(app, k);
         }
     }
     if pick_custom {
@@ -654,7 +716,7 @@ fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
 /// Put a program the user picked at the top of the list (and keep it).
 fn add_custom(app: &mut SolveApp, path: &str) -> Result<(), String> {
     if slicers::custom(path).is_none() {
-        return Err(solidcraft_ui_text::format("ui.not_a_program", &[("path", path)]));
+        return Err(tr!("ui.not_a_program", path = path));
     }
     let list = &mut app.preferences.custom_slicers;
     list.retain(|p| p != path);
@@ -675,12 +737,12 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
     }
     let names = crate::selection::items(inputs, 0).body_names();
     if names.is_empty() {
-        return Err(solidcraft_ui_text::tr("ui.save_mesh_pick_bodies").into());
+        return Err(tr!("ui.save_mesh_pick_bodies").into());
     }
     p["bodies"] = json!(names);
     if k.open {
         if k.slicer.is_empty() {
-            return Err(solidcraft_ui_text::tr("ui.save_mesh_no_slicer_open").into());
+            return Err(tr!("ui.save_mesh_no_slicer_open").into());
         }
         if k.slicer == EASYPRINT {
             p["format"] = json!("3mf");
@@ -690,7 +752,7 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
         p["slicer"] = json!(k.slicer);
         if k.copy {
             if k.copy_folder.trim().is_empty() {
-                return Err(solidcraft_ui_text::tr("ui.send_copy_no_folder").into());
+                return Err(tr!("ui.send_copy_no_folder").into());
             }
             p["copy_to"] = json!(k.copy_folder);
             if k.copy_overwrite {
@@ -722,8 +784,14 @@ pub fn button(k: &SaveMesh) -> &'static str {
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
     let (_, params) = commands(k, inputs)?.into_iter().next().ok_or("nothing to save")?;
     if k.open {
-        app.preferences.send_slicer = k.slicer.clone();
-        if k.slicer != EASYPRINT && !k.send_format.is_empty() {
+        if !app.policy.locks("send_slicer") {
+            app.preferences.send_slicer = k.slicer.clone();
+        }
+        // A format the organization set is not the user's pick, so it is not remembered as one.
+        if k.slicer != EASYPRINT
+            && !k.send_format.is_empty()
+            && policy_send_format(format_policy(app), &k.slicer, &app.slicer_menu.entries()).is_none()
+        {
             app.preferences.send_formats.insert(k.slicer.clone(), k.send_format.clone());
         }
         if k.slicer == EASYPRINT {
@@ -748,8 +816,12 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
     let bodies = crate::selection::items(inputs, 0).body_names();
     let default_name = crate::export_name::default_for_bodies(app, &bodies);
     let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
-    app.preferences.save_mesh_format = format.into();
-    app.preferences.save_mesh_quality = QUALITIES.get(k.quality).map_or("standard", |q| q.1).into();
+    if !app.policy.locks("save_mesh_format") {
+        app.preferences.save_mesh_format = format.into();
+    }
+    if !app.policy.locks("save_mesh_quality") {
+        app.preferences.save_mesh_quality = QUALITIES.get(k.quality).map_or("standard", |q| q.1).into();
+    }
     // The file dialog answers later; the dialog closes meanwhile, as for every export.
     app.pick_save(&format!("{name}.{ext}"), &[ext], move |app, path| {
         if let Some(path) = path {
@@ -773,41 +845,37 @@ fn report(app: &mut SolveApp, result: &Value) {
     let path = crate::display_user_path(result.get("path").and_then(Value::as_str).unwrap_or_default());
     let skipped = result.get("skipped").and_then(Value::as_array).map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
     // Bodies left out of the file: said plainly, naming each one, in a warning that stays until it is dismissed.
-    let skipped_suffix = if skipped.is_empty() {
-        String::new()
-    } else {
-        format!("\n{}", solidcraft_ui_text::format("ui.export_skipped", &[("bodies", &skipped.join(", "))]))
+    let skipped_suffix = if skipped.is_empty() { String::new() } else { format!("\n{}", tr!("ui.export_skipped", bodies = &skipped.join(", "))) };
+    let say = |app: &mut SolveApp, line: String| {
+        if skipped.is_empty() { app.set_localized_status(line, false) } else { app.set_localized_status_sticky(line) }
     };
-    let say = |app: &mut SolveApp, line: String| if skipped.is_empty() { app.set_status(line, false) } else { app.set_status_sticky(line) };
     match result.get("slicer_error").and_then(Value::as_str) {
         Some(e) => app.set_status(e.to_string(), true),
         None => match result.get("slicer").and_then(Value::as_str) {
             // A file kept in the user's folder: say where, and skip the hint about the slicer's own folder.
             Some(s) if result.get("copy").and_then(Value::as_bool) == Some(true) => {
-                let line = solidcraft_ui_text::format("ui.sent_to_slicer_saved", &[("slicer", s), ("path", path)]);
-                app.set_status(line, false);
+                let line = tr!("ui.sent_to_slicer_saved", slicer = s, path = path);
+                app.set_localized_status(line, false);
             }
             Some(s) => {
                 let mut line = match (result.get("numbered").and_then(Value::as_bool), std::path::Path::new(path).file_name()) {
-                    (Some(true), Some(file)) => {
-                        solidcraft_ui_text::format("ui.sent_to_slicer_copy", &[("slicer", s), ("file", &file.to_string_lossy())])
-                    }
-                    _ => solidcraft_ui_text::format("ui.sent_to_slicer", &[("slicer", s)]),
+                    (Some(true), Some(file)) => tr!("ui.sent_to_slicer_copy", slicer = s, file = &file.to_string_lossy()),
+                    _ => tr!("ui.sent_to_slicer", slicer = s),
                 };
                 if !skipped_suffix.is_empty() {
                     line.push_str(&skipped_suffix);
                 }
                 // Said once: sending the same bodies again overwrites the file the slicer has open.
                 if result.get("numbered").is_some() && !std::mem::replace(&mut app.preferences.slicer_resend_hint_seen, true) {
-                    line = format!("{line}. {}", solidcraft_ui_text::tr("ui.slicer_resend_hint"));
+                    line = format!("{line}. {}", tr!("ui.slicer_resend_hint"));
                 }
                 if result.get("stl_fallback").and_then(Value::as_bool) == Some(true) {
-                    line = format!("{line}. {}", solidcraft_ui_text::tr("ui.slicer_stl_fallback"));
+                    line = format!("{line}. {}", tr!("ui.slicer_stl_fallback"));
                 }
                 say(app, line);
             }
             None => {
-                let saved = solidcraft_ui_text::format("ui.saved_to", &[("path", path)]);
+                let saved = tr!("ui.saved_to", path = path);
                 let line = if skipped_suffix.is_empty() { saved } else { format!("{saved}{skipped_suffix}") };
                 say(app, line);
             }
@@ -1255,6 +1323,19 @@ mod tests {
         assert_eq!(k.send_format, "3mf");
     }
 
+    /// An organization's MeshExportFormat is the format sent to each slicer that takes it, over the
+    /// one the slicer was last sent; a slicer that does not take it, and EasyPrint, keep their own.
+    #[test]
+    fn the_mesh_format_policy_sets_the_format_sent_to_a_slicer_that_takes_it() {
+        let entries = entries(&["orca", "chitubox"]);
+        assert_eq!(policy_send_format(Some("stl"), "orca", &entries), Some("stl"));
+        assert_eq!(policy_send_format(Some("3mf-tagged"), "orca", &entries), Some("3mf-tagged"));
+        assert_eq!(policy_send_format(Some("3mf"), "chitubox", &entries), None, "a resin slicer takes STL only");
+        assert_eq!(policy_send_format(Some("stl"), "chitubox", &entries), Some("stl"));
+        assert_eq!(policy_send_format(Some("stl"), EASYPRINT, &entries), None, "EasyPrint is sent 3MF");
+        assert_eq!(policy_send_format(None, "orca", &entries), None, "no policy, no override");
+    }
+
     /// #16089: each slicer is offered the formats it takes: STEP for the slicers that read it,
     /// STL alone for a resin slicer (which then has no Format row).
     #[test]
@@ -1359,6 +1440,57 @@ mod tests {
         h.app.run("document.metadata.set", json!({"values": {"part_number": "RV-102", "revision": "C"}})).unwrap();
         h.app.preferences.export_name = "{part_number}_rev{revision}".into();
         assert_eq!(offer(&mut h), ["RV-102_revC.step", "RV-102_revC.stl", "RV-102_revC.step"]);
+    }
+
+    /// The Send to Slicer file name preference names the file a slicer is sent. Left empty, the
+    /// default, no name is asked for and `file.send_to_slicer` names the file as before.
+    #[test]
+    fn the_slicer_file_name_preference_names_the_file_a_slicer_is_sent() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4,"body_name":"Base"})).unwrap();
+        h.app.session.doc_mut().name = "Bracket".into();
+        let name = |h: &crate::scenario::Harness| crate::export_name::sent(&h.app, Some("Base"));
+        assert_eq!(h.app.preferences.slicer_file_name, "", "empty by default");
+        assert_eq!(name(&h), None, "empty: the command names the file as before");
+        // The Export file name preference is for the save dialogs only.
+        h.app.preferences.export_name = "{design}".into();
+        assert_eq!(name(&h), None);
+
+        h.app.preferences.slicer_file_name = "{design}-{body}".into();
+        assert_eq!(name(&h).as_deref(), Some("Bracket-Base"));
+        h.app.run("document.metadata.set", json!({"values": {"part_number": "RV-102", "revision": "C"}})).unwrap();
+        h.app.preferences.slicer_file_name = "{part_number}_rev{revision}".into();
+        assert_eq!(name(&h).as_deref(), Some("RV-102_revC"));
+        h.app.preferences.slicer_file_name = "///".into();
+        assert_eq!(name(&h), None, "nothing usable is left: the old name");
+
+        // Every name the preference makes is one `file.send_to_slicer` takes as `name`.
+        let long_device = format!("CON.{}", "🔧".repeat(59));
+        for template in
+            [" .{design}. ", "{design}/{body}:?", "CON", "nul.v2", &long_device, "a\tb", &"{design}".repeat(100), &"🔧".repeat(70), "..{body}"]
+        {
+            h.app.preferences.slicer_file_name = template.into();
+            let made = name(&h).unwrap_or_else(|| panic!("{template:?} makes a name"));
+            assert_eq!(solidcraft_engine::slicer_files::check_name(&made), Ok(()), "{template:?} gave {made:?}");
+        }
+    }
+
+    /// Send, as the Send to Slicer window runs it, writes the file under the preference's name
+    /// and hands that file to the slicer.
+    #[cfg(unix)]
+    #[test]
+    fn send_writes_the_file_under_the_name_the_preference_makes() {
+        let (mut app, seen, params) = app_with_fake_slicer("name");
+        app.session.doc_mut().name = "Bracket".into();
+        app.preferences.slicer_file_name = "{design}-{body}".into();
+        send_to_slicer(&mut app, params);
+        assert_eq!(sent(&seen), 1);
+        let file = std::path::PathBuf::from(std::fs::read_to_string(&seen).unwrap().trim());
+        assert_eq!(file.file_name().unwrap(), "Bracket-Part.3mf");
+        assert!(std::fs::read(&file).unwrap().starts_with(b"PK"), "the file is written");
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(seen.parent().unwrap());
+        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     /// A picked body of a multi-body design keeps its own name; selecting every body uses
@@ -1518,5 +1650,39 @@ mod tests {
         h.app.status_sticky_at = Some(old);
         h.frames(3);
         assert!(h.app.status.as_ref().is_some_and(|s| s.0 == text), "a minute later the warning is still shown");
+    }
+
+    /// The status after a save or a send names the file. A file named like an English engine
+    /// sentence stays as it is in German, whether it was saved, sent with a copy kept, or sent
+    /// as a numbered copy, and with a left-out body that keeps the warning on screen.
+    #[cfg(unix)]
+    #[test]
+    fn german_save_mesh_report_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let file = "Stitch result `A` remains open (boundary edges: 2).stl";
+        let path = format!("/work/{file}");
+        let stitch = crate::i18n::tr_diagnostic("Stitch result `A` remains open (boundary edges: 2).");
+        let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+        for (result, expected) in [
+            (json!({"path": path}), tr!("ui.saved_to", path = &path)),
+            (json!({"path": path, "slicer": "Prusa", "copy": true}), tr!("ui.sent_to_slicer_saved", slicer = "Prusa", path = &path)),
+            (
+                json!({"path": path, "slicer": "Prusa", "numbered": true}),
+                format!("{}. {}", tr!("ui.sent_to_slicer_copy", slicer = "Prusa", file = file), tr!("ui.slicer_resend_hint")),
+            ),
+        ] {
+            app.preferences.slicer_resend_hint_seen = false;
+            report(&mut app, &result);
+            let status = said(&app);
+            assert_eq!(status, expected);
+            assert!(status.contains(file), "{status}");
+            assert!(!status.contains(&stitch), "{status}");
+        }
+        report(&mut app, &json!({"path": path, "skipped": ["Body 1"]}));
+        let status = said(&app);
+        assert!(status.contains(file) && !status.contains(&stitch), "{status}");
     }
 }
