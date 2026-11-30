@@ -775,9 +775,11 @@ fn rails_wholly_past(
     inputs: &Inputs,
 ) -> Result<[Option<Rollover>; 2]> {
     let none = [None, None];
-    // the section solves leave the solver's trace state as they set it: it is as before after
+    // the probe's solves and classifications set trace state and build edge uses' UV trims: it
+    // runs on a copy of the B-rep and leaves the solver as it was
+    let mut scratch = target.clone_standing_for_self()?;
     let saved = solver.base().clone();
-    let probed = probe(sides_wholly_off(k, target, solver, inputs));
+    let probed = probe(sides_wholly_off(k, &mut scratch, solver, inputs));
     *solver.base_mut() = saved;
     let Some(Some(sides)) = probed? else {
         return Ok(none);
