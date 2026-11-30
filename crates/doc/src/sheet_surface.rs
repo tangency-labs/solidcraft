@@ -579,7 +579,8 @@ enum Meets {
 /// outline's corner, flanges at a concave corner), and a flange in a notch of the outline with no
 /// relief builds, with a note. Joined pieces (a zone and its panels, a tab and the panel it rides
 /// with, panels a seam joins) may share an edge but no area; the bends of a split edge's
-/// stretches (`junctions`) stand side by side in the hole, joined at the junction. A bend's tabs
+/// stretches (`junctions`) stand side by side in the hole, joined at the junction, and the pieces
+/// of each may share an edge with the other's but no area either. A bend's tabs
 /// (what a cut leaves of its zone, lying flat with one of its panels) are compared with nothing:
 /// they lie in the zone's reach, beside the panels, which show any overlap there; and where a
 /// fold's zone crosses a slanted slit (a tab of a collar, #11903's Fold route), its tab at the
@@ -703,10 +704,17 @@ pub(crate) fn refuse_overlaps(
             }
             let reach = loop_box(&ra.outer);
             for (kb, (xb, rb)) in pieces.iter().enumerate() {
-                if matches!(xb, Piece::Tab(..)) || ride.contains_key(&kb) || beside.contains(&kb) || boxes_clear(&reach, &[loop_box(&rb.outer)]) {
+                if matches!(xb, Piece::Tab(..)) || ride.contains_key(&kb) || boxes_clear(&reach, &[loop_box(&rb.outer)]) {
                     continue;
                 }
-                let Some(meets) = meeting(ra, rb, bend, joined(*xa, *xb), work)? else { continue };
+                // A piece of a bend beside this one at a junction: joined to it there.
+                let near = beside.contains(&kb);
+                let Some(meets) = meeting(ra, rb, bend, near || joined(*xa, *xb), work)? else { continue };
+                if near {
+                    return Err(DocError::Invalid(
+                        "flanges on two stretches of a hole's split edge run into each other when laid flat: their flats must lie side by side in the hole, so shorten or narrow the one that reaches across".into(),
+                    ));
+                }
                 return Err(DocError::Invalid(match laid.iter().find(|(w, _, _, r)| w != z && r.contains_key(&kb) && !r.contains_key(&ka)) {
                     // Another flange laid out in the hole, whose pieces hold `kb` and not `ka`.
                     Some((w, ..)) if dev.zones.get(*w).is_some_and(|other| zones_cross(other, bend)) => {

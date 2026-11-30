@@ -3231,6 +3231,33 @@ fn a_tongue_set_back_from_its_holes_corners_or_extended_past_its_bends_ends() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// Flanges on two stretches of a hole's split edge lie side by side in the hole when laid flat,
+/// sharing the junction's line, and must not overlap there: the 40 mm bottom edge split in two,
+/// 20 and 30 high, a flange 10 high on the shorter tongue's tip builds; extended 1.5 at each end,
+/// its flat would reach 1.5 past the junction onto the taller tongue's, and it is refused.
+#[test]
+fn flanges_on_two_stretches_of_a_holes_split_edge_must_not_overlap_when_laid_flat() {
+    let mut s = Session::default();
+    plate_with_a_cut(&mut s, [[80.0, 30.0], [120.0, 90.0]]);
+    let segments = json!([{"from": 0, "to": 0.5, "height": "20 mm"}, {"from": 0.5, "to": 1, "height": "30 mm"}]);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [{"point": [100, 30, 2], "segments": segments}], "height": "20 mm", "angle": "90 deg"}),
+    );
+    assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{:?}", s.model.results);
+    // The shorter tongue's tip (its top, y 28 … 30 at z 20): on whichever stretch it stands.
+    let x = if contains(&s, [90.0, 29.0, 25.0]) { 110.0 } else { 90.0 };
+    let tip = |extension: &str| json!({"edges": [[x, 30, 20]], "height": 10, "angle": 90, "start_extension": extension, "end_extension": extension});
+    let mut fits = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut fits, "sheet.flange", tip("0 mm"));
+    assert!(no_errors_or_warnings(&fits) && one_valid_shell(&fits), "{:?}", fits.model.results);
+    let before = s.doc.to_json();
+    let error = s.execute("sheet.flange", &tip("1.5 mm")).unwrap_err().to_string();
+    assert!(error.contains("flanges on two stretches of a hole's split edge run into each other when laid flat"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// A tongue follows its hole through the history: the hole moved 30 to the left by a parameter,
 /// the tongue moves with it (its bend from x 52 … 88, the relief width inside the hole's corners),
 /// and the sheet unfolds, refolds and reopens alike. In a hole with rounded corners (r 5) it takes
