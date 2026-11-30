@@ -95,8 +95,11 @@ pub fn font_data(name: Option<&str>) -> Result<FontData> {
     }
     if is_path(name) {
         let path = expand(name);
-        // Before the cache too: a file read once for the user is not the agent's to read.
-        if let Some(check) = FILE_CHECK.get() {
+        // Before the cache too: a file read once for the user is not the agent's to read. An
+        // installed font is the exception: the agent may read it by its family name already.
+        if let Some(check) = FILE_CHECK.get()
+            && !installed_in(&path, &font_dirs())
+        {
             check(&path).map_err(|e| SketchError::Invalid(format!("font file `{name}`: {e}")))?;
         }
         let bytes = read_font(&path).map_err(|e| SketchError::Invalid(format!("font file `{name}`: {e}")))?;
@@ -597,6 +600,21 @@ fn fontconfig_files() -> &'static [PathBuf] {
     })
 }
 
+/// Whether the font file at `path` is one a family search in `dirs` reads ([`font_files`]): in
+/// a font folder, no deeper than the search looks, or a file the system registers. Links and `..`
+/// are resolved first, so a path that only passes through a font folder is not one. A text that
+/// names an installed font by its file is set in it for an agent too, as it is when it names the
+/// font by its family.
+fn installed_in(path: &Path, dirs: &[PathBuf]) -> bool {
+    if !has_font_extension(&path.to_string_lossy()) {
+        return false;
+    }
+    let Ok(file) = std::fs::canonicalize(path) else { return false };
+    let Some(name) = file.file_name() else { return false };
+    // Compare names first, so most of the installed files are never resolved.
+    font_files(dirs).iter().any(|f| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)) && std::fs::canonicalize(f).is_ok_and(|f| f == file))
+}
+
 /// Interpret Windows registry text without relying on the host platform's path syntax, so the
 /// mapping is testable on every platform. Relative values are file names in Windows' Fonts
 /// folder; rooted drive paths and UNC files keep their location. Never traverse a relative path.
@@ -803,6 +821,31 @@ mod tests {
     fn candidate_files_keep_their_rows_and_their_order() {
         const ROWS: fallback::Candidates = &[("A", &["a1", "a2"]), ("B", &["b1"]), ("A", &["a3"])];
         assert_eq!(fallback::candidate_files(ROWS).collect::<Vec<_>>(), ["a1", "a2", "b1", "a3"]);
+    }
+
+    /// A font file inside a font folder, or one the folders list, is installed; the same file
+    /// elsewhere, a path that leaves the folder through `..`, a file too deep for a family search,
+    /// another extension or a missing file is not.
+    #[test]
+    fn a_font_file_in_a_font_folder_is_installed() {
+        let root = std::env::temp_dir().join(format!("solidcraft-font-installed-{}", std::process::id()));
+        let (fonts, other) = (root.join("fonts"), root.join("other"));
+        let deep = (0..=MAX_DIR_DEPTH).fold(fonts.clone(), |d, i| d.join(format!("d{i}")));
+        for dir in [fonts.join("sub"), other.clone(), deep.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for file in [fonts.join("a.ttf"), fonts.join("sub").join("b.otf"), fonts.join("c.txt"), other.join("a.ttf"), deep.join("e.ttf")] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let listed = other.join("listed.ttf");
+        std::fs::write(&listed, b"").unwrap();
+        let dirs = [fonts.clone(), listed.clone()];
+        let yes = [fonts.join("a.ttf"), fonts.join("sub").join("b.otf"), listed.clone(), other.join("..").join("fonts").join("a.ttf")];
+        let no = [other.join("a.ttf"), fonts.join("..").join("other").join("a.ttf"), fonts.join("c.txt"), fonts.join("none.ttf"), deep.join("e.ttf")];
+        let found: Vec<bool> = yes.iter().chain(&no).map(|p| installed_in(p, &dirs)).collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found[..yes.len()], [true; 4], "{yes:?}");
+        assert_eq!(found[yes.len()..], [false; 5], "{no:?}");
     }
 
     #[test]
