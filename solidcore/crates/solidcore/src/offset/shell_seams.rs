@@ -30,12 +30,23 @@
 //! axis, whose seam edges' loops are made of seams, closed edges and rims a feature breaks
 //! (a band between two rims, as an extruded circle makes, with a notch cut into a rim: no
 //! hole already crosses the seam), with one inner loop or more, or a feature on a rim, whose
-//! angles are enclosed, that leave a gap. A feature on a rim is its vertices and its edges
-//! that do not reach the seam's ends: the rim's pieces from the seam to the feature only run
-//! along the rim. Where the notch's rim grows in the offset (a Ø20 cylinder with a Ø2.4 notch
-//! on its top rim, shelled 1 in: the notch's corner moves from 6.9° to 11.9° round from its
-//! middle), a seam between the two angles has its end move off the rim onto the notch's
-//! floor, and the rim's piece between the seam and the notch closes to nothing (#18285).
+//! angles are enclosed, that leave a gap. The rim's pieces are the loop's edges on one
+//! parallel of the surface (a circle about its axis); a feature on a rim is every other edge
+//! of the loop and its vertices, a seam's end on the feature included. Where the notch's rim
+//! grows in the offset (a Ø20 cylinder with a Ø2.4 notch on its top rim, shelled 1 in: the
+//! notch's corner moves from 6.9° to 11.9° round from its middle), a seam between the two
+//! angles has its end move off the rim onto the notch's floor, and the rim's piece between
+//! the seam and the notch closes to nothing (#18285). A seam whose end lies on the feature
+//! fails too. On a frustum r 25 to r 10 × 50 with the same notch, whose floor lies inside the
+//! frustum, the notch wall's seam within 40° of its outward line ends on the dip the frustum's
+//! side cuts into the wall, and that end is a vertex of the dip; offset 1 in, it lies 0.19 to
+//! 1.6 above the offset floor. The merge of the offset faces then leaves the inner side's
+//! face running on past the top it is cut at, and the floor, whose one edge it already holds,
+//! goes unclassified and is left out (the offset is no solid), or where it is kept, the
+//! side's trims do not close (`FaceTrimsUnavailable`). The frustum's own seam on its dip
+//! fails as well (`LoopGapUncertified`). A feature edge whose angles span half a turn or
+//! more (the frustum's side cuts the notch's wall round 187° of the wall, so the wall's seam
+//! was not turned at all) is enclosed piece by piece.
 //! Every other face is not one the module turns, and [`Leave`] says why: that is not a
 //! failure, and the face is passed by.
 //!
@@ -64,6 +75,7 @@
 
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, PI};
@@ -520,9 +532,11 @@ fn placement_with(
             continue;
         }
         // the seam's loop: seams, closed rims, and rims a feature breaks (a notch cut into
-        // the rim). The rim's pieces from the seam's ends to the feature only run along the
-        // rim; the feature's vertices, and its edges that do not reach a seam's end, are
-        // windows the seam keeps clear of, as an inner loop is.
+        // the rim). The rim's pieces lie on one parallel (a circle about the axis) and only
+        // run along the rim; every other edge is the feature's, and it and its vertices are
+        // windows the seam keeps clear of, as an inner loop is, a seam's end on the feature
+        // included (module docs: a seam's end on a notch's dip, its offset just above the
+        // notch's offset floor, breaks the merge of the offset faces).
         let mut ends: Vec<VertexId> = Vec::new();
         for &e in &seams {
             let (s, z) = edge::start_end_vertices(b, e)?;
@@ -545,11 +559,14 @@ fn placement_with(
             if clearance == Clearance::Holes {
                 return leave(Leave::NotABand);
             }
+            match on_a_parallel(k, b, &position, e)? {
+                Some(true) => continue,
+                Some(false) => {}
+                None => return leave(Leave::LoopNotEnclosed),
+            }
             rim = true;
-            let mut reaches_seam = false;
             for v in [s, z] {
                 if ends.contains(&v) {
-                    reaches_seam = true;
                     continue;
                 }
                 let Some(a) = angle_about(&position, b.vertex(v)?.point) else {
@@ -557,11 +574,9 @@ fn placement_with(
                 };
                 windows.push((a, 0.0));
             }
-            if !reaches_seam {
-                match covered(k, b, &position, &[e])? {
-                    Ok(w) => windows.push(w),
-                    Err(why) => return leave(why),
-                }
+            match covered_in_pieces(k, b, &position, e)? {
+                Ok(w) => windows.extend(w),
+                Err(why) => return leave(why),
             }
         }
         seam = seam.or_else(|| seams.first().copied());
@@ -638,6 +653,100 @@ fn covered(
         return Ok(Err(Leave::LoopSpansHalfTurn));
     }
     Ok(Ok(w))
+}
+
+/// Whether edge `e` of a face on the cone or cylinder placed by `position` lies on one of
+/// its parallels (a circle about the axis): its trimmed B-spline's control points all at one
+/// height along the axis, within the edge's tolerance (the curve lies in their convex hull,
+/// so in that plane, and the plane meets the surface in the parallel). `None` where the
+/// edge has no trimmed B-spline.
+///
+/// # Errors
+///
+/// Those of the edge's tolerance and trimmed B-spline.
+fn on_a_parallel(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    e: EdgeId,
+) -> Result<Option<bool>> {
+    let Some(points) = control_points(k, b, e)? else {
+        return Ok(None);
+    };
+    let within = edge::tolerance(b, e)?.max(k.tolerances.zone_tol_3d);
+    let height = |p: Point3| (p - position.origin()).dot(position.z_axis());
+    let Some(&first) = points.first() else {
+        return Ok(None);
+    };
+    let h0 = height(first);
+    Ok(Some(
+        points.iter().all(|&p| (height(p) - h0).abs() <= within),
+    ))
+}
+
+/// The deepest halving [`covered_in_pieces`] makes of an edge: 2^6 pieces.
+const PIECES_DEPTH: u32 = 6;
+
+/// Arcs (start, width) round `position`'s axis that together hold edge `e`'s angles, or
+/// why they are not enclosed: [`covered`] for an edge whose control points span less than
+/// half a turn; otherwise the edge's trimmed B-spline halved, each piece enclosed by the
+/// control points of the piece alone (`Curve::piece_hull_points`, each widened by its
+/// points' error bound) and halved again while it spans half a turn or more, at most
+/// [`PIECES_DEPTH`] times (a notch's wall on a frustum's rim, cut by the frustum's side
+/// round 187° of the wall: #18285).
+///
+/// # Errors
+///
+/// Those of the edge's queries and trimmed B-spline.
+fn covered_in_pieces(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    e: EdgeId,
+) -> Result<std::result::Result<Vec<(f64, f64)>, Leave>> {
+    match covered(k, b, position, &[e])? {
+        Ok(w) => return Ok(Ok(vec![w])),
+        Err(Leave::LoopSpansHalfTurn) => {}
+        Err(why) => return Ok(Err(why)),
+    }
+    let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
+        return Ok(Err(Leave::LoopNotEnclosed));
+    };
+    let mut out = Vec::new();
+    let mut pieces = vec![(curve.natural_interval(), 0)];
+    while let Some((interval, depth)) = pieces.pop() {
+        let Some(points) = curve.piece_hull_points(&interval) else {
+            return Ok(Err(Leave::LoopNotEnclosed));
+        };
+        let mut angles = Vec::with_capacity(2 * points.len());
+        for (p, error) in points {
+            let d = p - position.origin();
+            let r = det::hypot(d.dot(position.x_axis()), d.dot(position.y_axis()));
+            // a point within `error` of each coordinate is within `slack` = 2·error of `p`
+            // (√3 < 2), and, `r` at least four times `slack`, its angle within 2·slack / r
+            // of `p`'s (asin x < 2x for x <= 1/4)
+            let slack = 2.0 * error;
+            let Some(a) = angle_about(position, p).filter(|_| r > 4.0 * slack) else {
+                return Ok(Err(Leave::LoopNotEnclosed));
+            };
+            let da = 2.0 * slack / r;
+            angles.extend([(a - da).rem_euclid(TURN), (a + da).rem_euclid(TURN)]);
+        }
+        let Some(w) = covering_arc(&mut angles) else {
+            return Ok(Err(Leave::LoopNotEnclosed));
+        };
+        if w.1 < PI {
+            out.push(w);
+        } else if depth < PIECES_DEPTH {
+            let (lo, hi) = (interval.min(), interval.max());
+            let mid = 0.5 * (lo + hi);
+            pieces.push((Extent1d::from_min_max(lo, mid), depth + 1));
+            pieces.push((Extent1d::from_min_max(mid, hi), depth + 1));
+        } else {
+            return Ok(Err(Leave::LoopSpansHalfTurn));
+        }
+    }
+    Ok(Ok(out))
 }
 
 /// The Euclidean control points of edge `e`'s curve trimmed to the edge, `None` where it has

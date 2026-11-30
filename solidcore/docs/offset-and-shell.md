@@ -499,9 +499,13 @@ the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): t
 each face's loops, so a hole whose offset grows past a seam its rim did not reach would cross an
 edge nothing splits. The faces the shell keeps get their seams back afterwards. Where that shell
 is refused, the shell is made again with more seams turned (#18285). A notch cut into such a
-band's rim then counts as a hole: the seam is turned clear of the notch's vertices and of its
-edges that do not reach the seam, so that the seam's end stays on the rim and does not move onto
-the notch's offset floor. Before those turns, two faces on one cone that its seam splits apart (a
+band's rim then counts as a hole: the rim's pieces are the loop's edges on one parallel (a circle
+about the axis), and the seam is turned clear of every other edge of the loop and its vertices
+(the notch), so that the seam's end stays on the rim. It does not move onto the notch's offset
+floor, and it is not a vertex of the notch's edge, whose offset, on a frustum whose notch floor
+lies inside it, ends just above the offset floor and breaks the merge of the offset faces. A
+notch edge whose angles span half a turn or more about the face's axis (a frustum's side cutting
+a notch's wall round 187° of it) is enclosed piece by piece. Before those turns, two faces on one cone that its seam splits apart (a
 notch's wall crossing its own seam) are joined into one face on the surface turned clear of both:
 one of them can be a sliver whose offset is empty. A joined face the shell keeps is split at its
 seam again. The second shell is the same solid as the first would be, and the first refusal stands
