@@ -1187,7 +1187,8 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     // v5's files are still held while v6 launches; they come once v6 has started.
     let t = launch(&mut cdp, "v6")?;
     server.release();
-    wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["complete"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
+    // Usable: no page of v5 starts its app, so a real build's compute worker isn't kept yet.
+    wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["usable"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "the worker keeps build v6", keeps(5))?;
     step("overlapping downloads: v6 starts; v5's worker still finishes its own; v6 takes over", t);
