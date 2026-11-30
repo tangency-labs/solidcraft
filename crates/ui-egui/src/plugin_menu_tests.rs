@@ -2363,7 +2363,7 @@ fn the_menu_lists_install_then_entries_with_a_submenu_for_several() {
     let sub = &menu_node.children;
     assert_eq!(label, "tools plugin");
     let labels: Vec<&str> = sub.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(labels, ["measure…", "tidy…"]);
+    assert_eq!(labels, ["measure…", "x…"], "a ribbon slot name titles its menu row too");
 }
 
 #[test]
