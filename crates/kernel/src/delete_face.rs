@@ -2887,17 +2887,20 @@ mod tests {
     /// A 160 x 100 x 10 plate whose back right corner is a round of radius 32.5 about (130, 67.5),
     /// tangent to the back at (130, 100) and meeting the right side at (160, 80) at a sharp
     /// edge. With `bevel`, a sketched chamfer cuts that edge instead: the right side stops at
-    /// (160, 70) and a line runs from there to the round at 40 degrees.
-    fn arc_corner_plate(bevel: bool) -> crate::Body {
+    /// (160, `bevel`) and a line runs from there to the round at 40 degrees.
+    fn arc_corner_plate(bevel: Option<f64>) -> crate::Body {
         use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
         use solidcraft_geom::PlaneGeom;
         let (center, radius) = (Vec2::new(130.0, 67.5), 32.5);
         let at = |t: f64| Vec2::new(center.x + radius * t.cos(), center.y + radius * t.sin());
         let meet = 12.5f64.atan2(30.0);
-        let (side_top, from) = if bevel { (70.0, 40f64.to_radians()) } else { (80.0, meet) };
+        let (side_top, from) = match bevel {
+            Some(y) => (y, 40f64.to_radians()),
+            None => (80.0, meet),
+        };
         let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
         let mut segs = vec![line(Vec2::new(0.0, 0.0), Vec2::new(160.0, 0.0)), line(Vec2::new(160.0, 0.0), Vec2::new(160.0, side_top))];
-        if bevel {
+        if bevel.is_some() {
             segs.push(line(Vec2::new(160.0, side_top), at(from)));
         }
         let quarter = std::f64::consts::FRAC_PI_2;
@@ -2911,22 +2914,26 @@ mod tests {
 
     #[test]
     fn deleting_a_sketched_chamfer_beside_a_round_corner_gives_the_sharp_corner() {
-        let plain = arc_corner_plate(false);
-        let bevelled = arc_corner_plate(true);
-        let bevel = faces_where(&bevelled, |p| p.x > 154.0 && p.y > 69.0 && p.y < 89.0);
-        assert_eq!(bevel.len(), 1, "{bevel:?}");
-        // The right side runs up to the round and the round back down to it: the gap's corner
-        // moves along the cylinder, from the chamfer's end to (160, 80).
-        let back = delete_faces(&bevelled, &bevel).unwrap();
-        let (v, w) = (back.volume_at(1e-3).unwrap(), plain.volume_at(1e-3).unwrap());
-        assert!((v - w).abs() < 1e-6 * w, "{v} vs {w}");
-        assert_eq!(back.face_count(), plain.face_count());
-        sound(&back);
+        let plain = arc_corner_plate(None);
+        // At 65 the side's end lies nearer (160, 55), where the side's line meets the round's
+        // circle on the far side, off the round, than (160, 80), where the corner closes.
+        for side_top in [70.0, 65.0] {
+            let bevelled = arc_corner_plate(Some(side_top));
+            let bevel = faces_where(&bevelled, |p| p.x > 154.0 && p.y > side_top - 1.0 && p.y < 89.0);
+            assert_eq!(bevel.len(), 1, "{side_top}: {bevel:?}");
+            // The right side runs up to the round and the round back down to it: the gap's
+            // corner moves along the cylinder, from the chamfer's end to (160, 80).
+            let back = delete_faces(&bevelled, &bevel).unwrap_or_else(|e| panic!("{side_top}: {e}"));
+            let (v, w) = (back.volume_at(1e-3).unwrap(), plain.volume_at(1e-3).unwrap());
+            assert!((v - w).abs() < 1e-6 * w, "{side_top}: {v} vs {w}");
+            assert_eq!(back.face_count(), plain.face_count(), "{side_top}");
+            sound(&back);
+        }
     }
 
     #[test]
     fn deleting_a_chamfer_on_the_edge_where_a_round_corner_meets_a_side_gives_the_sharp_edge() {
-        let plain = arc_corner_plate(false);
+        let plain = arc_corner_plate(None);
         let chamfered = chamfer(&plain, &[Vec3::new(160.0, 80.0, 5.0)], 2.0).unwrap();
         assert_eq!(chamfered.face_count(), plain.face_count() + 1);
         let bevel = faces_where(&chamfered, |p| p.x > 155.0 && p.y > 75.0);
