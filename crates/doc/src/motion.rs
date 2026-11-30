@@ -252,6 +252,58 @@ pub fn study_curve_errors(params: &crate::joints::Params, doc: &crate::Document,
     errors
 }
 
+/// Validates every segment curve formula of `study` against the configuration and parameter state
+/// active at that segment's midpoint rather than only against the baseline document.
+pub fn study_curve_errors_keyed(doc: &crate::Document, study: &MotionStudy) -> Vec<String> {
+    if !study.has_model_keys() {
+        let params = crate::joints::Params::new(doc);
+        return study_curve_errors(&params, doc, study);
+    }
+    let mut errors = Vec::new();
+    let mut cache: std::collections::BTreeMap<(Option<String>, Vec<(String, String)>), std::result::Result<crate::Document, String>> =
+        std::collections::BTreeMap::new();
+    let mut reported_states = std::collections::BTreeSet::new();
+    for key in &study.keys {
+        if !key.has_curves() {
+            continue;
+        }
+        for (i, w) in key.points.windows(2).enumerate() {
+            let Some(expr) = key.curve(i) else { continue };
+            let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+            let mid = 0.5 * (a.0 + b.0);
+            let state_key = (study.active_config_at(mid).map(str::to_string), study.active_params_at(mid));
+            let state = cache.entry(state_key.clone()).or_insert_with(|| {
+                let mut trial = doc.clone();
+                if let Some(cfg) = &state_key.0 {
+                    trial.apply_configuration(crate::config::RowKey::Name(cfg)).map_err(|e| e.to_string())?;
+                }
+                if !state_key.1.is_empty() {
+                    trial.change_params_atomic(&state_key.1).map_err(|e| e.to_string())?;
+                }
+                Ok(trial)
+            });
+            let trial = match state {
+                Ok(trial) => trial,
+                Err(err) => {
+                    if reported_states.insert(state_key) {
+                        errors.push(format!("motion study {}: step {mid}: {err}", study.name));
+                    }
+                    continue;
+                }
+            };
+            let Some(joint) = trial.assembly.joints.iter().find(|j| j.id == key.joint).filter(|j| key.index < j.kind.dofs().len()) else {
+                continue;
+            };
+            let kind = if joint.kind.is_angle(key.index) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+            let params = crate::joints::Params::new(trial);
+            if let Err(err) = eval_curve(&params, &study.name, &joint.name, kind, mid, 0.5, expr) {
+                errors.push(err.to_string());
+            }
+        }
+    }
+    errors
+}
+
 fn eval_point(params: &crate::joints::Params, study_name: &str, joint_name: &str, kind: crate::expr::Kind, step: f64, e: &str) -> crate::Result<f64> {
     let v = params
         .eval(e, kind)

@@ -1019,20 +1019,6 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let (easings, curves) = parse_study_segments(k, raw_points.len().saturating_sub(1)).map_err(|e| bad(cmd, e))?;
             raw_points.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let eval_kind = if kind.is_angle(index) { solidcraft_doc::expr::Kind::Angle } else { solidcraft_doc::expr::Kind::Length };
-            let params = curves.iter().any(Option::is_some).then(|| joints::Params::new(&s.doc));
-            if let Some(params) = params.as_ref() {
-                for (seg, expr) in curves.iter().enumerate() {
-                    let Some(expr) = expr.as_deref() else { continue };
-                    let (a, b) = (raw_points[seg].0, raw_points[seg + 1].0);
-                    let mid = 0.5 * (a + b);
-                    let vars = [("step", solidcraft_doc::expr::Value::num(mid)), ("t", solidcraft_doc::expr::Value::num(0.5))];
-                    let v = params.eval_with_vars(expr, eval_kind, &vars).map_err(|e| bad(cmd, format!("segment {seg} curve `{expr}`: {e}")))?;
-                    if !v.is_finite() || v.abs() >= 1e9 {
-                        return Err(bad(cmd, format!("segment {seg} curve `{expr}` gives {v}")));
-                    }
-                }
-            }
             let mut points = Vec::with_capacity(raw_points.len());
             let mut exprs = Vec::with_capacity(raw_points.len());
             for (st, val, expr) in raw_points {
@@ -1080,12 +1066,19 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
+    let eff_configs = configs.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.configs.as_slice())).to_vec();
+    let eff_params = param_keys.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.params.as_slice())).to_vec();
+    let eff_keys = if p.get("keys").is_some() { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
+    let preview_study = MotionStudy {
+        id: 0,
+        name: str_(p, "name").map(str::to_string).or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
+        steps: total_steps,
+        keys: eff_keys,
+        configs: eff_configs,
+        params: eff_params,
+    };
     if configs.is_some() || param_keys.is_some() {
-        let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
-        let eff_configs = configs.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.configs.as_slice())).to_vec();
-        let eff_params = param_keys.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.params.as_slice())).to_vec();
-        let eff_keys = if p.get("keys").is_some() { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
-        let preview_study = MotionStudy { id: 0, name: "study".into(), steps: total_steps, keys: eff_keys, configs: eff_configs, params: eff_params };
         let check_steps: BTreeSet<u32> = preview_study.configs.iter().map(|c| c.step).chain(preview_study.params.iter().map(|p| p.step)).collect();
         for st in check_steps {
             let mut trial = s.doc.as_ref().clone();
@@ -1097,6 +1090,9 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 trial.change_params_atomic(&active).map_err(|e| bad(cmd, e.to_string()))?;
             }
         }
+    }
+    if let Some(err) = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, &preview_study).into_iter().next() {
+        return Err(bad(cmd, err));
     }
     let doc = s.doc_mut();
     let id = match existing {
@@ -1173,17 +1169,21 @@ fn study_limit_warnings(s: &Session, keys: &[StudyKey]) -> Vec<String> {
 }
 
 /// Resolves any parametric expressions in `m` against `s`'s current parameters and validates
-/// any segment curve formulas.
+/// any segment curve formulas when `m` has no model keyframes (model-keyed studies validate each
+/// curve segment in its keyed state on save and at runtime).
 pub(crate) fn resolve_study(s: &Session, m: &MotionStudy, cmd: &str) -> Result<MotionStudy> {
     let has_exprs = m.keys.iter().any(StudyKey::has_exprs);
     let has_curves = m.keys.iter().any(StudyKey::has_curves);
-    if !has_exprs && !has_curves {
+    if !has_exprs && (!has_curves || m.has_model_keys()) {
         return Ok(m.clone());
     }
     let params = joints::Params::new(&s.doc);
     let resolved =
         if has_exprs { solidcraft_doc::motion::expressed_study(&params, &s.doc, m).map_err(|e| bad(cmd, e.to_string()))? } else { m.clone() };
-    if has_curves && let Some(err) = solidcraft_doc::motion::study_curve_errors(&params, &s.doc, &resolved).into_iter().next() {
+    if has_curves
+        && !m.has_model_keys()
+        && let Some(err) = solidcraft_doc::motion::study_curve_errors(&params, &s.doc, &resolved).into_iter().next()
+    {
         return Err(bad(cmd, err));
     }
     Ok(resolved)
@@ -1291,7 +1291,8 @@ fn drive_report(cmd: &str, out: Value) -> Result<DriveReport> {
     serde_json::from_value(out).map_err(|e| bad(cmd, e.to_string()))
 }
 
-fn apply_study_model_step(t: &mut Session, study: &MotionStudy, step: f64, cmd: &str) -> Result<()> {
+pub(crate) fn apply_study_model_step(t: &mut Session, study: &MotionStudy, step: f64, cmd: &str) -> Result<()> {
+    let failing_before: BTreeMap<u64, String> = t.model.results.iter().filter_map(|r| Some((r.id, r.error.clone()?))).collect();
     if let Some(cfg) = study.active_config_at(step) {
         crate::cmd::config::put_row(t, solidcraft_doc::config::RowKey::Name(cfg), cmd)?;
     }
@@ -1301,23 +1302,40 @@ fn apply_study_model_step(t: &mut Session, study: &MotionStudy, step: f64, cmd: 
         t.doc_mut().change_params_atomic(&active_params).map_err(|e| bad(cmd, e.to_string()))?;
         t.settle_value_edit_with_joints(&solved_before)?;
     }
+    let new_errors: Vec<String> = t
+        .model
+        .results
+        .iter()
+        .filter_map(|r| r.error.as_ref().filter(|err| failing_before.get(&r.id) != Some(*err)).map(|err| format!("{}: {err}", r.name)))
+        .collect();
+    if !new_errors.is_empty() {
+        return Err(bad(cmd, format!("motion study `{}` failed to rebuild: {}", study.name, new_errors.join("; "))));
+    }
     Ok(())
 }
 
 /// Applies step-keyed configuration switches and parameter overrides incrementally on a scratch session,
 /// avoiding unnecessary model rebuilds between keyframes.
-struct StudyModelApplier {
+pub(crate) struct StudyModelApplier {
     base_doc: std::sync::Arc<solidcraft_doc::Document>,
     base_model: solidcraft_doc::Model,
     last: (Option<String>, Vec<(String, String)>),
+    sample_seen: bool,
 }
 
 impl StudyModelApplier {
-    fn new(s: &Session) -> Self {
-        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()) }
+    pub(crate) fn new(s: &Session) -> Self {
+        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false }
     }
 
-    fn apply(&mut self, t: &mut Session, study: &MotionStudy, step: f64, cmd: &str) -> Result<bool> {
+    pub(crate) fn reset(&mut self) {
+        self.last = (None, Vec::new());
+        self.sample_seen = false;
+    }
+
+    pub(crate) fn apply(&mut self, t: &mut Session, study: &MotionStudy, step: f64, cmd: &str) -> Result<bool> {
+        let had_prior = self.sample_seen;
+        self.sample_seen = true;
         if !study.has_model_keys() {
             return Ok(false);
         }
@@ -1325,10 +1343,34 @@ impl StudyModelApplier {
         if desired == self.last {
             return Ok(false);
         }
+        let prev_joints: Vec<(u64, Vec<f64>)> = if had_prior {
+            t.doc.assembly.joints.iter().filter(|j| j.kind != JointKind::Rigid).map(|j| (j.id, j.values.clone())).collect()
+        } else {
+            Vec::new()
+        };
         t.doc = self.base_doc.clone();
         t.model = self.base_model.clone();
         t.clear_pending_moves();
         apply_study_model_step(t, study, step, cmd)?;
+        if !prev_joints.is_empty() {
+            let restore_want: Vec<(u64, Vec<f64>)> = prev_joints
+                .into_iter()
+                .filter(|(id, vals)| !vals.is_empty() && t.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind != JointKind::Rigid))
+                .collect();
+            if !restore_want.is_empty() {
+                let restore_given: BTreeSet<(u64, usize)> =
+                    restore_want.iter().flat_map(|(id, vals)| (0..vals.len()).map(move |idx| (*id, idx))).collect();
+                let contact_before = t.doc.assembly.contact_enabled;
+                if contact_before {
+                    t.doc_mut().assembly.contact_enabled = false;
+                }
+                let res = drive_with_contact(t, &restore_want, &restore_given);
+                if contact_before {
+                    t.doc_mut().assembly.contact_enabled = true;
+                }
+                res?;
+            }
+        }
         self.last = desired;
         Ok(true)
     }
@@ -1340,6 +1382,20 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let raw = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
     let step = p.get("step").and_then(Value::as_f64).filter(|x| x.is_finite()).ok_or_else(|| bad(cmd, "`step` must be a number"))?;
     let clamped = step.clamp(0.0, f64::from(raw.steps));
+    let before = positions(s);
+    let model_keyed = raw.has_model_keys();
+    let prev_state = if model_keyed {
+        let prev = (s.doc.clone(), s.model.clone());
+        let (base_doc, base_model) = match &s.study_model_baseline {
+            Some(b) if b.study_id == raw.id && std::sync::Arc::ptr_eq(&s.doc, &b.after_doc) => (b.base_doc.clone(), b.base_model.clone()),
+            _ => (s.doc.clone(), s.model.clone()),
+        };
+        s.doc = base_doc.clone();
+        s.model = base_model.clone();
+        Some((prev.0, prev.1, base_doc, base_model))
+    } else {
+        None
+    };
     let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = s
         .doc
         .assembly
@@ -1348,25 +1404,38 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|j| j.kind != JointKind::Rigid && (j.captured.is_none() || j.base_values.is_none()))
         .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
         .collect();
-    let before = positions(s);
-    if raw.has_model_keys() {
-        apply_study_model_step(s, &raw, clamped, cmd)?;
-    }
-    let m = resolve_study(s, &raw, cmd)?;
-    let want = values_at(s, &m, clamped, cmd)?;
-    let given = keyed(&m);
-    let driven_exprs: Vec<(u64, usize)> = given.iter().copied().filter(|(id, idx)| want.iter().any(|(w, q)| *w == *id && *idx < q.len())).collect();
-    if !driven_exprs.is_empty()
-        && s.doc.assembly.joints.iter().any(|j| driven_exprs.iter().any(|&(id, idx)| id == j.id && j.exprs.value(idx).is_some()))
-    {
-        let doc = s.doc_mut();
-        for (id, idx) in driven_exprs {
-            if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
-                j.exprs.set_value(idx, None);
+    let run_play = (|| -> Result<(MotionStudy, Value, joints::Solution)> {
+        if model_keyed {
+            apply_study_model_step(s, &raw, clamped, cmd)?;
+        }
+        let m = resolve_study(s, &raw, cmd)?;
+        let want = values_at(s, &m, clamped, cmd)?;
+        let given = keyed(&m);
+        let driven_exprs: Vec<(u64, usize)> =
+            given.iter().copied().filter(|(id, idx)| want.iter().any(|(w, q)| *w == *id && *idx < q.len())).collect();
+        if !driven_exprs.is_empty()
+            && s.doc.assembly.joints.iter().any(|j| driven_exprs.iter().any(|&(id, idx)| id == j.id && j.exprs.value(idx).is_some()))
+        {
+            let doc = s.doc_mut();
+            for (id, idx) in driven_exprs {
+                if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+                    j.exprs.set_value(idx, None);
+                }
             }
         }
-    }
-    let (out, sol) = drive_with_contact(s, &want, &given)?;
+        let (out, sol) = drive_with_contact(s, &want, &given)?;
+        Ok((m, out, sol))
+    })();
+    let (m, out, sol) = match run_play {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some((prev_doc, prev_model, ..)) = prev_state {
+                s.doc = prev_doc;
+                s.model = prev_model;
+            }
+            return Err(e);
+        }
+    };
     let mut pending = std::mem::take(&mut s.pending_joint_bases);
     for (jid, old_vals, old_exprs) in before_vals {
         if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == jid) {
@@ -1378,6 +1447,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.pending_joint_bases = pending;
+    if let Some((_, _, base_doc, base_model)) = prev_state {
+        s.study_model_baseline = Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, after_doc: s.doc.clone() });
+    }
     let drive = drive_report(cmd, out)?;
     let after = positions(s);
     let moved: Vec<&(String, Mat)> = moved(&before, &after).collect();
@@ -1400,7 +1472,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.export";
     let i = study_index(s, p, cmd)?;
     let raw = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
-    let mut m = resolve_study(s, &raw, cmd)?;
+    let mut m = if raw.has_model_keys() { raw.clone() } else { resolve_study(s, &raw, cmd)? };
     let samples = match p.get("samples") {
         Some(v) => v.as_f64().filter(|n| n.is_finite() && *n >= 2.0 && *n <= 10_000.0).ok_or_else(|| bad(cmd, "`samples` must be 2…10000"))? as usize,
         None => (raw.steps as usize + 1).min(10_000),
@@ -1411,7 +1483,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rows = Vec::new();
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
-        if applier.apply(&mut t, &raw, step, cmd)? {
+        let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
+        if raw.has_model_keys() && (k == 0 || rebuilt) {
             m = resolve_study(&t, &raw, cmd)?;
         }
         let want = values_at(&t, &m, step, cmd)?;
@@ -1558,7 +1631,7 @@ fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u6
         (Some(_), Some(_)) => return Err(bad(cmd, "give `study` or `joint`, not both")),
         (Some(_), None) => {
             let raw = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
-            let mut m = resolve_study(s, &raw, cmd)?;
+            let mut m = if raw.has_model_keys() { raw.clone() } else { resolve_study(s, &raw, cmd)? };
             let n = (raw.steps as usize).saturating_add(1);
             let given = keyed(&m);
             let mut applier = StudyModelApplier::new(s);
@@ -1568,7 +1641,11 @@ fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u6
                 given,
                 Box::new(move |t, k, n| {
                     let step = f64::from(raw.steps) * k as f64 / (n - 1) as f64;
-                    if applier.apply(t, &raw, step, &cmd_name)? {
+                    if k == 0 {
+                        applier.reset();
+                    }
+                    let rebuilt = applier.apply(t, &raw, step, &cmd_name)?;
+                    if raw.has_model_keys() && (k == 0 || rebuilt) {
                         m = resolve_study(t, &raw, &cmd_name)?;
                     }
                     values_at(t, &m, step, &cmd_name)
@@ -1695,7 +1772,7 @@ fn list_studies(s: &mut Session, _p: &Value) -> Result<Value> {
 /// so a listed study can be fed back to `motion.study` unchanged.
 fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
     let params = joints::Params::new(&s.doc);
-    let mut errors = solidcraft_doc::motion::study_curve_errors(&params, &s.doc, m);
+    let mut errors = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, m);
     let keys = m
         .keys
         .iter()
@@ -1725,10 +1802,21 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
             errors.push(format!("motion study {}: missing configuration `{}`", m.name, c.config));
         }
     }
-    for pk in &m.params {
+    let check_steps: BTreeSet<u32> = m.configs.iter().map(|c| c.step).chain(m.params.iter().map(|p| p.step)).collect();
+    for st in check_steps {
         let mut trial = s.doc.as_ref().clone();
-        if let Err(err) = trial.change_params_atomic(&[(pk.name.clone(), pk.value.clone())]) {
-            errors.push(format!("motion study {}: param `{}`: {err}", m.name, pk.name));
+        if let Some(cfg) = m.active_config_at(f64::from(st))
+            && trial.configs.row(solidcraft_doc::config::RowKey::Name(cfg)).is_some()
+            && let Err(err) = trial.apply_configuration(solidcraft_doc::config::RowKey::Name(cfg))
+        {
+            errors.push(format!("motion study {}: step {st}: {err}", m.name));
+            continue;
+        }
+        let active = m.active_params_at(f64::from(st));
+        if !active.is_empty()
+            && let Err(err) = trial.change_params_atomic(&active)
+        {
+            errors.push(format!("motion study {}: step {st}: {err}", m.name));
         }
     }
     let configs = m.configs.iter().map(|c| StudyConfigKeyInfo { step: c.step, config: c.config.clone() }).collect();

@@ -1661,14 +1661,17 @@ impl Document {
         }
         for study in &mut self.assembly.studies {
             for pk in &mut study.params {
+                let target_is_text = texts.contains(&pk.name);
                 if pk.name == old {
                     pk.name = new.to_string();
                     n += 1;
                 }
-                let r = rename(&pk.value, old, new);
-                if r != pk.value {
-                    pk.value = r;
-                    n += 1;
+                if !text && !target_is_text {
+                    let r = rename(&pk.value, old, new);
+                    if r != pk.value {
+                        pk.value = r;
+                        n += 1;
+                    }
                 }
             }
         }
@@ -2573,5 +2576,28 @@ pub(crate) mod param_rows_tests {
         // `p0` lists every feature, in timeline order.
         let all: Vec<String> = (0..features).map(|i| format!("Feature:F{i}")).collect();
         assert_eq!(rows[0].used_by, all);
+    }
+
+    #[test]
+    fn renaming_numeric_param_keeps_text_study_param_values_unchanged() {
+        let mut doc = Document::new("rename-study-param");
+        doc.set_param("width", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "width", None).unwrap();
+        doc.set_param("height", "20 mm", None, None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![
+                crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "width".into() },
+                crate::motion::StudyParamKey { step: 0, name: "height".into(), value: "width * 2".into() },
+            ],
+        });
+        doc.rename_param("width", "span").unwrap();
+        let pks = &doc.assembly.studies[0].params;
+        assert_eq!(pks[0].value, "width");
+        assert_eq!(pks[1].value, "span * 2");
     }
 }

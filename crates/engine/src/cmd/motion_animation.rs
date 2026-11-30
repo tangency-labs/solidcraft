@@ -173,7 +173,8 @@ pub(super) fn export_with_budget(
         height,
         cmd,
         active_seq: None,
-        seq_attempted: false,
+        seq_disabled: false,
+        seq_model: None,
     };
     let (mut bytes, mut drawn_by) = (0, "");
     // The frame where the motion stopped short, and what stopped it: a loop, or a contact set.
@@ -404,6 +405,18 @@ fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotM
     out
 }
 
+type ModelStateKey = (Option<String>, Vec<(String, String)>);
+
+fn model_state_key(t: &Session) -> ModelStateKey {
+    (t.doc.configs.active.clone(), t.doc.params.iter().map(|p| (p.name.clone(), p.expr.clone())).collect())
+}
+
+fn model_state_matches(t: &Session, key: &ModelStateKey) -> bool {
+    t.doc.configs.active == key.0
+        && t.doc.params.len() == key.1.len()
+        && t.doc.params.iter().zip(&key.1).all(|(p, (n, e))| p.name == *n && p.expr == *e)
+}
+
 struct RenderCtx<'a> {
     section: &'a [crate::SectionPlane],
     guides: crate::view::Guides,
@@ -416,7 +429,8 @@ struct RenderCtx<'a> {
     height: u32,
     cmd: &'a str,
     active_seq: Option<(Box<dyn Sequence>, Vec<TrackedOccurrence>)>,
-    seq_attempted: bool,
+    seq_disabled: bool,
+    seq_model: Option<ModelStateKey>,
 }
 
 impl RenderCtx<'_> {
@@ -429,11 +443,15 @@ impl RenderCtx<'_> {
     }
 
     fn render_frame(&mut self, t: &Session, cam: &Camera) -> Result<capture::Picture> {
+        if self.active_seq.is_some() && !self.seq_model.as_ref().is_some_and(|k| model_state_matches(t, k)) {
+            self.active_seq = None;
+            self.seq_model = None;
+        }
         if self.can_reuse_seq
-            && !self.seq_attempted
+            && self.active_seq.is_none()
+            && !self.seq_disabled
             && let Some(sr) = self.seq_renderer
         {
-            self.seq_attempted = true;
             let (mut base_scene, tracked) = crate::view::scene_with_motion_slots(t, cam, self.section, self.palette, self.guides)?;
             base_scene.transparent = self.transparent;
             if let Some(tracked) = tracked {
@@ -444,15 +462,24 @@ impl RenderCtx<'_> {
                                 unpremultiply_rgba(&mut pic.rgba);
                             }
                             self.active_seq = Some((seq, tracked));
+                            self.seq_model = Some(model_state_key(t));
                             return Ok(pic);
                         }
-                        Err(_) if self.renderer.is_some() => {}
+                        Err(_) if self.renderer.is_some() => {
+                            self.seq_disabled = true;
+                        }
                         Err(e) => return Err(bad(self.cmd, e)),
                     },
-                    Ok(None) => {}
-                    Err(_) if self.renderer.is_some() => {}
+                    Ok(None) => {
+                        self.seq_disabled = true;
+                    }
+                    Err(_) if self.renderer.is_some() => {
+                        self.seq_disabled = true;
+                    }
                     Err(e) => return Err(bad(self.cmd, e)),
                 }
+            } else {
+                self.seq_disabled = true;
             }
             return self.capture_scene(&mut base_scene, cam);
         }
@@ -467,6 +494,8 @@ impl RenderCtx<'_> {
                 }
                 Err(_) if self.renderer.is_some() => {
                     self.active_seq = None;
+                    self.seq_model = None;
+                    self.seq_disabled = true;
                 }
                 Err(e) => return Err(bad(self.cmd, e)),
             }
