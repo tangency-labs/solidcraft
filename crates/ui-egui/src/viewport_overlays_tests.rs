@@ -2571,7 +2571,7 @@ fn the_harness_ages_the_status_on_its_own_clock_not_the_wall_clock() {
     assert!(crate::scenario::rect_of("toast").is_none());
 }
 
-/// The same stall before the message's first frame (#130, found by GPT's red team on #133): a
+/// The same stall before the message's first frame: a
 /// message posted between frames, then more than six seconds of wall time before the next frame,
 /// is still there after that one frame.
 #[test]
@@ -2585,7 +2585,7 @@ fn a_status_posted_between_frames_outlives_a_stall_before_its_first_frame() {
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Between frames"));
 }
 
-/// The same stall in the middle of a frame (#130, found by GPT's red team on #133): more than six
+/// The same stall in the middle of a frame: more than six
 /// seconds of wall time going by inside one frame, before the toast decides whether its message
 /// is due to go, does not take the message away.
 #[test]
@@ -3270,4 +3270,34 @@ fn what_an_isolate_hid_shows_see_through_or_as_edges_and_can_be_picked() {
     h.app.run("browser.unisolate", json!({})).unwrap();
     h.app.run("view.isolate_others", json!({"show": "transparent"})).unwrap();
     assert!(crate::viewport::isolate_ghost(&h.app, "B").is_none(), "nothing isolated: nothing ghosted");
+}
+
+/// A status posted on an app swapped into the harness before that app's first frame ages on the
+/// harness clock too, not the wall clock: with the wall clock 20 s ahead it is gone after 400
+/// frames (360 are six seconds).
+#[test]
+fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_slow_machine() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    crate::test_support::skip_wall_clock(20_000.0);
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    h.app.home.open = false;
+    h.app.set_status("Posted on a fresh app", false);
+    h.frames(400);
+    assert!(h.app.status.is_none(), "still there after 400 frames: {:?}", h.app.status);
+}
+
+/// The same with the harness clock far ahead of the wall clock (1200 frames, 20 s): the message
+/// is still there after its first frame.
+#[test]
+fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_fast_frames() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.frames(1200);
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    h.app.home.open = false;
+    h.app.set_status("Posted on a fresh app", false);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Posted on a fresh app"));
 }

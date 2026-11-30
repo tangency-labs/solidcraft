@@ -202,3 +202,19 @@ pub(crate) fn skip_wall_clock(ms: f64) {
 pub(crate) fn wall_clock_skipped_ms() -> f64 {
     WALL_CLOCK_SKIPPED_MS.with(std::cell::Cell::get)
 }
+
+thread_local! {
+    /// The status clock of the scenario harness running on this test's thread, in ms.
+    static HARNESS_STATUS_CLOCK_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the harness's status clock, which an app without its own ([`crate::SolveApp::status_clock_ms`]
+/// is `None` until its first frame) ages its status message on.
+pub(crate) fn set_harness_status_clock(ms: f64) {
+    HARNESS_STATUS_CLOCK_MS.with(|c| c.set(Some(ms)));
+}
+
+/// The harness's status clock on this thread, if a harness has run.
+pub(crate) fn harness_status_clock() -> Option<f64> {
+    HARNESS_STATUS_CLOCK_MS.with(std::cell::Cell::get)
+}

@@ -4325,7 +4325,11 @@ impl SolveApp {
     /// Now on the clock the status message ages on: the wall clock ([`now_ms`]), or the frame
     /// clock of whatever drives the frames ([`SolveApp::status_clock_ms`]).
     pub fn status_now_ms(&self) -> f64 {
-        self.status_clock_ms.unwrap_or_else(now_ms)
+        #[cfg(test)]
+        let fallback = test_support::harness_status_clock().unwrap_or_else(now_ms);
+        #[cfg(not(test))]
+        let fallback = now_ms();
+        self.status_clock_ms.unwrap_or(fallback)
     }
 
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {

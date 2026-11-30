@@ -221,7 +221,7 @@ impl Harness {
     /// File pickers answer like a person would: save into the scenario's folder, open the file
     /// the scenario chose. The status message ages on the harness clock (see [`Harness::tick`]).
     fn install(&mut self) {
-        self.app.status_clock_ms = Some(self.started_ms + self.time * 1000.0);
+        self.stamp_status_clock();
         let dir = self.dir.clone();
         self.app.services.pick_save =
             Some(Box::new(move |name, _| Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))));
@@ -241,7 +241,16 @@ impl Harness {
     /// be gone before the next step checks it. On the harness clock it lasts 360 frames.
     fn tick(&mut self) {
         self.time = self.time.max(self.ctx.input(|i| i.time)) + 1.0 / 60.0;
-        self.app.status_clock_ms = Some(self.started_ms + self.time * 1000.0);
+        self.stamp_status_clock();
+    }
+
+    /// Hands the status message's clock to the app, and to any app swapped in before its first
+    /// frame ([`crate::test_support::set_harness_status_clock`]).
+    fn stamp_status_clock(&mut self) {
+        let now = self.started_ms + self.time * 1000.0;
+        self.app.status_clock_ms = Some(now);
+        #[cfg(test)]
+        crate::test_support::set_harness_status_clock(now);
     }
 
     /// Lay out and draw one frame (feeding queued pointer and key events).
