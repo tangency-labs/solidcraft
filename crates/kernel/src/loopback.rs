@@ -114,17 +114,19 @@ impl HeldBody for Loopback {
 
 /// solidcore's display mesh as a held body's: the same triangles, edges and edge kinds.
 fn held_mesh(m: solidcraft_geom::Mesh) -> HeldMesh {
+    // Copied as solidcore gave it: no geometry is worked out here.
+    let solidcraft_geom::Mesh { positions, normals, triangles, tri_face, edges, edge_faces, seams, smooth_edges, sharp_edges, .. } = m;
     let p = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
     HeldMesh {
-        positions: m.positions.into_iter().map(p).collect(),
-        normals: m.normals.into_iter().map(p).collect(),
-        triangles: m.triangles,
-        tri_face: m.tri_face,
-        edges: m.edges.into_iter().map(|e| e.into_iter().map(p).collect()).collect(),
-        edge_faces: m.edge_faces,
-        seams: m.seams,
-        smooth: m.smooth_edges,
-        sharp: m.sharp_edges,
+        positions: positions.into_iter().map(p).collect(),
+        normals: normals.into_iter().map(p).collect(),
+        triangles,
+        tri_face,
+        edges: edges.into_iter().map(|e| e.into_iter().map(p).collect()).collect(),
+        edge_faces,
+        seams,
+        smooth: smooth_edges,
+        sharp: sharp_edges,
     }
 }
 
