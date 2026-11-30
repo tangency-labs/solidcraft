@@ -3900,3 +3900,23 @@ fn a_chamfer_key_out_of_range_is_refused_not_left_out() {
         }
     }
 }
+
+/// A `position` out of range is refused in its own words by `timeline.reorder` and
+/// `timeline.reorder_many`, as a number or as text; it is never read as another slot.
+#[test]
+fn a_timeline_position_out_of_range_is_refused_in_words() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"A"}));
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[20,0,0],"body_name":"B"}));
+    let last = s.doc.features.last().map(|f| f.id).unwrap_or(0);
+    let before = serde_json::to_string(&*s.doc).unwrap_or_default();
+    for pos in [json!(1e10), json!("1e10"), json!("-1e10")] {
+        for (cmd, p) in
+            [("timeline.reorder", json!({"feature": last, "position": pos})), ("timeline.reorder_many", json!({"features": [last], "position": pos}))]
+        {
+            let err = s.execute(cmd, &p).err().map(|e| e.to_string());
+            assert!(err.as_deref().is_some_and(|e| e.contains("`position`") && e.contains("between -1e9 and 1e9")), "{cmd} {pos}: {err:?}");
+        }
+    }
+    assert_eq!(serde_json::to_string(&*s.doc).unwrap_or_default(), before);
+}

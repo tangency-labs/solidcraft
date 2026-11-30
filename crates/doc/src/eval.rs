@@ -13381,11 +13381,14 @@ fn hole_tools_reaching(
         if let Some(tip_angle) = tip_angle {
             let tip_angle = val(vals, tip_angle, Kind::Angle)?;
             let half = tip_angle / 2.0;
+            // A point that cannot be built is refused here, on every path that rebuilds the hole
+            // (the command, an edit, a parameter change, undo, a reopened design), never ended
+            // flat in silence. 180° is a flat bottom, and a through hole has no point to build.
+            if depth.is_some() && crate::DrillPoint::of(tip_angle) == crate::DrillPoint::Unbuildable {
+                return Err(DocError::Invalid(crate::DrillPoint::unbuildable_words(tip_angle)));
+            }
             // A hole exactly as deep as the material: the point is in the air past the exit
             // face, which would lie on the drill point's shoulder (a through hole, as drilled).
-            // Any other point than a cone ends the bore flat, as it always has: the command
-            // refuses a new one that is not 180° (`DrillPoint::Unbuildable`), and an old design
-            // that holds one rebuilds as it did.
             if depth.is_some() && crate::DrillPoint::of(tip_angle) == crate::DrillPoint::Cone && !exits {
                 // One revolved tool (cylinder with a drill point).
                 let tip = r / half.tan();

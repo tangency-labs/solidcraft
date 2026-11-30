@@ -220,7 +220,8 @@ pub fn expr_item(cmd: &str, k: &str, v: &Value) -> Result<Expr> {
 ///
 /// A text is no number this parameter takes, so it is a value of the wrong kind, as a flag or a
 /// list is (see [`Given`]): read as not given, reported by the parameter check in `Warn` and
-/// refused in `Strict`. `"NaN"` and `"inf"` are texts like any other here: they give exactly the
+/// refused in `Strict`. A text that reads as a number out of range (`"1e10"`) is the number
+/// out of range, refused as the number is. `"NaN"` and `"inf"` are texts like any other here: they give exactly the
 /// result of leaving the parameter out, never a number.
 pub fn opt_num(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
     plain_number(cmd, p, k, true)
@@ -230,8 +231,19 @@ fn plain_number(cmd: &str, p: &Value, k: &str, optional: bool) -> Result<Option<
     match (given(p.get(k)), p.get(k)) {
         (Given::Number(x), _) => Ok(Some(x)),
         (Given::Unusable(why), Some(v @ Value::Number(_))) => Err(unusable(cmd, k, why, Some(v), optional)),
+        // A text that reads as a number out of range is that number, refused as the number is.
+        (Given::Text(s), _) if text_out_of_range(s) => {
+            let why = "must be a number between -1e9 and 1e9";
+            Err(if optional { bad(cmd, format!("`{k}` {why} ({s} is out of range)")) } else { bad(cmd, format!("`{k}` {why}")) })
+        }
         _ => Ok(None),
     }
+}
+
+/// `s` is the text of a number of 1e9 or more in size (`1e10`, `1e400`). `NaN` and `inf` have no
+/// digits: they stay texts like any other.
+fn text_out_of_range(s: &str) -> bool {
+    s.bytes().any(|b| b.is_ascii_digit()) && s.parse::<f64>().is_ok_and(|x| !x.is_nan() && x.abs() >= MAX_MAGNITUDE)
 }
 
 /// A required plain-number parameter: as [`opt_num`], with anything but a usable number refused.
@@ -448,6 +460,24 @@ mod tests {
         assert_eq!(opt_expr(CMD, &p, "e").ok().flatten().map(Expr::into_string).as_deref(), Some("2 mm"));
         assert!(matches!(opt_num(CMD, &p, "e"), Ok(None)), "a text is no plain number");
         assert!(req_num(CMD, &p, "e").is_err());
+    }
+
+    /// A number out of range sent as text is refused as the number is, in the same words; `NaN`
+    /// and `inf` stay texts of the wrong kind.
+    #[test]
+    fn an_out_of_range_number_sent_as_text_is_refused_as_the_number_is() {
+        for (text, number) in [("1e10", 1e10), ("-1e9", -1e9), (" 2e12 ", 2e12), ("1e400", f64::INFINITY)] {
+            let as_text = opt_num(CMD, &json!({ "k": text }), "k").err().map(|e| e.to_string());
+            assert!(as_text.as_deref().is_some_and(|e| e.contains("`k`") && e.contains("between -1e9 and 1e9")), "{text}: {as_text:?}");
+            if number.is_finite() {
+                let as_number = opt_num(CMD, &json!({ "k": number }), "k").err().map(|e| e.to_string());
+                assert!(as_number.is_some_and(|e| e.contains("between -1e9 and 1e9")), "{number}");
+            }
+            assert!(req_num(CMD, &json!({ "k": text }), "k").is_err(), "{text}");
+        }
+        for text in ["NaN", "inf", "-infinity", "5", "999999999", "1e8", "abc"] {
+            assert!(matches!(opt_num(CMD, &json!({ "k": text }), "k"), Ok(None)), "{text}");
+        }
     }
 
     #[test]

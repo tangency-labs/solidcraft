@@ -330,3 +330,65 @@ fn editing_a_hole_tip_angle_is_refused_as_the_command_refuses_it() {
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole.tip_angle": "90 deg"}}));
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole.tip_angle": "180 deg"}}));
 }
+
+/// A blind hole whose `tip_angle` is a parameter.
+fn hole_with_tip_parameter() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"B"}));
+    run(&mut s, "parameters.add", json!({"name": "tipvar", "expression": "118 deg"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position":[10,10,20],"direction":[0,0,-1],"diameter":3,"type":"drilled","targets":["B"],"depth":5,"tip_angle":"tipvar"}),
+    );
+    let id = s.doc.features.last().map(|f| f.id).unwrap_or(0);
+    (s, id)
+}
+
+/// The text of every rebuild error the model reports.
+fn rebuild_errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.clone()).collect()
+}
+
+/// A drill point that cannot be built is never built flat: moving the parameter a tip is written
+/// as to one `solid.hole` refuses is refused in words, and the design stays as it was.
+#[test]
+fn a_tip_parameter_moved_to_an_unbuildable_angle_is_refused_not_built_flat() {
+    for bad in ["0 deg", "190 deg", "0.001 deg"] {
+        let (mut s, _) = hole_with_tip_parameter();
+        let before = volume(&mut s);
+        let doc_before = serde_json::to_string(&s.doc).unwrap_or_default();
+        let outcome = s.execute("parameters.change", &json!({"name": "tipvar", "expression": bad}));
+        let refused = match &outcome {
+            Err(e) => e.to_string().contains("tip_angle"),
+            Ok(_) => rebuild_errors(&s).iter().any(|e| e.contains("tip_angle") || e.contains("drill point")),
+        };
+        assert!(refused, "{bad}: taken without a word ({outcome:?}, errors {:?})", rebuild_errors(&s));
+        if outcome.is_err() {
+            assert_eq!(serde_json::to_string(&s.doc).unwrap_or_default(), doc_before, "{bad}: the design changed after a refusal");
+            assert!((volume(&mut s) - before).abs() < 1e-6, "{bad}: the volume changed after a refusal");
+        }
+    }
+}
+
+/// An edit that keeps an unbuildable tip text and changes only the diameter or the depth is
+/// refused in words too: the check is not asked only when the tip text changes.
+#[test]
+fn editing_a_hole_whose_tip_is_unbuildable_is_refused_not_built_flat() {
+    let (mut s, id) = hole_with_tip_parameter();
+    // The tip text stays `tipvar`; only its value moves, in the document directly (as an old
+    // design or a reopened file would hold it).
+    let mut doc = (*s.doc).clone();
+    if let Some(p) = doc.params.iter_mut().find(|p| p.name == "tipvar") {
+        p.expr = "190 deg".into();
+    }
+    s.model.evaluate(&doc);
+    s.doc = std::sync::Arc::new(doc);
+    for set in [json!({"diameter": "4"}), json!({"depth": "6"})] {
+        let err = s.execute("timeline.edit", &json!({"feature": id, "set": set})).err().map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("tip_angle") && e.contains("cannot be built")),
+            "{set}: taken, or refused without the tip named: {err:?}"
+        );
+    }
+}

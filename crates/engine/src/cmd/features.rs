@@ -5403,8 +5403,8 @@ fn hole(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Refuses a hole's drill point that the rebuild cannot draw as asked (`DrillPoint::Unbuildable`).
-/// `solid.hole` and `timeline.edit` both ask it, so one value is judged one way; a saved design
-/// is not asked, and replays as it was.
+/// `solid.hole` and `timeline.edit` ask it up front, for the words of a command error; the rebuild
+/// asks the same rule (`DrillPoint::of`) for every other path, so one value is judged one way.
 pub(super) fn check_drill_points(s: &Session, kind: &solidcraft_doc::HoleKind, cmd: &str) -> Result<()> {
     if let solidcraft_doc::HoleKind::Drilled { tip_angle: tip }
     | solidcraft_doc::HoleKind::Counterbore { tip_angle: Some(tip), .. }
@@ -5412,14 +5412,7 @@ pub(super) fn check_drill_points(s: &Session, kind: &solidcraft_doc::HoleKind, c
     {
         let radians = s.doc.eval(tip, Kind::Angle).map_err(|e| bad(cmd, format!("`tip_angle`: {e}")))?;
         if solidcraft_doc::DrillPoint::of(radians) == solidcraft_doc::DrillPoint::Unbuildable {
-            let least = (2.0 * solidcraft_doc::DrillPoint::MIN_HALF_ANGLE).to_degrees();
-            return Err(bad(
-                cmd,
-                format!(
-                    "`tip_angle` must be more than {least:.4} and less than 180 degrees, or 180 for a flat bottom ({} degrees cannot be built)",
-                    radians.to_degrees()
-                ),
-            ));
+            return Err(bad(cmd, solidcraft_doc::DrillPoint::unbuildable_words(radians)));
         }
     }
     Ok(())

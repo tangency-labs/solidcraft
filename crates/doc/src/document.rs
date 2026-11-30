@@ -4342,6 +4342,15 @@ impl DrillPoint {
     /// over 1000 radii long, and the rebuild ends the bore flat.
     pub const MIN_HALF_ANGLE: f64 = 1e-3;
 
+    /// Why a drill point of `tip` radians (the included angle) cannot be built, in words.
+    pub fn unbuildable_words(tip: f64) -> String {
+        let least = (2.0 * Self::MIN_HALF_ANGLE).to_degrees();
+        format!(
+            "`tip_angle` must be more than {least:.4} and less than 180 degrees, or 180 for a flat bottom ({} degrees cannot be built)",
+            tip.to_degrees()
+        )
+    }
+
     /// The bottom of a bore with a drill point of `tip` radians (the included angle).
     pub fn of(tip: f64) -> DrillPoint {
         let half = tip / 2.0;

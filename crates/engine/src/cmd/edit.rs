@@ -1139,7 +1139,7 @@ fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, "a folder cannot be moved into itself or one of its descendants"));
     }
-    let slot = opt_num(cmd, p, "position").ok().flatten().map(|x| x.max(0.0) as usize).ok_or_else(|| bad(cmd, "`position` must be a number"))?;
+    let slot = position_param(cmd, p)?;
     let active = active_param(p, cmd)?;
     let allow = allow_errors(p, cmd)?;
     s.pin_timeline_body_names();
@@ -1864,11 +1864,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_member(&f.kind, &nf.kind, cmd)?;
-    // A drill point the edit sets is judged as `solid.hole` judges it. One left as it was is not:
-    // a saved design replays as it always did.
-    if let (FeatureKind::Hole { hole: was, .. }, FeatureKind::Hole { hole: now, .. }) = (&f.kind, &nf.kind)
-        && was != now
-        && drill_tips(was) != drill_tips(now)
+    // A blind hole's drill point is judged as `solid.hole` judges it whenever the hole is edited,
+    // not only when the tip text changes: a tip written as a parameter keeps its text while its
+    // value moves. (The rebuild refuses the same tip in words on every other path.)
+    if let (FeatureKind::Hole { hole: was, .. }, FeatureKind::Hole { hole: now, depth, .. }) = (&f.kind, &nf.kind)
+        && (depth.is_some() || drill_tips(was) != drill_tips(now))
     {
         super::features::check_drill_points(s, now, cmd)?;
     }
@@ -2907,7 +2907,7 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.reorder";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let n = s.doc.features.len();
-    let asked = opt_num(cmd, p, "position").ok().flatten().map(|x| x.max(0.0) as usize).ok_or_else(|| bad(cmd, "`position` must be a number"))?;
+    let asked = position_param(cmd, p)?;
     // A position past the end means the last slot; the reply says so (#12140).
     let to = asked.min(n.saturating_sub(1));
     let capped = (asked != to).then(|| format!("position {asked} is past the end, so the last slot, {to}, was used"));
@@ -3025,7 +3025,7 @@ fn place_marker(s: &Session, next: &mut solidcraft_doc::Document, moving: &[u64]
 fn reorder_many(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.reorder_many";
     let ids = group_features(s, p, true, cmd)?;
-    let slot = opt_num(cmd, p, "position").ok().flatten().map(|x| x.max(0.0) as usize).ok_or_else(|| bad(cmd, "`position` must be a number"))?;
+    let slot = position_param(cmd, p)?;
     let active = active_param(p, cmd)?;
     let allow = allow_errors(p, cmd)?;
     s.pin_timeline_body_names();
@@ -4007,6 +4007,13 @@ fn dependents(s: &mut Session, p: &Value) -> Result<Value> {
     let names = |ids: &[u64]| -> Vec<String> { ids.iter().filter(|x| **x != id).filter_map(|x| s.doc.feature(*x).map(|f| f.name.clone())).collect() };
     let broken: Vec<String> = newly_broken_in_history(&s.doc, &s.model, &next, &after).into_iter().map(|(n, _)| n).collect();
     reply(cmd, TimelineDependentsResult { deleted_with_it: names(&gone), would_fail: broken, param_warnings: Vec::new() })
+}
+
+/// The `position` of a timeline move: a number, below 0 meaning the first slot. A value out of
+/// range is refused in its own words, never read as another position.
+fn position_param(cmd: &str, p: &Value) -> Result<usize> {
+    let x = opt_num(cmd, p, "position")?.ok_or_else(|| bad(cmd, "`position` must be a number"))?;
+    Ok(x.max(0.0) as usize)
 }
 
 /// The drill point a hole kind carries, as written, if it has one.
