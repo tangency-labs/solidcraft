@@ -134,14 +134,24 @@ impl Recorder {
     }
 
     fn update(&mut self, input: &egui::InputState) -> Recording {
+        self.update_on(input, cfg!(target_os = "windows"))
+    }
+
+    /// `windows`: a held AltGr is Ctrl+Alt ([`with_altgr`]).
+    fn update_on(&mut self, input: &egui::InputState, windows: bool) -> Recording {
         // Cancel on an actual focus loss. The control channel can legitimately open the
         // recorder while the window is already in the background.
         if input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))) {
             return Recording::Cancelled;
         }
+        let mut altgr = altgr_at_start(input);
         for event in &input.events {
+            if let egui::Event::Key { key: egui::Key::AltRight, pressed, .. } = event {
+                altgr = *pressed;
+            }
+            let chord = |modifiers: &egui::Modifiers| with_altgr(*modifiers, altgr, windows);
             match event {
-                egui::Event::ModifiersChanged(modifiers) => self.add_modifiers(*modifiers, input.time),
+                egui::Event::ModifiersChanged(modifiers) => self.add_modifiers(chord(modifiers), input.time),
                 // egui also emits physical left/right modifier key events. They carry
                 // modifier state but must never occupy the chord's ordinary-key slot.
                 egui::Event::Key {
@@ -156,8 +166,9 @@ impl Recorder {
                         | egui::Key::SuperRight,
                     modifiers,
                     ..
-                } => self.add_modifiers(*modifiers, input.time),
+                } => self.add_modifiers(chord(modifiers), input.time),
                 egui::Event::Key { key, pressed, repeat, modifiers, .. } => {
+                    let modifiers = &chord(modifiers);
                     if *pressed && *key == egui::Key::Escape {
                         return Recording::Cancelled;
                     }
@@ -176,7 +187,7 @@ impl Recorder {
                 _ => {}
             }
         }
-        self.add_modifiers(input.modifiers, input.time);
+        self.add_modifiers(with_altgr(input.modifiers, altgr, windows), input.time);
         if let Some(key) = self.key
             && input.keys_down.is_empty()
             && input.modifiers.is_none()
@@ -343,6 +354,62 @@ fn modifier_prefix(mods: egui::Modifiers, modifier: Option<Modifier>) -> String 
     s
 }
 
+/// A key event as a shortcut sees it ([`chord_keys`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ChordKey {
+    pub key: egui::Key,
+    pub pressed: bool,
+    pub repeat: bool,
+    /// The modifiers egui reported with the key, as `consume_key` matches them.
+    pub raw: egui::Modifiers,
+    /// The shortcut's modifiers: `raw`, with a held AltGr as Ctrl+Alt ([`with_altgr`]).
+    pub modifiers: egui::Modifiers,
+}
+
+/// A shortcut's modifiers with AltGr held: Ctrl+Alt on Windows, which means the same by AltGr
+/// (#23867). For a layout with an AltGr key, winit reports neither Ctrl nor Alt while the right Alt
+/// key is down, so that AltGr+Q types `@`; only the key itself, `AltRight`, says it is held. Text
+/// input keeps those modifiers: only shortcuts see Ctrl+Alt. A right Alt that reports Alt (a
+/// layout without AltGr) changes nothing, nor does any other platform.
+pub(crate) fn with_altgr(mods: egui::Modifiers, altgr: bool, windows: bool) -> egui::Modifiers {
+    if windows && altgr && !mods.alt && !mods.ctrl && !mods.mac_cmd { egui::Modifiers { alt: true, ctrl: true, command: true, ..mods } } else { mods }
+}
+
+/// Whether the right Alt key is down before the frame's first event.
+fn altgr_at_start(input: &egui::InputState) -> bool {
+    input
+        .events
+        .iter()
+        .find_map(|e| match e {
+            egui::Event::Key { key: egui::Key::AltRight, pressed, .. } => Some(!pressed),
+            _ => None,
+        })
+        .unwrap_or_else(|| input.keys_down.contains(&egui::Key::AltRight))
+}
+
+/// The frame's key events in order, each with its shortcut modifiers: AltGr as Ctrl+Alt on
+/// Windows ([`with_altgr`]). A modifier key keeps its own: AltGr alone stays `Alt`.
+pub(crate) fn chord_keys(input: &egui::InputState) -> Vec<ChordKey> {
+    chord_keys_on(input, cfg!(target_os = "windows"))
+}
+
+fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
+    let mut altgr = altgr_at_start(input);
+    input
+        .events
+        .iter()
+        .filter_map(|e| {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = e else { return None };
+            if *key == egui::Key::AltRight {
+                altgr = *pressed;
+            }
+            let raw = *modifiers;
+            let modifiers = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
+            Some(ChordKey { key: *key, pressed: *pressed, repeat: *repeat, raw, modifiers })
+        })
+        .collect()
+}
+
 /// The modifier a key is, when it is one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Modifier {
@@ -376,29 +443,42 @@ impl Modifier {
 
 /// The key a command runs from now, the one menus and tooltips show: its first.
 pub fn effective(app: &SolveApp, id: &str) -> Option<String> {
-    keys(app, id).into_iter().next()
+    effective_with(&app.keymap, &app.preferences, id)
+}
+
+/// [`effective`] without borrowing the whole [`SolveApp`] (for background tabs).
+pub(crate) fn effective_with(keymap: &Keymap, preferences: &crate::prefs::Prefs, id: &str) -> Option<String> {
+    keys_with(keymap, preferences, id).into_iter().next()
 }
 
 /// Every key a command runs from now: the user's own, else the keyboard profile's, else its
 /// registered keys.
 pub fn keys(app: &SolveApp, id: &str) -> Vec<String> {
-    match app.keymap.custom.get(id) {
+    keys_with(&app.keymap, &app.preferences, id)
+}
+
+fn keys_with(keymap: &Keymap, preferences: &crate::prefs::Prefs, id: &str) -> Vec<String> {
+    match keymap.custom.get(id) {
         Some(keys) => keys.clone(),
-        None => base_keys(app, id).into_iter().map(str::to_string).collect(),
+        None => base_keys_with(keymap, preferences, id).into_iter().map(str::to_string).collect(),
     }
 }
 
 /// The keys a command has until the user changes them: the chosen keyboard profile's (#15302),
 /// else its registered keys.
-fn base_keys<'a>(app: &'a SolveApp, id: &str) -> Vec<&'a str> {
+fn base_keys_with<'a>(keymap: &'a Keymap, preferences: &'a crate::prefs::Prefs, id: &str) -> Vec<&'a str> {
     let registered = || default_keys(id, solidcraft_engine::find_command(id).and_then(|c| c.shortcut));
-    crate::keyboard_profiles::chosen(app).and_then(|p| p.keys_of(app, id)).unwrap_or_else(registered)
+    crate::keyboard_profiles::find(&preferences.keyboard_profile).and_then(|p| p.keys_of_keymap(keymap, id)).unwrap_or_else(registered)
 }
 
 /// The command whose own key (one the user set) is `key`, when it can't share that key with `id`.
 /// A keyboard profile never takes such a key (#15302).
 pub(crate) fn user_key_holder(app: &SolveApp, id: &str, key: &str) -> Option<&'static str> {
-    app.keymap
+    user_key_holder_in(&app.keymap, id, key)
+}
+
+pub(crate) fn user_key_holder_in(keymap: &Keymap, id: &str, key: &str) -> Option<&'static str> {
+    keymap
         .custom
         .iter()
         .filter(|(other, keys)| other.as_str() != id && clash(other, id) && keys.iter().any(|k| k == key))
@@ -473,6 +553,9 @@ pub(crate) enum Scope {
 }
 
 pub(crate) fn scope(id: &str) -> Scope {
+    if id == crate::brush_3d::ERASE {
+        return Scope::Sketch;
+    }
     if id.starts_with("render.") || matches!(id, "appearance.paint" | "appearance.pick_up") {
         return Scope::Render;
     }
@@ -510,26 +593,39 @@ pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
     } else {
         Scope::Model
     };
+    let model_view = here != Scope::Render && !crate::drawing_workspace::active(app);
     let enabled: Vec<&'static str> = commands_for(app, key)
         .into_iter()
         .filter(|id| {
+            let available = match *id {
+                crate::brush_3d::COMMAND => model_view,
+                crate::brush_3d::ERASE => model_view && here == Scope::Sketch && crate::brush_3d::active(app),
+                _ => match scope(id) {
+                    Scope::Render => here == Scope::Render,
+                    Scope::Sketch => here != Scope::Render,
+                    _ => true,
+                },
+            };
             // Shared panel bindings run only in the host's late input path.
-            solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_none()
-                && (scope(id) != Scope::Render || here == Scope::Render)
-                && (here != Scope::Render || scope(id) != Scope::Sketch)
+            available
+                && solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_none()
                 && solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
         })
         .collect();
-    // Saved custom keys must take precedence over a newly introduced default in the
-    // same mode. Existing preferences may already bind M to a different sketch tool.
+    let brush_shortcut = enabled.iter().any(|&id| matches!(id, crate::brush_3d::COMMAND | crate::brush_3d::ERASE));
+    // An existing global custom binding can also hold a new brush shortcut.
     let mine = enabled
         .iter()
-        .find(|id| scope(id) == here && app.keymap.custom.get(**id).is_some_and(|keys| keys.iter().any(|binding| binding == key)))
-        .or_else(|| enabled.iter().find(|id| scope(id) == here));
+        .copied()
+        .find(|id| {
+            (scope(id) == here || (brush_shortcut && runs_everywhere(id)))
+                && app.keymap.custom.get(*id).is_some_and(|keys| keys.iter().any(|binding| binding == key))
+        })
+        .or_else(|| enabled.iter().copied().find(|id| scope(id) == here));
     if app.preferences.sketch_keys_only && here != Scope::Render {
-        mine.or_else(|| enabled.iter().find(|id| runs_everywhere(id))).copied()
+        mine.or_else(|| enabled.iter().copied().find(|id| runs_everywhere(id)))
     } else {
-        mine.or(enabled.first()).copied()
+        mine.or_else(|| enabled.first().copied())
     }
 }
 
@@ -540,6 +636,12 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
     if keeps_old_show_hide(app, key) {
         app.start("ui.toggle_visibility");
     } else if let Some(id) = command_for(app, key) {
+        if matches!(id, crate::brush_3d::COMMAND | crate::brush_3d::ERASE) {
+            if !repeat {
+                app.start(id);
+            }
+            return;
+        }
         if repeat && matches!(id, "tab.view.pop_out" | "tab.view.move_to_window") {
             return;
         }
@@ -610,15 +712,18 @@ fn variant_for_key(app: &SolveApp, id: &'static str) -> &'static str {
 }
 
 /// Outside a sketch: the SKETCH-tab command bound to `key` that a new sketch would start. Not
-/// Normal/Construction (a mode of the drawing in progress), the Finish Sketch panel, nor a Modify
-/// tool other than Offset, which offsets a face sketch's projected edges.
+/// Normal/Construction (a mode of the drawing in progress), the Finish Sketch panel, a Modify
+/// tool other than Offset, or 3D Brush, which starts directly from Model.
 fn sketch_tool_for(app: &SolveApp, key: &str) -> Option<&'static str> {
     if app.session.active_sketch.is_some() || crate::render_workspace::active(app) {
         return None;
     }
     commands_for(app, key).into_iter().find(|id| {
         solidcraft_engine::find_command(id).is_some_and(|c| {
-            c.tab == "SKETCH" && c.panel != "FINISH SKETCH" && (c.panel != "MODIFY" || c.id == "sketch.offset") && c.id != "sketch.construction"
+            c.tab == "SKETCH"
+                && c.panel != "FINISH SKETCH"
+                && (c.panel != "MODIFY" || c.id == "sketch.offset")
+                && !matches!(c.id, "sketch.construction" | crate::brush_3d::COMMAND)
         })
     })
 }
@@ -704,10 +809,10 @@ pub fn reset(app: &mut SolveApp, id: Option<&str>) {
 /// app keeps for itself, and keys one of the user's own keys already holds.
 fn profile_picker(app: &mut SolveApp, ui: &mut egui::Ui) {
     use crate::keyboard_profiles::{DEFAULT, all, chosen};
-    let standard = app.tr("prefs.keyboard_profile_default");
+    let standard = tr!(app, "prefs.keyboard_profile_default");
     let current = chosen(app).map_or(standard, |p| p.label.as_str());
     ui.horizontal_wrapped(|ui| {
-        ui.label(app.tr("prefs.keyboard_profile")).backing_on_hover_text(app.tr("prefs.keyboard_profile_tip"));
+        ui.label(tr!(app, "prefs.keyboard_profile")).backing_on_hover_text(tr!(app, "prefs.keyboard_profile_tip"));
         if app.keymap.read_only {
             ui.label(egui::RichText::new(current).strong());
             return;
@@ -736,11 +841,8 @@ fn profile_picker(app: &mut SolveApp, ui: &mut egui::Ui) {
         .map(|left| {
             let key = crate::ui_kit::chord_label(&left.key);
             match left.taken_by {
-                None => solidcraft_ui_text::format("prefs.keyboard_profile_reserved", &[("key", &key), ("command", command(left.command))]),
-                Some(other) => solidcraft_ui_text::format(
-                    "prefs.keyboard_profile_taken",
-                    &[("key", &key), ("command", command(left.command)), ("other", command(other))],
-                ),
+                None => tr!("prefs.keyboard_profile_reserved", key = &key, command = command(left.command)),
+                Some(other) => tr!("prefs.keyboard_profile_taken", key = &key, command = command(left.command), other = command(other)),
             }
         })
         .collect();
@@ -753,16 +855,16 @@ fn profile_picker(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// the keyboard profile (#15302).
 fn key_source(app: &SolveApp, id: &str) -> Option<String> {
     if app.keymap.custom.contains_key(id) {
-        return Some(app.tr("keymap.changed_by_you").to_string());
+        return Some(tr!(app, "keymap.changed_by_you").to_string());
     }
     let profile = crate::keyboard_profiles::chosen(app).filter(|p| p.base.contains_key(id))?;
-    Some(solidcraft_ui_text::format("keymap.from_profile", &[("profile", &profile.label)]))
+    Some(tr!("keymap.from_profile", profile = &profile.label))
 }
 
 fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
     use crate::tool_modifiers::{Platform, PreviewModifier};
     let platform = Platform::of(ui.ctx());
-    let label = app.tr("prefs.preview_reselect_modifier");
+    let label = tr!(app, "prefs.preview_reselect_modifier");
     let binding = app.preferences.preview_reselect_modifier;
     let key = binding.shown_label(platform, app);
     if !query.is_empty() && ![label, "preview_reselect", key, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
@@ -835,7 +937,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             Recording::MultipleKeys => {
                 app.keymap.capturing = None;
-                app.keymap.message = Some(app.tr("ui.shortcut_multiple_keys").to_string());
+                app.keymap.message = Some(tr!(app, "ui.shortcut_multiple_keys").to_string());
             }
             Recording::Complete(name) => {
                 app.keymap.capturing = None;
@@ -861,13 +963,13 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::scope(ui, |ui| {
         if !filtering {
             let t = solidcraft_theme::Tokens::get();
-            let edit_label = if app.keymap.read_only { app.tr_label("Edit shortcuts") } else { app.tr("install.done") };
+            let edit_label = if app.keymap.read_only { app.tr_label("Edit shortcuts") } else { tr!(app, "install.done") };
             let actions_width = ui_kit::ContentWidth::button(ui, edit_label)
-                + ui_kit::icon_label_width(ui, app.tr("prefs.profile_export"), Some("export_tray"), false)
+                + ui_kit::icon_label_width(ui, tr!(app, "prefs.profile_export"), Some("export_tray"), false)
                 + if app.keymap.read_only {
                     0.0
                 } else {
-                    ui_kit::icon_label_width(ui, app.tr("prefs.shortcuts_import"), Some("import_tray"), false) + t.space_8
+                    ui_kit::icon_label_width(ui, tr!(app, "prefs.shortcuts_import"), Some("import_tray"), false) + t.space_8
                 }
                 + t.space_8 * 2.0;
             ui.horizontal_wrapped(|ui| {
@@ -895,20 +997,20 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                         app.keymap.read_only = false;
                     }
                 } else {
-                    let done = ui_kit::button(ui, app.tr("install.done"), ui_kit::Button::Primary);
+                    let done = ui_kit::button(ui, tr!(app, "install.done"), ui_kit::Button::Primary);
                     crate::scenario::publish_target("keymap:done", done.rect);
                     if done.clicked() {
                         action = Some((String::new(), "done"));
                     }
                 }
-                let export = ui_kit::icon_label_button(ui, app.tr("prefs.profile_export"), "export_tray", true, false)
+                let export = ui_kit::icon_label_button(ui, tr!(app, "prefs.profile_export"), "export_tray", true, false)
                     .backing_on_hover_text(app.tr_label("Keys, S box favorites and the toolbar, as a file"));
                 crate::scenario::publish_target("keymap:export", export.rect);
                 if export.clicked() {
                     action = Some((String::new(), "export"));
                 }
                 if !app.keymap.read_only {
-                    let import = ui_kit::icon_label_button(ui, app.tr("prefs.shortcuts_import"), "import_tray", true, false);
+                    let import = ui_kit::icon_label_button(ui, tr!(app, "prefs.shortcuts_import"), "import_tray", true, false);
                     crate::scenario::publish_target("keymap:import", import.rect);
                     if import.clicked() {
                         action = Some((String::new(), "import"));
@@ -919,14 +1021,14 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ui_kit::text(ui, app.tr_label("Read-only list: shortcuts can't be changed here."), ui_kit::Text::Note("shortcut_read_only"));
             }
             profile_picker(app, ui);
-            ui_kit::checkbox(ui, app.tr("ui.sketch_keys_only"), &mut app.preferences.sketch_keys_only)
-                .backing_on_hover_text(app.tr("ui.sketch_keys_only_tip"));
+            ui_kit::checkbox(ui, tr!(app, "ui.sketch_keys_only"), &mut app.preferences.sketch_keys_only)
+                .backing_on_hover_text(tr!(app, "ui.sketch_keys_only_tip"));
             if let Some(chosen) = outcome(app, ui) {
                 action = Some((String::new(), chosen));
             }
             if app.keymap.capturing.is_some() {
                 let hint = ctx.input(|input| app.keymap.recorder.hint(input));
-                ui_kit::text(ui, app.tr(hint), ui_kit::Text::Hint("shortcut_capture_state"));
+                ui_kit::text(ui, app.tr_by_id(hint), ui_kit::Text::Hint("shortcut_capture_state"));
             }
         }
         let q = if filtering { app.prefs_window.shell.filter.trim().to_lowercase() } else { app.keymap.filter.to_lowercase() };
@@ -974,7 +1076,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 groups.push((group, vec![(c, keys, label)]));
             }
         }
-        let shortcut_title = app.tr("prefs.shortcuts").to_string();
+        let shortcut_title = tr!(app, "prefs.shortcuts").to_string();
         let mut paint = |ui: &mut egui::Ui| {
             if filtering {
                 if let Some(chosen) = outcome(app, ui) {
@@ -982,11 +1084,11 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
                 if app.keymap.capturing.is_some() {
                     let hint = ctx.input(|input| app.keymap.recorder.hint(input));
-                    ui_kit::text(ui, app.tr(hint), ui_kit::Text::Hint("shortcut_capture_state"));
+                    ui_kit::text(ui, app.tr_by_id(hint), ui_kit::Text::Hint("shortcut_capture_state"));
                 }
             }
             if count == 0 {
-                ui_kit::text(ui, app.tr("keymap.empty"), ui_kit::Text::Hint("shortcuts_empty"));
+                ui_kit::text(ui, tr!(app, "keymap.empty"), ui_kit::Text::Hint("shortcuts_empty"));
             }
             for (group, rows) in &groups {
                 ui_kit::section_heading(ui, group);
@@ -1103,10 +1205,10 @@ fn shortcut_row(
     }
     for (slot, text, _) in &mut slots {
         if capturing && *slot == app.keymap.slot {
-            *text = app.keymap.recorder.preview().unwrap_or_else(|| app.tr("prefs.shortcuts_press").to_owned());
+            *text = app.keymap.recorder.preview().unwrap_or_else(|| tr!(app, "prefs.shortcuts_press").to_owned());
         }
     }
-    let unassigned = solidcraft_ui_text::tr("prefs.shortcuts_not_assigned");
+    let unassigned = tr!("prefs.shortcuts_not_assigned");
     let widths: Vec<f32> = slots
         .iter()
         .map(|(slot, text, assigned)| {
@@ -1266,11 +1368,7 @@ fn outcome(app: &SolveApp, ui: &mut egui::Ui) -> Option<&'static str> {
     }
     if let Some((_, key, _, _)) = app.keymap.conflict.clone() {
         ui.horizontal_wrapped(|ui| {
-            let replace = ui_kit::button(
-                ui,
-                solidcraft_ui_text::format("keymap.use_anyway", &[("key", &crate::ui_kit::chord_label(&key))]),
-                ui_kit::Button::Normal,
-            );
+            let replace = ui_kit::button(ui, tr!("keymap.use_anyway", key = &crate::ui_kit::chord_label(&key)), ui_kit::Button::Normal);
             crate::scenario::publish_target("keymap:replace", replace.rect);
             if replace.clicked() {
                 chosen = Some("replace");
@@ -1748,7 +1846,7 @@ mod tests {
         h.call("ui.key", json!({"key":"SuperLeft","pressed":false,"shift":true}));
         assert!(h.widget("Shift+…").is_some(), "remove released modifiers before an ordinary key");
         h.call("ui.key", json!({"key":"ShiftLeft","pressed":false}));
-        assert!(h.widget(h.app.tr("prefs.shortcuts_press")).is_some(), "the empty recorder explains the next step");
+        assert!(h.widget(h.app.tr_by_id("prefs.shortcuts_press")).is_some(), "the empty recorder explains the next step");
         assert_eq!(effective(&h.app, "solid.chamfer"), None);
         h.call("ui.key", json!({"key":"ShiftRight","pressed":true,"shift":true}));
         h.call("ui.key", json!({"key":"C","pressed":true,"shift":true}));
@@ -1802,6 +1900,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The frames' chord keys, as `chord_keys_on` reads them, named as shortcuts.
+    fn chord_names(frames: Vec<Vec<egui::Event>>, windows: bool) -> Vec<Vec<String>> {
+        let ctx = crate::fonts::test_context();
+        frames
+            .into_iter()
+            .map(|events| {
+                let mut names = Vec::new();
+                let raw = egui::RawInput { events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    names = ui.input(|input| {
+                        chord_keys_on(input, windows).into_iter().filter(|c| c.pressed).map(|c| key_name(c.key, c.modifiers)).collect()
+                    });
+                });
+                out.textures_delta.clear();
+                names
+            })
+            .collect()
+    }
+
+    /// #23867: on Windows, with a layout that has AltGr, winit reports neither Ctrl nor Alt while
+    /// the right Alt key is down. Shortcuts take that AltGr as Ctrl+Alt, as Windows does; a right
+    /// Alt that reports Alt, and other platforms, are unchanged.
+    #[test]
+    fn altgr_is_ctrl_alt_in_shortcuts_on_windows() {
+        use egui::{Key, Modifiers};
+        let ctrl_alt = Modifiers { ctrl: true, alt: true, command: true, ..Default::default() };
+        assert_eq!(with_altgr(Modifiers::NONE, true, true), ctrl_alt);
+        assert_eq!(with_altgr(Modifiers::SHIFT, true, true), ctrl_alt | Modifiers::SHIFT);
+        assert_eq!(with_altgr(Modifiers::NONE, false, true), Modifiers::NONE, "AltGr not held");
+        assert_eq!(with_altgr(Modifiers::NONE, true, false), Modifiers::NONE, "not Windows");
+        assert_eq!(with_altgr(Modifiers::ALT, true, true), Modifiers::ALT, "a right Alt that is Alt");
+        let altgr_t = || {
+            vec![
+                event(Key::AltRight, true, Modifiers::NONE),
+                event(Key::T, true, Modifiers::NONE),
+                event(Key::T, false, Modifiers::NONE),
+                event(Key::AltRight, false, Modifiers::NONE),
+                event(Key::T, true, Modifiers::NONE),
+            ]
+        };
+        // AltGr itself stays a bare Alt key; T is Ctrl+Alt+T while it is held, and T after.
+        assert_eq!(chord_names(vec![altgr_t()], true), [["Alt", "Ctrl+Alt+T", "T"]]);
+        assert_eq!(chord_names(vec![altgr_t()], false), [["Alt", "T", "T"]]);
+        // A layout without AltGr: the right Alt key reports Alt.
+        let alt_t = vec![event(Key::AltRight, true, Modifiers::ALT), event(Key::T, true, Modifiers::ALT)];
+        assert_eq!(chord_names(vec![alt_t], true), [["Alt", "Alt+T"]]);
+        // Held from an earlier frame, released in a later one.
+        let frames = vec![
+            vec![event(Key::AltRight, true, Modifiers::NONE)],
+            vec![event(Key::T, true, Modifiers::NONE), event(Key::T, false, Modifiers::NONE)],
+            vec![event(Key::AltRight, false, Modifiers::NONE)],
+            vec![event(Key::T, true, Modifiers::NONE)],
+        ];
+        assert_eq!(chord_names(frames, true), [vec!["Alt"], vec!["Ctrl+Alt+T"], vec![], vec!["T"]]);
+    }
+
+    /// #23867: AltGr+T records as Ctrl+Alt+T on Windows, and AltGr held alone previews Ctrl+Alt.
+    #[test]
+    fn recorder_records_altgr_as_ctrl_alt_on_windows() {
+        use egui::{Key, Modifiers};
+        for (windows, held, expected) in [
+            (true, Modifiers::NONE, "Ctrl+Alt+T"),
+            (false, Modifiers::NONE, "T"),
+            // A layout without AltGr: the right Alt key is Alt.
+            (true, Modifiers::ALT, "Alt+T"),
+        ] {
+            let ctx = crate::fonts::test_context();
+            let mut recorder = Recorder::default();
+            for (time, events, complete) in [
+                (0.0, vec![egui::Event::ModifiersChanged(held), event(Key::AltRight, true, held)], false),
+                (0.5, vec![], false),
+                (0.6, vec![event(Key::T, true, held)], false),
+                (0.7, vec![event(Key::T, false, held)], false),
+                (0.8, vec![event(Key::AltRight, false, Modifiers::NONE), egui::Event::ModifiersChanged(Modifiers::NONE)], false),
+                (1.9, vec![], true),
+            ] {
+                let raw = egui::RawInput { time: Some(time), events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let result = ui.input(|input| recorder.update_on(input, windows));
+                    if complete {
+                        assert!(matches!(result, Recording::Complete(ref binding) if binding == expected), "{expected}");
+                    } else {
+                        assert!(matches!(result, Recording::Waiting), "{expected} at {time}");
+                    }
+                });
+                out.textures_delta.clear();
+                if time == 0.5 && windows && held.is_none() {
+                    let preview = format!("{}…", crate::ui_kit::chord_label("Ctrl+Alt+"));
+                    assert_eq!(recorder.preview(), Some(preview), "AltGr alone previews Ctrl+Alt");
+                }
+            }
+        }
+    }
+
+    /// #23867: a key bound to Ctrl+Alt+Z runs from AltGr+Z on Windows, but not while a text
+    /// field has the keyboard, where AltGr types.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn altgr_runs_a_ctrl_alt_shortcut_on_windows_but_not_in_a_text_field() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10})).unwrap();
+        bind(&mut h.app, "edit.undo", "Ctrl+Alt+Z", true).unwrap();
+        let altgr_z = |h: &mut crate::scenario::Harness| {
+            h.step(&json!({"key": "AltRight", "pressed": true})).unwrap();
+            h.step(&json!({"key": "Z"})).unwrap();
+            h.step(&json!({"key": "AltRight", "pressed": false})).unwrap();
+            h.frames(2);
+        };
+        let done = h.app.session.undo.len();
+        h.call("ui.palette", json!({}));
+        h.frames(3);
+        altgr_z(&mut h);
+        assert_eq!(h.app.session.undo.len(), done, "AltGr types in the palette's field");
+        h.call("ui.palette", json!({"open": false}));
+        h.frames(2);
+        h.step(&json!({"key": "Z"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.undo.len(), done, "Z alone is not Ctrl+Alt+Z");
+        altgr_z(&mut h);
+        assert_eq!(h.app.session.undo.len(), done - 1, "AltGr+Z is Ctrl+Alt+Z");
     }
 
     #[test]
@@ -2181,8 +2402,8 @@ mod tests {
         assert!(bind(&mut a, "sketch.point", "Shift+Q", false).is_err(), "{}", everywhere.id);
         assert!(bind(&mut a, "solid.revolve", "Shift+Q", false).is_err(), "{}", everywhere.id);
         // And the other way round.
-        bind(&mut a, "sketch.point", "Shift+W", false).unwrap();
-        assert!(bind(&mut a, everywhere.id, "Shift+W", false).is_err(), "{}", everywhere.id);
+        bind(&mut a, "sketch.point", "Shift+Y", false).unwrap();
+        assert!(bind(&mut a, everywhere.id, "Shift+Y", false).is_err(), "{}", everywhere.id);
     }
 
     /// #4582: the Keyboard Shortcuts page named a bound Shift key "Shift+ShiftLeft": the modifier
@@ -2251,7 +2472,7 @@ mod tests {
         // Nothing was started yet: Repeat says so and starts nothing.
         h.step(&json!({"key": "R", "shift": true})).unwrap();
         assert!(h.app.dialog.is_none() && h.app.tool.is_none());
-        assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(h.app.tr("ui.repeat_nothing")));
+        assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(h.app.tr_by_id("ui.repeat_nothing")));
         h.step(&json!({"start": "solid.box"})).unwrap();
         h.frames(2);
         assert!(h.app.dialog.is_some(), "Box opens its dialog");

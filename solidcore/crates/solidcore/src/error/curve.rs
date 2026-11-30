@@ -19,6 +19,7 @@
 //! | [`CurveFailure::InfiniteTangent`], [`CurveFailure::ZeroTangent`], [`CurveFailure::PointOnCurveWhenMaximising`] | `SM_ERR` |
 //! | [`CurveFailure::LengthBelowFloor`]   | `SM_ERR`                 |
 //! | [`CurveFailure::LengthPastPieceCap`] | `SM_ERR`                 |
+//! | [`CurveFailure::LengthNotEnclosed`]  | `SM_ERR`                 |
 //! | [`CurveFailure::Missing`]            | `SM_ERR_NULL_POINTER`    |
 //! | [`CurveFailure::PieceOutsideSpan`]   | `SM_ERR`                 |
 //! | [`CurveFailure::PointSolveOptionMissing`] | `SM_ERR_NULL_POINTER` |
@@ -218,6 +219,12 @@ pub enum CurveFailure {
         floor: f64,
         /// The pieces the halving used.
         pieces: usize,
+    },
+    /// No length bracket exists here: the evaluation of the curve has no rounding bound, so
+    /// none is certified (`why` says which). [`ErrorKind::NotWithinTolerance`].
+    LengthNotEnclosed {
+        /// Why no bracket is given.
+        why: &'static str,
     },
     /// A length bracket was asked `asked` wide, and the curve was halved into its most
     /// pieces, `pieces`, with its bracket still `reached` wide: it could narrow further but
@@ -730,6 +737,7 @@ impl CurveFailure {
             | Self::KnotPastBreaks { .. }
             | Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
+            | Self::LengthNotEnclosed { .. }
             | Self::LineDistanceNotAboveTolerance { .. }
             | Self::LocalSolveFailed
             | Self::MidTangentOffChord { .. }
@@ -864,6 +872,7 @@ impl CurveFailure {
             | Self::JoinOtherNotStraight { .. }
             | Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
+            | Self::LengthNotEnclosed { .. }
             | Self::StartsApart { .. }
             | Self::SubdivisionCap { .. } => ErrorKind::NotWithinTolerance,
             Self::Failed(_)
@@ -964,6 +973,7 @@ impl CurveFailure {
             | Self::ZeroTangent { .. } => true,
             Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
+            | Self::LengthNotEnclosed { .. }
             | Self::PieceOutsideSpan { .. } => false,
         }
     }
@@ -980,6 +990,7 @@ impl core::fmt::Display for CurveFailure {
                 f,
                 "a length bracket {asked:e} wide was asked, below the {floor:e} its rounding over {pieces} pieces allows"
             ),
+            Self::LengthNotEnclosed { why } => write!(f, "no certified length: {why}"),
             Self::LengthPastPieceCap {
                 asked,
                 reached,
