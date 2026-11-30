@@ -124,7 +124,7 @@ fn relief_rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot) -> bool {
         });
     }
     tipped(ui, "ui.tab_slot.relief_tab_roots_tip", |ui| {
-        row(ui, "", |ui| checkbox(ui, &tr!(app, "ui.tab_slot.relief_tab_roots"), &mut t.relief_tab_roots)).changed()
+        row(ui, "", |ui| checkbox(ui, tr!(app, "ui.tab_slot.relief_tab_roots"), &mut t.relief_tab_roots)).changed()
     });
     enter
 }
