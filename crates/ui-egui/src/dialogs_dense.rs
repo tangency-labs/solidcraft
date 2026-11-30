@@ -1082,6 +1082,16 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         }
         _ => enter |= additional_rows(app, d, ui),
     }
+    if d.editing.is_some()
+        && !matches!(d.kind, Kind::Extrude { .. })
+        && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
+    {
+        let mut name = name.to_string();
+        form_row(ui, "Name", |ui| {
+            enter |= ui_kit::text_field(ui, &mut name, "").0;
+        });
+        d.extra.insert("feature_edit_name".into(), json!(name));
+    }
     crate::hole_presets::options(app, ui, d);
     enter |= body_name_row(d, ui);
     error_rows(app, ctx, d, ui);
@@ -2151,9 +2161,8 @@ fn measure_rows(
                 true,
             ));
         }
-        let delta = b - a;
-        for (label, value) in [("ΔX", delta.x), ("ΔY", delta.y), ("ΔZ", delta.z)] {
-            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value.abs(), 1, *dual), None, true));
+        for (label, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
+            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value, 1, *dual), None, true));
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
@@ -2239,9 +2248,19 @@ fn measure_rows(
     });
 }
 
+/// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.
+pub(crate) const AXIS_OFFSETS: [&str; 3] = ["ΔX", "ΔY", "ΔZ"];
+
+/// How far apart a measured distance's two ends `a` and `b` are along X, Y and Z, each without
+/// its sign: the Measure tool's ΔX, ΔY and ΔZ (quick measurement lists the same).
+pub(crate) fn axis_offsets(a: Vec3, b: Vec3) -> [f64; 3] {
+    let delta = b - a;
+    [delta.x.abs(), delta.y.abs(), delta.z.abs()]
+}
+
 /// The axis (0, 1, 2) whose offset a Measure row with this key shows.
 fn offset_axis(key: &str) -> Option<usize> {
-    ["ΔX", "ΔY", "ΔZ"].iter().position(|axis| *axis == key)
+    AXIS_OFFSETS.iter().position(|axis| *axis == key)
 }
 
 /// The origin planes the view sees edge-on, as lines with nothing to click (#17606): in a top
@@ -3434,9 +3453,9 @@ mod tests {
                 let disabled = tree
                     .nodes
                     .iter()
-                    .find_map(|(_, node)| (node.role() == egui::accesskit::Role::Button && node.label() == Some("OK")).then(|| node.is_disabled()))
+                    .find_map(|(_, node)| (node.role() == egui::accesskit::Role::Button && node.label() == Some("Done")).then(|| node.is_disabled()))
                     .unwrap();
-                assert_eq!(disabled, count == 0, "OK follows the actual required edge selection");
+                assert_eq!(disabled, count == 0, "Done follows the actual required edge selection");
             }
             let mut output = h.ctx.run_ui(
                 egui::RawInput {
@@ -3454,7 +3473,7 @@ mod tests {
                 (field.width() - scenario::rect_of("dialog:control:Edges").unwrap().width()).abs() < 0.02,
                 "clear is inside the full field (allow egui subpixel rounding)"
             );
-            assert!(h.widget("OK").is_some());
+            assert!(h.widget("Done").is_some());
             if count == 0 {
                 h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
                 assert!(h.app.dialog.is_some(), "invalid OK stays disabled");

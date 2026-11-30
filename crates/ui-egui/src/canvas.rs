@@ -486,6 +486,20 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::contains_pointer(app, p)
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
+        || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
+}
+
+/// Quick measurement's open X, Y and Z distances (#24308): the measured line and its X, Y and Z
+/// path with their labels, drawn and dragged as the Measure tool's are.
+fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
+    let Some(r) = app.quick_measure.details().cloned() else { return };
+    let mut labels = std::mem::take(&mut app.quick_measure.labels);
+    labels.start_frame();
+    if !ui.input(|i| i.pointer.primary_down()) {
+        labels.grab = None;
+    }
+    measure_line(app, ui, painter, proj, &r, None, &mut labels, false);
+    app.quick_measure.labels = labels;
 }
 
 /// Draw the manipulator and the value box (called by the viewport after the model is drawn).
@@ -496,6 +510,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if app.applying.is_some() {
         return;
     }
+    quick_measure_paths(app, ui, painter, proj);
     let Some(mut d) = app.dialog.take() else { return };
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {

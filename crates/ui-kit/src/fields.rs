@@ -2672,7 +2672,9 @@ fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8,
 /// (what stands in for a value there); `""` for none.
 pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_tab: bool, hint: &str) -> Response {
     let t = Tokens::get();
-    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0);
+    // Its frame's side margins are the theme's text-edit padding.
+    let margins = 2.0 * ui.spacing().button_padding.x;
+    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0, margins);
     // At least that wide: in an area the space left is last frame's width, which can't grow.
     let mut edit = egui::TextEdit::singleline(value).id(id).desired_width(width).min_size(vec2(width, 0.0)).background_color(t.input_fill());
     if !hint.is_empty() {
@@ -2699,11 +2701,13 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
 }
 
 /// How wide a value field on the canvas is: `base` for a number, as wide as an expression typed
-/// into it (parameter names, a formula), up to three times `base`.
-fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32) -> f32 {
+/// into it (parameter names, a formula), up to three times `base`. `room` is what it needs beside
+/// its text: a field's own side margins, both together, which also hold the cursor after the
+/// last character. Narrower, the field slides its text left while it is edited and cuts off its
+/// first character (#21922).
+fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32, room: f32) -> f32 {
     let text = ui.fonts_mut(|fonts| fonts.layout_no_wrap(value.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
-    // Room for the cursor after the last character.
-    (text + Tokens::get().space_6).clamp(base, base * 3.0)
+    (text + room).clamp(base, base * 3.0)
 }
 
 /// Placement editor whose owner routes Enter and Tab (including rejected expressions).
@@ -2711,7 +2715,9 @@ fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32) -> f32 {
 pub fn placement_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_body);
-    let size = placement_field_content_size(ui, value);
+    // As wide as its text with the side margins `text_input` gives it, within the room its owner
+    // keeps for it (the content size and those margins).
+    let size = vec2(grown_width(ui, value, &font, placement_base(), 2.0 * t.form_inset), placement_field_content_size(ui, value).y);
     // egui 0.37 floors a text edit's height at the theme's interact height: lower it for this one.
     let interact = std::mem::replace(&mut ui.spacing_mut().interact_size.y, size.y);
     let mut response = ui.add(
@@ -2783,7 +2789,14 @@ pub fn placement_field_content_size(ui: &Ui, value: &str) -> egui::Vec2 {
     let font = egui::FontId::proportional(t.font_body);
     // Retain the native hit target: a taller editor would intercept nearby sketch picks.
     let height = ui.fonts_mut(|fonts| fonts.row_height(&font)) + ui.spacing().extra_text_line_spacing + t.space_4;
-    vec2(grown_width(ui, value, &font, t.control_height * 3.0 - t.space_6), height)
+    // Room for the cursor after the last character.
+    vec2(grown_width(ui, value, &font, placement_base(), t.space_6), height)
+}
+
+/// A placement editor's width for a number.
+fn placement_base() -> f32 {
+    let t = Tokens::get();
+    t.control_height * 3.0 - t.space_6
 }
 
 #[cfg(test)]
