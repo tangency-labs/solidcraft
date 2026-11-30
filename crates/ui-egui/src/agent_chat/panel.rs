@@ -1899,8 +1899,7 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
     };
     let name = config_name(option);
     let service_tier = is_service_tier_option(option);
-    let heading = if service_tier { label.as_str() } else { name };
-    let tip = [heading, option.description.as_str(), current.map_or("", |choice| choice.description.as_str())]
+    let tip = [label.as_str(), option.description.as_str(), current.map_or("", |choice| choice.description.as_str())]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
