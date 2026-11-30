@@ -474,10 +474,52 @@ fn convex_piece(prims: &[Prim]) -> Option<Vec<Vec2>> {
     convex.then_some(pts)
 }
 
-/// Whether every piece keeps `w` clear of the outline as drawn (measured at each of its pieces'
-/// ends and middles and at the outline's corners, and never crossing it), for the fields' outlines
+/// The points of `p` among which lies its nearest point to `q` when the two do not cross: its
+/// ends, and where it faces the centre of an arc `q` (the foot of the perpendicular on a segment;
+/// the two points on an arc's line of centres that lie within its sweep).
+fn facing_points(p: &Prim, q: &Prim) -> [Option<Vec2>; 4] {
+    let facing = match (*p, *q) {
+        (Prim::Line { a, b, .. }, Prim::Arc { c, .. }) => {
+            let d = b - a;
+            let l = d.dot(d);
+            let t = (c - a).dot(d) / l;
+            [
+                (l > 0.0 && (0.0..=1.0).contains(&t)).then(|| a + d * t),
+                None,
+            ]
+        }
+        (Prim::Arc { c: pc, r, .. }, Prim::Arc { c, .. }) if pc.distance(c) > 0.0 => {
+            let toward = det::atan2(c.y - pc.y, c.x - pc.x);
+            [toward, toward + PI].map(|ang| {
+                let (s, co) = det::sin_cos(ang);
+                p.contains_angle(ang, 0.0)
+                    .then(|| pc + Vec2::new(co, s) * r)
+            })
+        }
+        _ => [None, None],
+    };
+    let [f0, f1] = facing;
+    [Some(p.start()), Some(p.end()), f0, f1]
+}
+
+/// The closest approach of two pieces that do not cross: two segments come closest at an end of
+/// one, and a segment or an arc comes closest to an arc at an end or on the arc's line of centres
+/// (`facing_points`).
+fn closest_approach(p: &Prim, q: &Prim) -> f64 {
+    let one_way = |p: &Prim, q: &Prim| {
+        facing_points(p, q)
+            .into_iter()
+            .flatten()
+            .map(|x| q.distance(x))
+            .fold(f64::INFINITY, f64::min)
+    };
+    one_way(p, q).min(one_way(q, p))
+}
+
+/// Whether every piece keeps `w` clear of the outline as drawn (by the closest approach of each
+/// of its pieces to each outline piece, and never crossing it), for the fields' outlines
 /// (`fields`) and the keep-outs' (`keepouts`) as asked.
-fn keeps_rim(
+pub(crate) fn keeps_rim(
     outline: &Region,
     (fields, keepouts): (bool, bool),
     pieces: &[(Vec<Prim>, f64)],
@@ -491,16 +533,7 @@ fn keeps_rim(
                 _ => fields,
             })
             .filter_map(|&i| outline.prims.get(i))
-            .all(|o| {
-                // The piece's ends and middle against the outline, the outline piece's start
-                // against the piece (the nearest point of a piece passing a corner lies between
-                // its samples), and no crossing.
-                [p.start(), p.mid()]
-                    .iter()
-                    .all(|&x| o.distance(x) >= w - RIM_TOL)
-                    && p.distance(o.start()) >= w - RIM_TOL
-                    && intersections(p, o).is_empty()
-            })
+            .all(|o| intersections(p, o).is_empty() && closest_approach(p, o) >= w - RIM_TOL)
     })
 }
 

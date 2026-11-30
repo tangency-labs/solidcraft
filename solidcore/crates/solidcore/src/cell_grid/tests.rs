@@ -4704,6 +4704,17 @@ fn a_voronoi_keep_out_too_near_the_outline_keeps_its_cells_whole_and_the_rest_fi
 }
 
 #[test]
+fn a_voronoi_rim_is_the_closest_approach_of_a_cell_side_to_a_keep_out_arc() {
+    // The side's ends and middle and the arcs' starts all lie more than a web (1.2) from the
+    // other piece, but the circle's lowest point (0.72, 3.0) is only 1.1 above the side.
+    let keepout = Region::from_loops(vec![arc_loop(v(0.72, 4.0), 1.0)], 5.0);
+    let side = |y: f64| vec![(vec![Prim::line(v(-4.0, y), v(2.0, y))], 0.0)];
+    assert!(!voronoi::keeps_rim(&keepout, (true, true), &side(1.9), 1.2));
+    // A web below the lowest point is clear.
+    assert!(voronoi::keeps_rim(&keepout, (true, true), &side(1.7), 1.2));
+}
+
+#[test]
 fn a_snap_inset_is_refused_with_voronoi_cells() {
     // A voronoi grid has no lattice lines to move an edge in along: an inset would be ignored.
     let field = [rect(0.0, 0.0, 40.0, 30.0)];
