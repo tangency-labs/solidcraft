@@ -553,7 +553,7 @@ fn seam_rows(app: &SolveApp, ui: &mut egui::Ui, seams: &SeamContinuity) {
     use crate::ui_kit::StatusTone;
     if let Some(message) = &seams.message {
         let not_run = tr!(app, "forms.diagnostics.not_run");
-        ui.label(tr!(app, "forms.diagnostics.check_line", check = tr!(app, "forms.diagnostics.seams"), status = not_run));
+        ui.label(solidcraft_ui_text::format("forms.diagnostics.check_line", &[("check", tr!(app, "forms.diagnostics.seams")), ("status", not_run)]));
         crate::ui_kit::status_line(ui, message, StatusTone::Dim);
         return;
     }

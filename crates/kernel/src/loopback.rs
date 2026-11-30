@@ -105,6 +105,10 @@ impl HeldBody for Loopback {
         Some(self.body.face_hits_by_ray(origin, direction).map_err(BackendError::from))
     }
 
+    fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+        Some(Ok(crate::topology::of_record(self.body.record())))
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
@@ -161,6 +165,8 @@ mod tests {
             solid.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0))
         );
         assert!(!held.is_surface());
+        let given = held.held_body().and_then(|h| h.topology()).unwrap().unwrap();
+        assert_eq!(crate::topology::canonical(&given).unwrap().0, crate::topology::record_topology(solid.record()));
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 

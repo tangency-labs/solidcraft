@@ -96,6 +96,20 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     };
     let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
     let include_ghosted = p.get("include_ghosted").and_then(Value::as_bool).unwrap_or(false);
+    // `bodies` (#24499): only these of the shown bodies, as the headless picker takes them (a name
+    // or a list of names; one that is no body is refused with the same words). Absent or `null`:
+    // every shown body; an empty list names none, so the pixels and rays meet no body.
+    let only: Option<Vec<String>> = if p.get("bodies").is_none_or(Value::is_null) {
+        None
+    } else {
+        let names = solidcraft_engine::params::string_list("view.pick", p, "bodies").map_err(|e| e.to_string())?;
+        let world = app.session.world_state().map_err(|e| e.to_string())?;
+        if let Some(n) = names.iter().find(|n| world.body(n).is_none()) {
+            let refused = solidcraft_engine::cmd::no_body(n, world.bodies.iter().map(|b| b.name.as_str()));
+            return Err(solidcraft_engine::params::bad("view.pick", refused).to_string());
+        }
+        Some(names)
+    };
 
     // The projection the pixels live in: the window's, or a model render's own w×h.
     let (proj, ppp) = if frame {
@@ -149,7 +163,13 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     let st = crate::open_meshing::shown_world(app);
     let bounds = crate::viewport::body_bounds(app, &st);
     let active_bodies = crate::viewport::active_body_names(app);
-    let replaced: &[String] = app.preview.effective_replaced();
+    // A body `bodies` leaves out is passed over as one a preview stands in for: no face, cut cap,
+    // edge or vertex of it answers or hides anything.
+    let mut skipped: Vec<String> = app.preview.effective_replaced().to_vec();
+    if let Some(only) = &only {
+        skipped.extend(st.bodies.iter().filter(|b| !only.contains(&b.name)).map(|b| b.name.clone()));
+    }
+    let replaced: &[String] = &skipped;
     let section = crate::viewport::section_planes(app);
     let wireframe = app.ui.visual_style == 2;
     let slack = crate::viewport::scene_pick_slack(app);
