@@ -2138,7 +2138,13 @@ fn coil_and_loft_to_a_point() {
         json!({"diameter": 40, "revolutions": 1.5, "height": 15, "section": "square", "section_size": 2, "section_position": "outside", "axis": "X"}),
     );
     assert!(rel(volume(&mut s), 4.0 * TAU * 21.0 * 1.5) < 1e-3, "{}", volume(&mut s));
-    assert!(s.execute("solid.coil", &json!({"diameter": 40, "pitch": 1, "revolutions": 3, "section_size": 4})).is_err(), "runs into itself");
+    // Pitch 1 under a 4 mm circle (radius 2, centred at radius 20): three discs 1 apart in every
+    // half-plane. Two adjacent lenses, each 2R² acos(d/2R) − (d/2)√(4R² − d²) = 8 acos(¼) − ½√15, and
+    // the outer pair's lens lies inside the middle disc. Pappus over the turns: 2π · 20 · (3·4π − 2·lens).
+    let mut s = Session::default();
+    run(&mut s, "solid.coil", json!({"diameter": 40, "pitch": 1, "revolutions": 3, "section_size": 4}));
+    let want = std::f64::consts::TAU * 20.0 * (12.0 * std::f64::consts::PI - 16.0 * 0.25f64.acos() + 15f64.sqrt());
+    assert!(rel(volume(&mut s), want) < 1e-9, "{}", volume(&mut s));
     assert!(s.execute("solid.coil", &json!({"diameter": 40, "section_size": 4, "pitch": 8})).is_err(), "two of three");
     // Pyramid: a square lofted to a point.
     let mut s = Session::default();
@@ -2151,6 +2157,61 @@ fn coil_and_loft_to_a_point() {
     run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Base"}, {"sketch": "Top", "point": "apex"}]}));
     assert!(rel(volume(&mut s), 400.0 * 30.0 / 3.0) < 1e-6);
     assert!(s.execute("solid.loft", &json!({"sections": [{"sketch": "Base"}, {"sketch": "Top", "point": "nope"}]})).is_err());
+}
+
+/// #21216: a flat face of a body is a loft section, as it is Extrude's profile. The 20 mm square
+/// top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30): a frustum of square
+/// sections, h/3 · (A₁ + A₂ + √(A₁A₂)) = 20/3 · (400 + 100 + 200). The section follows its face:
+/// `Low` 14 high leaves 16 between them, 16/3 · 700.
+#[test]
+fn a_flat_body_face_is_a_loft_section_and_the_loft_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0], "body_name": "Low", "name": "LowBox"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 30], "body_name": "High"}));
+    let before = s.doc.to_json();
+    run(&mut s, "solid.loft", json!({"sections": [{"face": [0, 0, 10]}, {"face": [1, 2, 30], "body": "High"}], "body_name": "Neck"}));
+    assert!(s.active_sketch.is_none(), "the face sections' sketches are not left open");
+    let frustum = |h: f64| h / 3.0 * 700.0;
+    assert!(rel(body_volume(&s, "Neck"), frustum(20.0)) < 1e-9, "{}", body_volume(&s, "Neck"));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(rel(body_volume(&reopened, "Neck"), frustum(20.0)) < 1e-9);
+    run(&mut s, "timeline.edit", json!({"feature": "LowBox", "set": {"height": "14"}}));
+    assert!(rel(body_volume(&s, "Neck"), frustum(16.0)) < 1e-9, "the section stayed where the face was: {}", body_volume(&s, "Neck"));
+    // A face section joins as a sketch section does; named targets join both boxes.
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+    run(&mut s, "solid.loft", json!({"sections": [{"face": [0, 0, 10]}, {"face": [0, 0, 30]}], "operation": "join", "targets": ["Low", "High"]}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(rel(volume(&mut s), 4000.0 + 1000.0 + frustum(20.0)) < 1e-9, "{}", volume(&mut s));
+    // No face there, a point as near one body as the other, a curved face, a face given with a
+    // sketch: refused, the design unchanged.
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 5, "base": [40, 0, 0]}));
+    let before = s.doc.to_json();
+    for (sections, why) in [
+        (json!([{"face": [0, 0, 10]}, {"face": [0, 0, 100]}]), "no body face"),
+        (json!([{"face": [0, 0, 10]}, {"face": [0, 0, 20]}]), "name one with the section's `body`"),
+        (json!([{"face": [0, 0, 10]}, {"face": [43, 0, 2]}]), "planar"),
+        (json!([{"face": [0, 0, 10], "sketch": "Sketch1"}, {"face": [0, 0, 30]}]), "not both"),
+        (json!([{"face": "top"}, {"face": [0, 0, 30]}]), "point"),
+    ] {
+        let e = s.execute("solid.loft", &json!({"sections": sections})).unwrap_err().to_string();
+        assert!(e.contains(why), "{sections}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{sections}");
+    }
+}
+
+/// A coil cut wider than its pitch: the design's tube (radius 7 to 12, 10 long) less a coil whose
+/// section is 1.7 wide at radius 6 and 0.6 wide at radius 8, at pitch 1.6, 8 turns. The groove's
+/// width at radius r in the wall is 5 − 0.55 r, so the removed volume is (2π/1.6) · 10 · ∫₇⁸ (5 − 0.55 r) r dr.
+#[test]
+fn a_coil_cut_wider_than_its_pitch_removes_the_union_of_its_turns_in_the_app() {
+    use std::f64::consts::{PI, TAU};
+    const DESIGN: &str = r#"{"format":"solidcraft/55","name":"sc-coil-section-wider-than-pitch","units":"mm","params":[],"features":[{"id":1,"name":"Sketch1","suppressed":false,"type":"sketch","plane":{"type":"custom","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}},"sketch":{"points":[{"id":"origin","pos":[0.0,0.0],"fixed":true},{"id":"p1","pos":[0,7],"fixed":false},{"id":"p2","pos":[10,7],"fixed":false},{"id":"p3","pos":[10,12],"fixed":false},{"id":"p4","pos":[0,12],"fixed":false}],"curves":[{"id":"l1","type":"line","a":1,"b":2,"construction":false},{"id":"l2","type":"line","a":2,"b":3,"construction":false},{"id":"l3","type":"line","a":3,"b":4,"construction":false},{"id":"l4","type":"line","a":4,"b":1,"construction":false}],"constraints":[],"counters":{"l":4,"a":0,"c":0,"p":5}}},{"id":2,"name":"Revolve1","suppressed":false,"type":"revolve","sketch":1,"profiles":{"type":"all"},"axis":{"type":"sketch_axis","axis":"x"},"angle":"360 deg","operation":"new_body","convention":"sketch_normal"},{"id":3,"name":"Sketch2","suppressed":false,"type":"sketch","plane":{"type":"custom","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}},"sketch":{"points":[{"id":"origin","pos":[0.0,0.0],"fixed":true},{"id":"p1","pos":[-1.3,8],"fixed":false},{"id":"p2","pos":[-0.7,8],"fixed":false},{"id":"p3","pos":[-0.15,6],"fixed":false},{"id":"p4","pos":[-1.85,6],"fixed":false}],"curves":[{"id":"l1","type":"line","a":1,"b":2,"construction":false},{"id":"l2","type":"line","a":2,"b":3,"construction":false},{"id":"l3","type":"line","a":3,"b":4,"construction":false},{"id":"l4","type":"line","a":4,"b":1,"construction":false}],"constraints":[],"counters":{"l":4,"a":0,"c":0,"p":5}}},{"id":4,"name":"Coil1","suppressed":false,"type":"coil","base":[-1,0,0],"axis":[1,0,0],"sketch":3,"profiles":{"type":"all"},"pitch":"1.6","turns":"8","operation":"cut"}],"next_id":5}"#;
+    let mut s = Session { doc: solidcraft_doc::Document::from_json(DESIGN).unwrap().into(), ..Default::default() };
+    s.refresh();
+    assert!(s.model.results.iter().all(|f| f.error.is_none()), "{:?}", s.model.results);
+    let want = PI * (144.0 - 49.0) * 10.0 - (TAU / 1.6) * 10.0 * (2.5 * (64.0 - 49.0) - (0.55 / 3.0) * (512.0 - 343.0));
+    assert!(rel(volume(&mut s), want) < 1e-9, "{}", volume(&mut s));
 }
 
 /// #20736: `height_measure: overall` sets the coil's height end to end. The section reaches past
@@ -4066,16 +4127,18 @@ fn a_sketch_coil_refuses_profiles_it_cannot_sweep() {
     let e = s.execute("solid.coil", &json!({"sketch": "Two", "revolutions": 3, "pitch": 8})).unwrap_err().to_string();
     assert!(e.contains("one closed profile"), "{e}");
 
-    // The kernel refuses a pitch no larger than the profile's axial extent.
-    let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Section"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -0.5], "p1": [11, 0.5]}));
-    run(&mut s, "sketch.finish", json!({}));
-    let e = s.execute("solid.coil", &json!({"sketch": "Section", "revolutions": 3, "pitch": 0.5})).unwrap_err().to_string();
-    assert!(e.contains("runs into itself"), "{e}");
-    // A section exactly one pitch wide is named as touching turns, with the way out, not as a bad profile (#14490).
-    let e = s.execute("solid.coil", &json!({"sketch": "Section", "revolutions": 3, "pitch": 1})).unwrap_err().to_string();
-    assert!(e.contains("turns touch") && e.contains("slightly smaller"), "{e}");
+    // A rectangle 1 wide (area 1) at radius 10 to 11, three turns. At pitch 0.5 every half-plane holds
+    // the union of three copies 0.5 apart, 2 long; at pitch 1 they meet flank to flank, 3 long. Pappus
+    // at the centroid's radius 10.5: volume = 2π · 10.5 · length.
+    for (pitch, length) in [(0.5, 2.0), (1.0, 3.0)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Section"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -0.5], "p1": [11, 0.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.coil", json!({"sketch": "Section", "revolutions": 3, "pitch": pitch}));
+        let want = std::f64::consts::TAU * 10.5 * length;
+        assert!(rel(volume(&mut s), want) < 1e-9, "pitch {pitch}: {}", volume(&mut s));
+    }
 }
 
 #[test]

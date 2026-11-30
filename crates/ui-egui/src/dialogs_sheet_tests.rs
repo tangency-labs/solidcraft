@@ -109,8 +109,8 @@ fn flange_window_says_where_the_rule_values_are_changed() {
     // The whole sentence is shown: it wraps over lines rather than being cut to one.
     let line = solidcraft_theme::Tokens::get().font_small * 1.5;
     assert!(note.is_some_and(|r| r.height() > line + solidcraft_theme::Tokens::get().space_4 * 2.0), "{note:?}");
-    let text = solidcraft_ui_text::tr("ui.sheet_flange_rule_values");
-    assert!(text.contains(solidcraft_ui_text::tr("cmd.sheet_manage_rules")), "{text}");
+    let text = tr!("ui.sheet_flange_rule_values");
+    assert!(text.contains(tr!("cmd.sheet_manage_rules")), "{text}");
 }
 
 /// egui wraps a right-to-left note as one string, so the lines of a wrapped Arabic or Hebrew
@@ -130,7 +130,7 @@ fn flange_rule_note_in_arabic_and_hebrew_keeps_its_lines_unwrapped() {
         h.frames(4);
         let lines = {
             let _language = solidcraft_ui_text::scope(language);
-            solidcraft_ui_text::tr("ui.sheet_flange_rule_values").lines().count()
+            tr!("ui.sheet_flange_rule_values").lines().count()
         };
         assert!(lines > 1, "{language}: the note is split at a clause");
         let rows = h
@@ -269,6 +269,28 @@ fn flat_exports_use_the_save_picker() {
         assert!(picks[1].0.ends_with("-Base.dxf"));
         assert_eq!(picks[1].1, vec!["dxf"]);
     }
+}
+
+/// A flat pattern saved to a file named like an English engine sentence says where it went, and
+/// German keeps that name.
+#[cfg(unix)]
+#[test]
+fn german_flat_export_status_keeps_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.preferences.language = "de".into();
+    let _language = solidcraft_ui_text::scope("de");
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    let dir = std::env::temp_dir().join(format!("solidcraft-flat-status-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Stitch result `A` remains open (boundary edges: 2).csv").to_string_lossy().into_owned();
+    let chosen = path.clone();
+    app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+    export_flat(&mut app, "Body1", None);
+    crate::file_picker::tick(&mut app, &crate::fonts::test_context());
+    let line = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(line, format!("Exported {path}"));
 }
 
 #[test]
@@ -2592,7 +2614,7 @@ fn then_with_segments_is_refused_with_a_message() {
     );
     // The guide says the same, so an agent meets the words here and there.
     assert!(
-        include_str!("../../../skills/solidcraft-sheetmetal/reference.md")
+        solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE
             .contains("a split edge takes no `then`; bend each segment's far edge in its own feature"),
         "the guide carries the refusal"
     );

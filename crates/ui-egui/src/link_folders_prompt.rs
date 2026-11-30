@@ -108,7 +108,7 @@ fn list_heights(ctx: &egui::Context, folders: usize) -> (f32, f32, f32) {
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(prompt) = app.link_folders_prompt.iter().find(|p| p.session == app.session.uid) else { return };
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
-    let detail = solidcraft_ui_text::tr("linked_files.other_folders_detail");
+    let detail = tr!("linked_files.other_folders_detail");
     let (height, most, least) = list_heights(ctx, prompt.folders.len());
     let card = solidcraft_theme::Tokens::get().form_card_width;
     let usual = card * 1.5;
@@ -136,10 +136,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // The dialog is as wide as the list: never narrower than a dialog's usual width, nor wider
     // than the window.
     let width = dragged.map_or(usual, |s| (s.x + around).clamp(usual, screen.max(usual)));
-    let mut confirm =
-        ui_kit::Confirm::new(egui::Id::unique("sc_link_folders_prompt"), "help", solidcraft_ui_text::tr("linked_files.other_folders_title"))
-            .actions(solidcraft_ui_text::tr("linked_files.other_folders_load"), solidcraft_ui_text::tr("linked_files.other_folders_not_now"), None)
-            .selected(ui_kit::Action::Cancel);
+    let mut confirm = ui_kit::Confirm::new(egui::Id::unique("sc_link_folders_prompt"), "help", tr!("linked_files.other_folders_title"))
+        .actions(tr!("linked_files.other_folders_load"), tr!("linked_files.other_folders_not_now"), None)
+        .selected(ui_kit::Action::Cancel);
     confirm.window = confirm.window.cards(width / card);
     let (closed, action) = confirm.show(ctx, true, |ui| {
         ui_kit::text(ui, detail, ui_kit::Text::Report("link_folders_prompt", false));
