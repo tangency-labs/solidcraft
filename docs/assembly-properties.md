@@ -10,7 +10,9 @@ view marks the center of mass with its principal axes, numbered and colored as t
 lists them. **Copy matrix**, under the tensor, puts it on the clipboard: three lines of
 tab-separated values at full precision, in the units shown, ready to paste into a spreadsheet
 or code. The window for the whole design is titled just **Properties**; one opened on a
-component, placement or bodies carries its name.
+component, placement or bodies carries its name. Bodies the kernel could not measure, which
+every total leaves out, are named under the totals with the measurement's warnings; the bodies
+whose mesh does not close, which leave the moment of inertia unknown, are named under it.
 
 While the window is open it follows the selection: selecting another component placement shows
 that placement, and selecting bodies shows theirs, so two parts are compared without reopening
@@ -52,13 +54,14 @@ body name, owning component and occurrence path. Physical material density is re
 that original body, so copies keep their material and mass. Values use millimetres, square
 millimetres, cubic millimetres and grams; coordinates use the world frame.
 
-Mass and center of mass account for each body's density. Volume and area are summed over
-placed bodies, including overlapping bodies and repeated instances. Measurements use the
+Mass and center of mass account for each body's density. Volume and area are summed over the
+placed bodies measured, including overlapping bodies and repeated instances. Measurements use the
 kernel's tessellation-based body measurement. An empty component reports zero totals and
 null center of mass and bounding box. A body the kernel cannot measure (a degenerate or
-zero-volume import) is left out of every figure and named in `unmeasured_bodies` and in
-`warnings`, so the others still add up; a failed perforation correction still returns an error
-instead of an uncorrected total. When a closed body's mesh does not close, `total.inertia_g_mm2`
+zero-volume import) is left out of every figure (volume, mass, area, center of mass, bounding
+box and counts) and of `bodies`, and named in `unmeasured_bodies` and in `warnings`, so the
+others still add up; a failed perforation correction still returns an error instead of an
+uncorrected total. When a closed body's mesh does not close, `total.inertia_g_mm2`
 stays null and `total.partial_inertia_g_mm2` gives the tensor of the other closed bodies about
 the same center of mass (that of all the closed bodies), with `total.inertia_omitted_bodies`
 naming the rest. These commands leave geometry, pending placements and undo history unchanged.
