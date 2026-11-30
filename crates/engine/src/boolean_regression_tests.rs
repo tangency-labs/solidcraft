@@ -901,18 +901,63 @@ impl Drop for OwnProcessChild {
     }
 }
 
-/// The most of a child's stdout [`drain_child`] keeps; the rest is read and dropped, so a child that
-/// never stops writing cannot fill this process's memory.
-const OUTPUT_KEPT: usize = 8 << 20;
+/// The most of one pipe's output [`drain_child`] and [`drain_pipe`] keep: the first
+/// [`HEAD_KEPT`] bytes and the last [`TAIL_KEPT`], so a child that never stops writing cannot fill
+/// this process's memory and libtest's summary and a panic message, which come last, survive.
+const OUTPUT_KEPT: usize = HEAD_KEPT + TAIL_KEPT;
+const HEAD_KEPT: usize = 4 << 20;
+const TAIL_KEPT: usize = 4 << 20;
 /// The most one read takes, so a stream with no newline is cut into pieces and not held whole.
 const READ_CHUNK: u64 = 1 << 20;
+/// How much of the end of a line is carried from one read to the next to find [`MEASURING`] across
+/// a read boundary: the marker, and room for trailing white space after it.
+const LINE_END_KEPT: usize = MEASURING.len() + 64;
+
+/// The head and the tail of a byte stream, with a count of the bytes between them that were dropped.
+#[derive(Default)]
+struct HeadAndTail {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    omitted: u64,
+}
+
+impl HeadAndTail {
+    fn push(&mut self, mut data: &[u8]) {
+        let room = HEAD_KEPT - self.head.len();
+        let (first, rest) = data.split_at(room.min(data.len()));
+        self.head.extend_from_slice(first);
+        data = rest;
+        if data.len() >= TAIL_KEPT {
+            self.omitted += (self.tail.len() + data.len() - TAIL_KEPT) as u64;
+            self.tail.clear();
+            data = &data[data.len() - TAIL_KEPT..];
+        } else {
+            let over = (self.tail.len() + data.len()).saturating_sub(TAIL_KEPT);
+            self.tail.drain(..over);
+            self.omitted += over as u64;
+        }
+        self.tail.extend(data);
+    }
+
+    /// Decoded once, whole, so a character cut by a read is not two replacements.
+    fn into_text(self) -> String {
+        let tail: Vec<u8> = self.tail.into_iter().collect();
+        let mut text = String::from_utf8_lossy(&self.head).into_owned();
+        if self.omitted > 0 {
+            text.push_str(&format!("\n[{} bytes omitted]\n", self.omitted));
+        }
+        text.push_str(&String::from_utf8_lossy(&tail));
+        text
+    }
+}
 
 /// Reads `child`'s stdout and stderr to their ends and waits for it, returning its status and
-/// both outputs as text. Both pipes are drained as they fill (a child that writes more than a
-/// pipe holds, 64 KiB, blocks until they are). Bytes are read, not text: output that is not UTF-8
-/// is decoded lossily, and is not the end of the output (`read_line` fails on it, the pipe is then
-/// left unread, and a child that writes more waits for ever). `on_measuring` runs when a stdout
-/// line ends with [`MEASURING`].
+/// both outputs as text, each with its head and tail kept (see [`OUTPUT_KEPT`]). Both pipes are
+/// drained as they fill (a child that writes more than a pipe holds, 64 KiB, blocks until they
+/// are). Bytes are read, not text: output that is not UTF-8 is decoded lossily, and is not the end
+/// of the output (`read_line` fails on it, the pipe is then left unread, and a child that writes
+/// more waits for ever). `on_measuring` runs when a stdout line ends with [`MEASURING`], also when
+/// that line is longer than a read.
 ///
 /// There is no time limit here: a limit that kills the child (see [`wait_child_output`]) does not
 /// stop a grandchild that inherited the pipes and keeps them open, and the pipes are read to their
@@ -921,22 +966,37 @@ fn drain_child(child: &mut OwnProcessChild, mut on_measuring: impl FnMut(&str)) 
     use std::io::{BufRead, Read};
     let errors = drain_pipe(child.take_stderr());
     let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
-    let (mut text, mut bytes) = (String::new(), Vec::new());
+    let mut kept = HeadAndTail::default();
+    let (mut bytes, mut line_end) = (Vec::new(), Vec::new());
+    let mut line_open = false;
+    let mut check = |line_end: &mut Vec<u8>| {
+        // libtest's "test <name> ... " can open the line.
+        let line = String::from_utf8_lossy(line_end);
+        if line.trim_end().ends_with(MEASURING) {
+            on_measuring(&line);
+        }
+        line_end.clear();
+    };
     loop {
         bytes.clear();
         if (&mut stdout).take(READ_CHUNK).read_until(b'\n', &mut bytes).unwrap_or(0) == 0 {
             break;
         }
-        let line = String::from_utf8_lossy(&bytes);
-        // libtest's "test <name> ... " can open the line.
-        if line.trim_end().ends_with(MEASURING) {
-            on_measuring(&line);
+        kept.push(&bytes);
+        line_end.extend_from_slice(&bytes);
+        if line_end.len() > LINE_END_KEPT {
+            line_end.drain(..line_end.len() - LINE_END_KEPT);
         }
-        if text.len() < OUTPUT_KEPT {
-            text.push_str(&line);
+        line_open = !bytes.ends_with(b"\n");
+        if !line_open {
+            check(&mut line_end);
         }
     }
+    if line_open {
+        check(&mut line_end);
+    }
     let status = child.wait().unwrap();
+    let mut text = kept.into_text();
     text.push_str(&errors.join().unwrap());
     (status, text)
 }
@@ -1027,6 +1087,84 @@ fn own_process_helper_drains_non_utf8_and_large_output() {
     assert!(status.success(), "{status}");
     assert_eq!(text.matches('x').count(), 300_000, "stdout was cut short");
     assert_eq!(text.matches('y').count(), 300_000, "stderr was cut short");
+}
+
+/// Runs `script` under `sh` through [`drain_child`] on its own thread, so a read that never ends
+/// fails the test after 30 s (the child is killed by its pid) and does not hang it. Returns the text
+/// and how many times `on_measuring` ran.
+#[cfg(unix)]
+fn drain_script(script: &str) -> (String, usize) {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.child.id();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut calls = 0;
+        let (status, text) = drain_child(&mut child, |_| calls += 1);
+        let _ = sender.send((status, text, calls));
+    });
+    let Ok((status, text, calls)) = receiver.recv_timeout(std::time::Duration::from_secs(30)) else {
+        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        panic!("the child's output was not read to its end within 30 s");
+    };
+    assert!(status.success(), "{status}");
+    (text, calls)
+}
+
+/// A child that writes more than [`OUTPUT_KEPT`] on stdout, ending with libtest's summary, and
+/// more than that on stderr, ending with a panic message, is read with both ends kept and a
+/// marker that counts exactly the bytes left out. Only the first bytes were kept, so a passing
+/// child was reported as failed and a failing child's panic message was dropped.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_keeps_the_head_and_the_tail_of_large_output() {
+    let summary = "test result: ok. 1 passed";
+    let panic_text = "panicked at the end";
+    let filler = OUTPUT_KEPT + 2 * READ_CHUNK as usize;
+    let script = format!(
+        "echo '{MEASURING}'; head -c {filler} /dev/zero | tr '\\0' a; echo; echo '{summary}'; head -c {filler} /dev/zero | tr '\\0' e >&2; echo >&2; echo '{panic_text}' >&2"
+    );
+    let (text, calls) = drain_script(&script);
+    assert_eq!(calls, 1, "the measuring line was not seen");
+    assert!(text.starts_with(MEASURING), "the head was not kept");
+    assert!(text.contains(summary), "the stdout summary was dropped ({} bytes kept)", text.len());
+    assert!(text.trim_end().ends_with(panic_text), "the stderr tail was dropped");
+    let stdout_total = MEASURING.len() + 1 + filler + 1 + summary.len() + 1;
+    let stderr_total = filler + 1 + panic_text.len() + 1;
+    for total in [stdout_total, stderr_total] {
+        let marker = format!("[{} bytes omitted]", total - OUTPUT_KEPT);
+        assert!(text.contains(&marker), "no `{marker}` in the text");
+    }
+    assert!(text.len() < 2 * OUTPUT_KEPT + 200, "{} bytes kept", text.len());
+}
+
+/// The measuring line is seen when it straddles a read boundary, wherever it is cut: the line was
+/// tested one read at a time, so `on_measuring` never ran and the child waited for ever.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_sees_a_measuring_line_split_at_every_read_boundary() {
+    for before_boundary in 0..=MEASURING.len() {
+        let padding = READ_CHUNK as usize - before_boundary;
+        let script = format!("head -c {padding} /dev/zero | tr '\\0' a; echo '{MEASURING}'");
+        let (text, calls) = drain_script(&script);
+        assert_eq!(calls, 1, "{before_boundary} bytes of the marker before the boundary: the line was not seen");
+        assert!(text.contains(MEASURING));
+    }
+}
+
+/// A multi-byte character cut by a read boundary is one character, not two replacements.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_keeps_a_character_split_at_a_read_boundary() {
+    let script = format!("head -c {} /dev/zero | tr '\\0' a; printf '\\303\\251\\n'", READ_CHUNK - 1);
+    let (text, _) = drain_script(&script);
+    assert!(text.contains('\u{e9}') && !text.contains('\u{fffd}'), "the character was cut");
 }
 
 /// Press/pull on the sensor enclosure's lid top: joining the pulled face's prism imprints the
@@ -3184,22 +3322,20 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
 
 /// Reads `pipe` to its end on its own thread, so a child that fills a pipe's buffer (about 64 KiB)
 /// is never left blocked on a write. Bytes that are not UTF-8 are replaced, not an error, and past
-/// [`OUTPUT_KEPT`] they are read and dropped.
+/// [`OUTPUT_KEPT`] the middle is read and dropped, with a marker that counts it.
 fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
+        let mut kept = HeadAndTail::default();
         if let Some(mut pipe) = pipe {
             let mut chunk = [0u8; 64 << 10];
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                if bytes.len() < OUTPUT_KEPT {
-                    bytes.extend_from_slice(&chunk[..n]);
-                }
+                kept.push(&chunk[..n]);
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        kept.into_text()
     })
 }
 
