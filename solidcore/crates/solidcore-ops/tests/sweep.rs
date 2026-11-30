@@ -3188,6 +3188,11 @@ fn hexagon_24712(exact: bool) -> [[f64; 3]; 6] {
 /// the corners the sketch solver left (that corner 1.3e-10 above the axis), as with exact
 /// ones, it is the solid of the profile's area times the way its centroid goes (Pappus):
 /// `A 30 + A (20 - zc) pi / 2`, the area and centroid from the corners (shoelace).
+/// The hexagon's 6 sides and the hole's circle sweep a wall along each of the 3 pieces, with
+/// the 2 caps 23 faces; the 7 profile edges at the 4 sections and a rail per profile vertex
+/// along each piece, but none round the turn for the corner on its axis, 28 + 20 = 48 edges;
+/// the 7 vertices at the 4 sections, the corner on the axis one vertex at both ends of the
+/// turn, 27.
 #[test]
 fn a_hexagon_touching_a_turns_axis_sweeps_along_line_turn_line() {
     rig_fixes();
@@ -3223,13 +3228,11 @@ fn a_hexagon_touching_a_turns_axis_sweeps_along_line_turn_line() {
         let Ok((b, _, route)) = &got else {
             panic!("exact corners {exact}: {}", built(&got));
         };
-        let volume = b.volume(1e-10).unwrap();
+        assert_eq!(*route, SweepRoute::Segments, "exact corners {exact}");
         let check = b.check(CheckLevel::All).unwrap();
-        eprintln!(
-            "PROBE exact {exact}: route {route:?}, counts {:?}, volume {volume}, want {want}",
-            b.counts().unwrap()
-        );
         assert!(check.is_valid(), "exact corners {exact}: {check:?}");
+        assert_eq!(b.counts().unwrap(), [23, 48, 27], "exact corners {exact}");
+        let volume = b.volume(1e-10).unwrap();
         assert!(
             rel(volume, want) < 1e-9,
             "exact corners {exact}: volume {volume} vs {want}"
