@@ -12882,6 +12882,19 @@ fn box_low_corner(at: Vec3, size: Vec3, centred: bool) -> Vec3 {
     if centred { at - size * 0.5 } else { at }
 }
 
+/// A box turned by `turn` about `pivot` (its stored point), as a moved or pasted box keeps its
+/// place in a turned component. No turn leaves the box as built.
+fn turned_box(b: kernel::Body, pivot: Vec3, turn: Option<&crate::Mat>) -> Result<kernel::Body> {
+    let Some(turn) = turn else { return Ok(b) };
+    let to = |at: Vec3| {
+        let mut m = crate::IDENTITY;
+        m[3] = [at.x, at.y, at.z, 1.0];
+        m
+    };
+    let about = crate::mat_mul(&to(pivot), &crate::mat_mul(turn, &to(-pivot)));
+    Ok(kernel::transform_matrix(&b, about)?)
+}
+
 fn cylinder_base(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, base: &crate::PointExpr, axis: Vec3) -> Result<Vec3> {
     let at = point(vals, base)?;
     with_references(vals, st, f, at, -axis, true)
@@ -15500,10 +15513,12 @@ fn feature_tools_with_constructor(
             let plane = Plane::from_normal(start, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
             Ok(vec![tool(kernel::sweep(&plane, &region, &segs)?)])
         }
-        FeatureKind::Box { corner, length, width, height, centred, .. } => {
+        FeatureKind::Box { corner, length, width, height, centred, turn, .. } => {
             let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let corner = box_low_corner(point(vals, corner)?, s, *centred);
-            Ok(vec![crate::lineage::box_tool(kernel::box_solid(corner, corner + s)?).with_recipe(tool_recipe(doc, f, vals))])
+            let pivot = point(vals, corner)?;
+            let corner = box_low_corner(pivot, s, *centred);
+            let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
+            Ok(vec![crate::lineage::box_tool(b).with_recipe(tool_recipe(doc, f, vals))])
         }
         FeatureKind::Cylinder { base, axis, radius, height, .. } => {
             let axis = direction(vals, axis, "axis")?;
@@ -22720,10 +22735,11 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Box { corner, length, width, height, operation, centred } => {
+        FeatureKind::Box { corner, length, width, height, operation, centred, turn } => {
             let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let corner = box_low_corner(point(vals, corner)?, s, *centred);
-            let b = kernel::box_solid(corner, corner + s)?;
+            let pivot = point(vals, corner)?;
+            let corner = box_low_corner(pivot, s, *centred);
+            let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
             let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_box_certificate(f.id)? } else { b };
             apply_traced(doc, st, f, vec![crate::lineage::box_tool(b).with_recipe(tool_recipe(doc, f, vals))], *operation, &[])
         }
@@ -24900,6 +24916,7 @@ mod world_placement_cache_tests {
                     height: "4 mm".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("AuthoredBox"),
             )
@@ -24943,6 +24960,7 @@ mod world_placement_cache_tests {
                         height: "2".into(),
                         operation,
                         centred: false,
+                        turn: None,
                     },
                     None,
                 )
@@ -25118,6 +25136,7 @@ mod chain_tests {
                 height: "20".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -25166,6 +25185,7 @@ mod chain_tests {
             height: h.into(),
             operation,
             centred: false,
+            turn: None,
         };
         doc.add_feature(block(Vec3::new(0.0, 0.0, 20.0), ["40", "20", "20"], Operation::NewBody), None).unwrap();
         doc.add_feature(block(Vec3::new(20.0, 0.0, 0.0), ["20", "20", "20"], Operation::Join), None).unwrap();
@@ -25230,6 +25250,7 @@ mod chain_tests {
                 height: "20".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             };
             doc.add_feature(solid, None).unwrap();
             doc.add_feature(fillet(Vec3::new(20.0, 10.0, 20.0), "2", true), None).unwrap();
@@ -25271,6 +25292,7 @@ mod chain_tests {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             };
             doc.add_feature(plate, None).unwrap();
             let end = FeatureKind::Cylinder {
@@ -25289,6 +25311,7 @@ mod chain_tests {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             };
             doc.add_feature(cube, None).unwrap();
             let mut round = fillet(Vec3::ZERO, "1", true);
@@ -25343,6 +25366,7 @@ mod chain_tests {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             };
             doc.add_feature(plate, None).unwrap();
             doc.add_feature(FeatureKind::Sphere { center: crate::point_expr(sphere.0), radius: "3".into(), operation: sphere.1 }, None).unwrap();
@@ -25406,6 +25430,7 @@ mod chain_tests {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             };
             doc.add_feature(plate, None).unwrap();
             let mut corners = fillet(Vec3::ZERO, "5", true);
@@ -25903,6 +25928,7 @@ mod fingerprint_tests {
             height: "4".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let f = doc.feature(id).unwrap().clone();
@@ -26052,6 +26078,7 @@ mod cache_retention_tests {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("Plate"),
         )
@@ -26064,6 +26091,7 @@ mod cache_retention_tests {
                 height: "5".into(),
                 operation: Operation::Join,
                 centred: false,
+                turn: None,
             },
             Some("Boss1"),
         )
@@ -26076,6 +26104,7 @@ mod cache_retention_tests {
                 height: "5".into(),
                 operation: Operation::Join,
                 centred: false,
+                turn: None,
             },
             Some("Boss2"),
         )
@@ -26088,6 +26117,7 @@ mod cache_retention_tests {
                 height: "12".into(),
                 operation: Operation::Cut,
                 centred: false,
+                turn: None,
             },
             Some("Slot"),
         )

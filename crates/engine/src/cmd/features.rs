@@ -2434,7 +2434,7 @@ fn prim_box(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(c)) => (c, true),
         _ => (point_expr(Vec3::ZERO), false),
     };
-    add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred })
+    add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred, turn: None })
 }
 
 fn prim_cylinder(s: &mut Session, p: &Value) -> Result<Value> {

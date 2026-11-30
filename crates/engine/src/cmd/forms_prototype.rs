@@ -2606,6 +2606,7 @@ mod tests {
                             height: "2".into(),
                             operation: crate::doc::Operation::NewBody,
                             centred: false,
+                            turn: None,
                         },
                         None,
                     )

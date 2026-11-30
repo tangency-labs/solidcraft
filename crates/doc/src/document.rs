@@ -1334,6 +1334,12 @@ pub enum FeatureKind {
         /// on both sides and it stays centred (#14487).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         centred: bool,
+        /// The box turned about its `corner` point (the centre when `centred`) by this rotation
+        /// (a [`Mat`] with no translation); `None` leaves it square to the component's axes.
+        /// Moving or pasting the box into a component placed turned sets it, so the box keeps
+        /// its place in the world.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<crate::Mat>,
     },
     Cylinder {
         #[serde(with = "point_expr")]

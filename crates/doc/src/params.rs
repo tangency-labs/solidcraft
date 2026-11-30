@@ -2227,7 +2227,7 @@ pub(crate) mod param_rows_tests {
 
     fn cube(sizes: [&str; 3]) -> FeatureKind {
         let [length, width, height] = sizes.map(Expr::new);
-        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false }
+        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false, turn: None }
     }
 
     /// A feature as `add_feature` makes one, to give another id, name, kind and input names.

@@ -1340,6 +1340,7 @@ fn add_box(doc: &mut solidcraft_doc::Document, at: solidcore_record::Vec3, size:
                 height: size[2].to_string().into(),
                 operation: solidcraft_doc::Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )

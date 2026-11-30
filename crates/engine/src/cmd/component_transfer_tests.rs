@@ -846,3 +846,99 @@ fn move_sketches_takes_a_name_that_looks_like_an_id_as_the_name() {
         assert_eq!((component(named) == Some(part), component(numbered) == Some(part)), (moves_named, !moves_named), "{key}");
     }
 }
+
+/// A 40 × 30 × 6 plate (a sketched rectangle, extruded) with a 4 mm through-bore at (9, 8), all made in the design. When `turn`
+/// is given, a component turned about X by that many degrees exists, and `component.move_features`
+/// moves the sketch, plate and bore into it. A rigid move keeps the world, so the volume stays
+/// 40·30·6 − π·2²·6 = 7200 − 24π ≈ 7124.602 for every turn, and the bore stays at (9, 8).
+fn moved_bored_plate(turn: Option<f64>, boxed: bool) -> (Session, u64) {
+    let mut s = Session::default();
+    if boxed {
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    } else {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 6, "body_name": "Plate"}));
+    }
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    if let Some(angle) = turn {
+        run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": format!("{angle} deg")}));
+    }
+    let names: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+    run(&mut s, "component.move_features", json!({"features": names, "component": component}));
+    (s, component)
+}
+
+fn assert_moved_bore(s: &Session, component: u64, what: &str) {
+    assert_bore_of(s, "Plate", component, what);
+}
+
+fn assert_bore_of(s: &Session, name: &str, component: u64, what: &str) {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let state = s.world_state().unwrap();
+    let plate = state.body(name).unwrap();
+    assert_eq!(plate.component, component, "{what}");
+    let expected = 40.0 * 30.0 * 6.0 - std::f64::consts::PI * 2.0 * 2.0 * 6.0;
+    let actual = plate.measure().unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "{what}: plate volume {actual}, expected {expected}");
+    let probe = |x: f64, y: f64| plate.body.classify_point(Vec3::new(x, y, 3.0)).unwrap();
+    assert_eq!(probe(9.0, 8.0), Outside, "{what}: the bore is at its place in the world");
+    assert_eq!(probe(13.0, 8.0), Inside, "{what}: material beside the bore");
+    assert_eq!(probe(9.0, 12.0), Inside, "{what}: material beside the bore");
+}
+
+/// Moving a body with its hole into a component turned about X keeps the bore where it was in
+/// the world, as moving into an unturned one does, through undo, redo and reopening.
+#[test]
+fn move_features_keeps_a_bore_in_a_component_turned_about_x() {
+    for (turn, boxed) in [None, Some(0.0), Some(30.0), Some(90.0)].into_iter().flat_map(|t| [(t, false), (t, true)]) {
+        let what = format!("turn {turn:?}, primitive box {boxed}");
+        let (mut s, component) = moved_bored_plate(turn, boxed);
+        assert_moved_bore(&s, component, &what);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_moved_bore(&s, component, &format!("{what} after undo and redo"));
+        let reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        let mut reopened = reopened;
+        reopened.refresh();
+        assert_moved_bore(&reopened, component, &format!("{what} reopened"));
+    }
+}
+
+/// Pasting a body with its bore into a component turned about X puts the copy where the original
+/// is in the world, the same as moving them does, through undo, redo and reopening.
+#[test]
+fn paste_keeps_a_bore_in_a_component_turned_about_x() {
+    for (turn, boxed) in [None, Some(0.0), Some(30.0), Some(90.0)].into_iter().flat_map(|t| [(t, false), (t, true)]) {
+        let what = format!("paste, turn {turn:?}, primitive box {boxed}");
+        let mut s = Session::default();
+        if boxed {
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 6, "body_name": "Plate"}));
+        }
+        run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+        let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+        let component = part["component"].as_u64().unwrap();
+        if let Some(angle) = turn {
+            run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        let names: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+        run(&mut s, "timeline.copy", json!({"features": names}));
+        run(&mut s, "timeline.paste", json!({"component": component}));
+        assert_bore_of(&s, "Plate (2)", component, &what);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_bore_of(&s, "Plate (2)", component, &format!("{what} after undo and redo"));
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        assert_bore_of(&reopened, "Plate (2)", component, &format!("{what} reopened"));
+    }
+}

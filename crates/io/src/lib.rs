@@ -2430,6 +2430,7 @@ mod tests {
                 height: "30".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -3050,6 +3051,7 @@ mod tests {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -3218,6 +3220,7 @@ mod tests {
             height: "30".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         });
         add(FeatureKind::Cylinder {
             base: point_expr(Vec3::new(40.0, 0.0, 0.0)),
@@ -3357,6 +3360,7 @@ mod tests {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )

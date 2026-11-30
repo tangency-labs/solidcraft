@@ -1357,6 +1357,7 @@ mod tests {
                 height: "5".into(),
                 operation: solidcraft_doc::Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )

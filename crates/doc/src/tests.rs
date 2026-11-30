@@ -700,6 +700,7 @@ fn set_back_restores_everything_when_states_share_bodies() {
                 height: height.into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -903,6 +904,7 @@ fn rolling_a_large_unchanged_timeline_forward_reuses_its_geometry() {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -2364,6 +2366,7 @@ fn errors_are_reported_not_fatal() {
             height: "1".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )
@@ -2451,6 +2454,7 @@ fn parameters_named_after_units_are_renamed_as_an_older_build_read_them() {
                 height: "2".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -2515,6 +2519,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -2695,6 +2700,7 @@ fn primitives_and_combine() {
             height: "10".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )
@@ -3269,6 +3275,7 @@ fn empty_boolean_targets_without_overlap_keep_plain_message() {
                     height: "1".into(),
                     operation,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -3283,7 +3290,7 @@ fn empty_boolean_targets_without_overlap_keep_plain_message() {
 /// A box of `size` at `corner`, made with `operation`.
 fn cube(doc: &mut Document, corner: Vec3, size: [f64; 3], operation: Operation) -> u64 {
     let [length, width, height] = size.map(|x| Expr::new(x.to_string()));
-    doc.add_feature(FeatureKind::Box { corner: point_expr(corner), length, width, height, operation, centred: false }, None).unwrap()
+    doc.add_feature(FeatureKind::Box { corner: point_expr(corner), length, width, height, operation, centred: false, turn: None }, None).unwrap()
 }
 
 /// The bodies of `doc` evaluated, by name with their volumes and pieces, and how feature
@@ -3668,6 +3675,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
             height: "10".into(),
             centred: false,
             operation: Operation::NewBody,
+            turn: None,
         },
         None,
     )
@@ -4276,6 +4284,7 @@ fn transform_face_mirror_replays_the_resolved_pick_and_reflects_the_pivot_and_tu
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -5064,6 +5073,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                 height: "2 mm".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BoxB"),
         )
@@ -5374,6 +5384,7 @@ fn capture_position_evaluate_shared_updates_resolved_occurrences_when_base_trans
                 height: "10 mm".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -5666,6 +5677,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 height: "10 mm".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BoxA"),
         )
@@ -5682,6 +5694,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 height: "10 mm".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BoxB"),
         )
@@ -5851,6 +5864,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 height: "10 mm".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BoxJ"),
         )

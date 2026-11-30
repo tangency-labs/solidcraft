@@ -580,6 +580,17 @@ impl FeatureKind {
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // A box has no axis to turn: its own rotation carries the turn of the frame it moves
+        // to, about its moved corner. A reflection leaves it as it was (a box is symmetric).
+        if let FeatureKind::Box { turn, .. } = self
+            && m[..3] != IDENTITY[..3]
+            && linear_determinant(m) > 0.0
+        {
+            let mut rotation = *m;
+            rotation[3] = [0.0, 0.0, 0.0, 1.0];
+            let turned = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+            *turn = if is_identity(&turned) { None } else { Some(turned) };
+        }
         // A transform copied or transferred with its body carries its displacement as a
         // vector, not a position. Reflecting its rotation reverses the sense of its axis.
         if let FeatureKind::TransformFace { translate, rotate_axis, .. } = self
