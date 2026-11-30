@@ -171,6 +171,10 @@ struct Inputs {
     faces: [FaceId; 2],
     offsets: [f64; 2],
     tangency: f64,
+    /// A chamfer's linear section: it rolls over a smooth far edge only, never onto a sharp
+    /// one, where a concave chamfer keeps the cliff edge and ends flush with the wall continued
+    /// (docs/generic-blend.md §3.4).
+    chamfer: bool,
 }
 
 impl FilletSession<'_> {
@@ -281,6 +285,7 @@ impl FilletSession<'_> {
             // a lone round main leaves unrolled (its closed form rolls no side, or a straight
             // edge it does not decide) goes to its sections only by a sharp far edge
             let sharp = lone
+                && !inputs.chamfer
                 && !self.executive.classify_only
                 && match &closed {
                     Some(r) => r.iter().all(Option::is_none),
@@ -463,10 +468,12 @@ impl FilletSession<'_> {
         // a chamfer is the linear section between the feet of the same point, a fixed offset
         // from each face (`ChamferDefinition::offsets`), so it rolls over as a round does
         // (#3465)
+        let section = base
+            .fsg
+            .as_ref()
+            .map(FilletSurfaceGenerator::fillet_surface_generator_type);
         let rolls = matches!(
-            base.fsg
-                .as_ref()
-                .map(FilletSurfaceGenerator::fillet_surface_generator_type),
+            section,
             Some(FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Linear)
         );
         if !matches!(object, SolverObject::ConstantRadius(_)) || !rolls {
@@ -508,6 +515,7 @@ impl FilletSession<'_> {
             faces,
             offsets,
             tangency,
+            chamfer: section == Some(FilletSurfaceGeneratorType::Linear),
         }))
     }
 
@@ -967,6 +975,10 @@ fn sides_wholly_off(
                 continue;
             };
             if !tangent {
+                // a chamfer rolls over smooth edges only (`Inputs::chamfer`)
+                if inputs.chamfer {
+                    continue;
+                }
                 let copy = copy_of(&mut copy, target)?;
                 let own = match concave {
                     Some(c) => c,
