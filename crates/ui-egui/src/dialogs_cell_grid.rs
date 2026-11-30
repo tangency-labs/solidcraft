@@ -208,7 +208,13 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, inputs: &[SelIn
         c.mode = 0;
         crate::ui_kit::text(ui, tr!(app, "ui.cell_grid.wall_web_note"), crate::ui_kit::Text::Note("cell_grid_wall_web"));
     } else {
-        choice_row(ui, tr!(app, "ui.cell_grid.mode"), "cell_grid_mode", &mut c.mode, &[tr!(app, "ui.cell_grid.cut"), tr!(app, "ui.cell_grid.raised")]);
+        choice_row(
+            ui,
+            tr!(app, "ui.cell_grid.mode"),
+            "cell_grid_mode",
+            &mut c.mode,
+            &[tr!(app, "ui.cell_grid.cut"), tr!(app, "ui.cell_grid.raised")],
+        );
     }
     choice_row(
         ui,

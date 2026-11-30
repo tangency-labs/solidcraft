@@ -219,8 +219,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "cell_grid_wall",
             json!({"type": "cell_grid", "face": o, "size": "cell_grid_wall.size", "web": "cell_grid_wall.web", "anchor": ["cell_grid_wall.x", "cell_grid_wall.y", "cell_grid_wall.z"], "depth": "cell_grid_wall.depth"}),
-            ),
-            (
+        ),
+        (
             "tab_slot",
             json!({"type": "tab_slot", "tab_plates": [], "slot_plates": [], "next_plate_key": 3, "count": "tab_slot.count", "spacing": "tab_slot.spacing", "tab_width": "tab_slot.tab_width", "end_distance": "tab_slot.end_distance", "clearance": "tab_slot.clearance", "thickness_clearance": "tab_slot.thickness_clearance", "protrusion": "tab_slot.protrusion", "seed": "tab_slot.seed", "width_jitter": "tab_slot.width_jitter", "tip_chamfer": "tab_slot.tip_chamfer"}),
         ),
