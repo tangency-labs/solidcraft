@@ -711,12 +711,13 @@ fn alignment(ui: &mut egui::Ui, label: &str, alignment: &mut PatternAlignment, r
 }
 
 /// One direction's group in the sketch Rectangular Pattern window: its labels (Quantity, Spacing,
-/// Alignment, Distance Type, Extent, Spacing List, Copy at the end) and how many copies the other
-/// direction leaves it.
+/// Alignment), the message ids of the rows it shares with the solid pattern (Distance Type,
+/// Extent, Spacing List, Copy at the end) and how many copies the other direction leaves it.
 struct PatternRowUi {
     key: &'static str,
     title: &'static str,
-    labels: [&'static str; 7],
+    labels: [&'static str; 3],
+    ids: [&'static str; 4],
     type_key: &'static str,
     left: i64,
 }
@@ -739,7 +740,8 @@ impl PatternRowUi {
     /// Enter.
     fn show(&self, ui: &mut egui::Ui, doc: &Document, fields: PatternRowFields<'_>) -> bool {
         let PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: align, reversed } = fields;
-        let [quantity_label, spacing_label, align_label, type_label, extent_label, list_label, end_label] = self.labels;
+        let [quantity_label, spacing_label, align_label] = self.labels;
+        let [type_label, extent_label, list_label, end_label] = self.ids;
         ui_kit::section(ui, self.key, self.title, true, |ui| {
             let mut enter = false;
             let types = crate::dialogs::PATTERN_DISTANCES;
@@ -870,30 +872,16 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             let first = PatternRowUi {
                 key: "direction1",
                 title: "Direction 1",
-                labels: [
-                    "Quantity",
-                    "Spacing",
-                    "Alignment",
-                    "ui.pattern_distance_type",
-                    "ui.pattern_extent",
-                    "ui.pattern_spacing_list",
-                    "ui.pattern_copy_at_end",
-                ],
+                labels: ["Quantity", "Spacing", "Alignment"],
+                ids: ["ui.pattern_distance_type", "ui.pattern_extent", "ui.pattern_spacing_list", "ui.pattern_copy_at_end"],
                 type_key: "sketch_pattern_distance1",
                 left: left1,
             };
             let second = PatternRowUi {
                 key: "direction2",
                 title: "Direction 2",
-                labels: [
-                    "Quantity 2",
-                    "Spacing 2",
-                    "Alignment 2",
-                    "ui.pattern_distance_type_2",
-                    "ui.pattern_extent_2",
-                    "ui.pattern_spacing_list_2",
-                    "ui.pattern_copy_at_end_2",
-                ],
+                labels: ["Quantity 2", "Spacing 2", "Alignment 2"],
+                ids: ["ui.pattern_distance_type_2", "ui.pattern_extent_2", "ui.pattern_spacing_list_2", "ui.pattern_copy_at_end_2"],
                 type_key: "sketch_pattern_distance2",
                 left: left2,
             };
