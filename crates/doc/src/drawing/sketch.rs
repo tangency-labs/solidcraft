@@ -364,6 +364,8 @@ impl Drawing {
             file.check_sketch_budget(records())?;
         }
         let solved = solve_record(design, self, &original, candidate)?;
+        // The solve can move a tangent handle far enough that its curve no longer fits; check the result too.
+        solved.sketch.validate_spline_handles().map_err(|e| invalid(e.to_string()))?;
         if solved.sketch != original.sketch {
             let next = SheetSketch { sketch: solved.sketch.clone(), ..(*original).clone() };
             let records = || self.sketches.iter().map(|record| if record.id == sketch { &next } else { record.as_ref() });

@@ -705,15 +705,31 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
     if let Some(b) = made {
         return Ok((Body::from_kernel(b), placed));
     }
+    let follows = frame == SweepFrame::Follow;
     let frame = match frame {
         SweepFrame::Follow => solidcore_ops::sweep::SweepFrame::Follow,
         SweepFrame::Translate => solidcore_ops::sweep::SweepFrame::Translate,
     };
     let (curves, along) = (ops_curves(profile), ops_curves(path));
     // the capi's contract: a closed manifold solid when capped, faces otherwise
-    let (body, motions) = super::call::ops_as("smlib_sweep", &[], sweep_error, || {
+    let swept = super::call::ops_as("smlib_sweep", &[], sweep_error, || {
         solidcore_ops::sweep::curve_sweep(&curves, &along, frame, cap, solidcore_ops::Contract::Closed)
-    })?;
+    });
+    let (body, motions) = match swept {
+        // Round a closed loop of lines and arcs that turns with the path, the curve sweep cannot
+        // close a wall that shrinks to an edge: a profile reaching a corner arc's centre. There
+        // solidcore-ops' exact sweep piece by piece builds it, the wall closing to that edge.
+        // Where the curve sweep builds, its result (and the names given to its faces) stays.
+        Err(e) if follows && path.iter().all(|c| matches!(c, Profile::Line { .. } | Profile::Arc { .. })) => {
+            match super::call::ops_as("smlib_sweep", &[], sweep_error, || solidcore_ops::sweep::sweep_round_closed_path(&curves, &along, cap)) {
+                Ok(Some(built)) => built,
+                // not a closed loop of lines and arcs: the curve sweep's refusal stands
+                Ok(None) => return Err(e),
+                Err(exact) => return Err(exact),
+            }
+        }
+        r => r?,
+    };
     Ok((body, motions.map(|a| Affine { m: a.m, t: a.t })))
 }
 
@@ -997,6 +1013,21 @@ pub(crate) fn screw_sweep(
     tolerance: f64,
     join_spline_walls: bool,
 ) -> Result<Body> {
+    screw_sweep_faces(profile, origin, axis, pitch, turns, law, tolerance, join_spline_walls).map(|(body, _)| body)
+}
+
+/// [`screw_sweep`] with the profile curve each face of the body comes from (see
+/// [`solidcore_ops::sweep::screw_sweep_faces_with`]).
+pub(crate) fn screw_sweep_faces(
+    profile: &[Profile],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    pitch: f64,
+    turns: f64,
+    law: Option<&[(f64, f64)]>,
+    tolerance: f64,
+    join_spline_walls: bool,
+) -> Result<(Body, Vec<Option<usize>>)> {
     if !screw_ok(origin, pitch, turns, tolerance) {
         return Err(Error::Argument);
     }
@@ -1018,7 +1049,14 @@ pub(crate) fn screw_sweep(
     let curves = ops_curves(profile);
     let walls = if join_spline_walls { solidcore_ops::sweep::ScrewWalls::Joined } else { solidcore_ops::sweep::ScrewWalls::Pieces };
     let options = solidcore_ops::sweep::ScrewSweepOptions { law, tolerance, walls };
-    super::call::ops_as(call, &[], sweep_error, || solidcore_ops::sweep::screw_sweep_with(&curves, origin, axis, pitch, turns, &options))
+    super::call::ops_as(call, &[], sweep_error, || solidcore_ops::sweep::screw_sweep_faces_with(&curves, origin, axis, pitch, turns, &options))
+}
+
+/// Whether `profile` lies in one half-plane through the axis: the screw sweep's own section test
+/// ([`solidcore_ops::sweep::screw_section_holds_axis`]).
+pub(crate) fn screw_section_holds_axis(profile: &[Profile], origin: [f64; 3], axis: [f64; 3]) -> Result<bool> {
+    let curves = ops_curves(profile);
+    super::call::ops_as("screw_section_holds_axis", &[], sweep_error, || solidcore_ops::sweep::screw_section_holds_axis(&curves, origin, axis))
 }
 
 /// The pick tolerance and the curve tolerance of `smlib_project_curves` and `smlib_face_section`.

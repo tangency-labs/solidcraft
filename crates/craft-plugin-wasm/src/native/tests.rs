@@ -29,8 +29,15 @@ struct App {
     interactive: bool,
     forms: Vec<(String, Value)>,
     messages: Vec<(craft_plugin::LogLevel, String)>,
+    /// Run the call's time limit on the wall clock, as the app does. Off: the clock stands still,
+    /// so how busy the machine is cannot change a test's result; fuel, memory and call counts
+    /// still stop a plugin. Only the tests of the time limit itself turn it on.
+    real_clock: bool,
 }
 impl PluginHost for App {
+    fn time_limit_clock_stopped(&self) -> bool {
+        !self.real_clock
+    }
     fn open_form(&mut self, entry: &str, params: &Value) -> Result<()> {
         if !self.interactive {
             return Err(HostError::InteractiveRequired { entry: entry.into() });
@@ -653,7 +660,7 @@ fn hook_manifest() -> Manifest {
 }
 
 fn storage_hook_component(importer: bool, code: &str) -> Vec<u8> {
-    let template = if importer { include_str!("../importer_storage_fixture.wat") } else { include_str!("../user_storage_fixture.wat") };
+    let template = if importer { crate::IMPORTER_STORAGE_FIXTURE } else { include_str!("../user_storage_fixture.wat") };
     let hook = format!(
         r#"    (data (i32.const 4096) "{{}}")
     (func (export "update-fields") (param i32 i32 i32 i32) (result i32)
@@ -897,12 +904,34 @@ fn guest_deadline_stops_a_loop_without_host_calls() {
     let limits = &mut request.runtime.as_mut().unwrap().limits;
     limits.fuel = u64::MAX;
     limits.deadline_ms = 1;
-    let mut app = App::default();
+    let mut app = App { real_clock: true, ..Default::default() };
     assert_eq!(
         run(&mut app, &request, &component("(loop br 0)"), "make", &json!({})).unwrap_err(),
         HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 }
     );
     assert_eq!((app.commits, app.rollbacks), (0, 1));
+}
+
+/// The time limit is the wall clock the guest holds the thread for, so a machine that gives the
+/// guest too little of a processor can stop a plugin that did little work. A test that is not
+/// about the time limit stops the clock and passes however busy the machine is.
+#[test]
+fn a_stopped_clock_gives_the_time_limit_no_say_but_a_running_one_stops_the_same_plugin() {
+    let mut request = manifest();
+    let limits = &mut request.runtime.as_mut().unwrap().limits;
+    limits.fuel = 1 << 40;
+    limits.deadline_ms = 1;
+    // 20 million counted steps are far more than 1 ms of guest time at either compiler tier.
+    let busy = component(
+        "call $box (loop $w i32.const 4004 i32.const 4004 i32.load i32.const 1 i32.add i32.store \
+         i32.const 4004 i32.load i32.const 20000000 i32.lt_u br_if $w)",
+    );
+    let mut app = App::default();
+    run(&mut app, &request, &busy, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits, app.rollbacks), (1, 1, 0));
+    let mut app = App { real_clock: true, ..Default::default() };
+    assert_eq!(run(&mut app, &request, &busy, "make", &json!({})).unwrap_err(), HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    assert_eq!((app.value, app.commits, app.rollbacks), (0, 0, 1));
 }
 
 #[test]
@@ -1215,12 +1244,14 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         created_dirs: Vec::new(),
         clock: false,
         forms: false,
+        execution_limits: Limits::default(),
         limits: StoreLimitsBuilder::new().build(),
         failed: None,
         calls: 0,
         max_calls: Limits::default().host_calls,
         log_bytes: 0,
         deadline: GuestDeadline::new(5000),
+        stopped_at: None,
         import: None,
         panels: None,
     }
@@ -1921,7 +1952,7 @@ fn storage_importer_manifest() -> Manifest {
     manifest
 }
 fn storage_importer_component(code: &str) -> Vec<u8> {
-    wat::parse_str(include_str!("../importer_storage_fixture.wat").replace("__CODE__", code)).unwrap()
+    wat::parse_str(crate::IMPORTER_STORAGE_FIXTURE.replace("__CODE__", code)).unwrap()
 }
 fn import(manifest: &Manifest, path: PathBuf, input_folder: bool) -> Result<crate::Imported> {
     import_with(&importer_component(), manifest, path, input_folder)
@@ -1929,6 +1960,11 @@ fn import(manifest: &Manifest, path: PathBuf, input_folder: bool) -> Result<crat
 fn import_with(component: &[u8], manifest: &Manifest, path: PathBuf, input_folder: bool) -> Result<crate::Imported> {
     let request = crate::ImportRequest { path, input_folder };
     crate::run_import(App::default(), manifest, component, "convert", &json!({}), &request).1
+}
+/// [`import`] with the time limit on the wall clock, for the tests of the time limit itself.
+fn import_on_the_wall_clock(manifest: &Manifest, path: PathBuf, input_folder: bool) -> Result<crate::Imported> {
+    let request = crate::ImportRequest { path, input_folder };
+    crate::run_import(App { real_clock: true, ..Default::default() }, manifest, &importer_component(), "convert", &json!({}), &request).1
 }
 fn import_folder(files: &[(&str, &[u8])]) -> PathBuf {
     let root = std::env::temp_dir().join(format!("craft-plugin-import-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
@@ -2138,7 +2174,10 @@ fn an_importer_trap_or_runaway_loop_fails_that_one_call_and_the_next_call_works(
     let mut slow = importer_manifest(false);
     let limits = &mut slow.runtime.as_mut().unwrap().limits;
     (limits.fuel, limits.deadline_ms) = (1 << 40, 50);
-    assert_eq!(import(&slow, root.join("loop.smp"), false).unwrap_err(), HostError::Exhausted { limit: "deadline_ms".into(), allowed: 50 });
+    assert_eq!(
+        import_on_the_wall_clock(&slow, root.join("loop.smp"), false).unwrap_err(),
+        HostError::Exhausted { limit: "deadline_ms".into(), allowed: 50 }
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 /// Runs `check` with every compile on this thread made by `tier`'s compiler, bypassing the cache.
@@ -2172,7 +2211,7 @@ fn fuel_memory_the_deadline_and_cancel_stop_plugins_under_both_compilers() {
             let mut slow = importer_manifest(false);
             let limits = &mut slow.runtime.as_mut().unwrap().limits;
             (limits.fuel, limits.deadline_ms) = (1 << 40, 50);
-            let deadline = import(&slow, root.join("loop.smp"), false).unwrap_err();
+            let deadline = import_on_the_wall_clock(&slow, root.join("loop.smp"), false).unwrap_err();
             assert_eq!(deadline, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 50 }, "{tier:?}");
             std::fs::remove_dir_all(root).unwrap();
             let mut cancelled = App { cancelled: true, ..Default::default() };
@@ -2233,6 +2272,16 @@ fn a_late_cranelift_compile_never_replaces_another_components_code() {
     let cached = cached.as_ref().unwrap();
     assert_eq!((cached.tier, Arc::ptr_eq(&cached.bytes, &second)), (Tier::Baseline, true));
 }
+#[test]
+fn preparation_is_reported_only_for_an_uncached_component() {
+    let bytes = importer_component();
+    let mut preparations = 0;
+    compile_reporting(&bytes, 512 * 1024, || preparations += 1).unwrap();
+    assert_eq!(preparations, 1);
+    compile_reporting(&bytes, 512 * 1024, || preparations += 1).unwrap();
+    assert_eq!(preparations, 1);
+}
+
 #[test]
 fn a_component_winch_refuses_is_compiled_with_cranelift_and_runs() {
     // Relaxed SIMD is one of the proposals Wasmtime's Winch does not compile.
@@ -2625,7 +2674,7 @@ fn storage_importer_dialog_component(code: &str) -> Vec<u8> {
       i32.const 0)
     (func (export "execute")"#
     );
-    let source = include_str!("../importer_storage_fixture.wat").replace("__CODE__", "").replace("    (func (export \"execute\")", &hook);
+    let source = crate::IMPORTER_STORAGE_FIXTURE.replace("__CODE__", "").replace("    (func (export \"execute\")", &hook);
     let (prefix, _) = source.rsplit_once(')').unwrap();
     wat::parse_str(format!(
         r#"{prefix}
@@ -2753,7 +2802,7 @@ fn a_long_job_runs_under_the_job_deadline_instead_of_the_command_limits() {
         "(loop $more call $box i32.const 4000 i32.const 4000 i32.load i32.const 1 i32.add i32.store \
          i32.const 4000 i32.load i32.const 300 i32.lt_u br_if $more)",
     );
-    let mut app = App::default();
+    let mut app = App { real_clock: true, ..Default::default() };
     assert_eq!(run(&mut app, &job(false), &many, "make", &json!({})).unwrap_err(), HostError::Exhausted { limit: "host_calls".into(), allowed: 256 });
     assert_eq!(app.value, 0, "the command's calls are rolled back");
     run(&mut app, &job(true), &many, "make", &json!({})).unwrap();
@@ -2772,7 +2821,7 @@ fn exporter_manifest() -> Manifest {
     craft_plugin::parse_manifest(
         json!({"id":"sample","name":"Sample","version":"1","capabilities":["formats@0.1"],"runtime":{
             "module":"sample.wasm","commands":["app.write","document.inspect","file.export"],
-            "entries":[slot("copy"),slot("error"),slot("trap"),slot("loop"),slot("write")],
+            "entries":[slot("copy"),json!({"name":"zip","kind":"exporter","extensions":["smp"],"output":"files"}),slot("error"),slot("trap"),slot("loop"),slot("write")],
             "limits":{"fuel":10000000,"memory_mib":2,"deadline_ms":2000}
         }})
         .to_string()
@@ -2788,6 +2837,15 @@ fn exporter_component() -> Vec<u8> {
 fn export(app: App, slot: &str) -> (App, Result<Vec<u8>>) {
     crate::run_export(app, &exporter_manifest(), &exporter_component(), slot, &json!({}))
 }
+#[test]
+fn a_files_exporter_returns_its_stored_zip_without_changing_the_design() {
+    let (app, bytes) = export(App::default(), "zip");
+    let bytes = bytes.unwrap();
+    assert!(bytes.starts_with(b"PK\x03\x04"));
+    assert!(bytes.windows(b"parts/side.dxf".len()).any(|w| w == b"parts/side.dxf"));
+    assert_eq!((app.begins, app.commits, app.rollbacks), (1, 0, 1));
+}
+
 #[test]
 fn an_exporter_reads_the_design_through_read_commands_and_returns_the_file() {
     let mut exporter = exporter_manifest();
@@ -3032,5 +3090,101 @@ fn a_cache_hit_loads_cranelift_code_without_compiling_with_winch() {
     assert_eq!((cached_tier(&component), disk.cache_misses(), cache_entries(&root).len()), (Some(Tier::Optimized), 2, 1));
     std::fs::remove_dir_all(folder).unwrap();
     // Best effort: Wasmtime's cache worker may still be writing here.
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn guests_read_effective_limits_at_both_api_versions_and_old_guests_still_run() {
+    for version in ["0.1.0", "0.2.0"] {
+        let mut manifest = manifest();
+        manifest.capabilities.push("host@0.1".into());
+        // These are the budgets approved by the host, not the manifest's original request.
+        let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+        limits.fuel = 234_567;
+        limits.memory_mib = 2;
+        let original = include_str!("../fixture.wat").replace("__PACKAGE__", API.split_once('@').unwrap().0).replace("__VERSION__", version);
+        let original = if version == "0.1.0" { original.replace(r#" (case "unsupported" string)"#, "") } else { original };
+        // Imported records must be exported by name before a function uses them, as in WIT.
+        // The core memory alias and lowered function below reuse the fixture's core index spaces.
+        let query = r#"
+  (import "craft:host/limits@0.1.0" (instance $limits
+    (type $budgets (record (field "fuel" u64) (field "memory-bytes" u64)
+      (field "fuel-left" u64) (field "deadline-ms" u64)))
+    (export "execution-limits" (type $execution-limits (eq $budgets)))
+    (export "get" (func (result $execution-limits)))))
+  (alias export $limits "get" (func $get-limits))
+  (core func $get-limits-lowered (canon lower (func $get-limits) (memory $memory)))
+  (core module $probe-limits
+    (import "q" "get" (func $get (param i32)))
+    (import "q" "memory" (memory 1))
+    (func $check
+      i32.const 128 call $get
+      i32.const 128 i64.load i64.const 234567 i64.ne if unreachable end
+      i32.const 136 i64.load i64.const 2097152 i64.ne if unreachable end
+      i32.const 144 i64.load i64.eqz if unreachable end
+      i32.const 144 i64.load i64.const 234567 i64.gt_u if unreachable end
+      i32.const 152 i64.load i64.eqz if unreachable end
+      i32.const 152 i64.load i64.const 5000 i64.gt_u if unreachable end)
+    (start $check))
+  (core instance $limits-imports
+    (export "get" (func $get-limits-lowered)) (export "memory" (memory $memory)))
+  (core instance $probe-limits (instantiate $probe-limits (with "q" (instance $limits-imports))))
+"#;
+        let end = original.rfind(')').unwrap();
+        let guest = wat::parse_str(format!("{}{query}\n)", &original[..end])).unwrap();
+        crate::check_component(&manifest, &guest).unwrap();
+        run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap();
+        // The original imports require neither the new limits interface nor host@0.1.
+        manifest.capabilities.pop();
+        let old = wat::parse_str(&original).unwrap();
+        run(&mut App::default(), &manifest, &old, "make", &json!({})).unwrap();
+        assert!(crate::check_component(&manifest, &guest).is_err());
+    }
+}
+
+/// #23498: a component whose inner instances each have their own memory makes Wasmtime write an
+/// adapter over two memories, which it panics on with multi-memory off: refused instead.
+#[test]
+fn a_component_needing_multi_memory_is_refused_plainly() {
+    let bytes = wat::parse_str(
+        r#"(component
+          (component $a
+            (core module $m
+              (memory (export "mem") 1)
+              (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+              (func (export "take") (param i32 i32)))
+            (core instance $i (instantiate $m))
+            (func (export "take") (param "s" string)
+              (canon lift (core func $i "take") (memory (core memory $i "mem")) (realloc (core func $i "realloc")))))
+          (component $b
+            (import "take" (func $take (param "s" string)))
+            (core module $m (memory (export "mem") 1))
+            (core instance $mi (instantiate $m))
+            (core func $low (canon lower (func $take) (memory (core memory $mi "mem"))))
+            (core module $user (import "d" "take" (func (param i32 i32))))
+            (core instance (instantiate $user (with "d" (instance (export "take" (func $low)))))))
+          (instance $ai (instantiate $a))
+          (instance (instantiate $b (with "take" (func $ai "take")))))"#,
+    )
+    .unwrap();
+    let error = compile_with(&bytes, 512 * 1024, Tier::Optimized).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("multi-memory"), "{error}");
+}
+
+#[test]
+fn precompile_writes_marker_and_fresh_compile_uses_cached_cranelift() {
+    let (root, disk) = with_disk_cache();
+    let component = importer_component();
+    let manifest = importer_manifest(false);
+    assert!(!precompile(&manifest, &component, RuntimeOptions::default()).unwrap());
+    let runtime = manifest.runtime.as_ref().unwrap();
+    let stack = stack_bytes(&runtime.limits, RuntimeOptions::default(), true).unwrap();
+    let misses = disk.cache_misses();
+    let (engine, _, tier) = compile_fresh(&component, stack, Some(disk.clone())).unwrap();
+    assert_eq!(tier, Tier::Optimized);
+    assert!(optimized_marker(&disk, &engine, &component).unwrap().is_file());
+    assert_eq!(disk.cache_misses(), misses);
+    assert!(disk.cache_hits() > 0);
+    assert!(precompile(&manifest, &component, RuntimeOptions::default()).unwrap());
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }

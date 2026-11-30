@@ -1542,6 +1542,7 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
 #[test]
 fn track_legs_that_continue_each_other_are_one_trace() {
     let track = |a: [f64; 2], b: [f64; 2], width: f64, layer: &str| KicadStroke {
+        circular: None,
         layer: layer.to_string(),
         points: vec![a, b],
         closed: false,
@@ -1692,6 +1693,7 @@ fn model_face_colours_become_one_mesh_each() {
         opacity: 1.0,
         faces: vec![solidcraft_kernel::FacePaint { face: 0, color: [0.0, 0.0, 1.0], opacity: 1.0, name: None }],
         name: None,
+        layer: None,
     }));
     let meshes = model_body_meshes("part", &painted, Some([1.0, 0.0, 0.0])).expect("model meshes");
     assert_eq!(meshes.len(), 2, "{:?}", meshes.iter().map(|m| m.color).collect::<Vec<_>>());
@@ -2334,4 +2336,51 @@ fn an_untented_via_is_bare_metal_on_that_side() {
         let area = layer_area(&imported, layer, thickness);
         assert!((area - rings * ring).abs() < 0.02, "{layer}: {area} vs {} rings", rings);
     }
+}
+
+#[test]
+fn degenerate_edge_cuts_are_warned_and_do_not_become_holes() {
+    for debris in [
+        r#"(gr_line (start 5 5) (end 5 5) (layer "Edge.Cuts"))"#,
+        r#"(gr_rect (start 5 5) (end 5 5) (layer "Edge.Cuts"))"#,
+        r#"(gr_arc (start 5 5) (mid 5.000001 5.000001) (end 5.000002 5) (layer "Edge.Cuts"))"#,
+    ] {
+        let source = format!(r#"(kicad_pcb (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts")) {debris})"#);
+        let board = parse_kicad_board(source.as_bytes(), "debris.kicad_pcb").unwrap();
+        assert_eq!(board.outline_profiles.len(), 1);
+        assert!(board.warnings.iter().any(|w| w.contains("contour")));
+        let (bodies, holes_lost, _) = board_bodies(&board, 1.6, false).unwrap();
+        assert!(!bodies.is_empty() && !holes_lost);
+    }
+}
+
+#[test]
+fn three_arc_outline_bridges_every_small_gap() {
+    // Three 120-degree arcs on radius 10, each translated 0.005 mm
+    // from its predecessor. The final gap is also 0.005 mm.
+    let mut curves = Vec::new();
+    for (i, offset) in [Vec2::ZERO, Vec2::new(0.005, 0.0), Vec2::new(0.0025, 0.004330127018922)].into_iter().enumerate() {
+        curves.push(Seg2::Arc { center: offset, radius: 10.0, start: i as f64 * std::f64::consts::TAU / 3.0, sweep: std::f64::consts::TAU / 3.0 });
+    }
+    let mut warnings = Vec::new();
+    let profiles = join_outline_segments(curves, &mut warnings);
+    assert_eq!(profiles.len(), 1, "{warnings:?}");
+    assert!(profiles[0].joints().all(|(a, b)| a.end() == b.start()));
+    let mut board = parse_kicad_board(b"(kicad_pcb)", "gaps.kicad_pcb").unwrap();
+    board.outline_profiles = profiles;
+    let (bodies, holes_lost, _) = board_bodies(&board, 1.6, false).unwrap();
+    assert!(!bodies.is_empty() && !holes_lost);
+}
+
+#[test]
+fn many_edge_circles_exceed_the_polyline_budget() {
+    let mut source = String::from("(kicad_pcb");
+    // A radius-100 circle needs over 700 chords at 0.001 mm tolerance:
+    // 1,000 circles exceed the 500,000 point budget with a small input.
+    for i in 0..1000 {
+        source.push_str(&format!(r#"(gr_circle (center {} 0) (end {} 0) (layer "Edge.Cuts"))"#, i * 300, i * 300 + 100));
+    }
+    source.push(')');
+    let error = parse_kicad_board(source.as_bytes(), "many.kicad_pcb").unwrap_err();
+    assert!(error.to_string().contains("Edge.Cuts polyline points"), "{error}");
 }

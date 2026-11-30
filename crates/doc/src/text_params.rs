@@ -5,15 +5,15 @@
 //! the features that use those texts follow in the same rebuild.
 //!
 //! The words can show a number parameter's value too (#9281): `'Width: ' + Width` reads
-//! `Width: 85 mm`, a length in the design's units, an angle in degrees (`30°`), up to three
-//! decimals without trailing zeros. `number(Width)` is the number alone (`85`) and
+//! `Width: 85 mm`, a length in the design's units, an angle in degrees (`30°`), or a mass in
+//! kilograms, up to three decimals without trailing zeros. `number(Width)` is the number alone (`85`) and
 //! `number(Width, 2)` gives it two decimals (`85.00`).
 
 use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
 
-use crate::expr::Value;
+use crate::expr::{Kind, Value, value_in_unit};
 use crate::{DocError, Document, MAX_PARAMS, Result};
 
 /// The unit that marks a text parameter where parameters are listed, added or imported.
@@ -194,17 +194,21 @@ fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)>
     Ok((Term::Number { name, at: (at(start), at(end)), decimals }, i + 1))
 }
 
-/// A number parameter's value as the words show it: `v` in millimetres, radians or no unit
-/// (`len`, `ang`: its dimension), lengths in `units`.
-pub fn show_number(v: f64, len: i8, ang: i8, units: &str, show: Show) -> Result<String> {
-    let (value, unit) = match (len, ang) {
-        (0, 0) => (v, ""),
-        (1, 0) => {
+/// A number parameter's value as the words show it: lengths in the design's units, angles in
+/// degrees, masses in kilograms, and plain numbers without a unit.
+pub fn show_number(v: Value, units: &str, show: Show) -> Result<String> {
+    let (value, unit) = match v.kind() {
+        Some(Kind::Unitless) => (v.v, ""),
+        Some(Kind::Length) => {
             let (scale, name) = crate::display_units::unit_scale(units);
-            (v * scale, name)
+            (v.v * scale, name)
         }
-        (0, 1) => (v.to_degrees(), "°"),
-        _ => return Err(DocError::Expr("a text shows lengths, angles and plain numbers only".into())),
+        Some(Kind::Angle) => (v.v.to_degrees(), "°"),
+        Some(Kind::Mass) => {
+            let unit = Kind::Mass.default_unit();
+            (value_in_unit(v, unit), unit)
+        }
+        _ => return Err(DocError::Expr("a text shows lengths, angles, masses and plain numbers only".into())),
     };
     if !value.is_finite() || value.abs() > 1e12 {
         return Err(DocError::Expr("the number is out of range for a text".into()));
@@ -279,12 +283,22 @@ impl Document {
         self.text_params.iter().find(|p| p.name == name)
     }
 
+    /// Resolve a thread size with the sketch text evaluator, preserving literal designations.
+    pub fn eval_thread_designation(&self, source: &str, vals: &BTreeMap<String, Value>) -> String {
+        if crate::parse_tapped_thread(source).is_some()
+            || crate::thread_forms::ThreadForm::of_designation(source).is_some_and(|form| form.parse(source, 1).is_ok())
+        {
+            return source.to_string();
+        }
+        self.eval_words(source, vals).unwrap_or_else(|_| source.to_string())
+    }
+
     /// The words a words expression comes to in this design, number parameters from `vals`.
     pub fn eval_words(&self, e: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
         eval(e, &|n, show| match (self.text_param(n), vals.get(n)) {
             (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
             (Some(p), _) => Ok(p.text.clone()),
-            (None, Some(v)) => show_number(v.v, v.len, v.ang, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
+            (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
             (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
             (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
         })
@@ -358,16 +372,35 @@ mod tests {
         assert_eq!(unquote("TAG-1"), "TAG-1");
     }
 
+    #[test]
+    fn mass_parameters_show_kilograms_in_the_words() {
+        let doc = Document::new("Mass labels");
+        let defs = [
+            crate::expr::ParamDef { name: "Weight".into(), expr: "2".into(), unit: "kg".into() },
+            crate::expr::ParamDef { name: "SmallWeight".into(), expr: "125".into(), unit: "g".into() },
+        ];
+        let (mut vals, errors) = crate::expr::eval_params(&defs, 1.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(doc.eval_words("'Weight: ' + Weight", &vals).unwrap(), "Weight: 2 kg");
+        assert_eq!(doc.eval_words("SmallWeight", &vals).unwrap(), "0.125 kg");
+        assert_eq!(doc.eval_words("number(Weight, 2)", &vals).unwrap(), "2.00");
+        assert_eq!(doc.eval_words("number(SmallWeight)", &vals).unwrap(), "0.125");
+
+        vals.insert("SquaredMass".into(), Value { v: 4.0, len: 0, ang: 0, mass: 2 });
+        assert!(doc.eval_words("SquaredMass", &vals).is_err());
+        assert!(doc.eval_words("number(SquaredMass)", &vals).is_err());
+    }
+
     /// #9281: a number parameter in the words shows its value; `number()` drops the unit and
     /// can fix the decimals; a rename reaches inside `number()`.
     #[test]
     fn number_parameters_show_their_value_in_the_words() {
         let look = |n: &str, show: Show| match n {
-            "Width" => show_number(85.0, 1, 0, "mm", show),
-            "Gap" => show_number(12.7, 1, 0, "in", show),
-            "Tilt" => show_number(30f64.to_radians(), 0, 1, "mm", show),
-            "Count" => show_number(4.0, 0, 0, "mm", show),
-            "Area" => show_number(1.0, 2, 0, "mm", show),
+            "Width" => show_number(Value::length(85.0), "mm", show),
+            "Gap" => show_number(Value::length(12.7), "in", show),
+            "Tilt" => show_number(Value::angle(30f64.to_radians()), "mm", show),
+            "Count" => show_number(Value::num(4.0), "mm", show),
+            "Area" => show_number(Value::of_kind(Kind::Area, 1.0), "mm", show),
             _ => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
         };
         assert_eq!(eval("'Width: ' + Width", &look).unwrap(), "Width: 85 mm");
@@ -380,7 +413,7 @@ mod tests {
         }
         assert_eq!(references("number(Width, 1) + Count"), ["Width", "Count"]);
         assert_eq!(rename_reference("number(Width, 1) + Width + 'Width'", "Width", "W"), "number(W, 1) + W + 'Width'");
-        assert_eq!(show_number(-0.0001, 1, 0, "mm", Show::Named).unwrap(), "0 mm");
-        assert!(show_number(f64::NAN, 0, 0, "mm", Show::Named).is_err());
+        assert_eq!(show_number(Value::length(-0.0001), "mm", Show::Named).unwrap(), "0 mm");
+        assert!(show_number(Value::num(f64::NAN), "mm", Show::Named).is_err());
     }
 }
