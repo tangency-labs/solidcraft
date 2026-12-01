@@ -363,4 +363,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     fn vertex_tolerance(&self, _vertex: u64) -> Option<Result<f64, BackendError>> {
         None
     }
+
+    /// The body moved by the rigid motion `matrix` (4x4, by columns: rotation, then translation),
+    /// held by the kernel: every face, edge and vertex where the move took it, numbered as they
+    /// are here, so the move's history is the identity. A kernel gives it only when it moves the
+    /// body exactly (a placed copy of a part reads as the part read, moved). `None`: the router
+    /// moves the record.
+    fn moved(&self, _matrix: [[f64; 4]; 4]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
 }
