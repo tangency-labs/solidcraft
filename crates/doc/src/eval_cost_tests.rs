@@ -10680,7 +10680,7 @@ fn a_hole_at_a_sphere_pole_is_not_refused() {
 /// block (2 x 2 x 10 = 40 cut at most) instead of the cone.
 #[test]
 fn a_hole_at_an_apex_is_never_decided_by_another_bodys_face() {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use kernel::api::{Loop2, Region2};
     let pts = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(0.0, 10.0)];
     let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
     let cone = kernel::revolve(&Plane::XY, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().remove(0);

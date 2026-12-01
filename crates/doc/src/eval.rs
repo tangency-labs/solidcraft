@@ -11259,14 +11259,16 @@ fn hole_faces_outward(st: &ModelState, p: Vec3, tol: f64, scope: &[String]) -> R
             p,
             tol,
         )
-            .map_err(|e| DocError::Invalid(format!("the hole can't tell which way the faces of {} face at its point: {e}", b.name)))?;
+        .map_err(|e| DocError::Invalid(format!("the hole can't tell which way the faces of {} face at its point: {e}", b.name)))?;
         if let Some(found) = found {
             on_face = true;
             normals.extend(found);
         }
     }
     if unknown.get() && !normals.is_empty() {
-        return Err(DocError::Invalid("the hole can't tell which way the faces at its point face: a face there has no normal and another face would decide for it".into()));
+        return Err(DocError::Invalid(
+            "the hole can't tell which way the faces at its point face: a face there has no normal and another face would decide for it".into(),
+        ));
     }
     Ok(on_face.then_some(normals))
 }
