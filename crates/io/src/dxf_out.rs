@@ -96,7 +96,7 @@ pub enum DxfUnits {
 }
 
 impl DxfUnits {
-    const ALL: [DxfUnits; 5] = [DxfUnits::Inches, DxfUnits::Feet, DxfUnits::Millimetres, DxfUnits::Centimetres, DxfUnits::Metres];
+    pub(crate) const ALL: [DxfUnits; 5] = [DxfUnits::Inches, DxfUnits::Feet, DxfUnits::Millimetres, DxfUnits::Centimetres, DxfUnits::Metres];
 
     /// The `$INSUNITS` code, from the DXF reference: 1 inches, 2 feet, 4 millimetres,
     /// 5 centimetres, 6 metres.

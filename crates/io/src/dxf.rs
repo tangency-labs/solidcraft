@@ -69,16 +69,16 @@ fn pairs(text: &str) -> Vec<(i32, String)> {
 }
 
 /// Millimetres per drawing unit for every `$INSUNITS` code the DXF reference lists. 0
-/// (unitless) is taken as millimetres; a code the reference does not list is `None`.
+/// (unitless) is taken as millimetres; a code the reference does not list is `None`. The units
+/// the writer writes come from `DxfUnits`, so the writer and the reader share one table.
 fn insunits_mm(code: i32) -> Option<f64> {
+    if let Some(units) = crate::DxfUnits::from_insunits(code) {
+        return Some(units.mm_per_unit());
+    }
     const US_SURVEY_FOOT: f64 = 1_200_000.0 / 3937.0;
     Some(match code {
-        0 | 4 => 1.0,
-        1 => 25.4,
-        2 => 304.8,
+        0 => 1.0,
         3 => 1_609_344.0,
-        5 => 10.0,
-        6 => 1000.0,
         7 => 1e6,
         8 => 25.4e-6,
         9 => 0.0254,
@@ -2164,6 +2164,17 @@ mod tests {
                 Some(DxfEntityWeight::Explicit(DxfStandardWeight::from_code(0).unwrap())),
             ]
         );
+    }
+
+    /// The writer and the reader share one `$INSUNITS` table: every unit the writer writes reads
+    /// back as itself, with the writer's own factor.
+    #[test]
+    fn every_written_unit_reads_back_as_itself_with_the_writers_factor() {
+        for units in crate::DxfUnits::ALL {
+            let code = i32::from(units.insunits());
+            assert_eq!(crate::DxfUnits::from_insunits(code), Some(units));
+            assert_eq!(insunits_mm(code), Some(units.mm_per_unit()), "{units:?}");
+        }
     }
 
     #[test]
