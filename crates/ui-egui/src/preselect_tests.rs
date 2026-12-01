@@ -5102,6 +5102,19 @@ fn mesh_conversion_harness() -> crate::scenario::Harness {
     h
 }
 
+/// Frames until a conversion OK started beside the window is in and applied (a few seconds at most).
+fn until_conversion_applied(h: &mut crate::scenario::Harness) {
+    for _ in 0..2000 {
+        if h.app.applying.is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.applying.is_none(), "the conversion finished beside the window");
+    h.frames(1);
+}
+
 #[test]
 fn mesh_context_menu_opens_tools_on_the_named_mesh() {
     use crate::context_menu::{Target, items, run_item};
@@ -5146,7 +5159,7 @@ fn convert_mesh_asks_for_the_body_and_converts_the_selected_one() {
     h.frames(1);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Body { name: "Mesh".into() }]);
     h.step(&json!({"key":"Enter"})).unwrap();
-    assert!(h.app.applying.is_none(), "new mesh conversions apply synchronously");
+    until_conversion_applied(&mut h);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     let state = h.app.session.model.state();
     assert!(!state.body("Mesh").unwrap().body.is_mesh(), "rebuilt as faces");
@@ -5246,7 +5259,7 @@ fn mesh_conversion_direct_and_dialog_commands_use_source_bound_names() {
     assert_eq!(commands[0].0, "mesh.convert");
     assert_eq!(commands[0].1, json!({"body":"Mesh","tolerance":"0.05 mm"}));
     dialog.step(&json!({"key":"Enter"})).unwrap();
-    assert!(dialog.app.applying.is_none(), "Convert Mesh applies synchronously");
+    until_conversion_applied(&mut dialog);
     assert!(dialog.app.dialog.is_none());
     let state = dialog.app.session.model.state();
     assert!(solidcraft_engine::doc::naming::face_names(state.body("Mesh").unwrap()).iter().all(|name| name.contains(":mesh:")));
@@ -5280,8 +5293,13 @@ fn failed_convert_mesh_submissions_keep_the_dialog_and_original_mesh() {
     h.app.start("mesh.convert");
     h.frames(1);
     for _ in 0..3 {
+        let (finish, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
         h.step(&json!({"key":"Enter"})).unwrap();
-        assert!(h.app.applying.is_none(), "each retry applies synchronously");
+        assert!(h.app.applying.is_some(), "each retry computes beside the window");
+        assert_eq!(h.app.session.doc.to_json(), before, "the pending conversion leaves the imported design alone");
+        finish.send(()).unwrap();
+        until_conversion_applied(&mut h);
         let dialog = h.app.dialog.as_ref().expect("failed conversion stays open");
         assert!(dialog.error.as_ref().is_some_and(|e| e.contains("mesh conversion")), "{:?}", dialog.error);
         assert_eq!(h.app.session.doc.to_json(), before);
