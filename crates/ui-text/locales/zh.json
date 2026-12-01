@@ -1,4 +1,5 @@
 {
+  "policy.set_by_organization": "由您的组织设置",
   "prefs.anti_aliasing_amd_dx12": "由于启动检查在启用多重采样时未绘制任何内容，而在1×时通过了检查，抗锯齿已设为1×。您可以在上方选择其他设置；重启后若检查通过，该设置将生效。",
   "prefs.appearance.colour_vision_help": "更改具有含义的颜色：草图状态、坐标轴、折弯、分析和图标。",
   "prefs.appearance.interface_scale": "界面缩放",
@@ -252,5 +253,12 @@
   "prefs.windows_smooth_window_drag_help": "通过标题栏拖动窗口时，SolidCraft 不绘制任何内容，窗口平稳地跟随指针。动画和进度会暂停，直到松开为止。关闭时：拖动期间 SolidCraft 继续绘制，窗口可能移动不均匀。",
   "prefs.zoom_stop_at_model": "缩放到模型表面时停止",
   "prefs.zoom_stop_at_model_tip": "3D 鼠标和设备应用向视图中央的表面缩放；拖动缩放固定拖动开始时的点。关闭后可穿过模型。滚轮和捏合手势单独使用向光标缩放设置",
-  "prefs.zoom_toward_cursor": "朝光标缩放"
+  "prefs.zoom_toward_cursor": "朝光标缩放",
+  "ui.colour_vision": "色觉",
+  "ui.colour_vision_deutan": "绿色觉异常（Deutan）",
+  "ui.colour_vision_mode": "模式",
+  "ui.colour_vision_off": "关闭",
+  "ui.colour_vision_protan": "红色觉异常（Protan）",
+  "ui.colour_vision_tritan": "蓝色觉异常（Tritan）",
+  "ui.theme": "主题"
 }

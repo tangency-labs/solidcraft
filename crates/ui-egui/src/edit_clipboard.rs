@@ -298,12 +298,13 @@ fn copy_failed(app: &mut SolveApp, why: Option<&str>) -> bool {
 /// Copy the saved root design. The path stays in this app, outside per-document sessions.
 pub fn copy_design(app: &mut SolveApp) -> bool {
     let Some(path) = app.session.path.clone().filter(|_| !app.session.is_dirty()) else {
-        return copy_failed(app, Some("Save this design before copying it as a linked component"));
+        let why = tr!(app, "clipboard.save_before_link").to_string();
+        return copy_failed(app, Some(&why));
     };
     replace_clipboard(app);
     app.linked_design_clipboard = Some(path);
     leave_text(app, format!("SolidCraft linked design: {}", app.session.doc.name));
-    app.set_status("Copied design: switch to the assembly and paste to insert a linked component", false);
+    app.set_status(tr!(app, "clipboard.design_copied").to_string(), false);
     true
 }
 
@@ -322,7 +323,8 @@ pub fn copy(app: &mut SolveApp) -> bool {
     if app.session.active_sketch.is_some() {
         let entities = sketch_selection(app);
         if entities.is_empty() {
-            return copy_failed(app, Some("Select sketch geometry to copy"));
+            let why = tr!(app, "clipboard.select_sketch_to_copy").to_string();
+            return copy_failed(app, Some(&why));
         }
         // The command says why when it fails.
         let Ok(out) = app.run("sketch.copy", json!({ "entities": entities })) else { return copy_failed(app, None) };
@@ -369,7 +371,8 @@ pub fn copy(app: &mut SolveApp) -> bool {
         return true;
     }
     if features.is_empty() {
-        return copy_failed(app, Some("Select sketch geometry, bodies or timeline features to copy"));
+        let why = tr!(app, "clipboard.select_to_copy").to_string();
+        return copy_failed(app, Some(&why));
     }
     let Ok(out) = app.run("timeline.copy", json!({ "features": features })) else { return copy_failed(app, None) };
     replace_clipboard(app);
@@ -384,7 +387,7 @@ pub fn copy(app: &mut SolveApp) -> bool {
 /// that is a placed copy's (it is moved through its component).
 fn body_cut_refused(app: &SolveApp, bodies: &[String]) -> Option<String> {
     if bodies.is_empty() {
-        return Some("Select bodies (or, in a sketch, sketch geometry) to cut".into());
+        return Some(tr!(app, "clipboard.select_bodies_to_cut").into());
     }
     let state = app.session.model.state();
     if let Some(b) = bodies.iter().find(|b| state.body(b).is_none()) {
@@ -418,7 +421,7 @@ fn placement_cut_refused(app: &SolveApp, placements: &[Vec<u64>]) -> Option<Stri
 fn cut_set(app: &SolveApp) -> Result<CutSet, String> {
     let mut set = CutSet { placements: placement_selection(app), features: crate::timeline::selected_feature_ids(app), bodies: body_selection(app) };
     if set.is_empty() {
-        return Err("Select components, bodies, sketches or timeline features to cut".into());
+        return Err(tr!(app, "clipboard.select_to_cut").into());
     }
     if !set.placements.is_empty()
         && let Some(why) = placement_cut_refused(app, &set.placements)
@@ -505,7 +508,8 @@ pub fn cut(app: &mut SolveApp) -> bool {
     }
     let entities = sketch_selection(app);
     if entities.is_empty() {
-        return copy_failed(app, Some("Select sketch geometry to cut"));
+        let why = tr!(app, "clipboard.select_sketch_to_cut").to_string();
+        return copy_failed(app, Some(&why));
     }
     let Ok(out) = app.run("sketch.cut", json!({ "entities": entities })) else { return copy_failed(app, None) };
     replace_clipboard(app);
@@ -556,7 +560,7 @@ pub fn paste_sketch(app: &mut SolveApp, at: Option<Pos2>, how: SketchPaste) -> b
         app.session.sketch_clipboard = Some(clip);
     }
     let Some(clip) = app.session.sketch_clipboard.as_ref() else {
-        app.set_status("Nothing to paste: copy sketch geometry first", true);
+        app.set_status(tr!(app, "clipboard.nothing_sketch").to_string(), true);
         return false;
     };
     // `sketch` is cleared by a cut; `source_sketch` stays.
@@ -600,7 +604,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
         (active, app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(active)))
     });
     if design_copied_here(app) {
-        app.set_status("A design can't be pasted into itself: paste it as a linked component in another design", true);
+        app.set_status(tr!(app, "clipboard.design_into_itself").to_string(), true);
         return false;
     }
     if let Some(path) = app.linked_design_clipboard.clone() {
@@ -627,7 +631,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
             path.push(id);
             crate::dialogs_move::open_on_occurrence(app, path, true);
         }
-        app.set_status("Pasted linked component: use Move/Copy to position it", false);
+        app.set_status(tr!(app, "clipboard.linked_pasted").to_string(), false);
         return true;
     }
     if let Some(copy) = foreign(app).cloned() {
@@ -652,7 +656,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
         return true;
     }
     if app.session.clipboard.is_empty() {
-        app.set_status("Nothing to paste: copy bodies or timeline features first", true);
+        app.set_status(tr!(app, "clipboard.nothing_features").to_string(), true);
         return false;
     }
     // Into that component (that placement), each where its original is in the world.
@@ -747,7 +751,7 @@ fn paste_cut(app: &mut SolveApp, (component, path): (u64, Vec<u64>)) -> bool {
         (placements, features, bodies)
     };
     if placements.is_empty() && features.is_empty() && bodies.is_empty() {
-        app.set_status("Already in that component: nothing to move", false);
+        app.set_status(tr!(app, "clipboard.already_there").to_string(), false);
         return true;
     }
     let params = json!({ "occurrences": placements, "features": features, "bodies": bodies, "component": component, "component_path": path });
@@ -806,7 +810,7 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
         names.push(placement.name);
     }
     if made.is_empty() {
-        app.set_status("Nothing to paste: the copied components are gone", true);
+        app.set_status(tr!(app, "clipboard.components_gone").to_string(), true);
         return false;
     }
     let _ = app.run("select.set", json!({ "items": made }));

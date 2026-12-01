@@ -118,5 +118,12 @@
   "prefs.wheel_trackpad": "Musehjul og styreflate",
   "prefs.zoom_stop_at_model": "Stopp zoom ved modellen",
   "prefs.zoom_stop_at_model_tip": "3D-musen og enhetsappen zoomer mot flaten midt i visningen; dra-zoom holder fast punktet der draget begynte. Av: zoom kan gå gjennom modellen. Hjul og knip bruker Zoom til markøren separat",
-  "prefs.zoom_toward_cursor": "Zoom mot pekeren"
+  "prefs.zoom_toward_cursor": "Zoom mot pekeren",
+  "ui.colour_vision": "Fargesyn",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Modus",
+  "ui.colour_vision_off": "Av",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Tema"
 }

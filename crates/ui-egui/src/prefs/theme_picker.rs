@@ -26,14 +26,15 @@ pub(super) fn palette(p: &Prefs, id: &str) -> Tokens {
     }
 }
 
-/// No recursion through `system`, even for hand-edited or removed theme ids.
+/// No recursion through `system`, even for hand-edited or removed theme ids (the kit's rule).
 pub(super) fn slot_id(p: &Prefs, night: bool) -> &str {
-    let (id, fallback) = if night { (&p.theme_night, "dark") } else { (&p.theme_day, "light") };
-    if matches!(id.as_str(), "light" | "dark") || crate::theme_files::find(id, &p.custom_themes).is_some() { id } else { fallback }
+    ui_kit::prefs_appearance::theme_slot(&p.theme_day, &p.theme_night, night, |id| crate::theme_files::find(id, &p.custom_themes).is_some())
 }
 
 pub(super) fn active_id(p: &Prefs, system_dark: bool) -> &str {
-    if p.theme == "system" { slot_id(p, system_dark) } else { &p.theme }
+    ui_kit::prefs_appearance::active_theme(&p.theme, &p.theme_day, &p.theme_night, system_dark, |id| {
+        crate::theme_files::find(id, &p.custom_themes).is_some()
+    })
 }
 
 #[derive(Clone, Default, PartialEq)]

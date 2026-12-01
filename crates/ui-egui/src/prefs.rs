@@ -1987,14 +1987,6 @@ pub(crate) fn held_panel_layout(app: &SolveApp) -> Option<Option<serde_json::Val
     app.prefs_window.shell.snapshot().map(|snapshot| snapshot.panel_layout.clone())
 }
 
-/// The colour theme (#2255): Dark, Light, System, the built-in theme files and the imported
-/// ones, with Import…, Export… (the theme on now as a complete file, to start a new one from)
-/// and Remove (an imported theme). Like the other preferences, a choice applies at once.
-fn theme_row(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let locked = app.policy.locks("theme");
-    crate::policy::row(ui, locked, |ui| theme_picker::row(app, ui));
-}
-
 fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, action_theme: Option<String>) {
     match action {
         Some("import") => app.pick_open_for(&["json"], |app, path| {
@@ -2304,25 +2296,13 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
         app.styled = false;
     }
     // egui's end-of-frame shortcuts only change its context; the saved preference would
-    // overwrite that change next frame. Consume the desktop shortcuts into the preference.
-    if ctx.options(|o| o.zoom_with_keyboard) && !crate::keymap::capturing(app) {
-        use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
-        if ctx.input_mut(|i| i.consume_shortcut(&ZOOM_RESET)) {
-            app.preferences.ui_scale = 1.0;
-        } else {
-            let zoom_in = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_IN) || i.consume_shortcut(&ZOOM_IN_SECONDARY));
-            let zoom_out = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_OUT));
-            if zoom_in != zoom_out {
-                app.preferences.ui_scale = (app.preferences.ui_scale + if zoom_in { 0.1 } else { -0.1 }).clamp(0.5, 2.5);
-            }
-        }
+    // overwrite that change next frame. Consume the desktop shortcuts into the preference, but not
+    // while a shortcut is being recorded.
+    if !crate::keymap::capturing(app) {
+        ui_kit::prefs_appearance::zoom_shortcuts(ctx, &mut app.preferences.ui_scale);
     }
-    // Scaling while the pointer is held moves the slider under the pointer, feeding a
-    // different value back into it. Commit the layout change after the drag ends.
-    let z = app.preferences.ui_scale.clamp(0.5, 2.5);
-    if z.is_finite() && !ctx.input(|i| i.pointer.any_down()) && (ctx.zoom_factor() - z).abs() > 1e-3 {
-        ctx.set_zoom_factor(z);
-    }
+    // After a drag ends, as scaling under a held slider would move it.
+    ui_kit::prefs_appearance::apply_ui_scale(ctx, app.preferences.ui_scale);
 }
 
 /// The user's analysis policy applies immediately to every open design, without document edits.
@@ -3006,7 +2986,7 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
         PAGE_ASSISTANT => crate::agent_chat::settings::page(app, ui),
         PAGE_PLUGINS => crate::plugins::page(app, ui),
         PAGE_GENERAL => general::show(app, ui),
-        PAGE_APPEARANCE => interface::appearance(app, ui, t),
+        PAGE_APPEARANCE => interface::appearance(app, ui),
         PAGE_LAYOUT => interface::layout(app, ui),
         PAGE_TOOLS => tools::show(app, ui),
         PAGE_MOUSE3D => {
@@ -16313,5 +16293,75 @@ mod kit_use_tests {
         assert!(set(&mut app, &serde_json::json!({"workspace_follows_view":"yes"})).is_err());
         defaults(&mut app, PAGE_LAYOUT);
         assert!(app.preferences.workspace_follows_view);
+    }
+}
+
+#[cfg(test)]
+mod appearance_kit_tests {
+    use super::*;
+    use crate::ui_kit::prefs_appearance::{AppearanceSettings, FIELDS};
+    use crate::ui_kit::prefs_appearance_page::AppearanceHost;
+    use solidcraft_theme::ColorVision;
+
+    /// The kit's Appearance settings are fields of the preferences' table on the Appearance page,
+    /// with SolidCraft's defaults, stored the same way: what the kit's page writes is what the saved
+    /// file and `ui.prefs` held before the page moved into the kit.
+    #[test]
+    fn the_kits_appearance_settings_are_stored_as_the_preferences_always_were() {
+        let saved = serde_json::to_value(Prefs::default()).expect("prefs serialise");
+        let kit = serde_json::to_value(AppearanceSettings::default()).expect("the kit's settings serialise");
+        for key in FIELDS {
+            let page = FIELD_PAGES.iter().find(|(field, _)| field == key).map(|(_, page)| *page);
+            assert_eq!(page, Some(Some(PAGE_APPEARANCE)), "{key} is a preference of the Appearance page");
+            assert_eq!(saved.get(*key), kit.get(*key), "{key}: the kit's default is SolidCraft's, stored the same way");
+        }
+        assert!(!saved.as_object().is_some_and(|o| o.contains_key("appearance")), "no nested key: the fields stay at the top level");
+    }
+
+    /// The page reads and writes exactly the shared fields; SolidCraft's own Appearance settings
+    /// are left as they were.
+    #[test]
+    fn the_host_reads_and_writes_the_shared_fields_only() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.logo_accent = true;
+        app.preferences.viewport_background = Some([1, 2, 3]);
+        let chosen = AppearanceSettings {
+            color_vision: ColorVision::Tritan,
+            theme: "system".into(),
+            theme_day: "light".into(),
+            theme_night: "gruvbox-dark".into(),
+            ui_font: "Test Sans".into(),
+            ui_scale: 1.25,
+        };
+        app.set_appearance(chosen.clone());
+        assert_eq!(app.appearance(), chosen);
+        let p = &app.preferences;
+        assert_eq!((p.theme.as_str(), p.theme_night.as_str(), p.ui_font.as_str()), ("system", "gruvbox-dark", "Test Sans"));
+        assert_eq!((p.color_vision, p.ui_scale), (ColorVision::Tritan, 1.25));
+        assert!(p.logo_accent && p.viewport_background == Some([1, 2, 3]), "SolidCraft's own settings are kept");
+    }
+
+    /// One appearance value this version cannot read costs only that value: the other appearance
+    /// settings and every other preference load as saved (`lenient`, one field at a time).
+    #[test]
+    fn one_unreadable_appearance_value_drops_only_itself() {
+        let saved = json!({
+            "theme": "light",
+            "theme_day": "light",
+            "theme_night": "gruvbox-dark",
+            "accent": "#22c55e",
+            "color_vision": "deutan",
+            "ui_font": "Test Sans",
+            "ui_scale": "twice as large",
+            "logo_accent": true,
+            "default_units": "in"
+        });
+        assert!(serde_json::from_value::<Prefs>(saved.clone()).is_err(), "the file as a whole does not read");
+        let p = lenient(&saved);
+        assert_eq!(p.ui_scale, Prefs::default().ui_scale, "the unreadable scale reads as its default");
+        assert_eq!((p.theme.as_str(), p.theme_day.as_str(), p.theme_night.as_str()), ("light", "light", "gruvbox-dark"));
+        assert_eq!((p.accent.as_str(), p.ui_font.as_str(), p.color_vision), ("#22c55e", "Test Sans", ColorVision::Deutan));
+        assert!(p.logo_accent, "SolidCraft's own Appearance setting loads");
+        assert_eq!(p.default_units, "in", "a preference of another page loads");
     }
 }

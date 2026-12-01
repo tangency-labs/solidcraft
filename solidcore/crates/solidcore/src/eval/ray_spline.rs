@@ -57,7 +57,7 @@ impl Axis {
         })
     }
 
-    pub fn validate(knots: &[f64], count: usize, work: &mut usize) -> Result<(usize, [f64; 2])> {
+    fn basis(knots: &[f64], count: usize, work: &mut usize) -> Result<(usize, [f64; 2])> {
         if count > MAX_CONTROLS || knots.len() > MAX_KNOTS {
             return Err(SplineError::Budget);
         }
@@ -75,12 +75,19 @@ impl Axis {
         }
         let lo = *knots.get(degree).ok_or(SplineError::InvalidSpline)?;
         let hi = *knots.get(count).ok_or(SplineError::InvalidSpline)?;
-        if lo >= hi
-            || knots
-                .get(..=degree)
-                .ok_or(SplineError::InvalidSpline)?
-                .iter()
-                .any(|&k| k != lo)
+        if lo >= hi {
+            return Err(SplineError::InvalidSpline);
+        }
+        Ok((degree, [lo, hi]))
+    }
+
+    pub fn validate(knots: &[f64], count: usize, work: &mut usize) -> Result<(usize, [f64; 2])> {
+        let (degree, [lo, hi]) = Self::basis(knots, count, work)?;
+        if knots
+            .get(..=degree)
+            .ok_or(SplineError::InvalidSpline)?
+            .iter()
+            .any(|&k| k != lo)
             || knots
                 .get(count..)
                 .ok_or(SplineError::InvalidSpline)?
@@ -188,6 +195,91 @@ impl Grid {
             return Err(SplineError::InvalidSpline);
         }
         Ok(Self { size, controls })
+    }
+
+    /// Prove that the first scalar spline in the grid is nonnegative everywhere.
+    /// Inserting knots tightens the control hull without changing the spline.
+    pub(crate) fn certify_nonnegative(
+        &mut self,
+        knots: &[Vec<f64>; 2],
+        work: &mut usize,
+    ) -> Result<bool> {
+        // Interior knot insertion also works for unclamped splines on their active
+        // domain, from knot degree to knot count. Ray tiles require clamped ends.
+        let mut axis = |knots: &[f64], count| -> Result<Axis> {
+            let (degree, _) = Axis::basis(knots, count, work)?;
+            Ok(Axis {
+                degree,
+                knots: knots.to_vec(),
+            })
+        };
+        let mut axes = [
+            axis(&knots[0], self.size[0])?,
+            axis(&knots[1], self.size[1])?,
+        ];
+        loop {
+            let mut refined = false;
+            for (direction, axis) in axes.iter_mut().enumerate() {
+                if self.controls.iter().all(|c| c[0].lo >= 0.0) {
+                    return Ok(true);
+                }
+                // Inserting a knot averages adjacent controls along this axis.
+                // Only refine spans where a line of active controls straddles zero.
+                let [along_count, cross_count] = if direction == 0 {
+                    self.size
+                } else {
+                    [self.size[1], self.size[0]]
+                };
+                let mut midpoints = Vec::new();
+                for (end, span) in axis
+                    .knots
+                    .windows(2)
+                    .enumerate()
+                    .take(along_count)
+                    .skip(axis.degree)
+                {
+                    let &[lo, hi] = span else {
+                        return Err(SplineError::InvalidSpline);
+                    };
+                    let mid = lo.midpoint(hi);
+                    if !(lo < mid && mid < hi) {
+                        continue;
+                    }
+                    super::ray_tensor::spend(work, cross_count * (axis.degree + 1))?;
+                    let mut negative_span = true;
+                    let mut mixed = false;
+                    for cross in 0..cross_count {
+                        let mut low = f64::INFINITY;
+                        let mut high = f64::NEG_INFINITY;
+                        for along in end - axis.degree..=end {
+                            let at = if direction == 0 {
+                                [along, cross]
+                            } else {
+                                [cross, along]
+                            };
+                            let value = self.get(at)?[0];
+                            low = low.min(value.lo);
+                            high = high.max(value.hi);
+                        }
+                        negative_span &= high < 0.0;
+                        mixed |= low < 0.0 && high >= 0.0;
+                    }
+                    if negative_span {
+                        return Ok(false);
+                    }
+                    if mixed {
+                        midpoints.push(mid);
+                    }
+                }
+                for knot in midpoints {
+                    self.insert(axis, direction, knot, work)?;
+                    refined = true;
+                }
+            }
+            if !refined {
+                return Ok(false);
+            }
+        }
     }
 
     pub fn get(&self, at: [usize; 2]) -> Result<Control> {

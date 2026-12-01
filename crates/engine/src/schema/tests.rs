@@ -1476,6 +1476,7 @@ fn step_and_component_link_schema_keys_and_replies() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
         &[
+            "body_index",
             "envelope",
             "flatten",
             "folder",

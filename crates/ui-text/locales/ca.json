@@ -1,4 +1,5 @@
 {
+  "policy.set_by_organization": "Definit per la vostra organització",
   "prefs.anti_aliasing_amd_dx12": "El suavitzat de vores fa servir 1× perquè la comprovació d'inici no va dibuixar res amb mostreig múltiple i va passar a 1×. Podeu triar un altre ajust a dalt; reinicieu per aplicar-lo si la comprovació passa.",
   "prefs.appearance.colour_vision_help": "Canvia els colors que porten significat: estats dels bocets, eixos, plegats, anàlisis i icones.",
   "prefs.appearance.interface_scale": "Escala de la interfície",
@@ -252,5 +253,12 @@
   "prefs.windows_smooth_window_drag_help": "Mentre arrossegueu la finestra per la barra de títol, SolidCraft no dibuixa res i la finestra segueix el punter amb fluïdesa. Les animacions i el progrés es pausen fins que el deixeu anar. Desactivat: SolidCraft continua dibuixant durant l'arrossegament i la finestra es pot moure de manera irregular.",
   "prefs.zoom_stop_at_model": "Aturar el zoom al model",
   "prefs.zoom_stop_at_model_tip": "El ratolí 3D i el zoom de l'aplicació del dispositiu van cap a la superfície del centre de la vista; el zoom per arrossegament manté el punt on va començar l'arrossegament. Desactivat: el zoom pot travessar el model. La roda i el pessic fan servir el zoom al cursor per separat.",
-  "prefs.zoom_toward_cursor": "Zoom cap al cursor"
+  "prefs.zoom_toward_cursor": "Zoom cap al cursor",
+  "ui.colour_vision": "Visió del color",
+  "ui.colour_vision_deutan": "Deuteranòpsia",
+  "ui.colour_vision_mode": "Mode",
+  "ui.colour_vision_off": "Desactivat",
+  "ui.colour_vision_protan": "Protanòpsia",
+  "ui.colour_vision_tritan": "Tritanòpsia",
+  "ui.theme": "Tema"
 }

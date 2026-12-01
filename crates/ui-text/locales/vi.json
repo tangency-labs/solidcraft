@@ -1,4 +1,5 @@
 {
+  "policy.set_by_organization": "Do tổ chức của bạn thiết lập",
   "prefs.anti_aliasing_amd_dx12": "Khử răng cưa sử dụng mức 1× vì kiểm tra khởi động không vẽ được hình ảnh với đa lấy mẫu và đã vượt qua ở mức 1×. Bạn có thể chọn cài đặt khác ở trên; hãy khởi động lại để áp dụng nếu kiểm tra vượt qua.",
   "prefs.appearance.colour_vision_help": "Thay đổi các màu mang ý nghĩa: trạng thái phác thảo, trục, đường uốn, phân tích và biểu tượng.",
   "prefs.appearance.interface_scale": "Tỷ lệ giao diện",
@@ -252,5 +253,12 @@
   "prefs.windows_smooth_window_drag_help": "Khi bạn kéo cửa sổ bằng thanh tiêu đề, SolidCraft không vẽ gì và cửa sổ đi theo con trỏ một cách mượt mà. Hoạt ảnh và tiến trình tạm dừng cho đến khi bạn thả ra. Tắt: SolidCraft tiếp tục vẽ trong khi kéo, và cửa sổ có thể di chuyển không đều.",
   "prefs.zoom_stop_at_model": "Dừng thu phóng tại mô hình",
   "prefs.zoom_stop_at_model_tip": "Chuột 3D và ứng dụng thiết bị thu phóng về phía bề mặt ở giữa khung nhìn; thu phóng bằng cách kéo giữ nguyên điểm bắt đầu kéo. Khi tắt, có thể thu phóng xuyên qua mô hình. Con lăn và cử chỉ chụm dùng riêng tùy chọn Thu phóng về con trỏ",
-  "prefs.zoom_toward_cursor": "Thu phóng về phía con trỏ chuột"
+  "prefs.zoom_toward_cursor": "Thu phóng về phía con trỏ chuột",
+  "ui.colour_vision": "Thị giác màu sắc",
+  "ui.colour_vision_deutan": "Mù màu xanh lá (Deutan)",
+  "ui.colour_vision_mode": "Chế độ",
+  "ui.colour_vision_off": "Tắt",
+  "ui.colour_vision_protan": "Mù màu đỏ (Protan)",
+  "ui.colour_vision_tritan": "Mù màu xanh dương (Tritan)",
+  "ui.theme": "Chủ đề giao diện"
 }

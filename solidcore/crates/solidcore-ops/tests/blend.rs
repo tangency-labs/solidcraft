@@ -1370,6 +1370,67 @@ fn a_block_s_rounds_between_planes_take_their_closed_forms() {
     assert!(rel(volume(&body), 18000.0 + edge * r * r * 20.0) < 1e-9);
 }
 
+/// tangency-labs/solidcraft#24294: rounds on the upright edges of a cavity sealed inside a
+/// block, the pocket of an open block closed over by a lid. The block [-20, 20]^2 x [0, 21]
+/// less the cavity [-8, 8] x [-6, 6] x [10, 20] holds 33600 - 1920 = 31680; each R2 round
+/// of a right-angled inside corner fills the corner's square less its quarter disc,
+/// (1 - pi/4) 2^2, along the cavity's height 10. The round sits on the cavity's shell: its
+/// faces join the cavity's region, so the cavity stays empty and the corners it fills are
+/// material. Counts: the block's 6 faces, 12 edges, 8 vertices beside the cavity's; each
+/// round trades the cavity's upright edge for a face, two tangent lines, two arcs and two
+/// more vertices.
+#[test]
+fn rounds_on_the_upright_edges_of_a_sealed_cavity_fill_its_corners() {
+    use solidcore_ops::measure::PointClass as Class;
+    all_fixes();
+    let corners = [[-8.0, -6.0], [8.0, -6.0], [8.0, 6.0], [-8.0, 6.0]];
+    let r = 2.0;
+    for n in [1, 4] {
+        let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 21.0]).unwrap();
+        let cavity = make_box([-8.0, -6.0, 10.0], [16.0, 12.0, 10.0]).unwrap();
+        let body =
+            solidcore_ops::boolean::boolean(block, cavity, solidcore_ops::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        assert!(rel(volume(&body), 31680.0) < 1e-12);
+        let edges: Vec<usize> = corners[..n]
+            .iter()
+            .map(|&[x, y]| edge_at(&body, [x, y, 15.0]))
+            .collect();
+        blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "{n} rounds"
+        );
+        let want = 31680.0 + n as f64 * (1.0 - PI / 4.0) * r * r * 10.0;
+        assert!(
+            rel(volume(&body), want) < 1e-9,
+            "{n} rounds: {} against {want}",
+            volume(&body)
+        );
+        assert_eq!(
+            body.counts().unwrap(),
+            [6 + 6 + n, 12 + 12 + 3 * n, 8 + 8 + 2 * n],
+            "{n} rounds"
+        );
+        // A point 0.2 in from both walls of a rounded corner is sqrt(2) 1.8 > R from the
+        // round's axis: inside the material the round adds. The cavity's middle stays void,
+        // under the lid and over the floor.
+        for &[x, y] in &corners[..n] {
+            let p = [x - 0.2 * x.signum(), y - 0.2 * y.signum(), 15.0];
+            assert_eq!(body.classify_point(p).unwrap(), Class::Inside, "{p:?}");
+        }
+        for (p, class) in [
+            ([0.0, 0.0, 15.0], Class::Outside),
+            ([0.0, 0.0, 20.5], Class::Inside),
+            ([0.0, 0.0, 5.0], Class::Inside),
+            ([30.0, 0.0, 10.0], Class::Outside),
+        ] {
+            assert_eq!(body.classify_point(p).unwrap(), class, "{n} rounds, {p:?}");
+        }
+    }
+}
+
 #[test]
 fn rounds_meet_a_chord_round_at_a_chamfered_notch() {
     all_fixes();
