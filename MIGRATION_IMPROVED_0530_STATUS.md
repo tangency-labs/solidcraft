@@ -211,7 +211,45 @@ Added a UI regression test for keeping the original session and world transform,
 
 The upstream 0.53.0 source already contains multi-document tabs, linked-component Edit in Place, asynchronous file-operation queue/progress/cancellation, occurrence drag, quick menu and navigation systems, as well as single-occurrence Ground/Unground. Do not overwrite these modules with the older 0.49.1 versions. Port any remaining behavior surgically after comparing exact APIs.
 
-## Parasolid X_T / X_B — not yet implemented
+## Parasolid X_T / X_B — Rust source preflight added; native SolidCraft import still pending
+
+### Read-only parser foundation
+
+The IO crate now pins `parasolid-core` v0.4.0 at immutable upstream commit `e3885422b28fdc55e86f2a43ff3cba9cc7692964` (MIT AND Apache-2.0). The adapter in `crates/io/src/parasolid.rs` provides:
+
+- Case-insensitive `.x_t` / `.x_b` extension recognition (a helper only; File → Open is not routed to it yet).
+- Header inspection without parsing the body.
+- Full raw-stream parsing and source B-rep mapping when a reviewed built-in exact/family profile exists.
+- An explicit `sch_*.sch_txt` catalog path for schemas outside the built-in profile set; the catalog ID must exactly match the transmit stream's provider-schema ID.
+- A summary with body/face/edge/vertex counts, assembly/instance counts, topology validity, completeness and diagnostic count.
+
+The parsed model remains a Parasolid source model. It is not yet converted to `solidcore_record::brep::Brep` or `ImportRecords`. The adapter deliberately does not insert geometry into an active design, advertise the file in the Open dialog, infer source units, or convert assembly transforms.
+
+### Actual 0.49.1 fixture schema finding
+
+The archived fixture `TOOLS TEST-1.x_t` has a common header identifying SolidWorks 2024 / Parasolid 35.1, but the internal text-stream key is `SCH_1000000_100040`. The `parasolid-core` built-in support matrix does **not** list provider schema `100040`; the built-in SolidWorks key `SCH_3501256_35102_13006` is not a substitute for this stream key.
+
+For this fixture the parser must receive the matching `sch_100040.sch_txt` catalog, obtained from the local licensed SolidWorks/Parasolid installation. It is not copied into this repository. The custom-catalog API validates the catalog's schema ID before parsing. Even after schema resolution succeeds, B-rep mapping completeness and geometry fidelity still have to be checked; a parsed header or a mapped body count is not proof of a successful import.
+
+Changed files for this step:
+- `Cargo.toml` — pinned parser dependency
+- `Cargo.lock` — locked exact Git revision
+- `crates/io/Cargo.toml` — IO dependency
+- `crates/io/src/lib.rs` — public module
+- `crates/io/src/parasolid.rs` — source inspection, parsing and summary API
+
+### Remaining direct-import work
+
+1. Run the parser against the actual fixture with the locally obtained `100040` catalog; record `complete`, topology validity, all diagnostics and counts.
+2. Build a strict adapter from Parasolid topology/geometry into SolidCraft's canonical B-rep record (including p-curves, domains, edge uses, face orientation, voids and repeated instances).
+3. Convert source units to SolidCraft millimetres only after an explicit unit decision; preserve assembly transforms and repeated-part identity.
+4. Validate every generated `Brep` using the native record validator and kernel admission checks; fail closed on unsupported surfaces/curves.
+5. Add GUI open → Measure cylinder → Save `.sc` → close → reopen → Measure tests on Windows x64.
+6. Enable `.x_t` / `.x_b` in the File → Open filter only after those tests pass.
+
+The previous OCCT/CADIR experiment remains reference material only. Its real fixture was not fully imported (38/38 body coverage was not reached), and the 224 MiB / 20-second target is still unverified.
+
+
 
 The old `parasolid_open.rs` helper launches a bundled Python converter and returns STEP. That is a STEP bridge, not direct Parasolid-to-B-rep import. The later XT checkpoint explicitly records that native decoder/Rust integration was not compiled or validated end-to-end.
 
