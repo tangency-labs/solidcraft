@@ -20,6 +20,7 @@ macro_rules! planned {
     };
 }
 
+pub mod assembly_stability;
 mod board_import;
 mod board_layers;
 mod bom;
@@ -92,6 +93,7 @@ pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
+pub use design_link::component_link_open_warning;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::pending_icon as drawing_pending_icon;
@@ -119,12 +121,12 @@ pub use features::large_thread_size;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;
 pub(crate) use features::profiles as feature_profiles;
-pub(crate) use features::rail_fit_form;
 pub use features::shown_scope;
 pub use features::shown_scope_for;
 pub(crate) use features::sketch_key;
 pub(crate) use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
+pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
 pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
@@ -345,6 +347,7 @@ mod surface_morph;
 mod surface_offset_curve;
 mod tab_layouts;
 mod tab_views;
+mod tolerance_stack;
 mod view_dxf;
 mod view_navigation;
 mod view_pick;
@@ -734,6 +737,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
+    v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
@@ -742,6 +746,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(pulleys::COMMANDS.iter());
     v.extend(shaft_spline::COMMANDS.iter());
     v.extend(bom::COMMANDS.iter());
+    v.extend(assembly_stability::COMMANDS.iter());
     v.extend(mass_properties::COMMANDS.iter());
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
@@ -918,6 +923,47 @@ pub(super) fn alignment_param(p: &Value, key: &str, cmd: &str) -> Result<solidcr
     p.get(key).map_or(Ok(solidcraft_sketch::PatternAlignment::default()), |value| {
         serde_json::from_value(value.clone()).map_err(|_| crate::params::bad(cmd, format!("`{key}` must be left, center or right")))
     })
+}
+
+/// A rectangular sketch pattern direction's distance type under `key` (#23878), the words a solid
+/// Rectangular Pattern takes. Left out or `null`: count and spacing.
+pub(super) fn pattern_distance_param(p: &Value, key: &str, cmd: &str) -> Result<solidcraft_sketch::PatternDistance> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(solidcraft_sketch::PatternDistance::default()),
+        Some(value) => value
+            .as_str()
+            .and_then(solidcraft_sketch::PatternDistance::from_word)
+            .ok_or_else(|| crate::params::bad(cmd, format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list"))),
+    }
+}
+
+/// A sketch pattern length under `key` as the expression the pattern keeps: a number is in mm.
+/// Left out or `null`: none.
+pub(super) fn pattern_length_param(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
+    pattern_length(p.get(key)).map_err(|()| crate::params::bad(cmd, format!("`{key}` must be a finite number or a length expression")))
+}
+
+fn pattern_length(value: Option<&Value>) -> std::result::Result<Option<String>, ()> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()).map(|v| Some(format!("{v} mm"))).ok_or(()),
+        Some(Value::String(text)) if !text.trim().is_empty() && text.len() <= 4096 => Ok(Some(text.trim().to_string())),
+        Some(_) => Err(()),
+    }
+}
+
+/// A sketch pattern's spacing list under `key`: numbers (mm) and length expressions. Left out or
+/// `null`: empty.
+pub(super) fn pattern_spacing_list_param(p: &Value, key: &str, cmd: &str) -> Result<Vec<String>> {
+    let malformed =
+        || crate::params::bad(cmd, format!("`{key}` must be a list of at most 500 spacings, each a finite number or a length expression"));
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) if items.len() <= 500 => {
+            items.iter().map(|item| pattern_length(Some(item)).ok().flatten().ok_or_else(malformed)).collect()
+        }
+        Some(_) => Err(malformed()),
+    }
 }
 
 pub(super) fn reversed_param(p: &Value, key: &str, cmd: &str) -> Result<bool> {

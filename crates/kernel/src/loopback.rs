@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldMesh};
+use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
 
@@ -100,6 +100,10 @@ impl HeldBody for Loopback {
         self
     }
 
+    fn tolerance(&self) -> Option<f64> {
+        Some(self.body.tolerance())
+    }
+
     fn counts(&self) -> Option<(usize, usize)> {
         Some((self.body.face_count(), self.body.edge_count()))
     }
@@ -130,10 +134,77 @@ impl HeldBody for Loopback {
         }))
     }
 
+    fn face_surface(&self, face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        // Its ids are its record's indices (its topology is its record's).
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(Ok(match crate::surface_kind::face_surface(&self.body, face) {
+            Some(s) => crate::surface_kind::to_held(s),
+            None => crate::surface_kind::held_label(&self.body, face),
+        }))
+    }
+
+    fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
+        let point = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_point(v));
+        Some(point.map(|p| [p.x, p.y, p.z]).ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
+    fn face_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+        Some(Ok(self.body.planar_face(face).map(|p| HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
+    }
+
+    fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        let curve = usize::try_from(edge).ok().and_then(|e| self.body.edge_curve(e));
+        Some(
+            curve.map(|c| Box::new(LoopbackCurve(c)) as Box<dyn HeldCurve>).ok_or_else(|| BackendError::Invalid(format!("no curve for edge {edge}"))),
+        )
+    }
+
+    fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
+        let t = usize::try_from(edge).ok().and_then(|e| self.body.edge_tolerance(e));
+        Some(t.ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))))
+    }
+
+    fn vertex_tolerance(&self, vertex: u64) -> Option<Result<f64, BackendError>> {
+        let t = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_tolerance(v));
+        Some(t.ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
         None
+    }
+}
+
+/// An edge curve of the loopback's body: solidcore's, in the record's own parameter.
+#[derive(Debug)]
+struct LoopbackCurve(crate::EdgeCurve);
+
+impl HeldCurve for LoopbackCurve {
+    fn interval(&self) -> [f64; 2] {
+        self.0.interval()
+    }
+
+    fn point(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.point(t).map(|p| [p.x, p.y, p.z])
+    }
+
+    fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.tangent(t).map(|p| [p.x, p.y, p.z])
+    }
+
+    fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
+        self.0.kind().to_held()
+    }
+
+    fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+        self.0.exact()
     }
 }
 
@@ -201,6 +272,36 @@ mod tests {
         let b = crate::boolean(&held, &tool, crate::BoolOp::Union).unwrap().unwrap();
         assert_eq!(a.record(), b.record());
         assert!(held.held_record_reads().is_some_and(|(made, _)| made));
+    }
+
+    /// An edge is projected onto a sketch plane from the exact curve, vertices and tolerance
+    /// its kernel gives, as solidcore projects it from the record: the same sketch geometry, in
+    /// planes it lies in, is parallel to, and is seen edge on or at a slant from. An edge of a
+    /// cylinder is read along the cylinder's axis by that face, from the record (counted); every
+    /// other edge reads none.
+    #[test]
+    fn a_held_edge_projects_as_solidcore_projects_it() {
+        let ball = crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap();
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.6, 0.8) };
+        let planes = [solidcore_record::Plane::XY, solidcore_record::Plane::XZ, solidcore_record::Plane::YZ, slant];
+        for (what, solid, reads) in [("box", boxed(), false), ("ball", ball, false), ("drilled box", drilled, true)] {
+            let held = hold(solid.clone());
+            for e in 0..=solid.edge_count() {
+                assert_eq!(held.edge_exact(e), solid.edge_exact(e), "{what}: edge {e}");
+                for plane in &planes {
+                    let project = |b: &Body| b.projected_edge(plane, e, 1000, 1e6);
+                    assert_eq!(project(&held), project(&solid), "{what}: edge {e} in {plane:?}");
+                    assert_eq!(held.cylinder_edge_projection(plane, e), solid.cylinder_edge_projection(plane, e), "{what}: edge {e}");
+                }
+            }
+            for plane in &planes {
+                let all: Vec<usize> = (0..solid.edge_count()).collect();
+                assert_eq!(held.planar_edges(plane, &all), solid.planar_edges(plane, &all), "{what}");
+            }
+            assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), reads, "{what}: {:?}", crate::record_reads().sites);
+        }
     }
 
     #[test]

@@ -697,7 +697,7 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
         let mut cap = original.clone();
         cap.loops = vec![b::Loop::Edges { edges }];
         let mut parts = Parts::of(body.record(), &[])?;
-        parts.tolerance = tolerance.max(body.record().tolerance).max(support.record().tolerance);
+        parts.tolerance = tolerance.max(body.tolerance()).max(support.tolerance());
         let forward = face_sides(support.record()).get(face).copied().ok_or_else(|| invalid("support face orientation is missing"))?;
         parts.faces.push((cap, forward));
         let canonical = parts.canonical()?;
@@ -1028,7 +1028,7 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
     let front = crate::thicken(body, half, false)?;
     let back = crate::thicken(body, -half, false)?;
     let joined = crate::boolean(&front, &back, crate::BoolOp::Union)?.ok_or_else(|| failed("symmetric Thicken did not join the two half walls"))?;
-    if joined.is_surface() || joined.shell_count() != 1 || joined.record().material_regions().len() != 1 {
+    if joined.is_surface() || joined.shell_count() != 1 || joined.material_region_count() != 1 {
         return Err(failed("symmetric Thicken did not join the two half walls into one solid"));
     }
 
@@ -3312,7 +3312,7 @@ mod tests {
         let at = |r: f64| [r * top.sin(), 0.0, r * top.cos()];
         // 1 − (1 − x)^(3/2) without cancellation.
         let shell = |x: f64| -(1.5 * (-x).ln_1p()).exp_m1();
-        let tau = |b: &Body| b.record().edges.iter().map(|e| e.tolerance).fold(b.record().tolerance, f64::max);
+        let tau = |b: &Body| b.record().edges.iter().map(|e| e.tolerance).fold(b.tolerance(), f64::max);
         let profile = [
             ProfileCurve::Line { start: [0.0, 0.0, inner], end: [0.0, 0.0, outer] },
             arc(outer),

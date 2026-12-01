@@ -1510,6 +1510,9 @@ fn map_local_with_input(
     }
     // Exact face capture retains the original world pick and occurrence identity; an explicit
     // plane with `frame: "component"` is already in the component's own coordinates (#6000).
+    if id == "solid.mirror" && params.get("plane").and_then(|plane| plane.get("face")).is_some() {
+        return None;
+    }
     if matches!(id, "sketch.create" | "sketch.redefine" | "mesh.section_stack")
         && (params.get("plane").and_then(|plane| plane.get("face")).is_some() || params.get("frame").and_then(Value::as_str) == Some("component"))
     {

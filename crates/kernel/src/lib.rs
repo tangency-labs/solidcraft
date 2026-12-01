@@ -251,6 +251,8 @@ pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
+pub use body::EdgeCurve;
+pub use body::EdgeCurveKind;
 pub use body::EdgeInfo;
 pub use body::EdgeLines;
 pub use body::FaceInfo;
@@ -589,6 +591,7 @@ pub use sew::sew;
 pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
+pub use solidcore_ops::affine::direction_cosine;
 pub use solidcore_ops::dome::DomeRefusal;
 pub use solidcore_ops::dome::DomeShape;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
@@ -604,6 +607,7 @@ pub use solidcore_tess::GuidedMesh;
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;
+pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten};
 pub use solidcraft_kernel_api::{GussetFailure, MemberRefusal, PathFailure, PathRefusal, TrimRefusal, TrimTarget};
 pub use solidcraft_smlib::hold_a_kernel;
@@ -700,6 +704,7 @@ pub use surface_extend::extend_surface;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::CommonAxis;
 pub use surface_kind::EdgeCircle;
+pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::axial_face_section;
@@ -708,6 +713,7 @@ pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
 pub use surface_kind::face_edge_indices;
+pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
 pub use surface_kind::face_surface;
 pub use surface_kind::face_surface_kind;
@@ -778,6 +784,7 @@ pub use tolerance_heal::heal_tolerance_defects;
 pub use tolerance_heal::heals_tolerance_defects;
 pub use tolerance_heal::set_heals_tolerance_defects;
 pub use topo::CylinderFace;
+pub use topo::RunningOn;
 pub use topo::TopoCounts;
 pub use topo::cone_face;
 pub use topo::cylinder_between_rims;
@@ -786,6 +793,7 @@ pub use topo::cylinder_face;
 pub use topo::cylinder_face_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
+pub use topo::running_on_vertices;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
 pub use tspline::fitted_nurbs_region_sheet;
@@ -1052,6 +1060,31 @@ mod trimmed_face_mesh_tests;
 // A second kernel compiled in beside solidcore, for measurement (`backend-occt`): choosing it.
 #[cfg(feature = "backend-occt")]
 pub use route::foreign;
+
+/// The selected geometry backend for this process, including the opt-in measurement backend.
+pub fn active_backend() -> &'static str {
+    #[cfg(feature = "backend-occt")]
+    {
+        foreign::kernel().name()
+    }
+    #[cfg(not(feature = "backend-occt"))]
+    {
+        "solidcore"
+    }
+}
+
+/// The backend whose persistent geometry caches can be trusted. An experimental
+/// process that explicitly changes kernels cannot safely label older geometry.
+pub fn persistent_cache_backend() -> Option<&'static str> {
+    #[cfg(feature = "backend-occt")]
+    {
+        foreign::cache_kernel().map(|k| k.name())
+    }
+    #[cfg(not(feature = "backend-occt"))]
+    {
+        Some("solidcore")
+    }
+}
 
 /// Shared compile-time input: `tests/step-regressions/block_edge_off_its_face.step`.
 pub const STEP_BLOCK_EDGE_OFF_ITS_FACE: &str =

@@ -47,6 +47,7 @@ pub use design::ProvenanceSummary;
 pub use design::SignatureSource;
 pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
+pub use design::design_content_sha256;
 pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
@@ -58,6 +59,8 @@ pub use design::read_design_file;
 pub use design::read_design_file_once;
 pub use design::read_design_geometry;
 pub use design::read_design_link_paths;
+pub use design::read_design_link_paths_bytes;
+pub use design::read_design_link_paths_file;
 pub use design::read_design_preview;
 pub use design::read_design_provenance;
 pub use design::read_design_provenance_chain;
@@ -2281,6 +2284,13 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
         Ok(FileKind::Drawing) => IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()),
         _ => e.into(),
     })
+}
+
+/// A design an importer plugin wrote from a file the user chose. It is already in memory, so the
+/// limits for opening a design file (Preferences › General › Largest file to open) don't apply:
+/// opening a big file the user picked is never refused for its size.
+pub fn read_imported_design(bytes: &[u8]) -> Result<Document> {
+    limits::reading_back(|| read_design(bytes))
 }
 
 /// What a refused JSON save says, so a caller can offer a container instead.
