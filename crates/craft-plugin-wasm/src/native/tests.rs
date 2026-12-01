@@ -2350,6 +2350,36 @@ fn fuel_exhausted_before_the_epoch_tick_reports_the_time_limit_not_fuel() {
     let failure = crate::run_export(App::default(), &manifest, &component, "loop", &json!({})).1.unwrap_err();
     assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
 }
+/// The same late interrupt thread as above, for the panel declarations a plugin makes on load.
+#[test]
+fn panel_declarations_out_of_fuel_after_the_deadline_report_the_time_limit_not_fuel() {
+    struct ResetHold;
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            super::set_epoch_hold_for_test(Duration::ZERO);
+        }
+    }
+    let _reset = ResetHold;
+    super::set_epoch_hold_for_test(Duration::from_secs(30));
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let looping = wat::parse_str(source.replace("(result i32) i32.const 3000)", "(result i32) (loop $forever br $forever) i32.const 3000)")).unwrap();
+    let mut manifest = panel_manifest();
+    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+    limits.fuel = 50_000_000;
+    limits.deadline_ms = 1;
+    let running = App { real_clock: true, ..Default::default() };
+    let failure = crate::describe_ui(running, &manifest, &looping).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    let failure = crate::describe_ui(App::default(), &manifest, &looping).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
+}
 #[test]
 fn an_importer_says_a_valid_file_is_not_supported() {
     let root = import_folder(&[("sketch.smp", b"U"), ("broken.smp", b"I")]);
