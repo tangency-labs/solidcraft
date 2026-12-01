@@ -560,6 +560,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         }
         crate::timeline::stop_playback(app);
         crate::sketch_text_move::cancel_drag(app);
+        crate::occurrence_drag::cancel(app);
         crate::dim_view::cancel();
         app.cancel_view_animation();
         app.viewport.orbit_free = None;
@@ -2730,6 +2731,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         app.cancel_computing();
         app.big_operation = false;
         crate::sketch_text_move::cancel_drag(app);
+        crate::occurrence_drag::cancel(app);
         let rev = app.session.revision;
         crate::dialogs::cancel(app);
         app.tool = None;
