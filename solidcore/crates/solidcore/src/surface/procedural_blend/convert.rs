@@ -1102,6 +1102,30 @@ fn recertify_remembered(
     })
 }
 
+/// Keeps `bound`, the bound a certified offset sheet was built with ([`sheet_bound`] of its
+/// definition's base, distance and map on `net`), as the proof of its record: the one its writer
+/// ([`face_definition`]) and a reader ([`definition_surface`]) would run, on the same numbers. A
+/// thickened body's sheets are then proved once, where they are made, not again when the body is
+/// written. A sheet whose record cannot be written keeps nothing (its writer then says why).
+///
+/// [`sheet_bound`]: crate::surface::offset_definition::sheet_bound
+pub(crate) fn remember_offset_sheet_proof(
+    k: &Kernel,
+    definition: &OffsetDefinition,
+    net: &BSplineSurface,
+    bound: f64,
+) {
+    if !k.memoize_curve_caches {
+        return;
+    }
+    let (Ok(record), Ok(net)) = (definition.to_record(k), surface_record(net)) else {
+        return;
+    };
+    if let Some(key) = proof_key(k, PROOF_OFFSET, &offset_proof_record(&record, &net)) {
+        remember_proof(k, key, bound);
+    }
+}
+
 /// An offset sheet's definition record and net as [`PROOF_OFFSET`] keys them: the record's bound
 /// set to 0, since the proof reads every field but that one.
 fn offset_proof_record(
