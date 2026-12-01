@@ -10,6 +10,10 @@
 //! - a field it doesn't know, which typed reading would drop, is noticed by comparing the file
 //!   with what was read.
 //!
+//! A top-level record list past its ceiling (features, parameters, components, occurrences, timeline
+//! folders) is not salvaged in a newer file: it is refused with the update hint ([`unreadable`]),
+//! before anything of it is built.
+//!
 //! All of these are named in [`NewerFile::not_understood`] and go back into the file when it is
 //! saved ([`restore`]), as they came. What keeps them is the shared `solidcraft_format::newer`; what
 //! is a design's (its features kept as placeholders, its parameters left out, the sections a design
@@ -63,19 +67,20 @@ pub fn newer_file(newer: &Newer) -> NewerFile {
 }
 
 /// Read a design a newer build saved, or say why it truly can't be read.
-pub(crate) fn read(mut raw: Value, version: u32, applied: Option<Vec<String>>, newer: Newer) -> Result<Document> {
+pub(crate) fn read(
+    mut raw: Value,
+    version: u32,
+    applied: Option<Vec<String>>,
+    newer: Newer,
+    drawing_text: Option<&[&serde_json::value::RawValue]>,
+) -> Result<Document> {
     let applied_names = applied.as_deref();
     let mut file = newer_file(&newer);
-    let (mut doc, read_as) = match format::decode(raw.clone(), version, applied_names) {
+    let (mut doc, read_as) = match format::decode(raw.clone(), version, applied_names, drawing_text) {
         Ok(doc) => (doc, raw),
         Err(_) => {
             let mut foreign = BTreeMap::new();
-            let mut doc = salvage(&mut raw, version, applied_names, &mut file, &mut foreign).map_err(|why| {
-                DocError::Invalid(format!(
-                    "this design was saved by a newer SolidCraft (format {}, this version reads up to {}) and this version can't read it: {why}. Update SolidCraft to open it",
-                    newer.format, newer.reads_up_to
-                ))
-            })?;
+            let mut doc = salvage(&mut raw, version, applied_names, &mut file, &mut foreign, drawing_text).map_err(|why| unreadable(&newer, &why))?;
             fill_foreign(&mut doc, foreign);
             (doc, raw)
         }
@@ -84,6 +89,50 @@ pub(crate) fn read(mut raw: Value, version: u32, applied: Option<Vec<String>>, n
     // Compared with what was read, the file's own shape after the same upgrade.
     DESIGN.upgrade(&mut upgraded, version, applied_names)?;
     let known = serde_json::to_value(&doc).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    // Repairs are understood edits, not fields to restore from the newer file.
+    // Keep unknown fields on surviving curves while aligning only repair-owned data.
+    if let (Some(raw_features), Some(known_features)) =
+        (upgraded.get_mut("features").and_then(Value::as_array_mut), known.get("features").and_then(Value::as_array))
+    {
+        for (raw, known) in raw_features.iter_mut().zip(known_features) {
+            let (Some(raw), Some(known)) = (raw.get_mut("sketch"), known.get("sketch")) else { continue };
+            let Some(repaired) = known.get("curves").and_then(Value::as_array) else { continue };
+            if let Some(curves) = raw.get_mut("curves").and_then(Value::as_array_mut) {
+                let mut original: BTreeMap<String, Value> = curves.drain(..).filter_map(|c| Some((c.get("id")?.as_str()?.to_owned(), c))).collect();
+                for curve in repaired {
+                    let mut value = curve.get("id").and_then(Value::as_str).and_then(|id| original.remove(id)).unwrap_or_else(|| curve.clone());
+                    if let Some(object) = value.as_object_mut() {
+                        for key in ["handles", "spline_handle_of", "spline_control_polygon_of", "construction"] {
+                            if let Some(v) = curve.get(key) {
+                                object.insert(key.into(), v.clone());
+                            } else {
+                                object.remove(key);
+                            }
+                        }
+                    }
+                    curves.push(value);
+                }
+            }
+            // Dropped guides can remove constraints or remap surviving curve indices.
+            if let (Some(original), Some(repaired)) =
+                (raw.get_mut("constraints").and_then(Value::as_array_mut), known.get("constraints").and_then(Value::as_array))
+            {
+                let mut by_id: BTreeMap<String, Value> =
+                    original.drain(..).filter_map(|value| Some((value.get("id")?.as_str()?.to_owned(), value))).collect();
+                for constraint in repaired {
+                    let mut value =
+                        constraint.get("id").and_then(Value::as_str).and_then(|id| by_id.remove(id)).unwrap_or_else(|| constraint.clone());
+                    if let (Some(target), Some(source)) = (value.as_object_mut(), constraint.as_object()) {
+                        target.extend(source.clone());
+                    }
+                    original.push(value);
+                }
+            }
+            if let Some(counters) = known.get("counters") {
+                raw["counters"] = counters.clone();
+            }
+        }
+    }
     file.compare(&upgraded, &known, FOREIGN_TAG, &CONTAINER_ONLY);
     if newer.format > newer.reads_up_to {
         // The file's own number and list: it still holds what that build wrote.
@@ -97,6 +146,14 @@ pub(crate) fn read(mut raw: Value, version: u32, applied: Option<Vec<String>>, n
     Ok(doc)
 }
 
+/// Why a design a newer build saved can't be read at all, with the hint to update.
+pub(crate) fn unreadable(newer: &Newer, why: &str) -> DocError {
+    DocError::Invalid(format!(
+        "this design was saved by a newer SolidCraft (format {}, this version reads up to {}) and this version can't read it: {why}. Update SolidCraft to open it",
+        newer.format, newer.reads_up_to
+    ))
+}
+
 /// Read the design around what can't be read, which moves to `file`. `raw` ends as what was read.
 fn salvage(
     raw: &mut Value,
@@ -104,6 +161,7 @@ fn salvage(
     applied: Option<&[String]>,
     file: &mut NewerFile,
     foreign: &mut BTreeMap<u64, Value>,
+    drawing_text: Option<&[&serde_json::value::RawValue]>,
 ) -> std::result::Result<Document, String> {
     let piece = |key: &str, value: &Value| {
         let mut stub = json!({"name": "", "params": [], "features": []});
@@ -140,7 +198,7 @@ fn salvage(
     for key in ["params", "features"] {
         top.entry(key).or_insert_with(|| json!([]));
     }
-    read_around(top, file, &CORE, "design", |top: &Map<String, Value>| format::decode(Value::Object(top.clone()), version, applied))
+    read_around(top, file, &CORE, "design", |top: &Map<String, Value>| format::decode(Value::Object(top.clone()), version, applied, drawing_text))
 }
 
 fn feature_note(feature: &Value, why: &str) -> String {

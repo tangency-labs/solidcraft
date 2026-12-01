@@ -1,8 +1,9 @@
 //! Live drags (`sketch.drag` with `live: true`): each frame solves the sketch once, without a
 //! rank analysis, and evaluates nothing after it; the gesture's end evaluates the model once.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use super::solve_counts;

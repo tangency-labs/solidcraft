@@ -656,7 +656,7 @@ fn keywords(text: &str) -> &'static [&'static str] {
         "step values with arrows and wheel" => &["step values with the arrow keys and the wheel"],
         "show values beside their handles" => &["show values beside their handles in the view"],
         "files from unknown programs" => &["for files from unknown programs"],
-        "hide the origin folder in new designs" => &["hide origin by default"],
+        "origin visibility" => &["hide origin by default", "hide the origin folder in new designs"],
         "update changed links when a tab comes back" => &["update changed linked designs when a tab comes back"],
         "double-click a component to activate it" => &["double-click a component to activate it, or to edit a linked one in place"],
         "insert design lists open designs first" => &["insert design lists the designs open in other tabs first"],
@@ -876,6 +876,11 @@ pub fn set_reveal(ctx: &Context, reveal: Option<Reveal>) {
     });
 }
 
+/// The reveal the context holds: the window's copy, with the outline's time once its row drew.
+pub fn current_reveal(ctx: &Context) -> Option<Reveal> {
+    ctx.data(|data| data.get_temp::<Reveal>(Id::unique(REVEAL_ID)))
+}
+
 pub fn reveal_for(page: usize, label: &str, prefix: &str) -> Reveal {
     Reveal { page, label: label.to_string(), until: f64::NAN, prefix: prefix.to_string() }
 }
@@ -935,7 +940,7 @@ mod tests {
         // The kit's own test catalog holds the setting's current and former labels.
         crate::test_support::install_catalog();
         let _language = solidcraft_ui_text::scope("de");
-        let label = solidcraft_ui_text::tr("prefs.sketch.state_icons");
+        let label = solidcraft_ui_text::tr_by_id("prefs.sketch.state_icons");
         assert!(matches_text("Skizzensymbole", &[label]), "{label} is the former Skizzensymbole in der Farbe ihres Zustands");
         assert!(!matches_text("Qqqq", &[label]));
     }

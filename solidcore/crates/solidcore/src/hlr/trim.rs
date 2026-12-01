@@ -28,6 +28,7 @@ use super::curve::C3;
 use super::surface::S3;
 use super::vec::V3;
 use crate::eval::SurfaceEval;
+use crate::math::det;
 use crate::math::Vec3;
 
 #[derive(Clone, Debug)]
@@ -361,20 +362,18 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
         [false, true] => area_v,
         _ => area_u,
     };
-    // Loops that wind once around a periodic direction without coming back (a hemisphere's
-    // equator) close against the chart's own edge, so their area depends on where the chart
-    // starts: there the face is taken on the loops' left seen from the natural normal (the B-rep
-    // convention), and below the side within the surface's domain wins either way.
     let net = segs.iter().fold([0f64; 2], |n, (a, b)| {
         [n[0] + b[0] - a[0], n[1] + b[1] - a[1]]
     });
     let open = (0..2)
         .any(|k| super::vec::at(period, k).is_some_and(|p| super::vec::at(net, k).abs() > 0.5 * p));
-    let sigma = if open {
-        loops_left(face, surface)
-    } else {
-        area.signum()
-    };
+    // Loops are stored relative to the surface's natural normal, where the face is on
+    // the loops' left (the B-rep convention). `loops_left` returns +1 when the chart's
+    // normal is the natural normal (face is to the left) and -1 when reversed (face is
+    // to the right). We must not rely on `area.signum()`: for faces on closed surfaces
+    // with only inner hole loops (e.g. a sphere with a hole), the loop is clockwise so
+    // chart area is negative, which would erroneously flip sigma into the void.
+    let sigma = loops_left(face, surface);
     let dom = surface.domain();
     // Inside point: beside the longest non-seam segment, on the face's side.
     let mut inside = None;
@@ -384,7 +383,7 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
     if !real.is_empty() && (open || area != 0.) {
         let len = |i: usize| {
             segs.get(i).map_or(0., |(a, b)| {
-                ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
+                (det::powi(b[0] - a[0], 2) + det::powi(b[1] - a[1], 2)).sqrt()
             })
         };
         let best = real
@@ -393,7 +392,7 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             .max_by(|a, b| len(*a).total_cmp(&len(*b)));
         if let Some((a, b)) = best.and_then(|i| segs.get(i)) {
             let m = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
-            let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+            let l = (det::powi(b[0] - a[0], 2) + det::powi(b[1] - a[1], 2)).sqrt();
             let n = [-(b[1] - a[1]) / l * sigma, (b[0] - a[0]) / l * sigma];
             // Stay well inside: a quarter of the distance to any other boundary piece.
             let mut room = l;
@@ -470,7 +469,7 @@ fn point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     } else {
         0.
     };
-    ((a[0] + t * ex - p[0]).powi(2) + (a[1] + t * ey - p[1]).powi(2)).sqrt()
+    (det::powi(a[0] + t * ex - p[0], 2) + det::powi(a[1] + t * ey - p[1], 2)).sqrt()
 }
 
 impl Trim {

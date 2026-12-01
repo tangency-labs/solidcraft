@@ -195,8 +195,8 @@
 {"case":"ssi-cone-plane-near-apex-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14054.999999499996,14054.999999499996,28390.999992]],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-plane-parabola","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14050.014616972514,14056.78410303539,28262.41701569206]],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-plane-parabola-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14050.014616972514,14056.78410303539,28262.41701569206]],"n":24},"status":[1000.0]}}
-{"case":"ssi-cone-plane-tangent-along-ruling","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14053.0,14053.0,28333.0]],"n":24},"status":[1000.0]}}
-{"case":"ssi-cone-plane-tangent-along-ruling-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14053.0,14053.0,28333.0]],"n":24},"status":[1000.0]}}
+{"case":"ssi-cone-plane-tangent-along-ruling","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14027.0,14027.0,28275.0]],"n":24},"status":[1000.0]}}
+{"case":"ssi-cone-plane-tangent-along-ruling-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14027.0,14027.0,28275.0]],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-plane-through-apex-along-axis","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[28044.0,28054.0,379048.0]],"n":47},"status":[1000.0]}}
 {"case":"ssi-cone-plane-through-apex-along-axis-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[28044.0,28054.0,379048.0]],"n":47},"status":[1000.0]}}
 {"case":"ssi-cone-plane-through-apex-oblique","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14055.0,14055.0,28391.0]],"n":24},"status":[1000.0]}}
@@ -325,9 +325,9 @@
 {"case":"ssi-sphere-cone-rim-on-sphere-short-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14029.732050807568,14036.66025403784,28137.39230484541]],"n":24},"status":[1000.0]}}
 {"case":"ssi-sphere-cone-tangent","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14019.732050807568,14036.66025403784,28005.105117766514]],"n":24},"status":[1000.0]}}
 {"case":"ssi-sphere-cone-tangent-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14019.732050807568,14036.66025403784,28005.105117766514]],"n":24},"status":[1000.0]}}
-{"case":"ssi-sphere-cylinder-coaxial","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[28082.533446554186,28107.85390377505,378923.0852227225]],"n":47},"status":[1000.0]}}
+{"case":"ssi-sphere-cylinder-coaxial","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[28048.0,28073.32050807568,378834.18584287044]],"n":47},"status":[1000.0]}}
 {"case":"ssi-sphere-cylinder-coaxial-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[28048.0,28073.32050807568,378834.18584287044]],"n":47},"status":[1000.0]}}
-{"case":"ssi-sphere-cylinder-coaxial-tangent","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14048.54210771009,14056.542066030806,28161.23985750358]],"n":24},"status":[1000.0]}}
+{"case":"ssi-sphere-cylinder-coaxial-tangent","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14025.0,14033.0,28059.0]],"n":24},"status":[1000.0]}}
 {"case":"ssi-sphere-cylinder-coaxial-tangent-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":{"blocks":[[14025.0,14033.0,28059.0]],"n":24},"status":[1000.0]}}
 {"case":"ssi-sphere-plane-bounded-plane-misses","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":[0.0],"status":[1001.0]}}
 {"case":"ssi-sphere-plane-bounded-plane-misses-swapped","deferred":null,"error":null,"ints":{},"topology":null,"values":{"record":[0.0],"status":[1001.0]}}

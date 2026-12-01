@@ -89,6 +89,14 @@ pub struct SaveParams {
     #[serde(default, deserialize_with = "cache_choice", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "cache_schema")]
     pub cache: Option<Value>,
+    /// Keep the bodies of linked designs (Insert Design) and linked STEP files (Insert STEP) in
+    /// the file, with the mesh bodies a linked design brings. false: the file keeps each link
+    /// without its bodies, and opening the design reads them from the linked files again; a
+    /// container then has no saved model either. A link whose file cannot be read now
+    /// keeps its bodies, and the reply's warnings name it. Default: as the design was last saved
+    /// or opened; true for a new design.
+    #[serde(default)]
+    pub linked_bodies: Option<bool>,
     /// Keep the display meshes in the file. Default: false.
     #[serde(default)]
     pub preview: Option<bool>,
@@ -135,6 +143,14 @@ pub struct SaveAsParams {
     #[serde(default, deserialize_with = "cache_choice", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "cache_schema")]
     pub cache: Option<Value>,
+    /// Keep the bodies of linked designs (Insert Design) and linked STEP files (Insert STEP) in
+    /// the file, with the mesh bodies a linked design brings. false: the file keeps each link
+    /// without its bodies, and opening the design reads them from the linked files again; a
+    /// container then has no saved model either. A link whose file cannot be read now
+    /// keeps its bodies, and the reply's warnings name it. Default: as the design was last saved
+    /// or opened; true for a new design.
+    #[serde(default)]
+    pub linked_bodies: Option<bool>,
     /// Keep the display meshes in the file. Default: false.
     #[serde(default)]
     pub preview: Option<bool>,

@@ -59,7 +59,10 @@ case, replacing the code they supersede. This page is the short version;
   `crates/solidcore/src/kernel/fixes/<flag>.md`) is welcome work. SolidCraft runs every flag on,
   so a broken fix is fixed or removed in solidcore, never held off.
 - **Don't extend the old paths.** Improve the construction that replaces them.
-- **Keep history linear.** Rebase your branch onto `main`; never merge `main` into it.
+- **Bring your branch up to date** with the latest `main` by merging `main` in or by rebasing;
+  both are fine. Merging costs less: when the PR already passed and the merge leaves your change
+  as it was, CI carries the passing run; a rebase re-runs the full suite and needs
+  `--force-with-lease`. Never force-push `main` or a branch someone else works on.
 
 ## Goldens
 
@@ -88,8 +91,8 @@ The fillet and chamfer cases are shown in the site's case gallery
 ([docs/generic-blend.md §7](docs/generic-blend.md#7-case-gallery)), each with its render and its
 state: passes, refused as expected, or known failing (with its reason). The gallery is generated
 from the cases, so never edit a doc for it. When your change makes a case pass, or fixes a known
-failure, update the case's entry (its expectation, and its `gallery_note` if needed), its line in
-`known_failing.json` **and its image** in the same pull request: a new render of the result
+failure, update the case's entry (its expectation, and its `gallery_note` if needed), its file in
+`kernel_cases_known_failing/` **and its image** in the same pull request: a new render of the result
 (`crates/solidcore/tests/kernel_cases/<area>/<case>.jpg`) whose view shows the case's issue (the
 corner, the seam, the spot refused or fixed), framed close on it, not a fixed angle. Agents: choose
 the view from the case's geometry. A changed status without a new image is not accepted.

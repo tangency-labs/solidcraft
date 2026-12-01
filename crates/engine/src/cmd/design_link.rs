@@ -17,7 +17,8 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::Serialize;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::{DesignLink, Document};
+use solidcraft_doc::{DesignLink, Document, FeatureKind};
+use solidcraft_sketch::LinkSource;
 
 /// The folder relative link paths are kept against: the design's own, once it has a file.
 fn base_dir(path: Option<&str>) -> Option<PathBuf> {
@@ -105,6 +106,12 @@ pub(super) fn link_target(file: &Path) -> PathBuf {
     parent_dir(file).zip(file.file_name()).map(|(dir, name)| dir.join(name)).unwrap_or_else(|| absolute(file))
 }
 
+/// The place `file` really is, every link in its path followed (`None`: it cannot be resolved, as
+/// for a missing file, or on the web, which has no such links).
+pub(super) fn real_file(file: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(file).ok()
+}
+
 /// The file a stored link path names, for a design saved at `design`.
 pub(super) fn resolve(design: Option<&str>, link: &str) -> PathBuf {
     let p = Path::new(link);
@@ -113,6 +120,14 @@ pub(super) fn resolve(design: Option<&str>, link: &str) -> PathBuf {
         Some(d) => absolute(&d.join(p)),
         _ => p.to_path_buf(),
     }
+}
+
+/// Whether `file` is in the folder of the design saved at `design`, or below it, with directory
+/// aliases resolved as a link's path is kept ([`link_target`]). An unsaved design has no folder.
+pub(super) fn inside_design_folder(design: Option<&str>, file: &Path) -> bool {
+    base_dir(design)
+        .and_then(|base| relative(&base, &link_target(file)))
+        .is_some_and(|rel| !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, PathPart::Normal(_))))
 }
 
 /// One link's path, kept for a design saved at `from`, as a design saved at `to` keeps it: the
@@ -125,12 +140,82 @@ pub(super) fn rebase(link: &str, from: Option<&str>, to: &str) -> String {
 pub(super) fn located(doc: &mut Document, from: Option<&str>) {
     let whole = mapped(doc, &|path: &str| absolute(&resolve(from, path)).to_string_lossy().into_owned());
     put(doc, whole);
+    // A sketch text's font file is read against the design's folder too (#20502).
+    let fonts = {
+        let mut seen = Cow::Borrowed(&*doc);
+        font_paths_through(&mut seen, |font| whole_font(from, font));
+        match seen {
+            Cow::Owned(changed) => Some(changed),
+            Cow::Borrowed(_) => None,
+        }
+    };
+    if let Some(changed) = fonts {
+        *doc = changed;
+    }
 }
 
 /// `design`'s link paths as its file at `to` keeps them, its paths taken against `from`
 /// ([`map_paths`]).
 pub(super) fn filed(design: &mut Cow<'_, Document>, from: Option<&str>, to: &str) {
     map_paths(design, |path| rebase(path, from, to));
+    let base = base_dir(Some(to));
+    font_paths_through(design, |font| kept_font(base.as_deref(), font));
+}
+
+/// A font file path of a sketch text as the design keeps it in memory: relative to the design's
+/// folder, a path is made whole against it. `None`: a family name, a path that is already whole
+/// or spelled with `~` or `%VAR%`, or a design with no folder yet (the path then stays as typed).
+pub(super) fn whole_font(design: Option<&str>, font: &str) -> Option<String> {
+    let name = font.trim();
+    // A `~` or `%VAR%` spelling stays as typed, even where it does not expand (an unset variable).
+    if name.starts_with('~') || name.contains('%') {
+        return None;
+    }
+    let file = solidcraft_sketch::font_file_path(name)?;
+    if file != Path::new(name) || !file.is_relative() {
+        return None;
+    }
+    Some(absolute(&base_dir(design)?.join(&file)).to_string_lossy().into_owned())
+}
+
+/// A whole font file path as the design's file keeps it: relative to the design's folder `base`
+/// when the font lies inside it, so the folder with its fonts moves as one. A font elsewhere
+/// stays as written.
+fn kept_font(base: Option<&Path>, font: &str) -> Option<String> {
+    let file = Path::new(font.trim());
+    if !file.is_absolute() {
+        return None;
+    }
+    let base = base?;
+    // The path as typed, else where it leads through folder aliases, as `base` is resolved
+    // ([`link_target`]): a font typed through a linked folder is still inside the design's.
+    let target = link_target(file);
+    let inside = file.strip_prefix(base).or_else(|_| target.strip_prefix(base)).ok()?;
+    Some(inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+}
+
+/// Every sketch text's font put through `map` (`None`: kept as it is). The design is copied only
+/// when a font changes.
+fn font_paths_through(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> Option<String>) {
+    let changes = design.features.iter().any(|f| match &f.kind {
+        FeatureKind::Sketch { sketch, .. } => {
+            sketch.links.iter().any(|l| matches!(&l.source, LinkSource::Text { font: Some(font), .. } if map(font).is_some()))
+        }
+        _ => false,
+    });
+    if !changes {
+        return;
+    }
+    for feature in &mut design.to_mut().features {
+        let FeatureKind::Sketch { sketch, .. } = &mut feature.kind else { continue };
+        for link in &mut sketch.links {
+            if let LinkSource::Text { font: Some(font), .. } = &mut link.source
+                && let Some(new) = map(font)
+            {
+                *font = new;
+            }
+        }
+    }
 }
 
 /// Every link path of `design` put through `map`, whatever its kind: its component links and its
@@ -148,7 +233,8 @@ pub(crate) fn map_paths(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> St
 /// named: its component links', then its drawings' sources'. The read-only side of [`map_paths`].
 #[cfg_attr(not(test), expect(dead_code, reason = "a design pack (#9857) lists the files it packs here"))]
 pub(crate) fn linked_files(doc: &Document, from: Option<&str>) -> Vec<PathBuf> {
-    let links = doc.links.values().map(|link| link.path.as_str());
+    // A link to a design that came from the session names no file: it is not a file to pack.
+    let links = doc.links.values().map(|link| link.path.as_str()).filter(|path| !path.is_empty());
     let sources = doc.drawings.iter().flat_map(|d| d.sources.iter().filter_map(|source| source.path.as_deref()));
     let mut seen = BTreeSet::new();
     links.chain(sources).map(|path| absolute(&resolve(from, path))).filter(|file| seen.insert(file.clone())).collect()
@@ -160,7 +246,9 @@ type Mapped = (Option<BTreeMap<u64, DesignLink>>, Option<Vec<Arc<Drawing>>>);
 
 /// What `map` makes of `doc`'s link paths ([`map_paths`]): the one list of the kinds of link path.
 fn mapped(doc: &Document, map: &impl Fn(&str) -> String) -> Mapped {
-    let links: BTreeMap<u64, DesignLink> = doc.links.iter().map(|(c, l)| (*c, DesignLink { path: map(&l.path), ..l.clone() })).collect();
+    // A link to a design that came from the session names no file: it stays as it is.
+    let links: BTreeMap<u64, DesignLink> =
+        doc.links.iter().map(|(c, l)| (*c, DesignLink { path: if l.path.is_empty() { String::new() } else { map(&l.path) }, ..l.clone() })).collect();
     let mut drawings = doc.drawings.clone();
     let sources = sources_through(&mut drawings, map);
     ((links != doc.links).then_some(links), sources.then_some(drawings))
@@ -196,6 +284,172 @@ fn sources_through(drawings: &mut [Arc<Drawing>], map: impl Fn(&str) -> String) 
 /// symlink or a path with different case. A design can't link itself under either.
 pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     absolute(a) == absolute(b) || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// A component dependency cycle, with the repeated path closing the chain.
+pub(super) fn component_cycle_error(paths: impl IntoIterator<Item = PathBuf>) -> crate::EngineError {
+    crate::EngineError::LinkCycle { paths: paths.into_iter().map(|path| path.to_string_lossy().into_owned()).collect() }
+}
+
+const MAX_LINK_EDGES: usize = 65_536;
+const MAX_LINK_PATH_BYTES: usize = 64 << 20;
+// A backstop on disk and decompression work, separate from how much link data we keep.
+const MAX_LINK_SCAN_BYTES: u64 = 2 << 30;
+
+/// A component link resolves relative paths from its file's folder. Two aliases of one
+/// file can therefore have different children if they are in different folders.
+type LinkLocation = (PathBuf, Option<PathBuf>);
+
+/// A frame holds only paths, not a model or an archive buffer.
+struct LinkFrame {
+    file: PathBuf,
+    location: LinkLocation,
+    children: std::vec::IntoIter<String>,
+}
+
+fn link_location(file: &Path, root: Option<&str>) -> LinkLocation {
+    let identity = file.canonicalize().unwrap_or_else(|_| {
+        // A missing destination already has a name in its real directory. A dangling
+        // alias can start pointing to it as soon as Save As creates the file.
+        let target = solidcraft_io::safe_write::atomic_write_path(file)
+            .ok()
+            .filter(|target| target != file && solidcraft_io::vfs::check_design_path(&target.to_string_lossy(), root).is_ok())
+            .unwrap_or_else(|| file.to_path_buf());
+        std::path::absolute(&target)
+            .ok()
+            .and_then(|target| Some(target.parent()?.canonicalize().ok()?.join(target.file_name()?)))
+            .unwrap_or_else(|| absolute(&target))
+    });
+    (identity, parent_dir(file))
+}
+
+fn path_bytes(paths: &[String]) -> usize {
+    paths.iter().fold(0usize, |bytes, path| bytes.saturating_add(path.len()))
+}
+
+/// Check a new link from the design saved at `root` to `source`: only a loop through `root` is
+/// refused. A loop below `source` that `root` is not part of is not this link's doing.
+/// `Ok(false)`: the check stopped at a limit.
+///
+/// A session with no file (`root` is `None`) cannot be on a loop either: nothing can link back to
+/// a design that has no file, so a loop below `source` is not closed by this link.
+pub(super) fn check_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>) -> crate::Result<bool> {
+    walk_component_cycles(root, source, paths, None, false)
+}
+
+/// Check the component paths as they will be stored at `path`. A move will also
+/// take `removed` off disk, so the new design cannot reach it through its old name.
+pub(super) fn check_written_component_cycles(path: &str, paths: Vec<String>, removed: Option<&str>) -> crate::Result<bool> {
+    if paths.is_empty() {
+        return Ok(true);
+    }
+    let removed = removed.map(|old| link_location(Path::new(old), Some(path)).0);
+    walk_component_cycles(Some(path), Path::new(path), paths, removed.as_deref(), false)
+}
+
+/// Walk only the component dependency graph. A missing or unavailable descendant cannot be read,
+/// and the component can still carry its saved bodies. Every visited edge goes through the same
+/// network and folder policy as a regular component link, before resolving any file alias.
+///
+/// `any_loop`: report a loop anywhere below `source` (the open warning); otherwise only one that
+/// leads back to the destination, the design being written or linked into.
+fn walk_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>, removed: Option<&Path>, any_loop: bool) -> crate::Result<bool> {
+    let mut active = BTreeMap::new();
+    let mut finished = BTreeSet::new();
+    let mut stack = Vec::new();
+    let file = link_target(source);
+    let location = link_location(source, root);
+    let mut destination = None;
+    if let Some(root) = root {
+        let base = link_target(Path::new(root));
+        if file == base {
+            destination = Some(location.0.clone());
+        } else if solidcraft_io::vfs::check_design_path(root, Some(root)).is_ok() {
+            let base_location = link_location(Path::new(root), Some(root));
+            if base_location.0 == location.0 {
+                return Err(component_cycle_error([base, file]));
+            }
+            destination = Some(base_location.0.clone());
+            active.insert(base_location.clone(), 0);
+            stack.push(LinkFrame { file: base, location: base_location, children: Vec::new().into_iter() });
+        }
+    }
+    // When opening a design, source is the root itself. When inserting a link it is the child.
+    let mut retained = path_bytes(&paths);
+    active.insert(location.clone(), stack.len());
+    stack.push(LinkFrame { file, location, children: paths.into_iter() });
+
+    let mut edges = 0;
+    let mut scan_left = MAX_LINK_SCAN_BYTES;
+    let mut complete = true;
+    while let Some(frame) = stack.last_mut() {
+        if solidcraft_doc::progress::cancelled() {
+            return Err(crate::EngineError::Cancelled("check component links".to_owned()));
+        }
+        let Some(path) = frame.children.next() else {
+            if let Some(done) = stack.pop() {
+                active.remove(&done.location);
+            }
+            continue;
+        };
+        edges += 1;
+        if edges > MAX_LINK_EDGES || retained > MAX_LINK_PATH_BYTES {
+            complete = false;
+            break;
+        }
+        let from = frame.file.to_string_lossy();
+        if solidcraft_io::vfs::design_path_refusal(&path, root).is_some() {
+            continue;
+        }
+        let file = absolute(&resolve(Some(&from), &path));
+        let shown = file.to_string_lossy();
+        if solidcraft_io::vfs::check_design_path(&shown, root).is_err() {
+            continue;
+        }
+        let location = link_location(&file, root);
+        // An alias of the destination refers to the design being edited, regardless of the
+        // alias's folder. Elsewhere the folder still determines a file's outgoing links.
+        let start = if destination.as_ref() == Some(&location.0) { Some(0) } else { active.get(&location).copied() };
+        if let Some(start) = start {
+            if destination.as_ref() == Some(&location.0) || any_loop {
+                return Err(component_cycle_error(stack.iter().skip(start).map(|frame| frame.file.clone()).chain([file])));
+            }
+            // A loop that does not pass through the destination: not closed by this write.
+            continue;
+        }
+        if removed == Some(location.0.as_path()) || !finished.insert(location.clone()) || !solidcraft_io::is_design_path(&shown) {
+            continue;
+        }
+        match solidcraft_io::read_design_link_paths_file(&shown, root, &mut scan_left) {
+            Ok(Some(children)) if !children.is_empty() => {
+                retained = retained.saturating_add(path_bytes(&children));
+                active.insert(location.clone(), stack.len());
+                stack.push(LinkFrame { file, location, children: children.into_iter() });
+            }
+            Ok(None) => complete = false,
+            _ => {}
+        }
+    }
+    if !complete {
+        log::info!("{}: could not finish checking component links within the link graph limits", source.display());
+    }
+    Ok(complete)
+}
+
+/// Opening preserves embedded bodies even when a dependency check finds a cycle.
+pub fn component_link_open_warning(doc: &Document, path: &str) -> Option<String> {
+    if doc.links.is_empty() {
+        return None;
+    }
+    let paths = doc.links.values().map(|link| link.path.clone()).collect();
+    match walk_component_cycles(Some(path), Path::new(path), paths, None, true) {
+        Err(error @ crate::EngineError::LinkCycle { .. }) => Some(format!("The design opened with its saved linked bodies. {error}")),
+        Ok(false) => {
+            let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+            Some(solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", name)]))
+        }
+        _ => None,
+    }
 }
 
 /// Where a link stands against its file: the one set of state words every kind of link reports.
@@ -283,20 +537,26 @@ pub(super) fn link_presence(file: &Path, design: Option<&str>) -> Option<LinkPro
 
 /// The bytes of the linked design at `file`, linked from the design saved at `design`, read
 /// through the folders the caller may use, or why they can't be: a network location not allowed
-/// or a device (judged from the path's text before anything is read), not a design file name,
-/// missing, larger than the design size limit, or outside an agent's folders. Each with the
+/// or a device (judged from the path's text before anything is read), not a design or STEP file
+/// name, missing, larger than the design (or STEP) size limit, or outside an agent's folders. Each with the
 /// reason to show. Every kind of link reads its file here.
-pub(super) fn read_linked_file(file: &Path, design: Option<&str>) -> Result<Vec<u8>, LinkProblem> {
+/// `any`: the file is one an importer plugin reads, whatever its name, under the STEP size limit.
+pub(super) fn read_linked_file(file: &Path, design: Option<&str>, any: bool) -> Result<Vec<u8>, LinkProblem> {
     let shown = file.display().to_string();
     if let Some(why) = refusal(&shown, design) {
         return Err(why);
     }
-    if !solidcraft_io::is_design_path(&shown) {
+    // A linked STEP file is read under the STEP size limit; every other link is a design.
+    let step = any || super::component_link::is_step_source(&shown);
+    if !step && !solidcraft_io::is_design_path(&shown) {
         return Err(problem(LinkState::Unreadable, format!("{shown}: not a .{} design", solidcraft_io::DESIGN_EXT)));
     }
-    let limit = solidcraft_io::limits::max_design_bytes();
-    solidcraft_io::vfs::read_design_path(&shown, design, limit)
-        .map_err(|e| io_problem(&shown, &solidcraft_io::limits::explain(solidcraft_io::limits::Kind::Design, e)))
+    let (kind, limit) = if step {
+        (solidcraft_io::limits::Kind::Step, solidcraft_io::limits::max_step_bytes())
+    } else {
+        (solidcraft_io::limits::Kind::Design, solidcraft_io::limits::max_design_bytes())
+    };
+    solidcraft_io::vfs::read_design_path(&shown, design, limit).map_err(|e| io_problem(&shown, &solidcraft_io::limits::explain(kind, e)))
 }
 
 #[cfg(test)]
@@ -474,26 +734,29 @@ mod tests {
     fn reading_a_linked_design_reports_its_state_and_reason() {
         let dir = folder("read");
         let good = dir.join("plate.sc");
-        std::fs::write(&good, solidcraft_io::write_design(&Document::new("plate"))).unwrap();
-        let read = read_linked_file(&good, None).map(|bytes| solidcraft_io::read_design(&bytes).map(|d| d.name).ok());
+        std::fs::write(&good, solidcraft_io::write_design(&Document::new("plate")).unwrap()).unwrap();
+        let read = read_linked_file(&good, None, false).map(|bytes| solidcraft_io::read_design(&bytes).map(|d| d.name).ok());
         assert_eq!(read, Ok(Some("plate".to_string())));
         assert_eq!(link_presence(&good, None), None);
-        let state = |file: &Path| read_linked_file(file, None).err().map(|e| (e.state, e.reason));
+        let state = |file: &Path| read_linked_file(file, None, false).err().map(|e| (e.state, e.reason));
         // Missing: no file there (and the same without reading it).
         let missing = dir.join("gone.sc");
         assert!(matches!(state(&missing), Some((LinkState::Missing, r)) if r.contains("gone.sc")));
         assert_eq!(link_presence(&missing, None).map(|p| p.state), Some(LinkState::Missing));
-        // Unreadable: not a design file name, or a folder.
+        // Unreadable: neither a design nor a STEP file name, or a folder.
+        std::fs::write(dir.join("part.txt"), b"ISO-10303-21;").unwrap();
+        assert!(matches!(state(&dir.join("part.txt")), Some((LinkState::Unreadable, r)) if r.contains("not a .sc design")));
+        // A STEP file is a link source too (Insert STEP keeps its link), read under the STEP limit.
         std::fs::write(dir.join("part.step"), b"ISO-10303-21;").unwrap();
-        assert!(matches!(state(&dir.join("part.step")), Some((LinkState::Unreadable, r)) if r.contains("not a .sc design")));
+        assert_eq!(read_linked_file(&dir.join("part.step"), None, false), Ok(b"ISO-10303-21;".to_vec()));
         std::fs::create_dir_all(dir.join("folder.sc")).unwrap();
         assert!(matches!(state(&dir.join("folder.sc")), Some((LinkState::Unreadable, _))));
         // A design a newer SolidCraft saved is read like any other, and opens saying so (#12166).
-        let mut newer: serde_json::Value = serde_json::from_slice(&solidcraft_io::write_design(&Document::new("next"))).unwrap();
+        let mut newer: serde_json::Value = serde_json::from_slice(&solidcraft_io::write_design(&Document::new("next")).unwrap()).unwrap();
         newer["format"] = serde_json::json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
         std::fs::write(dir.join("next.sc"), newer.to_string()).unwrap();
         let opened =
-            read_linked_file(&dir.join("next.sc"), None).map(|bytes| solidcraft_io::read_design(&bytes).map(|d| d.newer_file.is_some()).ok());
+            read_linked_file(&dir.join("next.sc"), None, false).map(|bytes| solidcraft_io::read_design(&bytes).map(|d| d.newer_file.is_some()).ok());
         assert_eq!(opened, Ok(Some(true)));
         // Not allowed: outside the folders an agent may use, without saying whether it exists.
         let inside = dir.join("inside");
@@ -517,11 +780,11 @@ mod tests {
     fn network_and_device_paths_are_refused_before_anything_is_read() {
         let calls = solidcraft_io::vfs::file_calls();
         let network = Path::new(r"\\fileserver\share\standard.sc");
-        let refused = read_linked_file(network, None).err();
+        let refused = read_linked_file(network, None, false).err();
         assert!(matches!(&refused, Some(p) if p.state == LinkState::NotAllowed && p.reason.contains("fileserver")), "{refused:?}");
         assert_eq!(link_presence(network, None).map(|p| p.state), Some(LinkState::NotAllowed));
         let device = Path::new(r"\\.\pipe\standard.sc");
-        assert_eq!(read_linked_file(device, None).err().map(|p| p.state), Some(LinkState::Unreadable));
+        assert_eq!(read_linked_file(device, None, false).err().map(|p| p.state), Some(LinkState::Unreadable));
         assert_eq!(solidcraft_io::vfs::file_calls(), calls, "a refused path asked the file system");
     }
 

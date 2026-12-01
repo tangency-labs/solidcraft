@@ -135,7 +135,9 @@ use crate::curve::curve::p2::{CIRCLE_TYPE, LINE_TYPE};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::{BoundedLineOptions, Line};
-use crate::error::{ignore_status, ignored, Result, SolidError};
+use crate::error::{
+    ignore_status, ignored, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
+};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -145,6 +147,7 @@ use crate::geom::tol::{approx_tol3d, are_same, are_same_to_tol, is_zero};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{max3, BIG_DOUBLE, EFF_ZERO, INFINITE_PARAMETER, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_surface::p2::EditNotify;
 use crate::nurbs::b_spline_surface::{
@@ -158,6 +161,7 @@ use crate::topology::database_io::{DatabaseReader, FileType};
 
 const OP_CANONICAL: &str = "surface::cone::p1::Cone::create_canonical";
 const OP_CYL_CANONICAL: &str = "surface::cone::p1::Cone::create_canonical_cylinder";
+const OP_CYL_BOUNDED_CANONICAL: &str = "surface::cone::p1::Cone::create_canonical_bounded_cylinder";
 const OP_ADJUST: &str = "surface::cone::p1::Cone::adjust_step_uv_domain";
 const OP_ISO: &str = "surface::cone::p1::Cone::create_iso_parametric_curve";
 const OP_TO_NURBS: &str = "surface::cone::p1::Cone::convert_uv_from_step_to_nurbs";
@@ -260,7 +264,11 @@ pub struct Cone {
 /// unbounded cone's NURB runs over the STEP heights reversed, so negation holds only for
 /// an interval symmetric about 0 (the infinite cylinder's), where it is kept. Upstream
 /// negates every inside-out unbounded height, which names another height on the NURB.
-fn unbounded_maps_linearly(inside_out: bool, step_ivl: &Extent1d, nurb_ivl: &Extent1d) -> bool {
+pub(crate) fn unbounded_maps_linearly(
+    inside_out: bool,
+    step_ivl: &Extent1d,
+    nurb_ivl: &Extent1d,
+) -> bool {
     inside_out
         && (nurb_ivl.min().to_bits() != (-step_ivl.max()).to_bits()
             || nurb_ivl.max().to_bits() != (-step_ivl.min()).to_bits())
@@ -298,9 +306,9 @@ pub(crate) fn cone_convert_uv_from_nurbs_to_step_exact(
     };
 
     // convert sweep coordinate
-    let circle = rev.polar_curve().ok_or_else(|| {
-        SolidError::surface_missing(OP_TO_STEP, "the polar curve of the surface of revolution")
-    })?;
+    let circle = rev
+        .polar_curve()
+        .ok_or_else(|| SolidError::surface(OP_TO_STEP, SurfaceFailure::NoPolarConverter))?;
     let (x, exact) = rev.polar.convert_to_polar_parameter(k, circle, nurb_uv.x)?;
 
     // convert linear coordinate
@@ -472,7 +480,7 @@ pub(crate) fn cone_iso_curve(
         if length < scaled_zero {
             return Err(SolidError::surface(
                 OP_ISO,
-                SurfaceFailure::InvalidValue("the iso line has zero length"),
+                SurfaceFailure::DegenerateIsoCurve,
             ));
         }
         let scale = length / line_vec.dot(cone_z_axis);
@@ -692,7 +700,7 @@ impl Cone {
         let z_axis = x_axis.cross(y_axis);
         let mut line_vec = z_axis;
         let angle_rad = deg2rad(cone.semi_angle_deg);
-        let scale = 1.0 / angle_rad.cos();
+        let scale = 1.0 / det::cos(angle_rad);
         // (WR-713: upstream rotates for a semi-angle above `SM_EFF_ZERO` radians only,
         // leaving the generator of a negative one, and of a positive one below that
         // (`5.7e-11` degrees) that is no cylinder (`SM_IS_ZERO` of the degrees), parallel
@@ -765,10 +773,15 @@ impl Cone {
     /// (whose query makes the cone's NURB when missing).
     fn adjust_gen_line_with_owner(&mut self, k: &Kernel, ivl: &Extent1d) -> Result<()> {
         let Some(CurveKind::Line(line)) = self.rev.gen_curve.as_mut().map(Curve::kind_mut) else {
-            return Err(SolidError::surface_missing(
+            return Err(Failure::new(
                 OP_GEN,
-                "the cone's generator line",
-            ));
+                SurfaceFailure::Defect {
+                    why: "the cone's generator is not a line, though its one caller, the cone's \
+                          construction, set it to a line just before",
+                },
+            )
+            .with_status(SM_ERR_NULL_POINTER)
+            .into_error());
         };
         let dom = line.step_interval();
         if ivl.is_contained_by(&dom, EFF_ZERO) && dom.is_contained_by(ivl, EFF_ZERO) {
@@ -835,7 +848,7 @@ impl Cone {
         // modify m_dSemiAngleDeg for nonCylinder shapes
         let radius_diff = top_radius - bot_radius;
         if radius_diff.abs() > EFF_ZERO {
-            cone.semi_angle_deg = radius_diff.atan2(height) * 180.0 / PI;
+            cone.semi_angle_deg = det::atan2(radius_diff, height) * 180.0 / PI;
         }
 
         // The parameterization of the generator is the height from the origin.
@@ -938,18 +951,16 @@ impl Cone {
         // Build NURB; fail cleanly if degenerate (single zero-radius apex is valid).
         match self.make_nurb(k) {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => {
-                return Err(SolidError::surface_failed(
-                    operation,
-                    "the cone's NURB could not be made",
-                ))
-            }
+            Err(e) => return Err(SolidError::surface_nurb_not_made(operation, SM_ERR, Err(e))),
             Ok(()) => {}
         }
         if self.rev.base.gw_nurb().is_none() {
-            return Err(SolidError::surface_failed(
+            return Err(SolidError::surface(
                 operation,
-                "the cone has no NURB",
+                SurfaceFailure::Defect {
+                    why: "the cone's make_nurb returned success yet left no NURB, though on \
+                          success it sets the NURB of the revolution it builds",
+                },
             ));
         }
         Ok(self)
@@ -988,7 +999,7 @@ impl Cone {
                 inside_out,
             )?,
             Some(h) => {
-                let top_radius = bot_radius + deg2rad(semi_angle_deg).tan() * h;
+                let top_radius = bot_radius + det::tan(deg2rad(semi_angle_deg)) * h;
                 // Not upstream (WR-63): upstream passes `FALSE` as `bInsideOut` and the
                 // caller's `bInsideOut` as `bMakeNurbGenCurve`, dropping the request; the
                 // bounded two-radius overload passes `(inside_out, false)`, as here.
@@ -1077,9 +1088,9 @@ impl Cone {
     ) -> Result<Self> {
         // Reject non-positive radius (ctor assert is a no-op in release).
         if radius.partial_cmp(&EFF_ZERO) != Some(core::cmp::Ordering::Greater) {
-            return Err(SolidError::surface_failed(
+            return Err(SolidError::surface(
                 OP_CYL_CANONICAL,
-                "the cylinder's radius is not positive",
+                SurfaceFailure::RadiusNotPositive,
             ));
         }
         let cylinder = Self::new_cylinder_unbounded(
@@ -1092,6 +1103,42 @@ impl Cone {
             false,
         )?;
         cylinder.finish_canonical(k, OP_CYL_CANONICAL)
+    }
+
+    /// The cylinder of `radius` about the placement's Z axis over the angles
+    /// `start_angle..end_angle` (degrees) and the height `[0, height]` along it, with its NURB.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` for a radius not above `SM_EFF_ZERO` (or NaN) and when the NURB cannot be made;
+    /// those of [`Self::new_cylinder_bounded`].
+    pub fn create_canonical_bounded_cylinder(
+        k: &Kernel,
+        origin: &Axis2Placement,
+        radius: f64,
+        start_angle: f64,
+        end_angle: f64,
+        height: f64,
+    ) -> Result<Self> {
+        if radius.partial_cmp(&EFF_ZERO) != Some(core::cmp::Ordering::Greater) {
+            return Err(SolidError::surface(
+                OP_CYL_BOUNDED_CANONICAL,
+                SurfaceFailure::RadiusNotPositive,
+            ));
+        }
+        let cylinder = Self::new_cylinder_bounded(
+            origin.origin(),
+            origin.x_axis(),
+            origin.y_axis(),
+            radius,
+            start_angle,
+            end_angle,
+            height,
+            false,
+            false,
+            false,
+        );
+        cylinder.finish_canonical(k, OP_CYL_BOUNDED_CANONICAL)
     }
 
     // ---- access ---------------------------------------------------------------------
@@ -1135,14 +1182,14 @@ impl Cone {
     /// The radius at the height `height` (`GetRadius`).
     #[must_use]
     pub fn radius(&self, height: f64) -> f64 {
-        self.base_radius + deg2rad(self.semi_angle_deg).tan() * height
+        self.base_radius + det::tan(deg2rad(self.semi_angle_deg)) * height
     }
 
     /// Not upstream: the tangent of the semi-angle, the radius's slope along the axis as
     /// [`Self::radius`] takes it (the stored angle's, not a difference of two radii).
     #[must_use]
     pub(crate) fn tan_semi_angle(&self) -> f64 {
-        deg2rad(self.semi_angle_deg).tan()
+        det::tan(deg2rad(self.semi_angle_deg))
     }
 
     /// The radius at the bottom of the STEP domain (`GetBotRadius`; `SmCylinder`'s
@@ -1239,7 +1286,7 @@ impl Cone {
         self.rev
             .gen_curve
             .as_ref()
-            .ok_or_else(|| SolidError::surface_missing(OP_GEN, "the cone's generator curve"))
+            .ok_or_else(|| SolidError::surface(OP_GEN, SurfaceFailure::SurfaceWithoutGenerator))
     }
 
     // ---- equality -------------------------------------------------------------------
@@ -1281,16 +1328,10 @@ impl Cone {
         // Method: just call the parent's version,
         // unless the new domain would result in going past the apex.
         let v_domain = new_step_uv_domain.v_interval();
-        if self.radius(v_domain.min()) < -EFF_ZERO {
+        if self.radius(v_domain.min()) < -EFF_ZERO || self.radius(v_domain.max()) < -EFF_ZERO {
             return Err(SolidError::surface(
                 OP_ADJUST,
-                SurfaceFailure::InvalidValue("the domain reaches past the apex"),
-            ));
-        }
-        if self.radius(v_domain.max()) < -EFF_ZERO {
-            return Err(SolidError::surface(
-                OP_ADJUST,
-                SurfaceFailure::InvalidValue("the domain reaches past the apex"),
+                SurfaceFailure::DomainPastApex,
             ));
         }
 
@@ -1318,9 +1359,33 @@ impl Cone {
                 param: 0.0,
             });
         }
-        let height = -self.base_radius / (self.semi_angle_deg * PI / 180.0).tan();
+        let height = -self.base_radius / det::tan(self.semi_angle_deg * PI / 180.0);
         let point = self.rev.position.origin() + height * self.rev.position.z_axis();
-        let param = self.gen()?.step_inversion(k, point)?;
+        // Not upstream (#3386): a generator line that starts in the base plane with an
+        // axial speed of 1 has the height along the axis as its STEP parameter (a cone
+        // builds it so, and `transform` keeps it so), and the apex's is its height;
+        // upstream inverts the apex point on the line, whose world coordinates round with
+        // the distance the cone was moved (1e-12 inside the domain at 1e4). Both tests
+        // allow the rounding of those coordinates (`EFF_ZERO` of the distance from the
+        // world origin), within which the two answers differ only by that rounding. Any
+        // other generator is inverted as upstream does.
+        let gen = self.gen()?;
+        let origin = self.rev.position.origin();
+        let z_axis = self.rev.position.z_axis();
+        let on_height = match gen.kind() {
+            CurveKind::Line(line) => {
+                let c = line.canonical();
+                let rounding = EFF_ZERO * (1.0 + origin.length() + c.point.length());
+                (c.point - origin).dot(z_axis).abs() <= rounding
+                    && are_same_to_tol(c.vector.dot(z_axis), 1.0, rounding)
+            }
+            _ => false,
+        };
+        let param = if on_height {
+            height
+        } else {
+            gen.step_inversion(k, point)?
+        };
         Ok(Apex {
             is_cylinder,
             point,
@@ -1619,11 +1684,10 @@ impl Cone {
                     rows
                 }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {
-                    return Err(SolidError::surface_failed(
-                        OP_EVAL,
-                        "the cone's NURB evaluation failed",
-                    ))
+                Err(e) => {
+                    return Err(Failure::new(OP_EVAL, SurfaceFailure::NurbEvaluationFailed)
+                        .caused_by(e)
+                        .into_error())
                 }
             }
         } else {
@@ -1692,9 +1756,9 @@ impl Cone {
     ) -> Result<()> {
         // check input
         if hu > 3 || hv > 3 {
-            return Err(SolidError::surface_failed(
+            return Err(SolidError::surface(
                 OP_EVAL_STEP,
-                "the STEP form evaluates derivatives up to order 3 only",
+                SurfaceFailure::DerivativeOrderTooHigh { max: 3 },
             )); // Not implemented
         }
 
@@ -1718,8 +1782,8 @@ impl Cone {
         let r = self.radius(v);
         let rv =
             (self.radius(linear_ivl.max()) - self.radius(linear_ivl.min())) / linear_ivl.length();
-        let cos_u = (uv.x * PI / 180.0).cos();
-        let sin_u = (uv.x * PI / 180.0).sin();
+        let cos_u = det::cos(uv.x * PI / 180.0);
+        let sin_u = det::sin(uv.x * PI / 180.0);
 
         let n = (hu + 1) * (hv + 1);
         let d = d
@@ -1974,9 +2038,9 @@ impl Cone {
         if let Some(s) = opt_scale {
             if !are_same(s.x, s.y) || !are_same(s.x, s.z) || s.x < EFF_ZERO {
                 // Unable to scale analytical surfaces non-uniformly
-                return Err(SolidError::surface_failed(
+                return Err(SolidError::surface(
                     OP_TRANSFORM,
-                    "an analytic surface cannot be scaled non-uniformly",
+                    SurfaceFailure::ScaleNotUniform,
                 ));
             }
             scale = s.x;
@@ -2024,13 +2088,25 @@ impl Cone {
                 )
             {
                 let angle_rad = deg2rad(semi_angle_deg);
-                let speed = 1.0 / angle_rad.cos();
+                let speed = 1.0 / det::cos(angle_rad);
                 let line_scale = gen_line.line_scale();
                 scaled_zero = EFF_ZERO * (1.0 + line_scale);
                 if !are_same_to_tol(line_scale, speed, scaled_zero) {
                     // Don't call SetCanonical: that recreates m_pNurb.
                     gen_line.set_line_scale(speed);
                     gen_line.set_analytic_domain(v_ivl);
+                }
+            } else {
+                // (Not upstream, #3386: a rigid motion rebuilds the generator's step from
+                // its moved ends (`Line::transform`), which rounds by an ulp of the distance
+                // moved, so a cone moved 1e5 away kept a speed 1.8e-11 off 1/cos of its
+                // half angle and failed "Bad Cone Line Scale". A speed off by more than
+                // the check's own rounding term is the semi-angle's again; the domain
+                // already has the height domain's length.)
+                let speed = 1.0 / det::cos(deg2rad(semi_angle_deg));
+                let line_scale = gen_line.line_scale();
+                if !are_same_to_tol(line_scale, speed, EFF_ZERO * (1.0 + line_scale)) {
+                    gen_line.set_line_scale(speed);
                 }
             }
         }
@@ -2238,6 +2314,26 @@ pub fn total_coincidence_checker(
     })
 }
 
+/// Not upstream: the content digest ([`crate::geom::content`]).
+impl crate::geom::content::Content for Cone {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            rev,
+            base_radius,
+            semi_angle_deg,
+            inside_out,
+            cylinder,
+        } = self;
+        d.tag(0xC0E);
+        rev.content(d)?;
+        d.f64(*base_radius);
+        d.f64(*semi_angle_deg);
+        d.bool(*inside_out);
+        d.bool(*cylinder);
+        Some(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2265,7 +2361,7 @@ mod tests {
     fn canonical_cone_shape() {
         let c = cone123();
         assert!(!c.is_cylinder());
-        assert!((c.semi_angle_deg() - 1.0f64.atan2(3.0).to_degrees()).abs() < 1e-12);
+        assert!((c.semi_angle_deg() - det::atan2(1.0f64, 3.0).to_degrees()).abs() < 1e-12);
         assert!((c.bot_radius() - 1.0).abs() < 1e-12);
         assert!((c.top_radius() - 2.0).abs() < 1e-12);
         assert_eq!(c.type_code(), CONE_TYPE);
@@ -2419,10 +2515,9 @@ mod tests {
         assert_eq!(e.upstream_status(), Some(SM_ERR));
         assert_eq!(
             e.surface_failure(),
-            Some(&SurfaceFailure::Failed(
-                "the cylinder's radius is not positive"
-            ))
+            Some(&SurfaceFailure::RadiusNotPositive)
         );
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
         let c = Cone::create_canonical_cylinder(&k(), &std_placement(), 2.0).unwrap();
         assert!(c.is_cylinder() && c.is_cylinder_class());
         assert_eq!(c.type_code(), CYLINDER_TYPE);
@@ -2488,9 +2583,11 @@ mod tests {
         let e = c
             .convert_uv_from_nurbs_to_step(&k(), Point2::new(0.5, 0.5))
             .unwrap_err();
-        assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR_NULL_POINTER));
+        assert_eq!(e.upstream_status(), Some(SM_ERR_NULL_POINTER));
         assert_eq!(e.operation(), OP_TO_STEP);
-        assert_eq!(e.kind(), crate::error::ErrorKind::Missing);
+        // the degenerate sweep iso curve left no polar converter after a successful make
+        assert_eq!(e.surface_failure(), Some(&SurfaceFailure::NoPolarConverter));
+        assert_eq!(e.kind(), crate::error::ErrorKind::Failed);
     }
 
     #[test]
@@ -2511,6 +2608,38 @@ mod tests {
         assert!(c.rev().base().gw_nurb().is_some());
     }
 
+    /// A bounded cylinder's analytic points lie on its radius within its height, its NURB is made,
+    /// and a zero height is refused.
+    #[test]
+    fn bounded_cylinder_shape_and_refusal() {
+        let kern = k();
+        let c =
+            Cone::create_canonical_bounded_cylinder(&kern, &std_placement(), 2.0, 0.0, 90.0, 5.0)
+                .unwrap();
+        assert!(c.rev().base().gw_nurb().is_some());
+        let d = c.rev().step_uv_domain();
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let uv = Point2::new(
+                    d.min().x + (d.max().x - d.min().x) * f64::from(i) / 4.0,
+                    d.min().y + (d.max().y - d.min().y) * f64::from(j) / 4.0,
+                );
+                let p = c.evaluate_step_point(uv).unwrap();
+                assert!(((p.x * p.x + p.y * p.y).sqrt() - 2.0).abs() < 1e-9);
+                assert!(p.z > -1e-9 && p.z < 5.0 + 1e-9);
+            }
+        }
+        assert!(Cone::create_canonical_bounded_cylinder(
+            &kern,
+            &std_placement(),
+            2.0,
+            0.0,
+            90.0,
+            0.0
+        )
+        .is_err());
+    }
+
     #[test]
     fn statuses_and_unported() {
         let mut c = cone123();
@@ -2522,12 +2651,7 @@ mod tests {
             Some(crate::error::SM_ERR_INVALID_INPUT)
         );
         assert_eq!(e.operation(), OP_ADJUST);
-        assert_eq!(
-            e.surface_failure(),
-            Some(&SurfaceFailure::InvalidValue(
-                "the domain reaches past the apex"
-            ))
-        );
+        assert_eq!(e.surface_failure(), Some(&SurfaceFailure::DomainPastApex));
         // the parent's AdjustSTEPUVDomain is ported (surf_of_revolution_p2)
         assert!(c
             .adjust_step_uv_domain(&k(), &Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0))
@@ -2542,7 +2666,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.upstream_status(), Some(SM_ERR));
         assert_eq!(e.operation(), OP_TRANSFORM);
-        assert_eq!(e.kind(), crate::error::ErrorKind::Failed);
+        assert_eq!(e.surface_failure(), Some(&SurfaceFailure::ScaleNotUniform));
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
         assert!(c
             .transform(
                 &k(),
@@ -2690,7 +2815,11 @@ mod tests {
         for (u, v) in [(30.0_f64, 1.5), (200.0, 10.0), (120.0, -6.0)] {
             // radius 1 + v / 3, negative past the apex (the point turned by 180 degrees)
             let r = 1.0 + v / 3.0;
-            let p = Vec3::new(r * u.to_radians().cos(), r * u.to_radians().sin(), v);
+            let p = Vec3::new(
+                r * det::cos(u.to_radians()),
+                r * det::sin(u.to_radians()),
+                v,
+            );
             let (uv, _) = non_planar.step_inversion_unbounded(&k, p, 1e-9).unwrap();
             assert!(
                 (uv - Point2::new(u, v)).length() < 1e-9,
@@ -2716,7 +2845,7 @@ mod tests {
         let bot = 1.0;
         let semi_deg = 30.0;
         let h = 2.0;
-        let expected_top = bot + deg2rad(semi_deg).tan() * h;
+        let expected_top = bot + det::tan(deg2rad(semi_deg)) * h;
 
         for swap_uv in [false, true] {
             let def_cone = Cone::create_canonical_with_semi_angle(
@@ -2749,7 +2878,7 @@ mod tests {
             let want = ConeCanonical {
                 origin: std_placement(),
                 radius: bot,
-                semi_angle_deg: (expected_top - bot).atan2(h) * 180.0 / PI,
+                semi_angle_deg: det::atan2(expected_top - bot, h) * 180.0 / PI,
                 swap_uv,
                 inside_out: true,
             };
@@ -2871,7 +3000,7 @@ mod tests {
                     // The unbounded nappe through radius 1 at height 0 has its apex
                     // at -1/tan(semi); WR-713: a positive semi-angle runs from the apex
                     // up to +infinity, a negative one from -infinity up to the apex.
-                    let apex = -1.0 / top_radius.to_radians().tan();
+                    let apex = -1.0 / det::tan(top_radius.to_radians());
                     if top_radius > 0.0 {
                         assert!((def_cone.bot_height() - apex).abs() < 1e-12);
                         assert_eq!(def_cone.top_height(), INFINITE_PARAMETER);
@@ -2904,11 +3033,12 @@ mod tests {
                     assert_eq!(semi.canonical(), want, "height = {height}");
 
                     if top_radius > 0.0 {
-                        let t = deg2rad(top_radius).tan();
+                        let t = det::tan(deg2rad(top_radius));
                         for (u, v) in [(0.0_f64, 0.0), (75.0, 2.5), (290.0, 40.0)] {
                             let p = def_cone.evaluate_step_point(Point2::new(u, v)).unwrap();
                             let r = 1.0 + v * t;
-                            let want = Vec3::new(r * deg2rad(u).cos(), r * deg2rad(u).sin(), v);
+                            let want =
+                                Vec3::new(r * det::cos(deg2rad(u)), r * det::sin(deg2rad(u)), v);
                             assert!(
                                 p.distance(want) <= 1e-12 * (1.0 + want.length()),
                                 "height = {height}, ({u}, {v}): {p:?} vs {want:?}"
@@ -2944,7 +3074,7 @@ mod tests {
                     &k_def,
                     &std_placement(),
                     1.5,
-                    1.5 + deg2rad(25.0).tan() * 3.0,
+                    1.5 + det::tan(deg2rad(25.0)) * 3.0,
                     3.0,
                     swap_uv,
                     inside_out,
@@ -2983,29 +3113,61 @@ mod tests {
         }
     }
 
-    /// The cone's failures keep the operation, status, kind and entity of the bare
-    /// `Upstream` statuses they replace (a sample).
+    /// A cone without generator (an empty one, whose data was never read) is the caller's,
+    /// with upstream's `SM_ERR_NULL_POINTER`.
+    #[test]
+    fn a_cone_without_generator_is_the_callers() {
+        let e = Cone::empty(true).max_analytic_domain(&k()).unwrap_err();
+        assert_eq!(e.sm_status(), Some(SM_ERR_NULL_POINTER));
+        assert_eq!(
+            e.surface_failure(),
+            Some(&SurfaceFailure::SurfaceWithoutGenerator)
+        );
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+    }
+
+    /// A STEP evaluation past order 3 is the caller's argument, refused by name with
+    /// upstream's `SM_ERR`.
+    #[test]
+    fn a_derivative_past_order_3_is_the_callers() {
+        let e = cone123()
+            .evaluate_step(Point2::new(10.0, 1.0), 4, 0)
+            .unwrap_err();
+        assert_eq!(e.sm_status(), Some(SM_ERR));
+        assert_eq!(
+            e.surface_failure(),
+            Some(&SurfaceFailure::DerivativeOrderTooHigh { max: 3 })
+        );
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+    }
+
+    /// The cone's failures keep the operation, status and entity of the bare `Upstream`
+    /// statuses they replace (a sample); their class is the cause's.
     #[test]
     fn typed_surface_failures_keep_their_upstream_answers() {
         use crate::error::surface::SurfaceFailure;
-        let samples: [(&'static str, SurfaceFailure, i32); 3] = [
+        use crate::error::ErrorKind;
+        let samples: [(&'static str, SurfaceFailure, i32, ErrorKind); 3] = [
             (
                 OP_GEN,
-                SurfaceFailure::Missing("the cone's generator curve"),
-                crate::error::SM_ERR_NULL_POINTER,
+                SurfaceFailure::SurfaceWithoutGenerator,
+                SM_ERR_NULL_POINTER,
+                ErrorKind::InvalidInput,
             ),
             (
                 OP_ISO,
-                SurfaceFailure::InvalidValue("the iso line has zero length"),
+                SurfaceFailure::DegenerateIsoCurve,
                 crate::error::SM_ERR_INVALID_INPUT,
+                ErrorKind::InvalidInput,
             ),
             (
                 OP_EVAL_STEP,
-                SurfaceFailure::Failed("the STEP form evaluates derivatives up to order 3 only"),
+                SurfaceFailure::DerivativeOrderTooHigh { max: 3 },
                 SM_ERR,
+                ErrorKind::InvalidInput,
             ),
         ];
-        for (operation, failure, code) in samples {
+        for (operation, failure, code, kind) in samples {
             let typed = SolidError::surface(operation, failure);
             let before = SolidError::Upstream {
                 operation,
@@ -3014,7 +3176,7 @@ mod tests {
             };
             assert_eq!(typed.sm_status(), before.sm_status(), "{typed:?}");
             assert_eq!(typed.upstream_status(), Some(code), "{typed:?}");
-            assert_eq!(typed.kind(), before.kind(), "{typed:?}");
+            assert_eq!(typed.kind(), kind, "{typed:?}");
             assert_eq!(typed.operation(), before.operation(), "{typed:?}");
             assert_eq!(typed.entity(), None, "{typed:?}");
             assert_eq!(typed.is_port_failure(), before.is_port_failure());

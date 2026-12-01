@@ -99,6 +99,13 @@ pub(super) fn value_and_gradient(q: &Implicit, x: I3) -> Option<(Ivl, I3)> {
     evaluate(q, enclosed(x)).map(|(f, g, _)| (f.v, values(g)))
 }
 
+/// Whether every point of `x` is on the quadric's own nappe where it is on its implicit
+/// equation: a cone's radius `r + t z` there proved non-negative (the equation holds the
+/// other nappe too), as [`meet`] asks of its roots; a sphere's always.
+pub(super) fn on_nappe(q: &Implicit, x: I3) -> bool {
+    evaluate(q, enclosed(x)).is_some_and(|(_, _, r)| r.v.lo >= 0.0)
+}
+
 /// The radical plane of two cylinders on one axis direction: where their implicit
 /// functions are equal. For the axis `a` (the second's the same, or its exact negation)
 /// and `P v = v − a (a·v)`, each cylinder is `|P (x − o)|² − r² = 0`, and `|P v|² =
@@ -109,14 +116,32 @@ pub(super) fn value_and_gradient(q: &Implicit, x: I3) -> Option<(Ivl, I3)> {
 /// quadric ([`super::line_with_quadric`], [`super::trace_quadric_piece`]): in closed form, a
 /// tangent meeting (a round tangent to a bore) included, which Krawczyk's operator cannot
 /// prove (the two gradients are parallel there). The normal and the height are enclosed
-/// in rounded interval arithmetic, so the plane is the exact one. Not for cones (their
-/// meeting also needs the second's nappe), a radius below zero, or axes that differ in any
-/// bit: [`meet`] decides those.
+/// in rounded interval arithmetic, so the plane is the exact one.
+///
+/// A cone and a cylinder on one axis line (a countersink's cone and the hole or the well
+/// beside it) meet on a plane too, square to the axis. With `v = x − o₁` from the cone's
+/// origin and `z = a·v`, both functions are `v·v − z² − ρ(z)²` (the cone's `ρ = r₁ + t z`,
+/// the cylinder's `ρ = r₂` about `o₂`), and their difference is
+/// `−(r₁ + t z)² + r₂² + 2 v·n − w·n` with `w = o₂ − o₁` and `n = w − a (a·w)`. Where `n` is
+/// zero exactly (the cylinder's origin on the cone's axis line, shown in error-free
+/// arithmetic, [`on_one_line`]), it is
+/// `r₂² − (r₁ + t z)²`, zero on the two planes `r₁ + t z = ±r₂`; the cone's own nappe
+/// (`r₁ + t z ≥ 0`) is on `t a·(x − o₁) = r₂ − r₁` alone, a circle of radius `r₂` on the
+/// cylinder, wherever the cone's apex lies. So the meeting is the cylinder's with that plane
+/// ([`Radical::quadric`]), in closed form; Newton started at the old edge would converge on
+/// the other nappe once the moved cone's apex passed the edge.
+///
+/// Not for two cones, a cone and a cylinder whose axis lines are not certified one, a
+/// cylinder's radius below zero (or a cone's cylinder at radius zero), or axes that differ
+/// in any bit: [`meet`] decides those.
 #[derive(Clone, Copy)]
 pub(super) struct Radical {
     origin: Vec3,
     normal: Dv,
     height: Di,
+    /// The quadric the plane meets where the two do: the first of two cylinders, the
+    /// cylinder of a cone and a cylinder.
+    on: Implicit,
 }
 
 impl Radical {
@@ -139,21 +164,67 @@ impl Radical {
         else {
             return None;
         };
-        // no slope, and the same stored axis line, exactly
-        let cylinders = ta == 0.0 && tb == 0.0 && (ab == aa || ab == -aa);
-        if !(cylinders && ra >= 0.0 && rb >= 0.0) {
+        // the same stored axis line direction, exactly
+        if !(ab == aa || ab == -aa) {
             return None;
         }
         let axis = Dv::constant(aa);
         let w = Dv::constant(ob).sub(Dv::constant(oa));
         let z = w.dot(axis);
         let pw = w.sub(axis.scale(z));
-        let k = Di::constant(2.0) - axis.dot(axis);
-        let (ra, rb) = (Di::constant(ra), Di::constant(rb));
+        match (ta == 0.0, tb == 0.0) {
+            // two cylinders
+            (true, true) => {
+                if !(ra >= 0.0 && rb >= 0.0) {
+                    return None;
+                }
+                let k = Di::constant(2.0) - axis.dot(axis);
+                let (ra, rb) = (Di::constant(ra), Di::constant(rb));
+                Some(Self {
+                    origin: oa,
+                    normal: w.sub(axis.scale(k * z)),
+                    height: (ra * ra - rb * rb + pw.dot(pw)) * Di::constant(0.5),
+                    on: *a,
+                })
+            }
+            // a cone and a cylinder, the cone's origin `o₁` (`n` from the other origin is
+            // its negation: zero the same)
+            (false, true) => {
+                Self::cone_and_cylinder(oa, axis, ra, ta, on_one_line(oa, ob, aa), rb, *b)
+            }
+            // the cone's own axis: the cylinder's may be the opposite sense
+            (true, false) => Self::cone_and_cylinder(
+                ob,
+                Dv::constant(ab),
+                rb,
+                tb,
+                on_one_line(oa, ob, aa),
+                ra,
+                *a,
+            ),
+            (false, false) => None,
+        }
+    }
+
+    /// [`Radical::of`] a cone `(o, a, r1, t)` and the cylinder `cylinder` of radius `r2`,
+    /// `one_line` whether their axis lines are shown one ([`on_one_line`]).
+    fn cone_and_cylinder(
+        o: Vec3,
+        axis: Dv,
+        r1: f64,
+        t: f64,
+        one_line: bool,
+        r2: f64,
+        cylinder: Implicit,
+    ) -> Option<Self> {
+        if !(r2 > 0.0 && one_line) {
+            return None;
+        }
         Some(Self {
-            origin: oa,
-            normal: w.sub(axis.scale(k * z)),
-            height: (ra * ra - rb * rb + pw.dot(pw)) * Di::constant(0.5),
+            origin: o,
+            normal: axis.scale(Di::constant(t)),
+            height: Di::constant(r2) - Di::constant(r1),
+            on: cylinder,
         })
     }
 
@@ -162,6 +233,146 @@ impl Radical {
         let height = self.height - p.sub(Dv::constant(self.origin)).dot(self.normal);
         (self.normal, height)
     }
+
+    /// The quadric whose meeting with the plane is the two quadrics' meeting.
+    pub fn quadric(&self) -> &Implicit {
+        &self.on
+    }
+}
+
+/// Whether `n = w − a (a·w)`, `w = ob − oa`, is zero exactly: computed in error-free
+/// arithmetic, so `false` where it is not, or where a product is out of the range that
+/// arithmetic holds exactly (not shown zero). In rounded intervals the two terms of a
+/// component along the axis are each enclosed apart and their difference never encloses
+/// zero alone, even for origins on one line.
+fn on_one_line(oa: Vec3, ob: Vec3, a: Vec3) -> bool {
+    let w = [
+        exact::sub(&[ob.x], &[oa.x]),
+        exact::sub(&[ob.y], &[oa.y]),
+        exact::sub(&[ob.z], &[oa.z]),
+    ];
+    let axis = [a.x, a.y, a.z];
+    let along = w.iter().zip(axis).try_fold(Vec::new(), |sum, (wi, ai)| {
+        Some(exact::add(&sum, &exact::scale(wi, ai)?))
+    });
+    let Some(along) = along else {
+        return false;
+    };
+    w.iter().zip(axis).all(|(wi, ai)| {
+        exact::scale(&along, ai).is_some_and(|part| exact::is_zero(&exact::sub(wi, &part)))
+    })
+}
+
+/// (not in the fork, solidcraft#18252) How far from `p` two cones or cylinders whose axes are
+/// parallel up to rounding, `a` and `b`, are proved to have no common point: `None` where that
+/// is not shown, or for any other pair.
+///
+/// The proof works in a frame along an exactly unit direction `u` (`a`'s axis or `b`'s where
+/// one is of unit length exactly, else the coordinate axis nearest `a`'s). Square to `u` at
+/// height `z` (from `a`'s origin), each surface is within its tilt of a circle about its
+/// origin's line along `u`: a point `x` of surface `q` (origin `o`, axis `a_q`, within `δ` of
+/// `±u`, `|x − o| <= L`) has its own height `a_q·(x − o)` within `δ L` of `±u·(x − o)`, and
+/// its distance from the line within `sqrt(δ L (2 + δ) L)` of `|r + t z_q|` (the implicit
+/// surface's both nappes: `|x − o|² − z_q² = (r + t z_q)²`, and `|ρ − ρ'| <= sqrt(|ρ² − ρ'²|)`).
+/// The two lines are `d`, the length of `o_b − o_a` square to `u`, apart; the circles share no
+/// point where `d` exceeds the sum of the radii or is below their difference. Taken over a
+/// whole band of heights in rounded interval arithmetic, that holds for every point of the
+/// band near `p`, and a point within `h` of `p` is within `h` of `p`'s height. The band is
+/// halved from the pair's own size (the lines' distance and the radii at `p`) until it holds,
+/// up to 64 times: the largest such `h` is returned.
+pub(super) fn apart_near(a: &Implicit, b: &Implicit, p: Vec3) -> Option<f64> {
+    let (
+        Implicit::Cone {
+            origin: oa,
+            axis: aa,
+            radius: ra,
+            tan_angle: ta,
+        },
+        Implicit::Cone {
+            origin: ob,
+            axis: ab,
+            radius: rb,
+            tan_angle: tb,
+        },
+    ) = (*a, *b)
+    else {
+        return None;
+    };
+    let unit = |x: Vec3| norm_defect(x).is_some_and(|d| d.lo == 0.0 && d.hi == 0.0);
+    let nearest = if aa.x.abs() >= aa.y.abs() && aa.x.abs() >= aa.z.abs() {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else if aa.y.abs() >= aa.z.abs() {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    };
+    let u = [aa, ab, nearest].into_iter().find(|&x| unit(x))?;
+    let i = Ivl::from;
+    let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
+    let dot = |v: I3, w: I3| v[0] * w[0] + v[1] * w[1] + v[2] * w[2];
+    let less = |v: I3, w: I3| [v[0] - w[0], v[1] - w[1], v[2] - w[2]];
+    let length = |v: I3| dot(v, v).sqrt();
+    let frame = of(u);
+    let across = |v: I3| {
+        let along = dot(v, frame);
+        length(less(v, frame.map(|c| c * along)))
+    };
+    // a surface in the frame: its sense along `u`, its tilt from it, its origin's height and
+    // how far its origin is from `p`
+    let side = |o: Vec3, axis: Vec3| {
+        let along = dot(of(axis), frame);
+        let sense = if along.lo >= 0.0 { 1.0 } else { -1.0 };
+        let tilt = length(less(of(axis), frame.map(|c| c * i(sense)))).hi;
+        let height = dot(less(of(o), of(oa)), frame);
+        let far = length(less(of(p), of(o))).hi;
+        (sense, tilt, height, far)
+    };
+    let (sa, ea, ha, la) = side(oa, aa);
+    let (sb, eb, hb, lb) = side(ob, ab);
+    let d = across(less(of(ob), of(oa)));
+    let zp = dot(less(of(p), of(oa)), frame);
+    if !(d.is_finite() && zp.is_finite()) {
+        return None;
+    }
+    // the distance from its line of surface `(r, t)` over the frame heights `z` within `h` of
+    // `p`, its sense, tilt, origin height and distance from `p` as `side` gives them
+    let radius = |r: f64, t: f64, (s, tilt, at, far): (f64, f64, Ivl, f64), z: Ivl, h: f64| {
+        let reach = i(far) + i(h);
+        let lean = i(tilt) * reach;
+        let own = i(s) * (z - at) + Ivl::new(-lean.hi, lean.hi);
+        let x = i(r) + i(t) * own;
+        let x = if x.lo >= 0.0 {
+            x
+        } else if x.hi <= 0.0 {
+            Ivl::new(-x.hi, -x.lo)
+        } else {
+            Ivl::new(0.0, x.mag())
+        };
+        let off = (lean * (i(2.0) + i(tilt)) * reach).sqrt().hi;
+        Ivl::new((x - i(off)).lo.max(0.0), (x + i(off)).hi)
+    };
+    let radii = |z: Ivl, h: f64| {
+        (
+            radius(ra, ta, (sa, ea, ha, la), z, h),
+            radius(rb, tb, (sb, eb, hb, lb), z, h),
+        )
+    };
+    let apart = |h: f64| {
+        let (x, y) = radii(zp + Ivl::new(-h, h), h);
+        (x + y).hi < d.lo || (x - y).mig() > d.hi
+    };
+    let (x, y) = radii(zp, 0.0);
+    let mut h = d.hi + x.hi + y.hi;
+    for _ in 0..64 {
+        if !(h.is_finite() && h > 0.0) {
+            return None;
+        }
+        if apart(h) {
+            return Some(h);
+        }
+        h *= 0.5;
+    }
+    None
 }
 
 /// A plane through a displacement `d`, `normal.d = height`, based at `point`.

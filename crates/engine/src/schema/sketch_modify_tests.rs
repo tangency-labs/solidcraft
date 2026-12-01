@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
@@ -50,7 +51,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<TrimPathParams>(), &["dry_run", "points", "sketch"]);
     assert_keys(input_schema_for::<BreakParams>(), &["at", "curve", "points", "sketch"]);
     assert_keys(input_schema_for::<ExtendParams>(), &["at", "curve", "curves", "sketch"]);
-    assert_keys(input_schema_for::<FilletParams>(), &["a", "b", "point", "points", "radius", "sketch"]);
+    assert_keys(input_schema_for::<FilletParams>(), &["a", "b", "end", "point", "points", "radius", "sketch"]);
     assert_keys(input_schema_for::<ChamferEqualParams>(), &["a", "b", "distance", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferTwoParams>(), &["a", "b", "distance", "distance2", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferDistanceAngleParams>(), &["a", "angle", "b", "distance", "point", "points", "sketch"]);
@@ -60,7 +61,7 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<OffsetBreakParams>(), &["curve", "sketch"]);
     assert_keys(input_schema_for::<MirrorParams>(), &["entities", "line", "sketch"]);
-    assert_keys(input_schema_for::<MoveParams>(), &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "translate"]);
+    assert_keys(input_schema_for::<MoveParams>(), &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "translate", "z"]);
     assert_keys(input_schema_for::<ScaleParams>(), &["base", "entities", "factor", "sketch"]);
     assert_keys(input_schema_for::<TransformParams>(), &["angle", "center", "entities", "factor", "sketch", "translate"]);
     assert_keys(input_schema_for::<CircularPatternParams>(), &["alignment", "angle", "center", "count", "entities", "pattern", "reversed", "sketch"]);
@@ -69,19 +70,27 @@ fn schemas_and_the_key_check_agree() {
         &[
             "alignment",
             "alignment2",
+            "copy_at_end1",
+            "copy_at_end2",
             "count",
             "count2",
             "dir",
             "dir2",
             "direction",
             "direction2",
+            "distance1",
+            "distance2",
             "entities",
+            "extent1",
+            "extent2",
             "pattern",
             "reversed",
             "reversed2",
             "sketch",
             "spacing",
             "spacing2",
+            "spacing_list1",
+            "spacing_list2",
         ],
     );
 }
@@ -369,7 +378,7 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 0})), ["`factor` must be a positive number"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 1e6})), ["`factor` must be a positive number"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "angle": "90"})), ["`angle` must be a number (degrees)"]);
-    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})), ["`translate` must be a point [x, y]"]);
+    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})), ["`translate` must be a move [x, y]"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "center": 7})), ["`center` must be [x, y] or a point id"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "sketch": false})), ["`sketch` must be an id or a name"]);
     // Mirror: a curve id, an axis, or an origin axis as an object.
@@ -517,6 +526,14 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"entities": ["c1"], "count": 3, "spacing": 5, "dir": [1, 0], "dir2": [0, 1], "count2": 2}), true),
             (json!({"pattern": "pat1"}), true),
             (json!({"entities": ["c1"], "count": 3}), false),
+            // #23878: a direction set by its extent or a spacing list needs no spacing.
+            (json!({"entities": ["c1"], "count": 5, "distance1": "count_extent", "extent1": 80}), true),
+            (json!({"entities": ["c1"], "spacing": "30 mm", "distance1": "spacing_extent", "extent1": "w", "copy_at_end1": true}), true),
+            (json!({"entities": ["c1"], "count": 5, "distance1": "count_list", "spacing_list1": [10, "20 mm"]}), true),
+            (json!({"entities": ["c1"], "count": 3, "spacing": 5, "count2": 2, "distance2": "count_extent", "extent2": "40 mm"}), true),
+            (json!({"entities": ["c1"], "count": 5, "distance1": "count_extent"}), false),
+            (json!({"entities": ["c1"], "count": 5, "spacing": 5, "distance2": "bogus"}), false),
+            (json!({"entities": ["c1"], "count": 5, "spacing": 5, "extent1": [80]}), false),
         ],
     );
 }

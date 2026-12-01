@@ -8,14 +8,15 @@
 //! the next launch offers to recover it.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use solidcraft_doc::{Document, drawing};
 
+use crate::forms_prototype::draft::{self, Draft};
 use crate::{EngineError, Result, Session};
 
 /// The recovery folder: `SOLIDCRAFT_RECOVERY_DIR`, else the platform's per-user data folder.
@@ -136,6 +137,11 @@ fn file(dir: &Path, id: &str, ext: &str) -> PathBuf {
     dir.join(format!("{id}.{ext}"))
 }
 
+/// Release a successful probe before returning, even if a starting child inherited the handle.
+fn lock_is_available(lock: File) -> bool {
+    lock.try_lock().is_ok() && lock.unlock().is_ok()
+}
+
 /// Entries left by apps that are no longer running, newest first.
 pub fn orphans(dir: &Path) -> Vec<Entry> {
     let mut out: Vec<Entry> = fs::read_dir(dir)
@@ -153,10 +159,7 @@ pub fn orphans(dir: &Path) -> Vec<Entry> {
                 return None;
             }
             // Held by a running app: not an orphan.
-            let lock = File::open(file(dir, &entry.id, "lock"));
-            if let Ok(l) = &lock
-                && l.try_lock().is_err()
-            {
+            if File::open(file(dir, &entry.id, "lock")).is_ok_and(|lock| !lock_is_available(lock)) {
                 return None;
             }
             Some(entry)
@@ -169,6 +172,11 @@ pub fn orphans(dir: &Path) -> Vec<Entry> {
 
 /// Read an entry's design.
 pub fn load(dir: &Path, id: &str) -> Result<(Document, Entry)> {
+    let (bytes, entry) = load_package(dir, id)?;
+    Ok((solidcraft_io::read_design(&bytes)?, entry))
+}
+
+pub(crate) fn load_package(dir: &Path, id: &str) -> Result<(Vec<u8>, Entry)> {
     if !valid_id(id) {
         return Err(EngineError::Other(format!("no recovered design `{id}`")));
     }
@@ -176,7 +184,96 @@ pub fn load(dir: &Path, id: &str) -> Result<(Document, Entry)> {
     let path = design_file(dir, id);
     let bytes = solidcraft_io::limits::read(&path.to_string_lossy(), solidcraft_io::limits::Kind::Design)
         .map_err(|e| EngineError::Other(format!("recovered design `{id}`: {e}")))?;
-    Ok((solidcraft_io::read_design(&bytes)?, entry))
+    Ok((bytes, entry))
+}
+
+/// The independent revision of the accepted Form in this design, for autosave
+/// hosts that track document revisions separately.
+pub type FormRevision = ([u64; 3], bool);
+
+pub fn form_revision(session: &Session) -> Option<FormRevision> {
+    session.forms_prototype.as_ref().map(|form| (draft::revision(form), base_is_dirty(session)))
+}
+
+/// Encode one coherent autosave for a host that supplies its own file storage.
+pub fn capture_bytes(session: &Session) -> Result<Vec<u8>> {
+    let draft = capture_draft(session);
+    encode(&session.design(), draft)
+}
+
+/// Write the accepted Form without history for a preview on an isolated host.
+pub fn write_form_preview_source(session: &Session, target: impl Write) -> Result<()> {
+    let form = session.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("create a Form first".into()))?;
+    serde_json::to_writer(target, &Draft::capture_source(form, false)).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+fn capture_draft(s: &Session) -> Option<Draft> {
+    let form = s.forms_prototype.as_ref()?;
+    Some(Draft::capture(form, base_is_dirty(s)))
+}
+
+fn base_is_dirty(s: &Session) -> bool {
+    s.document_differs() || s.visibility != s.saved_visibility || s.moved_uncaptured()
+}
+
+fn encode(doc: &Document, draft: Option<Draft>) -> Result<Vec<u8>> {
+    let draft = draft.map(Draft::encode).transpose()?;
+    Ok(solidcraft_io::write_recovery_container(doc, draft.as_deref())?)
+}
+
+/// Build a complete recovered session before replacing the live one. A damaged
+/// editor cannot partially change the document, nor trigger ordinary file Open.
+pub fn restore_bytes(bytes: &[u8], path: Option<&str>) -> Result<Session> {
+    let (doc, draft) = solidcraft_io::read_recovery_container(bytes)?;
+    restore(doc, draft.as_deref(), path)
+}
+
+/// Rebuild the isolated session for a Form preview with the same kernel validation setting.
+pub fn restore_form_preview(doc: Document, draft: &[u8], validation: crate::kernel::Validation) -> Result<Session> {
+    restore_validating(doc, Some(draft), None, validation)
+}
+
+/// Attach recovery authoring data after its base timeline has finished opening.
+/// The caller keeps the isolated session until both parts have been accepted.
+pub fn attach_draft(session: &mut Session, expected: &Document, bytes: &[u8]) -> Result<()> {
+    let mut expected = expected.clone();
+    // Opening moves saved visibility from the document into Session.
+    expected.visibility = Default::default();
+    if session.doc.as_ref() != &expected || session.active_sketch.is_some() || session.forms_prototype.is_some() {
+        return Err(EngineError::Other("the recovered Form's base document changed while opening".into()));
+    }
+    let (form, base_dirty) = Draft::restore(session, bytes)?;
+    session.active_component = form.authoring_component;
+    session.active_occurrence_path = form.authoring_path.clone();
+    session.forms_prototype = Some(Box::new(form));
+    if base_dirty {
+        session.mark_unsaved();
+    }
+    Ok(())
+}
+
+pub(crate) fn restore(doc: Document, draft: Option<&[u8]>, path: Option<&str>) -> Result<Session> {
+    restore_validating(doc, draft, path, crate::kernel::Validation::default())
+}
+
+pub(crate) fn restore_validating(doc: Document, draft: Option<&[u8]>, path: Option<&str>, validation: crate::kernel::Validation) -> Result<Session> {
+    restore_draft(Session::opened_at_validating(doc, None, path, validation), draft)
+}
+
+pub(crate) fn restore_draft(mut session: Session, draft: Option<&[u8]>) -> Result<Session> {
+    let base_dirty = if let Some(bytes) = draft {
+        let (form, dirty) = Draft::restore(&session, bytes)?;
+        session.active_component = form.authoring_component;
+        session.active_occurrence_path = form.authoring_path.clone();
+        session.forms_prototype = Some(Box::new(form));
+        dirty
+    } else {
+        true
+    };
+    if base_dirty {
+        session.mark_unsaved();
+    }
+    Ok(session)
 }
 
 /// Delete an entry. Only a real one: `<id>.json` must describe entry `id` and its design must
@@ -190,6 +287,113 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
         let _ = fs::remove_file(file(dir, id, ext));
     }
     Ok(())
+}
+
+/// One run of the app, as a crash restart names it (`apps/solidcraft/src/watchdog.rs`): its
+/// process id and when it started and ended (seconds since 1970). Process ids repeat (every
+/// Flatpak start may get the same one), so what a run left is told apart by both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub pid: u32,
+    pub from: u64,
+    pub to: u64,
+}
+
+impl Run {
+    /// A moment (seconds since 1970) within the run: from the second it started (`from` is taken
+    /// before the start, rounded down) to the second after it ended, for the rounding.
+    pub fn covers(&self, secs: u64) -> bool {
+        secs >= self.from && secs <= self.to.saturating_add(1)
+    }
+
+    /// Whether entry `id` (`<time>-<pid>-<seq>`, [`Autosaver::new`]) was written by this run.
+    pub fn wrote(&self, id: &str) -> bool {
+        let mut parts = id.split('-');
+        let (Some(time), Some(pid), Some(_seq), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
+        pid.parse() == Ok(self.pid) && time.parse().is_ok_and(|t| self.covers(t))
+    }
+}
+
+/// When this process started recording its open designs: part of its record's name, so two runs
+/// with the same process id never share one.
+fn record_stamp() -> u128 {
+    static STAMP: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *STAMP.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()))
+}
+
+/// What a running app records of its open designs ([`record_open_designs`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDesigns {
+    /// The design files open, in tab order.
+    pub files: Vec<String>,
+    /// Designs with unsaved changes their recovery copy doesn't hold yet (being written, or
+    /// failed): what a crash now would lose.
+    pub behind: usize,
+    /// Read back ([`open_designs_of`]): recorded files that are no longer there.
+    #[serde(skip)]
+    pub missing: usize,
+}
+
+/// The record of the design files a running app has open, which a restart after a crash reopens
+/// (`apps/solidcraft/src/watchdog.rs`). Unsaved changes are in that app's own entries.
+fn open_designs_file(dir: &Path) -> PathBuf {
+    dir.join(format!("open-designs-{}-{}.json", std::process::id(), record_stamp()))
+}
+
+/// Record the design files this app has open and how many copies are behind, replacing its last
+/// record. Small; the caller writes it only when it changes.
+pub fn record_open_designs(dir: &Path, open: &OpenDesigns) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(open).map_err(std::io::Error::other)?;
+    fs::create_dir_all(dir)?;
+    solidcraft_io::write_atomic(&open_designs_file(dir), &bytes, false)
+}
+
+/// The app is closing normally: its record goes.
+pub fn forget_open_designs(dir: &Path) {
+    let _ = fs::remove_file(open_designs_file(dir));
+}
+
+/// What `run` recorded of its open designs when it died, if it recorded anything: only files that
+/// still exist, at most 64. The record stays (a restart that dies too is restored from it again);
+/// [`prune_open_designs`] removes it in time.
+pub fn open_designs_of(dir: &Path, run: &Run) -> Option<OpenDesigns> {
+    let prefix = format!("open-designs-{}-", run.pid);
+    // Should more than one match, the newest is the run's.
+    let mut found: Option<(u128, OpenDesigns)> = None;
+    for e in fs::read_dir(dir).into_iter().flatten().flatten().take(1000) {
+        let p = e.path();
+        let Some(stamp) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&prefix)).and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        let Ok(nanos) = stamp.parse::<u128>() else { continue };
+        if !run.covers(u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX)) || found.as_ref().is_some_and(|(n, _)| *n >= nanos) {
+            continue;
+        }
+        let read = fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() <= MAX_ENTRY_BYTES as u64).and_then(|_| fs::read(&p).ok());
+        let Some(mut open) = read.and_then(|b| serde_json::from_slice::<OpenDesigns>(&b).ok()) else { continue };
+        let recorded = open.files.len();
+        open.files.retain(|f| f.len() <= 4096 && Path::new(f).is_file());
+        open.missing = recorded - open.files.len();
+        open.files.truncate(64);
+        found = Some((nanos, open));
+    }
+    found.map(|(_, open)| open)
+}
+
+/// Records of apps that ended without closing (killed, crashed) more than a week ago. A running
+/// app rewrites its record at least daily, so a live one is never this old.
+pub fn prune_open_designs(dir: &Path) {
+    let week = Duration::from_secs(7 * 86_400);
+    for e in fs::read_dir(dir).into_iter().flatten().flatten().take(1000) {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name.starts_with("open-designs-")
+            && name.ends_with(".json")
+            && e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week)
+        {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 /// #5064: marker file in the recovery folder listing the designs a launch is reopening.
@@ -247,14 +451,18 @@ pub struct Autosaver {
     /// Autosave this often while there are unsaved changes.
     pub interval: Duration,
     lock: Option<File>,
-    /// The design and what was hidden at the last autosave.
-    last: Option<(Arc<Document>, crate::Visibility)>,
+    /// The design and editor source at the last autosave.
+    last: Option<SavedSource>,
+    /// The last document comparison against `last`. The window asks again on every frame.
+    last_match: Mutex<Option<DocumentMatch>>,
     last_at: Instant,
     has_entry: bool,
     /// The autosave being written on a worker thread: the design and what was hidden as it
     /// started, and the outcome once the thread ends. A large design takes long enough to write
     /// (and longer with its evaluated model) that the window must not wait for it.
     writing: Option<Writing>,
+    /// A forced turn that still needs to see the latest design after the current write.
+    requested: bool,
 }
 
 /// An autosaver going away with a write still running (the app quit without closing it) lets the
@@ -264,41 +472,98 @@ impl Drop for Autosaver {
         if let Some(w) = self.writing.take() {
             let _ = w.done.recv();
         }
+        self.release_lock();
     }
 }
 
 /// An autosave a worker thread is writing.
 struct Writing {
+    source: SavedSource,
+    done: std::sync::mpsc::Receiver<Result<Vec<String>>>,
+}
+
+#[derive(Clone)]
+struct SavedSource {
     doc: Arc<Document>,
     visibility: crate::Visibility,
-    done: std::sync::mpsc::Receiver<Result<Vec<String>>>,
+    dimension_values: crate::DimensionValues,
+    path: Option<String>,
+    linked_bodies: bool,
+    form: Option<FormRevision>,
+}
+
+impl SavedSource {
+    fn matches(&self, s: &Session) -> bool {
+        (Arc::ptr_eq(&self.doc, &s.doc) || *self.doc == *s.doc)
+            && self.visibility == s.visibility
+            && self.path == s.path
+            && self.linked_bodies == s.linked_bodies
+            && self.form == form_revision(s)
+    }
+}
+
+/// A weak handle keeps the allocation's address unique while the answer is cached. An edit
+/// through `Arc::make_mut` gets a fresh address, without copying a document held only weakly.
+struct DocumentMatch {
+    doc: Weak<Document>,
+    revision: u64,
+    equal: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WakeAfterWrite<F: FnOnce()>(Option<F>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<F: FnOnce()> Drop for WakeAfterWrite<F> {
+    fn drop(&mut self) {
+        if let Some(wake) = self.0.take() {
+            wake();
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static DEEP_DOCUMENT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn documents_match(current: &Document, saved: &Document) -> bool {
+    #[cfg(test)]
+    DEEP_DOCUMENT_COMPARISONS.set(DEEP_DOCUMENT_COMPARISONS.get() + 1);
+    current == saved
+}
+
+fn matches_session(s: &Session, doc: &Arc<Document>, visibility: &crate::Visibility) -> bool {
+    *visibility == s.visibility && (Arc::ptr_eq(doc, &s.doc) || documents_match(&s.doc, doc))
 }
 
 /// What one autosave writes, taken from the session in an instant.
 struct Snapshot {
     dir: PathBuf,
     id: String,
-    doc: Arc<Document>,
-    visibility: crate::Visibility,
-    dimension_values: crate::DimensionValues,
-    path: Option<String>,
+    source: SavedSource,
+    draft: Option<Draft>,
 }
 
 impl Snapshot {
     /// Write the design and its entry (the slow part: serialising and compressing the design).
     /// Returns a line for each drawing left out, as one breaking a rule would keep the copy from
     /// opening ([`drawing::openable`]).
-    fn write(&self) -> Result<Vec<String>> {
+    fn write(self) -> Result<Vec<String>> {
         let io = |e: std::io::Error| EngineError::Other(format!("autosave: {e}"));
-        let (doc, left_out) = drawing::openable(&self.doc);
-        let bytes = solidcraft_io::write_design_container(&crate::as_saved(&doc, &self.visibility, &self.dimension_values))?;
+        let (doc, left_out) = drawing::openable(&self.source.doc);
+        let mut design = crate::as_saved(&doc, &self.source.visibility, &self.source.dimension_values);
+        if !self.source.linked_bodies {
+            design.to_mut().linked_bodies_left_out = true;
+        }
+        let bytes = encode(&design, self.draft)?;
         solidcraft_io::write_atomic(&file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT), &bytes, false).map_err(io)?;
         let entry = Entry {
             id: self.id.clone(),
-            path: self.path.clone(),
-            name: self.doc.name.clone(),
+            path: self.source.path,
+            name: self.source.doc.name.clone(),
             saved_at: unix_now(),
-            features: self.doc.features.len(),
+            features: self.source.doc.features.len(),
         };
         let meta = serde_json::to_vec_pretty(&entry).map_err(|e| EngineError::Other(e.to_string()))?;
         solidcraft_io::write_atomic(&file(&self.dir, &self.id, "json"), &meta, false).map_err(io)?;
@@ -307,6 +572,13 @@ impl Snapshot {
 }
 
 impl Autosaver {
+    fn release_lock(&mut self) {
+        // Closing our handle alone leaves the lock held by any copy inherited by a child.
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.unlock();
+        }
+    }
+
     /// Start autosaving into `dir` (created if needed), holding this design's lock.
     pub fn new(dir: &Path, interval: Duration) -> Result<Autosaver> {
         let io = |e: std::io::Error| EngineError::Other(format!("{}: {e}", dir.display()));
@@ -316,7 +588,7 @@ impl Autosaver {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) == Some("lock")
                 && !p.with_extension("json").exists()
-                && File::open(&p).is_ok_and(|l| l.try_lock().is_ok())
+                && File::open(&p).is_ok_and(lock_is_available)
             {
                 let _ = fs::remove_file(&p);
             }
@@ -328,16 +600,27 @@ impl Autosaver {
         let id = format!("{}-{}-{seq}", unix_now(), std::process::id());
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(file(dir, &id, "lock")).map_err(io)?;
         lock.lock().map_err(io)?;
-        Ok(Autosaver { dir: dir.to_path_buf(), id, interval, lock: Some(lock), last: None, last_at: Instant::now(), has_entry: false, writing: None })
+        Ok(Autosaver {
+            dir: dir.to_path_buf(),
+            id,
+            interval,
+            lock: Some(lock),
+            last: None,
+            last_match: Mutex::default(),
+            last_at: Instant::now(),
+            has_entry: false,
+            writing: None,
+            requested: false,
+        })
     }
 
     /// Autosave now if the design has unsaved changes not written yet (and drop the entry when
     /// nothing is unsaved), waiting for the write. Returns whether it wrote.
     pub fn save(&mut self, s: &Session) -> Result<bool> {
         self.finish(s, true)?;
+        self.requested = false;
         let Some(snapshot) = self.begin(s) else { return Ok(false) };
-        let written = snapshot.write();
-        self.written(s, snapshot.doc, snapshot.visibility, written)?;
+        self.write(s, snapshot)?;
         Ok(true)
     }
 
@@ -345,46 +628,100 @@ impl Autosaver {
     /// crash now would leave for the next launch to offer. A finished write counts once a
     /// [`Self::tick`] has taken its outcome.
     pub fn caught_up(&self, s: &Session) -> bool {
-        self.writing.is_none()
-            && self.last.as_ref().is_some_and(|(doc, visibility)| (Arc::ptr_eq(doc, &s.doc) || **doc == *s.doc) && *visibility == s.visibility)
+        self.writing.is_none() && self.last_matches(s)
     }
 
-    /// Autosave when the interval has passed, or right away after a big operation. The design
-    /// is written on a worker thread; true when this call started a write.
+    fn snapshot(&self, s: &Session) -> Snapshot {
+        Snapshot {
+            dir: self.dir.clone(),
+            id: self.id.clone(),
+            source: SavedSource {
+                doc: s.doc.clone(),
+                visibility: s.visibility.clone(),
+                dimension_values: s.dimension_values.clone(),
+                path: s.path.clone(),
+                linked_bodies: s.linked_bodies,
+                form: form_revision(s),
+            },
+            draft: capture_draft(s),
+        }
+    }
+
+    fn write(&mut self, s: &Session, snapshot: Snapshot) -> Result<()> {
+        let source = snapshot.source.clone();
+        self.written(s, source, snapshot.write())
+    }
+
+    fn last_matches(&self, s: &Session) -> bool {
+        let Some(source) = &self.last else { return false };
+        if source.visibility != s.visibility || source.path != s.path || source.linked_bodies != s.linked_bodies || source.form != form_revision(s) {
+            return false;
+        }
+        let doc = &source.doc;
+        if Arc::ptr_eq(doc, &s.doc) {
+            return true;
+        }
+        let Ok(mut answer) = self.last_match.lock() else { return documents_match(&s.doc, doc) };
+        if let Some(a) = answer.as_ref().filter(|a| a.revision == s.revision && std::ptr::eq(a.doc.as_ptr(), Arc::as_ptr(&s.doc))) {
+            return a.equal;
+        }
+        let equal = documents_match(&s.doc, doc);
+        *answer = Some(DocumentMatch { doc: Arc::downgrade(&s.doc), revision: s.revision, equal });
+        equal
+    }
+
+    /// Whether another tick is needed to collect a write's result or service a queued turn.
+    pub fn has_pending_write(&self) -> bool {
+        self.writing.is_some() || self.requested
+    }
+
+    /// Autosave when the interval has passed, or right away after a big operation. A forced turn
+    /// while the worker is busy is carried to the next tick after it finishes. Returns true when
+    /// this call started a write.
     pub fn tick(&mut self, s: &Session, big: bool) -> Result<bool> {
+        self.tick_with_wake(s, big, || {})
+    }
+
+    /// As [`Self::tick`], waking the caller once a worker's write can be collected.
+    pub fn tick_with_wake(&mut self, s: &Session, big: bool, wake: impl FnOnce() + Send + 'static) -> Result<bool> {
+        if big && self.writing.as_ref().is_some_and(|w| !matches_session(s, &w.source.doc, &w.source.visibility)) {
+            self.requested = true;
+        }
         // A write still running: nothing new starts until it has ended.
         if !self.finish(s, false)? {
             return Ok(false);
         }
-        if !big && self.last_at.elapsed() < self.interval {
+        let due = std::mem::take(&mut self.requested) || big;
+        if !due && self.last_at.elapsed() < self.interval {
             return Ok(false);
         }
         let Some(snapshot) = self.begin(s) else { return Ok(false) };
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();
-            let (doc, visibility, dimension_values) = (snapshot.doc.clone(), snapshot.visibility.clone(), snapshot.dimension_values.clone());
+            let source = snapshot.source.clone();
             let started = std::thread::Builder::new().name("autosave".into()).spawn(move || {
-                let _ = tx.send(snapshot.write());
+                // Drop the sender before waking, so even an unwind is visible to the next tick.
+                let _wake = WakeAfterWrite(Some(wake));
+                let sender = tx;
+                let _ = sender.send(snapshot.write());
             });
             match started {
                 Ok(_) => {
-                    self.writing = Some(Writing { doc, visibility, done: rx });
+                    self.writing = Some(Writing { source, done: rx });
                     Ok(true)
                 }
                 // No thread to write on: write here, as before.
                 Err(_) => {
-                    let snapshot = Snapshot { dir: self.dir.clone(), id: self.id.clone(), doc, visibility, dimension_values, path: s.path.clone() };
-                    let written = snapshot.write();
-                    self.written(s, snapshot.doc, snapshot.visibility, written)?;
+                    self.write(s, self.snapshot(s))?;
                     Ok(true)
                 }
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let written = snapshot.write();
-            self.written(s, snapshot.doc, snapshot.visibility, written)?;
+            drop(wake);
+            self.write(s, snapshot)?;
             Ok(true)
         }
     }
@@ -401,21 +738,15 @@ impl Autosaver {
                 self.has_entry = false;
             }
             self.last = None;
+            self.last_match = Mutex::default();
             // Crash replays start from the saved file (or a new design) from here.
             crate::crash::rebased(s, s.path.as_deref().map(Path::new), false);
             return None;
         }
-        if self.last.as_ref().is_some_and(|(l, v)| (Arc::ptr_eq(l, &s.doc) || **l == *s.doc) && *v == s.visibility) {
+        if self.last_matches(s) {
             return None;
         }
-        Some(Snapshot {
-            dir: self.dir.clone(),
-            id: self.id.clone(),
-            doc: s.doc.clone(),
-            visibility: s.visibility.clone(),
-            dimension_values: s.dimension_values.clone(),
-            path: s.path.clone(),
-        })
+        Some(self.snapshot(s))
     }
 
     /// The running write's outcome, once it has one (`wait`: wait for it). True when no write
@@ -434,21 +765,24 @@ impl Autosaver {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(EngineError::Other("autosave: the writer stopped".into())),
             }
         };
-        self.written(s, w.doc, w.visibility, outcome)?;
+        self.written(s, w.source, outcome)?;
         Ok(true)
     }
 
-    /// A write of `doc` (with `visibility`) ended with `outcome`: written, an error still names
-    /// each drawing it left out.
-    fn written(&mut self, s: &Session, doc: Arc<Document>, visibility: crate::Visibility, outcome: Result<Vec<String>>) -> Result<()> {
+    /// A write of this source ended with `outcome`: written, an error still names each drawing
+    /// it left out.
+    fn written(&mut self, s: &Session, source: SavedSource, outcome: Result<Vec<String>>) -> Result<()> {
         let left_out = outcome?;
         self.has_entry = true;
         // Crash replays start from this autosave from here, unless the design changed while it
         // was written: the journal then keeps the commands since its older start.
-        if Arc::ptr_eq(&s.doc, &doc) {
+        // Crash replay opens a regular design. A recovery-only Form must not be
+        // mistaken for a document checkpoint that already includes that editor.
+        if source.form.is_none() && source.matches(s) {
             crate::crash::rebased(s, Some(&file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT)), true);
         }
-        self.last = Some((doc, visibility));
+        self.last = Some(source);
+        self.last_match = Mutex::default();
         if left_out.is_empty() { Ok(()) } else { Err(EngineError::Other(left_out.join("; "))) }
     }
 
@@ -462,7 +796,7 @@ impl Autosaver {
         for ext in ["json"].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
             let _ = fs::remove_file(file(&self.dir, &self.id, ext));
         }
-        self.lock = None;
+        self.release_lock();
         let _ = fs::remove_file(file(&self.dir, &self.id, "lock"));
     }
 
@@ -470,10 +804,10 @@ impl Autosaver {
     /// launch to offer. The lock is released either way.
     pub fn close(mut self, s: &Session) {
         let _ = self.save(s);
+        self.release_lock();
         if !self.has_entry {
             let _ = fs::remove_file(file(&self.dir, &self.id, "lock"));
         }
-        self.lock = None;
     }
 }
 
@@ -488,7 +822,7 @@ mod tests {
             fs::create_dir_all(&d).unwrap();
             let id = "1-2-3";
             let doc = Document::default();
-            fs::write(d.join(format!("{id}.{ext}")), solidcraft_io::write_design(&doc)).unwrap();
+            fs::write(d.join(format!("{id}.{ext}")), solidcraft_io::write_design(&doc).unwrap()).unwrap();
             let entry = Entry { id: id.into(), path: Some(format!("/d/part.{ext}")), name: "part".into(), saved_at: 1, features: 0 };
             fs::write(d.join(format!("{id}.json")), serde_json::to_vec(&entry).unwrap()).unwrap();
             assert_eq!(orphans(&d).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [id], ".{ext}");
@@ -543,6 +877,59 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_autosave_is_recoverable_while_a_copy_of_its_lock_is_open() {
+        let d = dir("copied-lock");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        for close in [true, false] {
+            let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+            assert!(a.save(&s).unwrap());
+            let id = a.id.clone();
+            let copy = a.lock.as_ref().unwrap().try_clone().unwrap();
+            assert!(orphans(&d).is_empty(), "a live autosave stays hidden");
+            if close {
+                a.close(&s);
+            } else {
+                drop(a);
+            }
+            let probe = File::open(file(&d, &id, "lock")).unwrap();
+            let probe_copy = probe.try_clone().unwrap();
+            assert!(lock_is_available(probe), "the autosaver released its lock");
+            let found = orphans(&d);
+            assert_eq!(found.iter().map(|entry| &entry.id).collect::<Vec<_>>(), [&id]);
+            drop(probe_copy);
+            drop(copy);
+            remove(&d, &id).unwrap();
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn caught_up_reuses_the_document_comparison_between_edits() {
+        let d = dir("comparison");
+        let mut s = Session::default();
+        let mut a = Autosaver::new(&d, Duration::MAX).unwrap();
+        s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        assert!(a.save(&s).unwrap());
+        let saved = s.doc.clone();
+        s.execute("parameters.change", &json!({"name": "length", "expression": "20 mm"})).unwrap();
+
+        DEEP_DOCUMENT_COMPARISONS.set(0);
+        for _ in 0..10 {
+            assert!(!a.caught_up(&s), "the edit still needs to be autosaved");
+        }
+        let comparisons = DEEP_DOCUMENT_COMPARISONS.get();
+
+        // A replacement with the same content as the autosave must refresh the answer,
+        // even with the same session revision and a different Arc from the saved snapshot.
+        s.doc = Arc::new((*saved).clone());
+        assert!(a.caught_up(&s), "the autosave already holds the replacement document");
+        a.discard();
+        fs::remove_dir_all(d).unwrap();
+        assert!(comparisons <= 1, "10 checks of an unchanged edit compared the documents {comparisons} times");
+    }
+
+    #[test]
     fn autosave_only_unsaved_changes_and_recover_after_a_crash() {
         let d = dir("crash");
         let mut s = Session::default();
@@ -563,6 +950,151 @@ mod tests {
         assert_eq!(entry.features, 1);
         remove(&d, &entry.id).unwrap();
         assert!(orphans(&d).is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn form_draft_edits_are_autosaved_even_when_the_document_revision_stays_the_same() {
+        let d = dir("form-draft");
+        let mut s = Session::default();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let id = a.id.clone();
+        let initial = s.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        assert!(a.save(&s).unwrap());
+        let revision = s.revision;
+        let moved = s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[-5,-5,-6]]})).unwrap();
+        assert_eq!(s.revision, revision, "editing Form points leaves the document revision alone");
+        assert!(a.save(&s).unwrap(), "the new cage must be written");
+        assert!(!a.save(&s).unwrap());
+        s.linked_bodies = false;
+        assert!(a.save(&s).unwrap(), "the recovered design must remember how it saves linked bodies");
+
+        s.execute("form.prototype.tool.begin", &json!({})).unwrap();
+        let preview = s.execute("form.prototype.tool.preview", &json!({"topology":{"tool":"delete_faces","faces":[0]}})).unwrap();
+        assert_ne!(preview["faces"], moved["faces"]);
+        assert!(!a.save(&s).unwrap(), "an unaccepted tool does not replace the autosaved source");
+        drop(a);
+
+        let mut recovered = Session::default();
+        recovered.execute("doc.recover", &json!({"dir":d,"id":id})).unwrap();
+        let draft = recovered.execute("form.prototype.inspect", &json!({})).unwrap();
+        assert!(!recovered.linked_bodies);
+        assert!(recovered.is_dirty());
+        assert_eq!(recovered.doc.features.len(), 0);
+        assert_eq!(draft["points"], moved["points"]);
+        assert_eq!(draft["faces"], moved["faces"]);
+        assert_eq!(draft["tool_preview"], false);
+        assert_eq!(recovered.execute("form.prototype.undo", &json!({})).unwrap()["points"], initial["points"]);
+        assert_eq!(recovered.execute("form.prototype.redo", &json!({})).unwrap()["points"], moved["points"]);
+        recovered.execute("form.prototype.close", &json!({})).unwrap();
+        assert!(!recovered.is_dirty(), "cancelling a new draft restores its clean base");
+        remove(&d, &id).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn staged_form_recovery_attaches_atomically_without_replacing_the_evaluated_model() {
+        let mut source = Session::default();
+        source.execute("solid.box", &json!({"length":4,"width":5,"height":6})).unwrap();
+        source.mark_saved();
+        source.execute("form.prototype.create", &json!({"size":8,"levels":0})).unwrap();
+        let source_inspect = source.execute("form.prototype.inspect", &json!({})).unwrap();
+        let (document, draft) = solidcraft_io::read_recovery_container(&capture_bytes(&source).unwrap()).unwrap();
+        let draft = draft.unwrap();
+        let mut staged = Session::opened(document.clone(), None);
+        let state = staged.model.state();
+        let document_id = staged.document_id.clone();
+        let mut wrong = document.clone();
+        wrong.name = "Different base".into();
+        assert!(attach_draft(&mut staged, &wrong, &draft).is_err());
+        assert!(attach_draft(&mut staged, &document, b"invalid draft").is_err());
+        assert!(staged.forms_prototype.is_none());
+        assert!(Arc::ptr_eq(&state, &staged.model.state()));
+        assert!(!staged.is_dirty());
+        attach_draft(&mut staged, &document, &draft).unwrap();
+        assert!(Arc::ptr_eq(&state, &staged.model.state()), "draft attachment must not re-evaluate the base timeline");
+        assert_eq!(staged.document_id, document_id);
+        assert_eq!(staged.execute("form.prototype.inspect", &json!({})).unwrap()["points"], source_inspect["points"]);
+        assert!(attach_draft(&mut staged, &document, &draft).is_err(), "an active editor cannot be replaced by a late attachment");
+        staged.execute("form.prototype.close", &json!({})).unwrap();
+        assert!(!staged.is_dirty(), "Cancel preserves the saved base state");
+    }
+
+    #[test]
+    fn recovered_form_keeps_dirty_baseline_when_a_placement_was_uncaptured() {
+        let mut session = Session::default();
+        let component = session.execute("component.create", &json!({"name":"Move this component","grounded":false})).unwrap();
+        session.mark_saved();
+        let occurrence = component["occurrence"].as_u64().unwrap();
+        session.execute("occurrence.move", &json!({"occurrence":occurrence,"translate":[4,0,0],"capture":false})).unwrap();
+        assert!(session.moved_uncaptured() && !session.document_differs());
+        session.execute("form.prototype.create", &json!({})).unwrap();
+        assert!(form_revision(&session).unwrap().1);
+        let mut recovered = restore_bytes(&capture_bytes(&session).unwrap(), None).unwrap();
+        recovered.execute("form.prototype.close", &json!({})).unwrap();
+        assert!(recovered.is_dirty());
+    }
+
+    #[test]
+    fn recovery_package_restores_an_edited_form_without_replacing_its_saved_feature() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        s.mark_saved();
+        let original = s.doc.clone();
+        s.execute("form.edit", &json!({"feature":id})).unwrap();
+        let refined = s.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        let prepared = s.scratch().compute_commands(&[("form.prototype.commit".into(), json!({"tolerance":0.05}))], None).unwrap();
+        let before_options = form_revision(&s);
+        let options = s.execute("form.prototype.finish_options", &json!({"tolerance":"0.04 mm","operation":"subtract"})).unwrap();
+        assert_ne!(form_revision(&s), before_options, "changing only Finish options updates autosave");
+        assert_eq!(options, json!({"tolerance":"0.04 mm","operation":"cut"}));
+        assert!(s.accept_commands(prepared).is_err(), "a prepared Finish cannot override newer output choices");
+        assert!(s.execute("form.prototype.finish_options", &json!({"tolerance":"2 mm","operation":"new"})).is_err());
+        assert_eq!(s.execute("form.prototype.inspect", &json!({})).unwrap()["finish_options"], options);
+        let bytes = capture_bytes(&s).unwrap();
+        assert_eq!(solidcraft_io::read_design(&bytes).unwrap(), *original, "normal Open sees the base document");
+        let mut recovered = restore_bytes(&bytes, Some("Example.sc")).unwrap();
+        assert_eq!(recovered.path.as_deref(), Some("Example.sc"));
+        assert_eq!(*recovered.doc, *original);
+        let draft = recovered.execute("form.prototype.inspect", &json!({})).unwrap();
+        assert_eq!(draft["editing_feature"], id);
+        assert_eq!(draft["hierarchy"], refined["hierarchy"]);
+        assert_eq!(draft["points"], refined["points"]);
+        assert_eq!(draft["finish_options"], options);
+        assert_eq!(recovered.execute("form.prototype.undo", &json!({})).unwrap()["finish_options"], options);
+        recovered.execute("form.prototype.redo", &json!({})).unwrap();
+
+        let mut cancel = restore_bytes(&bytes, Some("Example.sc")).unwrap();
+        cancel.execute("form.prototype.close", &json!({})).unwrap();
+        assert_eq!(*cancel.doc, *original);
+        assert!(!cancel.is_dirty());
+        let reply = recovered.execute("form.prototype.commit", &json!({"operation":"new"})).unwrap();
+        assert_eq!(reply["feature"], id, "finishing edits the same feature");
+        assert_eq!(recovered.doc.features.len(), 1);
+        assert_ne!(*recovered.doc, *original);
+        let feature = recovered.doc.feature(id).unwrap();
+        let crate::doc::FeatureKind::Form { tolerance, operation, .. } = &feature.kind else { panic!("not a Form") };
+        assert_eq!(*operation, crate::doc::Operation::NewBody);
+        assert_eq!(recovered.doc.eval(tolerance.as_str(), crate::doc::expr::Kind::Length).unwrap(), 0.04);
+    }
+
+    #[test]
+    fn corrupt_form_recovery_keeps_both_the_open_design_and_the_entry() {
+        let d = dir("bad-form-draft");
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"size":8})).unwrap();
+        let expected = s.execute("form.prototype.inspect", &json!({})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        assert!(a.save(&s).unwrap());
+        let id = a.id.clone();
+        drop(a);
+        let bad = solidcraft_io::write_recovery_container(&s.doc, Some(br#"{"version":999}"#)).unwrap();
+        fs::write(design_file(&d, &id), bad).unwrap();
+        assert!(s.execute("doc.recover", &json!({"dir":d,"id":id,"discard":true})).is_err());
+        assert_eq!(s.execute("form.prototype.inspect", &json!({})).unwrap(), expected);
+        assert_eq!(orphans(&d).len(), 1);
+        remove(&d, &id).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -686,13 +1218,36 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(a.has_entry);
-        assert!(a.last.as_ref().is_some_and(|(doc, _)| Arc::ptr_eq(doc, &written)), "the first write was the design as it started");
-        assert!(a.writing.as_ref().is_some_and(|w| Arc::ptr_eq(&w.doc, &s.doc)), "the next one writes the changed design");
+        assert!(a.last.as_ref().is_some_and(|source| Arc::ptr_eq(&source.doc, &written)), "the first write was the design as it started");
+        assert!(a.writing.as_ref().is_some_and(|w| Arc::ptr_eq(&w.source.doc, &s.doc)), "the next one writes the changed design");
         drop(a);
         let found = orphans(&d);
         assert_eq!(found.len(), 1);
         assert_eq!(load(&d, &found[0].id).unwrap().0, *s.doc, "dropping the autosaver lets its write end");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_due_autosave_waiting_behind_a_write_remains_due() {
+        let d = dir("queued-worker");
+        let mut s = Session::default();
+        let mut a = Autosaver::new(&d, Duration::MAX).unwrap();
+        s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+
+        // Hold the first write's completion until the next requested autosave has seen
+        // the worker busy, regardless of how quickly the host can write a file.
+        let first = a.begin(&s).unwrap();
+        let (complete, done) = std::sync::mpsc::channel();
+        a.writing = Some(Writing { source: first.source.clone(), done });
+        s.execute("parameters.change", &json!({"name": "length", "expression": "20 mm"})).unwrap();
+        assert!(!a.tick(&s, true).unwrap(), "the first autosave is still writing");
+        complete.send(first.write()).unwrap();
+
+        assert!(a.tick(&s, false).unwrap(), "the pending autosave starts as soon as the first write finishes");
+        let id = a.id.clone();
+        drop(a);
+        assert_eq!(load(&d, &id).unwrap().0, *s.doc);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -717,7 +1272,7 @@ mod tests {
         let d = dir("discard");
         fs::create_dir_all(&d).unwrap();
         let part = d.join("part.solidcraft");
-        fs::write(&part, solidcraft_io::write_design(&Document::default())).unwrap();
+        fs::write(&part, solidcraft_io::write_design(&Document::default()).unwrap()).unwrap();
         let mut s = Session::default();
         let discard = |s: &mut Session, id: &str| s.execute("doc.recovery_discard", &json!({"dir": d.to_string_lossy(), "id": id}));
         let e = discard(&mut s, "part").unwrap_err();
@@ -751,7 +1306,7 @@ mod tests {
         assert_eq!(r["features"], 1, "{r}");
         assert!(orphans(&d).is_empty() && !file(&d, &id, "json").exists() && !file(&d, &id, solidcraft_io::DESIGN_EXT).exists());
         let part = d.join("part.solidcraft");
-        fs::write(&part, solidcraft_io::write_design(&Document::default())).unwrap();
+        fs::write(&part, solidcraft_io::write_design(&Document::default()).unwrap()).unwrap();
         assert!(t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": "part", "discard": true})).is_err());
         assert!(part.exists());
         let _ = fs::remove_dir_all(&d);
@@ -791,7 +1346,7 @@ mod tests {
         boundary.name = "x".repeat((1 << 20) - base_len);
         let oversized = Entry { id: "oversized".into(), name: "x".repeat(1 << 20), ..good.clone() };
         for entry in [&good, &boundary, &oversized] {
-            fs::write(file(&d, &entry.id, solidcraft_io::DESIGN_EXT), solidcraft_io::write_design(&Document::default())).unwrap();
+            fs::write(file(&d, &entry.id, solidcraft_io::DESIGN_EXT), solidcraft_io::write_design(&Document::default()).unwrap()).unwrap();
             fs::write(file(&d, &entry.id, "json"), serde_json::to_vec(entry).unwrap()).unwrap();
         }
         assert_eq!(fs::metadata(file(&d, "boundary", "json")).unwrap().len(), 1 << 20);
@@ -815,7 +1370,7 @@ mod tests {
         let wrong = Entry { id: "other".into(), path: Some("/unrelated-design.solidcraft".into()), name: "wrong".into(), saved_at: 1, features: 0 };
         fs::write(file(&d, "actual", "json"), serde_json::to_vec(&wrong).unwrap()).unwrap();
         for id in ["actual", "other"] {
-            fs::write(file(&d, id, solidcraft_io::DESIGN_EXT), solidcraft_io::write_design(&Document::default())).unwrap();
+            fs::write(file(&d, id, solidcraft_io::DESIGN_EXT), solidcraft_io::write_design(&Document::default()).unwrap()).unwrap();
         }
         assert!(orphans(&d).is_empty(), "metadata under another ID must not be offered");
         assert!(load(&d, "actual").is_err(), "a mismatched path must not become the next save target");

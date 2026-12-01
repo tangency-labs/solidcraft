@@ -1,5 +1,6 @@
 //! Canvases: reference images placed on a plane (Insert Canvas), kept in the design.
-//! The image bytes travel inside the design file (base64), so it reopens without the original.
+//! The image file travels inside the design, as a part of the container of its own, so it
+//! reopens without the original. The design holds its bytes, never text.
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Plane, Vec2, Vec3};
@@ -16,10 +17,13 @@ pub struct Canvas {
     pub name: String,
     /// `png` or `jpeg`.
     pub format: String,
-    /// The image file, base64. Shared rather than owned: every edit clones the document (the undo
+    /// The image file's bytes. Shared rather than owned: every edit clones the document (the undo
     /// history keeps the old one), and an image of up to 16 MiB copied into each of the 200 undo
-    /// states would hold gigabytes. Serialized as the same JSON string as before.
-    pub data: std::sync::Arc<str>,
+    /// states would hold gigabytes. A container writes them to a part of their own; a plain JSON
+    /// design can't hold them ([`crate::Document::binary_data`]), and an older one's base64 is
+    /// decoded as it opens.
+    #[serde(default, skip_serializing, deserialize_with = "crate::blob::lenient")]
+    pub data: crate::blob::Blob,
     /// Pixel size of the image.
     pub pixels: [u32; 2],
     pub plane: PlaneRef,
@@ -104,11 +108,12 @@ impl Canvas {
         let aspect = if pw == 0 { 1.0 } else { f64::from(ph) / f64::from(pw) };
         // The kernel's frame: both edges long enough and not along one line.
         let xy = |p: Vec2| [p.x, p.y];
-        let [bl, br, tr, tl] = solidcore_ops::affine::picture_frame(xy(bl), xy(br), tl.map(xy), aspect)?.map(|[x, y]| Vec2::new(x, y));
+        let [bl, br, tr, tl] = solidcraft_kernel::affine::rect_of_aspect(xy(bl), xy(br), tl.map(xy), aspect)?.map(|[x, y]| Vec2::new(x, y));
         Some(if self.flip { [br, bl, tl, tr] } else { [bl, br, tr, tl] })
     }
-    pub fn bytes(&self) -> Option<Vec<u8>> {
-        base64_decode(&self.data)
+    /// The image file.
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
     }
 }
 
@@ -146,6 +151,35 @@ impl crate::Document {
             return Ok(p);
         }
         Ok(Plane::new(crate::apply_point(&m, p.origin), crate::apply_vector(&m, p.x), crate::apply_vector(&m, p.y)).unwrap_or(p))
+    }
+
+    /// Point the canvases on the faces of body `old` (as it is in `state`) at its new name. A piece
+    /// split off the body may have taken the face with it ([`Document::anchored_body`]). A piece a
+    /// join split off is named after the body, so its canvas is renamed too; a piece another
+    /// feature made (a cut's) keeps its name, and its canvas stays as it was.
+    pub fn rename_canvas_body(&mut self, old: &str, new: &str, state: &crate::ModelState) {
+        let Some(own) = state.body(old) else { return };
+        let renamed: Vec<Option<PlaneRef>> = self
+            .canvases
+            .iter()
+            .map(|c| {
+                let plane = crate::clipboard::renamed_face_plane(&c.plane, old, new)?;
+                let anchor = crate::face_anchor::plane_face_anchor(&c.plane)?;
+                self.anchored_body(state, &anchor.target).is_some_and(|body| body.feature == own.feature).then_some(plane)
+            })
+            .collect();
+        for (c, plane) in self.canvases.iter_mut().zip(renamed) {
+            if let Some(plane) = plane {
+                c.plane = plane;
+            }
+        }
+    }
+
+    /// Whether `c` follows a sketch the timeline is rolled back past (#24326): the canvas takes
+    /// its place in history from that sketch, so it is not shown until the sketch is.
+    pub fn canvas_rolled_back(&self, c: &Canvas) -> bool {
+        let (Some(anchor), Some(marker)) = (&c.anchor, self.marker) else { return false };
+        self.feature_index(anchor.sketch).is_some_and(|i| i >= marker)
     }
 
     /// A canvas's corners in the world: the bottom-left, bottom-right, top-right and top-left of
@@ -298,7 +332,7 @@ mod tests {
             id: 1,
             name: "Decal1".into(),
             format: "png".into(),
-            data: base64_encode(b"bytes").into(),
+            data: b"bytes".into(),
             pixels,
             plane: PlaneRef::Origin { name: "XY".into() },
             center: Vec2::new(0.0, 0.0),

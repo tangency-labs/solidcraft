@@ -9,7 +9,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use solidcore_record::{Vec2, Vec3};
-use solidcraft_doc::{Expr, Operation, ThinSide, Touching};
+use solidcraft_doc::{Expr, OffsetEdges, Operation, ThinSide, Touching};
 
 use super::check::{keyed, whole};
 use crate::params;
@@ -173,6 +173,61 @@ impl JsonSchema for Point3 {
     }
 }
 
+/// A direction: `[x, y, z]` or `{x, y, z}` of finite numbers (read by `params::direction3`).
+/// Only which way it points counts, so it has no unit. Whether it may be zero is the handler's
+/// check.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Direction3(pub Vec3);
+
+impl<'de> Deserialize<'de> for Direction3 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        params::direction3(&Value::deserialize(d)?).map(Direction3).ok_or_else(|| D::Error::custom("must be a direction [x, y, z] of numbers"))
+    }
+}
+
+impl JsonSchema for Direction3 {
+    fn schema_name() -> Cow<'static, str> {
+        "Direction3".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let c = coordinate();
+        json_schema!({
+            "description": "A direction: [x, y, z] or {\"x\", \"y\", \"z\"}. Only which way it points counts, so it has no unit.",
+            "anyOf": [
+                {"type": "array", "items": c, "minItems": 3, "maxItems": 3},
+                {"type": "object", "properties": {"x": c, "y": c, "z": c}, "required": ["x", "y", "z"]}
+            ]
+        })
+    }
+}
+
+/// A move in mm: `[dx, dy, dz]` or `{x, y, z}` of finite numbers (read by `params::move3`), how
+/// far along each axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Move3(pub Vec3);
+
+impl<'de> Deserialize<'de> for Move3 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        params::move3(&Value::deserialize(d)?).map(Move3).ok_or_else(|| D::Error::custom("must be a move [x, y, z] of numbers"))
+    }
+}
+
+impl JsonSchema for Move3 {
+    fn schema_name() -> Cow<'static, str> {
+        "Move3".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let c = coordinate();
+        json_schema!({
+            "description": "A move in mm, how far along X, Y and Z: [x, y, z] or {\"x\", \"y\", \"z\"}.",
+            "anyOf": [
+                {"type": "array", "items": c, "minItems": 3, "maxItems": 3},
+                {"type": "object", "properties": {"x": c, "y": c, "z": c}, "required": ["x", "y", "z"]}
+            ]
+        })
+    }
+}
+
 macro_rules! target_point {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
         $(#[$doc])*
@@ -200,14 +255,68 @@ macro_rules! target_point {
 }
 
 target_point!(
-    /// Extrude's `to`: a [`Point3`], with the handler's message.
+    /// Extrude's `to2` and Surface Extrude's `to`: a [`Point3`], with the handler's message.
     ToPoint,
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
-target_point!(
-    /// Extrude's `from`: a [`Point3`], with the handler's message.
-    FromPoint,
-    "must be a point [x, y, z] on the face or point to start from"
+
+/// Extrude's `to` and `from`: a [`Point3`], or a construction plane or point the extent follows
+/// (#8527), as `extent_param` reads them. Kept as given, for the handler.
+macro_rules! object_target {
+    ($(#[$doc:meta])* $name:ident, $message:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct $name(pub Value);
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                use crate::cmd::GeoForm;
+                use solidcraft_doc::construct::GeoRef;
+                let v = Value::deserialize(d)?;
+                let fits = params::vec3(&v).is_some()
+                    || (v.is_object() || v.is_string())
+                        && match crate::cmd::geo_form(&v) {
+                            Ok(GeoForm::Plane(plane)) => plane_problem(plane).is_none(),
+                            Ok(GeoForm::ConstructPoint(_)) => true,
+                            Ok(GeoForm::Saved(g)) => matches!(g, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Origin),
+                            _ => false,
+                        };
+                if fits { Ok($name(v)) } else { Err(D::Error::custom($message)) }
+            }
+        }
+
+        impl JsonSchema for $name {
+            fn schema_name() -> Cow<'static, str> {
+                stringify!($name).into()
+            }
+            fn inline_schema() -> bool {
+                true
+            }
+            fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+                let point = generator.subschema_for::<Point3>();
+                let plane = generator.subschema_for::<PlaneParam>();
+                json_schema!({
+                    "anyOf": [
+                        point,
+                        {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused."},
+                        {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves."},
+                        {"type": "string", "description": "A plane's name, as {plane: name}."}
+                    ]
+                })
+            }
+        }
+    };
+}
+
+object_target!(
+    /// Extrude's `to`: a point, a plane or a construction point, with the handler's message.
+    ToObject,
+    "must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+);
+object_target!(
+    /// Extrude's `from`: a point, a plane or a construction point, with the handler's message.
+    FromObject,
+    "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
 );
 
 target_point!(
@@ -220,6 +329,12 @@ target_point!(
     /// Emboss's `face`: a [`Point3`], with the handler's message.
     EmbossFacePoint,
     "must be a finite point [x,y,z]"
+);
+
+target_point!(
+    /// Thread's `from`: a [`Point3`], with the handler's message.
+    ThreadFromPoint,
+    "must be a point [x, y, z] near the end the thread starts at"
 );
 
 /// Extrude's `faces`: 1 to 1024 points on coplanar faces of one body, read as the handler reads
@@ -256,7 +371,7 @@ impl JsonSchema for FacesParam {
     }
 }
 
-/// A direction given as an axis, as `features::axis_dir_param` reads it: X, Y or Z (trimmed, any
+/// A direction given as an axis, as `features::axis_dir_form` reads it: X, Y or Z (trimmed, any
 /// case) or a non-zero `[x, y, z]` (or `{x, y, z}`), with its messages.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AxisDir(pub Vec3);
@@ -272,10 +387,74 @@ impl JsonSchema for AxisDir {
         "AxisDir".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         json_schema!({
             "description": "An axis: X, Y or Z (any case), or a direction [x, y, z] that isn't zero.",
-            "anyOf": [{"type": "string", "pattern": format!("^[{ws}]*[XYZxyz][{ws}]*$", ws = whitespace_class())}, point]
+            "anyOf": [{"type": "string", "pattern": format!("^[{ws}]*[XYZxyz][{ws}]*$", ws = whitespace_class())}, direction]
+        })
+    }
+}
+
+/// Coil's direction, read as [`AxisDirExpr`] (#21932), or a picked axis, in the same forms as
+/// Revolve's axis.
+/// References are resolved against the design by the command handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoilAxis(pub Value);
+
+impl<'de> Deserialize<'de> for CoilAxis {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if value.get("type").and_then(Value::as_str) == Some("placed_edge") {
+            return match geo_problem(&value) {
+                Some(why) => Err(D::Error::custom(why)),
+                None => Ok(Self(value)),
+            };
+        }
+        match crate::cmd::axis_expr_form(&value) {
+            Ok(_) => Ok(Self(value)),
+            Err(_)
+                if value.as_str().is_some_and(|name| !name.trim().is_empty())
+                    || value
+                        .as_object()
+                        .is_some_and(|object| ["origin", "dir", "curve", "edge", "face", "type"].iter().any(|key| object.contains_key(*key))) =>
+            {
+                RevolveAxis::deserialize(value).map(|axis| Self(axis.0)).map_err(D::Error::custom)
+            }
+            Err(why) => Err(D::Error::custom(whole(why))),
+        }
+    }
+}
+
+impl JsonSchema for CoilAxis {
+    fn schema_name() -> Cow<'static, str> {
+        "CoilAxis".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let direction = generator.subschema_for::<AxisDirExpr>();
+        let reference = generator.subschema_for::<RevolveAxis>();
+        let point = generator.subschema_for::<Point3>();
+        json_schema!({
+            "description": "X, Y or Z (any case), a non-zero direction [x, y, z] of numbers or unitless expressions, a named or picked axis in the same forms as Revolve, a flat end face (`{face: [x, y, z]}`: the coil starts at its centre and grows along its outward normal), or an edge on a specific occurrence. Use the tagged sketch_axis form for the profile sketch's x or y axis. A placed edge names the definition body and persistent edge and records the pick point in the body's frame.",
+            "anyOf": [{
+                "type": "object",
+                "properties": {
+                    "type": {"enum": ["placed_edge"]},
+                    "body": {"type": "string"},
+                    "path": {"type": "array", "maxItems": solidcraft_doc::MAX_PLACEMENT_DEPTH + 1, "items": {"type": "integer", "minimum": 1}},
+                    "author_path": {"type": "array", "maxItems": solidcraft_doc::MAX_PLACEMENT_DEPTH + 1, "items": {"type": "integer", "minimum": 1}},
+                    "at": point,
+                    "name": {"type": "string"}
+                },
+                "required": ["type", "body", "path", "at", "name"]
+            }, {
+                "not": {"type": "object", "required": ["type"], "properties": {"type": {"enum": ["placed_edge"]}}},
+                "anyOf": [direction, {
+                    "allOf": [reference, {"anyOf": [
+                        {"type": "string", "minLength": 1, "pattern": not_blank_pattern()},
+                        {"type": "object"}
+                    ]}]
+                }]
+            }]
         })
     }
 }
@@ -298,7 +477,7 @@ impl JsonSchema for CameraParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A camera orbiting a target point, as the view commands give it back. Angles are in radians, measured in the frame of the up axis.",
+            "description": "A camera orbiting a target point, as the view commands give it back. Angles are in radians, about the design frame in `frame` when there is one, else about the up axis.",
             "type": "object",
             "properties": {
                 "target": {"description": "The point the camera looks at, in mm: [x, y, z].", "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
@@ -307,7 +486,8 @@ impl JsonSchema for CameraParam {
                 "roll": {"description": "Turn about the viewing direction; 0 keeps the up axis upright. Default: 0.", "type": "number", "default": 0.0},
                 "distance": {"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0},
                 "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI, "default": 0.0},
-                "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"}
+                "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"},
+                "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two world axes at right angles. Omitted or null: the up axis. A frame that is not two principal axes at right angles reads as none.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance"]
         })
@@ -335,6 +515,92 @@ impl JsonSchema for Point2 {
             "anyOf": [
                 {"type": "array", "items": c, "minItems": 2, "maxItems": 2},
                 {"type": "object", "properties": {"x": c, "y": c}, "required": ["x", "y"]}
+            ]
+        })
+    }
+}
+
+/// A direction in a sketch: `[x, y]` or `{x, y}` of finite numbers (read by
+/// `params::direction2`). Only which way it points counts, so it has no unit. Whether it may be
+/// zero is the handler's check.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Direction2(pub Vec2);
+
+impl<'de> Deserialize<'de> for Direction2 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        params::direction2(&Value::deserialize(d)?).map(Direction2).ok_or_else(|| D::Error::custom("must be a direction [x, y] of numbers"))
+    }
+}
+
+impl JsonSchema for Direction2 {
+    fn schema_name() -> Cow<'static, str> {
+        "Direction2".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let c = coordinate();
+        json_schema!({
+            "description": "A direction in the sketch: [x, y] or {\"x\", \"y\"}. Only which way it points counts, so it has no unit.",
+            "anyOf": [
+                {"type": "array", "items": c, "minItems": 2, "maxItems": 2},
+                {"type": "object", "properties": {"x": c, "y": c}, "required": ["x", "y"]}
+            ]
+        })
+    }
+}
+
+/// A move in a sketch, in mm: `[dx, dy]` or `{x, y}` of finite numbers (read by
+/// `params::move2`), how far along each sketch axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Move2(pub Vec2);
+
+impl<'de> Deserialize<'de> for Move2 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        params::move2(&Value::deserialize(d)?).map(Move2).ok_or_else(|| D::Error::custom("must be a move [x, y] of numbers"))
+    }
+}
+
+impl JsonSchema for Move2 {
+    fn schema_name() -> Cow<'static, str> {
+        "Move2".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let c = coordinate();
+        json_schema!({
+            "description": "A move in the sketch, in mm, how far along its X and Y: [x, y] or {\"x\", \"y\"}.",
+            "anyOf": [
+                {"type": "array", "items": c, "minItems": 2, "maxItems": 2},
+                {"type": "object", "properties": {"x": c, "y": c}, "required": ["x", "y"]}
+            ]
+        })
+    }
+}
+
+/// A cylinder's, a cone's or a coil's axis (#18822, #21932), as `features::axis_expr_form` reads it: X, Y or Z (any case), a
+/// non-zero `[x, y, z]` of numbers, or `[x, y, z]` (or `{x, y, z}`) whose components are
+/// numbers or unitless expressions. Whether the expressions evaluate, and to a direction that
+/// isn't zero, is checked by the handler, which has the design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxisDirExpr(pub [Expr; 3]);
+
+impl<'de> Deserialize<'de> for AxisDirExpr {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::cmd::axis_expr_form(&Value::deserialize(d)?).map(AxisDirExpr).map_err(|why| D::Error::custom(whole(why)))
+    }
+}
+
+impl JsonSchema for AxisDirExpr {
+    fn schema_name() -> Cow<'static, str> {
+        "AxisDirExpr".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        // A number of any size gives a direction; an expression is a `NumberExpr`.
+        let c = json_schema!({"anyOf": [{"type": "number"}, generator.subschema_for::<NumberExpr>()]});
+        json_schema!({
+            "description": "An axis: X, Y or Z (any case), or a direction [x, y, z] that isn't zero, each a number or an expression with no unit such as \"-sin(t)\" (a parameter added as a plain number is a length: \"n / 1 mm\").",
+            "anyOf": [
+                {"type": "string", "pattern": format!("^[{ws}]*[XYZxyz][{ws}]*$", ws = whitespace_class())},
+                {"type": "array", "items": c, "minItems": 3, "maxItems": 3},
+                {"type": "object", "properties": {"x": c, "y": c, "z": c}, "required": ["x", "y", "z"]}
             ]
         })
     }
@@ -373,6 +639,44 @@ impl JsonSchema for PointExpr3 {
             "anyOf": [
                 {"type": "array", "items": c, "minItems": 3, "maxItems": 3},
                 {"type": "object", "properties": {"x": c, "y": c, "z": c}, "required": ["x", "y", "z"]}
+            ]
+        })
+    }
+}
+
+/// A point of a sketch's own plane: `[x, y]` or `{"x", "y"}`, each a number or a length
+/// expression, as `cell_grid::cell_origin` reads it. Whether the expressions evaluate is checked
+/// by the handler, which has the design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointExpr2(pub [Expr; 2]);
+
+impl<'de> Deserialize<'de> for PointExpr2 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let coords: Option<Vec<&Value>> = match &v {
+            Value::Array(a) if a.len() == 2 => Some(a.iter().collect()),
+            Value::Object(o) => ["x", "y"].iter().map(|k| o.get(*k)).collect(),
+            _ => None,
+        };
+        coords
+            .and_then(|c| c.into_iter().map(|c| params::expr(&wrap(c.clone()), "v")).collect::<Option<Vec<Expr>>>())
+            .and_then(|c| <[Expr; 2]>::try_from(c).ok())
+            .map(PointExpr2)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers or length expressions"))
+    }
+}
+
+impl JsonSchema for PointExpr2 {
+    fn schema_name() -> Cow<'static, str> {
+        "PointExpr2".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let c = generator.subschema_for::<LengthExpr>();
+        json_schema!({
+            "description": "A point of a sketch: [x, y] or {\"x\", \"y\"}, each a number in mm or a length expression.",
+            "anyOf": [
+                {"type": "array", "items": c, "minItems": 2, "maxItems": 2},
+                {"type": "object", "properties": {"x": c, "y": c}, "required": ["x", "y"]}
             ]
         })
     }
@@ -566,9 +870,9 @@ keyword_param!(
     /// `solid.coil`'s `section`.
     CoilSectionParam,
     "section",
-    &["circular", "circle", "square"],
-    "circular or square",
-    "The shape swept along the helix: circular (the default; circle is an alias) or square. Any case."
+    &["circular", "circle", "square", "triangle", "triangular"],
+    "circular, square or triangle",
+    "The shape swept along the helix: circular (the default; circle is an alias), square, or triangle (triangular is an alias): an equilateral triangle pointing at the axis, for a thread-like groove or thread. Any case."
 );
 keyword_param!(
     /// `solid.coil`'s `section_position`.
@@ -579,12 +883,36 @@ keyword_param!(
     "Where the section sits against the coil's diameter: center (the default; on and on_center are aliases) on it, inside it or outside it. Any case."
 );
 keyword_param!(
+    /// `solid.coil`'s `end_cut`.
+    CoilEndCutParam,
+    "end cut",
+    &["axial", "square"],
+    "axial or square",
+    "Where the wire ends: axial (the default), in a plane through the coil's axis, or square, across the wire. Any case."
+);
+keyword_param!(
+    /// `solid.coil`'s `height_measure`.
+    CoilHeightMeasureParam,
+    "height measure",
+    &["center_line", "centre_line", "overall"],
+    "center_line or overall",
+    "What `height` measures: center_line (the default; centre_line is an alias), the helix's own height from the section's centre at one end to the other, or overall, end to end, from where the wire starts along the axis to where it stops. Any case."
+);
+keyword_param!(
     /// `solid.emboss`'s `mode`.
     EmbossModeParam,
     "mode",
     &["emboss", "deboss"],
     "emboss or deboss",
     "Whether the profiles are raised from the face (emboss, the default) or sunk into it (deboss). Any case."
+);
+keyword_param!(
+    /// `solid.dome`'s `shape`.
+    DomeShapeParam,
+    "shape",
+    &["elliptical", "spherical"],
+    "elliptical or spherical",
+    "The dome's meridian: elliptical (a quarter ellipse, the default; on a circle, a half ellipsoid of revolution) or spherical (the sphere through the rim and the apex, on a circle). Any case."
 );
 keyword_param!(
     /// `surface.ruled`'s `mode`.
@@ -614,9 +942,9 @@ keyword_param!(
     /// `solid.fillet`'s `fit`.
     FilletFitParam,
     "fit",
-    &["exact", "reduce", "taper"],
-    "exact, reduce or taper",
-    "What a radius too large for the geometry around the edges does: exact (the default) refuses it naming the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces. reduce and taper take type: constant. Matching ignores case."
+    &["exact", "reduce", "taper", "keep_edge"],
+    "exact, reduce, taper or keep_edge",
+    "What a radius too large for the geometry around the edges does: exact (the default) refuses it naming the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces, keep_edge rounds a concave edge whose wall is lower than the radius with a round tangent to the floor only that ends on the wall's top edge (the top face and its edge stay as they are; the wall must be flat with a straight top edge parallel to the edge, its ends square to the edge or upright faces bounding the floor; other edges are rounded as usual). reduce, taper and keep_edge take type: constant. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `corner`.
@@ -630,9 +958,9 @@ keyword_param!(
     /// `solid.fillet`'s `turn`.
     FilletTurnParam,
     "turn",
-    &["mitre", "swept"],
-    "mitre or swept",
-    "How two rounds turn round a sharp, straight, convex side edge square to both on a plane (the rounds along a boss's base, at its upright edges): mitre (the default) runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus. swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal or the side edge is concave, curved or tangent. Matching ignores case."
+    &["auto", "mitre", "swept"],
+    "auto, mitre or swept",
+    "How two rounds turn where they meet at a sharp side edge on a face they share (the rounds along a boss's base, at its upright edges): auto (the default, mitre with edge_radii) sweeps each turn where the swept turn builds and mitres the rest, never refused where the mitre builds; mitre runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus. swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal, the side edge is curved or tangent, or the ball cannot pass it (a side edge of the rounds' own convexity: a pocket's or a box's corner edge). Matching ignores case."
 );
 keyword_param!(
     /// `plastic.lip`'s `type`.
@@ -649,6 +977,22 @@ keyword_param!(
     &["inside", "outside"],
     "inside or outside",
     "Which edge of the rim face the band runs along: inside (the default) or outside. Matching ignores case."
+);
+keyword_param!(
+    /// `solid.dogbone`'s `style`.
+    DogboneStyleParam,
+    "style",
+    &["normal", "minimal", "t_bone", "tbone"],
+    "normal, minimal or t_bone",
+    "Where each relief sits in its corner: normal (the default), on the corner's bisector, the circle through the sharp corner; minimal, on the bisector, stopping `gap` short of the sharp corner; or t_bone (alias tbone), centred on one wall's line, the longer or the shorter one (`side`), the circle through the corner: at a square corner it bites that wall only, at a sharper corner it also bites the other wall. Matching ignores case."
+);
+keyword_param!(
+    /// `solid.dogbone`'s `side`.
+    DogboneSideParam,
+    "side",
+    &["longer", "long", "shorter", "short"],
+    "longer or shorter",
+    "T-bone style only: which wall at each corner a relief bites, longer (the default; alias long) or shorter (alias short). Matching ignores case."
 );
 
 /// How a feature combines with existing bodies, as `features::operation` reads it.
@@ -698,6 +1042,63 @@ impl JsonSchema for TouchingParam {
         enum_schema(
             &["separate", "one_body"],
             "What a join makes of pieces that share no face: separate (the default) makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body.",
+        )
+    }
+}
+
+/// Combine's `offset_faces`: 1 to 1000 faces of the tools, each as [`FaceRef`] reads it (a point
+/// on the face or its name), as the handler's `face::face_ref` reads them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolFacesParam(pub Vec<FaceRef>);
+
+/// Combine's message for an `offset_faces` that isn't a list of 1 to 1000 faces.
+const TOOL_FACES_MESSAGE: &str = "`offset_faces` must list 1…1000 points on tool faces";
+
+impl<'de> Deserialize<'de> for ToolFacesParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let faces = v.as_array().filter(|a| !a.is_empty() && a.len() <= 1000).ok_or_else(|| D::Error::custom(whole(TOOL_FACES_MESSAGE)))?;
+        faces.iter().map(|f| FaceRef::deserialize(f).map_err(D::Error::custom)).collect::<Result<Vec<_>, _>>().map(ToolFacesParam)
+    }
+}
+
+impl JsonSchema for ToolFacesParam {
+    fn schema_name() -> Cow<'static, str> {
+        "ToolFaces".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let face = generator.subschema_for::<FaceRef>();
+        json_schema!({
+            "description": "The tool faces that move, one entry on each: a point on the face or its name.",
+            "type": "array", "items": face, "minItems": 1, "maxItems": 1000
+        })
+    }
+}
+
+/// What a grown tool's convex edges become, as `OffsetEdges::parse` reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffsetEdgesParam(pub OffsetEdges);
+
+/// Combine's message for an `offset_edges` it doesn't know.
+const OFFSET_EDGES_MESSAGE: &str = "`offset_edges` must be sharp or round";
+
+impl<'de> Deserialize<'de> for OffsetEdgesParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(s) => OffsetEdges::parse(&s).map(OffsetEdgesParam).ok_or_else(|| D::Error::custom(whole(OFFSET_EDGES_MESSAGE))),
+            _ => Err(D::Error::custom(whole(OFFSET_EDGES_MESSAGE))),
+        }
+    }
+}
+
+impl JsonSchema for OffsetEdgesParam {
+    fn schema_name() -> Cow<'static, str> {
+        "OffsetEdges".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        enum_schema(
+            &["sharp", "round"],
+            "What a grown tool's convex edges become: sharp (the default) extends the grown faces until they meet; round rounds each convex edge with the offset as its radius.",
         )
     }
 }
@@ -834,6 +1235,30 @@ impl JsonSchema for ConventionParam {
     }
 }
 
+/// How a taper closes a sharp corner, as `extent_param` reads it (serde, case-sensitive).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftCornerParam(pub solidcraft_kernel::DraftCorner);
+
+impl<'de> Deserialize<'de> for DraftCornerParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde_json::from_value(Value::deserialize(d)?)
+            .map(DraftCornerParam)
+            .map_err(|_| D::Error::custom("must be preserve_curvature, tangent or round"))
+    }
+}
+
+impl JsonSchema for DraftCornerParam {
+    fn schema_name() -> Cow<'static, str> {
+        "DraftCorner".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        enum_schema(
+            &["preserve_curvature", "tangent", "round"],
+            "How a taper closes the gap its offset opens at a sharp corner of the profile. preserve_curvature: each wall continues as itself (a line's plane, an arc's cone) until it meets its neighbour. tangent: each continues straight along its end tangent. round: an arc about the corner. Without it, a profile of lines and arcs preserves curvature and one with another curve at a corner takes tangent, and the feature's warning says so.",
+        )
+    }
+}
+
 /// A thin wall's side, as `ThinSide::parse` reads it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThinSideParam(pub ThinSide);
@@ -928,6 +1353,22 @@ impl JsonSchema for ProfilesParam {
                     "description": "Internal selections written by the app.",
                     "anyOf": [
                         {"type": "object", "properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]},
+                        {"type": "object", "properties": {"type": {"enum": ["text_regions"]}, "links": associations}, "required": ["type", "links"]},
+                        {"type": "object", "properties": {"type": {"enum": ["linked_faces"]}, "links": associations}, "required": ["type", "links"]},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "type": {"enum": ["sided_curves"]},
+                                "loops": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
+                                    "type": "array", "minItems": 1, "maxItems": 512, "items": {
+                                        "type": "object",
+                                        "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right"]}},
+                                        "required": ["curve", "side"], "additionalProperties": false
+                                    }
+                                }}
+                            },
+                            "required": ["type", "loops"]
+                        },
                         {
                             "type": "object", "properties": {"offset_boundaries": associations}, "required": ["offset_boundaries"],
                             "not": {"properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]}
@@ -1154,13 +1595,13 @@ impl JsonSchema for SweepOrientationParam {
         "SweepOrientation".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         json_schema!({
             "description": "How the profile turns as it follows the path: perpendicular (the default), square to the path and turning with it; parallel, as drawn, moving without turning (the path must keep crossing the profile's plane); or a direction, [x, y, z], {\"x\", \"y\", \"z\"} or {\"direction\": [x, y, z]}, not zero: square to the path, its turn about the path fixed so that the direction's projection onto the profile stays where it was at the start. Matching ignores case.",
             "anyOf": [
                 {"type": "string", "enum": ["perpendicular", "parallel"]},
-                point,
-                {"type": "object", "properties": {"direction": point}, "required": ["direction"]}
+                direction,
+                {"type": "object", "properties": {"direction": direction}, "required": ["direction"]}
             ]
         })
     }
@@ -1206,7 +1647,7 @@ impl JsonSchema for RailFitParam {
 /// rails to count; `None` leaves the count to the handler. `default_sketch`: a rail may
 /// leave its `sketch` out. A key a rail doesn't take, which the handler ignores, is refused too.
 pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sketch: bool) -> Option<String> {
-    let Value::Array(given) = v else { return Some(whole("`rails` must list one or two rails: [{sketch, curves: [ids]}]")) };
+    let Value::Array(given) = v else { return Some(whole("`rails` must list guide rails: [{sketch, curves: [ids]}]")) };
     if let Some(what) = count_for
         && !(1..=2).contains(&given.len())
     {
@@ -1218,13 +1659,10 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
             Some(sketch) if crate::cmd::sketch_key(Some(sketch)).is_none() => return Some(whole("`rails[].sketch` must be a sketch id or name")),
             _ => {}
         }
-        let curves = match params::string_list(params::UNKNOWN_COMMAND, rail, "curves") {
-            Ok(curves) => curves,
+        match crate::cmd::rail_curves_form(params::UNKNOWN_COMMAND, rail) {
+            Ok(_) => {}
             Err(crate::EngineError::BadParams { msg, .. }) => return Some(whole(msg)),
             Err(e) => return Some(whole(e)),
-        };
-        if curves.is_empty() || curves.len() > 1000 {
-            return Some(whole("each rail's `curves` must list 1…1000 curve ids in order"));
         }
         if let Some(key) = rail.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves"))) {
             let key = super::check::truncate(key, 64);
@@ -1232,6 +1670,19 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
         }
     }
     None
+}
+
+/// The schema of one rail's `curves`: curve ids of the rail's sketch, or `{sketch, curve}` for a
+/// piece of the rail drawn in another sketch (#15267); one id may be given as text.
+pub(super) fn rail_curves_schema() -> Value {
+    let piece = json!({"anyOf": [
+        {"type": "string"},
+        {"type": "object", "required": ["sketch", "curve"], "properties": {
+            "sketch": {"description": "The sketch the curve is in.", "type": ["number", "string"]},
+            "curve": {"type": "string"}
+        }}
+    ]});
+    json!({"anyOf": [{"type": "string"}, {"type": "array", "items": piece, "minItems": 1, "maxItems": 1000}]})
 }
 
 /// A sweep's guide `rails`, as `features::guide_rails` reads them before it looks the sketches up,
@@ -1257,8 +1708,9 @@ impl JsonSchema for SweepRails {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let sketch = generator.subschema_for::<SketchRef>();
+        let curves = rail_curves_schema();
         json_schema!({
-            "description": "One or two guide rails, each {\"sketch\"?: the sketch its curves are in (default: the path's sketch), \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}.",
+            "description": "One or two guide rails, each {\"sketch\"?: the sketch its curves are in (default: the path's sketch), \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end.",
             "type": "array",
             "minItems": 1,
             "maxItems": 2,
@@ -1266,7 +1718,7 @@ impl JsonSchema for SweepRails {
                 "type": "object",
                 "properties": {
                     "sketch": {"anyOf": [sketch, {"type": "null"}]},
-                    "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1000}]}
+                    "curves": curves
                 },
                 "required": ["curves"],
                 "additionalProperties": false
@@ -1275,10 +1727,10 @@ impl JsonSchema for SweepRails {
     }
 }
 
-/// What `features::plane_param` says about `v` as a plane before it looks anything up, as a
+/// What `features::plane_param_named` says about `v` as a plane before it looks anything up, as a
 /// complete message, or `None`. Names and ids are the handler's to look up.
-fn plane_problem(v: &Value) -> Option<String> {
-    let forms = || whole(format!("`plane` must be {}", crate::cmd::PLANE_FORMS));
+pub(crate) fn plane_problem_named(v: &Value, key: &str) -> Option<String> {
+    let forms = || whole(format!("`{key}` must be {}", crate::cmd::PLANE_FORMS));
     match v {
         Value::String(_) => None,
         Value::Number(n) => n.as_u64().map_or_else(|| Some(forms()), |_| None),
@@ -1288,10 +1740,14 @@ fn plane_problem(v: &Value) -> Option<String> {
             if o.get("origin").is_some_and(|origin| PointExpr3::deserialize(origin).is_err()) {
                 return Some(whole("`origin` must be a point [x, y, z] of numbers or length expressions"));
             }
-            crate::cmd::explicit_plane(v, Vec3::ZERO).map_or_else(|| Some(whole("plane needs x_dir and y_dir, or normal")), |_| None)
+            crate::cmd::explicit_plane(v, Vec3::ZERO).map_or_else(|| Some(whole(format!("`{key}` needs x_dir and y_dir, or normal"))), |_| None)
         }
         _ => Some(forms()),
     }
+}
+
+fn plane_problem(v: &Value) -> Option<String> {
+    plane_problem_named(v, "plane")
 }
 
 /// A plane, as `features::plane_param` reads it: an origin plane's name or alias, a construction
@@ -1315,7 +1771,7 @@ impl JsonSchema for PlaneParam {
         "Plane".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let origin = generator.subschema_for::<PointExpr3>();
         json_schema!({
             "description": "A plane: XY, XZ or YZ (or Top, Front or Right; any case), a construction plane's name or feature id, or an explicit plane {\"origin\"?, \"x_dir\", \"y_dir\"} or {\"origin\"?, \"normal\"}: directions [x, y, z] (two that aren't parallel, or a normal that isn't zero; the two directions win over normal when both are points) and an origin in mm, each coordinate a number or a length expression (default: the origin).",
@@ -1326,8 +1782,8 @@ impl JsonSchema for PlaneParam {
                     "type": "object",
                     "properties": {"origin": origin},
                     "anyOf": [
-                        {"properties": {"x_dir": point, "y_dir": point}, "required": ["x_dir", "y_dir"]},
-                        {"properties": {"normal": point}, "required": ["normal"]}
+                        {"properties": {"x_dir": direction, "y_dir": direction}, "required": ["x_dir", "y_dir"]},
+                        {"properties": {"normal": direction}, "required": ["normal"]}
                     ]
                 }
             ]
@@ -1496,7 +1952,7 @@ impl<'de> Deserialize<'de> for AxisLine {
                 Value::Object(o) if o.contains_key("origin") => {
                     if serde_json::from_value::<PointExpr3>(o.get("origin").cloned().unwrap_or(Value::Null)).is_err() {
                         Some(whole("`axis.origin` must be a point [x, y, z] of numbers or length expressions"))
-                    } else if v.get("dir").and_then(params::vec3).and_then(solidcraft_geom::Vec3Geom::normalized).is_none() {
+                    } else if v.get("dir").and_then(params::direction3).and_then(solidcraft_geom::Vec3Geom::normalized).is_none() {
                         Some(whole("axis needs a non-zero `dir`"))
                     } else {
                         None
@@ -1519,6 +1975,7 @@ impl JsonSchema for AxisLine {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let origin = generator.subschema_for::<PointExpr3>();
         let saved = json!({"required": ["type"], "properties": {"type": {"enum": ["edge", "face"]}}});
         json_schema!({
@@ -1527,7 +1984,7 @@ impl JsonSchema for AxisLine {
                 {"type": "string"},
                 {
                     "type": "object",
-                    "properties": {"origin": origin, "dir": point},
+                    "properties": {"origin": origin, "dir": direction},
                     "required": ["dir"],
                     "not": {"anyOf": [{"required": ["edge"]}, {"required": ["face"]}, saved]}
                 },
@@ -1567,6 +2024,10 @@ const REVOLVE_AXIS_MESSAGE: &str =
 /// What `features::axis_param` finds wrong with an object axis that isn't an edge or face of the
 /// model, before it looks anything up in the design.
 fn revolve_axis_object_problem(o: &Value) -> Option<String> {
+    if o.get("type").and_then(Value::as_str) == Some("sketch_axis") {
+        let ok = o.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "x" | "y"));
+        return (!ok).then(|| whole("sketch axis requires `axis` to be x or y"));
+    }
     if o.get("type").and_then(Value::as_str) == Some("world") {
         let ok = o.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"));
         return (!ok).then(|| whole("world axis requires `axis` to be X, Y or Z"));
@@ -1583,13 +2044,14 @@ fn revolve_axis_object_problem(o: &Value) -> Option<String> {
     }
     match o.get("dir") {
         None => Some(whole("axis needs `dir`")),
-        Some(dir) => params::vec3(dir).is_none().then(|| whole("axis `dir` must be a direction [x, y, z] of numbers")),
+        Some(dir) => params::direction3(dir).is_none().then(|| whole("axis `dir` must be a direction [x, y, z] of numbers")),
     }
 }
 
 /// Revolve's `axis`, as `features::axis_param` reads it before it looks anything up: a sketch
-/// line's id or name, `x` or `y`, X, Y or Z, a construction axis's name (any text), `{type: "world",
-/// axis}`, `{sketch?, curve}` (a line of another sketch, #6548), `{origin?, dir}`, or an edge or
+/// line's id or name, `x` or `y` (also as `{type: "sketch_axis", axis}`), X, Y or Z, a
+/// construction axis's name (any text), `{type: "world", axis}`, `{sketch?, curve}` (a line of
+/// another sketch, #6548), `{origin?, dir}`, or an edge or
 /// face of the model (as `construct::model_axis_param`
 /// reads it). Kept as given, for the handler. Whether a line or axis exists, and whether a picked
 /// edge or face gives an axis, is checked by the handler, which has the design.
@@ -1621,20 +2083,32 @@ impl JsonSchema for RevolveAxis {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let origin = generator.subschema_for::<PointExpr3>();
         let id_or_name = generator.subschema_for::<IdOrName>();
-        let model = json!({"anyOf": [{"required": ["edge"]}, {"required": ["face"]}, {"required": ["type"], "properties": {"type": {"enum": ["edge", "face"]}}}]});
+        // The parser resolves a model pick or tagged coordinate axis before reading a curve or direction.
+        let model_pick = json!({"anyOf": [{"required": ["edge"]}, {"required": ["face"]}]});
+        let model_or_coordinate_axis = json!({"anyOf": [
+            model_pick,
+            {"required": ["type"], "properties": {"type": {"enum": ["edge", "face", "sketch_axis", "world"]}}}
+        ]});
         json_schema!({
             "description": "The axis to turn about: a sketch line's id or name (a line of the profile's sketch wins over a construction axis of the same name); {\"sketch\"?: an id or name, \"curve\": an id} — a line of that sketch, which the revolve follows when that sketch is edited; x or y, the sketch's own axes; X, Y or Z, the world axes (any other case is a name); a construction axis's name, which the revolve follows when it is edited; {\"type\": \"world\", \"axis\": X, Y or Z}, as timeline.inspect gives one back; {\"origin\"?: [x, y, z] (numbers or length expressions; default: the world origin), \"dir\": [x, y, z]}, which the revolve follows when parameters change; or an edge or face of a body ({\"edge\": [x, y, z]} or {\"face\": [x, y, z]}, a point on a straight or circular edge, or on a cylinder, cone or torus face, or as saved: {\"type\": \"edge\" or \"face\", \"at\", \"name\"?}), about whose axis it turns, followed as the model changes.",
             "anyOf": [
                 {"type": "string"},
-                {"type": "object", "properties": {"type": {"enum": ["world"]}, "axis": {"enum": ["X", "Y", "Z"]}}, "required": ["type", "axis"]},
-                {"type": "object", "properties": {"sketch": id_or_name, "curve": {"type": "string"}}, "required": ["curve"]},
+                {"type": "object", "properties": {"type": {"enum": ["sketch_axis"]}, "axis": {"enum": ["x", "y"]}}, "required": ["type", "axis"], "not": model_pick},
+                {"type": "object", "properties": {"type": {"enum": ["world"]}, "axis": {"enum": ["X", "Y", "Z"]}}, "required": ["type", "axis"], "not": model_pick},
                 {
                     "type": "object",
-                    "properties": {"origin": origin, "dir": point},
+                    "properties": {"sketch": id_or_name, "curve": {"type": "string"}},
+                    "required": ["curve"],
+                    "not": model_or_coordinate_axis
+                },
+                {
+                    "type": "object",
+                    "properties": {"origin": origin, "dir": direction},
                     "required": ["dir"],
-                    "not": {"anyOf": [model, {"required": ["type"], "properties": {"type": {"enum": ["world"]}}}]}
+                    "not": model_or_coordinate_axis
                 },
                 picked_at("face", &point),
                 picked_at("edge", &point),

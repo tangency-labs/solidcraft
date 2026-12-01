@@ -74,9 +74,14 @@
 //!
 //! [`FilletCorner::setback`]: crate::blend::fillet_corner::p3::FilletCorner::setback
 
+use crate::math::det;
 use std::sync::Arc;
 
-use crate::blend::blend_corner::ball::{solver_of_edgeuse_or_mate, BallSolvers};
+use crate::blend::blend_corner::ball::{
+    bad_input, bad_setup, corner_input, defect, edge_use_without_edge, face_without_surface,
+    missing_defect, solver_input, solver_of_edgeuse_or_mate, unbuildable, unbuildable_missing,
+    BallSolvers,
+};
 use crate::blend::blend_corner::on_face::{self, Clearance};
 use crate::blend::blend_corner::piece::{
     restrict, section_trace, CornerPiece, Decision, OtherEdge,
@@ -86,8 +91,8 @@ use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent};
 use crate::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
 use crate::blend::blend_setback::{
     bisect_thousandths, certified_scale, containment_kept, distances, fill_hole_counted,
-    fill_hole_probe, spring_curve, Edge, Face, FaceKind, FacePlane, Fill, FillStats, Probe, Round,
-    SpringCurve,
+    fill_hole_probe, model_end_reversal, model_rounds, spring_curve, unequal_radii, Edge, Face,
+    FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
 };
 use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, test_g1_continuity};
 use crate::blend::fillet_corner::p3::{CornerPatchEnv, FilletCorner, FilletCornerKind};
@@ -103,7 +108,11 @@ use crate::blend::fillet_solver::p1::{FilletSolverType, FilletSurfaceGeneratorTy
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::blend::{
+    BlendFailure, CornerInput, CornerStep, EaseStop, FilletSetUp, SolverFailure,
+};
+use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
+
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
@@ -131,6 +140,43 @@ const OP_TOPOLOGY: &str = "blend::blend_corner::setback::make_setback_topology";
 const OP_FILL: &str = "blend::blend_corner::setback::build_setback_fill";
 const OP_PATCHES: &str = "blend::blend_corner::setback::create_setback_patches";
 
+/// A curve evaluated with its first (or second) derivative returns them.
+const WHY_DERIVATIVES: &str = "a curve evaluated to an order returns its derivatives to it";
+/// The corner's per-edge lists (its faces, radii, planes, setbacks and room) are built one
+/// per ring edge use, and its ring is the one they were built from.
+const WHY_PER_EDGE: &str = "the setback corner's per-edge lists hold one entry per ring edge use";
+/// The setback fill checked the corner's vertex, setback and ring before reading them.
+const WHY_CHECKED: &str = "the setback fill checked the corner's vertex, setback and ring first";
+/// The setback topology pushed three vertices per edge onto the corner before reading them.
+const WHY_MADE_VERTICES: &str = "the setback topology made three corner vertices per edge";
+/// A fillet edge the setback topology just made has its primary edge use.
+const WHY_PRIMARY: &str = "a fillet edge the setback topology made has a primary edge use";
+/// The setback fill checked that the corner holds three vertices and three edges per edge.
+const WHY_VERTICES_CHECKED: &str =
+    "the setback fill checked three corner vertices and edges per edge";
+/// The hole fill makes two patches per edge and names, for each interior patch, one of the
+/// corner's faces.
+const WHY_FILL_SHAPE: &str =
+    "the setback fill holds two patches per edge, each interior one on a corner face";
+
+/// The target body's edge `e`, which the corner reads, has no curve: the caller's input
+/// ([`BlendFailure::EdgeWithoutCurve`], status `SM_ERR_NULL_POINTER`, the site's).
+#[track_caller]
+fn edge_without_curve(op: &'static str, e: EdgeId) -> SolidError {
+    SolidError::blend_at(op, BlendFailure::EdgeWithoutCurve, EntityRef::Edge(e))
+}
+
+/// The ring edge use `eu` of the caller's corner whose edge (or its mate's) has no fillet
+/// solver ([`CornerInput::RingEdgeUseWithoutSolver`]).
+#[track_caller]
+fn ring_without_solver(op: &'static str, eu: EdgeuseId) -> SolidError {
+    bad_input(
+        op,
+        CornerInput::RingEdgeUseWithoutSolver,
+        Some(EntityRef::Edgeuse(eu)),
+    )
+}
+
 /// The Setback's own members on a blend corner that is one.
 #[derive(Debug, Clone)]
 pub struct SetbackCorner {
@@ -141,7 +187,8 @@ pub struct SetbackCorner {
     /// `m_bConvexSetBack`: whether the corner's edges are convex.
     pub convex: bool,
     /// `m_bSetBackOverflows`: the rule's setbacks do not fit, the blends overflow (refused
-    /// if the corner is built).
+    /// if the corner is built). Not set where an asked setback overlaps
+    /// ([`Self::asked_overlap`]), which is refused instead.
     pub overflows: bool,
     /// `m_vSetBackRoom` (the fork's 37c9e1d): each blended edge's room, its length less the
     /// far end's claim (what a setback grown beside a curved face is held within). Beside a
@@ -152,6 +199,13 @@ pub struct SetbackCorner {
     /// rails of the rounds beside it cross (`sm_SbSetBacks`'s `rvLeast`); a setback below it
     /// is too short.
     pub least: Vec<f64>,
+    /// Not the fork (#13649): a setback asked at the corner that overlaps on an edge whose far
+    /// end makes no claim ([`SetbackTooLongWhy::Overlap`]; [`overlapping_setbacks`] refuses
+    /// the others before the trace): the largest that does not ([`overlap_largest`]).
+    /// The corner is made meanwhile at the rule's setbacks, each held to half its room (only
+    /// so that its vertices can be placed), and [`build_setback_fill`] refuses it once the far
+    /// corners' cuts on the rounds' rails are seen, naming the lesser bound.
+    pub asked_overlap: Option<f64>,
     /// Not the fork (solidcore#2343 (d)): beside a curved face, the spring curves the corner
     /// checked against its faces' other edges, one per face, at the setbacks it is built
     /// with (`corner_springs`, made again where the fill is kept, from the same vertices);
@@ -179,6 +233,7 @@ impl Default for SetbackCorner {
             overflows: false,
             room: Vec::new(),
             least: Vec::new(),
+            asked_overlap: None,
             springs: Vec::new(),
             fill: None,
             open: false,
@@ -293,6 +348,12 @@ pub fn asked_setback_not_built(corner: &FilletCorner) -> bool {
 pub const SETBACK_NOT_BUILT: &str =
     "Fillet Error: a setback is asked for at a corner that builds none (neither the blend corner's Setback nor an N x N corner), so it would not be built";
 
+/// The refusal's comment for a setback with an ease set on a made corner that is the Setback
+/// beside a curved face, whose fill is G1 only ([`classify_setback`]): built without the ease
+/// it would not be the setback asked.
+pub const SETBACK_EASE_NOT_BUILT: &str =
+    "Fillet Error: a setback with an ease is asked for at a setback corner beside a curved face, whose fill is G1 only, so it would not be built as asked";
+
 /// The setback asked at `vertex`: its fill's ([`set_back_fill_of`]), else the setback set on
 /// its corner ([`FilletCorner::set_back_dist`]); `0` for none.
 fn asked_at(corners: &[FilletCorner], fills: &[SetBackFill], vertex: VertexId) -> f64 {
@@ -313,8 +374,8 @@ fn ease_at(fills: &[SetBackFill], vertex: VertexId) -> f64 {
 
 /// Not the fork's (#3145): the setbacks asked at the made `corners` (their fills or their
 /// set setbacks, [`asked_at`]) that overlap on an edge, refused
-/// ([`SetbackTooLongWhy::Overlap`]) before the blends are traced, at every set-back corner,
-/// the Setback's and the N x N ones alike. On each edge at the corner the setback, its ease
+/// ([`SetbackTooLongWhy::Overlap`]) before the blends are traced, at every set-back corner
+/// but the Setback (below). On each edge at the corner the setback, its ease
 /// and the far end's claim (its fill's setback and ease, or the setback set on its corner; 0
 /// where it has none) must leave the edge some length: a setback at `length - ease - far`
 /// would leave the edge's round none, so that bound is open, and the refusal names the least
@@ -327,13 +388,18 @@ fn ease_at(fills: &[SetBackFill], vertex: VertexId) -> f64 {
 /// the corner's later tests (the Setback's room, [`SetbackTooLongWhy::Room`]: its claim is never more than the far
 /// claim here, so where the fit margin is at least its tolerance, the corner's, it refuses
 /// nothing this passes; and where a far corner cuts a rail, [`SetbackTooLongWhy::PastRails`])
-/// still run.
+/// still run, after the Setback's overlap on its unclaimed edges (below).
 ///
 /// The length is the edge curve's over its interval, certified to a bracket as wide as the
 /// corner's tolerance ([`Curve::length_bound`], asked as the Setback's room asks it: the room
 /// is held to that tolerance already, `fits` failing within it).
 /// An edge at the corner with no curve is refused (a null pointer), never skipped. The first
 /// refused corner, with its vertex.
+///
+/// At the Setback only its edges whose far end makes a claim are tested here (#13649): on an
+/// edge whose far end makes none, a far corner may cut the edge's round short of its length,
+/// which is not known before the far corners are placed, so that overlap is decided by
+/// [`make_setback_topology`] and refused by [`build_setback_fill`], naming the lesser bound.
 ///
 /// # Errors
 /// Those of the topology queries and of the length brackets (a curve kind with no certified
@@ -353,42 +419,77 @@ pub fn overlapping_setbacks(
         if !d.is_finite() || d <= 0.0 {
             continue;
         }
-        let ease = ease_at(fills, vtx);
-        let mut largest = BIG_DOUBLE;
-        // the largest setback certified to fit: from the length's lower side (#3184)
-        for e in vertex::edges(b, vtx, None)? {
-            let curve = edge::evaluation_curve(b, e)?
-                .ok_or_else(|| SolidError::blend_missing(OP_TOPOLOGY, "an edge's curve"))?;
-            // a bracket as wide as the corner's tolerance, as the Setback's room asks it
-            // (`set_backs`)
-            let length = curve.length_bound(k, &edge::interval(b, e)?, corner.approx_tol_3d)?;
-            let far = match edge::other_vertex(b, e, Some(vtx))?.filter(|&f| f != vtx) {
-                Some(f) => asked_at(corners, fills, f) + ease_at(fills, f),
-                None => 0.0,
-            };
-            // the fit margin: a thousand of the edge's tolerances (the bound is open)
-            let margin = 1000.0 * edge::tolerance(b, e)?;
-            largest = smin(largest, length.lower - ease - far - margin);
-        }
+        let (largest, claimed) = overlap_largest(k, b, corners, fills, vtx, corner.approx_tol_3d)?;
+        // at the Setback, refused here on an edge whose far end makes a claim, naming the
+        // least over every edge
+        let test = if corner.blend.is_some_and(BlendCorner::is_setback) {
+            claimed
+        } else {
+            largest
+        };
         // refused past what is certified to fit; built only where certified
-        if d > largest {
-            let refusal = SetbackRefusal::no_room(
-                format!(
-                    "Fillet Error: a setback of {} reaches past an edge at its corner, or the far end's claim on it: a setback of at most {} fits",
-                    fmt_g(d),
-                    fmt_g(largest)
-                ),
-                None,
-            )
-            .typed(BlendRefusal::SetbackTooLong {
-                vertex: vtx,
-                largest,
-                why: SetbackTooLongWhy::Overlap,
-            });
-            return Ok(Some((vtx, refusal)));
+        if d > test {
+            return Ok(Some((vtx, overlap_refusal(vtx, d, largest))));
         }
     }
     Ok(None)
+}
+
+/// The largest setback asked at `vtx` that leaves every edge there some length past the far
+/// end's claim ([`overlapping_setbacks`]), certified: the least over the edges of
+/// `length - ease - far` less the fit margin, the length from its lower side, a bracket
+/// `tol` wide. `corners` give the far ends' set setbacks where they have no fill (none read
+/// where empty). With it, the least over the edges whose far end makes a claim
+/// (`BIG_DOUBLE` where none does).
+fn overlap_largest(
+    k: &Kernel,
+    b: &Brep,
+    corners: &[FilletCorner],
+    fills: &[SetBackFill],
+    vtx: VertexId,
+    tol: f64,
+) -> Result<(f64, f64)> {
+    let ease = ease_at(fills, vtx);
+    let mut largest = BIG_DOUBLE;
+    let mut claimed = BIG_DOUBLE;
+    // the largest setback certified to fit: from the length's lower side (#3184)
+    for e in vertex::edges(b, vtx, None)? {
+        let curve =
+            edge::evaluation_curve(b, e)?.ok_or_else(|| edge_without_curve(OP_TOPOLOGY, e))?;
+        // a bracket as wide as the corner's tolerance, as the Setback's room asks it
+        // (`set_backs`)
+        let length = curve.length_bound(k, &edge::interval(b, e)?, tol)?;
+        let far = match edge::other_vertex(b, e, Some(vtx))?.filter(|&f| f != vtx) {
+            Some(f) => asked_at(corners, fills, f) + ease_at(fills, f),
+            None => 0.0,
+        };
+        // the fit margin: a thousand of the edge's tolerances (the bound is open)
+        let margin = 1000.0 * edge::tolerance(b, e)?;
+        let fits = length.lower - ease - far - margin;
+        largest = smin(largest, fits);
+        if far > 0.0 {
+            claimed = smin(claimed, fits);
+        }
+    }
+    Ok((largest, claimed))
+}
+
+/// The refusal of a setback `d` asked at `vtx` that overlaps on an edge, naming `largest`
+/// ([`overlap_largest`], [`SetbackTooLongWhy::Overlap`]).
+fn overlap_refusal(vtx: VertexId, d: f64, largest: f64) -> SetbackRefusal {
+    SetbackRefusal::no_room(
+        format!(
+            "Fillet Error: a setback of {} reaches past an edge at its corner, or the far end's claim on it: a setback of at most {} fits",
+            fmt_g(d),
+            fmt_g(largest)
+        ),
+        None,
+    )
+    .typed(BlendRefusal::SetbackTooLong {
+        vertex: vtx,
+        largest,
+        why: SetbackTooLongWhy::Overlap,
+    })
 }
 
 /// `SmFilletExecutive::GetSetBackFill`: the first fill asked at `vertex`.
@@ -409,8 +510,10 @@ pub struct SetbackRefusal {
     /// `NoteFitSetBack(dSetBack)`: `Some` where the corner notes one.
     pub fit_setback: Option<f64>,
     /// Not the fork's: the refusal as data, where it is one of a setback asked for that
-    /// stops short of the rails' crossing or does not fit on the corner's edges
-    /// ([`BlendRefusal::SetbackTooShort`], [`BlendRefusal::SetbackTooLong`]).
+    /// stops short of the rails' crossing or does not fit on the corner's edges, or a growth
+    /// stopped by the rounds' rail reach with no certifying fill
+    /// ([`BlendRefusal::SetbackTooShort`], [`BlendRefusal::SetbackTooLong`],
+    /// [`BlendRefusal::SetbackUncertifiedWithinRails`]).
     pub refusal: Option<BlendRefusal>,
 }
 
@@ -463,8 +566,7 @@ fn smax(a: f64, b: f64) -> f64 {
 /// `sm_SbAwayFrom`: the unit direction of `e` away from `vertex`, from its curve's end
 /// tangent there.
 fn away_from(k: &Kernel, b: &Brep, e: EdgeId, vertex: VertexId) -> Result<Vec3> {
-    let nul = || SolidError::blend_missing(OP_CLASSIFY, "the edge or its curve");
-    let curve = edge::curve(b, e)?.ok_or_else(nul)?;
+    let curve = edge::curve(b, e)?.ok_or_else(|| edge_without_curve(OP_CLASSIFY, e))?;
     let ivl = edge::interval(b, e)?;
     let at_start = edge::start_vertex(b, e)? == Some(vertex);
     let pv = curve.evaluate(
@@ -474,7 +576,10 @@ fn away_from(k: &Kernel, b: &Brep, e: EdgeId, vertex: VertexId) -> Result<Vec3> 
         true,
         true,
     )?;
-    let d1 = pv.get(1).copied().ok_or_else(nul)?;
+    let d1 = pv
+        .get(1)
+        .copied()
+        .ok_or_else(|| missing_defect(OP_CLASSIFY, WHY_DERIVATIVES))?;
     let away = if at_start { d1 } else { -d1 };
     away.unitize()
 }
@@ -541,21 +646,18 @@ fn corner_planes(
     solvers: &dyn BallSolvers,
     tol: f64,
 ) -> Result<Option<CornerPlanes>> {
-    let nul =
-        || SolidError::blend_missing(OP_CLASSIFY, "topology the corner's planes are found from");
     let n = all_eus.len();
     let mut away = Vec::with_capacity(n);
     for &eu in all_eus {
-        let e = eu1::edge(b, eu)?.ok_or_else(nul)?;
+        let e = eu1::edge(b, eu)?.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, eu))?;
         away.push(away_from(k, b, e, vtx)?);
     }
     let vpoint = vertex::point(b, vtx)?;
     let mut faces = Vec::with_capacity(n);
     let mut planes = Vec::with_capacity(n);
-    for i in 0..n {
+    for (i, &this) in all_eus.iter().enumerate() {
         let prev = all_eus.get((i + n - 1) % n).copied();
-        let this = all_eus.get(i).copied();
-        let Some(face) = face_by_two_edgeuses(b, prev, this, None)? else {
+        let Some(face) = face_by_two_edgeuses(b, prev, Some(this), None)? else {
             return Ok(None);
         };
         let Some(surface) = face2::surface(b, face)? else {
@@ -579,29 +681,45 @@ fn corner_planes(
         if normal.dot(along) < 0.0 {
             normal = -normal;
         }
-        let e = eu1::edge(b, this.ok_or_else(nul)?)?.ok_or_else(nul)?;
+        let e = eu1::edge(b, this)?.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, this))?;
         let Some(sense) = material_sense(b, face, e)? else {
             return Ok(None);
         };
         faces.push(face);
         planes.push(Face::plane(vpoint, normal * sense));
     }
+    Ok(Some(CornerPlanes {
+        faces,
+        planes,
+        edges: ring_edges(b, all_eus, &away, solvers)?,
+    }))
+}
+
+/// The corner's edges as [`corner_planes`] and [`corner_quadrics`] find them: each ring
+/// edge use's direction away from the vertex (`away`, one per edge use), its round's radius
+/// (its solver's first offset), and the faces either side of it.
+fn ring_edges(
+    b: &Brep,
+    all_eus: &[EdgeuseId],
+    away: &[Vec3],
+    solvers: &dyn BallSolvers,
+) -> Result<Vec<Edge>> {
+    let n = all_eus.len();
     let mut edges = Vec::with_capacity(n);
-    for (i, &eu) in all_eus.iter().enumerate() {
-        let id = solver_of_edgeuse_or_mate(b, eu, solvers)?.ok_or_else(nul)?;
+    for (i, (&eu, &away)) in all_eus.iter().zip(away).enumerate() {
+        let id = solver_of_edgeuse_or_mate(b, eu, solvers)?
+            .ok_or_else(|| ring_without_solver(OP_CLASSIFY, eu))?;
         let fs = solvers.solver(id)?;
-        let s0 = fs.surface(0)?.ok_or_else(nul)?;
+        let s0 = fs
+            .surface(0)?
+            .ok_or_else(|| bad_setup(OP_CLASSIFY, FilletSetUp::SolverOffsetSurface, None))?;
         edges.push(Edge {
-            away: away.get(i).copied().ok_or_else(nul)?,
+            away,
             radius: s0.surface.offset_distance().abs(),
             faces: [i, (i + 1) % n],
         });
     }
-    Ok(Some(CornerPlanes {
-        faces,
-        planes,
-        edges,
-    }))
+    Ok(edges)
 }
 
 /// `sm_SbQuadricFace` (the fork's 37c9e1d): a curved corner face as the fill sees it, its
@@ -615,8 +733,8 @@ fn quadric_face(
     vpoint: Point3,
     tol: f64,
 ) -> Result<Option<Face>> {
-    let nul = || SolidError::blend_missing(OP_CLASSIFY, "the face's surface");
-    let surface = face2::surface(b, face)?.ok_or_else(nul)?;
+    let surface =
+        face2::surface(b, face)?.ok_or_else(|| face_without_surface(OP_CLASSIFY, face))?;
     let q = BlendQuadric::from_surface(k, surface, face2::uv_domain(b, face)?.mid(), tol)?;
     let zero = Vec3::new(0.0, 0.0, 0.0);
     let found = match q.kind {
@@ -636,7 +754,7 @@ fn quadric_face(
             kind: FaceKind::Cone,
             axis: q.dir,
             radius: 0.0,
-            slope: q.angle.tan(),
+            slope: det::tan(q.angle),
             ..Face::default()
         },
         QuadricKind::Sphere => Face {
@@ -665,22 +783,19 @@ fn corner_quadrics(
     tol: f64,
     convex: bool,
 ) -> Result<Option<CornerPlanes>> {
-    let nul =
-        || SolidError::blend_missing(OP_CLASSIFY, "topology the corner's quadrics are found from");
     let n = all_eus.len();
     let mut away = Vec::with_capacity(n);
     for &eu in all_eus {
-        let e = eu1::edge(b, eu)?.ok_or_else(nul)?;
+        let e = eu1::edge(b, eu)?.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, eu))?;
         away.push(away_from(k, b, e, vtx)?);
     }
     let vpoint = vertex::point(b, vtx)?;
     let mut faces = Vec::with_capacity(n);
     let mut planes = Vec::with_capacity(n);
     let mut curved = false;
-    for i in 0..n {
+    for (i, &this) in all_eus.iter().enumerate() {
         let prev = all_eus.get((i + n - 1) % n).copied();
-        let this = all_eus.get(i).copied();
-        let Some(face) = face_by_two_edgeuses(b, prev, this, None)? else {
+        let Some(face) = face_by_two_edgeuses(b, prev, Some(this), None)? else {
             return Ok(None);
         };
         let Some(surface) = face2::surface(b, face)? else {
@@ -739,21 +854,10 @@ fn corner_quadrics(
     if !curved {
         return Ok(None);
     }
-    let mut edges = Vec::with_capacity(n);
-    for (i, &eu) in all_eus.iter().enumerate() {
-        let id = solver_of_edgeuse_or_mate(b, eu, solvers)?.ok_or_else(nul)?;
-        let fs = solvers.solver(id)?;
-        let s0 = fs.surface(0)?.ok_or_else(nul)?;
-        edges.push(Edge {
-            away: away.get(i).copied().ok_or_else(nul)?,
-            radius: s0.surface.offset_distance().abs(),
-            faces: [i, (i + 1) % n],
-        });
-    }
     Ok(Some(CornerPlanes {
         faces,
         planes,
-        edges,
+        edges: ring_edges(b, all_eus, &away, solvers)?,
     }))
 }
 
@@ -786,10 +890,9 @@ fn along_edge(
     c: Point3,
     tol: f64,
 ) -> Result<Option<f64>> {
-    let nul = || SolidError::blend_missing(OP_TOPOLOGY, "the edge or its curve");
     // the curve as its edge's (its length's cache at the edge's tolerance, as the fork's
     // pEdge->GetCurve() reads it through its owner)
-    let curve = edge::evaluation_curve(b, e)?.ok_or_else(nul)?;
+    let curve = edge::evaluation_curve(b, e)?.ok_or_else(|| edge_without_curve(OP_TOPOLOGY, e))?;
     let ivl = edge::interval(b, e)?;
     let from_start = edge::start_vertex(b, e)? == Some(vertex);
     let t0 = if from_start { ivl.min() } else { ivl.max() };
@@ -797,7 +900,7 @@ fn along_edge(
     for _ in 0..60 {
         let d = curve.evaluate(k, t, 2, true, true)?;
         let (Some(&d0), Some(&d1), Some(&d2)) = (d.first(), d.get(1), d.get(2)) else {
-            return Err(nul());
+            return Err(missing_defect(OP_TOPOLOGY, WHY_DERIVATIVES));
         };
         let w = c - d0;
         let f = w.dot(d1);
@@ -848,12 +951,7 @@ fn curved_least(
     convex: bool,
     tol: f64,
 ) -> Result<Option<Vec<f64>>> {
-    let nul = || {
-        SolidError::blend_missing(
-            OP_TOPOLOGY,
-            "topology or geometry the least curved setbacks are found from",
-        )
-    };
+    let nul = || missing_defect(OP_TOPOLOGY, WHY_PER_EDGE);
     let n = all_eus.len();
     let mut least = vec![0.0; n];
     let s = if convex { 1.0 } else { -1.0 };
@@ -929,8 +1027,12 @@ fn curved_least(
         let Some((ca, cb)) = done else {
             return Ok(None);
         };
-        let edge_a = eu1::edge(b, *all_eus.get(ea).ok_or_else(nul)?)?.ok_or_else(nul)?;
-        let edge_b = eu1::edge(b, *all_eus.get(eb).ok_or_else(nul)?)?.ok_or_else(nul)?;
+        let ring_edge = |at: usize| -> Result<EdgeId> {
+            let eu = *all_eus.get(at).ok_or_else(nul)?;
+            eu1::edge(b, eu)?.ok_or_else(|| edge_use_without_edge(OP_TOPOLOGY, eu))
+        };
+        let (edge_a, edge_b) = (ring_edge(ea)?, ring_edge(eb)?);
+
         let (Some(da), Some(db)) = (
             along_edge(k, b, edge_a, vtx, ca, tol)?,
             along_edge(k, b, edge_b, vtx, cb, tol)?,
@@ -970,6 +1072,8 @@ fn edge_blended(b: &Brep, e: EdgeId, solvers: &dyn BallSolvers) -> Result<bool> 
 struct SetBacks {
     /// `rvSetBacks`.
     setbacks: Vec<f64>,
+    /// Not the fork (#13649): the rule's setbacks, also where one is asked.
+    rule: Vec<f64>,
     /// `rvLeast`.
     least: Vec<f64>,
     /// `rvRoom`.
@@ -1010,12 +1114,7 @@ fn set_backs(
     curved: bool,
     convex: bool,
 ) -> Result<core::result::Result<SetBacks, Option<&'static str>>> {
-    let nul = || {
-        SolidError::blend_missing(
-            OP_TOPOLOGY,
-            "topology or geometry the setbacks are found from",
-        )
-    };
+    let nul = || missing_defect(OP_TOPOLOGY, WHY_PER_EDGE);
     let n = all_eus.len();
     let (mut setbacks, least) = if curved {
         let radii: Vec<f64> = edges.iter().map(|e| e.radius).collect();
@@ -1036,23 +1135,33 @@ fn set_backs(
             Err(refusal) => return Ok(Err(refusal.reason)),
         }
     };
+    let rule = setbacks.clone();
     let asked = set_back_fill_of(fills, vtx);
     let mut room = vec![0.0; n];
     let mut fits = true;
     let mut short = false;
     let mut largest = BIG_DOUBLE;
     for (i, &eu) in all_eus.iter().enumerate() {
-        let e = eu1::edge(b, eu)?.ok_or_else(nul)?;
+        let e = eu1::edge(b, eu)?.ok_or_else(|| edge_use_without_edge(OP_TOPOLOGY, eu))?;
         // the edge's length as a certified bracket, its lower side the room's length: a
         // setback is built only where it is certified to fit (#3184)
         let bracket = if curved {
             // beside a curved face the edges may be arcs: the setbacks are lengths along
             // them (along_edge, CalcSetBackVert), and so is the room they are held within
-            let curve = edge::evaluation_curve(b, e)?.ok_or_else(nul)?;
+            let curve =
+                edge::evaluation_curve(b, e)?.ok_or_else(|| edge_without_curve(OP_TOPOLOGY, e))?;
             curve.length_bound(k, &edge::interval(b, e)?, tol)?
         } else {
-            let start = edge::start_vertex(b, e)?.ok_or_else(nul)?;
-            let end = edge::end_vertex(b, e)?.ok_or_else(nul)?;
+            let no_vertex = || {
+                bad_input(
+                    OP_TOPOLOGY,
+                    CornerInput::EdgeWithoutVertex,
+                    Some(EntityRef::Edge(e)),
+                )
+            };
+            let start = edge::start_vertex(b, e)?.ok_or_else(no_vertex)?;
+            let end = edge::end_vertex(b, e)?.ok_or_else(no_vertex)?;
+
             let chord = vertex::point(b, start)?.distance(vertex::point(b, end)?);
             Bracket {
                 lower: chord,
@@ -1104,6 +1213,7 @@ fn set_backs(
     }
     Ok(Ok(SetBacks {
         setbacks,
+        rule,
         least,
         room,
         fits,
@@ -1145,12 +1255,7 @@ pub fn classify_setback(
     tangency_tol_deg: f64,
     fills: &[SetBackFill],
 ) -> Result<SetbackClass> {
-    let nul = || {
-        SolidError::blend_missing(
-            OP_CLASSIFY,
-            "topology or a solver the setback corner's classification reads",
-        )
-    };
+    let offset_missing = || bad_setup(OP_CLASSIFY, FilletSetUp::SolverOffsetSurface, None);
     let none = Ok(SetbackClass {
         event: BlendCornerEvent::None,
         order: 1,
@@ -1167,12 +1272,13 @@ pub fn classify_setback(
     let mut kind = FilletSurfaceGeneratorType::Unknown;
     let mut one_kind = true;
     for (i, &eu) in all_eus.iter().enumerate() {
-        let id = solver_of_edgeuse_or_mate(b, eu, solvers)?.ok_or_else(nul)?;
+        let id = solver_of_edgeuse_or_mate(b, eu, solvers)?
+            .ok_or_else(|| ring_without_solver(OP_CLASSIFY, eu))?;
         let fs = solvers.solver(id)?;
         let this = fs
             .fsg
             .as_ref()
-            .ok_or_else(nul)?
+            .ok_or_else(|| bad_setup(OP_CLASSIFY, FilletSetUp::SurfaceGenerator, None))?
             .fillet_surface_generator_type();
         if (this != FilletSurfaceGeneratorType::Circular
             && this != FilletSurfaceGeneratorType::BlendCurve)
@@ -1187,13 +1293,13 @@ pub fn classify_setback(
         kind = this;
         let r0 = fs
             .surface(0)?
-            .ok_or_else(nul)?
+            .ok_or_else(offset_missing)?
             .surface
             .offset_distance()
             .abs();
         let r1 = fs
             .surface(1)?
-            .ok_or_else(nul)?
+            .ok_or_else(offset_missing)?
             .surface
             .offset_distance()
             .abs();
@@ -1211,7 +1317,7 @@ pub fn classify_setback(
     let mut mixed = false;
     let mut straight = true;
     for (i, &eu) in all_eus.iter().enumerate() {
-        let e = eu1::edge(b, eu)?.ok_or_else(nul)?;
+        let e = eu1::edge(b, eu)?.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, eu))?;
         let Some(curve) = edge::curve(b, e)? else {
             return none;
         };
@@ -1344,40 +1450,55 @@ pub fn make_setback_topology(
         solvers,
         fills,
     } = env;
-    let nul = || {
-        SolidError::blend_missing(
-            OP_TOPOLOGY,
-            "topology or a solver the setback corner's topology is made from",
-        )
-    };
-    let err = || {
-        SolidError::blend_failed(
-            OP_TOPOLOGY,
-            "the setback corner's topology could not be made",
-        )
-    };
-    let all = corner.all_eus.clone().ok_or_else(nul)?;
-    let solver_eus = corner.solver_eus.clone().ok_or_else(nul)?;
+    let nul = || missing_defect(OP_TOPOLOGY, WHY_PER_EDGE);
+    let ring_not_set = || bad_input(OP_TOPOLOGY, CornerInput::RingNotSet, None);
+    let all = corner.all_eus.clone().ok_or_else(ring_not_set)?;
+    let solver_eus = corner.solver_eus.clone().ok_or_else(ring_not_set)?;
     let n = all.len();
-    if n < 3 || solver_eus.len() != n {
-        return Err(err());
-    }
-    let vtx = corner.vertex.ok_or_else(nul)?;
+    let Some(&first_eu) = all.first().filter(|_| n >= 3 && solver_eus.len() == n) else {
+        return Err(bad_input(OP_TOPOLOGY, CornerInput::TopologyMismatch, None));
+    };
+    let vtx = corner
+        .vertex
+        .ok_or_else(|| bad_setup(OP_TOPOLOGY, FilletSetUp::CornerVertex, None))?;
     let tol = corner.approx_tol_3d;
-    let mut sb = corner.setback.clone().ok_or_else(err)?;
+    let mut sb = corner.setback.clone().ok_or_else(|| {
+        corner_input(OP_TOPOLOGY, CornerInput::EventNotSet, None)
+            .with_status(SM_ERR)
+            .into_error()
+    })?;
 
-    let first = eu1::edge(target, *all.first().ok_or_else(nul)?)?.ok_or_else(nul)?;
+    let first =
+        eu1::edge(target, first_eu)?.ok_or_else(|| edge_use_without_edge(OP_TOPOLOGY, first_eu))?;
     let concave = is_concave_edge(k, target, first)?;
     sb.convex = !concave;
     let Some((planes, curved)) = corner_faces(k, target, vtx, &all, solvers, tol, sb.convex)?
     else {
-        return Err(err()); // ClassifySetBack found them
+        // ClassifySetBack found them
+        return Err(bad_input(
+            OP_TOPOLOGY,
+            CornerInput::FaceNotAsClassified,
+            None,
+        ));
     };
 
     // the setbacks. Where the rule's do not fit (the rounds beside an edge cross past its
     // room) the blends overflow their faces: the executive's overflow comes first, and the
     // corner, made meanwhile with each setback at half its room (only so that its vertices
     // can be placed), refuses in BuildSetBackFill if it is ever built.
+    //
+    // An asked setback that overlaps on an edge whose far end makes no claim (#13649;
+    // `overlapping_setbacks` leaves those to this) is refused once the far corners' cuts on
+    // the rounds' rails are seen (build_setback_fill), naming the lesser bound. The corner is
+    // made meanwhile at the rule's setbacks, each held to half its room, only so that its
+    // vertices can be placed. Where the rule's cannot be found, it is refused here as the
+    // overlap.
+    let asked = set_back_fill_of(fills, vtx);
+    let asked_overlap = match asked {
+        Some(a) => Some(overlap_largest(k, target, &[], fills, vtx, tol)?.0)
+            .filter(|&over| a.setback > over),
+        None => None,
+    };
     let found = set_backs(
         k,
         target,
@@ -1393,6 +1514,7 @@ pub fn make_setback_topology(
     )?;
     let SetBacks {
         setbacks: mut sbs,
+        rule,
         least,
         room,
         fits,
@@ -1401,13 +1523,20 @@ pub fn make_setback_topology(
     } = match found {
         Ok(found) => found,
         Err(why) => {
+            if let (Some(a), Some(over)) = (asked, asked_overlap) {
+                return Ok(Err(overlap_refusal(vtx, a.setback, over)));
+            }
             return Ok(Err(SetbackRefusal::not_built(why.unwrap_or(
                 "Fillet Error: the corner's setbacks cannot be found",
-            ))))
+            ))));
         }
     };
-    let asked = set_back_fill_of(fills, vtx);
-    if let Some(a) = asked {
+    if asked_overlap.is_some() {
+        for ((s, &r), &w) in sbs.iter_mut().zip(&rule).zip(&room) {
+            *s = smin(r, 0.5 * w);
+        }
+    }
+    if let Some(a) = asked.filter(|_| asked_overlap.is_none()) {
         if !fits {
             return Ok(Err(setback_too_long(
                 a,
@@ -1435,7 +1564,8 @@ pub fn make_setback_topology(
         }
         corner.ease_dist = a.ease;
     }
-    sb.overflows = !fits;
+    sb.overflows = !fits && asked_overlap.is_none();
+    sb.asked_overlap = asked_overlap;
     sb.room.clone_from(&room);
     sb.least.clone_from(&least);
     // a G1 fill is taken only certified convex: the least scale of the setbacks at which it
@@ -1445,7 +1575,12 @@ pub fn make_setback_topology(
     // builds (or that none does, where that one does not fit with its ease). Beside a curved
     // face they grow with the real rounds instead (build_setback_fill). A corner left open
     // is not filled: its fill is not certified, nor its setbacks grown (the fork's ef57570).
-    if sb.fill_order == 1 && !sb.overflows && !curved && !asked.is_some_and(|a| a.open) {
+    if sb.fill_order == 1
+        && !sb.overflows
+        && asked_overlap.is_none()
+        && !curved
+        && !asked.is_some_and(|a| a.open)
+    {
         let mut most = vec![0.0; n];
         for (i, m) in most.iter_mut().enumerate() {
             *m = if asked.is_some() {
@@ -1540,7 +1675,8 @@ pub fn make_setback_topology(
     let mut solver_ids = Vec::with_capacity(n);
     let mut geoms: Vec<FilletGeomId> = Vec::with_capacity(n);
     for &eu in &all {
-        let id = solver_of_edgeuse_or_mate(target, eu, solvers)?.ok_or_else(nul)?;
+        let id = solver_of_edgeuse_or_mate(target, eu, solvers)?
+            .ok_or_else(|| ring_without_solver(OP_TOPOLOGY, eu))?;
         geoms.push(solvers.solver(id)?.first_fillet_geom()?);
         solver_ids.push(id);
     }
@@ -1582,11 +1718,12 @@ pub fn make_setback_topology(
     }
 
     // the edges: per face, M-B and B-S on it, then the blend after's end section S-M
+    let made = || missing_defect(OP_TOPOLOGY, WHY_MADE_VERTICES);
     for i in 0..n {
-        let m = *corner.vertices.get(3 * i).ok_or_else(nul)?;
-        let b = *corner.vertices.get(3 * i + 1).ok_or_else(nul)?;
-        let s = *corner.vertices.get(3 * i + 2).ok_or_else(nul)?;
-        let next_m = *corner.vertices.get(3 * ((i + 1) % n)).ok_or_else(nul)?;
+        let m = *corner.vertices.get(3 * i).ok_or_else(made)?;
+        let b = *corner.vertices.get(3 * i + 1).ok_or_else(made)?;
+        let s = *corner.vertices.get(3 * i + 2).ok_or_else(made)?;
+        let next_m = *corner.vertices.get(3 * ((i + 1) % n)).ok_or_else(made)?;
         for (kk, (from, to)) in [(m, b), (b, s), (s, next_m)].into_iter().enumerate() {
             let e = pseudo.make_fillet_edge(Some(from), Some(to), Some(corner_id))?;
             if kk < 2 {
@@ -1597,7 +1734,8 @@ pub fn make_setback_topology(
                 pseudo
                     .fillet_edge_mut(e)?
                     .set_fillet_edge_type(FilletEdgeType::CrossSection);
-                let primary = eu1::primary_edgeuse(pseudo.brep(), e)?.ok_or_else(nul)?;
+                let primary = eu1::primary_edgeuse(pseudo.brep(), e)?
+                    .ok_or_else(|| missing_defect(OP_TOPOLOGY, WHY_PRIMARY))?;
                 pseudo.set_edgeuse_fillet_geom(primary, geoms.get(i).copied())?;
                 pseudo.fillet_vertex_mut(s)?.set_mate(0, Some(next_m));
                 pseudo.fillet_vertex_mut(next_m)?.set_mate(0, Some(s));
@@ -1639,8 +1777,9 @@ type Ends = (Vec<Surface>, Vec<(SurfParamType, f64, bool)>);
 /// finds them: each one's surface, and its rails' direction, the rail parameter of its
 /// setback vertex and on which side the corner lies.
 enum Gathered {
-    /// The blends' ends.
-    Ends(Vec<Surface>, Vec<(SurfParamType, f64, bool)>),
+    /// The blends' ends, and each edge's certified rail reach (`BIG_DOUBLE` where no far
+    /// corner cuts either rail of that edge's round).
+    Ends(Vec<Surface>, Vec<(SurfParamType, f64, bool)>, Vec<f64>),
     /// Refused, with its reason (`pGatherWhy`).
     Refused(&'static str),
     /// A setback vertex not on its rail (`DropPoint` found none): the fork's `SM_ERR`, a
@@ -1675,43 +1814,84 @@ fn gather_ends(
     faces: &[FaceId],
     tol: f64,
 ) -> Result<Gathered> {
-    let nul = || {
-        SolidError::blend_missing(
-            OP_FILL,
-            "topology or a solver the fill's ends are gathered from",
-        )
-    };
-    let err = || SolidError::blend_failed(OP_FILL, "the fill's ends could not be gathered");
-    let vtx = corner.vertex.ok_or_else(nul)?;
+    let vtx = corner
+        .vertex
+        .ok_or_else(|| missing_defect(OP_FILL, WHY_CHECKED))?;
     let n = faces.len();
     let mut surfaces: Vec<Surface> = Vec::with_capacity(n);
     let mut sides: Vec<(SurfParamType, f64, bool)> = Vec::with_capacity(n);
+    let mut reaches: Vec<f64> = Vec::new();
     let mut reach = BIG_DOUBLE;
     let mut past = false;
     for (i, &face) in faces.iter().enumerate() {
-        let s = *corner.vertices.get(3 * i + 2).ok_or_else(nul)?;
+        let s = *corner
+            .vertices
+            .get(3 * i + 2)
+            .ok_or_else(|| missing_defect(OP_FILL, WHY_VERTICES_CHECKED))?;
         if !pseudo.fillet_vertex(s)?.is_processed() {
-            return Err(err());
+            return Err(bad_input(
+                OP_FILL,
+                CornerInput::VertexNotProcessed,
+                Some(EntityRef::Vertex(s)),
+            ));
         }
         let fv_geoms = pseudo.vertex_fillet_geoms(s)?;
-        if fv_geoms.len() != 1 {
-            return Err(err());
-        }
-        let fg = *fv_geoms.first().ok_or_else(err)?;
-        let solver_id = pseudo.geom(fg)?.solver.ok_or_else(nul)?;
+        let [fg] = *fv_geoms.as_slice() else {
+            return Err(Failure::new(
+                OP_FILL,
+                BlendFailure::FilletSetUpInvalid(FilletSetUp::VertexGeoms),
+            )
+            .with_status(SM_ERR)
+            .at(EntityRef::Vertex(s))
+            .into_error());
+        };
+        let solver_id = pseudo.geom(fg)?.solver.ok_or_else(|| {
+            solver_input(
+                OP_FILL,
+                SolverFailure::FilletGeomWithoutSolver { fillet_geom: fg },
+                None,
+            )
+        })?;
         let fs = solvers.solver(solver_id)?;
         // SM_CAST_PTR(SmBSplineSurface, pFG->GetFilletSurface()) (NER): an exact round's
         // cylinder, cone or torus is one, evaluated as its own kind
         let surface = match pseudo.geom(fg)?.fillet_surface(None)? {
             Some(s) if crate::topology::brep::p3::with_nurb(k, s)?.is_some() => s.clone(),
-            _ => return Err(nul()),
+            Some(_) => {
+                return Err(unbuildable_missing(
+                    OP_FILL,
+                    CornerStep::RoundSurfaceNotBSpline,
+                ))
+            }
+            None => {
+                return Err(solver_input(
+                    OP_FILL,
+                    SolverFailure::FilletGeomWithoutSurface { fillet_geom: fg },
+                    None,
+                ))
+            }
         };
         let rail_index = fs.find_index_of_rail_on_face(target, Some(face))?;
         if rail_index > 1 {
-            return Err(err());
+            // the face the setback vertex classifies on carries neither rail
+            return Err(SolidError::blend(
+                OP_FILL,
+                BlendFailure::EaseNotBuilt(EaseStop::SetbackFaceCarriesNoRail),
+            ));
         }
-        let rail = pseudo.geom(fg)?.rail(rail_index).ok_or_else(nul)?;
-        let rail_curve = edge::curve(pseudo.brep(), rail)?.ok_or_else(nul)?.clone();
+        let rail = pseudo.geom(fg)?.rail(rail_index).ok_or_else(|| {
+            solver_input(
+                OP_FILL,
+                SolverFailure::FilletGeomWithoutRail {
+                    fillet_geom: fg,
+                    side: rail_index,
+                },
+                None,
+            )
+        })?;
+        let rail_curve = edge::curve(pseudo.brep(), rail)?
+            .ok_or_else(|| bad_setup(OP_FILL, FilletSetUp::RailCurve, Some(EntityRef::Edge(rail))))?
+            .clone();
         let rail_ivl = rail_curve.natural_interval();
         let dropped = rail_curve.drop_point(
             k,
@@ -1735,8 +1915,15 @@ fn gather_ends(
             .evaluate(k, end, 1, true, false)?
             .get(1)
             .copied()
-            .ok_or_else(nul)?;
-        let e = eu1::edge(target, fs.edgeuse(0)?.ok_or_else(nul)?)?.ok_or_else(nul)?;
+            .ok_or_else(|| missing_defect(OP_FILL, WHY_DERIVATIVES))?;
+        let eu0 = fs.edgeuse(0)?.ok_or_else(|| {
+            solver_input(
+                OP_FILL,
+                SolverFailure::SolverEdgeUseMissing { index: 0 },
+                None,
+            )
+        })?;
+        let e = eu1::edge(target, eu0)?.ok_or_else(|| edge_use_without_edge(OP_FILL, eu0))?;
         let setback = corner.set_back_dist_along(target, e)?;
         let (_, edge_dir) = set_back_frame(k, target, e, Some(vtx), setback, OP_FILL)?;
         let from_start = edge::start_vertex(target, e)? == Some(vtx);
@@ -1746,7 +1933,7 @@ fn gather_ends(
         // to the edge, so the product is about the rail's speed; exactly zero (a rail square
         // to its edge) or not finite is no round along the edge.
         if !side.is_finite() || side.abs() <= 0.0 {
-            return Err(err());
+            return Err(unbuildable(OP_FILL, CornerStep::RailSquareToEdge));
         }
         // How far along the edge the round's rails reach from the vertex: each rail's far
         // vertex, where a far corner cuts the round, set square onto the edge (the plane
@@ -1757,7 +1944,8 @@ fn gather_ends(
         // closed instead, refused within `tol` of it). Lengths along the edge are measured to
         // a thousandth of `tol` by `along_edge`, and the cut certified to a bracket `tol` wide,
         // as `set_backs` certifies the room.
-        let edge_curve = edge::evaluation_curve(target, e)?.ok_or_else(nul)?;
+        let edge_curve =
+            edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(OP_FILL, e))?;
         let edge_ivl = edge::interval(target, e)?;
         let margin = 1000.0 * edge::tolerance(target, e)?;
         let t0 = if from_start {
@@ -1765,6 +1953,7 @@ fn gather_ends(
         } else {
             edge_ivl.max()
         };
+        let mut edge_reach = BIG_DOUBLE;
         for j in 0..2 {
             let Some(r) = pseudo.geom(fg)?.rail(j) else {
                 continue;
@@ -1804,6 +1993,7 @@ fn gather_ends(
                     tol,
                 )?;
                 let fits = length.lower - margin;
+                edge_reach = smin(edge_reach, fits);
                 reach = smin(reach, fits);
                 if setback + corner.ease_dist > fits + tol {
                     past = true;
@@ -1853,11 +2043,12 @@ fn gather_ends(
         }
         surfaces.push(surface);
         sides.push((along, end, side > 0.0));
+        reaches.push(edge_reach);
     }
     if past {
         return Ok(Gathered::PastRails { reach });
     }
-    Ok(Gathered::Ends(surfaces, sides))
+    Ok(Gathered::Ends(surfaces, sides, reaches))
 }
 
 /// The fill's rounds from the blends' ends.
@@ -1874,17 +2065,70 @@ fn rounds_of<'s>(surfaces: &'s [Surface], sides: &[(SurfParamType, f64, bool)]) 
         .collect()
 }
 
+/// Use the model's geometric order and section directions for the built rounds.
+fn order_round_ends(
+    k: &Kernel,
+    target: &Brep,
+    vertex: VertexId,
+    planes: &CornerPlanes,
+    setbacks: &[f64],
+    ends: Ends,
+) -> Result<Ends> {
+    let models =
+        model_rounds(&planes.planes, &planes.edges, setbacks).map_err(|refusal| refusal.error)?;
+    let actual = rounds_of(&ends.0, &ends.1);
+    if models.len() != actual.len() {
+        return Ok(ends);
+    }
+    let origin = vertex::point(target, vertex)?;
+    let mut surfaces = Vec::new();
+    let mut sides = Vec::new();
+    for model in &models {
+        let Some(real) = actual.get(model.index) else {
+            return Ok(ends);
+        };
+        let Some(reverse) =
+            model_end_reversal(k, &model.round(), real, origin).map_err(|refusal| refusal.error)?
+        else {
+            return Ok(ends);
+        };
+        let surface = if reverse {
+            let mut surface = crate::topology::brep::p3::with_nurb(k, real.surface)?
+                .ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?
+                .into_owned();
+            let across = if real.along == SurfParamType::U {
+                SurfParamType::V
+            } else {
+                SurfParamType::U
+            };
+            surface.reverse(across)?;
+            Surface::from(surface)
+        } else {
+            real.surface.clone()
+        };
+        surfaces.push(surface);
+        sides.push((real.along, real.end, real.corner_above));
+    }
+    Ok((surfaces, sides))
+}
+
 /// What the growth of a Setback's setbacks beside curved faces works on.
 struct Growth<'a> {
     k: &'a Kernel,
     target: &'a Brep,
     planes: &'a CornerPlanes,
     tol: f64,
+    ordered_planar_g1: bool,
     /// The setbacks it grows from (the rule's, or the one asked for).
     base: Vec<f64>,
-    /// The most each may grow to: its room less the rule's quarter radius (unbounded where
-    /// asked for).
+    /// The most each may grow to: for rule setbacks, the lesser of its room less the rule's
+    /// quarter radius and its round's certified rail reach less the ease (at least its base);
+    /// for an asked setback, the least such reach across the corner's edges (at least the
+    /// setback), or `BIG_DOUBLE` where no reach holds it below twice it.
     most: Vec<f64>,
+    /// The least rail reach (less ease) that holds a setback below twice it, where one does
+    /// (#13647).
+    rail_bound: Option<f64>,
 }
 
 impl Growth<'_> {
@@ -1898,13 +2142,10 @@ impl Growth<'_> {
         solvers: &mut S,
         scale: f64,
     ) -> Result<Option<Ends>> {
-        let nul = || {
-            SolidError::blend_missing(
-                OP_FILL,
-                "topology or a solver the fill's ends are placed from",
-            )
-        };
-        let sb = corner.setback.as_mut().ok_or_else(nul)?;
+        let sb = corner
+            .setback
+            .as_mut()
+            .ok_or_else(|| missing_defect(OP_FILL, WHY_CHECKED))?;
         let mut dist: f64 = 0.0;
         for ((s, &base), &most) in sb.setbacks.iter_mut().zip(&self.base).zip(&self.most) {
             *s = smin(scale * base, most);
@@ -1912,7 +2153,10 @@ impl Growth<'_> {
         }
         corner.set_back_dist = dist;
         for i in 0..self.base.len() {
-            let s = *corner.vertices.get(3 * i + 2).ok_or_else(nul)?;
+            let s = *corner
+                .vertices
+                .get(3 * i + 2)
+                .ok_or_else(|| missing_defect(OP_FILL, WHY_VERTICES_CHECKED))?;
             solvers.calc_set_back_vert(self.k, self.target, pseudo, corner, s)?;
             if !pseudo.fillet_vertex(s)?.is_processed() {
                 return Ok(None);
@@ -1927,7 +2171,25 @@ impl Growth<'_> {
             &self.planes.faces,
             self.tol,
         )? {
-            Gathered::Ends(surfaces, sides) => Ok(Some((surfaces, sides))),
+            Gathered::Ends(surfaces, sides, _) if self.ordered_planar_g1 => {
+                let vertex = corner
+                    .vertex
+                    .ok_or_else(|| bad_setup(OP_FILL, FilletSetUp::CornerVertex, None))?;
+                let sb = corner
+                    .setback
+                    .as_ref()
+                    .ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?;
+                order_round_ends(
+                    self.k,
+                    self.target,
+                    vertex,
+                    self.planes,
+                    &sb.setbacks,
+                    (surfaces, sides),
+                )
+                .map(Some)
+            }
+            Gathered::Ends(surfaces, sides, _) => Ok(Some((surfaces, sides))),
             Gathered::Refused(_) | Gathered::Unplaced | Gathered::PastRails { .. } => Ok(None),
         }
     }
@@ -1971,58 +2233,97 @@ impl Growth<'_> {
 /// The fork's growth in `BuildSetBackFill` (37c9e1d; #85 C, the owner's section 28): beside
 /// a curved face, the rule's setbacks, or the one asked for, grow to the least scale at which
 /// the fill is certified, with the real rounds: each trial moves the setback vertices
-/// ([`SetbackSolvers::calc_set_back_vert`] at the scaled setbacks, each held at its room less
-/// a quarter radius) and fills the hole from the least degree up. Twice them first, then the
-/// planar search's bisection on the grid of thousandths (`certified_scale`, the fork's
-/// 20b1c01, where 37c9e1d bisected to `1e-2`): the smallest certifying scale whose neighbour
-/// below fails, in at most 11 trials. A trial is certified only by more than its certificate's
-/// rounding bound (`Probe::rounding_margin`, #2243), so that the corner built afresh there,
-/// as the caller builds it or a caller asking that setback would, is certified too. None up
-/// to twice them: refused, naming none. One asked for that certifies only grown: refused,
-/// naming the setback that builds (or none, where that one does not fit with its ease).
-/// Returns the blends' ends where the setbacks found put them.
+/// ([`SetbackSolvers::calc_set_back_vert`] at the scaled setbacks, each held at its `most`:
+/// its room less a quarter radius, and its rails' certified reach less the ease where a far
+/// corner cuts them, #13647) and fills the hole from the least degree up. Twice them first,
+/// then the planar search's bisection on the grid of thousandths (`certified_scale`, the
+/// fork's 20b1c01, where 37c9e1d bisected to `1e-2`): the smallest certifying scale whose
+/// neighbour below fails, in at most 11 trials. A trial is certified only by more than its
+/// certificate's rounding bound (`Probe::rounding_margin`, #2243), so that the corner built
+/// afresh there, as the caller builds it or a caller asking that setback would, is certified
+/// too. None up to twice them: refused, naming none; where the rails' reach
+/// (`Growth::rail_bound`) held the growth, refused as
+/// [`BlendRefusal::SetbackUncertifiedWithinRails`] naming that reach. One asked for that
+/// certifies only grown: refused, naming the setback that builds, held at its `most` (or
+/// none, where that one does not fit with its ease). Returns the blends' ends where the
+/// setbacks found put them.
 fn grow_curved<S: SetbackSolvers>(
     growth: &Growth<'_>,
     pseudo: &mut FilletBrep,
     corner: &mut FilletCorner,
     solvers: &mut S,
     asked: Option<SetBackFill>,
+    curved: bool,
+    hi_scale: f64,
 ) -> Result<core::result::Result<Ends, SetbackRefusal>> {
-    let err = || SolidError::blend_failed(OP_FILL, "the curved fill could not grow");
     if growth.trial(pseudo, corner, solvers, 2.0)?.is_none() {
+        if let Some(reach) = growth.rail_bound {
+            let why = if let Some(a) = asked {
+                format!(
+                    "Fillet Error: no setback from {} up to {} (where a far corner cuts a round) keeps the setback corner's fill no more concave than its faces",
+                    fmt_g(a.setback),
+                    fmt_g(reach)
+                )
+            } else {
+                let tried: Vec<String> = growth
+                    .base
+                    .iter()
+                    .zip(&growth.most)
+                    .map(|(&b, &m)| fmt_g(smin(2.0 * b, m)))
+                    .collect();
+                format!(
+                    "Fillet Error: no setbacks within the rounds' rail reach of {} (where a far corner cuts a round; tried up to: {}) keep the setback corner's fill no more concave than its faces",
+                    fmt_g(reach),
+                    tried.join(", ")
+                )
+            };
+            let refusal = SetbackRefusal::no_room(why, Some(0.0));
+            return Ok(Err(match corner.vertex {
+                Some(vertex) => {
+                    refusal.typed(BlendRefusal::SetbackUncertifiedWithinRails { vertex, reach })
+                }
+                None => refusal,
+            }));
+        }
         let why = if let Some(a) = asked {
             format!(
                 "Fillet Error: no setback up to twice {} keeps the setback corner's fill no more concave than its faces",
                 fmt_g(a.setback)
             )
         } else {
-            "Fillet Error: no setbacks up to twice the rule's within the corner's edges keep its fill no more concave than its faces".to_owned()
+            "Fillet Error: no setbacks within the corner's edges keep its fill no more concave than its faces".to_owned()
         };
         return Ok(Err(SetbackRefusal::no_room(why, Some(0.0))));
     }
     // The planar search's (`certified_scale`, #2382, the fork's 20b1c01): the smallest
     // certifying scale on the grid of thousandths whose neighbour below fails, by bisection
-    // from 1 (the fill at the setbacks themselves, refused) and 2.
-    let hi = bisect_thousandths(1000, 2000, |i| {
+    // from 1 (the fill at the setbacks themselves, refused) and 2. Each trial holds every
+    // setback at its `most`, so a scale past the rails' reach tries the fill at that reach.
+    let top = (hi_scale * 1000.0) as i32;
+    let hi = bisect_thousandths(1000, top, |i| {
         let at = growth.trial(pseudo, corner, solvers, f64::from(i) / 1000.0)?;
         Ok::<bool, SolidError>(at.is_some())
     })?;
     let hi = f64::from(hi) / 1000.0;
     let Some(ends) = growth.place(pseudo, corner, solvers, hi)? else {
-        return Err(err());
+        return Err(unbuildable(OP_FILL, CornerStep::SetbackGrowthUnplaced));
     };
     // the setbacks the fill needs keep every spring curve on its face, or none is taken
     // (#2343 (d)): the growth finds no smaller one certified, and a spring curve off its face
     // at these is taken to stay off it at every larger one (as the growth takes
     // certification, checked on the cases, not proved)
-    let springs = springs_on_faces(
-        growth.k,
-        growth.target,
-        pseudo,
-        corner,
-        growth.planes,
-        growth.tol,
-    )?;
+    let springs = if curved {
+        springs_on_faces(
+            growth.k,
+            growth.target,
+            pseudo,
+            corner,
+            growth.planes,
+            growth.tol,
+        )?
+    } else {
+        Springs::Clear
+    };
     if matches!(springs, Springs::Leave | Springs::Holds) {
         let what = if springs == Springs::Leave {
             "a spring curve is not shown to stay on its face"
@@ -2038,9 +2339,15 @@ fn grow_curved<S: SetbackSolvers>(
         )));
     }
     if let Some(a) = asked {
-        let room = &corner.setback.as_ref().ok_or_else(err)?.room;
-        let fits_room = room.iter().all(|&r| hi * a.setback + a.ease < r);
-        let builds = if fits_room { hi * a.setback } else { 0.0 };
+        let room = &corner
+            .setback
+            .as_ref()
+            .ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?
+            .room;
+        // the setback the trial at `hi` placed: held at its `most`, the rails' reach (#13647)
+        let grown = growth.most.iter().fold(hi * a.setback, |g, &m| smin(g, m));
+        let fits_room = room.iter().all(|&r| grown + a.ease < r);
+        let builds = if fits_room { grown } else { 0.0 };
         let why = if fits_room {
             format!(
                 "Fillet Error: a setback of {} is too short for the setback corner's fill to stay no more concave than its faces: a setback of {} builds it",
@@ -2051,7 +2358,7 @@ fn grow_curved<S: SetbackSolvers>(
             format!(
                 "Fillet Error: a setback of {} is too short for the setback corner's fill to stay no more concave than its faces, and the {} that would be does not fit on its edges",
                 fmt_g(a.setback),
-                fmt_g(hi * a.setback)
+                fmt_g(grown)
             )
         };
         let refusal = SetbackRefusal::no_room(why, Some(builds));
@@ -2153,8 +2460,9 @@ fn rail_toward_vertex(
     r: f64,
     sign: f64,
 ) -> Result<Option<Vec3>> {
-    let nul = || SolidError::blend_missing(OP_FILL, "the edge or its curve");
-    let vtx = corner.vertex.ok_or_else(nul)?;
+    let vtx = corner
+        .vertex
+        .ok_or_else(|| missing_defect(OP_FILL, WHY_CHECKED))?;
     let Some(t) = rail_direction(face, p, other, q, r, sign) else {
         return Ok(None);
     };
@@ -2182,34 +2490,37 @@ fn corner_springs(
     corner: &FilletCorner,
     planes: &CornerPlanes,
 ) -> Result<core::result::Result<Vec<SpringCurve>, Springs>> {
-    let nul = || {
-        SolidError::blend_missing(
-            OP_FILL,
-            "topology or a solver the corner's spring curves are built from",
-        )
-    };
-    let all = corner.all_eus.as_ref().ok_or_else(nul)?;
-    let sign = if corner.setback.as_ref().ok_or_else(nul)?.convex {
+    let nul = || missing_defect(OP_FILL, WHY_PER_EDGE);
+    let checked = || missing_defect(OP_FILL, WHY_CHECKED);
+    let all = corner.all_eus.as_ref().ok_or_else(checked)?;
+    let sign = if corner.setback.as_ref().ok_or_else(checked)?.convex {
         1.0
     } else {
         -1.0
     };
-    let n = planes.faces.len();
+    // one plane per face, as `corner_planes` and `corner_quadrics` make them
+    let n = planes.planes.len();
     let point = |i: usize| -> Result<Point3> {
-        pseudo.vertex_point(*corner.vertices.get(i).ok_or_else(nul)?)
+        pseudo.vertex_point(
+            *corner
+                .vertices
+                .get(i)
+                .ok_or_else(|| missing_defect(OP_FILL, WHY_VERTICES_CHECKED))?,
+        )
     };
     let mut springs = Vec::new();
+    // (`n` is at least one inside the loop over the planes)
     for (f, plane) in planes.planes.iter().enumerate() {
-        // (no face: no corner, refused by the checked remainders)
-        let before = (f + n - 1).checked_rem(n).ok_or_else(nul)?;
-        let after = (f + 1).checked_rem(n).ok_or_else(nul)?;
+        let before = (f + n - 1) % n;
+        let after = (f + 1) % n;
         let mut ends = [(Point3::ZERO, None); 2];
         // S_f with its mate M_(f+1) on F_(f+1); M_f with its mate S_(f-1) on F_(f-1)
         for (slot, (blend, at, mate, other)) in ends.iter_mut().zip([
             (f, 3 * f + 2, 3 * after, after),
             (before, 3 * f, 3 * before + 2, before),
         ]) {
-            let e = eu1::edge(target, *all.get(blend).ok_or_else(nul)?)?.ok_or_else(nul)?;
+            let eu = *all.get(blend).ok_or_else(nul)?;
+            let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP_FILL, eu))?;
             let p = point(at)?;
             let tangent = rail_toward_vertex(
                 k,
@@ -2252,13 +2563,9 @@ fn springs_on_faces(
     planes: &CornerPlanes,
     tol: f64,
 ) -> Result<Springs> {
-    let nul = || {
-        SolidError::blend_missing(
-            OP_FILL,
-            "topology or a solver the spring curves on the faces are built from",
-        )
-    };
-    let vtx = corner.vertex.ok_or_else(nul)?;
+    let vtx = corner
+        .vertex
+        .ok_or_else(|| missing_defect(OP_FILL, WHY_CHECKED))?;
     let springs = match corner_springs(k, target, pseudo, corner, planes)? {
         Ok(springs) => springs,
         Err(verdict) => return Ok(verdict),
@@ -2291,7 +2598,7 @@ fn springs_on_faces(
     }
     // condition 2: what the corner takes out of each face holds no other edge of it
     Ok(
-        match pieces_hold(k, target, pseudo, corner, planes, &springs, tol, &nul)? {
+        match pieces_hold(k, target, pseudo, corner, planes, &springs, tol)? {
             Decision::Clear => Springs::Clear,
             Decision::Blocked | Decision::Undecided => Springs::Holds,
         },
@@ -2384,16 +2691,22 @@ fn pieces_hold(
     planes: &CornerPlanes,
     springs: &[SpringCurve],
     tol: f64,
-    nul: &dyn Fn() -> SolidError,
 ) -> Result<Decision> {
-    let vtx = corner.vertex.ok_or_else(nul)?;
-    let all = corner.all_eus.as_ref().ok_or_else(nul)?;
+    let nul = || missing_defect(OP_FILL, WHY_PER_EDGE);
+    let checked = || missing_defect(OP_FILL, WHY_CHECKED);
+    let vtx = corner.vertex.ok_or_else(checked)?;
+    let all = corner.all_eus.as_ref().ok_or_else(checked)?;
     let n = planes.faces.len();
     if springs.len() != n {
         return Ok(Decision::Undecided);
     }
     let point = |i: usize| -> Result<Point3> {
-        pseudo.vertex_point(*corner.vertices.get(i).ok_or_else(nul)?)
+        pseudo.vertex_point(
+            *corner
+                .vertices
+                .get(i)
+                .ok_or_else(|| missing_defect(OP_FILL, WHY_VERTICES_CHECKED))?,
+        )
     };
     for (f, ((&face_id, face), spring)) in planes
         .faces
@@ -2402,13 +2715,16 @@ fn pieces_hold(
         .zip(springs)
         .enumerate()
     {
-        let before = (f + n - 1).checked_rem(n).ok_or_else(nul)?;
+        let before = (f + n - 1) % n;
         let (s_f, m_f) = (point(3 * f + 2)?, point(3 * f)?);
         let Ok(plane) = FacePlane::new(face, s_f, m_f) else {
             return Ok(Decision::Undecided);
         };
-        let after_edge = eu1::edge(target, *all.get(f).ok_or_else(nul)?)?.ok_or_else(nul)?;
-        let before_edge = eu1::edge(target, *all.get(before).ok_or_else(nul)?)?.ok_or_else(nul)?;
+        let ring_edge = |at: usize| -> Result<EdgeId> {
+            let eu = *all.get(at).ok_or_else(nul)?;
+            eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP_FILL, eu))
+        };
+        let (after_edge, before_edge) = (ring_edge(f)?, ring_edge(before)?);
         let (Some((after, e_after, along_after)), Some((before_parts, e_before, along_before))) = (
             edge_to_setback(k, target, corner, vtx, after_edge, tol)?,
             edge_to_setback(k, target, corner, vtx, before_edge, tol)?,
@@ -2560,7 +2876,6 @@ fn springs_refusal<S: SetbackSolvers>(
     fills: &[SetBackFill],
     tol: f64,
 ) -> Result<Option<SetbackRefusal>> {
-    let err = || SolidError::blend_failed(OP_FILL, "the spring curves could not be checked");
     let at_base = springs_on_faces(k, target, pseudo, corner, planes, tol)?;
     let (why, test, none, rule) = match at_base {
         Springs::Clear | Springs::Unmade => return Ok(None),
@@ -2577,12 +2892,13 @@ fn springs_refusal<S: SetbackSolvers>(
             "the rule's setbacks take a piece out of a face at the setback corner that holds another edge or loop of the face (or is not shown not to): setbacks of",
         ),
     };
-    let vtx = corner.vertex.ok_or_else(err)?;
+    let checked = || defect(OP_FILL, WHY_CHECKED);
+    let vtx = corner.vertex.ok_or_else(checked)?;
     let asked = set_back_fill_of(fills, vtx);
-    let sb = corner.setback.as_ref().ok_or_else(err)?;
+    let sb = corner.setback.as_ref().ok_or_else(checked)?;
     let base = sb.setbacks.clone();
     if sb.least.len() != base.len() {
-        return Err(err());
+        return Err(bad_input(OP_FILL, CornerInput::EventMalformed, None));
     }
     let mut least_scale: f64 = 0.0;
     for (&l, &s) in sb.least.iter().zip(&base) {
@@ -2595,6 +2911,8 @@ fn springs_refusal<S: SetbackSolvers>(
         tol,
         most: vec![BIG_DOUBLE; base.len()],
         base,
+        ordered_planar_g1: false,
+        rail_bound: None,
     };
     let fit = largest_clear_scale(&growth, least_scale, |scale| {
         Ok(match growth.place(pseudo, corner, solvers, scale)? {
@@ -2665,11 +2983,38 @@ fn past_rails(asked: Option<SetBackFill>, vtx: VertexId, reach: f64) -> SetbackR
     )
 }
 
+/// The refusal of a setback `asked` at `vtx` that overlaps on an edge, `over` the largest
+/// that does not ([`SetbackCorner::asked_overlap`]), once the blends' ends are `gathered`
+/// (#13649): where a far corner cuts a round's rail so near the vertex that a setback at
+/// `over` with its ease is past that cut by more than `tol` (refused there,
+/// [`Gathered::PastRails`]), it names the rails' reach less the ease ([`past_rails`]), else
+/// `over` ([`overlap_refusal`]). Ends not gathered, or far vertices not placed, show no cut:
+/// `over`, which the rails test may then refuse when asked, as on main before #13649.
+fn overlap_or_past_rails(
+    asked: SetBackFill,
+    vtx: VertexId,
+    over: f64,
+    gathered: &Gathered,
+    tol: f64,
+) -> SetbackRefusal {
+    let reach = match gathered {
+        Gathered::Ends(_, _, reaches) => reaches.iter().fold(BIG_DOUBLE, |m, &r| smin(m, r)),
+        Gathered::PastRails { reach } => *reach,
+        Gathered::Refused(_) | Gathered::Unplaced => BIG_DOUBLE,
+    };
+    if over + asked.ease > reach + tol {
+        past_rails(Some(asked), vtx, reach)
+    } else {
+        overlap_refusal(vtx, asked.setback, over)
+    }
+}
+
 /// `SmBlendCorner::BuildSetBackFill` (the fork's 61547af, 1506e2f): the Setback's fill
 /// ([`fill_hole`](crate::blend::blend_setback::fill_hole)), from the blends' surfaces at their end sections, and from it the base
 /// points and the spring curves' halves. `Ok(Err(refusal))` where the fill is refused (its
 /// reason noted), where the setbacks reach past a far corner's cut on a round's rail
-/// ([`past_rails`]), where it stands past a face ([`containment`], certified) farther than the
+/// ([`past_rails`]), where the setback asked overlaps on an edge
+/// ([`overlap_or_past_rails`]), where it stands past a face ([`containment`], certified) farther than the
 /// corner's tolerance, or where the rule's setbacks overflowed. Beside a curved face
 /// (solidcore#2343, the fork's 37c9e1d) a fill refused as uncertified grows its setbacks
 /// with the real rounds (`grow_curved`, placing the setback vertices again through
@@ -2690,42 +3035,56 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     solvers: &mut S,
     fills: &[SetBackFill],
 ) -> Result<core::result::Result<(), SetbackRefusal>> {
-    let nul = || {
-        SolidError::blend_missing(
-            OP_FILL,
-            "topology or a solver the setback fill is built from",
-        )
+    let all = corner
+        .all_eus
+        .clone()
+        .ok_or_else(|| bad_input(OP_FILL, CornerInput::RingNotSet, None))?;
+    let missing_setback = || {
+        corner_input(OP_FILL, CornerInput::EventNotSet, None)
+            .with_status(SM_ERR)
+            .into_error()
     };
-    let err = || SolidError::blend_failed(OP_FILL, "the setback fill could not be built");
-    let all = corner.all_eus.clone().ok_or_else(nul)?;
-    let sb = corner.setback.as_ref().ok_or_else(err)?;
+    let sb = corner.setback.as_ref().ok_or_else(missing_setback)?;
     if sb.overflows {
         return Ok(Err(SetbackRefusal::no_room(
             "Fillet Error: the rounds beside an edge at a setback corner cross past the room on that edge: the blends are larger than their faces allow",
             None,
         )));
     }
+    let asked_overlap = sb.asked_overlap;
     let n = all.len();
     if corner.vertices.len() != 3 * n || corner.edges.len() != 3 * n {
-        return Err(err());
+        return Err(bad_input(OP_FILL, CornerInput::TopologyMismatch, None));
     }
-    let vtx = corner.vertex.ok_or_else(nul)?;
+    let vtx = corner
+        .vertex
+        .ok_or_else(|| bad_setup(OP_FILL, FilletSetUp::CornerVertex, None))?;
     let tol = corner.approx_tol_3d;
     let (convex, order) = (sb.convex, sb.fill_order);
     let Some((planes, curved)) = corner_faces(k, target, vtx, &all, &*solvers, tol, convex)? else {
-        return Err(err());
+        // ClassifySetBack found them
+        return Err(bad_input(OP_FILL, CornerInput::FaceNotAsClassified, None));
     };
 
     // each blend at its end section
-    let (mut surfaces, mut sides) =
-        match gather_ends(k, target, pseudo, corner, &*solvers, &planes.faces, tol)? {
-            Gathered::Ends(surfaces, sides) => (surfaces, sides),
-            Gathered::Refused(why) => return Ok(Err(SetbackRefusal::not_built(why))),
-            Gathered::Unplaced => return Err(err()),
-            Gathered::PastRails { reach } => {
-                return Ok(Err(past_rails(set_back_fill_of(fills, vtx), vtx, reach)))
-            }
-        };
+    let gathered = gather_ends(k, target, pseudo, corner, &*solvers, &planes.faces, tol)?;
+    if let Some(over) = asked_overlap {
+        let asked = set_back_fill_of(fills, vtx).ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?;
+        return Ok(Err(overlap_or_past_rails(asked, vtx, over, &gathered, tol)));
+    }
+    let (surfaces, sides, rail_reaches) = match gathered {
+        Gathered::Ends(surfaces, sides, reaches) => (surfaces, sides, reaches),
+        Gathered::Refused(why) => return Ok(Err(SetbackRefusal::not_built(why))),
+        Gathered::Unplaced => {
+            return Err(SolidError::blend(
+                OP_FILL,
+                BlendFailure::EaseNotBuilt(EaseStop::SetbackVertexOffRail),
+            ))
+        }
+        Gathered::PastRails { reach } => {
+            return Ok(Err(past_rails(set_back_fill_of(fills, vtx), vtx, reach)))
+        }
+    };
     // A corner left open is the Setback's hole, not filled (the fork's ef57570). G1: its face
     // curves are the spring curves, in closed form whatever a fill's heights: no fill is made
     // (OpenSetBackSprings). G2: they come from the fill's least-energy interior, no closed
@@ -2743,46 +3102,134 @@ pub fn build_setback_fill<S: SetbackSolvers>(
             return Ok(Err(refusal));
         }
     }
+    let mixed_planar_g1 = order == 1 && !curved && unequal_radii(&planes.edges);
+    let (mut surfaces, mut sides) = if mixed_planar_g1 {
+        let sb = corner.setback.as_ref().ok_or_else(missing_setback)?;
+        order_round_ends(k, target, vtx, &planes, &sb.setbacks, (surfaces, sides))?
+    } else {
+        (surfaces, sides)
+    };
     let mut stats = FillStats::default();
+    // a corner left open derives its face curves from the fill without building it, and
+    // does not demand its convexity certificate
     let first = fill_hole_counted(
         k,
         &planes.planes,
         &rounds_of(&surfaces, &sides),
         order,
         tol,
+        !open,
         &mut stats,
     );
+    // whether the fill that builds is certified convex
+    let mut certified = false;
     let fill = match first {
-        Ok(fill) => fill,
-        Err(refusal) if !curved || !stats.uncertified => {
+        Ok(fill) => {
+            certified = true;
+            fill
+        }
+        // an uncertified fill grows its setbacks to the least that certifies, with the
+        // real rounds: beside a curved face (its ruling (a) certificate) and for the G2
+        // planar corner (its convexity certificate, #13775); the G1 planar corner's
+        // setbacks were grown before the fill (certified_scale)
+        Err(refusal) if !stats.uncertified || (!curved && order == 1 && !mixed_planar_g1) => {
             return Ok(Err(SetbackRefusal::not_built(refusal.reason.unwrap_or(
                 "Fillet Error: the setback corner's hole cannot be filled",
             ))))
         }
+        // the G2 planar corner's certificate is a degree preference at the setbacks the
+        // rule gave: where no degree certifies, the fill without the certificate builds
+        // as it always did (the owner's requirement: a corner the kernel built before
+        // stays built; the growth that would change the setbacks is a separate
+        // question, #13775)
+        Err(_) if !curved && order == 2 => match fill_hole_counted(
+            k,
+            &planes.planes,
+            &rounds_of(&surfaces, &sides),
+            order,
+            tol,
+            false,
+            &mut stats,
+        ) {
+            Ok(fill) => fill,
+            Err(_) => {
+                return Ok(Err(SetbackRefusal::not_built(
+                    "Fillet Error: the setback corner's hole cannot be filled",
+                )))
+            }
+        },
         Err(_) => {
             let asked = set_back_fill_of(fills, vtx);
-            let sb = corner.setback.as_ref().ok_or_else(err)?;
-            if sb.room.len() != n || sb.setbacks.len() != n {
-                return Err(err());
+            let sb = corner
+                .setback
+                .as_ref()
+                .ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?;
+            if sb.room.len() != n || sb.setbacks.len() != n || rail_reaches.len() != n {
+                return Err(bad_input(OP_FILL, CornerInput::EventMalformed, None));
             }
             let base = sb.setbacks.clone();
+            let ease = asked.map_or(corner.ease_dist, |a| a.ease);
             let mut most = Vec::with_capacity(n);
             for ((&b, &r), e) in base.iter().zip(&sb.room).zip(&planes.edges) {
+                // the G2 fill's least certifying setback can be far past the G1's twice
+                // convention (the box corner's is about five radii, #13775): its growth
+                // is bounded by each edge's room, asked for or not
                 most.push(if asked.is_some() {
                     BIG_DOUBLE
                 } else {
                     smax(b, r - 0.25 * e.radius)
                 });
             }
+            // the largest scale the rooms allow (the growth's search bound)
+            let mut room_scale = f64::INFINITY;
+            for (&b, &m) in base.iter().zip(&most) {
+                if b > 0.0 {
+                    room_scale = room_scale.min(m / b);
+                }
+            }
+            let hi_scale = if curved || mixed_planar_g1 {
+                2.0
+            } else {
+                room_scale
+            };
+            // the rails' reach bounds the growth as the room does (#13647): each edge's
+            // certified reach from a far corner that cuts its round's rails, less the ease
+            // (the least of them for every edge where the setback is asked for, one setback);
+            // `rail_bound` is the least of those that holds a setback below twice it. Never
+            // below the setback it grows from: `gather_ends` admits that one up to `tol` past
+            // its reach, so the growth's range starts there.
+            let mut rail_bound: Option<f64> = None;
+            if ease.is_finite() {
+                if let Some(a) = asked {
+                    let reach = rail_reaches.iter().copied().fold(BIG_DOUBLE, smin);
+                    let cap = smax(a.setback, reach - ease);
+                    if reach < BIG_DOUBLE && cap < hi_scale * a.setback {
+                        rail_bound = Some(cap);
+                        most.fill(cap);
+                    }
+                } else {
+                    for ((m, &b), &reach) in most.iter_mut().zip(&base).zip(&rail_reaches) {
+                        if reach < BIG_DOUBLE {
+                            let limit = smax(b, reach - ease);
+                            if limit < hi_scale * b && limit <= *m {
+                                rail_bound = Some(rail_bound.map_or(limit, |r| smin(r, limit)));
+                            }
+                            *m = smin(*m, limit);
+                        }
+                    }
+                }
+            }
             let growth = Growth {
                 k,
                 target,
                 planes: &planes,
                 tol,
+                ordered_planar_g1: mixed_planar_g1,
                 base,
                 most,
+                rail_bound,
             };
-            match grow_curved(&growth, pseudo, corner, solvers, asked)? {
+            match grow_curved(&growth, pseudo, corner, solvers, asked, curved, hi_scale)? {
                 // the fill where the grown setbacks put the blends' ends, made as a corner
                 // asked for those setbacks would make it
                 Ok((grown_surfaces, grown_sides)) => {
@@ -2794,9 +3241,13 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                         &rounds_of(&surfaces, &sides),
                         order,
                         tol,
+                        !open,
                         &mut stats,
                     ) {
-                        Ok(fill) => fill,
+                        Ok(fill) => {
+                            certified = true;
+                            fill
+                        }
                         Err(refusal) => {
                             return Ok(Err(SetbackRefusal::not_built(refusal.reason.unwrap_or(
                                 "Fillet Error: the setback corner's hole cannot be filled",
@@ -2808,11 +3259,13 @@ pub fn build_setback_fill<S: SetbackSolvers>(
             }
         }
     };
-    let rounds = rounds_of(&surfaces, &sides);
+    let actual_rounds = rounds_of(&surfaces, &sides);
 
     if fill.patches.len() != 2 * n || fill.face.len() != n {
-        return Err(err());
+        return Err(defect(OP_FILL, WHY_FILL_SHAPE));
     }
+    let shape = || missing_defect(OP_FILL, WHY_FILL_SHAPE);
+    let three = || missing_defect(OP_FILL, WHY_VERTICES_CHECKED);
     // (an open corner keeps no fill: no containment, and no definition of its patches)
     let worst = if open {
         None
@@ -2834,13 +3287,13 @@ pub fn build_setback_fill<S: SetbackSolvers>(
 
     // the base points: interior part q's corner (1, 1) on its face
     for q in 0..n {
-        let f = *fill.face.get(q).ok_or_else(nul)?;
+        let f = *fill.face.get(q).ok_or_else(shape)?;
         if f >= n {
-            return Err(err());
+            return Err(defect(OP_FILL, WHY_FILL_SHAPE));
         }
-        let part = fill.patches.get(n + q).ok_or_else(nul)?;
+        let part = fill.patches.get(n + q).ok_or_else(shape)?;
         let base = part.evaluate_point(part.natural_uv_domain().max())?;
-        let bv = *corner.vertices.get(3 * f + 1).ok_or_else(nul)?;
+        let bv = *corner.vertices.get(3 * f + 1).ok_or_else(three)?;
         pseudo.set_vertex_point(bv, base)?;
         pseudo
             .fillet_vertex_mut(bv)?
@@ -2851,14 +3304,18 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     // from the blend's end to the base point), the one from that rail end to that base point
     for f in 0..n {
         for kk in 0..2 {
-            let e = *corner.edges.get(3 * f + kk).ok_or_else(nul)?;
+            let e = *corner.edges.get(3 * f + kk).ok_or_else(three)?;
             let rail_end = *corner
                 .vertices
                 .get(3 * f + if kk == 0 { 0 } else { 2 })
-                .ok_or_else(nul)?;
-            let base = *corner.vertices.get(3 * f + 1).ok_or_else(nul)?;
+                .ok_or_else(three)?;
+            let base = *corner.vertices.get(3 * f + 1).ok_or_else(three)?;
             if !pseudo.fillet_vertex(rail_end)?.is_processed() {
-                return Err(err());
+                return Err(bad_input(
+                    OP_FILL,
+                    CornerInput::VertexNotProcessed,
+                    Some(EntityRef::Vertex(rail_end)),
+                ));
             }
             let rail_pt = pseudo.vertex_point(rail_end)?;
             let base_pt = pseudo.vertex_point(base)?;
@@ -2869,7 +3326,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                     if fill.face.get((m + ee) % n).copied() != Some(f) {
                         continue;
                     }
-                    let patch = fill.patches.get(m).ok_or_else(nul)?;
+                    let patch = fill.patches.get(m).ok_or_else(shape)?;
                     let dom = patch.natural_uv_domain();
                     let v = if ee == 0 { dom.min().y } else { dom.max().y };
                     let at_end = patch.evaluate_point(Point2::new(dom.min().x, v))?;
@@ -2891,10 +3348,16 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                     best_off = off;
                 }
             }
-            let mut best = best.ok_or_else(nul)?;
+            // no side within reach of the rail end and base point at all
+            let mut best = best.ok_or_else(|| {
+                unbuildable_missing(OP_FILL, CornerStep::SetbackSpringSideOffRailEnd)
+            })?;
             if best_off > tol {
                 // the fill's spring side ends where the blend's section meets the face
-                return Err(err());
+                return Err(unbuildable(
+                    OP_FILL,
+                    CornerStep::SetbackSpringSideOffRailEnd,
+                ));
             }
             if kk == 1 {
                 // B-S: from the base point to the rail end
@@ -2917,12 +3380,13 @@ pub fn build_setback_fill<S: SetbackSolvers>(
         Some(worst) => Some(keep_definition(
             k,
             &planes.planes,
-            &rounds,
+            &actual_rounds,
             order,
             tol,
             convex,
             worst,
             &fill,
+            certified,
         )?),
         _ => None,
     };
@@ -2948,30 +3412,36 @@ fn open_setback_springs(
     planes: &[Face],
     edges: &[Edge],
 ) -> Result<core::result::Result<(), SetbackRefusal>> {
-    let nul = || {
-        SolidError::blend_missing(
-            OP_FILL,
-            "topology or a solver the open setback's springs are built from",
-        )
-    };
-    let err = || SolidError::blend_failed(OP_FILL, "the open setback's springs could not be built");
-    let n = corner.all_eus.as_ref().ok_or_else(nul)?.len();
+    let n = corner
+        .all_eus
+        .as_ref()
+        .ok_or_else(|| missing_defect(OP_FILL, WHY_CHECKED))?
+        .len();
     if corner.vertices.len() != 3 * n
         || corner.edges.len() != 3 * n
         || planes.len() != n
         || edges.len() != n
     {
-        return Err(err());
+        return Err(defect(
+            OP_FILL,
+            "the setback fill checked three corner vertices and edges per edge, and found a plane and an edge per ring edge use",
+        ));
     }
+    let nul = || missing_defect(OP_FILL, WHY_PER_EDGE);
+    let three = || missing_defect(OP_FILL, WHY_VERTICES_CHECKED);
     let tol = corner.approx_tol_3d;
     for f in 0..n {
-        let fv_m = *corner.vertices.get(3 * f).ok_or_else(nul)?;
-        let fv_b = *corner.vertices.get(3 * f + 1).ok_or_else(nul)?;
-        let fv_s = *corner.vertices.get(3 * f + 2).ok_or_else(nul)?;
-        if !pseudo.fillet_vertex(fv_m)?.is_processed()
-            || !pseudo.fillet_vertex(fv_s)?.is_processed()
-        {
-            return Err(err());
+        let fv_m = *corner.vertices.get(3 * f).ok_or_else(three)?;
+        let fv_b = *corner.vertices.get(3 * f + 1).ok_or_else(three)?;
+        let fv_s = *corner.vertices.get(3 * f + 2).ok_or_else(three)?;
+        for fv in [fv_m, fv_s] {
+            if !pseudo.fillet_vertex(fv)?.is_processed() {
+                return Err(bad_input(
+                    OP_FILL,
+                    CornerInput::VertexNotProcessed,
+                    Some(EntityRef::Vertex(fv)),
+                ));
+            }
         }
         let p = pseudo.vertex_point(fv_m)?;
         let q = pseudo.vertex_point(fv_s)?;
@@ -2987,7 +3457,8 @@ fn open_setback_springs(
         let det = d11 * d22 - d12 * d12;
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // the fork's `!( |det| > zero )`: NaN fails
         if !(det.abs() > EFF_ZERO) {
-            return Err(err()); // rails along one line: ClassifySetBack takes no two edges G1
+            // rails along one line: ClassifySetBack takes no two edges G1
+            return Err(unbuildable(OP_FILL, CornerStep::OpenSetbackRailsParallel));
         }
         let a = (r1 * d22 - r2 * d12) / det;
         let x = p + dp * a;
@@ -2998,7 +3469,7 @@ fn open_setback_springs(
             .set_status(FilStatus::Processed);
         let plane = planes.get(f).ok_or_else(nul)?;
         for kk in 0..2 {
-            let e = *corner.edges.get(3 * f + kk).ok_or_else(nul)?;
+            let e = *corner.edges.get(3 * f + kk).ok_or_else(three)?;
             // M-B: P to B; B-S: B to Q
             let points = if kk == 0 {
                 [p, (p + x) * 0.5, base]
@@ -3058,9 +3529,9 @@ fn one_weight_polynomial(curve: &mut BSplineCurve) -> Result<()> {
     }
     let points = curve.control_points()?;
     let Some(w0) = points.first().map(|c| c.w) else {
-        return Err(SolidError::blend_missing(
+        return Err(missing_defect(
             OP_FILL,
-            "the curve's first control point",
+            "a rational B-spline curve has control points",
         ));
     };
     if points.iter().skip(1).any(|c| c.w != w0) {
@@ -3090,12 +3561,13 @@ fn keep_definition(
     convex: bool,
     worst: f64,
     fill: &Fill,
+    certified: bool,
 ) -> Result<Arc<SetbackFill>> {
-    let definition = SetbackFill::create(k, faces, rounds, order, tol, convex, worst)?;
-    if !definition.is_fill(&definition.refill(k)?, &fill.patches) {
-        return Err(SolidError::blend_failed(
+    let definition = SetbackFill::create(k, faces, rounds, order, tol, convex, worst, certified)?;
+    if !definition.is_fill(&definition.refill(k, certified)?, &fill.patches) {
+        return Err(defect(
             OP_FILL,
-            "the fill's definition does not rebuild its patches",
+            "the fill's definition, run again, rebuilds the fill's own patches",
         ));
     }
     Ok(Arc::new(definition))
@@ -3116,25 +3588,29 @@ pub fn create_setback_patches(
     corner: &mut FilletCorner,
     env: &mut CornerPatchEnv<'_, '_>,
 ) -> Result<()> {
-    let nul =
-        || SolidError::blend_missing(OP_PATCHES, "the setback corner's event, fill or topology");
     if corner.setback.as_ref().is_some_and(|sb| sb.open) {
         return Ok(()); // an open G1 corner: its hole is left (OpenSetBackSprings)
     }
-    let n = corner.all_eus.as_ref().ok_or_else(nul)?.len();
+    let n = corner
+        .all_eus
+        .as_ref()
+        .ok_or_else(|| bad_input(OP_PATCHES, CornerInput::RingNotSet, None))?
+        .len();
     let fill = corner
         .setback
         .as_mut()
-        .and_then(|sb| sb.fill.take())
-        .ok_or_else(nul)?;
+        .ok_or_else(|| bad_input(OP_PATCHES, CornerInput::EventNotSet, None))?
+        .fill
+        .take()
+        .ok_or_else(|| bad_input(OP_PATCHES, CornerInput::FacesNotBuilt, None))?;
     if fill.patches.len() != 2 * n {
-        return Err(SolidError::blend_failed(
-            OP_PATCHES,
-            "the fill does not hold two patches per round",
-        ));
+        return Err(bad_input(OP_PATCHES, CornerInput::EventMalformed, None));
     }
     let definition = corner.setback.as_ref().and_then(|sb| sb.definition.clone());
-    let fillet = env.fillet.as_mut().ok_or_else(nul)?;
+    let fillet = env
+        .fillet
+        .as_mut()
+        .ok_or_else(|| bad_input(OP_PATCHES, CornerInput::FilletBrepNotGiven, None))?;
     for (p, patch) in fill.patches.into_iter().enumerate() {
         let dom = patch.natural_uv_domain();
         let (u0, u1, v0, v1) = (dom.min().x, dom.max().x, dom.min().y, dom.max().y);
@@ -3214,7 +3690,12 @@ pub fn create_setback_patches(
             &face_ref,
             &mut fillet.notify,
         )?;
-        let face = made.face.ok_or_else(nul)?;
+        let face = made.face.ok_or_else(|| {
+            missing_defect(
+                OP_PATCHES,
+                "making a setback patch's face returned no face, though the face construction succeeded",
+            )
+        })?;
         // the corner's patch faces (SmFilletCorner::GetPatchFaces, the stitch)
         corner.surfaces.push(surface);
         corner.surface_faces.push(face);
@@ -3237,18 +3718,14 @@ mod tests {
         (b, e, v)
     }
 
-    /// An edge without a curve has no direction away from its vertex: a typed `Missing`
-    /// failure, with the null-pointer status the bare status had.
+    /// An edge without a curve has no direction away from its vertex: the body's edge
+    /// without a curve, named, with the null-pointer status the bare status had.
     #[test]
-    fn an_edge_without_a_curve_is_a_typed_missing_failure() {
+    fn an_edge_without_a_curve_is_named() {
         let (b, e, v) = box_with_curveless_edge();
         let err = away_from(&Kernel::default(), &b, e, v).unwrap_err();
-        assert_eq!(
-            err.blend_failure(),
-            Some(&crate::error::blend::BlendFailure::Missing(
-                "the edge or its curve"
-            ))
-        );
+        assert_eq!(err.blend_failure(), Some(&BlendFailure::EdgeWithoutCurve));
+        assert_eq!(err.entity(), Some(EntityRef::Edge(e)));
         assert_eq!(err.operation(), OP_CLASSIFY);
         assert_eq!(
             crate::error::upstream_status(&err),

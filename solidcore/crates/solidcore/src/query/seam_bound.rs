@@ -104,9 +104,10 @@ use crate::curve::curve::p2::{Curve as SmCurve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::query::continuity::SEAM_PARTS;
-use crate::query::curve_surface_gap::{correspondence, piece as gap_piece, NetSurface};
+use crate::query::curve_surface_gap::{correspondence, piece_bound as gap_piece, NetSurface};
 use crate::surface::surface::Surface;
 use crate::topology::{Brep, EdgeId};
 
@@ -135,10 +136,56 @@ pub struct SeamAngleEnclosure {
 
 /// One side prepared: its net, its correspondence and its sides collapsed to a point
 /// (`NetSurface::collapsed_sides`).
+///
+/// `last_gap` and `last_reach` hold the last piece gap ([`Side::piece_gap`]) and foot bound
+/// ([`Side::feet_reach`]) computed, with their arguments' bits: a piece's bound asks each
+/// twice with the same arguments (fact 4, then facts 1 and 2 where fact 4 does not close),
+/// and the value kept is the one computed afresh, bit for bit.
 struct Side {
     net: NetSurface,
     w: NurbsCurve,
     collapsed: Vec<(bool, bool, V3<f64>)>,
+    last_gap: core::cell::Cell<Option<([u64; 2], Option<f64>)>>,
+    last_reach: core::cell::Cell<Option<([u64; 5], Option<f64>)>>,
+}
+
+impl Side {
+    /// The gap bound over the piece `[a, b]` ([`super::curve_surface_gap`]'s, its ends and
+    /// its term), `None` where it is not proved.
+    fn piece_gap(&self, cn: &NurbsCurve, a: f64, b: f64) -> Result<Option<f64>> {
+        let key = [a.to_bits(), b.to_bits()];
+        if let Some((k, gap)) = self.last_gap.get() {
+            if k == key {
+                return Ok(gap);
+            }
+        }
+        let gap = match gap_piece(cn, &self.w, &self.net, a, b) {
+            Ok(Some((ends, term))) => Some(round_up(ends + term)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => None,
+        };
+        self.last_gap.set(Some((key, gap)));
+        Ok(gap)
+    }
+
+    /// [`feet_reach`] on this side's net.
+    fn feet_reach(&self, u: Ivl, v: Ivl, gap: f64) -> Result<Option<f64>> {
+        let key = [
+            u.lo.to_bits(),
+            u.hi.to_bits(),
+            v.lo.to_bits(),
+            v.hi.to_bits(),
+            gap.to_bits(),
+        ];
+        if let Some((k, reach)) = self.last_reach.get() {
+            if k == key {
+                return Ok(reach);
+            }
+        }
+        let reach = feet_reach(&self.net, u, v, gap)?;
+        self.last_reach.set(Some((key, reach)));
+        Ok(reach)
+    }
 }
 
 /// A part of a box of feet (fact 2): the unit normal at its centre and the angle `δ` within
@@ -214,7 +261,7 @@ fn chord_angle_hi(c: f64) -> f64 {
     if half.is_nan() || half >= 1.0 {
         return std::f64::consts::PI;
     }
-    round_up(2.0 * half.max(0.0).asin() * (1.0 + ASIN_ROUNDING))
+    round_up(2.0 * det::asin(half.max(0.0)) * (1.0 + ASIN_ROUNDING))
 }
 
 /// `2 asin(c / 2)` rounded down.
@@ -223,7 +270,7 @@ fn chord_angle_lo(c: f64) -> f64 {
     if half <= 0.0 {
         return 0.0;
     }
-    round_down(2.0 * half.min(1.0).asin() * (1.0 - ASIN_ROUNDING)).max(0.0)
+    round_down(2.0 * det::asin(half.min(1.0)) * (1.0 - ASIN_ROUNDING)).max(0.0)
 }
 
 /// The surface's partials up to `lk` over the parameter box `u x v`, with the slack of a box
@@ -313,8 +360,10 @@ fn normal_lipschitz(p: &Partials<Ivl>) -> Option<f64> {
 
 /// The box of feet `F = W ± ρ` for a correspondence sweeping `u x v` with gap at most `gap`
 /// (fact 1), `None` where the foot bound does not close.
-fn feet_box(net: &NetSurface, u: Ivl, v: Ivl, gap: f64) -> Result<Option<(Ivl, Ivl)>> {
-    Ok(feet_reach(net, u, v, gap)?.map(|rho| (grow(u, rho), grow(v, rho))))
+fn feet_box(side: &Side, u: Ivl, v: Ivl, gap: f64) -> Result<Option<(Ivl, Ivl)>> {
+    Ok(side
+        .feet_reach(u, v, gap)?
+        .map(|rho| (grow(u, rho), grow(v, rho))))
 }
 
 /// `a` widened by `by` each way, rounded outward.
@@ -595,7 +644,7 @@ fn cut(a: Ivl, lines: &[f64]) -> Vec<Ivl> {
 /// [`apex_cones`]; `c` encloses the curve's points).
 fn cones(side: &Side, u: Ivl, v: Ivl, gap: f64, c: V3<Ivl>) -> Result<Option<Vec<Cone>>> {
     let net = &side.net;
-    if let Some(regular) = regular_cones(net, u, v, gap, c)? {
+    if let Some(regular) = regular_cones(side, u, v, gap, c)? {
         return Ok(Some(regular));
     }
     for &(across_u, at_max, apex) in &side.collapsed {
@@ -607,14 +656,9 @@ fn cones(side: &Side, u: Ivl, v: Ivl, gap: f64, c: V3<Ivl>) -> Result<Option<Vec
 }
 
 /// [`cones`] by facts 1 and 2 alone.
-fn regular_cones(
-    net: &NetSurface,
-    u: Ivl,
-    v: Ivl,
-    gap: f64,
-    c: V3<Ivl>,
-) -> Result<Option<Vec<Cone>>> {
-    let Some((fu, fv)) = feet_box(net, u, v, gap)? else {
+fn regular_cones(side: &Side, u: Ivl, v: Ivl, gap: f64, c: V3<Ivl>) -> Result<Option<Vec<Cone>>> {
+    let net = &side.net;
+    let Some((fu, fv)) = feet_box(side, u, v, gap)? else {
         return Ok(None);
     };
     let (fu, fv) = nearest_box(net, (fu, fv), c)?;
@@ -885,7 +929,7 @@ fn apex_cones(
         if !tan.is_finite() {
             return Ok(None);
         }
-        let delta = round_up(tan.atan() * (1.0 + ASIN_ROUNDING));
+        let delta = round_up(det::atan(tan) * (1.0 + ASIN_ROUNDING));
         out.push(Cone { n, delta });
     }
     Ok(Some(out))
@@ -928,11 +972,10 @@ fn both_cones(cn: &NurbsCurve, sides: &[Side; 2], t: Ivl) -> Result<Option<[Vec<
             };
             g
         } else {
-            match gap_piece(cn, &side.w, &side.net, t.lo, t.hi) {
-                Ok(Some((ends, term))) => round_up(ends + term),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Ok(None) | Err(_) => return Ok(None),
-            }
+            let Some(gap) = side.piece_gap(cn, t.lo, t.hi)? else {
+                return Ok(None);
+            };
+            gap
         };
         let Some(cs) = cones(side, w.x, w.y, gap, c)? else {
             return Ok(None);
@@ -1043,7 +1086,7 @@ fn seam_side(side: &Side, t: Ivl, m: f64, gap: f64) -> Result<Option<SeamSide>> 
         return Ok(None);
     };
     // the feet: within rho of W(t) (fact 1), their normals within D rho of n(W(t))
-    let Some(rho) = feet_reach(net, w0.x, w0.y, gap)? else {
+    let Some(rho) = side.feet_reach(w0.x, w0.y, gap)? else {
         return Ok(None);
     };
     let feet = if rho == 0.0 {
@@ -1110,10 +1153,8 @@ fn seam_piece_upper(cn: &NurbsCurve, sides: &[Side; 2], a: f64, b: f64) -> Resul
     }
     let mut out: Vec<SeamSide> = Vec::with_capacity(2);
     for side in sides {
-        let gap = match gap_piece(cn, &side.w, &side.net, a, b) {
-            Ok(Some((ends, term))) => round_up(ends + term),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Ok(None) | Err(_) => return Ok(None),
+        let Some(gap) = side.piece_gap(cn, a, b)? else {
+            return Ok(None);
         };
         let Some(s) = seam_side(side, t, m, gap)? else {
             return Ok(None);
@@ -1197,7 +1238,13 @@ fn prepare(
             return Ok(None);
         };
         let collapsed = net.collapsed_sides();
-        prepared.push(Side { net, w, collapsed });
+        prepared.push(Side {
+            net,
+            w,
+            collapsed,
+            last_gap: core::cell::Cell::new(None),
+            last_reach: core::cell::Cell::new(None),
+        });
     }
     let Ok(sides): std::result::Result<[Side; 2], _> = prepared.try_into() else {
         return Ok(None);
@@ -1452,7 +1499,7 @@ mod tests {
     #[test]
     fn two_planes_enclose_their_angle() {
         let k = Kernel::default();
-        let alpha = 1.0e-3_f64.atan();
+        let alpha = det::atan(1.0e-3_f64);
         let (flat, tilted) = (leaning(0.0, 0.0), leaning(1.0e-3, 0.0));
         let e = seam_angle_enclosure(
             &k,
@@ -1477,7 +1524,7 @@ mod tests {
     fn a_leaning_surface_encloses_its_largest_angle() {
         let k = Kernel::default();
         let (a, b) = (1.0e-3_f64, 2.0e-3_f64);
-        let most = (a + b).atan();
+        let most = det::atan(a + b);
         let (flat, lean) = (leaning(0.0, 0.0), leaning(a, b));
         let below = most + 1.0e-7;
         let e = seam_angle_enclosure(
@@ -1492,7 +1539,7 @@ mod tests {
         assert!(e.lower <= most && most <= e.upper, "{e:?} against {most:e}");
         assert!(e.upper <= below, "{e:?} against {below:e}");
         // over half the curve the largest angle is at x = 1/2
-        let half = (a + 0.25 * b).atan();
+        let half = det::atan(a + 0.25 * b);
         let e = seam_angle_enclosure(
             &k,
             &x_axis(),
@@ -1519,7 +1566,7 @@ mod tests {
         let k = Kernel::default();
         let (b, e) = (0.5_f64, 1.0e-3_f64);
         let (one, two) = (leaning(0.0, b), leaning(e, b));
-        let limit = e.atan() * 1.2;
+        let limit = det::atan(e) * 1.2;
         let interval = Extent1d::from_min_max(0.0, 1.0);
         assert!(seam_angle_within(
             &k,
@@ -1546,7 +1593,7 @@ mod tests {
             &x_axis(),
             interval,
             [&one, &two],
-            e.atan() * (1.0 - 1.0e-6),
+            det::atan(e) * (1.0 - 1.0e-6),
             1 << 12
         )
         .unwrap());
@@ -1577,7 +1624,7 @@ mod tests {
         .unwrap();
         let triangle = Surface::from(BSplineSurface::from_nurb(s, false));
         let flat = leaning(0.0, 0.0);
-        let angle = a.atan();
+        let angle = det::atan(a);
         let e = seam_angle_enclosure(
             &k,
             &x_axis(),

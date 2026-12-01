@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::check::{located, whole};
 use super::types::{not_blank_pattern, present};
+use crate::PickMode;
 
 /// Assistant visibility is UI-owned and takes no parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -18,6 +19,27 @@ pub struct AssistantParams {}
 /// Headless sessions refuse Assistant display requests and produce no result.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AssistantResult {}
+
+/// Reset the connected app's saved application bar. No design or parameters are needed.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AppBarResetParams {}
+
+/// Validate access to the app-owned editor. Only an interactive start toggles its tray.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AppBarCustomizeParams {}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AppBarCustomizeResult {
+    pub available: bool,
+}
+
+/// Validated reset request; the connected app applies it to its toolbar preferences.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AppBarResetResult {
+    pub reset: bool,
+}
 
 /// Command search is UI-owned and takes no parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -126,6 +148,9 @@ pub struct CheckpointResult {
     /// dropped (`forget`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<bool>,
+    /// True when restoring reattaches or removes a transient Form editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_restored: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -515,7 +540,7 @@ pub struct TimelineDeleteResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A feature that failed once something was deleted.
+/// A feature that worked before a change and now fails to build.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FailingFeature {
     /// The feature's name.
@@ -617,6 +642,12 @@ marker_params!(
     "Move the history marker right after a feature, or to a number of features from the start, or to the end: the features after it are not built, and the selection is cleared. `timeline.rollback` does the same."
 );
 
+/// `timeline.step_back` and `timeline.step_forward` take no parameters: the marker steps one
+/// feature from where it is now.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct TimelineStepParams {}
+
 /// What `timeline.rollback` and `timeline.roll_to` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineMarkerResult {
@@ -691,6 +722,9 @@ fn suppressed_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::E
 pub struct TimelineSuppressResult {
     #[serde(flatten)]
     pub changed: SuppressChanged,
+    /// Features that worked before the change and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -754,6 +788,9 @@ pub struct TimelineEditResult {
     pub recomputed: usize,
     /// How many features took an earlier result for the same inputs instead of being rebuilt.
     pub restored: usize,
+    /// Features that worked before the edit and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -855,6 +892,9 @@ pub struct FeatureInfo {
     pub inputs: Vec<FeatureInput>,
     /// Why the feature fails to build; null when it doesn't.
     pub error: Option<String>,
+    /// The stable code of the kernel call it fails with; present only when it fails with one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<super::inspect::ErrorCodeReply>,
     /// A warning the feature built with; null when there is none.
     pub warning: Option<String>,
 }
@@ -1162,7 +1202,7 @@ impl JsonSchema for CommandParams {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "The parameters of the feature's command, as `describe_command` shows them for it: the feature is rebuilt from them. Keys it takes that this leaves out take their defaults, except that some are kept from the feature being edited: an extrude's or revolve's `convention` and an extrude's run-to body, a feature's `participants`, a frame member's `names` (when `body_name` is unchanged), a thread's old size, a perforation's outline and an emboss's face. Any value is read here and passed on, and the command refuses what is not its parameters. `name` is ignored: the feature keeps its name.",
+            "description": "The parameters of the feature's command, as `describe_command` shows them for it: the feature is rebuilt from them. Keys it takes that this leaves out take their defaults, except that some are kept from the feature being edited: an extrude's or revolve's `convention` and an extrude's run-to body, a feature's `participants`, a frame member's `names` (when `body_name` is unchanged) and `next_pair`, a thread's old size, a perforation's outline and an emboss's face. Any value is read here and passed on, and the command refuses what is not its parameters. `name` is ignored: the feature keeps its name. Body and feature patterns accept `body_name_start` (integer >= 0, default 1) and a `body_name_template` string or a `body_names` list of pinned names; giving both is refused.",
             "type": "object"
         })
     }
@@ -1336,7 +1376,8 @@ pub struct TimelineMovedToGroup {
 
 /// Move features and folders (with everything in them) to a place in the timeline and into a
 /// folder, together, as one block and one undo step. The block keeps the order its features had.
-/// Give at least one of `features` and `groups`. Refused when a feature that worked would fail.
+/// Give at least one of `features` and `groups`. Refused when a feature that worked would fail,
+/// unless `allow_errors` is true.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = move_many_needs_an_item)]
 pub struct TimelineMoveManyParams {
@@ -1365,6 +1406,11 @@ pub struct TimelineMoveManyParams {
     #[serde(default, deserialize_with = "active_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub active: Option<bool>,
+    /// True: make the move even when it breaks features that worked; they are listed in `broken`.
+    /// Default: false, the move is refused. `null` is read as absent.
+    #[serde(default, deserialize_with = "allow_errors_flag", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub allow_errors: Option<bool>,
 }
 
 /// What `timeline.move_many` returns.
@@ -1379,6 +1425,10 @@ pub struct TimelineMoved {
     pub group: Option<u64>,
     /// The slot asked for, as a whole number of at least 0.
     pub position: usize,
+    /// With `allow_errors`: the features the move broke; empty when it broke none. Absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<Vec<BrokenFeature>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1514,7 +1564,10 @@ pub struct TimelineRedefineParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CommandId")]
     pub command: Option<CommandId>,
-    /// That command's parameters. Default: none.
+    /// That command's parameters. Body and feature patterns also accept
+    /// `body_name_start`, an integer >= 0 (default 1), and `body_name_template`,
+    /// a nonempty string. `body_name_template` cannot be used with `body_names`.
+    /// Default: none.
     #[serde(default)]
     pub params: Option<CommandParams>,
 }
@@ -1541,28 +1594,107 @@ pub struct TimelineRedefined {
     pub param_warnings: Vec<String>,
 }
 
+/// Choose what a click on the model picks while no dialog or tool takes the pick: faces, edges
+/// and vertices; the face's whole body; the feature that made it; the innermost placement or the
+/// top-level component holding it; or sketch geometry only. A window setting: the design, its
+/// history and the selection are untouched.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SelectModeParams {
+    /// The selection mode.
+    #[serde(deserialize_with = "pick_mode")]
+    #[schemars(schema_with = "pick_mode_schema")]
+    pub mode: PickMode,
+}
+
+/// A selection mode, read by the handler's own reader.
+fn pick_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PickMode, D::Error> {
+    crate::cmd::pick_mode(&Value::deserialize(d)?).map_err(|e| serde::de::Error::custom(whole(e)))
+}
+
+/// The modes' ids, as one string enum.
+fn pick_mode_schema(_: &mut SchemaGenerator) -> Schema {
+    let ids: Vec<Value> = PickMode::ALL.iter().filter_map(|m| serde_json::to_value(m).ok()).collect();
+    json_schema!({
+        "description": "faces (faces, edges and vertices), bodies, features, parts (the innermost placement), components (the top-level placement) or sketch (sketch curves, points and profiles).",
+        "type": "string",
+        "enum": ids
+    })
+}
+
+/// What `select.mode` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SelectModeResult {
+    /// The selection mode now on.
+    #[schemars(schema_with = "pick_mode_schema")]
+    pub mode: PickMode,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
     use super::{
         AssistantParams, CheckpointParams, CheckpointResult, DialogOkParams, FeatureKeys, FeatureRef, FeatureSelection, FolderId, FolderIds,
-        MarkerPosition, NewName, PaletteParams, RedoParams, RedoResult, RepeatParams, RestoreCheckpointParams, SetFields, TimelineComputeAllParams,
-        TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
-        TimelineEditResult, TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineRenameParams, TimelineRenameResult,
-        TimelineRollToParams, TimelineRollbackParams, TimelineSuppressParams, TimelineSuppressResult, ToggleVisibilityParams, UndoParams, UndoResult,
+        MarkerPosition, NewName, PaletteParams, RedoParams, RedoResult, RepeatParams, RestoreCheckpointParams, SelectModeParams, SelectModeResult,
+        SetFields, TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
+        TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult,
+        TimelineRenameParams, TimelineRenameResult, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
+        TimelineSuppressResult, ToggleVisibilityParams, UndoParams, UndoResult,
     };
     use super::{
         TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
         TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineReorderManyParams, TimelineReorderParams,
         TimelineReordered, TimelineReorderedMany, TimelineUngroupParams, TimelineUngrouped,
     };
-    use crate::Session;
     use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
     use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
+    use crate::{PickMode, Session};
+
+    #[test]
+    fn app_bar_customize_has_an_empty_contract_and_typed_reply() {
+        let spec = crate::find_command("ui.appBarCustomize").unwrap();
+        let contract = spec.contract.unwrap();
+        assert!(contract.allowed_keys().is_empty());
+        assert!(contract.check(&json!({})).is_empty());
+        for input in [json!({"open":true}), json!([]), json!(false), json!(5), json!("customize")] {
+            assert!(!contract.check(&input).is_empty(), "{input}");
+        }
+        let mut session = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        assert!(session.execute(spec.id, &json!({"open":true})).is_err());
+        let reply = session.execute(spec.id, &json!({})).unwrap();
+        let output = spec.output.unwrap()();
+        assert_eq!(reply, json!({"available":true}));
+        assert!(conforms(output.as_value(), output.as_value(), &reply));
+    }
+
+    #[test]
+    fn app_bar_reset_has_an_empty_contract_and_a_typed_reply() {
+        let spec = crate::find_command("ui.appBarReset").unwrap();
+        let contract = spec.contract.unwrap();
+        assert!(contract.allowed_keys().is_empty());
+        assert!(contract.check(&json!({})).is_empty());
+        for input in [json!({"reset":false}), json!([]), json!(false), json!(5), json!("reset")] {
+            assert!(!contract.check(&input).is_empty(), "{input}");
+        }
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        let error = s.execute(spec.id, &json!({"reset":false})).unwrap_err().to_string();
+        assert!(error.contains("unknown key `reset`"), "{error}");
+        let value = s.execute(spec.id, &json!({})).unwrap();
+        assert_eq!(value, json!({"reset":true}));
+        let output = spec.output.unwrap()();
+        assert_eq!(output.as_value().pointer("/properties/reset/type"), Some(&json!("boolean")));
+        assert_eq!(output.as_value().get("required"), Some(&json!(["reset"])));
+        assert!(conforms(output.as_value(), output.as_value(), &value));
+    }
 
     #[test]
     fn schemas_and_the_key_check_agree() {
+        assert_keys(input_schema_for::<super::AppBarCustomizeParams>(), &[]);
+        assert_keys(input_schema_for::<super::AppBarResetParams>(), &[]);
         assert_keys(input_schema_for::<RepeatParams>(), &[]);
         assert_keys(input_schema_for::<AssistantParams>(), &[]);
         assert_keys(input_schema_for::<PaletteParams>(), &[]);
@@ -1577,6 +1709,7 @@ mod tests {
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);
         assert_keys(input_schema_for::<TimelineRollbackParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineRollToParams>(), &["feature", "position"]);
+        assert_keys(input_schema_for::<TimelineStepParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDependentsParams>(), &["feature"]);
         assert_keys(input_schema_for::<TimelineSuppressParams>(), &["feature", "features", "groups", "suppressed"]);
         assert_keys(input_schema_for::<TimelineEditParams>(), &["feature", "set"]);
@@ -1585,10 +1718,11 @@ mod tests {
         assert_keys(input_schema_for::<TimelineUngroupParams>(), &["group", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameGroupParams>(), &["group", "name"]);
         assert_keys(input_schema_for::<TimelineMoveToGroupParams>(), &["features", "group", "groups", "joints"]);
-        assert_keys(input_schema_for::<TimelineMoveManyParams>(), &["active", "features", "group", "groups", "position"]);
+        assert_keys(input_schema_for::<TimelineMoveManyParams>(), &["active", "allow_errors", "features", "group", "groups", "position"]);
         assert_keys(input_schema_for::<TimelineReorderParams>(), &["active", "allow_errors", "feature", "position"]);
         assert_keys(input_schema_for::<TimelineReorderManyParams>(), &["active", "allow_errors", "features", "position"]);
         assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params"]);
+        assert_keys(input_schema_for::<SelectModeParams>(), &["mode"]);
     }
 
     #[test]
@@ -1710,6 +1844,7 @@ mod tests {
             ("timeline.move_many", json!({"features": [1], "position": 1e9})),
             ("timeline.move_many", json!({"features": [1], "position": 0, "active": "yes"})),
             ("timeline.move_many", json!({"features": [1], "position": 0, "group": "a"})),
+            ("timeline.move_many", json!({"features": [1], "position": 0, "allow_errors": 0})),
             ("timeline.reorder", json!({})),
             ("timeline.reorder", json!({"feature": 1})),
             ("timeline.reorder", json!({"feature": null, "position": 0})),
@@ -1731,7 +1866,30 @@ mod tests {
             ("timeline.redefine", json!({"feature": true, "command": "solid.box"})),
             ("timeline.redefine", json!({"feature": 1, "command": "solid.nope"})),
             ("timeline.redefine", json!({"feature": 1, "command": "file.save"})),
+            ("select.mode", json!({"mode": "edges"})),
+            ("select.mode", json!({"mode": "Bodies"})),
+            ("select.mode", json!({"mode": 1})),
+            ("select.mode", json!({"mode": null})),
+            ("select.mode", json!({"mode": ["faces"]})),
         ]);
+    }
+
+    #[test]
+    fn select_mode_replies_match_its_output_schema() {
+        let schema = output_schema_for::<SelectModeResult>();
+        let schema = schema.as_value();
+        let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+        for mode in PickMode::ALL {
+            let r = s.execute("select.mode", &json!({"mode": mode})).unwrap_or_else(|e| panic!("{e}"));
+            assert!(r.get("param_warnings").is_none(), "{r}");
+            assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        }
+        let r = s.execute("select.mode", &json!({"mode": "parts", "modes": "bodies"})).unwrap_or_else(|e| panic!("{e}"));
+        assert!(r.get("param_warnings").is_some(), "{r}");
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        for bad in [json!({"mode": "edges"}), json!({"mode": 1}), json!({})] {
+            assert!(!conforms(schema, schema, &bad), "{bad}");
+        }
     }
 
     /// Undo, redo, a checkpoint, going back to it and forgetting one, in Warn: each reply matches
@@ -1904,6 +2062,35 @@ mod tests {
         matches(output_schema_for::<TimelineDeleteResult>(), "timeline.delete", &r);
     }
 
+    #[test]
+    fn edit_and_suppress_report_newly_failing_features() {
+        for (command, params, schema) in [
+            ("timeline.edit", json!({"feature": "Base", "set": {"body_names": ["Renamed"]}}), output_schema_for::<TimelineEditResult>()),
+            ("timeline.suppress", json!({"feature": "Base", "suppressed": true}), output_schema_for::<TimelineSuppressResult>()),
+        ] {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"name": "Base", "body_name": "Plate", "corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}))
+                .unwrap();
+            let cut = s
+                .execute(
+                    "solid.box",
+                    &json!({"name": "Pocket", "corner": [2, 2, 2], "length": 3, "width": 3, "height": 3, "operation": "cut", "targets": "Plate"}),
+                )
+                .unwrap();
+            let cut_id = cut["feature"].as_u64().unwrap();
+            assert!(s.model.result(cut_id).unwrap().error.is_none());
+
+            let reply = s.execute(command, &params).unwrap();
+            let error = s.model.result(cut_id).unwrap().error.as_ref().unwrap();
+            assert_eq!(reply["failing"], json!([{"feature": "Pocket", "error": error}]), "{command}");
+            matches(schema, command, &reply);
+
+            let again = s.execute(command, &params).unwrap();
+            assert!(s.model.result(cut_id).unwrap().error.is_some());
+            assert!(again.get("failing").is_none(), "{command}: {again}");
+        }
+    }
+
     /// A call that works today gets no warning and none that would be refused in strict: what the
     /// types accept is what the handlers read, case by case (the other forms are in
     /// `timeline_replies_match_the_output_schema`).
@@ -1989,6 +2176,7 @@ mod tests {
             }
         };
         takes(input_schema_for::<TimelineComputeAllParams>(), &[(json!({}), true)]);
+        takes(input_schema_for::<TimelineStepParams>(), &[(json!({}), true), (json!({"position": 1}), false)]);
         takes(
             input_schema_for::<TimelineDeleteParams>(),
             &[
@@ -2275,6 +2463,10 @@ mod tests {
         let r = run("timeline.reorder_many", json!({"features": ["Pad"], "position": 1, "allow_errors": true}));
         assert!(r["broken"].as_array().is_some_and(|b| !b.is_empty()), "{r}");
         matches(output_schema_for::<TimelineReorderedMany>(), "timeline.reorder_many", &r);
+        run("edit.undo", json!({}));
+        let r = run("timeline.move_many", json!({"features": ["Pad"], "position": 1, "allow_errors": true}));
+        assert!(r["broken"].as_array().is_some_and(|b| !b.is_empty()), "{r}");
+        matches(output_schema_for::<TimelineMoved>(), "timeline.move_many", &r);
     }
 
     /// A call that works today gets no warning and none that would be refused in strict: what the
@@ -2324,6 +2516,7 @@ mod tests {
             ("timeline.move_to_group", json!({"group": "a"}), "`group` must be a timeline folder id"),
             ("timeline.move_many", json!({"features": [1], "position": "1"}), "`position` must be a number"),
             ("timeline.move_many", json!({"features": [1], "position": 1, "active": "yes"}), "`active` must be true or false"),
+            ("timeline.move_many", json!({"features": [1], "position": 1, "allow_errors": "yes"}), "`allow_errors` must be true or false"),
             ("timeline.reorder", json!({"feature": 1, "position": 1e9}), "`position` must be a number"),
             ("timeline.reorder", json!({"feature": null, "position": 1}), "`feature` must be an id or name"),
             ("timeline.reorder_many", json!({"features": [], "position": 1}), "`features` must list at least one feature"),
@@ -2405,6 +2598,8 @@ mod tests {
                 (json!({"position": 1}), false),
                 (json!({"features": [1], "position": 1e9}), false),
                 (json!({"features": [1], "position": 1, "active": 1}), false),
+                (json!({"features": [1], "position": 1, "allow_errors": true}), true),
+                (json!({"features": [1], "position": 1, "allow_errors": "yes"}), false),
             ],
         );
         takes(

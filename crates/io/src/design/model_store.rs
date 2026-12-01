@@ -21,8 +21,9 @@ fn document_of(container: &[u8]) -> Result<std::sync::Arc<[u8]>> {
     Ok(PackageReader::new(Cursor::new(container))?.document(16 << 20)?)
 }
 
-/// One bounded store of saved models, keyed by the document they were evaluated for and the
-/// evaluation source, platform and kernel that computed them ([`native_cache::store_key`]).
+/// One bounded store of saved models, one entry per document, keyed by that document and the
+/// cache format and kernel ([`native_cache::store_key`]). An entry another build wrote is read as
+/// [`CacheStanding::Stale`]: shown while this build evaluates the design, never adopted.
 #[derive(Clone)]
 pub struct ModelStore {
     directory: PathBuf,
@@ -61,7 +62,10 @@ impl ModelStore {
     pub fn keep_model(&self, container: &[u8], model: &solidcraft_doc::SavedModel) -> Result<()> {
         let document = document_of(container)?;
         let header = PackageReader::new(Cursor::new(container))?.limited_part(PARTS[0], 4096)?;
-        let (manifest, payload) = native_cache::encode_model(model, &document, max_design())?;
+        // As a save encodes it, within the design file's budget; its notes are a save's to give.
+        native_cache::take_last_cache_refusal();
+        native_cache::take_last_cache_partial();
+        let (manifest, payload) = native_cache::encode_model_with_budget(model, &document, max_design(), max_design())?;
         let mut entry = PackageWriter::new();
         // Each part stored as a design file stores it.
         entry.part(PARTS[0], &header, false)?;
@@ -72,7 +76,8 @@ impl ModelStore {
 
     /// Write `bytes` as the entry of `document`'s model, evicting what must go first.
     fn put(&self, document: &[u8], bytes: Vec<u8>) -> Result<()> {
-        let path = self.path(&native_cache::store_key(document)).ok_or_else(|| invalid("model store key"))?;
+        let key = native_cache::store_key(document).ok_or_else(|| invalid("this build keeps no model caches"))?;
+        let path = self.path(&key).ok_or_else(|| invalid("model store key"))?;
         if bytes.len() as u64 > self.budget.min(max_design() as u64) {
             return Err(invalid("model store entry size"));
         }
@@ -86,11 +91,12 @@ impl ModelStore {
     }
 
     /// The model this machine saved for exactly `document` (a design file's `document.json`, as
-    /// read), when this build's evaluation source computed it. An absent, other or damaged entry is
+    /// read), and how it stands to this build: [`CacheStanding::Current`] when this build's
+    /// evaluation source computed it, else [`CacheStanding::Stale`]. An absent or damaged entry is
     /// a miss. With `validate` false the document is not validated here: the caller reads it
     /// next, which fails when it is not valid ([`native_cache::read_geometry_before_document`]).
-    pub(super) fn read(&self, document: &[u8], validate: bool) -> Option<solidcraft_doc::SavedModel> {
-        let path = self.path(&native_cache::store_key(document))?;
+    pub(super) fn read(&self, document: &[u8], validate: bool) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
+        let path = self.path(&native_cache::store_key(document)?)?;
         if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
             return None;
         }
@@ -100,15 +106,18 @@ impl ModelStore {
             return None;
         }
         let mut reader = PackageReader::new(&file).ok()?;
-        let model = if validate {
-            native_cache::read_geometry_with(&mut reader, document)
-        } else {
-            native_cache::read_geometry_before_document(&mut reader, document)
-        }
-        .ok()?;
+        let read = native_cache::read_geometry_standing(&mut reader, document, validate).ok()?;
         // Used now: the entries used longest ago are evicted first.
         let _ = file.set_modified(std::time::SystemTime::now());
-        Some(model)
+        Some(read)
+    }
+
+    /// [`Self::read`] when only this build's own result will do (a linked design's evaluation).
+    pub(super) fn read_current(&self, document: &[u8], validate: bool) -> Option<solidcraft_doc::SavedModel> {
+        match self.read(document, validate)? {
+            (model, CacheStanding::Current) => Some(model),
+            (_, CacheStanding::Stale) => None,
+        }
     }
 
     fn entries(&self) -> Result<Vec<(std::time::SystemTime, PathBuf, u64)>> {

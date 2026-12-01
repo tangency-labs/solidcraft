@@ -101,7 +101,13 @@
 //!   to `topology.edgeuse_p3`, whose own stubs propagate).
 //! - **Loops.** The trimmed-face search (WR-588) takes its cells from an explicit
 //!   stack, not recursion, bounded at `FACE_EXTREME_MAX_DEPTH` (16 halvings) and
-//!   `FACE_EXTREME_MAX_CELLS` (4096 cells); a cell past either counts with its greatest value.
+//!   `FACE_EXTREME_MAX_CELLS` (4096 cells); a cell past either counts with its own bound.
+//!   Not the fork's (#21660): on a surface open both ways the search starts from the box of
+//!   the face's UV trims, not the surface's whole domain; a cell no trim box meets whose
+//!   middle is outside the face is set aside; a surface without a subpatch (an offset) is
+//!   bounded and tested for monotony over a cell by the enclosure of its definition; and a
+//!   cell at the limits counts with a bound, never with the solver's value at a point off
+//!   the face.
 //!   Not the fork's (#14452): each cell of a B-spline face open both ways is solved on its
 //!   exact subpatch over the cell, not on the whole surface (a solve's control-net guesses
 //!   read every control point of the surface it is given), and a cell whose subpatch's
@@ -115,6 +121,10 @@
 //!   and at the limits it counts with its own bound; a way along which its control
 //!   values are level is not halved. The fork set a cell aside on its solve's value,
 //!   which the surface takes but need not be its greatest.
+//!   Not the fork's (#23004): the cells of a face closed in a way are decided so as well.
+//!   A closed loop's net has a subpatch over each of its cells, and a ridge inside such a
+//!   face (a loft's bulge past its sections' major axis) takes no value of a solve's, so
+//!   the fork set every cell aside on the box so far and left the bulge out.
 //!   Not the fork's (#18809): a procedural blend cell whose net hull, raised by its
 //!   extraction rounding and definition certificate, cannot enlarge the box is skipped
 //!   before solving on the definition, whether the surface is open or closed.
@@ -126,13 +136,16 @@
 //!   derivative vanishes and the step-off never clamps). The bisector tries at most 6
 //!   angles per edge use. No recursion.
 
+use crate::math::det;
 use std::collections::BTreeSet;
 
-use crate::blend::fillet_section::interval::round_up;
+use crate::blend::fillet_section::interval::{round_up, Ivl};
+use crate::blend::fillet_section::series::V3;
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p2::{euclidian_step_off, CurveKind, StepOff};
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
+use crate::error::query::QueryFailure;
 use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -160,11 +173,12 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::query::brep::LazyBrep;
+use crate::query::curve_surface_gap::NetSurface;
 use crate::query::edge as qe;
 use crate::query::face::p2::{
     curve_on_classify, curve_on_classify_cached, curve_on_classify_mut, face_vertices,
-    point_classify, CurveOnClassifyBrep, CurveOnClassifyCache, CurveOnClassifyObjects,
-    PointClassifyOptions,
+    point_classify, point_classify_prepared, CurveOnClassifyBrep, CurveOnClassifyCache,
+    CurveOnClassifyObjects, PointClassifyOptions,
 };
 use crate::query::r#loop::contains_uv_point;
 use crate::surface::plane::Plane;
@@ -206,21 +220,24 @@ fn null(operation: &'static str, reason: &'static str) -> SolidError {
     SolidError::invalid_input(operation, reason)
 }
 
-/// `return(SM_ERR_INVALID_INPUT)`.
-fn invalid_status(operation: &'static str) -> SolidError {
-    SolidError::query_invalid_value(operation, "a vector of zero length has no direction")
+/// `return(SM_ERR_INVALID_INPUT)` over the vector operation's error `cause`, which stays
+/// the cause.
+fn invalid_status(operation: &'static str, cause: SolidError) -> SolidError {
+    crate::error::Failure::new(operation, QueryFailure::ZeroLengthVector)
+        .caused_by(cause)
+        .into_error()
 }
 
 /// `SER(v.Unitize())`: the unit vector, or the `SM_ERR_INVALID_INPUT` status of a zero
 /// vector.
 fn unitize_ser(v: Vec3, operation: &'static str) -> Result<Vec3> {
-    v.unitize().map_err(|_| invalid_status(operation))
+    v.unitize().map_err(|e| invalid_status(operation, e))
 }
 
 /// `SER(a.AngleBetween(b, ang))`: the angle, or the `SM_ERR_INVALID_INPUT` status of a
 /// zero vector.
 fn angle_ser(a: Vec3, b: Vec3, operation: &'static str) -> Result<f64> {
-    a.angle_between(b).map_err(|_| invalid_status(operation))
+    a.angle_between(b).map_err(|e| invalid_status(operation, e))
 }
 
 /// The point and first derivative of an evaluation (`sPV[0]`, `sPV[1]`).
@@ -479,6 +496,160 @@ pub fn calculate_tight_bounding_box<'a>(
     Ok(face_bbox)
 }
 
+/// Whether [`calculate_tight_bounding_box_into`] of `f` could add nothing to its B-rep's
+/// tight box once that holds every vertex and every edge's tight box (or the edge's loose
+/// box lay inside it): so for a planar face with an edge that has a curve, whose own box
+/// is its vertices and those edge boxes alone. A face without such an edge is bounded by
+/// its surface over its domain, and a curved face by its surface too: both are `false`.
+/// It makes the same coordinate and surface checks first, so those refusals stay.
+///
+/// # Errors
+///
+/// Those of the checks, the face's edges and the planarity test.
+pub(crate) fn adds_nothing_to_brep_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+    check_face_coordinates(k, b, f, OP_TIGHT)?;
+    let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
+    let mut has_curve = false;
+    for e in face_edges(b, f)? {
+        has_curve |= b.edge(e)?.curve.is_some();
+    }
+    Ok(has_curve && surface_is_planar(k, b, f, &surface, EFF_ZERO)?)
+}
+
+/// The loose box of an edge's curve, as the B-rep's edge pass asks for it.
+const EDGE_LOOSE_BOX: crate::nurbs::b_spline_curve::BoundingBoxRequest =
+    crate::nurbs::b_spline_curve::BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+
+/// Grows `brep_bbox` by what the tight box of the cone or cylinder face `f` holds outside
+/// it, without solving the tight boxes of the face's edges: `true` when done, `false` (and
+/// `brep_bbox` as it was) when `f` is not a cone face whose edges all have curves, or when
+/// the cone's check falls back, so that the caller solves the face (#23166's holes).
+///
+/// `brep_bbox` must hold every vertex of the B-rep and, for each edge, its tight box or a
+/// loose box of its curve, as the vertex and edge passes of
+/// [`crate::query::brep::calculate_tight_bounding_box`] leave it. For such a face,
+/// [`calculate_tight_bounding_box_into`] is its vertices and its edges' tight boxes, which
+/// `brep_bbox` holds already (an edge's tight box lies in its curve's loose box, with its
+/// vertices), and the candidate points of [`cone_tight_box_complete`] that classify inside
+/// the face (#22664: a linear coordinate on a ruling is affine, so its extremes over the
+/// face lie on the face's edges, its UV domain's ends or the apex). Those candidates are
+/// tested here against `brep_bbox`: a point inside it adds nothing to it, and a point
+/// outside it is classified as the face's own box would classify it. The face's axial
+/// levels are read from its vertices and its edges' loose boxes, not their tight boxes;
+/// for a rim square to the cone's axis that is the same level, as its control points lie
+/// in its plane. Each candidate is a point of the surface, added only when it classifies
+/// inside the face, so the box holds no point the face does not reach.
+///
+/// # Errors
+///
+/// Those of [`check_face_coordinates`], the face's edges and vertices, the edges' loose
+/// boxes, and [`cone_tight_box_complete`]'s conversions and point classifications.
+pub(crate) fn cone_face_into_brep_box(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    brep_bbox: &mut Extent3d,
+) -> Result<bool> {
+    let b = lb.get();
+    check_face_coordinates(k, b, f, OP_TIGHT)?;
+    if !matches!(face_surface(b, f, OP_TIGHT)?.kind(), SurfaceKind::Cone(_)) {
+        return Ok(false);
+    }
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    let mut levels = Extent3d::new();
+    for v in face_vertices(b, f, false, None)? {
+        levels.add_point(b.vertex(v)?.point);
+    }
+    for e in edges {
+        if b.edge(e)?.curve.is_none() {
+            return Ok(false);
+        }
+        if let Some(loose) = qe::calculate_bounding_box(k, b, e, EDGE_LOOSE_BOX, false)?.normal {
+            levels = levels.union(&loose);
+        }
+    }
+    // (a copy that keeps the owning face: the point classifications may edit the B-rep)
+    let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(false);
+    };
+    let face_zone_tol_3d = zone_tol3d(k, b.face(f)?.tolerance);
+    let uv_domain = b.face(f)?.uv_domain;
+    let mut grown = *brep_bbox;
+    if !cone_tight_box_complete(
+        k,
+        lb,
+        f,
+        cone,
+        &uv_domain,
+        face_zone_tol_3d,
+        &levels,
+        &mut grown,
+    )? {
+        return Ok(false);
+    }
+    *brep_bbox = grown;
+    Ok(true)
+}
+
+/// Grows `brep_bbox` by what the tight box of the sphere face `f` holds outside it, without
+/// solving the tight boxes of the face's edges: `true` when done, `false` (and `brep_bbox`
+/// as it was) when `f` is not a sphere face whose edges all have curves, or when the
+/// sphere's check falls back, so that the caller solves the face (#24861).
+///
+/// `brep_bbox` must hold every vertex of the B-rep and, for each edge, its tight box or a
+/// loose box of its curve, as the vertex and edge passes of
+/// [`crate::query::brep::calculate_tight_bounding_box`] leave it. Every interior extremum
+/// of a linear coordinate on a sphere is one of the six cardinal points `O ± r e_i`, and
+/// any other extremum lies on the face's boundary edges (already in `brep_bbox`) or its
+/// untrimmed UV domain boundary ([`sphere_tight_box_complete`]). Each candidate is added
+/// only when it classifies inside the face, so the box holds no point the face does not
+/// reach.
+///
+/// # Errors
+///
+/// Those of [`check_face_coordinates`], the face's edges, and [`sphere_tight_box_complete`].
+pub(crate) fn sphere_face_into_brep_box(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    brep_bbox: &mut Extent3d,
+) -> Result<bool> {
+    let b = lb.get();
+    if !matches!(face_surface(b, f, OP_TIGHT)?.kind(), SurfaceKind::Sphere(_)) {
+        return Ok(false);
+    }
+    check_face_coordinates(k, b, f, OP_TIGHT)?;
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    for e in edges {
+        if b.edge(e)?.curve.is_none() {
+            return Ok(false);
+        }
+    }
+    let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(false);
+    };
+    let face_zone_tol_3d = zone_tol3d(k, b.face(f)?.tolerance);
+    let uv_domain = b.face(f)?.uv_domain;
+    let mut grown = *brep_bbox;
+    if !sphere_tight_box_complete(k, lb, f, sphere, &uv_domain, face_zone_tol_3d, &mut grown)? {
+        return Ok(false);
+    }
+    *brep_bbox = grown;
+    Ok(true)
+}
+
 /// [`calculate_tight_bounding_box`] into the caller's `face_bbox` (`rFaceBBox`), for
 /// callers that ignore the status: as upstream, the box of the vertices and edges is
 /// written before the surface's part is computed, so a failure there leaves that box;
@@ -518,11 +689,14 @@ pub fn calculate_tight_bounding_box_into(
     // (not upstream: whether an edge gave a box; an edge without curve gives none, as
     // upstream's `CalculateTightBoundingBox` returns without setting it)
     let mut has_edge_boxes = false;
+    let mut all_edges_boxed = true;
     for e in face_edges(b, f)? {
         // Get this Edge's tight box
         if let Some(e_bbox) = qe::calculate_tight_bounding_box(k, b, e)? {
             has_edge_boxes = true;
             face_bbox = face_bbox.union(&e_bbox);
+        } else {
+            all_edges_boxed = false;
         }
     } // end loop on Edges
 
@@ -584,9 +758,45 @@ pub fn calculate_tight_bounding_box_into(
         return Ok(());
     }
 
-    // First check the approximate box.
+    // #22664 / #24861: a cone, cylinder or sphere face has an exact closed-form finite set
+    // of interior and UV-boundary extrema. When every edge already contributed its tight
+    // box and those candidates are accounted for, no `face_directed_max` global surface
+    // solve is needed.
     let uv_domain = b.face(f)?.uv_domain;
-    let srf_bbox = surface_bounding_box(k, b, f, surface, &uv_domain)?;
+    if all_edges_boxed {
+        let levels = face_bbox;
+        let mut grown = face_bbox;
+        let done = match surface.kind() {
+            SurfaceKind::Cone(cone) => cone_tight_box_complete(
+                k,
+                lb,
+                f,
+                cone,
+                &uv_domain,
+                face_zone_tol_3d,
+                &levels,
+                &mut grown,
+            )?,
+            SurfaceKind::Sphere(sphere) => sphere_tight_box_complete(
+                k,
+                lb,
+                f,
+                sphere,
+                &uv_domain,
+                face_zone_tol_3d,
+                &mut grown,
+            )?,
+            _ => false,
+        };
+        if done {
+            face_bbox = grown;
+            *out = face_bbox;
+            return Ok(());
+        }
+    }
+
+    // First check the approximate box.
+    let srf_bbox = surface_bounding_box(k, lb.get(), f, surface, &uv_domain)?;
     if srf_bbox.is_contained_by(&face_bbox, 0.0) {
         return Ok(());
     }
@@ -666,6 +876,389 @@ pub fn calculate_tight_bounding_box_into(
 fn is_empty_box(e: &Extent3d) -> bool {
     let (lo, hi) = (e.min(), e.max());
     !(lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z)
+}
+
+/// For a [`Cone`] (or cylinder) face whose edges all have tight boxes, every ruling is a
+/// straight line segment `v -> O + R(v)(cos u X + sin u Y) + v Z` with `R(v)` affine in `v`,
+/// so any linear height `S(u, v) . dir` attains its extrema on the face's boundary edges, on
+/// the face's UV domain boundary (for faces whose complement reaches an untrimmed end circle
+/// or seam), or at the cone's apex (#22664).
+///
+/// Checks only the finite set of analytic candidate points on the UV domain ends (and the
+/// apex) that would enlarge `face_bbox`, classifying each against the face's trim. The
+/// face's own axial levels are read from `levels`, a box of the face's vertices and edges
+/// (the face's box so far, or with the edges' loose boxes in
+/// [`cone_face_into_brep_box`]). Returns `Ok(true)` when `face_bbox` is complete, or
+/// `Ok(false)` to fall back to [`face_directed_max`] when a required conversion or
+/// classification fails.
+#[allow(clippy::too_many_arguments)] // the face, its cone and domain, and the two boxes
+fn cone_tight_box_complete(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    cone: &crate::surface::cone::Cone,
+    uv_domain: &Extent2d,
+    face_zone_tol_3d: f64,
+    levels: &Extent3d,
+    face_bbox: &mut Extent3d,
+) -> Result<bool> {
+    let step_a = match ignored(cone.convert_uv_from_nurbs_to_step(k, uv_domain.min()))? {
+        Some(uv) if uv.x.is_finite() && uv.y.is_finite() => uv,
+        _ => return Ok(false),
+    };
+    let step_b = match ignored(cone.convert_uv_from_nurbs_to_step(k, uv_domain.max()))? {
+        Some(uv) if uv.x.is_finite() && uv.y.is_finite() => uv,
+        _ => return Ok(false),
+    };
+    let v_lo = step_a.y.min(step_b.y);
+    let v_hi = step_a.y.max(step_b.y);
+    let (u_lo, u_hi) = if (step_b.x - step_a.x).abs() <= 1e-6 {
+        let dom_u = cone.rev.anal_uv_domain.u_interval();
+        (dom_u.min(), dom_u.max())
+    } else {
+        (step_a.x.min(step_b.x), step_a.x.max(step_b.x))
+    };
+    if !(u_lo.is_finite() && u_hi.is_finite() && v_lo.is_finite() && v_hi.is_finite()) {
+        return Ok(false);
+    }
+
+    let classify_and_add = |lb: &mut LazyBrep<'_>,
+                            step_uv: Point2,
+                            pt: Point3,
+                            face_bbox: &mut Extent3d|
+     -> Result<bool> {
+        if !(pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()) {
+            return Ok(false);
+        }
+        if face_bbox.contains_point(pt, EFF_ZERO_SQRT) {
+            return Ok(true);
+        }
+        let Some(nurb_uv) = ignored(cone.convert_uv_from_step_to_nurbs(k, step_uv))? else {
+            return Ok(false);
+        };
+        let mut pt_class = PointClassification::new(face_zone_tol_3d);
+        let options = PointClassifyOptions {
+            src_zone_tol_3d: face_zone_tol_3d,
+            do_boundary_intersections: false,
+            use_uv_classification: true,
+            ..PointClassifyOptions::default()
+        };
+        let classified = ignored(match lb {
+            LazyBrep::Prepared(b) => {
+                point_classify_prepared(k, b, f, nurb_uv, &mut pt_class, options).map_err(|e| {
+                    match e {
+                        SolidError::Unported { .. } => SolidError::PreparationRequired {
+                            operation: OP_TIGHT,
+                        },
+                        e => e,
+                    }
+                })
+            }
+            _ => point_classify(k, lb.get_mut()?, f, nurb_uv, &mut pt_class, options),
+        })?
+        .is_some();
+        if !classified {
+            return Ok(false);
+        }
+        // Inside the face only (`SM_PC_FACE`), matching `cell_directed_max`:
+        // boundary extrema already come from the vertices and edges, and a
+        // tolerance-only `Edge`/`Vertex` hit outside the trim must not enlarge the box.
+        if pt_class.point_class() == PointClassType::Face {
+            face_bbox.add_point(pt);
+        }
+        Ok(true)
+    };
+
+    // Candidate extrema on the two end circles (v = v_lo, v_hi): the U-domain endpoints plus
+    // the stationary angles atan2(Y . dir, X . dir) and +180 deg for each coordinate axis.
+    let rx = cone.rev.position.x_axis();
+    let ry = cone.rev.position.y_axis();
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut angles = Vec::new();
+    angles.push(u_lo);
+    angles.push(u_hi);
+    for dir in axes {
+        let a = rx.dot(dir);
+        let b = ry.dot(dir);
+        if a * a + b * b > 0.0 {
+            let base = det::atan2(b, a).to_degrees();
+            for shift in [0.0, 180.0] {
+                let mut deg = base + shift;
+                // Normalize into [u_lo, u_lo + 360).
+                deg = u_lo + (deg - u_lo).rem_euclid(360.0);
+                if deg >= u_lo - 1e-9 && deg <= u_hi + 1e-9 {
+                    angles.push(deg.max(u_lo).min(u_hi));
+                }
+            }
+        }
+    }
+
+    // Candidate v-levels: the UV domain ends plus the face's own axial extent from
+    // `levels` (covers seam-straddling loops whose UV closing segment lies at the
+    // loop's v-bounds strictly inside [v_lo, v_hi]).
+    let origin = cone.rev.position.origin();
+    let z_axis = cone.rev.position.z_axis();
+    let (bmin, bmax) = (levels.min(), levels.max());
+    let mut v_box_lo = f64::INFINITY;
+    let mut v_box_hi = f64::NEG_INFINITY;
+    for &x in &[bmin.x, bmax.x] {
+        for &y in &[bmin.y, bmax.y] {
+            for &z in &[bmin.z, bmax.z] {
+                let v = (Point3::new(x, y, z) - origin).dot(z_axis);
+                v_box_lo = v_box_lo.min(v);
+                v_box_hi = v_box_hi.max(v);
+            }
+        }
+    }
+    let mut v_levels = vec![v_lo, v_hi];
+    if v_box_lo.is_finite() && v_box_hi.is_finite() {
+        let clo = v_box_lo.max(v_lo).min(v_hi);
+        let chi = v_box_hi.max(v_lo).min(v_hi);
+        v_levels.push(clo);
+        v_levels.push(chi);
+        v_levels.push(0.5 * (clo + chi));
+    }
+
+    for v in v_levels {
+        for &u in &angles {
+            let step_uv = Point2::new(u, v);
+            let Some(pt) = ignored(cone.evaluate_step_point(step_uv))? else {
+                return Ok(false);
+            };
+            if !classify_and_add(lb, step_uv, pt, face_bbox)? {
+                return Ok(false);
+            }
+        }
+    }
+
+    if !cone.is_cylinder() {
+        let Some(apex) = ignored(cone.apex(k))? else {
+            return Ok(false);
+        };
+        if !apex.is_cylinder {
+            let v_apex =
+                -cone.base_radius / det::tan(cone.semi_angle_deg * std::f64::consts::PI / 180.0);
+            if !v_apex.is_finite() {
+                return Ok(false);
+            }
+            if v_apex >= v_lo - face_zone_tol_3d && v_apex <= v_hi + face_zone_tol_3d {
+                let u_mid = 0.5 * (u_lo + u_hi);
+                if !classify_and_add(lb, Point2::new(u_mid, v_apex), apex.point, face_bbox)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+/// For a [`crate::surface::sphere::Sphere`] face whose edges all have tight boxes, any linear height `S(u, v) . dir`
+/// on the sphere `O + r n(u, v)` has unique interior critical points where the surface normal
+/// aligns with `±dir` — i.e., the six cardinal points `O ± r e_i` for the coordinate axes —
+/// so every extremum over the face lies either at one of those six cardinal points, on the
+/// face's boundary edges (already held by `face_bbox`), or on the face's untrimmed UV domain
+/// boundary (constant-latitude arcs, constant-longitude meridian arcs, and poles) (#24861).
+///
+/// Checks only that finite set of analytic candidates against `face_bbox`, classifying each
+/// point outside it against the face's trim and adding it only when it lies inside the face
+/// (`PointClassType::Face`). Returns `Ok(true)` when `face_bbox` is complete, or `Ok(false)`
+/// to fall back to [`face_directed_max`] when a required conversion or classification fails.
+fn sphere_tight_box_complete(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    sphere: &crate::surface::sphere::Sphere,
+    uv_domain: &Extent2d,
+    face_zone_tol_3d: f64,
+    face_bbox: &mut Extent3d,
+) -> Result<bool> {
+    let step_a = match ignored(sphere.convert_uv_from_nurbs_to_step(k, uv_domain.min()))? {
+        Some(uv) if uv.x.is_finite() && uv.y.is_finite() => uv,
+        _ => return Ok(false),
+    };
+    let step_b = match ignored(sphere.convert_uv_from_nurbs_to_step(k, uv_domain.max()))? {
+        Some(uv) if uv.x.is_finite() && uv.y.is_finite() => uv,
+        _ => return Ok(false),
+    };
+    let v_lo = step_a.y.min(step_b.y);
+    let v_hi = step_a.y.max(step_b.y);
+    let sweep_len = if sphere.base.swap_uv {
+        uv_domain.y_length()
+    } else {
+        uv_domain.x_length()
+    };
+    let (u_lo, u_hi) = if (step_b.x - step_a.x).abs() <= 1e-6 && sweep_len > EFF_ZERO_SQRT {
+        let dom_u = sphere.base.anal_uv_domain.u_interval();
+        (dom_u.min(), dom_u.max())
+    } else {
+        (step_a.x.min(step_b.x), step_a.x.max(step_b.x))
+    };
+    if !(u_lo.is_finite() && u_hi.is_finite() && v_lo.is_finite() && v_hi.is_finite()) {
+        return Ok(false);
+    }
+
+    let rx = sphere.base.position.x_axis();
+    let ry = sphere.base.position.y_axis();
+    let rz = sphere.base.position.z_axis();
+    let r = sphere.radius();
+    if !(r.is_finite() && r > 0.0) {
+        return Ok(false);
+    }
+
+    let classify_and_add = |lb: &mut LazyBrep<'_>,
+                            step_uv: Point2,
+                            pt: Point3,
+                            face_bbox: &mut Extent3d|
+     -> Result<bool> {
+        if !(pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()) {
+            return Ok(false);
+        }
+        if face_bbox.contains_point(pt, EFF_ZERO) {
+            return Ok(true);
+        }
+        let Some(nurb_uv) = ignored(sphere.convert_uv_from_step_to_nurbs(k, step_uv))? else {
+            return Ok(false);
+        };
+        let mut pt_class = PointClassification::new(face_zone_tol_3d);
+        let options = PointClassifyOptions {
+            src_zone_tol_3d: face_zone_tol_3d,
+            do_boundary_intersections: false,
+            use_uv_classification: true,
+            ..PointClassifyOptions::default()
+        };
+        let classified = ignored(match lb {
+            LazyBrep::Prepared(b) => {
+                point_classify_prepared(k, b, f, nurb_uv, &mut pt_class, options).map_err(|e| {
+                    match e {
+                        SolidError::Unported { .. } => SolidError::PreparationRequired {
+                            operation: OP_TIGHT,
+                        },
+                        e => e,
+                    }
+                })
+            }
+            _ => point_classify(k, lb.get_mut()?, f, nurb_uv, &mut pt_class, options),
+        })?
+        .is_some();
+        if !classified {
+            return Ok(false);
+        }
+        if pt_class.point_class() == PointClassType::Face {
+            face_bbox.add_point(pt);
+        }
+        Ok(true)
+    };
+
+    let wrap_u = |raw: f64| -> Option<f64> {
+        let mut deg = u_lo + (raw - u_lo).rem_euclid(360.0);
+        if deg >= u_lo + 360.0 - 1e-9 {
+            deg -= 360.0;
+        }
+        (deg >= u_lo - 1e-9 && deg <= u_hi + 1e-9).then(|| deg.max(u_lo).min(u_hi))
+    };
+
+    // 1. Interior critical points: the six cardinal points O ± r e_i where the outward radial
+    // unit vector aligns with ±x, ±y, ±z.
+    let u_mid = 0.5 * (u_lo + u_hi);
+    for dir in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+        let dx = rx.dot(dir);
+        let dy = ry.dot(dir);
+        let dz = rz.dot(dir);
+        let v_deg = det::asin(dz.clamp(-1.0, 1.0)).to_degrees();
+        if v_deg < v_lo - 1e-9 || v_deg > v_hi + 1e-9 {
+            continue;
+        }
+        let Some(u_deg) = (if dx * dx + dy * dy > EFF_ZERO_SQ {
+            wrap_u(det::atan2(dy, dx).to_degrees())
+        } else {
+            Some(u_mid)
+        }) else {
+            continue;
+        };
+        let step_uv = Point2::new(u_deg, v_deg.max(v_lo).min(v_hi));
+        let Some(pt) = ignored(sphere.evaluate_step_point(step_uv))? else {
+            return Ok(false);
+        };
+        if !classify_and_add(lb, step_uv, pt, face_bbox)? {
+            return Ok(false);
+        }
+    }
+
+    // 2. Untrimmed UV domain boundary candidates: constant-latitude arcs at v_lo, v_hi (when
+    // not collapsed to a pole), constant-longitude meridian arcs at u_lo, u_hi (when open in
+    // U), and the poles when inside [v_lo, v_hi].
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut lat_u = Vec::new();
+    lat_u.push(u_lo);
+    lat_u.push(u_hi);
+    for dir in axes {
+        let a = rx.dot(dir);
+        let b = ry.dot(dir);
+        if a * a + b * b > 0.0 {
+            let base = det::atan2(b, a).to_degrees();
+            for shift in [0.0, 180.0] {
+                if let Some(deg) = wrap_u(base + shift) {
+                    lat_u.push(deg);
+                }
+            }
+        }
+    }
+    for v in [v_lo, v_hi] {
+        if v.abs() >= 90.0 - 1e-9 {
+            let step_uv = Point2::new(u_mid, v.max(v_lo).min(v_hi));
+            let Some(pt) = ignored(sphere.evaluate_step_point(step_uv))? else {
+                return Ok(false);
+            };
+            if !classify_and_add(lb, step_uv, pt, face_bbox)? {
+                return Ok(false);
+            }
+        } else {
+            for &u in &lat_u {
+                let step_uv = Point2::new(u, v);
+                let Some(pt) = ignored(sphere.evaluate_step_point(step_uv))? else {
+                    return Ok(false);
+                };
+                if !classify_and_add(lb, step_uv, pt, face_bbox)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    if u_hi - u_lo < 360.0 - 1e-6 {
+        for u in [u_lo, u_hi] {
+            let u_rad = u * (PI / 180.0);
+            let eu = det::cos(u_rad) * rx + det::sin(u_rad) * ry;
+            let mut mer_v = Vec::new();
+            mer_v.push(v_lo);
+            mer_v.push(v_hi);
+            for dir in axes {
+                let a = eu.dot(dir);
+                let b = rz.dot(dir);
+                if a * a + b * b > 0.0 {
+                    let base = det::atan2(b, a).to_degrees();
+                    for shift in [0.0, 180.0] {
+                        let deg = (base + shift + 180.0).rem_euclid(360.0) - 180.0;
+                        if deg >= v_lo - 1e-9 && deg <= v_hi + 1e-9 {
+                            mer_v.push(deg.max(v_lo).min(v_hi));
+                        }
+                    }
+                }
+            }
+            for v in mer_v {
+                let step_uv = Point2::new(u, v);
+                let Some(pt) = ignored(sphere.evaluate_step_point(step_uv))? else {
+                    return Ok(false);
+                };
+                if !classify_and_add(lb, step_uv, pt, face_bbox)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    Ok(true)
 }
 
 /// `SmSurfaceEval::Pos()`: the position, also when the evaluation failed (then what
@@ -846,19 +1439,24 @@ fn cell_directed_max(
         let pos = eval_pos(&mut eval)?;
         let value = pos.x * dir.x + pos.y * dir.y + pos.z * dir.z;
         out.top = out.top.max(value);
-        let classified = ignored(point_classify(
-            k,
-            lb.get_mut()?,
-            f,
-            uv,
-            &mut pt_class,
-            PointClassifyOptions {
-                src_zone_tol_3d: face_zone_tol_3d,
-                do_boundary_intersections: false,
-                use_uv_classification: true,
-                ..PointClassifyOptions::default()
-            },
-        ))?
+        let options = PointClassifyOptions {
+            src_zone_tol_3d: face_zone_tol_3d,
+            do_boundary_intersections: false,
+            use_uv_classification: true,
+            ..PointClassifyOptions::default()
+        };
+        let classified = ignored(match lb {
+            // read only: a classification that would make a UV trim curve or build a
+            // trim cache's tree asks for the B-rep to be prepared
+            LazyBrep::Prepared(b) => point_classify_prepared(k, b, f, uv, &mut pt_class, options)
+                .map_err(|e| match e {
+                    SolidError::Unported { .. } => SolidError::PreparationRequired {
+                        operation: OP_TIGHT,
+                    },
+                    e => e,
+                }),
+            _ => point_classify(k, lb.get_mut()?, f, uv, &mut pt_class, options),
+        })?
         .is_some();
         out.outside =
             out.outside && classified && pt_class.point_class() == PointClassType::Unknown;
@@ -1278,8 +1876,8 @@ fn loose_top(
         + (lo.z * dir.z).max(hi.z * dir.z))
 }
 
-/// A bound on `S . dir` over a cell [`face_directed_max`] leaves at its limits unsolved or
-/// with control points (#13753):
+/// A bound on `S . dir` over a cell [`face_directed_max`] leaves at its limits (#13753; any
+/// cell there, #21660):
 /// its subpatch's control-point hull (`hull`, from [`patch_hull_max`]) raised by the
 /// subpatch's rounding ([`sub_patch_rounding`]) and, for a procedural blend, by its net's
 /// certified distance from its definition; without a subpatch, or when that rounding
@@ -1345,6 +1943,108 @@ fn unsolved_cell_top(
     }
 }
 
+/// The box `[u0, u1, v0, v1]` of the trim curves' boxes (`trims`, from
+/// [`crate::query::contact::trim_boxes`]) within `uv_domain`: on a surface open both ways the
+/// face is the region its loops enclose, which lies within their box. `uv_domain` when there
+/// is no trim box, one not finite, or no overlap with the domain.
+fn trims_domain(trims: &[[f64; 4]], uv_domain: &Extent2d) -> Extent2d {
+    if !trims.iter().flatten().all(|x| x.is_finite()) {
+        return *uv_domain;
+    }
+    let Some((first, rest)) = trims.split_first() else {
+        return *uv_domain;
+    };
+    let b = rest.iter().fold(*first, |b, t| {
+        [
+            b[0].min(t[0]),
+            b[1].max(t[1]),
+            b[2].min(t[2]),
+            b[3].max(t[3]),
+        ]
+    });
+    uv_domain
+        .intersect(&Extent2d::from_bounds(b[0], b[2], b[1], b[3]))
+        .unwrap_or(*uv_domain)
+}
+
+/// Whether `cell` lies wholly outside the face: no trim curve's box (`trims`) meets it, so no
+/// trim curve crosses it and the face holds all of the cell or none of it, and its middle
+/// classifies outside the face (as [`crate::query::contact`] proves a piece off its face).
+/// A classification that fails decides nothing.
+fn cell_outside_face(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    trims: &[[f64; 4]],
+    cell: &Extent2d,
+    face_zone_tol_3d: f64,
+) -> Result<bool> {
+    let (u0, v0, u1, v1) = (cell.min().x, cell.min().y, cell.max().x, cell.max().y);
+    // (written to prove clearance: a NaN meets the cell, and no trim box proves nothing)
+    let clear = |t: &[f64; 4]| t[1] < u0 || t[0] > u1 || t[3] < v0 || t[2] > v1;
+    let finite = trims.iter().flatten().all(|x| x.is_finite());
+    if trims.is_empty() || !finite || !trims.iter().all(clear) {
+        return Ok(false);
+    }
+    let middle = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let mut pt_class = PointClassification::new(face_zone_tol_3d);
+    let options = PointClassifyOptions {
+        src_zone_tol_3d: face_zone_tol_3d,
+        do_boundary_intersections: false,
+        use_uv_classification: true,
+        ..PointClassifyOptions::default()
+    };
+    let classified = ignored(match lb {
+        LazyBrep::Prepared(b) => point_classify_prepared(k, b, f, middle, &mut pt_class, options)
+            .map_err(|e| match e {
+                SolidError::Unported { .. } => SolidError::PreparationRequired {
+                    operation: OP_TIGHT,
+                },
+                e => e,
+            }),
+        _ => point_classify(k, lb.get_mut()?, f, middle, &mut pt_class, options),
+    })?
+    .is_some();
+    Ok(classified && pt_class.point_class() == PointClassType::Unknown)
+}
+
+/// What the enclosure of a surface's definition ([`NetSurface::partials`]) proves of
+/// `S . dir` over a cell.
+#[derive(Debug, Clone, Copy)]
+struct NetCell {
+    /// No point of the cell exceeds it.
+    top: f64,
+    /// `S . dir` is monotone over the cell along u or along v: its partial that way keeps
+    /// one sign.
+    monotone: bool,
+}
+
+/// [`NetCell`] of `cell` from `net`, the enclosure of a surface without a subpatch (an
+/// offset's: its base's net, its point and first partials enclosed over the cell); `None`
+/// where the enclosure refuses the cell (a pole of the base, a box past its net) or its bound
+/// is not finite.
+fn net_cell(net: &NetSurface, cell: &Extent2d, dir: Vec3) -> Result<Option<NetCell>> {
+    let w = V3 {
+        x: Ivl::new(cell.min().x, cell.max().x),
+        y: Ivl::new(cell.min().y, cell.max().y),
+        z: Ivl::from(0.0),
+    };
+    let (partials, slack) = match net.partials(&[w], 1, 0) {
+        Ok(p) => p,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let along =
+        |q: V3<Ivl>| Ivl::from(dir.x) * q.x + Ivl::from(dir.y) * q.y + Ivl::from(dir.z) * q.z;
+    // (the slack bounds how far the continued net, past its end by rounding, is from the
+    // surface: a bound on the point, none on the partials)
+    let top = round_up(along(partials.at(0, 0)).hi + slack);
+    let one_sign = |i: Ivl| i.lo > 0.0 || i.hi < 0.0;
+    let monotone =
+        slack == 0.0 && (one_sign(along(partials.at(1, 0))) || one_sign(along(partials.at(0, 1))));
+    Ok(top.is_finite().then_some(NetCell { top, monotone }))
+}
+
 /// The greatest `S . dir` over the trimmed region of the face's surface, raised to `best`,
 /// which comes in as the greatest over the face's vertices and edges (`sm_FaceDirectedMax`,
 /// WR-588). One solve over the whole domain gives the surface's greatest point there, which
@@ -1362,19 +2062,29 @@ fn unsolved_cell_top(
 /// otherwise the cell is divided ([`cell_division`]: at the knots inside it, a way within
 /// one span left whole while the other has a knot inside, else at its middles; WR-651).
 /// A cell left at [`FACE_EXTREME_MAX_DEPTH`] or past [`FACE_EXTREME_MAX_CELLS`] counts
-/// with its greatest value, or unsolved with its own bound ([`unsolved_cell_top`]). The cells are an explicit stack (no recursion), taken last
+/// with its own bound (its enclosure's, else [`unsolved_cell_top`]). The cells are an explicit stack (no recursion), taken last
 /// first, as the fork's.
 ///
 /// Not the fork's (#13753): a solve's greatest is a value the surface takes, a lower
 /// bound on the cell's greatest, so the fork's 1.–3. on it can set aside a cell with a
-/// higher point the solve missed. A cell of a B-spline face open both ways (its subpatch,
-/// [`cell_patch`]) is decided on its control points instead: 1. on their greatest; 2. a
+/// higher point the solve missed. A cell of a B-spline face, open both ways or closed in one
+/// (#23004), (its subpatch, [`cell_patch`]) is decided on its control points instead: 1. on their greatest; 2. a
 /// solve's value at a point in the face only raises `best`; 3. on their least, less the
 /// subpatch's rounding, above `best` and the zone tolerance, with every solution
 /// classified outside; at the limits it counts with its own bound; and a way along which
 /// its control values are level is not halved. A procedural blend's cell is also skipped
 /// before solving when its net hull, extraction rounding and certificate bound it below
 /// `best` (#18809). Retained blend cells and other faces keep the fork's rules.
+///
+/// Not the fork's (#21660): on a surface open both ways the cells start from the box of
+/// the face's trims ([`trims_domain`]), and a cell those trims do not meet whose middle is
+/// outside the face is set aside ([`cell_outside_face`]). A surface without a subpatch (an
+/// offset) is bounded over a cell by the enclosure of its definition ([`net_cell`]): 1. on
+/// that bound before solving, 4. on its first partials, a cell without a solution divided
+/// as a subpatch's, and the bound counted at the limits. Its solved cells keep the fork's
+/// rules: the enclosure is first order in the cell's size (over the whole trim box of a
+/// quarter cylinder of radius 1.5 it allows x up to 2.84), so cells decided on it alone
+/// would be divided to the limits around every greatest value inside the face.
 fn face_directed_max(
     k: &Kernel,
     lb: &mut LazyBrep<'_>,
@@ -1433,8 +2143,17 @@ fn face_directed_max_with<'b>(
     limits: SearchLimits,
     solve: &mut CellSolve<'_, 'b>,
 ) -> Result<f64> {
-    // (`IsKindOf(SmBSplineSurface_TYPE)`: `GetKnots` through `GetOrCreateGwNurbPointer`)
-    let (knots_u, knots_v) = if has_b_spline_box(surface) {
+    // (`IsKindOf(SmBSplineSurface_TYPE)`: `GetKnots` through `GetOrCreateGwNurbPointer`.)
+    // The knots of the base whose subpatches decide the cells ([`patch_base`]: a
+    // procedural blend's or a ball patch's net too, as the fork's are kinds of
+    // SmBSplineSurface), not only of the surfaces with a B-spline box
+    // ([`has_b_spline_box`]): a rational subpatch is read monotone only within one span
+    // ([`patch_monotone`]), and a cell over a knot of the net halved at its middles alone
+    // never comes to lie within one span (WR-651). Along a trim the surface runs past,
+    // a blend's cells on its net's knot lines then stayed undecided to the depth and cell
+    // limits, an exact solve each, and counted with the solver's greatest outside the
+    // face (`a_round_trimmed_by_a_plane_it_runs_past_is_boxed_to_the_plane`).
+    let (knots_u, knots_v) = if patch_base(k, surface)?.is_some() {
         (
             surface.knots_with_nurb(k, SurfParamType::U, None)?.0,
             surface.knots_with_nurb(k, SurfParamType::V, None)?.0,
@@ -1442,15 +2161,45 @@ fn face_directed_max_with<'b>(
     } else {
         (Vec::new(), Vec::new())
     };
-    // A B-spline face open both ways is decided cell by cell on its exact subpatch over
-    // the cell ([`cell_patch`]); any other face on its own surface.
-    let by_patch = matches!(surface.kind(), SurfaceKind::BSpline(_))
+    // A B-spline face is decided cell by cell on its exact subpatch over the cell
+    // ([`cell_patch`]); any other face on its own surface. A face closed in a way has
+    // subpatches over its cells as well: a closed loop's net is one over its period, and a
+    // cell within it is one patch. Decided on a solve instead, such a cell had only the
+    // solve's value to bound it, and a ridge inside the face took no value of the solve's:
+    // the loft's side face bulges to 40.1244 at the end of its sections' major axis, 2.1 mm
+    // past its greatest edge, and the whole-domain solve found 38 there (#23004).
+    let by_patch = matches!(surface.kind(), SurfaceKind::BSpline(_));
+    // #21660: on a surface open both ways over its natural domain (no loop of it can be
+    // stored a period away, [`holds_point_beside_hole`]), the face lies within its trims'
+    // boxes. The search starts from their box ([`trims_domain`]), not from the surface's
+    // whole domain, whose points past the trim are not the face's, and a cell they do not
+    // meet whose middle is outside is set aside ([`cell_outside_face`]). A face with a trim
+    // curve or a box missing, or a box not finite, keeps the whole domain.
+    let natural = surface.natural_uv_domain_with_nurb(k)?;
+    let open = !surface
+        .is_closed(k, &natural, SurfParamType::U, None, false)?
+        .0
         && !surface
-            .is_closed(k, uv_domain, SurfParamType::U, None, false)?
-            .0
-        && !surface
-            .is_closed(k, uv_domain, SurfParamType::V, None, false)?
+            .is_closed(k, &natural, SurfParamType::V, None, false)?
             .0;
+    let trims = if open {
+        ignored(crate::query::contact::trim_boxes(k, lb.get(), f))?
+            .flatten()
+            .filter(|t| !t.is_empty() && t.iter().flatten().all(|x| x.is_finite()))
+    } else {
+        None
+    };
+    // A surface without a subpatch (an offset) is bounded over a cell by the enclosure of its
+    // definition ([`net_cell`]), as a B-spline's subpatch bounds it by its control points.
+    let net = if patch_base(k, surface)?.is_none() {
+        let probe = Point2::new(
+            0.5 * (uv_domain.min().x + uv_domain.max().x),
+            0.5 * (uv_domain.min().y + uv_domain.max().y),
+        );
+        ignored(NetSurface::of_exact(k, surface, &[probe]))?.flatten()
+    } else {
+        None
+    };
     // How far a subpatch's control points may lie from their exact values (3. below).
     let rounding = if by_patch {
         patch_base(k, surface)?.and_then(sub_patch_rounding)
@@ -1465,7 +2214,10 @@ fn face_directed_max_with<'b>(
         }
         _ => None,
     };
-    let mut cells: Vec<(Extent2d, u32)> = vec![(*uv_domain, 0)];
+    let start = trims
+        .as_deref()
+        .map_or(*uv_domain, |t| trims_domain(t, uv_domain));
+    let mut cells: Vec<(Extent2d, u32)> = vec![(start, 0)];
     let mut divided = 0usize;
     while let Some((cell, depth)) = cells.pop() {
         k.check_cancelled(OP_TIGHT)?;
@@ -1493,6 +2245,20 @@ fn face_directed_max_with<'b>(
             .is_some_and(|(_, hull)| *hull <= best + EFF_ZERO_SQRT)
         {
             continue;
+        }
+        // ... and from the definition's enclosure, for a surface without a subpatch.
+        let enclosed = match &net {
+            Some(net) => net_cell(net, &cell, dir)?,
+            None => None,
+        };
+        if enclosed.is_some_and(|c| c.top <= best + EFF_ZERO_SQRT) {
+            continue;
+        }
+        // (after the bounds, which need no classification)
+        if let Some(trims) = trims.as_deref() {
+            if cell_outside_face(k, lb, f, trims, &cell, zone_tol)? {
+                continue;
+            }
         }
         let sub = patch
             .as_ref()
@@ -1531,16 +2297,17 @@ fn face_directed_max_with<'b>(
             if least.found && -least.top > best {
                 continue;
             }
-        } else if patch.is_none() {
+        } else if patch.is_none() && enclosed.is_none() {
             // No solution to decide by: the surface's loose box over the cell holds it.
             best = best.max(loose_top(k, lb, f, surface, &cell, dir)?);
             continue;
         }
-        // (a cell whose subpatch gives no solution, its greatest value on its sides, is
-        // left to the tests below and its parts, as one whose greatest is outside the face)
+        // (a cell whose subpatch or enclosure gives no solution, its greatest value on its
+        // sides, is left to the tests below and its parts, as one whose greatest is outside
+        // the face)
         let monotone = match &patch {
             Some((patch, _)) => patch_monotone(patch, dir),
-            None => cell_monotone(k, surface, &cell, dir)?,
+            None => enclosed.is_some_and(|c| c.monotone) || cell_monotone(k, surface, &cell, dir)?,
         };
         if monotone {
             continue;
@@ -1550,23 +2317,24 @@ fn face_directed_max_with<'b>(
             divided > limits.max_cells
         };
         if exhausted {
-            // Solved without control points, the solver's greatest, above `best` (a lower
-            // one was passed over above). Unsolved, or with control points (#13753), the
-            // cell's own bound, never below `best`: no point of the cell lies above it
-            // (#16249: its `-BIG_DOUBLE` threw away the box so far).
-            best = if top.found && patch.is_none() {
-                top.top
-            } else {
-                best.max(unsolved_cell_top(
-                    k,
-                    lb,
-                    f,
-                    surface,
-                    &cell,
-                    patch.as_ref().map(|(_, hull)| *hull),
-                    dir,
-                )?)
+            // The cell's own bound, never below `best`: no point of the cell lies above it
+            // (#16249: its `-BIG_DOUBLE` threw away the box so far). Not the solver's
+            // greatest (#21660): its point is outside the face here (one inside decided the
+            // cell above), and a solve's value bounds nothing (#13753). The bound is the
+            // definition's enclosure where there is one, else the control points of the
+            // cell's subpatch (the face's own, or its base's) with their rounding, else the
+            // surface's loose box over the cell ([`unsolved_cell_top`]).
+            let bound = match (enclosed, &patch) {
+                (Some(c), _) => c.top,
+                (None, Some((_, hull))) => {
+                    unsolved_cell_top(k, lb, f, surface, &cell, Some(*hull), dir)?
+                }
+                (None, None) => {
+                    let hull = cell_patch(k, surface, &cell)?.and_then(|p| patch_hull_max(&p, dir));
+                    unsolved_cell_top(k, lb, f, surface, &cell, hull, dir)?
+                }
             };
+            best = best.max(bound);
             continue;
         }
         let (u0, v0, u1, v1) = (cell.min().x, cell.min().y, cell.max().x, cell.max().y);
@@ -1928,8 +2696,11 @@ fn uv_line<O: ClassObject>(
     // build UVLine
     let start = Point3::new(uv_start.x, uv_start.y, 0.0);
     let end = Point3::new(uv_end.x, uv_end.y, 0.0);
-    Line::create_line_segment(2, start, end, None)
-        .map_err(|_| SolidError::query_missing(OP_UV_LINE, "the UV line"))
+    Line::create_line_segment(2, start, end, None).map_err(|e| {
+        crate::error::Failure::new(OP_UV_LINE, QueryFailure::UvLineNotMade)
+            .caused_by(e)
+            .into_error()
+    })
 }
 
 /// `sm_FaceClassifyUVLine` after the tolerance: loads `line` into `cc`.
@@ -2276,7 +3047,7 @@ pub(crate) fn find_and_classify_loop_bisector_cached<O: LoopObject + PartialEq>(
         ignored(surface.evaluate_normal(k, uv0, Side::Left, Side::Left))?;
 
         // Rotation Range to search for 'good' classify curve
-        let drop_tan_deg = rad2deg(uv1.y.atan2(uv1.x)); // Rtn: [-Pi to Pi] => [-180 to 180]
+        let drop_tan_deg = rad2deg(det::atan2(uv1.y, uv1.x)); // Rtn: [-Pi to Pi] => [-180 to 180]
         let mut ang_range_deg = Extent1d::from_raw(drop_tan_deg - 90.0, drop_tan_deg + 90.0);
         let mut missing_seam_sampling = false;
 
@@ -2305,7 +3076,7 @@ pub(crate) fn find_and_classify_loop_bisector_cached<O: LoopObject + PartialEq>(
                     _ => Point2::new(face_uv_domain.u_min(), face_uv_domain.v_max()),
                 };
                 let dir = corner - uv0;
-                *ang = rad2deg(dir.y.atan2(dir.x)); // Rtn: -Pi to Pi => -180, 180
+                *ang = rad2deg(det::atan2(dir.y, dir.x)); // Rtn: -Pi to Pi => -180, 180
 
                 // place all angles in range 0 to 360 picking 0.0 for case 2 and 360.0
                 // for case 1 when angle is 0.0
@@ -2371,7 +3142,7 @@ pub(crate) fn find_and_classify_loop_bisector_cached<O: LoopObject + PartialEq>(
             }
 
             // Map dAngleDeg to a dir vector
-            let uv_dir = Vec2::new(deg2rad(angle_deg).cos(), deg2rad(angle_deg).sin());
+            let uv_dir = Vec2::new(det::cos(deg2rad(angle_deg)), det::sin(deg2rad(angle_deg)));
 
             // build UVLine to use as the UVClassificationCurve
             if let Some(ivl) = surf_uv_domain.intersect_with_infinite_line(uv0, uv_dir, None, None)
@@ -2605,6 +3376,35 @@ fn project(p: Vec3, v: Vec3) -> Vec3 {
     p.cross(v).cross(p)
 }
 
+/// Not upstream (tangency-labs/solidcraft#22578): the UV points of the face use's other
+/// sectors at the vertex of vertex use `vu`, one per other vertex use of the vertex in that
+/// face use ([`sector_classify_curve_on`]'s retry, whose loop tells no two apart); `None`
+/// when one has no UV point.
+///
+/// # Errors
+///
+/// Those of the vertex use's links and of [`vertexuse::compute_uv_point`].
+fn other_sector_uvs(
+    k: &Kernel,
+    b: &mut Brep,
+    vu: crate::topology::VertexuseId,
+) -> Result<Option<Vec<Point2>>> {
+    let vertex =
+        vertexuse::vertex(b, vu)?.ok_or_else(|| null(OP_SECTOR, "vertex use without vertex"))?;
+    let faceuse = vertexuse::faceuse(b, vu)?;
+    let mut uvs = Vec::new();
+    for other in crate::topology::vertex::vertexuses(b, vertex)? {
+        if other != vu && vertexuse::faceuse(b, other)? == faceuse {
+            match vertexuse::compute_uv_point(k, b, other, true) {
+                Ok(uv) => uvs.push(uv),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+    Ok(Some(uvs))
+}
+
 /// Not upstream (#15247): whether face `f` holds `uv`, a point that its inner loop `hole`,
 /// measured clockwise, does not wind around ([`sector_classify_curve_on`]'s retry). The
 /// face holds it when its outer loop winds it counter-clockwise and none of its inner
@@ -2717,7 +3517,7 @@ fn into_loop_period(
 /// [`SolidError::InvalidInput`] where upstream dereferences null (an edge use without
 /// edge or loop use, an edge without curve, a face without surface, a missing vertex use
 /// or mate); `SM_ERR_INVALID_INPUT`
-/// ([`QueryFailure::InvalidValue`](crate::error::query::QueryFailure::InvalidValue)) for a zero vector the
+/// ([`QueryFailure::ZeroLengthVector`]) for a zero vector the
 /// projection or step-off tangents unitize or measure angles with (`SER`); those of the
 /// curve and edge evaluations and of `EvaluateNormalAtSingularity`;
 /// [`SolidError::Unported`]: those of `SmEdgeuse::EvaluateBinormal` and a 2D curve on a
@@ -3243,6 +4043,27 @@ pub fn sector_classify_curve_on(
         Err(_) => return Ok(res), // just revert to old behavior.
     };
 
+    // Not upstream (tangency-labs/solidcraft#22578): the loop says whether a point lies in
+    // the face, not in which of its sectors at the vertex. Where the face meets the vertex in
+    // more than one sector at different UV points (the vertex where its seam ends on its
+    // boundary, a period apart), a point the loop holds is in this sector only when it lies
+    // nearer this vertex use's UV point than every other's; nearer another's, it is in that
+    // sector. Read by the loop alone, the first sector tried took any curve into the face: a
+    // curve leaving a cone's seam vertex along its rim was put into the cusp between the rim
+    // and the curve leaving the other way, and the face piece the two curves cut off took the
+    // rim with it. With two sectors at one UV point the loop cannot tell them apart, and the
+    // sector's own reading stands.
+    let sector_uv = guess_uv;
+    let others = if cp_eu1 == cp_eu2 {
+        Vec::new()
+    } else {
+        match other_sector_uvs(k, b, vtxuse)? {
+            Some(uvs) => uvs,
+            None => return Ok(res),
+        }
+    };
+    let own_reading = res;
+
     // Some surface info:
     let srf_domain = face_surface(b, f, OP_SECTOR)?.natural_uv_domain_with_nurb(k)?;
     let lu1 = eu1::loopuse(b, cp_eu1)?.ok_or_else(|| null(OP_SECTOR, "edge use not in a loop"))?;
@@ -3328,7 +4149,15 @@ pub fn sector_classify_curve_on(
         }
 
         if cont == PointContainment::Inside && c.orientation == OrientType::Same {
-            res.inside = true;
+            let own = step_uv.distance(sector_uv);
+            let nearest_other = others
+                .iter()
+                .map(|uv| step_uv.distance(*uv))
+                .fold(f64::INFINITY, f64::min);
+            if nearest_other == own {
+                return Ok(own_reading);
+            }
+            res.inside = own < nearest_other;
             res.possible_problem = false;
             res.problem = ClassifyProblem::None;
             return Ok(res);
@@ -3610,6 +4439,210 @@ mod tests {
         assert!(!cell_monotone(&k, &patch, &cell, Vec3::new(1.0, 0.0, 0.0)).unwrap());
     }
 
+    /// The face of the offset by `0.5` of [`quarter_cylinder_patch`] (an offset surface: a
+    /// cylinder of radius 1.5 about the z axis over angles 0 to 90 degrees and z 0 to 1)
+    /// trimmed to angles 20 to 70 degrees and z 0.25 to 0.75: two lines along the axis and
+    /// two arcs of radius 1.5.
+    fn offset_cylinder_face() -> (Kernel, Brep, FaceId) {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::ellipse::Ellipse;
+        use crate::surface::offset_surface::OffsetSurface;
+        let mut k = Kernel::default();
+        let r = 1.5;
+        let (a0, a1) = (20.0_f64.to_radians(), 70.0_f64.to_radians());
+        let (z0, z1) = (0.25, 0.75);
+        let at = |a: f64, z: f64| Point3::new(r * det::cos(a), r * det::sin(a), z);
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let line = |p: Point3, q: Point3| {
+            Curve::from(Line::create_line_segment(3, p, q, Some(&interval)).unwrap())
+        };
+        // (an arc from angle `from` to `to` at height `z`, turning about -z when it runs back)
+        let arc = |k: &Kernel, z: f64, from: f64, to: f64| {
+            let def = ArcDefinition {
+                centre: Point3::new(0.0, 0.0, z),
+                axis: Vec3::new(0.0, 0.0, if to > from { 1.0 } else { -1.0 }),
+                reference: Vec3::new(det::cos(from), det::sin(from), 0.0),
+                radius: r,
+                start: 0.0,
+                end: (to - from).abs(),
+            };
+            Curve::from(Ellipse::arc(k, &def).unwrap())
+        };
+        let curves = vec![
+            arc(&k, z0, a0, a1),
+            line(at(a1, z0), at(a1, z1)),
+            arc(&k, z1, a1, a0),
+            line(at(a0, z1), at(a0, z0)),
+        ];
+        let base = quarter_cylinder_patch(1.0, 1.0);
+        let surface = Surface::from(OffsetSurface::new(&k, 0.5, base, true, 0).unwrap());
+        let b = trim_surface_with_3d_curves(&mut k, surface, &[4], curves).unwrap();
+        let faces = crate::topology::brep::p1::faces(&b, None).unwrap();
+        assert_eq!(faces.len(), 1);
+        (k, b, faces[0])
+    }
+
+    /// #21660: an offset face's tight box is its own, in closed form: `x = 1.5 cos a` falls
+    /// and `y = 1.5 sin a` rises with the angle `a` over the face's 20 to 70 degrees, so x
+    /// spans `[1.5 cos 70, 1.5 cos 20]`, y `[1.5 sin 20, 1.5 sin 70]` and z the trim's
+    /// `[0.25, 0.75]`. Its surface runs on past the trim to x and y 1.5, which is not the
+    /// face's: an offset surface has no subpatch whose control points bound a cell.
+    #[test]
+    fn an_offset_faces_tight_box_is_its_trims_not_its_surfaces() {
+        let (k, b, f) = offset_cylinder_face();
+        let bx = calculate_tight_bounding_box(&k, &b, f).unwrap();
+        let (a0, a1) = (20.0_f64.to_radians(), 70.0_f64.to_radians());
+        let want_min = Point3::new(1.5 * det::cos(a1), 1.5 * det::sin(a0), 0.25);
+        let want_max = Point3::new(1.5 * det::cos(a0), 1.5 * det::sin(a1), 0.75);
+        let (lo, hi) = (bx.min(), bx.max());
+        for (got, want) in [
+            (lo.x, want_min.x),
+            (lo.y, want_min.y),
+            (lo.z, want_min.z),
+            (hi.x, want_max.x),
+            (hi.y, want_max.y),
+            (hi.z, want_max.z),
+        ] {
+            assert!(
+                (got - want).abs() <= 1e-9,
+                "box {lo:?} {hi:?}, want {want_min:?} {want_max:?}"
+            );
+        }
+    }
+
+    /// #21660: a cell at the search's limits counts with its own bound, not with the
+    /// solver's value. Along `(x + y) / sqrt 2` the offset face rises to its radius 1.5 at
+    /// 45 degrees; a solve that finds only 1.2 there (a value the surface takes, which bounds
+    /// nothing) and limits of no division leave the first cell, the box of the face's trims,
+    /// at the limits, which then counts with the enclosure of its definition over that box:
+    /// that bound exactly, and at least the face's 1.5.
+    #[test]
+    fn a_cell_at_the_limits_counts_with_its_bound_not_the_solvers_value() {
+        let (k, b, f) = offset_cylinder_face();
+        let face = b.face(f).unwrap();
+        let surface = face.surface.clone().unwrap();
+        let domain = face.uv_domain;
+        let mut lb: LazyBrep<'_> = (&b).into();
+        let mut short = |_: &mut LazyBrep<'_>, _: &Surface, _: &Extent2d, _: Vec3| {
+            Ok(CellDirectedMax {
+                top: 1.2,
+                in_face: false,
+                found: true,
+                face_top: -crate::math::BIG_DOUBLE,
+                outside: false,
+            })
+        };
+        let dir = Vec3::new(1.0, 1.0, 0.0) * std::f64::consts::FRAC_1_SQRT_2;
+        let got = face_directed_max_with(
+            &k,
+            &mut lb,
+            f,
+            &surface,
+            &domain,
+            1e-6,
+            dir,
+            0.0,
+            SearchLimits {
+                max_depth: 0,
+                max_cells: 0,
+            },
+            &mut short,
+        )
+        .unwrap();
+        let trims = crate::query::contact::trim_boxes(&k, &b, f)
+            .unwrap()
+            .unwrap();
+        let probe = Point2::new(
+            0.5 * (domain.min().x + domain.max().x),
+            0.5 * (domain.min().y + domain.max().y),
+        );
+        let net = NetSurface::of_exact(&k, &surface, &[probe])
+            .unwrap()
+            .unwrap();
+        let bound = net_cell(&net, &trims_domain(&trims, &domain), dir)
+            .unwrap()
+            .unwrap()
+            .top;
+        assert!(got == bound && got >= 1.5, "got {got}, bound {bound}");
+    }
+
+    /// #21660: the enclosure of the offset cylinder's definition holds the surface over a
+    /// cell, and its first partials decide monotony. Over an eighth of the face's trim box in
+    /// u, x (`1.5 cos a`) falls with the angle and z (`v`) rises: both monotone, z bounded
+    /// from its greatest 0.75 by at most the offset's distance 0.5 (the enclosure of the
+    /// normal is not the normal: it is first order in the cell). Over the whole box `(x + y) / sqrt 2` peaks at 45
+    /// degrees, inside it: not monotone, and bounded by at least 1.5.
+    #[test]
+    fn the_offsets_enclosure_bounds_a_cell_and_decides_its_monotony() {
+        let (k, b, f) = offset_cylinder_face();
+        let face = b.face(f).unwrap();
+        let surface = face.surface.clone().unwrap();
+        let domain = face.uv_domain;
+        let trims = crate::query::contact::trim_boxes(&k, &b, f)
+            .unwrap()
+            .unwrap();
+        let whole = trims_domain(&trims, &domain);
+        let (u0, u1) = (whole.min().x, whole.max().x);
+        let (um, du) = (0.5 * (u0 + u1), (u1 - u0) / 16.0);
+        let cell = Extent2d::from_bounds(um - du, 0.25, um + du, 0.75);
+        let probe = Point2::new(
+            0.5 * (domain.min().x + domain.max().x),
+            0.5 * (domain.min().y + domain.max().y),
+        );
+        let net = NetSurface::of_exact(&k, &surface, &[probe])
+            .unwrap()
+            .unwrap();
+        let on = |cell: &Extent2d, dir: Vec3| net_cell(&net, cell, dir).unwrap().unwrap();
+        let corner = surface
+            .evaluate_point(&k, Point2::new(um - du, 0.25))
+            .unwrap();
+        let x = on(&cell, Vec3::new(1.0, 0.0, 0.0));
+        assert!(x.monotone && x.top >= corner.x, "{x:?} {corner:?}");
+        let z = on(&cell, Vec3::new(0.0, 0.0, 1.0));
+        assert!(z.monotone && z.top >= 0.75 && z.top <= 1.25, "{z:?}");
+        let diagonal = on(
+            &whole,
+            Vec3::new(1.0, 1.0, 0.0) * std::f64::consts::FRAC_1_SQRT_2,
+        );
+        assert!(!diagonal.monotone && diagonal.top >= 1.5, "{diagonal:?}");
+    }
+
+    /// #21660: a cell no trim curve's box meets is wholly outside the face when its middle
+    /// is; one inside the face, or one a trim crosses, is not.
+    #[test]
+    fn a_cell_the_trims_do_not_meet_is_outside_when_its_middle_is() {
+        let (k, b, f) = offset_cylinder_face();
+        let trims = crate::query::contact::trim_boxes(&k, &b, f)
+            .unwrap()
+            .unwrap();
+        let u_lo = trims.iter().map(|t| t[0]).fold(f64::INFINITY, f64::min);
+        let u_hi = trims.iter().map(|t| t[1]).fold(f64::NEG_INFINITY, f64::max);
+        let domain = b.face(f).unwrap().uv_domain;
+        let mut lb: LazyBrep<'_> = (&b).into();
+        let mut outside =
+            |cell: Extent2d| cell_outside_face(&k, &mut lb, f, &trims, &cell, 1e-6).unwrap();
+        // below the trims in u (angles under 20 degrees), the whole height
+        let (d0, d1) = (domain.min(), domain.max());
+        assert!(u_lo > d0.x);
+        assert!(outside(Extent2d::from_bounds(
+            d0.x,
+            d0.y,
+            0.5 * (d0.x + u_lo),
+            d1.y
+        )));
+        // the middle of the face, clear of its trims
+        let (um, vm) = (0.5 * (u_lo + u_hi), 0.5);
+        let h = 0.01 * (u_hi - u_lo);
+        assert!(!outside(Extent2d::from_bounds(
+            um - h,
+            vm - 0.01,
+            um + h,
+            vm + 0.01
+        )));
+        // the whole domain, which the trims cross
+        assert!(!outside(domain));
+    }
+
     /// An analytic face (the quarter-cylinder side of a partial cylinder of radius 5 and
     /// height 10, a cone-kind surface whose base is a B-spline) boxes at `[0,5] x [0,5] x
     /// [0,10]`.
@@ -3796,6 +4829,118 @@ mod tests {
         assert!(matches!(got, Err(SolidError::Cancelled { .. })), "{got:?}");
     }
 
+    /// A tube closed in v, built as a loft's side face is: u runs along four sections (a
+    /// cubic whose control magnitudes are `1, 1.1, 1.05, 0.9` over `[0, 1]`), v around the
+    /// closed loop of an ellipse of semi-axes 1 and 0.6 (nine control points, degree 2,
+    /// weights `1` and `1/sqrt 2`, knots `0,0,0,1,1,2,2,3,3,4,4,4`; `v = 0` and `v = 4`
+    /// meet). Its greatest x is 1.052 at `u = 0.354`, a ridge inside the face at `v` near
+    /// 1, past the face's ends at 1: no edge of it holds that value.
+    fn closed_tube_with_a_bulge() -> Surface {
+        let scale = [1.0, 1.1, 1.05, 0.9];
+        let w = 1.0 / 2.0_f64.sqrt();
+        let loop_xy = [
+            (0.0, 0.6),
+            (1.0, 0.6),
+            (1.0, 0.0),
+            (1.0, -0.6),
+            (0.0, -0.6),
+            (-1.0, -0.6),
+            (-1.0, 0.0),
+            (-1.0, 0.6),
+            (0.0, 0.6),
+        ];
+        let weights = [1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0];
+        let net: Vec<Vec<CPoint>> = (0..4)
+            .map(|i| {
+                loop_xy
+                    .iter()
+                    .zip(weights)
+                    .map(|(&(x, y), weight)| {
+                        CPoint::weighted(
+                            Vec3::new(scale[i] * x, scale[i] * y, 10.0 * i as f64),
+                            weight,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+        let nurb = NurbSurface::new(net, 3, 2, u, v).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The kernel, B-rep and face over [`closed_tube_with_a_bulge`]'s whole domain
+    /// (`[0, 1]` by `[0, 4]`), with no edges: the box it starts from is none at all.
+    fn closed_tube_face() -> (Kernel, Brep, FaceId) {
+        let mut b = Brep::new();
+        let s = b.add_shell().unwrap();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 4.0);
+        let f = b
+            .add_face_record(Face {
+                surface: Some(closed_tube_with_a_bulge()),
+                faceuse: None,
+                uv_domain: domain,
+                tolerance: 1e-6,
+                ..Face::new(s)
+            })
+            .unwrap();
+        (Kernel::default(), b, f)
+    }
+
+    /// #23004: a face closed in a way is decided on its cells' control points, as one open
+    /// both ways is. The whole-domain solve of the loft's side face found 38, its greatest
+    /// edge, and missed the ridge at 40.1244: the fork set the cell aside on that value and
+    /// boxed the face to 38. Here the solve reports the value 1 the ends hold and misses the
+    /// ridge; the cells' hulls bound the face, and the box holds every point of it.
+    #[test]
+    fn a_closed_faces_ridge_is_boxed_although_the_solve_misses_it() {
+        let (k, b, f) = closed_tube_face();
+        let face = b.face(f).unwrap();
+        let surface = face.surface.clone().unwrap();
+        let domain = face.uv_domain;
+        let mut sampled = 0.0_f64;
+        for i in 0..=100 {
+            let u = domain.min().x + 0.01 * (domain.max().x - domain.min().x) * f64::from(i);
+            for j in 0..=100 {
+                let v = domain.min().y + 0.01 * (domain.max().y - domain.min().y) * f64::from(j);
+                let mut eval = SurfaceEval::with_uv(&k, Some(&surface), u, v);
+                let p = eval_pos(&mut eval).unwrap();
+                sampled = sampled.max(p.x);
+            }
+        }
+        let mut lb: LazyBrep<'_> = (&b).into();
+        let mut missed = |_: &mut LazyBrep<'_>, _: &Surface, _: &Extent2d, _: Vec3| {
+            Ok(CellDirectedMax {
+                top: 1.0,
+                in_face: false,
+                found: true,
+                face_top: -crate::math::BIG_DOUBLE,
+                outside: false,
+            })
+        };
+        let top = face_directed_max_with(
+            &k,
+            &mut lb,
+            f,
+            &surface,
+            &domain,
+            1e-6,
+            Vec3::new(1.0, 0.0, 0.0),
+            1.0,
+            SearchLimits {
+                max_depth: FACE_EXTREME_MAX_DEPTH,
+                max_cells: FACE_EXTREME_MAX_CELLS,
+            },
+            &mut missed,
+        )
+        .unwrap();
+        assert!(
+            top >= sampled,
+            "x max {top} is below the face's own {sampled}"
+        );
+        assert!(top <= 1.1, "x max {top} is above the control points' 1.1");
+    }
     /// The rounding of a subpatch's hull is a small finite bound for the crown, and none
     /// when it overflows (a rational net with coordinates near `1e100` and weights `1e-300`
     /// and 1): an unsolved cell then counts with the surface's loose box, not the hull.
@@ -5034,5 +6179,261 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.containment, PointContainment::Outside);
+    }
+
+    /// tangency-labs/solidcraft#22578: a cylinder's side face meets each of its two seam
+    /// vertices in two sectors, one on each side of the seam, a period apart in u at the same
+    /// v; each of its caps meets the vertex in one sector, and has no other.
+    #[test]
+    fn a_seam_vertex_has_a_sector_on_each_side_of_the_seam() {
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::p1 as bp;
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 3.0, 10.0).unwrap();
+        let mut seen = [0usize; 2];
+        for v in bp::vertices(&b, None).unwrap() {
+            for vu in crate::topology::vertex::vertexuses(&b, v).unwrap() {
+                let Some(fu) = vertexuse::faceuse(&b, vu).unwrap() else {
+                    continue;
+                };
+                let f = eu1::faceuse_face(&b, fu).unwrap().unwrap();
+                let surface = b.face(f).unwrap().surface.clone().unwrap();
+                let own = vertexuse::compute_uv_point(&k, &mut b, vu, true).unwrap();
+                let others = other_sector_uvs(&k, &mut b, vu).unwrap().unwrap();
+                if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                    assert!(others.is_empty(), "{others:?}");
+                    seen[0] += 1;
+                } else {
+                    let period = surface.natural_uv_domain_with_nurb(&k).unwrap().x_length();
+                    assert_eq!(others.len(), 1, "{others:?}");
+                    assert!(((others[0].x - own.x).abs() - period).abs() < 1e-12 * period);
+                    assert_eq!(others[0].y, own.y);
+                    seen[1] += 1;
+                }
+            }
+        }
+        // two vertices, each on both caps' two face uses and twice on each of the side's two
+        assert_eq!(seen, [4, 8]);
+    }
+
+    #[test]
+    fn a_zero_vectors_status_keeps_the_operations_error() {
+        let unit = Vec3::ZERO.unitize().unwrap_err();
+        let e = unitize_ser(Vec3::ZERO, OP_SECTOR).unwrap_err();
+        assert_eq!(e.query_failure(), Some(&QueryFailure::ZeroLengthVector));
+        assert_eq!(e.sm_status(), Some(crate::error::SM_ERR_INVALID_INPUT));
+        assert_eq!(e.cause(), Some(&unit));
+        let angle = Vec3::ZERO.angle_between(Vec3::X).unwrap_err();
+        let e = angle_ser(Vec3::ZERO, Vec3::X, OP_SECTOR).unwrap_err();
+        assert_eq!(e.query_failure(), Some(&QueryFailure::ZeroLengthVector));
+        assert_eq!(e.cause(), Some(&angle));
+    }
+
+    /// #22664: a cone or cylinder face is a ruled surface whose rulings are straight
+    /// line segments, so its directed extrema lie on its boundary edges (or apex) and
+    /// its tight bounding box needs no `face_directed_max` global surface solves.
+    #[test]
+    fn tight_box_of_cone_and_cylinder_faces_uses_no_global_solves() {
+        use crate::primitive::api_primitives::{
+            create_cone, create_cylinder, create_partial_cone, create_partial_cylinder,
+        };
+        let mut k = Kernel::default();
+        let c30 = det::cos(30.0_f64.to_radians());
+        let s30 = det::sin(30.0_f64.to_radians());
+        let c120 = det::cos(120.0_f64.to_radians());
+        let cases: [(&str, Brep, [f64; 6]); 5] = [
+            (
+                "full cone with apex",
+                create_cone(&mut k, Point3::ZERO, 5.0, 0.0, 10.0).unwrap(),
+                [-5.0, -5.0, 0.0, 5.0, 5.0, 10.0],
+            ),
+            (
+                "truncated cone",
+                create_cone(&mut k, Point3::ZERO, 5.0, 2.0, 10.0).unwrap(),
+                [-5.0, -5.0, 0.0, 5.0, 5.0, 10.0],
+            ),
+            (
+                "partial cone 30..120 deg",
+                create_partial_cone(&mut k, Point3::ZERO, 5.0, 2.0, 10.0, 30.0, 120.0).unwrap(),
+                [5.0 * c120, 2.0 * s30, 0.0, 5.0 * c30, 5.0, 10.0],
+            ),
+            (
+                "full cylinder",
+                create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap(),
+                [-5.0, -5.0, 0.0, 5.0, 5.0, 10.0],
+            ),
+            (
+                "partial cylinder 30..120 deg",
+                create_partial_cylinder(&mut k, Point3::ZERO, 5.0, 10.0, 30.0, 120.0).unwrap(),
+                [5.0 * c120, 5.0 * s30, 0.0, 5.0 * c30, 5.0, 10.0],
+            ),
+        ];
+        for (label, brep, want) in cases {
+            let faces = crate::topology::brep::p1::faces(&brep, None).unwrap();
+            let side = faces
+                .into_iter()
+                .find(|&f| {
+                    matches!(
+                        brep.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                        Some(SurfaceKind::Cone(_))
+                    )
+                })
+                .unwrap();
+            let before = k.work_counters.face_extreme_control_points();
+            let bx = calculate_tight_bounding_box(&k, &brep, side).unwrap();
+            let used = k.work_counters.face_extreme_control_points() - before;
+            let (lo, hi) = (bx.min(), bx.max());
+            let got = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert!((g - w).abs() <= 1e-6, "{label}: {got:?} vs {want:?}");
+            }
+            assert_eq!(
+                used, 0,
+                "{label}: expected 0 face_extreme_control_points, got {used}"
+            );
+        }
+    }
+
+    /// #24861: a whole sphere's tight bounding box is `[O - r, O + r]^3` regardless of how
+    /// its axis is tilted (especially 1°..25° and 65°..89° where the coarse 5-point v grid
+    /// landed on the pole), and needs zero `face_directed_max` global surface solves.
+    /// Also checks a trimmed hemisphere and a partial sphere across arbitrary tilts.
+    #[test]
+    fn tight_box_of_tilted_and_partial_sphere_faces_is_exact_without_global_solves() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::{create_partial_sphere, create_sphere};
+        use crate::topology::brep::p1::faces;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        let r = 5.0;
+
+        // 1. Whole sphere tilted across 0..90 deg in the yz plane (including 1, 18, 20, 25,
+        // 65, 89 deg from #24861) plus a general 3D tilt (off every coordinate plane).
+        let mut frames = Vec::new();
+        for deg in [
+            0.0_f64, 1.0, 5.0, 18.0, 20.0, 25.0, 30.0, 45.0, 65.0, 89.0, 90.0,
+        ] {
+            let rad = deg.to_radians();
+            let x = Vec3::X;
+            let z = Vec3::new(0.0, det::sin(rad), det::cos(rad));
+            let y = z.cross(x);
+            let mut f = Axis2Placement::default();
+            f.set_canonical(Point3::ZERO, x, y).unwrap();
+            frames.push((format!("tilt {deg} deg"), f));
+        }
+        {
+            let z = Vec3::new(0.2, 0.3, 0.9327379053088815).unitize().unwrap();
+            let x = Vec3::Y.cross(z).unitize().unwrap();
+            let y = z.cross(x);
+            let mut f = Axis2Placement::default();
+            f.set_canonical(Point3::new(10.0, -3.0, 4.0), x, y).unwrap();
+            frames.push(("3d tilted translated".to_string(), f));
+        }
+
+        for (label, frame) in &frames {
+            let mut b = create_sphere(&mut k, Point3::ZERO, r).unwrap();
+            transform(&mut k, &mut b, frame, None, false).unwrap();
+            let f = faces(&b, None).unwrap()[0];
+            let origin = frame.origin();
+
+            let before = k.work_counters.face_extreme_control_points();
+            let face_bx = calculate_tight_bounding_box(&k, &b, f).unwrap();
+            let brep_bx = crate::query::brep::calculate_tight_bounding_box(&k, &b).unwrap();
+            let used = k.work_counters.face_extreme_control_points() - before;
+
+            let want_lo = [origin.x - r, origin.y - r, origin.z - r];
+            let want_hi = [origin.x + r, origin.y + r, origin.z + r];
+            for (tag, bx) in [("face", face_bx), ("brep", brep_bx)] {
+                for axis in 0..3 {
+                    assert!(
+                        (bx.min_at(axis) - want_lo[axis]).abs() <= 1e-9,
+                        "{label} ({tag}) min[{axis}]: got {}, want {}",
+                        bx.min_at(axis),
+                        want_lo[axis]
+                    );
+                    assert!(
+                        (bx.max_at(axis) - want_hi[axis]).abs() <= 1e-9,
+                        "{label} ({tag}) max[{axis}]: got {}, want {}",
+                        bx.max_at(axis),
+                        want_hi[axis]
+                    );
+                }
+            }
+            assert_eq!(
+                used, 0,
+                "{label}: expected 0 face_extreme_control_points, got {used}"
+            );
+        }
+
+        // 2. Partial sphere sector (u in [0, 150], v in [-90, 90], radius 5) — must not
+        // include cardinal points outside the sector (e.g. -y or -x past 150°).
+        let b = create_partial_sphere(&mut k, Point3::ZERO, r, 0.0, 150.0).unwrap();
+        let side = faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    b.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Sphere(_))
+                )
+            })
+            .unwrap();
+        let before = k.work_counters.face_extreme_control_points();
+        let bx = calculate_tight_bounding_box(&k, &b, side).unwrap();
+        let used = k.work_counters.face_extreme_control_points() - before;
+        let want_lo = [r * det::cos(150.0_f64.to_radians()), 0.0, -r];
+        let want_hi = [r, r, r];
+        for axis in 0..3 {
+            assert!(
+                (bx.min_at(axis) - want_lo[axis]).abs() <= 1e-9,
+                "partial sphere min[{axis}]: got {}, want {}",
+                bx.min_at(axis),
+                want_lo[axis]
+            );
+            assert!(
+                (bx.max_at(axis) - want_hi[axis]).abs() <= 1e-9,
+                "partial sphere max[{axis}]: got {}, want {}",
+                bx.max_at(axis),
+                want_hi[axis]
+            );
+        }
+        assert_eq!(used, 0, "partial sphere used {used} control points");
+    }
+
+    /// #24861: `face_directed_max` on a tilted sphere (bypassing `sphere_tight_box_complete`)
+    /// also finds the exact maximum `5.0`, because `Signed3dDirectedMaximize` steps off the
+    /// singular north pole instead of returning it unconverged.
+    #[test]
+    fn face_directed_max_on_tilted_sphere_escapes_pole_to_find_maximum() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep::p1::faces;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        for deg in [1.0_f64, 18.0, 20.0, 25.0] {
+            let rad = deg.to_radians();
+            let z = Vec3::new(0.0, det::sin(rad), det::cos(rad));
+            let y = z.cross(Vec3::X);
+            let mut frame = Axis2Placement::default();
+            frame.set_canonical(Point3::ZERO, Vec3::X, y).unwrap();
+
+            let mut b = create_sphere(&mut k, Point3::ZERO, 5.0).unwrap();
+            transform(&mut k, &mut b, &frame, None, false).unwrap();
+            let f = faces(&b, None).unwrap()[0];
+            let surface = b.face(f).unwrap().surface.clone().unwrap();
+            let dom = b.face(f).unwrap().uv_domain;
+            let tol = zone_tol3d(&k, b.face(f).unwrap().tolerance);
+            let pole_z = 5.0 * det::cos(rad);
+
+            let mut lb = LazyBrep::from(&b);
+            let got =
+                face_directed_max(&k, &mut lb, f, &surface, &dom, tol, Vec3::Z, pole_z).unwrap();
+            assert!(
+                (got - 5.0).abs() <= 1e-9,
+                "deg={deg}: face_directed_max returned {got}, want 5.0"
+            );
+        }
     }
 }

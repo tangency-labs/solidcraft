@@ -10,7 +10,7 @@ use super::{
     begin_face_marker, edge_attribute_users, end_face_marker, FaceMarker, TargetTopologyChanges,
 };
 use crate::blend::fillet_executive::p3::{FilletExecutive, TopologyInsertionAccess};
-use crate::blend::fillet_geom::p1::FilletErrorType;
+use crate::blend::fillet_geom::p1::{FilletEdgeType, FilletErrorType};
 use crate::blend::fillet_geom::p1::{FilletGeomId, FilletSolverId, FilletSurfaceStorage};
 use crate::blend::fillet_geom::p4::{IntersectionFaceRole, IntersectionTopologyContext};
 use crate::blend::fillet_solver::p1::FilletSolver;
@@ -281,9 +281,9 @@ impl LiveGeometryInsertion<'_> {
         managed: EdgeId,
     ) -> Result<()> {
         let binding = curve.ok_or_else(|| {
-            SolidError::blend_missing(
+            built_defect(
                 "SmTopologyIntersector::MergeCurveOnSurfaces",
-                "the curve's binding",
+                "the managed edge and the rail a corner merges are edges of the bodies the fillet built, each with its curve",
             )
         })?;
         let actual = match binding.object {
@@ -420,19 +420,40 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
         managed: EdgeId,
         deleted: &mut Vec<EdgeId>,
     ) -> Result<()> {
-        let primary = edgeuse::p1::primary_edgeuse(pseudo.brep(), edge)?.ok_or_else(|| {
-            SolidError::blend_missing(
-                "SmFilletEdge::GetOriginalUVCurve",
-                "the edge's primary edge use",
-            )
-        })?;
-        let mate = edgeuse::p1::mate(pseudo.brep(), primary)?.ok_or_else(|| {
-            SolidError::blend_missing("SmFilletEdge::GetOriginalUVCurve", "the edge use's mate")
-        })?;
-        let uv = pseudo
-            .original_uv_curve(edge)?
-            .map(|_| FilletObject::UvCurve(FilletBody::Pseudo, mate));
-        self.merge_actual_curve(
+        let primary = edgeuse::p1::primary_edgeuse(pseudo.brep(), edge)?
+            .ok_or_else(|| built_defect("SmFilletEdge::GetOriginalUVCurve", PSEUDO_EDGE_USES))?;
+        let mate = edgeuse::p1::mate(pseudo.brep(), primary)?
+            .ok_or_else(|| built_defect("SmFilletEdge::GetOriginalUVCurve", PSEUDO_EDGE_USES))?;
+        // The edge's UV curve on the face is passed only where it is the face's: a side
+        // edge cut by a surface other than the face's own (an extended copy, a plane
+        // through the corner) has its UV curve in that surface's parameters, which put it
+        // off the face (tangency-labs/solidcraft#23831). The merge then makes the face's
+        // own, as it does for a corner's curve.
+        let uv = match pseudo.original_uv_curve(edge)? {
+            Some(uv_curve) if uv_on_face(self.k, pseudo, edge, uv_curve, target, face, tol)? => {
+                Some(FilletObject::UvCurve(FilletBody::Pseudo, mate))
+            }
+            _ => None,
+        };
+        // A rail's isolated contact with a hole must be imprinted, even though it
+        // does not cross the rim. MergeInterval splits the rim there; its first
+        // span joins the two loops, and its next span cuts off the removed face.
+        // The kept boundary visits the shared vertex twice in one loop
+        // (docs/validity-and-tolerances.md, section 4), or, where a closed rail
+        // touches the other loop at several points, the face parts there into one
+        // face per stretch between them. Ignoring the contact instead leaves two
+        // touching loops, which fail Face 38. That holds for an open rail and a
+        // closed one alike (a round on a closed edge whose contact line touches a
+        // hole's edge, #21748). Only a face with more than one loop has another
+        // loop to touch; any other face keeps ignoring tangent contacts as before.
+        let rail_on_holed_face = pseudo.fillet_edge(edge)?.fillet_edge_type()
+            == FilletEdgeType::Rail
+            && crate::topology::face::p2::loops(target, face, false, None)?.len() > 1;
+        let ignore_tangency = self.ti.ignore_tangency;
+        if rail_on_holed_face {
+            self.ti.ignore_tangency = false;
+        }
+        let result = self.merge_actual_curve(
             pseudo,
             target,
             face,
@@ -441,7 +462,9 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
             uv,
             managed,
             deleted,
-        )
+        );
+        self.ti.ignore_tangency = ignore_tangency;
+        result
     }
     fn update_topology(
         &mut self,
@@ -680,6 +703,79 @@ impl FilletSession<'_> {
         self.objects.target.set_editing_enabled(editing);
         result
     }
+}
+
+/// Why a pseudo body edge has its primary edge use and its mate: the fillet builds the pseudo
+/// body's edges between two faces, each with both edge uses.
+const PSEUDO_EDGE_USES: &str =
+    "the fillet builds each edge of its pseudo body between two faces, with both edge uses";
+
+/// A reviewed defect: something of the bodies the fillet built (the pseudo and intermediate
+/// bodies) is missing, `why` saying why it is there. Status `SM_ERR_NULL_POINTER`, the
+/// fork's `NER`, as the phrase cause it replaces had.
+fn built_defect(op: &'static str, why: &'static str) -> SolidError {
+    crate::error::Failure::new(op, crate::error::blend::BlendFailure::Defect { why })
+        .with_status(crate::error::SM_ERR_NULL_POINTER)
+        .into_error()
+}
+
+/// Whether `uv`, the UV curve fillet edge `edge` of `pseudo` carries for face `face` of
+/// `target`, is that face's: at five points along it the face's surface puts it within
+/// `tol` (the merge's tolerance) of the edge's 3D curve. `false` for an edge without a
+/// curve or a face without a surface.
+///
+/// # Errors
+/// Those of the curve and surface evaluations.
+fn uv_on_face(
+    k: &Kernel,
+    pseudo: &FilletBrep,
+    edge: EdgeId,
+    uv: &crate::curve::curve::Curve,
+    target: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<bool> {
+    let (Some(curve), Some(surface)) = (
+        pseudo.brep().edge(edge)?.curve.as_ref(),
+        target.face(face)?.surface.as_ref(),
+    ) else {
+        return Ok(false);
+    };
+    let span = crate::topology::edge::interval(pseudo.brep(), edge)?;
+    let uv_span = uv.natural_interval();
+    // the distance from `p` to the curve: the nearest of 64 samples, refined between its
+    // neighbours by a ternary search on the distance
+    let distance = |p: crate::math::Point3| -> Result<f64> {
+        let at = |t: f64| curve.evaluate_point(k, t).map(|q| q.distance(p));
+        let (lo, hi) = (span.min(), span.max());
+        let step = (hi - lo) / 64.0;
+        let mut best = (lo, at(lo)?);
+        for i in 1..=64 {
+            let t = lo + step * f64::from(i);
+            let d = at(t)?;
+            if d < best.1 {
+                best = (t, d);
+            }
+        }
+        let (mut a, mut b) = ((best.0 - step).max(lo), (best.0 + step).min(hi));
+        for _ in 0..60 {
+            let (m1, m2) = (a + (b - a) / 3.0, b - (b - a) / 3.0);
+            if at(m1)? < at(m2)? {
+                b = m2;
+            } else {
+                a = m1;
+            }
+        }
+        Ok(best.1.min(at(0.5 * (a + b))?))
+    };
+    for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let q = uv.evaluate_point(k, uv_span.min() + s * (uv_span.max() - uv_span.min()))?;
+        let p = surface.evaluate_point(k, crate::math::Point2::new(q.x, q.y))?;
+        if distance(p)? > tol {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
