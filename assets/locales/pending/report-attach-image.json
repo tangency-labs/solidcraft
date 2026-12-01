@@ -1,0 +1,14 @@
+{
+  "en": {
+    "report.attach_image": "Attach image…",
+    "report.image_note": "Add pictures of your own, such as an annotated screenshot (PNG or JPEG). They are sent with the report.",
+    "report.image_refused": "{name} was not attached: only PNG or JPEG images of at most {size} can be attached.",
+    "report.image_remove": "Remove"
+  },
+  "de": {
+    "report.attach_image": "Bild anhängen…",
+    "report.image_note": "Eigene Bilder hinzufügen, etwa einen beschrifteten Screenshot (PNG oder JPEG). Sie werden mit dem Bericht gesendet.",
+    "report.image_refused": "{name} wurde nicht angehängt: Nur PNG- oder JPEG-Bilder bis {size} können angehängt werden.",
+    "report.image_remove": "Entfernen"
+  }
+}

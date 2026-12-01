@@ -37,6 +37,10 @@ pub struct TicketDraft {
     /// This report, among the reports sent in this run: what is being sent, and how it went, is
     /// this dialog's only when it is this report's (`tickets::Tickets::owner`).
     pub id: u64,
+    /// The pictures the person attached (Attach image), kept when the details are retaken.
+    pub images: Vec<(String, Vec<u8>)>,
+    /// Why the last picture chosen was not attached.
+    pub image_refused: Option<String>,
 }
 
 /// Whether this build can file reports on the ticket server (the GitHub draft otherwise).
@@ -449,6 +453,7 @@ pub fn evidence(
         design,
         design_from,
         crash,
+        images: Vec::new(),
     }
 }
 
@@ -536,9 +541,31 @@ pub fn outgoing(draft: &Draft, ticket: &TicketDraft) -> payload::Outgoing {
     if ticket.ticks.screenshot {
         evidence.screenshot = draft.view.as_ref().or(draft.image.as_ref()).and_then(|i| png(i));
     }
+    evidence.images.clone_from(&ticket.images);
     // An agent's report sent from this dialog: the person pressed Send, with what they ticked.
     let via = if ticket.agent.is_some() { payload::Via::Agent { confirmed_by: Some("user".into()) } } else { payload::Via::Dialog };
     payload::build_via(&ticket.form, ticket.ticks, &evidence, &format!("solidcraft {}", crate::help::VERSION), &via)
+}
+
+/// Attach the picture at `path` (from the file picker) to the open report: a PNG or JPEG, by its
+/// bytes, of at most [`payload::MAX_IMAGE_BYTES`]. Anything else is refused and the form says why.
+pub(crate) fn attach_image(app: &mut SolveApp, path: &str) {
+    let Some(ticket) = app.issue_report.draft.as_mut().and_then(|d| d.ticket.as_mut()) else { return };
+    if ticket.images.len() >= payload::MAX_IMAGES || app.tickets.sending.is_some() {
+        return;
+    }
+    let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).map_or_else(|| "image".to_string(), |n| readable(n, 120));
+    let bytes = solidcraft_engine::io::vfs::read(path, payload::MAX_IMAGE_BYTES).ok().filter(|b| payload::image_type(b).is_some());
+    match bytes {
+        Some(bytes) => {
+            ticket.images.push((name, bytes));
+            ticket.image_refused = None;
+        }
+        None => {
+            let size = payload::size_text(payload::MAX_IMAGE_BYTES);
+            ticket.image_refused = Some(tr!("report.image_refused", name = &name, size = &size).to_string());
+        }
+    }
 }
 
 /// The form for a draft, pre-filled with what the app knows.
@@ -569,7 +596,16 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         }
     }
     let id = tickets::new_owner(app);
-    TicketDraft { form, ticks, evidence, from_failure: failing.is_some(), agent: draft.agent.as_ref().map(|a| a.id.clone()), id }
+    TicketDraft {
+        form,
+        ticks,
+        evidence,
+        from_failure: failing.is_some(),
+        agent: draft.agent.as_ref().map(|a| a.id.clone()),
+        id,
+        images: Vec::new(),
+        image_refused: None,
+    }
 }
 
 fn heading(ui: &mut Ui, id: &str) {
@@ -618,8 +654,9 @@ fn model_box(ticket: &mut TicketDraft, ui: &mut Ui) {
     }
 }
 
-/// The other attachment boxes, each with what it holds.
-fn attachments(app: &SolveApp, draft: &mut Draft, ticket: &mut TicketDraft, ui: &mut Ui) -> bool {
+/// The other attachment boxes, each with what it holds. Returns whether to retake the screenshot
+/// and whether to choose a picture to attach.
+fn attachments(app: &SolveApp, draft: &mut Draft, ticket: &mut TicketDraft, ui: &mut Ui) -> (bool, bool) {
     let mut retake = false;
     heading(ui, "report.attach");
     check(ui, "report.screenshot", &mut ticket.ticks.screenshot);
@@ -633,6 +670,30 @@ fn attachments(app: &SolveApp, draft: &mut Draft, ticket: &mut TicketDraft, ui: 
     let r = ui_kit::button(ui, tr!("report.retake"), ui_kit::Button::Enabled(app.tickets.sending.is_none()));
     crate::scenario::publish_target("report:retake", r.rect);
     retake |= r.clicked();
+
+    // The person's own pictures: each sent as it is, so each is listed and can be taken off.
+    note(ui, "report.image_note", tr!("report.image_note"));
+    let mut removed = None;
+    for (i, (name, bytes)) in ticket.images.iter().enumerate() {
+        ui.horizontal(|ui| {
+            note(ui, "report.image_file", &tr!("report.design_file", name = name, size = &payload::size_text(bytes.len())));
+            let r = ui_kit::button(ui, tr!("report.image_remove"), ui_kit::Button::Enabled(app.tickets.sending.is_none()));
+            crate::scenario::publish_target(&format!("report:image_remove:{i}"), r.rect);
+            if r.clicked() {
+                removed = Some(i);
+            }
+        });
+    }
+    if let Some(i) = removed {
+        ticket.images.remove(i);
+    }
+    if let Some(why) = &ticket.image_refused {
+        ui_kit::text(ui, why, ui_kit::Text::Error("report.image_refused"));
+    }
+    let room = ticket.images.len() < payload::MAX_IMAGES;
+    let r = ui_kit::button(ui, tr!("report.attach_image"), ui_kit::Button::Enabled(room && app.tickets.sending.is_none() && !app.file_picker_busy()));
+    crate::scenario::publish_target("report:attach_image", r.rect);
+    let attach = r.clicked();
 
     let ev = &ticket.evidence;
     check(ui, "report.log", &mut ticket.ticks.log);
@@ -655,7 +716,7 @@ fn attachments(app: &SolveApp, draft: &mut Draft, ticket: &mut TicketDraft, ui: 
         check(ui, "report.crash", &mut ticket.ticks.crash);
         note(ui, "report.crash_note", tr!("report.crash_note"));
     }
-    retake
+    (retake, attach)
 }
 
 /// A title for a report sent without one: the description's first line, else a plain one.
@@ -822,6 +883,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
         None => Box::new(new_ticket(app, draft, Some(ctx))),
     };
     let mut retake = false;
+    let mut attach = false;
     let mut github = false;
     let t = solidcraft_theme::Tokens::get();
     let screen = ctx.content_rect();
@@ -892,7 +954,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                         ui_kit::divider(ui, "report-model");
                         model_box(&mut ticket, ui);
                         ui_kit::divider(ui, "report-attach");
-                        retake = attachments(app, draft, &mut ticket, ui);
+                        (retake, attach) = attachments(app, draft, &mut ticket, ui);
                         ui_kit::divider(ui, "report-other");
                         let r = ui.link(tr!("report.github_instead"));
                         crate::scenario::publish_target("report:github", r.rect);
@@ -905,6 +967,15 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
         ready_to_send(&mut ticket.form);
         let report = outgoing(draft, &ticket);
         tickets::send_for(app, report, ticket.id);
+    }
+    if attach {
+        // Through the app's Open dialog (the browser's file chooser on the web); the picture joins
+        // the report when the person has chosen it.
+        app.pick_open_for(&["png", "jpg", "jpeg"], |app, path| {
+            if let Some(path) = path {
+                attach_image(app, &path);
+            }
+        });
     }
     if retake {
         // Retake brings the whole report up to date, not only its picture; what was typed and
