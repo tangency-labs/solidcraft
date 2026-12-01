@@ -494,7 +494,8 @@ fn a_tapped_hole_takes_every_thread_the_hole_feature_takes() {
     }
     let g = callout(&mut s, "G");
     assert_eq!(g["status"], "resolved", "{g}");
-    assert!(near(&g["callout"]["diameter"], 11.75), "G's tap drill: {g}");
+    // ISO 2306's tap drill for G 1/4 (table 5), the thread library's.
+    assert!(near(&g["callout"]["diameter"], 11.8), "G's tap drill: {g}");
     assert_eq!(lines(&g), ["G 1/4 ↧ 12.00"]);
     assert_eq!(lines(&callout(&mut s, "Rp")), ["Rp 1/4 ↧ 12.00"]);
     // A catalogued size by its designation, however it was typed.
@@ -532,6 +533,15 @@ fn a_tapped_holes_class_and_left_hand_are_in_its_callout() {
     // Editing the feature's class changes the callout: it is read from the model.
     run(&mut s, "timeline.edit", json!({"feature": "T", "set": {"thread_class": "5H6H"}}));
     assert_eq!(lines(&callout(&mut s, "T")), ["M22x1-5H6H-LH ↧ 15.00"]);
+    // A designation that ends in `LH` is cut left-hand whatever hand the feature keeps (here the
+    // default, right), so its callout is left-hand too, the size alone its `thread`.
+    run(&mut s, "solid.hole", json!({"position": [52, 24, 20], "thread": "M8x1-LH", "depth": 12, "name": "LH"}));
+    let lh = id_of(&s, "LH");
+    let cut: Vec<_> = s.model.state().threads.iter().filter(|t| t.feature == lh).map(|t| t.hand).collect();
+    assert_eq!(cut, [solidcraft_doc::thread_forms::ThreadHand::Left]);
+    let left = callout(&mut s, "LH");
+    assert_eq!((&left["callout"]["thread"], &left["callout"]["hand"]), (&json!("M8x1"), &json!("left")), "{left}");
+    assert_eq!(lines(&left), ["M8x1-LH ↧ 12.00"]);
     // Unified: the class after the series, then the hand.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20}));

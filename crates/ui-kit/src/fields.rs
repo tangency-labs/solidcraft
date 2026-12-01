@@ -1422,6 +1422,45 @@ pub fn dropdown_picked(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&
     picked
 }
 
+/// [`dropdown`] over a long list, its options under group headings, that opens with its current
+/// choice in the middle of its view, the options on either side of it shown ([`dropdown`] always
+/// opens at the top of its list). `headings` puts a heading over the option at its index; headings
+/// and options are translated. The choice is brought into view once, as the list opens, and the
+/// list scrolls freely after that. Its options are published as [`dropdown`]'s are
+/// (`dialog:<row>:<option>`), and the part of the list in view as `dialog:list:<row>`. Tokens:
+/// dropdown tokens, the menu heading's.
+pub fn dropdown_grouped(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], headings: &[(usize, &str)]) -> Response {
+    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
+    let row = label(ui).to_string();
+    // Whether the list was open the frame before.
+    let was_open = ui.make_persistent_id((id, "open"));
+    let revealed = ui.ctx().data(|d| d.get_temp::<bool>(was_open)).unwrap_or(false);
+    let mut open = false;
+    let trigger = dropdown_menu(ui, id, text, |ui| {
+        open = true;
+        // As wide as its widest heading: a heading is drawn, not laid out, so it would not widen
+        // the list as a long option does, and would run past its edge.
+        let widest = headings.iter().map(|(_, heading)| crate::Menu::heading_width(ui, heading)).fold(0.0, f32::max);
+        ui.set_min_width(widest);
+        solidcraft_ui_registry::publish_rect(&format!("dialog:list:{row}"), ui.clip_rect());
+        for (index, option) in options.iter().enumerate() {
+            for (_, heading) in headings.iter().filter(|(at, _)| *at == index) {
+                crate::Menu::heading(ui, heading);
+            }
+            let response = ui.selectable_value(&mut *selected, index, solidcraft_ui_text::tr_label(option));
+            solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), response.rect);
+            if !revealed && index == *selected && !ui.clip_rect().contains_rect(response.rect) {
+                response.scroll_to_me_animation(Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+                // The list is laid out again where it opens, in the same frame: it is never shown,
+                // nor its options published, at the top first.
+                ui.ctx().request_discard("a long list opens at its choice");
+            }
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(was_open, open));
+    trigger
+}
+
 /// Dropdown with caller-supplied kit choices/actions, including disabled entries and stable
 /// application handles. Tokens: dropdown tokens. Use `dropdown` for a simple indexed list.
 pub fn dropdown_menu(ui: &mut Ui, id: impl egui::AsIdSalt, current: &str, add: impl FnOnce(&mut Ui)) -> Response {

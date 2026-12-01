@@ -232,8 +232,9 @@ pub(crate) fn dims(kind: usize, opts: &HoleOpts, to_object: bool) -> Vec<Dim> {
     v
 }
 
-/// Tapped bores use the engine's catalogued cut-tap drill, including Unified and parallel pipe sizes.
-/// A custom draft with an error must not illustrate its stale, last valid designation.
+/// Tapped bores use the thread service's drill for the size, of any series: the size a text
+/// parameter or expression comes to now. A custom size's draft or a Custom series' row with an
+/// error must not illustrate its stale, last valid designation.
 pub(crate) fn bore_diameter(
     doc: &solidcraft_engine::doc::Document,
     diameter: &str,
@@ -246,12 +247,12 @@ pub(crate) fn bore_diameter(
             None => clearance_table_diameter(opts),
         }
     } else if opts.tapped {
-        if opts.custom_thread.as_ref().is_some_and(|draft| draft.error.is_some()) {
+        if crate::dialogs_thread::hole_thread_error(opts).is_some() {
             return None;
         }
         match opts.drill.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
             Some(drill) => eval(drill, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0),
-            None => crate::dialogs_thread::tapped_size(doc, &opts.thread).ok().map(|size| size.tap_drill),
+            None => crate::dialogs_thread::default_drill(&crate::dialogs_thread::evaluated_designation(doc, &opts.thread)),
         }
     } else {
         eval(diameter, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0)
@@ -775,7 +776,8 @@ mod tests {
         assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), Some(6.8));
         opts.thread = "M8x1.2".into();
         assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), Some(6.8));
-        for (designation, drill) in [("G 1/4", 11.75), ("Rp 1/4", 11.4), ("1/4-20 UNC", 5.1054)] {
+        // ISO 2306:1972 drills G 1/4 at 11.8 mm (table 5) and Rp 1/4 at 11.5 mm (table 6).
+        for (designation, drill) in [("G 1/4", 11.8), ("Rp 1/4", 11.5), ("1/4-20 UNC", 5.1054)] {
             opts.thread = designation.into();
             assert_eq!(
                 bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter),

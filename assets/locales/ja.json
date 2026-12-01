@@ -6962,7 +6962,6 @@
   "thread.fits_the_face": "面に合うサイズ。例: {example}",
   "thread.form_bspp": "管用平行ねじ G（ISO 228-1）",
   "thread.form_bspt": "管用テーパねじ R、Rc（ISO 7-1）",
-  "thread.form_custom": "カスタム（径 × ピッチ × 角度）",
   "thread.form_npt": "管用テーパねじ NPT（ASME B1.20.1）",
   "thread.form_rp": "管用平行めねじ Rp（ISO 7-1）",
   "thread.form_unified": "ユニファイねじ (ASME B1.1)",

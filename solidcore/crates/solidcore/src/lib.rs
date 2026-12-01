@@ -76,6 +76,7 @@ pub mod surface;
 pub mod sweep;
 pub mod tab_slot;
 pub mod teeth;
+pub mod threads;
 pub mod vertex_chamfer;
 pub mod weld_symbol;
 

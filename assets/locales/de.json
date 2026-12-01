@@ -6939,7 +6939,6 @@
   "thread.fits_the_face": "passt zur Fläche, z. B. {example}",
   "thread.form_bspp": "Rohrgewinde G (ISO 228-1)",
   "thread.form_bspt": "Kegeliges Rohrgewinde R, Rc (ISO 7-1)",
-  "thread.form_custom": "Benutzerdefiniert (Durchmesser x Steigung x Winkel)",
   "thread.form_npt": "Kegeliges Rohrgewinde NPT (ASME B1.20.1)",
   "thread.form_rp": "Zylindrisches Innenrohrgewinde Rp (ISO 7-1)",
   "thread.form_unified": "Unified-Gewinde (ASME B1.1)",

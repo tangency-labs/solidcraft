@@ -30,9 +30,9 @@ pub(crate) fn thread_size_references(source: &str) -> Vec<String> {
     if is_literal_thread_size(source) { Vec::new() } else { crate::text_params::references(source) }
 }
 
+/// A designation the thread service reads is the size itself, not an expression to evaluate.
 fn is_literal_thread_size(source: &str) -> bool {
-    crate::parse_tapped_thread(source).is_some()
-        || crate::thread_forms::ThreadForm::of_designation(source).is_some_and(|form| form.parse(source, 1).is_ok())
+    crate::read_thread(source).is_ok()
 }
 
 impl FeatureKind {

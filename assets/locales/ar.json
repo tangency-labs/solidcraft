@@ -6962,7 +6962,6 @@
   "thread.fits_the_face": "يناسب الوجه، مثلًا {example}",
   "thread.form_bspp": "سن أنابيب G (ISO 228-1)",
   "thread.form_bspt": "سن أنابيب مخروطي R، Rc (ISO 7-1)",
-  "thread.form_custom": "مخصص (القطر × الخطوة × الزاوية)",
   "thread.form_npt": "سن أنابيب مخروطي NPT (ASME B1.20.1)",
   "thread.form_rp": "سن أنابيب داخلي متوازٍ Rp (ISO 7-1)",
   "thread.form_unified": "لولب موحّد (ASME B1.1)",

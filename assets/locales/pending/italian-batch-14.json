@@ -2474,7 +2474,6 @@
     "tab_strip.workspace_design": "Area di lavoro Progettazione",
     "tab_strip.workspace_drawing": "Area di lavoro Disegno",
     "tab_strip.workspace_render": "Area di lavoro Rendering",
-    "thread.form_custom": "Personalizzata (diametro x passo x angolo)",
     "thread.form_unified": "Unificata (ASME B1.1)",
     "timeline.select_one_feature": "Seleziona una sola lavorazione per usare questo comando.",
     "timeline.suppress_many": "Sospendi {count} lavorazioni selezionate",

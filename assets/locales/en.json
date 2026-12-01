@@ -6962,7 +6962,6 @@
   "thread.fits_the_face": "fits the face, e.g. {example}",
   "thread.form_bspp": "Pipe G (ISO 228-1)",
   "thread.form_bspt": "Pipe taper R, Rc (ISO 7-1)",
-  "thread.form_custom": "Custom (diameter x pitch x angle)",
   "thread.form_npt": "Pipe taper NPT (ASME B1.20.1)",
   "thread.form_rp": "Pipe Rp (ISO 7-1)",
   "thread.form_unified": "Unified (ASME B1.1)",

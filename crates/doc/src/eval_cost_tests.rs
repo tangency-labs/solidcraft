@@ -986,7 +986,8 @@ fn deleting_an_early_import_keeps_later_independent_imports() {
         axis: solidcraft_geom::UnitVec3::new(Vec3::Z).unwrap(),
         start: 0.0,
         end: 10.0,
-        form: crate::thread_forms::ThreadForm::default(),
+        series: crate::thread_forms::default_series(),
+        class: None,
         hand: crate::thread_forms::ThreadHand::default(),
         starts: 1,
     }]];
@@ -2447,7 +2448,8 @@ fn placed_parts(comps: usize, bodies: usize, sketches: usize, taps: usize, copie
                 axis: solidcraft_geom::UnitVec3::Z,
                 start: 0.0,
                 end: 4.0,
-                form: Default::default(),
+                series: crate::thread_forms::default_series(),
+                class: None,
                 hand: Default::default(),
                 starts: 1,
             });
@@ -2659,7 +2661,8 @@ fn marking(p: Vec3) -> FeatureKind {
         modeled: false,
         from: None,
         up_to: None,
-        form: Default::default(),
+        series: crate::thread_forms::default_series(),
+        class: None,
         hand: crate::thread_forms::ThreadHand::Right,
         starts: 1,
         ease_out: None,
@@ -2670,6 +2673,8 @@ fn marking(p: Vec3) -> FeatureKind {
         steep_flank: Default::default(),
         continuous_flanks: false,
         old_auto_size: false,
+        face_as_drawn: false,
+        series_from_designation: false,
         additional_faces: Vec::new(),
         target_bodies: Vec::new(),
         single_face_selection: false,
@@ -2849,10 +2854,11 @@ fn tapped_spots() -> [Vec3; 4] {
     [10.0, 30.0, 50.0, 70.0].map(|x| Vec3::new(x, 10.0, 10.0))
 }
 
-/// An M8 hole at `at`, drilled 8 mm deep with the metric tap drill. `modelled` cuts the groove
-/// (thread depth 6 mm); otherwise the hole is the same drill with no thread.
+/// An M8 hole at `at`, drilled 8 mm deep at d - P = 6.75 mm, the metric tap drill this test was
+/// written with (within M8's drills, 6.647 to 6.8 mm). `modelled` cuts the groove (thread depth
+/// 6 mm); otherwise the hole is the same drill with no thread.
 fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
-    let diameter = crate::metric_tap_drill(8.0, 1.25).to_string();
+    let diameter = "6.75".to_string();
     FeatureKind::Hole {
         position: FacePick(at),
         at: None,
@@ -2862,12 +2868,14 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         hole: HoleKind::default(),
         points: None,
         auto_thread_diameter: false,
+        saved_drill_for: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
         thread_class: None,
         modeled: modelled,
         ease_out: None,
+        face_as_drawn: false,
         to: None,
         references: Vec::new(),
         old_surface_start: false,
@@ -3420,11 +3428,13 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         thread_class: None,
         modeled: false,
         ease_out: None,
+        face_as_drawn: false,
         to: None,
         references: Vec::new(),
         old_surface_start: false,
         measure_from: Default::default(),
         auto_thread_diameter: false,
+        saved_drill_for: None,
         hardware: None,
         far: None,
     };
@@ -3568,11 +3578,13 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         thread_class: None,
         modeled: false,
         ease_out: None,
+        face_as_drawn: false,
         to: None,
         references: Vec::new(),
         old_surface_start: false,
         measure_from: Default::default(),
         auto_thread_diameter: false,
+        saved_drill_for: None,
         hardware: None,
         far: None,
     };
@@ -7485,7 +7497,7 @@ fn fast_path_model_renames_clear_last_recomputed() {
 /// unrelated sibling components and unrelated body threads out of the `relative` key.
 #[test]
 fn eval_key_distinguishes_threads_components_and_body_names() {
-    use crate::thread_forms::{ThreadForm, ThreadHand};
+    use crate::thread_forms::ThreadHand;
 
     let mut doc = Document::new("eval key hashing");
     let grand = doc.add_component(Some("Grand"), 0).unwrap();
@@ -7573,7 +7585,8 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
         axis: solidcraft_geom::UnitVec3::Z,
         start: 0.0,
         end: 10.0,
-        form: ThreadForm::Metric,
+        series: crate::thread_forms::default_series(),
+        class: None,
         hand: ThreadHand::Right,
         starts: 1,
     };
@@ -9400,6 +9413,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 points: None,
                 thread: None,
                 auto_thread_diameter: false,
+                saved_drill_for: None,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,
@@ -9410,6 +9424,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 old_surface_start: false,
                 measure_from: Default::default(),
                 hardware: None,
+                face_as_drawn: false,
                 far: None,
             },
             Some("ArmHole"),
