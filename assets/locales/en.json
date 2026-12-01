@@ -1394,7 +1394,7 @@
   "cmd.assembly_bom": "Bill of Materials",
   "cmd.assembly_bom_item_set": "Change Item Number",
   "cmd.assembly_bom_renumber": "Renumber Items",
-  "cmd.assembly_constraint_create": "Constrain",
+  "cmd.assembly_constraint_create": "Mate",
   "cmd.assembly_constraint_edit": "Edit Constraint",
   "cmd.assembly_mass_properties": "Mass Properties",
   "cmd.body.print_face": "Print Face",
