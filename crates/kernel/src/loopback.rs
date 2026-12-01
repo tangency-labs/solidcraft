@@ -134,6 +134,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::chamfer(Self::own(body)?, edges, distance))
     }
+
+    fn shell(&self, body: &dyn HeldBody, open: &[solidcore_record::Vec3], thickness: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::shell(Self::own(body)?, open, thickness))
+    }
 }
 
 /// The loopback kernel's version, as it tags the bodies it stores
@@ -571,12 +575,12 @@ mod tests {
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
-    /// With the loopback registered as the kernel the router asks first, a fillet and a chamfer
-    /// of a body it holds are made by it (solidcore's on its own form), held by it, and carry
+    /// With the loopback registered as the kernel the router asks first, a fillet, a chamfer and
+    /// a shell of a body it holds are made by it (solidcore's on its own form), held by it, and carry
     /// the history solidcore gives the same operation, renumbered through its topology; no
     /// record of the operand is made.
     #[test]
-    fn a_registered_kernel_rounds_and_chamfers_the_bodies_it_holds() {
+    fn a_registered_kernel_rounds_chamfers_and_shells_the_bodies_it_holds() {
         let edge = [Vec3::new(5.0, 0.0, 0.0)];
         let solid = boxed();
         let want_fillet = crate::fillet(&solid, &edge, 2.0).unwrap();
@@ -585,7 +589,9 @@ mod tests {
         let (rounded, chamfered) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             (crate::fillet(&held, &edge, 2.0).unwrap(), crate::chamfer(&held, &edge, 2.0).unwrap())
         });
-        for (what, got, want) in [("fillet", &rounded, &want_fillet), ("chamfer", &chamfered, &want_chamfer)] {
+        let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
+        let shelled = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::shell(&held, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap());
+        for (what, got, want) in [("fillet", &rounded, &want_fillet), ("chamfer", &chamfered, &want_chamfer), ("shell", &shelled, &want_shell)] {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
