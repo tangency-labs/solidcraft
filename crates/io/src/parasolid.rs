@@ -263,17 +263,29 @@ pub fn parse_parasolid_experimental_v10_100040(
         });
     }
 
-    let registry = BuiltinProfileRegistry::compiled()?;
-    let base_key = SchemaKey::parse("SCH_3501256_35102_13006")?;
-    let base = registry
+    let provider = experimental_v10_100040_provider()?;
+    parse_with_provider(
+        bytes,
+        format,
+        header,
+        &provider,
+        limits,
+        ParasolidSchemaBasis::ExperimentalV10Standard13006,
+    )
+}
+
+fn experimental_v10_100040_provider() -> Result<InMemorySchemaProvider, ParasolidIoError> {
+let registry = BuiltinProfileRegistry::compiled()?;
+let base_key = SchemaKey::parse("SCH_3501256_35102_13006")?;
+let base = registry
         .provider_for_key(&base_key)
         .ok_or_else(|| ParasolidIoError::UnsupportedSchema {
             schema_key: base_key.raw().to_owned(),
         })?;
 
-    let mut provider = InMemorySchemaProvider::new();
+let mut provider = InMemorySchemaProvider::new();
     provider.add_schema("100040");
-    for node_type in 2..=u16::MAX {
+for node_type in 2..=u16::MAX {
         let Some(mut definition) = base.type_definition("13006", node_type).cloned() else {
             continue;
         };
@@ -299,15 +311,7 @@ pub fn parse_parasolid_experimental_v10_100040(
         }
         let _ = provider.insert("100040", definition);
     }
-
-    parse_with_provider(
-        bytes,
-        format,
-        header,
-        &provider,
-        limits,
-        ParasolidSchemaBasis::ExperimentalV10Standard13006,
-    )
+    Ok(provider)
 }
 
 /// Parse using an explicit Parasolid `sch_*.sch_txt` catalog.
@@ -396,6 +400,20 @@ fn inspect_with_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experimental_v10_profile_applies_the_two_documented_schema_differences() -> Result<(), Box<dyn std::error::Error>> {
+        let provider = experimental_v10_100040_provider()?;
+        let fin = provider.type_definition("100040", 17).ok_or("missing FIN schema")?;
+        assert_eq!(fin.fields.len(), 9, "V10 FIN omits the leading attributes pointer");
+
+        let attrib = provider.type_definition("100040", 80).ok_or("missing ATTRIB_DEF schema")?;
+        assert_eq!(attrib.fields.len(), 6, "V10 ATTRIB_DEF omits the field-label pointer");
+        assert_eq!(attrib.fields[4].name, "allowed_owners");
+        assert_eq!(attrib.fields[4].element_count, 13);
+        assert!(attrib.variable, "the trailing value-kind array remains variable");
+        Ok(())
+    }
 
     #[test]
     fn recognizes_transmit_extensions_without_claiming_other_formats() {
