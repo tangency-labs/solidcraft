@@ -95,14 +95,14 @@ pub struct ClipExternalEqual {
     pub external_first: bool,
 }
 
-/// A block whose members were all copied: a paste makes a new block of their copies.
+/// A group whose members were all copied: a paste makes a new group of their copies.
 #[derive(Clone, Debug)]
-pub struct ClipBlock {
+pub struct ClipGroup {
     /// Its members, as indices into [`SketchClip::curves`].
     pub curves: Vec<usize>,
     /// Its axis, when that was copied too.
     pub axis: Option<usize>,
-    pub scale: solidcraft_sketch::BlockScale,
+    pub scale: solidcraft_sketch::GroupScale,
     pub name: Option<String>,
     /// The constraints it holds, as indices into [`SketchClip::constraints`].
     pub held: Vec<usize>,
@@ -128,8 +128,8 @@ pub struct SketchClip {
     /// Text sources (their outlines are made again on paste). A path, when kept, is the index of
     /// a clipboard curve.
     pub texts: Vec<(LinkSource, Option<usize>)>,
-    /// The blocks copied whole.
-    pub blocks: Vec<ClipBlock>,
+    /// The groups copied whole.
+    pub groups: Vec<ClipGroup>,
     /// Lone points (not used by a copied curve), as indices into `points`.
     pub lone: Vec<usize>,
     /// Centre of the copied geometry's bounding box: what `at` places.
@@ -297,17 +297,17 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             clip.lone.push(n);
         }
     }
-    // A block copied whole is copied as a block; one copied in part comes as plain geometry.
-    let mut whole_blocks = Vec::new();
-    for b in &sk.blocks {
+    // A group copied whole is copied as a group; one copied in part comes as plain geometry.
+    let mut whole_groups = Vec::new();
+    for b in &sk.groups {
         let members: Option<Vec<usize>> = b.curves.iter().map(|c| sk.curve_index(c).and_then(|i| cmap.get(&i).copied())).collect();
         if let Some(curves) = members.filter(|m| !m.is_empty()) {
             let axis = sk.curve_index(&b.axis).and_then(|i| cmap.get(&i).copied());
-            whole_blocks.push((b, ClipBlock { curves, axis, scale: b.scale, name: b.name.clone(), held: Vec::new(), show_held: b.show_held }));
+            whole_groups.push((b, ClipGroup { curves, axis, scale: b.scale, name: b.name.clone(), held: Vec::new(), show_held: b.show_held }));
         }
     }
-    // What each block copied whole holds, an open block's as it will when it closes.
-    let holds: BTreeMap<&str, Vec<String>> = whole_blocks.iter().map(|(b, _)| (b.id.as_str(), sk.would_hold(b))).collect();
+    // What each group copied whole holds, an open group's as it will when it closes.
+    let holds: BTreeMap<&str, Vec<String>> = whole_groups.iter().map(|(b, _)| (b.id.as_str(), sk.would_hold(b))).collect();
     // Where each copied constraint went in the clipboard, by its id.
     let mut copied: BTreeMap<&str, usize> = BTreeMap::new();
     for c in &sk.constraints {
@@ -317,11 +317,11 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         {
             continue;
         }
-        // A held constraint comes as it would drive once released; one of a block copied in part
-        // comes only where it holds, as Explode Block keeps it.
+        // A held constraint comes as it would drive once released; one of a group copied in part
+        // comes only where it holds, as Ungroup keeps it.
         let mut kind = match sk.held_kind_now(&c.id) {
             Some(kind) => {
-                let in_whole = whole_blocks.iter().any(|(b, _)| holds.get(b.id.as_str()).is_some_and(|h| h.contains(&c.id)));
+                let in_whole = whole_groups.iter().any(|(b, _)| holds.get(b.id.as_str()).is_some_and(|h| h.contains(&c.id)));
                 if !in_whole && solidcraft_sketch::kind_residual(sk, &kind) > solidcraft_sketch::CONSISTENT {
                     continue;
                 }
@@ -345,9 +345,9 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         copied.insert(c.id.as_str(), clip.constraints.len());
         clip.constraints.push(ClipConstraint { kind, param, driven: c.driven, text: c.text });
     }
-    for (b, mut block) in whole_blocks {
-        block.held = holds.get(b.id.as_str()).into_iter().flatten().filter_map(|h| copied.get(h.as_str()).copied()).collect();
-        clip.blocks.push(block);
+    for (b, mut group) in whole_groups {
+        group.held = holds.get(b.id.as_str()).into_iter().flatten().filter_map(|h| copied.get(h.as_str()).copied()).collect();
+        clip.groups.push(group);
     }
     for t in &texts {
         let Some(mut src) = sk.link(t).map(|l| l.source.clone()) else { continue };
@@ -544,7 +544,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         fresh.curves.clear();
         fresh.constraints.clear();
         fresh.patterns.clear();
-        fresh.blocks.clear();
+        fresh.groups.clear();
         fresh.links.clear();
         fresh.offsets.clear();
         fresh.freeform_offsets.clear();
@@ -656,17 +656,17 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             cons.push(sk.add_constraint(ConstraintKind::Equal { a, b }, None)?);
         }
     }
-    for b in &clip.blocks {
+    for b in &clip.groups {
         let id_of = |k: &usize| made.get(*k).and_then(|i| sk.curves.get(*i)).map(|c| c.id.clone());
         let members: Vec<String> = b.curves.iter().filter_map(id_of).collect();
-        let block = match b.axis.as_ref().and_then(id_of) {
-            Some(axis) => sk.make_block_on(&members, &axis, b.scale, b.name.clone())?,
-            None => sk.make_block(&members, b.scale, None, b.name.clone())?,
+        let group = match b.axis.as_ref().and_then(id_of) {
+            Some(axis) => sk.make_group_on(&members, &axis, b.scale, b.name.clone())?,
+            None => sk.make_group(&members, b.scale, None, b.name.clone())?,
         };
         let held: Vec<String> = b.held.iter().filter_map(|k| pasted.get(*k).cloned().flatten()).collect();
-        sk.set_block_held(&block.block, &held);
+        sk.set_group_held(&group.group, &held);
         if b.show_held {
-            sk.set_block_show_held(&block.block, true)?;
+            sk.set_group_show_held(&group.group, true)?;
         }
     }
     let mut ids = BTreeMap::new();

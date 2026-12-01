@@ -3801,7 +3801,7 @@ impl Session {
             }
             e => e,
         });
-        // A sketch nobody edits keeps no block open, however its edit ended: in the same step.
+        // A sketch nobody edits keeps no group open, however its edit ended: in the same step.
         if outermost && r.is_ok() && self.replacements == replacements {
             cmd::close_unedited(self);
         }
@@ -4257,7 +4257,7 @@ impl Session {
         }
         self.clear_selection();
         self.prune_sheet_sketch_edit();
-        // A sketch nobody edits now keeps no block open.
+        // A sketch nobody edits now keeps no group open.
         cmd::close_unedited(self);
         if self.render_only_change(&before) {
             self.refresh_render(&before.doc);

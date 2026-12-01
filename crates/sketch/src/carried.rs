@@ -1,27 +1,27 @@
-//! Sketch block members the solve leaves out.
+//! Sketch group members the solve leaves out.
 //!
-//! A block holds each member point P at its place in the frame of its axis from O to X by two
+//! A group holds each member point P at its place in the frame of its axis from O to X by two
 //! rows, `P = O + u·d + v·perp(d)` with `d = X − O`, and each member radius at its share of the
-//! axis length by one. When nothing else reads P (no constraint on it, no other block, no curve
-//! relation but one among such points of the same block), those rows only say where P goes once
+//! axis length by one. When nothing else reads P (no constraint on it, no other group, no curve
+//! relation but one among such points of the same group), those rows only say where P goes once
 //! O and X are known: P and its rows are left out of the solve, and P is placed from the solved
-//! axis. A block's members then no longer join one connected group of unknowns, so a block of
+//! axis. A group's members then no longer join one connected component of unknowns, so a group of
 //! any size solves and drags as fast as its axis does.
 //!
 //! The analysis means the same. A left-out point's two rows are the only ones that read its two
 //! unknowns, and they are the identity there: the rank rises by exactly two for it, so it adds
 //! no freedom, and it is determined exactly when the freedoms the rest leaves move it by
 //! nothing. The checks capped at a group's size (redundancy, `Nearby`) run on the smaller group,
-//! so they now reach blocks the cap kept them from. Every null vector of the rows left in extends to one of all rows (the point follows
+//! so they now reach groups the cap kept them from. Every null vector of the rows left in extends to one of all rows (the point follows
 //! the axis), so that is read from the null space on the axis ends' columns. A left-out radius
 //! is the same with one row and one unknown. An arc's or a closed spline's own relation among
-//! left-out points of one block holds wherever the frame puts them (a block keeps its shape up
+//! left-out points of one group holds wherever the frame puts them (a group keeps its shape up
 //! to a similarity, which keeps both): it is a combination of their frame rows, adds no rank,
 //! and is left out with them and checked once they are placed.
 //!
 //! LM damps a step by how far it moves the unknowns, so of the steps that fit equally well it
 //! takes the one that moves least. Left out, the members would no longer weigh on a move of the
-//! axis, and an under-constrained block dragged by one point would turn about its axis instead
+//! axis, and an under-constrained group dragged by one point would turn about its axis instead
 //! of its members' middle. [`Moments`] gives the axis ends' columns the damping the members'
 //! moves added.
 
@@ -30,10 +30,10 @@ use crate::linalg::Reduced;
 use crate::model::Sketch;
 use solidcraft_geom::prelude::*;
 
-/// What moving a block's axis ends costs LM's damping for the members left out of the solve.
+/// What moving a group's axis ends costs LM's damping for the members left out of the solve.
 /// With `w = u + iv` (complex) a point's place in the frame, the point moves `(1 − w)·δO + w·δX`,
 /// so the sum of the points' squared moves is `outer·|δO|² + inner·|δX|² + 2·Re(cross·conj(δO)·δX)`.
-/// A radius of a block of free scale moves `k·δ|d|`.
+/// A radius of a group of free scale moves `k·δ|d|`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Moments {
     pub(super) o: usize,
@@ -44,7 +44,7 @@ pub(super) struct Moments {
     inner: f64,
     /// `Σ conj(1 − w)·w`, real and imaginary parts.
     cross: [f64; 2],
-    /// `Σk²` over the left-out radii of a block of free scale.
+    /// `Σk²` over the left-out radii of a group of free scale.
     radii: f64,
     /// The most a left-out point moves for a unit move of each axis end, `max(|1 − w| + |w|)`:
     /// how much an error of the axis grows at the members.
@@ -58,14 +58,14 @@ impl Moments {
     }
 }
 
-/// One block's members left out of the solve.
+/// One group's members left out of the solve.
 #[derive(Debug)]
 struct Frame {
     o: usize,
     x: usize,
     /// Each point: its index and its place (u, v) in the frame.
     points: Vec<(usize, f64, f64)>,
-    /// Each radius: its curve, its share of the axis length, and the length of a block of fixed
+    /// Each radius: its curve, its share of the axis length, and the length of a group of fixed
     /// scale.
     radii: Vec<(usize, f64, Option<f64>)>,
 }
@@ -91,7 +91,7 @@ impl Frame {
     }
 }
 
-/// The members of every block that the solve leaves out (see the module documentation).
+/// The members of every group that the solve leaves out (see the module documentation).
 #[derive(Debug, Default)]
 pub(super) struct Carried<'a> {
     frames: Vec<Frame>,
@@ -106,16 +106,16 @@ const STILL: f64 = 1e-7;
 type Blocks<'a> = Vec<(Block<'a>, Vec<usize>)>;
 
 /// `blocks` (from `build_blocks`, with whether each reads a constant) without the rows of the
-/// block members nothing else reads, and a [`Block::Carried`] in their place for each block
+/// group members nothing else reads, and a [`Block::Carried`] in their place for each group
 /// whose axis has an unknown end.
 pub(super) fn carry<'a>(sk: &Sketch, lay: &Layout, blocks: Blocks<'a>, reads_constant: Vec<bool>) -> (Blocks<'a>, Vec<bool>, Carried<'a>) {
-    if sk.blocks.is_empty() || !switch::on() {
+    if sk.groups.is_empty() || !switch::on() {
         return (blocks, reads_constant, Carried::default());
     }
     const MANY: usize = usize::MAX;
     let pv = |p: usize| lay.pvar.get(p).copied().flatten();
     let rv = |c: usize| lay.rvar.get(c).copied().flatten();
-    // Per unknown (by its first variable): the block whose one frame row places it, or MANY
+    // Per unknown (by its first variable): the group whose one frame row places it, or MANY
     // when more than one row does.
     let mut owner: Vec<Option<usize>> = vec![None; lay.n];
     for (b, _) in &blocks {
@@ -148,9 +148,9 @@ pub(super) fn carry<'a>(sk: &Sketch, lay: &Layout, blocks: Blocks<'a>, reads_con
             }
         }
     }
-    // An unknown still open to leave out, placed by block `f`.
+    // An unknown still open to leave out, placed by group `f`.
     let mine = |open: &[bool], u: usize, f: usize| open.get(u).copied().unwrap_or(false) && owner.get(u).copied().flatten() == Some(f);
-    // The block whose left-out unknowns row `i` only places or relates, if it does.
+    // The group whose left-out unknowns row `i` only places or relates, if it does.
     let carries = |open: &[bool], i: usize| -> Option<usize> {
         let (b, _) = blocks.get(i)?;
         let us = units.get(i)?;
@@ -183,8 +183,8 @@ pub(super) fn carry<'a>(sk: &Sketch, lay: &Layout, blocks: Blocks<'a>, reads_con
         }
     }
     let fates: Vec<Option<usize>> = (0..blocks.len()).map(|i| carries(&open, i)).collect();
-    // Per block (its index in `frame_rows`): where it is in `frames`.
-    let mut slot: Vec<Option<usize>> = vec![None; sk.blocks.len()];
+    // Per group (its index in `frame_rows`): where it is in `frames`.
+    let mut slot: Vec<Option<usize>> = vec![None; sk.groups.len()];
     let mut frames: Vec<Frame> = Vec::new();
     let mut implied = Vec::new();
     let mut kept = Vec::with_capacity(blocks.len());
@@ -287,7 +287,7 @@ pub(super) struct Pose<'p> {
 }
 
 impl Carried<'_> {
-    /// Put every left-out member where its block's axis puts it in `x`.
+    /// Put every left-out member where its group's axis puts it in `x`.
     pub(super) fn place(&self, sk: &Sketch, lay: &Layout, x: &mut [f64]) {
         for frame in &self.frames {
             let (o, d, length) = {
@@ -332,7 +332,7 @@ impl Carried<'_> {
         if self.implied.is_empty() { 0.0 } else { max_abs(&system(sk, lay, &self.implied, x, false).0) }
     }
 
-    /// The blocks with an axis end among the sorted variables `vars` (of one component).
+    /// The groups with an axis end among the sorted variables `vars` (of one component).
     pub(super) fn in_component(&self, lay: &Layout, vars: &[usize]) -> Vec<usize> {
         if self.frames.is_empty() {
             return Vec::new();
@@ -343,7 +343,7 @@ impl Carried<'_> {
             .collect()
     }
 
-    /// Mark the left-out unknowns of the blocks whose axis ends are both constants determined,
+    /// Mark the left-out unknowns of the groups whose axis ends are both constants determined,
     /// and return the rank of their rows.
     pub(super) fn settle_constant(&self, lay: &Layout, det: &mut [bool]) -> usize {
         let var = |p: usize| lay.pvar.get(p).copied().flatten();
@@ -354,7 +354,7 @@ impl Carried<'_> {
         rank
     }
 
-    /// For the blocks `frames` of one analysed component: mark each left-out unknown determined
+    /// For the groups `frames` of one analysed component: mark each left-out unknown determined
     /// when the freedoms at `pose` move it by nothing (none is in a component free to translate,
     /// `floating`), and return the rank of their rows and whether one so marked lies where a
     /// freedom of its axis leaves it (a turn about it).
@@ -400,7 +400,7 @@ impl Carried<'_> {
         }
     }
 
-    /// Per block of `frames`: the moves of its axis ends `[δOx, δOy, δXx, δXy]` along each
+    /// Per group of `frames`: the moves of its axis ends `[δOx, δOy, δXx, δXy]` along each
     /// null vector of `pose`'s Jacobian that moves them (an end that is not among the columns
     /// stays put).
     fn null(&self, lay: &Layout, frames: &[usize], pose: &Pose, col: &[usize], cols: usize) -> Vec<Vec<[f64; 4]>> {
@@ -446,8 +446,8 @@ impl Carried<'_> {
     }
 }
 
-/// A left-out unknown: a point at (u, v) in its block's frame, or a radius at `k` times its
-/// block's length.
+/// A left-out unknown: a point at (u, v) in its group's frame, or a radius at `k` times its
+/// group's length.
 enum Unit {
     Point { p: usize, u: f64, v: f64 },
     Radius { r: usize, k: f64, fixed: bool },
@@ -485,7 +485,7 @@ impl Unit {
     }
 }
 
-/// Whether blocks' members are left out of the solve: always, except in this crate's tests,
+/// Whether groups' members are left out of the solve: always, except in this crate's tests,
 /// which compare with the solve that keeps them.
 #[cfg(test)]
 pub(crate) mod switch {
@@ -499,7 +499,7 @@ pub(crate) mod switch {
         !OFF.with(Cell::get)
     }
 
-    /// Run `f` with every block member kept in the solve.
+    /// Run `f` with every group member kept in the solve.
     pub(crate) fn without<T>(f: impl FnOnce() -> T) -> T {
         let was = OFF.with(|o| o.replace(true));
         let out = f();

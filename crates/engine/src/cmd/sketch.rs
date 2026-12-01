@@ -403,7 +403,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params("entities: [curve, point, constraint or block ids] (a block's id or its axis line explodes the block; its last member takes the block and its axis with it; every member of the block open for Edit Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)"),
+        .params("entities: [curve, point, constraint or group ids] (a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)"),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -591,27 +591,27 @@ pub(super) fn edit_solved<T>(
             sk.points.clone(),
             sk.curves.clone(),
             sk.constraints.clone(),
-            sk.blocks.clone(),
+            sk.groups.clone(),
             sk.wires.clone(),
             sk.wire_constraints.clone(),
             sk.wire_constraints_holding(),
             big,
         )
     });
-    // A closed block keeps its shape, and an open one keeps everything outside it still.
-    let guard = super::sketch_block::BlockGuard::new(&sk);
+    // A closed group keeps its shape, and an open one keeps everything outside it still.
+    let guard = super::sketch_group::GroupGuard::new(&sk);
     let (out, left) = f(&mut sk, &mut doc)?;
     if let Some(guard) = &guard {
         guard.check(&sk, "")?;
     }
-    // A block the edit left without members goes with its axis (positions kept by index for a
+    // A group the edit left without members goes with its axis (positions kept by index for a
     // drag's reference stay as they are).
     if !matches!(left, Left::MovedFrom(_)) {
-        sk.prune_blocks_and_axes();
+        sk.prune_groups_and_axes();
     }
     let strictness = match before {
-        Some((points, curves, constraints, blocks, wires, wire_constraints, held, was_big)) => Strict {
-            planar: sk.points != points || sk.curves != curves || sk.constraints != constraints || sk.blocks != blocks,
+        Some((points, curves, constraints, groups, wires, wire_constraints, held, was_big)) => Strict {
+            planar: sk.points != points || sk.curves != curves || sk.constraints != constraints || sk.groups != groups,
             wires: sk.wires != wires || sk.wire_constraints != wire_constraints,
             held,
             was_big,
@@ -806,11 +806,11 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
 }
 
-/// Why a solve that shrank `curve` to a point is refused; a block's curve or axis names the block,
+/// Why a solve that shrank `curve` to a point is refused; a group's curve or axis names the group,
 /// which would collapse onto its origin.
 fn shrink_message(sk: &Sketch, curve: &str) -> String {
-    match sk.blocks.iter().find(|b| b.axis == curve || b.curves.iter().any(|c| c == curve)) {
-        Some(b) => format!("that would shrink block {} to a point: its constraints can only be met by collapsing it", b.label()),
+    match sk.groups.iter().find(|b| b.axis == curve || b.curves.iter().any(|c| c == curve)) {
+        Some(b) => format!("that would shrink group {} to a point: its constraints can only be met by collapsing it", b.label()),
         None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
     }
 }
@@ -935,9 +935,9 @@ fn point_is_protected(sk: &Sketch, idx: usize) -> bool {
     if pt.fixed || pt.link.is_some() || pt.exprs.is_some() {
         return true;
     }
-    // A block keeps its points by id, each tied to its axis.
-    if sk.blocks.iter().any(|b| b.points.iter().any(|(id, _)| *id == pt.id))
-        || sk.curves.iter().any(|c| c.kind.uses(idx) && sk.blocks.iter().any(|b| b.axis == c.id || b.curves.contains(&c.id)))
+    // A group keeps its points by id, each tied to its axis.
+    if sk.groups.iter().any(|b| b.points.iter().any(|(id, _)| *id == pt.id))
+        || sk.curves.iter().any(|c| c.kind.uses(idx) && sk.groups.iter().any(|b| b.axis == c.id || b.curves.contains(&c.id)))
     {
         return true;
     }
@@ -1863,8 +1863,8 @@ fn finish_sketch(s: &mut Session, p: &Value) -> Result<Value> {
 /// the sketch leaves them apart (#15414): one Undo then takes back one change of the sketch,
 /// not the whole session the person had drawn.
 pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> Result<Value> {
-    // Leaving the sketch closes the block open in it, in the edit's last step.
-    super::sketch_block::close_on_leaving(s);
+    // Leaving the sketch closes the group open in it, in the edit's last step.
+    super::sketch_group::close_on_leaving(s);
     let id = s.active_sketch.take();
     s.sketching_view = None;
     let profiles = id.and_then(|i| s.model.state().sketch(i).map(|ss| ss.profiles.len())).unwrap_or(0);
@@ -1933,7 +1933,7 @@ fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) {
     use std::sync::Arc;
     let doc = Arc::make_mut(&mut step.doc);
     doc.marker = marker.filter(|m| *m < doc.features.len());
-    super::sketch_block::close_open_blocks(doc);
+    super::sketch_group::close_open_groups(doc);
     step.active_sketch = None;
     step.sketching_view = None;
     step.sketch_restore_marker = None;
@@ -1985,7 +1985,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
         if snap.active_sketch == Some(entry.sketch) {
             let doc = Arc::make_mut(&mut snap.doc);
             doc.marker = marker.filter(|m| *m < doc.features.len());
-            super::sketch_block::close_open_blocks(doc);
+            super::sketch_group::close_open_groups(doc);
             snap.active_sketch = None;
             snap.sketching_view = None;
             snap.sketch_restore_marker = None;
@@ -5113,13 +5113,13 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             }
             driven = true;
         }
-        // A closed block already holds its own sizes: with `if_redundant: "driven"`, a dimension
+        // A closed group already holds its own sizes: with `if_redundant: "driven"`, a dimension
         // wholly inside one at its current size measures it.
         if !driven
             && defines.is_none()
             && p.get("value").is_none_or(Value::is_null)
             && str_(p, "if_redundant").is_some_and(|m| m.eq_ignore_ascii_case("driven"))
-            && sk.locks_a_closed_block(&k)
+            && sk.locks_a_closed_group(&k)
         {
             driven = true;
         }
@@ -5811,11 +5811,11 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         // 3D constraints and curves (#10608) go after the loop, so a curve and its own
         // constraint can be deleted together.
         let (mut wire_cons, mut wires) = (Vec::new(), Vec::new());
-        // Every member of the open block named: it is closed first, so the curves drawn in it go
+        // Every member of the open group named: it is closed first, so the curves drawn in it go
         // with it.
         let mut ids = ids.clone();
-        if let Some(open) = sk.open_block_now().filter(|b| !b.curves.is_empty() && b.curves.iter().all(|c| ids.contains(c))).map(|b| b.id.clone()) {
-            let closed = sk.close_block(&open).map_err(|e| bad(cmd, e.to_string()))?;
+        if let Some(open) = sk.open_group_now().filter(|b| !b.curves.is_empty() && b.curves.iter().all(|c| ids.contains(c))).map(|b| b.id.clone()) {
+            let closed = sk.close_group(&open).map_err(|e| bad(cmd, e.to_string()))?;
             ids.extend(closed.added);
         }
         for id in &ids {
@@ -5835,17 +5835,17 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             } else if sk.link(id).is_some() {
                 curves.extend(sk.link_curves(id));
                 points.extend(sk.link_points(id));
-            } else if sk.blocks.iter().any(|b| &b.id == id) {
-                // A block's id explodes it: its curves stay, as plain geometry.
-                sk.explode_block(id)?;
+            } else if sk.groups.iter().any(|b| &b.id == id) {
+                // A group's id ungroups it: its curves stay, as plain geometry.
+                sk.ungroup(id)?;
             } else {
                 return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
             }
         }
-        super::sketch_block::refuse_open_axis(sk, &curves, &points, cmd)?;
-        // A block whose axis goes is exploded first, while its axis still gives its size.
-        let exploding: Vec<String> = sk
-            .blocks
+        super::sketch_group::refuse_open_axis(sk, &curves, &points, cmd)?;
+        // A group whose axis goes is ungrouped first, while its axis still gives its size.
+        let ungrouping: Vec<String> = sk
+            .groups
             .iter()
             .filter(|b| {
                 sk.curve_index(&b.axis)
@@ -5853,8 +5853,8 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .map(|b| b.id.clone())
             .collect();
-        for b in &exploding {
-            sk.explode_block(b)?;
+        for b in &ungrouping {
+            sk.ungroup(b)?;
         }
         sk.remove_wire_constraints(&wire_cons);
         sk.remove_wires(&wires);
@@ -6117,7 +6117,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
         if sk.is_linked_curve(ci) {
             return Err(bad(cmd, "cannot detach a projected or linked curve; break its link first"));
         }
-        super::sketch_block::refuse_members(sk, std::slice::from_ref(&curve_id), cmd)?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&curve_id), cmd)?;
         let in_offset =
             sk.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &curve_id)) || sk.freeform_offsets.iter().any(|o| o.output == curve_id);
         if in_offset {
@@ -6160,7 +6160,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
                     let Some((ax_a, ax_b)) = line_pts(sk, l) else { continue };
                     let Some(mir_pos) = reflect_across_line(cur_new_pos, ax_a, ax_b) else { continue };
                     let Some(mir_ci) = find_mirrored_curve(sk, cur_ci, cur_new_idx, other_pi, l, &seen_curves) else { continue };
-                    if let Some(why) = sk.curves.get(mir_ci).and_then(|c| sk.block_refusal(&c.id)) {
+                    if let Some(why) = sk.curves.get(mir_ci).and_then(|c| sk.group_refusal(&c.id)) {
                         return Err(bad(cmd, why));
                     }
                     let other_users = sk.curves.iter().filter(|c| c.kind.uses(other_pi)).count();
@@ -6207,7 +6207,7 @@ fn unlink_curve_group(s: &mut Session, p: &Value) -> Result<Value> {
         serde_json::from_value(p.get("kind").cloned().unwrap_or(Value::Null)).map_err(|_| bad(cmd, "`kind` must be `equal` or `parallel`"))?;
     let ((removed, added), info) = edit_solve(s, p, cmd, false, |sk, _| {
         let ci = sk.curve_index(&curve_id).ok_or_else(|| bad(cmd, format!("unknown curve `{curve_id}`")))?;
-        super::sketch_block::refuse_members(sk, std::slice::from_ref(&curve_id), cmd)?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&curve_id), cmd)?;
         let matches_kind = |c: &ConstraintKind| match (kind, c) {
             (CurveGroupKind::Equal, ConstraintKind::Equal { a, b }) => Some((*a, *b)),
             (CurveGroupKind::Parallel, ConstraintKind::Parallel { a, b }) => Some((*a, *b)),

@@ -12,7 +12,7 @@
 //!   radius of an arc (a radius or diameter, also through equal arcs and circles) as distances
 //!   from its centre to its ends, a point on a circle of known radius, concentric centres,
 //!   tangent circles of known radii (external or internal as in the reference), the centre
-//!   distance of a slot of known radii, the axis length of a rigid sketch block; and, on a
+//!   distance of a slot of known radii, the axis length of a rigid sketch group; and, on a
 //!   horizontal or vertical line, a point on it, at a distance from it, its midpoint, a point
 //!   mirrored across it and a tangent circle of known radius (its centre at the radius from the
 //!   line, above or beside the touch point).
@@ -23,8 +23,8 @@
 //!   known or arc radius), the radius to a touch point normal to the line, a midpoint, a point
 //!   mirrored across a line, equal lengths, an arc's ends at one distance from its centre (and
 //!   the centre on their bisector), a line along a direction derived from a line angle, an
-//!   angle to another line, or parallel or perpendicular to it, and a sketch block's member at
-//!   its place in the frame of the block's axis.
+//!   angle to another line, or parallel or perpendicular to it, and a sketch group's member at
+//!   its place in the frame of the group's axis.
 //!
 //! Signs no residual keeps (horizontal or vertical distances, distances from a line, which
 //! side of a line a tangent circle is on, internal or external tangency) come from the
@@ -37,7 +37,7 @@
 use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 
-use crate::block::BlockScale;
+use crate::group::GroupScale;
 use crate::model::{ConstraintKind, CurveKind, MAX_COORD, Sketch, in_range, radius_in_range};
 use crate::union_find::{find, union};
 
@@ -457,12 +457,12 @@ fn partner(t: usize, x: usize, y: usize) -> Option<usize> {
     }
 }
 
-/// Least share of the axis length, squared, a block member must lie from the axis end it is
+/// Least share of the axis length, squared, a group member must lie from the axis end it is
 /// read against for the two to give the axis: closer, the axis would carry its rounding
 /// magnified.
 const FRAME_REACH: f64 = 1e-4;
 
-/// The block axis `d` that puts a member at `q` from an axis end where the member's place in the
+/// The group axis `d` that puts a member at `q` from an axis end where the member's place in the
 /// frame, measured from that end, is (a, b): `q = a·d + b·perp(d)`. None when the member is too
 /// close to that end to tell.
 fn frame_axis(q: Vec2, a: f64, b: f64) -> Option<Vec2> {
@@ -568,7 +568,7 @@ enum Tie {
         a: usize,
         b: usize,
     },
-    /// `p` is at (u, v) in the frame of a sketch block's axis from `o` to `x`:
+    /// `p` is at (u, v) in the frame of a sketch group's axis from `o` to `x`:
     /// `p = o + u·d + v·perp(d)`, `d = x − o`. `o` and `x` place `p`; `p` and one axis end place
     /// the other only when `p` lies well away from the origin (not at u = v = 0), else another
     /// rule or the numerical solve does.
@@ -803,7 +803,7 @@ fn round_of(sk: &Sketch, k: usize) -> Option<Round> {
 
 /// Per curve: a circle's or arc's radius as the driving dimensions set it (also through equal
 /// circles and arcs), or a fixed or projected circle's own; a member circle's or ellipse's of a
-/// rigid sketch block, its share of the block's length.
+/// rigid sketch group, its share of the group's length.
 pub(crate) fn radii(sk: &Sketch) -> Vec<Option<f64>> {
     use ConstraintKind::*;
     let mut radii = Vec::new();
@@ -816,8 +816,8 @@ pub(crate) fn radii(sk: &Sketch) -> Vec<Option<f64>> {
             radii.push((k, r));
         }
     }
-    // A rigid block's member circles and ellipses keep their share of its length.
-    for f in sk.frame_rows().into_iter().filter(|f| f.scale == BlockScale::Fixed) {
+    // A rigid group's member circles and ellipses keep their share of its length.
+    for f in sk.frame_rows().into_iter().filter(|f| f.scale == GroupScale::Fixed) {
         radii.extend(f.radii.iter().map(|(k, share)| (*k, share * f.length)).filter(|(_, r)| radius_in_range(*r)));
     }
     let round = |k: usize| round_of(sk, k).is_some();
@@ -849,8 +849,8 @@ pub(crate) fn read(sk: &Sketch, before: &dyn Fn(usize) -> Option<Vec2>, on_curve
 /// Read the driving constraints of `sk`; `before(i)` is point `i`'s position in the reference
 /// layout (`None`, or out of range: unknown, and whatever it would decide is not read);
 /// `on_curve` the sketch's point-on-curve pairs ([`crate::solver::points_on_curves`]), `radius`
-/// its radii ([`radii`]). The frame ties of the block members the solve leaves out (`left_out`,
-/// per point) are not read: the solve places them from their block's axis.
+/// its radii ([`radii`]). The frame ties of the group members the solve leaves out (`left_out`,
+/// per point) are not read: the solve places them from their group's axis.
 ///
 /// Every constraint on a line is read as a tie; a tie on a horizontal or vertical line is
 /// then lowered to the relations between two points it amounts to (a row, a column, an offset
@@ -1037,14 +1037,14 @@ pub(crate) fn read_leaving_out(
             _ => {}
         }
     }
-    // A sketch block holds each member point at its place in the frame of its axis; a rigid
-    // block's axis keeps its length, so the axis is a rigid pair the members join.
+    // A sketch group holds each member point at its place in the frame of its axis; a rigid
+    // group's axis keeps its length, so the axis is a rigid pair the members join.
     for f in sk.frame_rows() {
         let (o, x) = (f.o, f.x);
         if o >= n || x >= n || o == x {
             continue;
         }
-        if f.scale == BlockScale::Fixed
+        if f.scale == GroupScale::Fixed
             && let Some(l0) = dim(f.length)
         {
             rel(o, x, Rel::Dist(l0));

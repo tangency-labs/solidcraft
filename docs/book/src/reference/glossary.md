@@ -192,25 +192,6 @@ only.
   quality (see *Words with more than one meaning*); *reference* is not a construction plane;
   *phantom* is not a hidden or see-through display.
 
-### block
-
-A set of sketch curves that keeps its shape while the set as a whole moves and turns.
-
-A block has its own construction line, its axis, whose start is the block's origin. With scale
-*free*, one length dimension also sets its size and its proportions stay. The constraints wholly
-inside a block are held: kept, but not solved, while the block is closed. *Edit Contents* and
-*Explode Block* let those that still hold drive again. A block is picked
-whole; *Edit Contents* opens it to change its curves in place, and *Close Block* keeps the new
-shape in the same block.
-
-- **In SolidCraft:** `sketch.block` ("Make Block"), `sketch.explode_block`, `sketch.block_edit`,
-  `sketch.block_open` ("Edit Contents"), `sketch.block_close` ("Close Block"); the sketch's
-  `blocks` design-file key, and each block's `axis`, `scale`, `held` and `open`.
-- **Don't use:** group (the Browser and timeline folders, and the Rigid Group joint), rigid set.
-- **Elsewhere:** block, rigid group, sketch block.
-- **For translators:** not a body, a component or a folder; a block here is not a shared
-  definition with instances: copies are independent.
-
 ### body
 
 One connected solid or surface shape that features create and change.
@@ -525,7 +506,8 @@ features are computed.
   the `browser_groups` and `timeline_groups` design-file keys.
 - **Don't use:** feature folder, folder (for a group).
 - **Elsewhere:** folder, group.
-- **For translators:** not a rigid group (a joint) and not a fixed browser *folder*.
+- **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
+  *sketch group*.
 
 ### item number
 
@@ -1011,6 +993,27 @@ A point or a curve in a sketch.
 - **Don't use:** geometry (for sketch content), element, object.
 - **Elsewhere:** sketch entity, sketch geometry, sketch element.
 - **For translators:** "entity" names both points and curves.
+
+### sketch group
+
+A set of sketch curves that keeps its shape while the set as a whole moves and turns.
+
+A sketch group has its own construction line, its axis, whose start is the group's origin. With
+scale *free*, one length dimension also sets its size and its proportions stay. The constraints
+wholly inside a group are held: kept, but not solved, while the group is closed. *Edit Group
+Contents* and *Ungroup* let those that still hold drive again. A group is picked whole; *Edit Group
+Contents* opens it to change its curves in place, and *Close Group* keeps the new shape in the same
+group.
+
+- **In SolidCraft:** `sketch.group.make` ("Make Group"), `sketch.group.properties` ("Group
+  Properties"), `sketch.group.open` ("Edit Group Contents"), `sketch.group.close` ("Close Group"),
+  `sketch.group.ungroup` ("Ungroup"); the sketch's `groups` design-file key, and each group's
+  `axis`, `scale`, `held` and `open`.
+- **Don't use:** block, rigid set.
+- **Elsewhere:** block, sketch block, group.
+- **For translators:** "group", as for the Browser and timeline *group*, but of sketch
+  curves; not a body, a component or a Rigid Group joint. A sketch group is not a shared
+  definition with instances: copies are independent.
 
 ### standard part
 

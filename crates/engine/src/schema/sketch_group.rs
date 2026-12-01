@@ -1,4 +1,4 @@
-//! Contracts and result types for the commands in `cmd/sketch_block.rs`.
+//! Contracts and result types for the commands in `cmd/sketch_group.rs`.
 
 use std::borrow::Cow;
 
@@ -10,15 +10,15 @@ use serde_json::Value;
 use super::config::NameList;
 use super::sketch_ends::SketchTarget;
 
-/// Whether a block keeps its size: `fixed` or `free`, with the handler's message.
+/// Whether a group keeps its size: `fixed` or `free`, with the handler's message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScaleParam(pub solidcraft_sketch::BlockScale);
+pub struct ScaleParam(pub solidcraft_sketch::GroupScale);
 
 /// The handler's reading of `scale`.
-pub(crate) fn scale_of(v: &Value) -> Option<solidcraft_sketch::BlockScale> {
+pub(crate) fn scale_of(v: &Value) -> Option<solidcraft_sketch::GroupScale> {
     match v.as_str()?.to_ascii_lowercase().as_str() {
-        "fixed" => Some(solidcraft_sketch::BlockScale::Fixed),
-        "free" => Some(solidcraft_sketch::BlockScale::Free),
+        "fixed" => Some(solidcraft_sketch::GroupScale::Fixed),
+        "free" => Some(solidcraft_sketch::GroupScale::Free),
         _ => None,
     }
 }
@@ -34,61 +34,61 @@ impl<'de> Deserialize<'de> for ScaleParam {
 
 impl JsonSchema for ScaleParam {
     fn schema_name() -> Cow<'static, str> {
-        "BlockScale".into()
+        "GroupScale".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "fixed: the block keeps its size (3 degrees of freedom); free: it keeps its proportions, and one length dimension sets its size (4 degrees of freedom).",
+            "description": "fixed: the group keeps its size (3 degrees of freedom); free: it keeps its proportions, and one length dimension sets its size (4 degrees of freedom).",
             "type": "string",
             "enum": ["fixed", "free"]
         })
     }
 }
 
-/// Make a block of sketch curves: they keep their shape relative to each other while the block
-/// moves and turns as one (and scales, with scale free). A construction line, the block's axis,
-/// is added: its start is the block origin. Coincident on the origin places the block; parallel,
+/// Make a group of sketch curves: they keep their shape relative to each other while the group
+/// moves and turns as one (and scales, with scale free). A construction line, the group's axis,
+/// is added: its start is the group origin. Coincident on the origin places the group; parallel,
 /// perpendicular or an angle on the axis turns it. Nothing moves. The constraints wholly inside
-/// the curves are held: kept, not solved, until the block is exploded.
+/// the curves are held: kept, not solved, until the group is ungrouped.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct BlockParams {
+pub struct GroupParams {
     /// The sketch: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The curves of the block, by id; a member spline brings its guide lines. Refused: curves
-    /// already in a block, projected curves, text, offset outputs and pattern geometry.
+    /// The curves of the group, by id; a member spline brings its guide lines. Refused: curves
+    /// already in a group, projected curves, text, offset outputs and pattern geometry.
     pub curves: NameList,
     /// fixed (default) or free.
     #[serde(default)]
     pub scale: Option<ScaleParam>,
-    /// A point the block origin goes on, by id: a member point, or another point, which the
+    /// A point the group origin goes on, by id: a member point, or another point, which the
     /// origin is then made coincident with. Default: the centre of the curves' bounding box. The
     /// axis runs along sketch +X for half the box's diagonal, rounded to 1, 2 or 5 times a power
     /// of ten.
     #[serde(default)]
     pub origin: Option<String>,
-    /// The block's name, at most 200 characters. Default: none (it is named by its id).
+    /// The group's name, at most 200 characters. Default: none (it is named by its id).
     #[serde(default)]
     pub name: Option<String>,
-    /// Draw the constraints and dimensions the block holds while it is closed. Default: false
-    /// (they are hidden: the block shows its curves, axis and glyph).
+    /// Draw the constraints and dimensions the group holds while it is closed. Default: false
+    /// (they are hidden: the group shows its curves, axis and glyph).
     #[serde(default)]
     pub show_constraints: Option<bool>,
 }
 
-/// What `sketch.block` and `sketch.block_edit` return.
+/// What `sketch.group.make` and `sketch.group.properties` return.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct BlockResult {
-    /// The block's id.
-    pub block: String,
-    /// The id of the block's axis line.
+pub struct GroupResult {
+    /// The group's id.
+    pub group: String,
+    /// The id of the group's axis line.
     pub axis: String,
-    /// The id of the block origin, the axis's start point.
+    /// The id of the group origin, the axis's start point.
     pub origin: String,
-    /// The ids of the constraints the block holds (kept, not solved).
+    /// The ids of the constraints the group holds (kept, not solved).
     pub held: Vec<String>,
-    /// `sketch.block_edit`: the ids of the constraints it no longer holds that did not hold
+    /// `sketch.group.properties`: the ids of the constraints it no longer holds that did not hold
     /// where the geometry is, and were removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<String>,
@@ -101,28 +101,28 @@ pub struct BlockResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Turn a block back into plain geometry, its axis staying as a plain construction line. Its
-/// held constraints that hold where the geometry is now drive again, a free block's dimensions
+/// Turn a group back into plain geometry, its axis staying as a plain construction line. Its
+/// held constraints that hold where the geometry is now drive again, a free group's dimensions
 /// that are plain numbers first scaled to its size; the others are removed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct ExplodeBlockParams {
+pub struct UngroupParams {
     /// The sketch: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The block's id.
-    pub block: String,
+    /// The group's id.
+    pub group: String,
 }
 
-/// What `sketch.explode_block` returns.
+/// What `sketch.group.ungroup` returns.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct ExplodeBlockResult {
-    /// The ids of the curves that were the block's members.
+pub struct UngroupResult {
+    /// The ids of the curves that were the group's members.
     pub curves: Vec<String>,
     /// The ids of the held constraints that drive again: they hold where the geometry is now.
     pub restored: Vec<String>,
     /// The ids of the held constraints that did not hold where the geometry is now (a turned
-    /// block's horizontals, a resized block's dimensions driven by parameters), and were removed.
+    /// group's horizontals, a resized group's dimensions driven by parameters), and were removed.
     pub dropped: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
@@ -131,62 +131,62 @@ pub struct ExplodeBlockResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Change a block and capture its shape again from where its curves are now: its scale, its
+/// Change a group and capture its shape again from where its curves are now: its scale, its
 /// name and its members. The constraints wholly inside the new members are held, except those
-/// that drove while the block existed. Whether the constraints it holds are drawn can be changed
+/// that drove while the group existed. Whether the constraints it holds are drawn can be changed
 /// on its own, without capturing its shape again.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct BlockEditParams {
+pub struct GroupPropertiesParams {
     /// The sketch: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The block's id.
-    pub block: String,
+    /// The group's id.
+    pub group: String,
     /// fixed or free. Default: as it is.
     #[serde(default)]
     pub scale: Option<ScaleParam>,
-    /// The block's new name; empty text removes it. Default: as it is.
+    /// The group's new name; empty text removes it. Default: as it is.
     #[serde(default)]
     pub name: Option<String>,
-    /// Curves to add to the block, by id.
+    /// Curves to add to the group, by id.
     #[serde(default)]
     pub add: Option<NameList>,
-    /// Members to take out of the block, by id.
+    /// Members to take out of the group, by id.
     #[serde(default)]
     pub remove: Option<NameList>,
-    /// Draw the constraints and dimensions the block holds while it is closed (true) or hide
-    /// them (false). Default: as it is. Given alone, it changes nothing else, and an open block
+    /// Draw the constraints and dimensions the group holds while it is closed (true) or hide
+    /// them (false). Default: as it is. Given alone, it changes nothing else, and an open group
     /// takes it too.
     #[serde(default)]
     pub show_constraints: Option<bool>,
 }
 
-/// Open a block to edit its contents in place, without exploding it: it stays where it is (its
+/// Open a group to edit its contents in place, without ungrouping it: it stays where it is (its
 /// axis, and everything outside it, is held where it is while it is open), the constraints it
 /// holds drive again, and its curves can be changed with every sketch tool. Curves drawn while
-/// it is open join it when it closes. Another open block is closed first.
+/// it is open join it when it closes. Another open group is closed first.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct BlockOpenParams {
+pub struct GroupOpenParams {
     /// The sketch: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The block's id.
-    pub block: String,
+    /// The group's id.
+    pub group: String,
 }
 
-/// What `sketch.block_open` returns.
+/// What `sketch.group.open` returns.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct BlockOpenResult {
-    /// The id of the block now open.
-    pub block: String,
+pub struct GroupOpenResult {
+    /// The id of the group now open.
+    pub group: String,
     /// The ids of the constraints it held that drive again.
     pub restored: Vec<String>,
     /// The ids of the constraints it held that did not hold where the geometry is (a turned
-    /// block's horizontals, a resized block's dimensions driven by parameters), and were removed.
+    /// group's horizontals, a resized group's dimensions driven by parameters), and were removed.
     pub dropped: Vec<String>,
-    /// The id of the block that was open before and was closed first.
+    /// The id of the group that was open before and was closed first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<String>,
     /// The sketch's solve: `{solved, dof}`.
@@ -196,34 +196,34 @@ pub struct BlockOpenResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Close the block open for editing its contents: its new shape is captured into the same
-/// block, relative to its axis, which did not move. The curves drawn while it was open join it,
+/// Close the group open for editing its contents: its new shape is captured into the same
+/// group, relative to its axis, which did not move. The curves drawn while it was open join it,
 /// and the constraints wholly inside it are held again.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct BlockCloseParams {
+pub struct GroupCloseParams {
     /// The sketch: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The block's id. Default: the sketch's open block.
+    /// The group's id. Default: the sketch's open group.
     #[serde(default)]
-    pub block: Option<String>,
+    pub group: Option<String>,
 }
 
-/// What `sketch.block_close` returns.
+/// What `sketch.group.close` returns.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct BlockCloseResult {
-    /// The block's id.
-    pub block: String,
-    /// The block had no curve left, and went with its axis.
+pub struct GroupCloseResult {
+    /// The group's id.
+    pub group: String,
+    /// The group had no curve left, and went with its axis.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
-    /// The ids of the constraints the block holds now.
+    /// The ids of the constraints the group holds now.
     pub held: Vec<String>,
     /// The ids of the curves drawn while it was open that became members.
     pub added: Vec<String>,
     /// The ids of the curves drawn while it was open that cannot be members (text, projected
-    /// curves, offset outputs, pattern geometry, curves of another block): they stay outside it.
+    /// curves, offset outputs, pattern geometry, curves of another group): they stay outside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
     /// The sketch's degrees of freedom after the command.
@@ -236,5 +236,5 @@ pub struct BlockCloseResult {
 }
 
 #[cfg(test)]
-#[path = "sketch_block_tests.rs"]
+#[path = "sketch_group_tests.rs"]
 mod tests;

@@ -16,7 +16,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-mod block;
 pub mod cancel;
 mod construct;
 mod curves;
@@ -26,6 +25,7 @@ mod ends;
 mod equation;
 mod fonts;
 mod freeform_offset;
+mod group;
 pub mod limits;
 pub mod linalg;
 mod link;
@@ -55,15 +55,6 @@ mod wire_blend;
 mod wire_fillet;
 mod wire_solve;
 
-pub use block::BlockClosed;
-pub use block::BlockMade;
-pub use block::BlockMembers;
-pub use block::BlockOpen;
-pub use block::BlockScale;
-pub use block::MAX_BLOCK_CURVES;
-pub use block::MAX_BLOCK_NAME;
-pub use block::Released;
-pub use block::SketchBlock;
 pub use curves::MAX_SPLINE_POINTS;
 pub use curves::ToleranceFit;
 pub use curves::bezier_distance;
@@ -129,6 +120,15 @@ pub use fonts::set_font_file_check;
 pub use freeform_offset::FreeformOffset;
 pub use freeform_offset::FreeformOffsetOutput;
 pub use freeform_offset::OFFSET_TOLERANCE;
+pub use group::GroupClosed;
+pub use group::GroupMade;
+pub use group::GroupMembers;
+pub use group::GroupOpen;
+pub use group::GroupScale;
+pub use group::MAX_GROUP_CURVES;
+pub use group::MAX_GROUP_NAME;
+pub use group::Released;
+pub use group::SketchGroup;
 pub use link::FACE_OFFSET_TOLERANCE;
 pub use link::Link;
 pub use link::LinkGeom;

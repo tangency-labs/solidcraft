@@ -129,7 +129,7 @@ pub(super) fn edit_sheet<T>(
     let design = s.doc.clone();
     let mut candidate = s.drawing(cmd)?.solve_sheet_sketch(&design, entry.sketch)?.sketch;
     let mut source = (*design).clone();
-    let guard = super::sketch_block::BlockGuard::new(&candidate);
+    let guard = super::sketch_group::GroupGuard::new(&candidate);
     let out = change(&mut candidate, &mut source)?;
     if let Some(guard) = &guard {
         guard.check(&candidate, cmd)?;

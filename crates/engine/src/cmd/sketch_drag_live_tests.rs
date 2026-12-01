@@ -505,16 +505,16 @@ fn untouched_spline_handles_follow_a_dragged_fit_point() {
     }
 }
 
-/// #4069: dragging one member of a block, a point or a curve, live or not, moves the whole block
+/// #4069: dragging one member of a group, a point or a curve, live or not, moves the whole group
 /// rigidly: every pair of its points keeps its distance.
 #[test]
-fn dragging_one_member_of_a_block_moves_the_whole_block_rigidly() {
+fn dragging_one_member_of_a_group_moves_the_whole_group_rigidly() {
     for (entity, live) in [("l1.start", true), ("l1.start", false), ("l3", true), ("l3", false)] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [50, 25]}));
         run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 5}));
-        run(&mut s, "sketch.block", json!({"curves": ["l1", "l2", "l3", "l4", "c1"]}));
+        run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4", "c1"]}));
         let points = ["l1.start", "l2.start", "l3.start", "l4.start", "c1.center"];
         let spans = |s: &Session| -> Vec<f64> { points.iter().flat_map(|a| points.iter().map(move |b| pt(s, a).dist(pt(s, b)))).collect() };
         let before = spans(&s);
@@ -529,6 +529,6 @@ fn dragging_one_member_of_a_block_moves_the_whole_block_rigidly() {
             assert!((a - b).abs() < 1e-9, "{entity}, live {live}: {a} != {b}");
         }
         let start = pt(&s, "l1.start");
-        assert!((start.x - 10.0).hypot(start.y - 5.0) > 1.0, "{entity}: the block moved");
+        assert!((start.x - 10.0).hypot(start.y - 5.0) > 1.0, "{entity}: the group moved");
     }
 }

@@ -36,17 +36,17 @@
 //! line, a line at a known angle, parallel or perpendicular to a placed line); lines at a
 //! distance from a placed line (a point at a distance, a tangent circle's centre), on the side
 //! the point was on; the radius to a touch point, normal to the line; midpoints and mirrored
-//! points; a sketch block's members at their places in the frame of its axis, and a rigid
-//! block's axis as a pair of points at its length. A circle's radius set by its dimensions, or
-//! by the block it belongs to, is seeded too.
+//! points; a sketch group's members at their places in the frame of its axis, and a rigid
+//! group's axis as a pair of points at its length. A circle's radius set by its dimensions, or
+//! by the group it belongs to, is seeded too.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 
-use crate::block::BlockScale;
 use crate::decompose::{Budget, Decomposition, enqueue};
+use crate::group::GroupScale;
 use crate::loci::{MAX_LOCI, Reading, Rel, View, place, radii, read_leaving_out};
 use crate::model::{Sketch, in_range, radius_in_range};
 
@@ -57,7 +57,7 @@ const MAX_ROUNDS: usize = 16;
 
 /// Start positions for the solver: `pos[i]` is the position of point `i` when it is given or
 /// constructed, `placed_by[i]` how it was placed; `radius[k]` the radius of circle, arc or
-/// ellipse `k` when its dimensions or its block set it.
+/// ellipse `k` when its dimensions or its group set it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Seed {
     pub pos: Vec<Option<Vec2>>,
@@ -103,8 +103,8 @@ impl Placement {
 /// is ignored. `edits`: the solve applies edits; a drag step solves against its reference and
 /// moves only held points. `on_curve` holds the sketch's point-on-curve pairs
 /// ([`crate::solver::points_on_curves`]); the decomposition works within what is left of
-/// `budget`, and charges it. The block members the solve leaves out (`left_out`, per point) are
-/// not placed: the solve places them from their block's axis.
+/// `budget`, and charges it. The group members the solve leaves out (`left_out`, per point) are
+/// not placed: the solve places them from their group's axis.
 pub(crate) fn seed_leaving_out(
     sk: &Sketch,
     given: &[bool],
@@ -115,7 +115,7 @@ pub(crate) fn seed_leaving_out(
     budget: &mut Budget,
 ) -> Seed {
     let mut out = seed_points(sk, given, reference, edits, on_curve, left_out, budget);
-    free_block_radii(sk, &mut out);
+    free_group_radii(sk, &mut out);
     out
 }
 
@@ -125,13 +125,13 @@ pub(crate) fn seed(sk: &Sketch, given: &[bool], reference: Option<&[Vec2]>, edit
     seed_leaving_out(sk, given, reference, edits, on_curve, &[], budget)
 }
 
-/// The radii of the member circles and ellipses of each scale-free sketch block whose axis ends
-/// are placed (and built on): their share of the axis length there. A rigid block's are read with
+/// The radii of the member circles and ellipses of each scale-free sketch group whose axis ends
+/// are placed (and built on): their share of the axis length there. A rigid group's are read with
 /// the dimensions ([`radii`]).
-fn free_block_radii(sk: &Sketch, out: &mut Seed) {
+fn free_group_radii(sk: &Sketch, out: &mut Seed) {
     let built = |i: usize| out.pos.get(i).copied().flatten().filter(|_| out.placed_by.get(i).copied().flatten().is_some_and(Placement::builds));
     let mut found = Vec::new();
-    for f in sk.frame_rows().into_iter().filter(|f| f.scale == BlockScale::Free) {
+    for f in sk.frame_rows().into_iter().filter(|f| f.scale == GroupScale::Free) {
         let (Some(o), Some(x)) = (built(f.o), built(f.x)) else { continue };
         let length = o.dist(x);
         found.extend(f.radii.into_iter().map(|(k, share)| (k, share * length)).filter(|(_, r)| radius_in_range(*r)));

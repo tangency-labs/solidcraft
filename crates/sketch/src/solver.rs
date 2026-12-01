@@ -117,10 +117,10 @@ pub struct SolveReport {
     /// the solve fails without a conflicting constraint to name (#5280).
     #[serde(default)]
     pub oversized: Option<usize>,
-    /// A group too large to solve holds a sketch block: a block joins to its axis every member
+    /// A component too large to solve holds a sketch group: a sketch group joins to its axis every member
     /// point another constraint also reads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub oversized_block: bool,
+    pub oversized_group: bool,
     /// The solve of the 3D constraints among drawn 3D curves (#10608), for a sketch that has
     /// drawn 3D curves. Its freedoms are not in `dof` nor its failures in `status`: those are
     /// the planar sketch's, which planar edits measure themselves by.
@@ -155,9 +155,9 @@ impl SolveReport {
     /// or else `conflict` of the constraints still violated (listed, comma-separated).
     pub fn failure(&self, conflict: impl FnOnce(&str) -> String) -> String {
         if let Some(n) = self.oversized {
-            if self.oversized_block {
+            if self.oversized_group {
                 return format!(
-                    "the sketch joins {n} unknowns (point coordinates and radii) in one connected group, more than the {MAX_COMPONENT_VARS} the solver takes at once; a block joins to its axis every point of it that another constraint also holds: constrain fewer of its points, fix both ends of its axis, or explode it"
+                    "the sketch joins {n} unknowns (point coordinates and radii) in one connected group, more than the {MAX_COMPONENT_VARS} the solver takes at once; a sketch group joins to its axis every point of it that another constraint also holds: constrain fewer of its points, fix both ends of its axis, or ungroup it"
                 );
             }
             return format!(
@@ -237,7 +237,7 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
         })
         .collect();
     let points = n;
-    // While a block is open, the radii outside its contents stay as they are, as the points do.
+    // While a group is open, the radii outside its contents stay as they are, as the points do.
     let open = sk.open_contents().map(|(_, curves)| curves);
     let rvar = sk
         .curves
@@ -1013,8 +1013,8 @@ enum Block<'a> {
         a: usize,
         b: usize,
     },
-    /// A sketch block's member point `p` at its place (u, v) in the frame of the block's axis
-    /// from `o` to `x`: `p = o + u·d + v·perp(d)`, `d = x − o`. `f`: the block, by its index
+    /// A sketch group's member point `p` at its place (u, v) in the frame of the group's axis
+    /// from `o` to `x`: `p = o + u·d + v·perp(d)`, `d = x − o`. `f`: the group, by its index
     /// in [`Sketch::frame_rows`].
     Frame {
         p: usize,
@@ -1024,14 +1024,14 @@ enum Block<'a> {
         v: f64,
         f: usize,
     },
-    /// A sketch block of fixed scale keeps its axis from `o` to `x` at length `l0`.
+    /// A sketch group of fixed scale keeps its axis from `o` to `x` at length `l0`.
     FrameLength {
         o: usize,
         x: usize,
         l0: f64,
     },
-    /// A sketch block member's radius (curve `r`) at `k` times the block's length: `l0` for a
-    /// block of fixed scale, else the length of its axis from `o` to `x`.
+    /// A sketch group member's radius (curve `r`) at `k` times the group's length: `l0` for a
+    /// group of fixed scale, else the length of its axis from `o` to `x`.
     FrameRadius {
         r: usize,
         o: usize,
@@ -1040,8 +1040,8 @@ enum Block<'a> {
         l0: Option<f64>,
         f: usize,
     },
-    /// The members of a sketch block that the solve leaves out (see [`carried`]): no rows, and
-    /// moving the block's axis from `o` to `x` costs LM's damping what moving them would.
+    /// The members of a sketch group that the solve leaves out (see [`carried`]): no rows, and
+    /// moving the group's axis from `o` to `x` costs LM's damping what moving them would.
     Carried(carried::Moments),
     User(usize, &'a ConstraintKind),
     TangentAt(usize, &'a ConstraintKind, usize),
@@ -1795,8 +1795,8 @@ const POLISH_SHARE: f64 = 0.1;
 /// [`polish`] asks no less (64 units in the last place).
 const POLISH_RESOLUTION: f64 = 64.0 * f64::EPSILON;
 
-/// A few more iterations on a component LM solved that places block members left out of the
-/// solve ([`carried`]): a member placed from its block's axis is off by the axis' error times
+/// A few more iterations on a component LM solved that places group members left out of the
+/// solve ([`carried`]): a member placed from its group's axis is off by the axis' error times
 /// how far it reaches ([`carried::Moments::reach`]), so the axis is solved until that is a
 /// tenth of [`TOL`], or down to the rounding of the component's coordinates. Its work
 /// counts against `budget` as LM's does. Returns the largest residual left.
@@ -1926,7 +1926,7 @@ fn lm_compute(
                 }
             })
             .collect();
-        // Block members left out of the solve weigh on their axis as they did when in it.
+        // Group members left out of the solve weigh on their axis as they did when in it.
         let carried = carried::damping(sk, lay, blocks, x, col, n);
         for _attempt in 0..30 {
             let linear_work = n.saturating_mul(n).saturating_mul(n).saturating_add(evaluation_work);
@@ -2958,8 +2958,8 @@ fn initial_x(sk: &Sketch, lay: &Layout) -> Vec<f64> {
     x
 }
 
-/// The solve's blocks in order (the curves' own relations, then the sketch blocks' frames, then
-/// the driving constraints not held by a sketch block, in constraint order) with the variables each reads, and per block whether it reads a constant
+/// The solve's blocks in order (the curves' own relations, then the sketch groups' frames, then
+/// the driving constraints not held by a sketch group, in constraint order) with the variables each reads, and per block whether it reads a constant
 /// point.
 fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -> (Vec<(Block<'a>, Vec<usize>)>, Vec<bool>) {
     let mut raw = Vec::new();
@@ -2981,7 +2981,7 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
         for (p, [u, v]) in f.points {
             raw.push(Block::Frame { p, o, x, u, v, f: fi });
         }
-        let l0 = (f.scale == crate::block::BlockScale::Fixed).then_some(f.length);
+        let l0 = (f.scale == crate::group::GroupScale::Fixed).then_some(f.length);
         if let Some(l0) = l0 {
             raw.push(Block::FrameLength { o, x, l0 });
         }
@@ -3072,15 +3072,15 @@ pub(crate) fn left_out_points(sk: &Sketch) -> Vec<usize> {
     carried::carry(sk, &lay, blocks, constant).2.points()
 }
 
-/// In this crate's tests a solve of a sketch with blocks small enough to solve whole is repeated
-/// with every block member kept in the solve ([`carried`]): leaving them out must not change
+/// In this crate's tests a solve of a sketch with groups small enough to solve whole is repeated
+/// with every group member kept in the solve ([`carried`]): leaving them out must not change
 /// the outcome.
 #[cfg(test)]
 fn carried_differential(sk: &Sketch) -> bool {
-    !sk.blocks.is_empty() && carried::switch::on() && sk.points.len() <= 1_000
+    !sk.groups.is_empty() && carried::switch::on() && sk.points.len() <= 1_000
 }
 
-/// The outcome leaving block members out of the solve must not change (see
+/// The outcome leaving group members out of the solve must not change (see
 /// [`carried_differential`]): status and, for a solved sketch, freedoms, and, where everything
 /// is determined, every position (to well within what the iteration solves to: the solve that
 /// keeps them holds their frame rows only to its tolerance). What is determined and redundant is
@@ -3101,16 +3101,16 @@ fn assert_same_as_whole(sk: &Sketch, hold: &Hold, with: &SolveReport, whole: &Sk
         folded.sort_unstable();
         (r.status, failing, folded)
     };
-    assert_eq!(names(with), names(without), "leaving block members out changed the solve's outcome");
+    assert_eq!(names(with), names(without), "leaving group members out changed the solve's outcome");
     if !without.ok() {
         return;
     }
-    assert_eq!(with.dof, without.dof, "leaving block members out changed the freedoms");
+    assert_eq!(with.dof, without.dof, "leaving group members out changed the freedoms");
     if !kept_in_skips_checks(sk, hold) {
         assert_eq!(
             (&with.point_determined, &with.curve_determined, &with.redundant),
             (&without.point_determined, &without.curve_determined, &without.redundant),
-            "leaving block members out changed the analysis"
+            "leaving group members out changed the analysis"
         );
     }
     if with.ok() && with.dof == 0 && !with.point_determined.is_empty() {
@@ -3120,7 +3120,7 @@ fn assert_same_as_whole(sk: &Sketch, hold: &Hold, with: &SolveReport, whole: &Sk
     }
 }
 
-/// Whether the solve that keeps every block member in reads a group too large for the
+/// Whether the solve that keeps every group member in reads a component too large for the
 /// redundancy check and `Nearby` (more than `MAX_REDUNDANCY_VARS` unknowns).
 #[cfg(test)]
 pub(crate) fn kept_in_skips_checks(sk: &Sketch, hold: &Hold) -> bool {
@@ -4402,12 +4402,12 @@ fn solve_inner(
             curve_determined: Vec::new(),
             redundant: Vec::new(),
             oversized: None,
-            oversized_block: false,
+            oversized_group: false,
             wires: None,
         };
     }
     sk.prune_patterns();
-    sk.prune_blocks();
+    sk.prune_groups();
     sk.refresh_pattern_shapes();
     place_pierced_points(sk);
     let mut orientation_before = Vec::new();
@@ -4428,8 +4428,8 @@ fn solve_inner(
     let mut x = initial_x(sk, &lay);
     let x0 = x.clone();
     let on_curve = points_on_curves(sk);
-    // The blocks, and per block whether it reads a constant point. Block members nothing else
-    // reads follow their block's axis: left out of the solve (and of the seed), placed after it.
+    // The blocks, and per block whether it reads a constant point. Group members nothing else
+    // reads follow their group's axis: left out of the solve (and of the seed), placed after it.
     let (blocks, reads_constant) = build_blocks(sk, &lay, &on_curve);
     let (blocks, reads_constant, left_out) = carried::carry(sk, &lay, blocks, reads_constant);
     // Start from the constructed positions of the points the constraints pin down (see
@@ -4692,14 +4692,14 @@ fn solve_inner(
     // is never `Solved` with a constraint in `failing`.
     let mut named: Vec<String> = Vec::new();
     // A component too large to solve is a failure, not an allocation.
-    // The largest such component: the report gives its size, and the block advice only when it
-    // holds a block.
+    // The largest such component: the report gives its size, and the group advice only when it
+    // holds a group.
     let largest = comps.iter().filter(|(_, vars, bis)| !bis.is_empty() && oversized(vars)).max_by_key(|(_, vars, _)| vars.len());
     let too_large = largest.map(|(_, vars, _)| vars.len());
     if too_large.is_some() {
         max_residual = f64::MAX;
     }
-    let oversized_block = largest.is_some_and(|(_, _, bis)| {
+    let oversized_group = largest.is_some_and(|(_, _, bis)| {
         bis.iter().any(|bi| {
             matches!(all_blocks.get(*bi), Some((Block::Frame { .. } | Block::FrameLength { .. } | Block::FrameRadius { .. } | Block::Carried(_), _)))
         })
@@ -4823,7 +4823,7 @@ fn solve_inner(
                 *slot = flag && !moves;
             }
         }
-        // The block members left out that follow this component's axes: determined where its
+        // The group members left out that follow this component's axes: determined where its
         // freedoms leave them, here and (as below) a short way off this pose.
         let frames = left_out.in_component(&lay, vars);
         if !frames.is_empty() {
@@ -4990,7 +4990,7 @@ fn solve_inner(
         curve_determined,
         redundant,
         oversized: too_large,
-        oversized_block,
+        oversized_group,
         wires: None,
     }
 }

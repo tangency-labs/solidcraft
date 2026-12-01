@@ -870,7 +870,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "SKETCH",
         panel: "MODIFY",
         promoted: 3,
-        ids: &["sketch.trim", "sketch.offset", "sketch.fillet", "sketch.transform", "sketch.copy", "sketch.cut", "sketch.paste", "sketch.block"],
+        ids: &["sketch.trim", "sketch.offset", "sketch.fillet", "sketch.transform", "sketch.copy", "sketch.cut", "sketch.paste", "sketch.group.make"],
     },
     Section { tab: "SKETCH", panel: "PATTERN", promoted: 3, ids: &["sketch.mirror", "sketch.pattern.circular", "sketch.pattern.rectangular"] },
     Section {
@@ -890,7 +890,7 @@ pub const SECTIONS: &[Section] = &[
             "sketch.constraint.vertical",
             "sketch.construction",
             "sketch.constrainer",
-            "sketch.block",
+            "sketch.group.make",
         ],
     },
     Section {
@@ -2228,13 +2228,13 @@ mod tests {
         assert_eq!(construction.label, "Construction Line");
     }
 
-    /// Make Block sits in Sketch › Modify and in Sketch › Constrain (#4069).
+    /// Make Group sits in Sketch › Modify and in Sketch › Constrain (#4069).
     #[test]
-    fn make_block_is_in_sketch_modify_and_constrain() {
+    fn make_group_is_in_sketch_modify_and_constrain() {
         let specs = solidcraft_engine::command_specs();
         for panel in ["MODIFY", "CONSTRAIN"] {
             let (commands, _) = layout("SKETCH", panel, &specs).unwrap();
-            assert!(commands.iter().any(|c| c.id == "sketch.block"), "SKETCH/{panel}");
+            assert!(commands.iter().any(|c| c.id == "sketch.group.make"), "SKETCH/{panel}");
         }
     }
 

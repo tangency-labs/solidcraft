@@ -1,16 +1,16 @@
-//! Sketch blocks: sets of sketch curves that keep their shape relative to each other while the
-//! set as a whole moves, turns and, with [`BlockScale::Free`], scales.
+//! Sketch groups: sets of sketch curves that keep their shape relative to each other while the
+//! set as a whole moves, turns and, with [`GroupScale::Free`], scales.
 //!
-//! A block's pose lives in the two points of its own construction line, the axis: its start is
-//! the block origin O, its end X. Every member point P is held at its captured place in the
+//! A group's pose lives in the two points of its own construction line, the axis: its start is
+//! the group origin O, its end X. Every member point P is held at its captured place in the
 //! frame, `P = O + u·d + v·perp(d)` with `d = X − O`, and every member circle or ellipse radius
-//! at its captured share of the axis length. The constraints wholly inside the block are kept
-//! but not solved while it exists ([`SketchBlock::held`]).
+//! at its captured share of the axis length. The constraints wholly inside the group are kept
+//! but not solved while it exists ([`SketchGroup::held`]).
 //!
-//! A block can be opened to edit its contents in place ([`Sketch::open_block`]): while it is open
+//! A group can be opened to edit its contents in place ([`Sketch::open_group`]): while it is open
 //! its frame rows are left out of the solve, its held constraints drive, and everything outside
-//! its curves, its axis included, is held where it is. Closing it ([`Sketch::close_block`])
-//! captures the new shape into the same block, with the curves drawn while it was open as members.
+//! its curves, its axis included, is held where it is. Closing it ([`Sketch::close_group`])
+//! captures the new shape into the same group, with the curves drawn while it was open as members.
 
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -18,19 +18,19 @@ use std::collections::{HashMap, HashSet};
 
 use crate::model::{Constraint, ConstraintKind, CurveKind, Result, Sketch, SketchError, Vec2, in_range};
 
-/// Whether a block keeps its size.
+/// Whether a group keeps its size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BlockScale {
-    /// The block keeps its size: its axis keeps the length it had when the shape was captured.
+pub enum GroupScale {
+    /// The group keeps its size: its axis keeps the length it had when the shape was captured.
     /// A saved value this version doesn't know reads as this.
     #[default]
     Fixed,
-    /// The block keeps its proportions; one length dimension sets its size.
+    /// The group keeps its proportions; one length dimension sets its size.
     Free,
 }
 
-impl<'de> Deserialize<'de> for BlockScale {
+impl<'de> Deserialize<'de> for GroupScale {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -39,114 +39,114 @@ impl<'de> Deserialize<'de> for BlockScale {
             Other(serde::de::IgnoredAny),
         }
         Ok(match Saved::deserialize(d)? {
-            Saved::Word(w) if w == "free" => BlockScale::Free,
-            Saved::Word(_) | Saved::Other(_) => BlockScale::Fixed,
+            Saved::Word(w) if w == "free" => GroupScale::Free,
+            Saved::Word(_) | Saved::Other(_) => GroupScale::Fixed,
         })
     }
 }
 
 /// A set of sketch curves that keeps its shape (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SketchBlock {
+pub struct SketchGroup {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// The member curves, by id.
     pub curves: Vec<String>,
-    /// The id of the block's own construction line, from the block origin along its +x.
+    /// The id of the group's own construction line, from the group origin along its +x.
     pub axis: String,
     #[serde(default)]
-    pub scale: BlockScale,
+    pub scale: GroupScale,
     /// The axis length when the shape was captured (L0, mm).
     pub length: f64,
-    /// Each member point: its id and its place in the block's frame, (u, v) in units of L0.
+    /// Each member point: its id and its place in the group's frame, (u, v) in units of L0.
     pub points: Vec<(String, [f64; 2])>,
     /// Each member circle or ellipse: its id and its radius at capture, in units of L0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub radii: Vec<(String, f64)>,
-    /// The constraints wholly inside the block, kept but not solved while it exists.
+    /// The constraints wholly inside the group, kept but not solved while it exists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
     /// The points that are members on their own, on none of its curves (drawn while it was
-    /// open), by id; they are among [`SketchBlock::points`] too.
+    /// open), by id; they are among [`SketchGroup::points`] too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loose: Vec<String>,
     /// Whether the constraints and dimensions it holds are drawn while it is closed; hidden by
     /// default, leaving its curves, axis and glyph.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_held: bool,
-    /// Set while the block is open for editing its contents ([`Sketch::open_block`]).
+    /// Set while the group is open for editing its contents ([`Sketch::open_group`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open: Option<BlockOpen>,
+    pub open: Option<GroupOpen>,
 }
 
-/// What a block open for editing its contents keeps until it closes.
+/// What a group open for editing its contents keeps until it closes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct BlockOpen {
-    /// The constraints wholly inside the block that drove when it was opened (a free block's
+pub struct GroupOpen {
+    /// The constraints wholly inside the group that drove when it was opened (a free group's
     /// size): they keep driving when it closes, and every other constraint then wholly inside
     /// it is held.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub driving: Vec<String>,
-    /// The curves outside the block when it was opened, its axis among them: they stay where
+    /// The curves outside the group when it was opened, its axis among them: they stay where
     /// they are while it is open, and every other curve is a member when it closes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<String>,
-    /// The points that were not the block's when it was opened, by id: they stay where they are
+    /// The points that were not the group's when it was opened, by id: they stay where they are
     /// while it is open, and every other point on no curve is a member when it closes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<String>,
-    /// The block's own points when it was opened, by id: a point on no curve that is neither
-    /// these nor among [`BlockOpen::points`] was made while it was open.
+    /// The group's own points when it was opened, by id: a point on no curve that is neither
+    /// these nor among [`GroupOpen::points`] was made while it was open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own: Vec<String>,
 }
 
-impl SketchBlock {
-    /// The block's name, or its id when it has none.
+impl SketchGroup {
+    /// The group's name, or its id when it has none.
     pub fn label(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
     }
 
-    /// Is the block open for editing its contents?
+    /// Is the group open for editing its contents?
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
 }
 
-/// What [`Sketch::close_block`] did.
+/// What [`Sketch::close_group`] did.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct BlockClosed {
-    /// The block as it was captured again; `None` when it had no curves left, and went with its
+pub struct GroupClosed {
+    /// The group as it was captured again; `None` when it had no curves left, and went with its
     /// axis.
-    pub made: Option<BlockMade>,
+    pub made: Option<GroupMade>,
     /// The curves drawn while it was open that became members.
     pub added: Vec<String>,
     /// The curves that could not be members (text, projected curves, offset outputs, pattern
-    /// geometry, curves of another block): they stay in the sketch, outside the block.
+    /// geometry, curves of another group): they stay in the sketch, outside the group.
     pub left_out: Vec<String>,
 }
 
-/// A block's rows as the solver reads them: indices into the sketch.
+/// A group's rows as the solver reads them: indices into the sketch.
 pub(crate) struct FrameRows {
     pub o: usize,
     pub x: usize,
-    pub scale: BlockScale,
+    pub scale: GroupScale,
     pub length: f64,
     pub points: Vec<(usize, [f64; 2])>,
     pub radii: Vec<(usize, f64)>,
 }
 
-/// What [`Sketch::make_block`] made.
+/// What [`Sketch::make_group`] made.
 #[derive(Clone, Debug, PartialEq)]
-pub struct BlockMade {
-    pub block: String,
+pub struct GroupMade {
+    pub group: String,
     pub axis: String,
     pub origin: String,
     pub held: Vec<String>,
 }
 
-/// Where a new block's origin goes.
+/// Where a new group's origin goes.
 #[derive(Clone, Copy)]
 enum Anchor {
     /// The middle of its curves' bounding box.
@@ -157,7 +157,7 @@ enum Anchor {
     At(Vec2),
 }
 
-/// What releasing a block's held constraints did: the ones that hold where the geometry is now
+/// What releasing a group's held constraints did: the ones that hold where the geometry is now
 /// drive again, the others are removed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Released {
@@ -165,11 +165,11 @@ pub struct Released {
     pub dropped: Vec<String>,
 }
 
-/// Each block's member points and curves (indices), looked up once for many questions.
-pub struct BlockMembers(Vec<(HashSet<usize>, HashSet<usize>)>);
+/// Each group's member points and curves (indices), looked up once for many questions.
+pub struct GroupMembers(Vec<(HashSet<usize>, HashSet<usize>)>);
 
-impl BlockMembers {
-    /// Is every point and curve the constraint `k` names in one block?
+impl GroupMembers {
+    /// Is every point and curve the constraint `k` names in one group?
     pub fn hold(&self, k: &ConstraintKind) -> bool {
         let (ps, cs) = k.indices();
         !(ps.is_empty() && cs.is_empty())
@@ -177,22 +177,22 @@ impl BlockMembers {
     }
 }
 
-/// Most curves one block takes.
-pub const MAX_BLOCK_CURVES: usize = crate::CEILING_CURVES;
-/// Most characters in a block's name.
-pub const MAX_BLOCK_NAME: usize = 200;
+/// Most curves one group takes.
+pub const MAX_GROUP_CURVES: usize = crate::CEILING_CURVES;
+/// Most characters in a group's name.
+pub const MAX_GROUP_NAME: usize = 200;
 
-/// A block's name as given: trimmed, none when empty, refused when too long.
-fn block_name(name: Option<String>) -> Result<Option<String>> {
+/// A group's name as given: trimmed, none when empty, refused when too long.
+fn group_name(name: Option<String>) -> Result<Option<String>> {
     let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-    if name.as_ref().is_some_and(|n| n.chars().count() > MAX_BLOCK_NAME || n.chars().any(char::is_control)) {
-        return Err(SketchError::Invalid(format!("a block's name must be at most {MAX_BLOCK_NAME} characters, without control characters")));
+    if name.as_ref().is_some_and(|n| n.chars().count() > MAX_GROUP_NAME || n.chars().any(char::is_control)) {
+        return Err(SketchError::Invalid(format!("a group's name must be at most {MAX_GROUP_NAME} characters, without control characters")));
     }
     Ok(name)
 }
 
-/// The checks [`Sketch::validate_blocks`] makes of one block, apart from its id.
-fn check_block(b: &SketchBlock) -> Result<()> {
+/// The checks [`Sketch::validate_groups`] makes of one group, apart from its id.
+fn check_group(b: &SketchGroup) -> Result<()> {
     if b.curves.len() > crate::CEILING_CURVES || b.points.len() > crate::CEILING_POINTS || b.radii.len() > crate::CEILING_CURVES {
         return Err(SketchError::TooLarge);
     }
@@ -209,20 +209,20 @@ fn check_block(b: &SketchBlock) -> Result<()> {
     {
         return Err(SketchError::TooLarge);
     }
-    if b.name.as_ref().is_some_and(|n| n.chars().count() > MAX_BLOCK_NAME) {
-        return Err(SketchError::Invalid(format!("block `{}` has too long a name", b.id)));
+    if b.name.as_ref().is_some_and(|n| n.chars().count() > MAX_GROUP_NAME) {
+        return Err(SketchError::Invalid(format!("group `{}` has too long a name", b.id)));
     }
     let bounded = |v: f64| v.is_finite() && v.abs() < crate::MAX_COORD;
     check_length(&b.id, b.length)?;
     if b.points.iter().any(|(_, uv)| !uv.iter().all(|v| bounded(*v))) || b.radii.iter().any(|(_, k)| !bounded(*k)) {
-        return Err(SketchError::Invalid(format!("block `{}` lies too far from its axis for its size", b.id)));
+        return Err(SketchError::Invalid(format!("group `{}` lies too far from its axis for its size", b.id)));
     }
     Ok(())
 }
 
-/// Block `id`'s captured axis length `l` is finite, positive and in range.
+/// Group `id`'s captured axis length `l` is finite, positive and in range.
 fn check_length(id: &str, l: f64) -> Result<()> {
-    if l.is_finite() && l > 0.0 && l < crate::MAX_COORD { Ok(()) } else { Err(SketchError::Invalid(format!("block `{id}` has an invalid length"))) }
+    if l.is_finite() && l > 0.0 && l < crate::MAX_COORD { Ok(()) } else { Err(SketchError::Invalid(format!("group `{id}` has an invalid length"))) }
 }
 
 /// A tidy length near `l`: 1, 2 or 5 times a power of ten.
@@ -231,7 +231,7 @@ pub(crate) fn tidy(l: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * p).min_by(|a, b| (a - l).abs().total_cmp(&(b - l).abs())).unwrap_or(l)
 }
 
-/// Constraint kinds that tie a block to something outside it whatever they name.
+/// Constraint kinds that tie a group to something outside it whatever they name.
 fn ties_outside(k: &ConstraintKind) -> bool {
     matches!(
         k,
@@ -265,7 +265,7 @@ fn constraint_shape<'a>(sk: &'a Sketch, c: &Constraint) -> (Constraint, Vec<&'a 
     )
 }
 
-/// What of the sketch a block's constraints may name: its member curves, its member points (a
+/// What of the sketch a group's constraints may name: its member curves, its member points (a
 /// member curve's, or one that is a member on its own), and its axis line and that line's points.
 struct Reach {
     curves: HashSet<usize>,
@@ -275,7 +275,7 @@ struct Reach {
 }
 
 impl Reach {
-    /// Does `k` name only what the block reaches, and at least one member?
+    /// Does `k` name only what the group reaches, and at least one member?
     fn holds(&self, k: &ConstraintKind) -> bool {
         let (ps, cs) = k.indices();
         let member = ps.iter().any(|p| self.points.contains(p)) || cs.iter().any(|c| self.curves.contains(c));
@@ -285,11 +285,11 @@ impl Reach {
     }
 }
 
-/// Whether curves can be block members, with the sketch's curves and block memberships looked up
-/// once, so a block of a whole inserted drawing takes time in proportion to it.
+/// Whether curves can be group members, with the sketch's curves and group memberships looked up
+/// once, so a group of a whole inserted drawing takes time in proportion to it.
 struct MemberCheck<'a> {
     index: HashMap<&'a str, usize>,
-    owner: HashMap<&'a str, &'a SketchBlock>,
+    owner: HashMap<&'a str, &'a SketchGroup>,
     except: Option<&'a str>,
 }
 
@@ -299,8 +299,8 @@ impl<'a> MemberCheck<'a> {
         for (i, c) in sk.curves.iter().enumerate() {
             index.entry(c.id.as_str()).or_insert(i);
         }
-        let mut owner: HashMap<&str, &SketchBlock> = HashMap::new();
-        for b in &sk.blocks {
+        let mut owner: HashMap<&str, &SketchGroup> = HashMap::new();
+        for b in &sk.groups {
             for c in [&b.axis].into_iter().chain(&b.curves) {
                 owner.entry(c.as_str()).or_insert(b);
             }
@@ -313,84 +313,84 @@ impl<'a> MemberCheck<'a> {
         let c = self.index.get(id).copied().ok_or_else(|| SketchError::Unknown(id.into()))?;
         if let Some(b) = self.owner.get(id).filter(|b| Some(b.id.as_str()) != self.except) {
             return Err(SketchError::Invalid(if b.axis == id {
-                format!("`{id}` is the axis of block {}", b.label())
+                format!("`{id}` is the axis of group {}", b.label())
             } else {
-                format!("`{id}` is already part of block {}", b.label())
+                format!("`{id}` is already part of group {}", b.label())
             }));
         }
         if self.owner.get(id).is_some_and(|b| b.axis == id) {
-            return Err(SketchError::Invalid(format!("`{id}` is the block's own axis")));
+            return Err(SketchError::Invalid(format!("`{id}` is the group's own axis")));
         }
         if sk.is_text_curve(c) {
-            return Err(SketchError::Invalid(format!("not supported yet: blocks of text (`{id}` is text)")));
+            return Err(SketchError::Invalid(format!("not supported yet: groups of text (`{id}` is text)")));
         }
         if sk.is_linked_curve(c) {
-            return Err(SketchError::Invalid(format!("`{id}` is projected from the model: break the link before making a block of it")));
+            return Err(SketchError::Invalid(format!("`{id}` is projected from the model: break the link before making a group of it")));
         }
         if sk.offset_distance(id).is_some() {
-            return Err(SketchError::Invalid(format!("`{id}` is the output of an offset: break the offset association before making a block of it")));
+            return Err(SketchError::Invalid(format!("`{id}` is the output of an offset: break the offset association before making a group of it")));
         }
         if let Some(p) = sk.patterns.iter().find(|p| p.contains(id)) {
-            return Err(SketchError::Invalid(format!("not supported yet: blocks of sketch pattern geometry (`{id}` is part of pattern {})", p.id)));
+            return Err(SketchError::Invalid(format!("not supported yet: groups of sketch pattern geometry (`{id}` is part of pattern {})", p.id)));
         }
         Ok(c)
     }
 }
 
 impl Sketch {
-    /// The block that has curve `id` as a member, or as its axis.
-    pub fn block_of(&self, id: &str) -> Option<&SketchBlock> {
-        self.blocks.iter().find(|b| b.axis == id || b.curves.iter().any(|c| c == id))
+    /// The group that has curve `id` as a member, or as its axis.
+    pub fn group_of(&self, id: &str) -> Option<&SketchGroup> {
+        self.groups.iter().find(|b| b.axis == id || b.curves.iter().any(|c| c == id))
     }
 
-    /// The block that has curve `id` as a member (not as its axis).
-    pub fn block_with_member(&self, id: &str) -> Option<&SketchBlock> {
-        self.blocks.iter().find(|b| b.curves.iter().any(|c| c == id))
+    /// The group that has curve `id` as a member (not as its axis).
+    pub fn group_with_member(&self, id: &str) -> Option<&SketchGroup> {
+        self.groups.iter().find(|b| b.curves.iter().any(|c| c == id))
     }
 
-    /// Why curve `id` cannot be changed on its own: it is a member of a block that is not open
+    /// Why curve `id` cannot be changed on its own: it is a member of a group that is not open
     /// for editing its contents.
-    pub fn block_refusal(&self, id: &str) -> Option<String> {
-        let block = self.block_with_member(id).filter(|b| !b.is_open())?;
-        Some(format!("`{id}` is part of block {}, which keeps its shape: open it with Edit Contents to change it", block.label()))
+    pub fn group_refusal(&self, id: &str) -> Option<String> {
+        let group = self.group_with_member(id).filter(|b| !b.is_open())?;
+        Some(format!("`{id}` is part of group {}, which keeps its shape: open it with Edit Group Contents to change it", group.label()))
     }
 
-    /// The constraints block `b` holds, or for an open block those it will hold when it closes
+    /// The constraints group `b` holds, or for an open group those it will hold when it closes
     /// as it is now.
-    pub fn would_hold(&self, b: &SketchBlock) -> Vec<String> {
+    pub fn would_hold(&self, b: &SketchGroup) -> Vec<String> {
         if !b.is_open() {
             return b.held.clone();
         }
         // Closing takes in what was drawn while it was open, so ask a copy that closes it.
         let mut copy = self.clone();
-        copy.close_block(&b.id).ok().and_then(|closed| closed.made).map(|made| made.held).unwrap_or_default()
+        copy.close_group(&b.id).ok().and_then(|closed| closed.made).map(|made| made.held).unwrap_or_default()
     }
 
-    /// The block open for editing its contents, if one is.
-    pub fn open_block_now(&self) -> Option<&SketchBlock> {
-        self.blocks.iter().find(|b| b.is_open())
+    /// The group open for editing its contents, if one is.
+    pub fn open_group_now(&self) -> Option<&SketchGroup> {
+        self.groups.iter().find(|b| b.is_open())
     }
 
-    /// The closed block that has the curve or point `id` (a member point, or a line's
+    /// The closed group that has the curve or point `id` (a member point, or a line's
     /// `mid:` point) as a member.
-    pub fn closed_block_with(&self, id: &str) -> Option<&SketchBlock> {
-        if self.blocks.iter().all(SketchBlock::is_open) {
+    pub fn closed_group_with(&self, id: &str) -> Option<&SketchGroup> {
+        if self.groups.iter().all(SketchGroup::is_open) {
             return None;
         }
         let curve = id.strip_prefix("mid:").unwrap_or(id);
-        if let Some(b) = self.block_with_member(curve) {
+        if let Some(b) = self.group_with_member(curve) {
             return (!b.is_open()).then_some(b);
         }
         let p = self.resolve_point(id)?;
         let pid = self.points.get(p)?.id.as_str();
-        self.blocks.iter().filter(|b| !b.is_open()).find(|b| b.points.iter().any(|(q, _)| q == pid))
+        self.groups.iter().filter(|b| !b.is_open()).find(|b| b.points.iter().any(|(q, _)| q == pid))
     }
 
-    /// While a block is open: per point, whether it may move (one of the block's points or a point
+    /// While a group is open: per point, whether it may move (one of the group's points or a point
     /// made since it opened, that no curve outside uses), and per curve, whether it is one of the
-    /// block's curves or of those drawn since it opened. `None` while no block is open.
+    /// group's curves or of those drawn since it opened. `None` while no group is open.
     pub fn open_contents(&self) -> Option<(Vec<bool>, Vec<bool>)> {
-        let (axis, open) = self.blocks.iter().find_map(|b| b.open.as_ref().map(|o| (b.axis.as_str(), o)))?;
+        let (axis, open) = self.groups.iter().find_map(|b| b.open.as_ref().map(|o| (b.axis.as_str(), o)))?;
         let outside: HashSet<&str> = open.outside.iter().map(String::as_str).chain(std::iter::once(axis)).collect();
         let inside: Vec<bool> = self.curves.iter().map(|c| !outside.contains(c.id.as_str())).collect();
         let others: HashSet<&str> = open.points.iter().map(String::as_str).collect();
@@ -405,29 +405,29 @@ impl Sketch {
         Some((free, inside))
     }
 
-    /// Per constraint: held by a block (kept, not solved). `None` when no constraint is held.
+    /// Per constraint: held by a group (kept, not solved). `None` when no constraint is held.
     pub(crate) fn held_mask(&self) -> Option<Vec<bool>> {
-        if self.blocks.iter().all(|b| b.held.is_empty()) {
+        if self.groups.iter().all(|b| b.held.is_empty()) {
             return None;
         }
-        let held: HashSet<&str> = self.blocks.iter().flat_map(|b| b.held.iter().map(String::as_str)).collect();
+        let held: HashSet<&str> = self.groups.iter().flat_map(|b| b.held.iter().map(String::as_str)).collect();
         Some(self.constraints.iter().map(|c| held.contains(c.id.as_str())).collect())
     }
 
-    /// Is the constraint with this id held by a block?
+    /// Is the constraint with this id held by a group?
     pub fn is_held(&self, id: &str) -> bool {
-        self.blocks.iter().any(|b| b.held.iter().any(|h| h == id))
+        self.groups.iter().any(|b| b.held.iter().any(|h| h == id))
     }
 
-    /// Every block's rows, by index, leaving out what no longer resolves.
+    /// Every group's rows, by index, leaving out what no longer resolves.
     pub(crate) fn frame_rows(&self) -> Vec<FrameRows> {
-        if self.blocks.is_empty() {
+        if self.groups.is_empty() {
             return Vec::new();
         }
         let points: HashMap<&str, usize> = self.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
         let curves: HashMap<&str, usize> = self.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
-        let mut out = Vec::with_capacity(self.blocks.len());
-        for b in self.blocks.iter().filter(|b| !b.is_open()) {
+        let mut out = Vec::with_capacity(self.groups.len());
+        for b in self.groups.iter().filter(|b| !b.is_open()) {
             let Some(CurveKind::Line { a, b: x }) = curves.get(b.axis.as_str()).and_then(|i| self.curves.get(*i)).map(|c| &c.kind) else {
                 continue;
             };
@@ -459,31 +459,31 @@ impl Sketch {
         out
     }
 
-    /// Make a block of the curves `ids` where they are now (nothing moves): a new construction
+    /// Make a group of the curves `ids` where they are now (nothing moves): a new construction
     /// line, the axis, starts at `origin` (a point index; default the centre of the curves'
     /// bounding box) and runs along sketch +X for half the box diagonal, rounded to a tidy length.
     /// The constraints wholly inside the curves are held. Refuses an empty or degenerate set, an
-    /// unknown curve, and curves that cannot be members: in another block, projected, text,
+    /// unknown curve, and curves that cannot be members: in another group, projected, text,
     /// offset outputs and pattern geometry.
-    pub fn make_block(&mut self, ids: &[String], scale: BlockScale, origin: Option<usize>, name: Option<String>) -> Result<BlockMade> {
-        self.make_posed_block(ids, scale, origin.map_or(Anchor::Middle, Anchor::Point), 0.0, name)
+    pub fn make_group(&mut self, ids: &[String], scale: GroupScale, origin: Option<usize>, name: Option<String>) -> Result<GroupMade> {
+        self.make_posed_group(ids, scale, origin.map_or(Anchor::Middle, Anchor::Point), 0.0, name)
     }
 
-    /// [`Sketch::make_block`] with the block origin at the sketch position `at` and its axis
-    /// turned `angle` (radians, counter-clockwise) from sketch +X, as Insert as block places a
-    /// drawing's block: at the drawing's placement anchor, along its insert angle. The axis is
+    /// [`Sketch::make_group`] with the group origin at the sketch position `at` and its axis
+    /// turned `angle` (radians, counter-clockwise) from sketch +X, as Insert as group places a
+    /// drawing's group: at the drawing's placement anchor, along its insert angle. The axis is
     /// half the curves' bounding-box diagonal long (rounded to a tidy length), however far `at`
     /// lies from them.
-    pub fn make_block_at(&mut self, ids: &[String], scale: BlockScale, at: Vec2, angle: f64, name: Option<String>) -> Result<BlockMade> {
+    pub fn make_group_at(&mut self, ids: &[String], scale: GroupScale, at: Vec2, angle: f64, name: Option<String>) -> Result<GroupMade> {
         if !(angle.is_finite() && in_range(at)) {
-            return Err(SketchError::Invalid("the block's axis would lie out of range".into()));
+            return Err(SketchError::Invalid("the group's axis would lie out of range".into()));
         }
-        self.make_posed_block(ids, scale, Anchor::At(at), angle, name)
+        self.make_posed_group(ids, scale, Anchor::At(at), angle, name)
     }
 
-    /// [`Sketch::make_block`] with its origin at `anchor` and its axis `angle` radians from +X.
-    fn make_posed_block(&mut self, ids: &[String], scale: BlockScale, anchor: Anchor, angle: f64, name: Option<String>) -> Result<BlockMade> {
-        self.all_or_nothing(|sk| sk.make_posed_block_now(ids, scale, anchor, angle, name))
+    /// [`Sketch::make_group`] with its origin at `anchor` and its axis `angle` radians from +X.
+    fn make_posed_group(&mut self, ids: &[String], scale: GroupScale, anchor: Anchor, angle: f64, name: Option<String>) -> Result<GroupMade> {
+        self.all_or_nothing(|sk| sk.make_posed_group_now(ids, scale, anchor, angle, name))
     }
 
     /// Run `f`, leaving the sketch as it was when `f` fails part way.
@@ -496,15 +496,15 @@ impl Sketch {
         out
     }
 
-    fn make_posed_block_now(&mut self, ids: &[String], scale: BlockScale, anchor: Anchor, angle: f64, name: Option<String>) -> Result<BlockMade> {
-        let members = self.block_members(ids, None)?;
+    fn make_posed_group_now(&mut self, ids: &[String], scale: GroupScale, anchor: Anchor, angle: f64, name: Option<String>) -> Result<GroupMade> {
+        let members = self.group_members(ids, None)?;
         let points = self.member_points(&members);
-        let (lo, hi) = self.members_box(&members).ok_or_else(|| SketchError::Invalid("the curves have no size to make a block of".into()))?;
+        let (lo, hi) = self.members_box(&members).ok_or_else(|| SketchError::Invalid("the curves have no size to make a group of".into()))?;
         let diagonal = lo.dist(hi);
         if !(diagonal.is_finite() && diagonal > 1e-6) {
-            return Err(SketchError::Invalid("the curves have no size to make a block of".into()));
+            return Err(SketchError::Invalid("the curves have no size to make a group of".into()));
         }
-        let name = block_name(name)?;
+        let name = group_name(name)?;
         let (origin, at) = match anchor {
             Anchor::Point(p) => (Some(p), self.point(p).ok_or_else(|| SketchError::Unknown(format!("point {p}")))?),
             Anchor::Middle => (None, lo.lerp(hi, 0.5)),
@@ -521,7 +521,7 @@ impl Sketch {
         };
         let end = at + Vec2::from_angle(angle) * length;
         if !(length.is_finite() && length > 0.0) || !in_range(at) || !in_range(end) {
-            return Err(SketchError::Invalid("the block's axis would lie out of range".into()));
+            return Err(SketchError::Invalid("the group's axis would lie out of range".into()));
         }
         let o = self.add_point(at, None)?;
         let x = self.add_point(end, None)?;
@@ -534,8 +534,8 @@ impl Sketch {
         if let Some(p) = origin.filter(|p| !points.contains(p)) {
             self.add_constraint(ConstraintKind::Coincident { p: o, q: p }, None)?;
         }
-        let id = self.fresh("blk")?;
-        let mut block = SketchBlock {
+        let id = self.fresh("grp")?;
+        let mut group = SketchGroup {
             id: id.clone(),
             name,
             curves: Vec::new(),
@@ -549,32 +549,32 @@ impl Sketch {
             show_held: false,
             open: None,
         };
-        self.capture(&mut block, &members, &[])?;
-        check_block(&block)?;
-        let held = block.held.clone();
-        self.blocks.push(block);
-        Ok(BlockMade { block: id, axis, origin: origin_id, held })
+        self.capture(&mut group, &members, &[])?;
+        check_group(&group)?;
+        let held = group.held.clone();
+        self.groups.push(group);
+        Ok(GroupMade { group: id, axis, origin: origin_id, held })
     }
 
-    /// [`Sketch::make_block`] on an existing line as the axis (its start the block origin), as
-    /// a paste of a whole block with its axis does.
-    pub fn make_block_on(&mut self, ids: &[String], axis: &str, scale: BlockScale, name: Option<String>) -> Result<BlockMade> {
-        self.all_or_nothing(|sk| sk.make_block_on_now(ids, axis, scale, name))
+    /// [`Sketch::make_group`] on an existing line as the axis (its start the group origin), as
+    /// a paste of a whole group with its axis does.
+    pub fn make_group_on(&mut self, ids: &[String], axis: &str, scale: GroupScale, name: Option<String>) -> Result<GroupMade> {
+        self.all_or_nothing(|sk| sk.make_group_on_now(ids, axis, scale, name))
     }
 
-    fn make_block_on_now(&mut self, ids: &[String], axis: &str, scale: BlockScale, name: Option<String>) -> Result<BlockMade> {
-        let members = self.block_members(ids, None)?;
+    fn make_group_on_now(&mut self, ids: &[String], axis: &str, scale: GroupScale, name: Option<String>) -> Result<GroupMade> {
+        let members = self.group_members(ids, None)?;
         let a = self.curve_index(axis).ok_or_else(|| SketchError::Unknown(axis.into()))?;
-        if members.contains(&a) || self.block_of(axis).is_some() {
-            return Err(SketchError::Invalid(format!("`{axis}` cannot be a block's axis and a member")));
+        if members.contains(&a) || self.group_of(axis).is_some() {
+            return Err(SketchError::Invalid(format!("`{axis}` cannot be a group's axis and a member")));
         }
         let Some((o, _)) = self.curves.get(a).filter(|c| matches!(c.kind, CurveKind::Line { .. })).and_then(|c| c.kind.ends()) else {
-            return Err(SketchError::WrongKind(axis.into(), "a block's axis must be a line".into()));
+            return Err(SketchError::WrongKind(axis.into(), "a group's axis must be a line".into()));
         };
         let origin = self.points.get(o).map(|p| p.id.clone()).unwrap_or_default();
-        let name = block_name(name)?;
-        let id = self.fresh("blk")?;
-        let mut block = SketchBlock {
+        let name = group_name(name)?;
+        let id = self.fresh("grp")?;
+        let mut group = SketchGroup {
             id: id.clone(),
             name,
             curves: Vec::new(),
@@ -588,32 +588,32 @@ impl Sketch {
             show_held: false,
             open: None,
         };
-        self.capture(&mut block, &members, &[])?;
-        check_block(&block)?;
-        let held = block.held.clone();
-        self.blocks.push(block);
-        Ok(BlockMade { block: id, axis: axis.into(), origin, held })
+        self.capture(&mut group, &members, &[])?;
+        check_group(&group)?;
+        let held = group.held.clone();
+        self.groups.push(group);
+        Ok(GroupMade { group: id, axis: axis.into(), origin, held })
     }
 
-    /// Is every point and curve the constraint `k` names a member of one closed block?
-    pub fn inside_a_block(&self, k: &ConstraintKind) -> bool {
-        !self.blocks.is_empty() && self.block_members_now(false).hold(k)
+    /// Is every point and curve the constraint `k` names a member of one closed group?
+    pub fn inside_a_group(&self, k: &ConstraintKind) -> bool {
+        !self.groups.is_empty() && self.group_members_now(false).hold(k)
     }
 
-    /// Among the constraints `among`, the first that lies wholly inside a closed block (its
-    /// members, and its axis with at least one member) that does not hold it, with the block's
-    /// label: what would lock or fight the block's shape. A driven
-    /// dimension, a constraint that ties the block to something outside (Fix) and a free
-    /// block's length dimension (it sets the block's size) are passed over.
+    /// Among the constraints `among`, the first that lies wholly inside a closed group (its
+    /// members, and its axis with at least one member) that does not hold it, with the group's
+    /// label: what would lock or fight the group's shape. A driven
+    /// dimension, a constraint that ties the group to something outside (Fix) and a free
+    /// group's length dimension (it sets the group's size) are passed over.
     pub fn loose_inside_closed<'a>(&self, among: impl IntoIterator<Item = &'a Constraint>) -> Option<(String, String)> {
         let among: Vec<&Constraint> = among.into_iter().filter(|c| !c.driven && !ties_outside(&c.kind)).collect();
         if among.is_empty() {
             return None;
         }
-        let closed: Vec<(&SketchBlock, Reach)> = self.blocks.iter().filter(|b| !b.is_open()).map(|b| (b, self.block_reach(b))).collect();
+        let closed: Vec<(&SketchGroup, Reach)> = self.groups.iter().filter(|b| !b.is_open()).map(|b| (b, self.group_reach(b))).collect();
         for c in among {
             for (b, reach) in &closed {
-                let sizes = b.scale == BlockScale::Free && c.kind.is_dimension() && !c.kind.is_angle();
+                let sizes = b.scale == GroupScale::Free && c.kind.is_dimension() && !c.kind.is_angle();
                 if reach.holds(&c.kind) && !sizes && !b.held.contains(&c.id) {
                     return Some((c.id.clone(), b.label().to_string()));
                 }
@@ -622,17 +622,17 @@ impl Sketch {
         None
     }
 
-    /// Would a new driving constraint `k` lie wholly inside a closed block that does not hold it?
-    pub fn locks_a_closed_block(&self, k: &ConstraintKind) -> bool {
+    /// Would a new driving constraint `k` lie wholly inside a closed group that does not hold it?
+    pub fn locks_a_closed_group(&self, k: &ConstraintKind) -> bool {
         let c = Constraint { id: String::new(), kind: k.clone(), param: None, driven: false, driven_param: None, text: None };
         self.loose_inside_closed([&c]).is_some()
     }
 
-    /// Each closed block's member points and curves; with `axes`, its axis line and points too.
-    pub fn block_members_now(&self, axes: bool) -> BlockMembers {
+    /// Each closed group's member points and curves; with `axes`, its axis line and points too.
+    pub fn group_members_now(&self, axes: bool) -> GroupMembers {
         let curves: HashMap<&str, usize> = self.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
-        BlockMembers(
-            self.blocks
+        GroupMembers(
+            self.groups
                 .iter()
                 .filter(|b| !b.is_open())
                 .map(|b| {
@@ -648,15 +648,15 @@ impl Sketch {
         )
     }
 
-    /// The blocks with a member among the curves `curves` or the points `points`, or whose axis
+    /// The groups with a member among the curves `curves` or the points `points`, or whose axis
     /// is among them (ids).
-    pub fn blocks_touching(&self, curves: &[usize], points: &[usize]) -> Vec<String> {
+    pub fn groups_touching(&self, curves: &[usize], points: &[usize]) -> Vec<String> {
         let curve_ids: HashSet<&str> = curves.iter().filter_map(|c| self.curves.get(*c)).map(|c| c.id.as_str()).collect();
         let point_ids: HashSet<&str> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.as_str()).collect();
-        let axis_points = |b: &SketchBlock| {
+        let axis_points = |b: &SketchGroup| {
             self.curve_index(&b.axis).and_then(|a| self.curves.get(a)).and_then(|c| c.kind.ends()).map(|(o, x)| [o, x]).unwrap_or_default()
         };
-        self.blocks
+        self.groups
             .iter()
             .filter(|b| {
                 curve_ids.contains(b.axis.as_str())
@@ -668,9 +668,9 @@ impl Sketch {
             .collect()
     }
 
-    /// The curves of the blocks `ids` (indices): their members, and their axes with `axes`.
-    pub fn block_curves(&self, ids: &[String], axes: bool) -> Vec<usize> {
-        self.blocks
+    /// The curves of the groups `ids` (indices): their members, and their axes with `axes`.
+    pub fn group_curves(&self, ids: &[String], axes: bool) -> Vec<usize> {
+        self.groups
             .iter()
             .filter(|b| ids.contains(&b.id))
             .flat_map(|b| b.curves.iter().chain(axes.then_some(&b.axis)))
@@ -678,54 +678,54 @@ impl Sketch {
             .collect()
     }
 
-    /// Hold, in each of the blocks `ids`, the constraints wholly inside it whose ids are not
-    /// among `before`: the relations a turn of the whole block puts in place of held ones.
+    /// Hold, in each of the groups `ids`, the constraints wholly inside it whose ids are not
+    /// among `before`: the relations a turn of the whole group puts in place of held ones.
     pub fn hold_added(&mut self, ids: &[String], before: &[String]) {
         let before: HashSet<&str> = before.iter().map(String::as_str).collect();
-        for i in 0..self.blocks.len() {
-            let Some(b) = self.blocks.get(i).filter(|b| ids.contains(&b.id)) else { continue };
-            let added: Vec<String> = self.inside(&self.block_reach(b)).into_iter().filter(|c| !before.contains(c.as_str())).collect();
-            if let Some(b) = self.blocks.get_mut(i) {
+        for i in 0..self.groups.len() {
+            let Some(b) = self.groups.get(i).filter(|b| ids.contains(&b.id)) else { continue };
+            let added: Vec<String> = self.inside(&self.group_reach(b)).into_iter().filter(|c| !before.contains(c.as_str())).collect();
+            if let Some(b) = self.groups.get_mut(i) {
                 b.held.extend(added);
             }
         }
     }
 
-    /// Scale the length of each of the blocks `ids` by `factor`: after a scale of a whole block
+    /// Scale the length of each of the groups `ids` by `factor`: after a scale of a whole group
     /// that scaled the dimensions inside it too.
-    pub fn scale_block_lengths(&mut self, ids: &[String], factor: f64) -> Result<()> {
+    pub fn scale_group_lengths(&mut self, ids: &[String], factor: f64) -> Result<()> {
         if factor == 1.0 {
             return Ok(());
         }
-        // Every new length is checked before any block changes.
-        for b in self.blocks.iter().filter(|b| ids.contains(&b.id)) {
+        // Every new length is checked before any group changes.
+        for b in self.groups.iter().filter(|b| ids.contains(&b.id)) {
             check_length(&b.id, b.length * factor)?;
         }
-        for b in self.blocks.iter_mut().filter(|b| ids.contains(&b.id)) {
+        for b in self.groups.iter_mut().filter(|b| ids.contains(&b.id)) {
             b.length *= factor;
         }
         Ok(())
     }
 
-    /// The length of block `b`'s axis now.
-    fn axis_length(&self, b: &SketchBlock) -> Option<f64> {
+    /// The length of group `b`'s axis now.
+    fn axis_length(&self, b: &SketchGroup) -> Option<f64> {
         let (o, x) = self.curve_index(&b.axis).and_then(|a| self.curves.get(a)).and_then(|c| c.kind.ends())?;
         Some(self.point(o)?.dist(self.point(x)?))
     }
 
-    /// How much a free block has grown since its shape was captured (1 for a fixed one).
-    fn growth(&self, b: &SketchBlock) -> f64 {
+    /// How much a free group has grown since its shape was captured (1 for a fixed one).
+    fn growth(&self, b: &SketchGroup) -> f64 {
         match (b.scale, self.axis_length(b)) {
-            (BlockScale::Free, Some(l)) if l.is_finite() && l > 0.0 && b.length > 0.0 => l / b.length,
+            (GroupScale::Free, Some(l)) if l.is_finite() && l > 0.0 && b.length > 0.0 => l / b.length,
             _ => 1.0,
         }
     }
 
-    /// The held constraint `id` as it would drive once released: a free block's dimensions that
-    /// are plain numbers (no parameter) scaled by how much the block has grown. `None` when no
-    /// block holds it.
+    /// The held constraint `id` as it would drive once released: a free group's dimensions that
+    /// are plain numbers (no parameter) scaled by how much the group has grown. `None` when no
+    /// group holds it.
     pub fn held_kind_now(&self, id: &str) -> Option<ConstraintKind> {
-        let b = self.blocks.iter().find(|b| b.held.iter().any(|h| h == id))?;
+        let b = self.groups.iter().find(|b| b.held.iter().any(|h| h == id))?;
         let c = self.constraints.iter().find(|c| c.id == id)?;
         let mut kind = c.kind.clone();
         let s = self.growth(b);
@@ -740,10 +740,10 @@ impl Sketch {
         Some(kind)
     }
 
-    /// Scale block `index`'s held plain dimensions to its size now (see [`Sketch::held_kind_now`])
+    /// Scale group `index`'s held plain dimensions to its size now (see [`Sketch::held_kind_now`])
     /// and make that size its own.
     fn rescale_held(&mut self, index: usize) {
-        let Some(b) = self.blocks.get(index) else { return };
+        let Some(b) = self.groups.get(index) else { return };
         let kinds: Vec<(String, ConstraintKind)> = b.held.iter().filter_map(|h| Some((h.clone(), self.held_kind_now(h)?))).collect();
         let length = self.axis_length(b);
         for (id, kind) in kinds {
@@ -751,13 +751,13 @@ impl Sketch {
                 c.kind = kind;
             }
         }
-        if let (Some(l), Some(b)) = (length.filter(|l| l.is_finite() && *l > 0.0), self.blocks.get_mut(index)) {
+        if let (Some(l), Some(b)) = (length.filter(|l| l.is_finite() && *l > 0.0), self.groups.get_mut(index)) {
             b.length = l;
         }
     }
 
     /// Let the constraints `ids` drive again where they hold at the geometry's place now, and
-    /// remove the others (a turned block's horizontals, a resized block's dimensions driven by
+    /// remove the others (a turned group's horizontals, a resized group's dimensions driven by
     /// parameters).
     fn release(&mut self, ids: &[String]) -> Released {
         let mut out = Released::default();
@@ -773,38 +773,38 @@ impl Sketch {
         out
     }
 
-    /// Hold exactly the constraints `held` of block `id` that are wholly inside it, as a pasted
-    /// copy of a whole block held them.
-    pub fn set_block_held(&mut self, id: &str, held: &[String]) {
-        let Some(i) = self.blocks.iter().position(|b| b.id == id) else { return };
-        let inside: HashSet<String> = self.blocks.get(i).map(|b| self.inside(&self.block_reach(b)).into_iter().collect()).unwrap_or_default();
-        if let Some(b) = self.blocks.get_mut(i) {
+    /// Hold exactly the constraints `held` of group `id` that are wholly inside it, as a pasted
+    /// copy of a whole group held them.
+    pub fn set_group_held(&mut self, id: &str, held: &[String]) {
+        let Some(i) = self.groups.iter().position(|b| b.id == id) else { return };
+        let inside: HashSet<String> = self.groups.get(i).map(|b| self.inside(&self.group_reach(b)).into_iter().collect()).unwrap_or_default();
+        if let Some(b) = self.groups.get_mut(i) {
             b.held = held.iter().filter(|h| inside.contains(*h)).cloned().collect();
         }
     }
 
-    /// Capture `members` and the points `loose` (members on their own) into `block` from where
-    /// they and the block's axis are now: each point's place in the frame, each radius's share of
+    /// Capture `members` and the points `loose` (members on their own) into `group` from where
+    /// they and the group's axis are now: each point's place in the frame, each radius's share of
     /// the axis length, and the constraints held.
-    fn capture(&self, block: &mut SketchBlock, members: &[usize], loose: &[usize]) -> Result<()> {
-        let axis = self.curve_index(&block.axis).ok_or_else(|| SketchError::Unknown(block.axis.clone()))?;
+    fn capture(&self, group: &mut SketchGroup, members: &[usize], loose: &[usize]) -> Result<()> {
+        let axis = self.curve_index(&group.axis).ok_or_else(|| SketchError::Unknown(group.axis.clone()))?;
         let Some(CurveKind::Line { a, b }) = self.curves.get(axis).map(|c| &c.kind) else {
-            return Err(SketchError::WrongKind(block.axis.clone(), "a block's axis must be a line".into()));
+            return Err(SketchError::WrongKind(group.axis.clone(), "a group's axis must be a line".into()));
         };
         let (o, x) = (self.point(*a).unwrap_or_default(), self.point(*b).unwrap_or_default());
         let d = x - o;
         let l2 = d.len2();
         if !(l2.is_finite() && l2 > 1e-18) {
-            return Err(SketchError::Invalid("the block's axis has no length".into()));
+            return Err(SketchError::Invalid("the group's axis has no length".into()));
         }
-        block.length = l2.sqrt();
+        group.length = l2.sqrt();
         let mut points = self.member_points(members);
         let on_members: HashSet<usize> = points.iter().copied().collect();
         let loose: Vec<usize> = loose.iter().copied().filter(|p| !on_members.contains(p) && *p != *a && *p != *b).collect();
         points.extend(&loose);
-        block.loose = loose.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
-        block.curves = members.iter().filter_map(|c| self.curves.get(*c).map(|c| c.id.clone())).collect();
-        block.points = points
+        group.loose = loose.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
+        group.curves = members.iter().filter_map(|c| self.curves.get(*c).map(|c| c.id.clone())).collect();
+        group.points = points
             .iter()
             .filter(|p| **p != *a && **p != *b)
             .filter_map(|p| {
@@ -814,7 +814,7 @@ impl Sketch {
             })
             .collect();
         let l = l2.sqrt();
-        block.radii = members
+        group.radii = members
             .iter()
             .filter_map(|c| {
                 let curve = self.curves.get(*c)?;
@@ -825,11 +825,11 @@ impl Sketch {
             })
             .collect();
         let inside = self.inside(&self.reach(members, &loose, Some(axis)));
-        // A constraint that was inside the block and drove while it existed keeps driving.
-        let driving: HashSet<&str> = match self.blocks.iter().find(|b| b.id == block.id) {
-            Some(SketchBlock { open: Some(open), .. }) => open.driving.iter().map(String::as_str).collect(),
+        // A constraint that was inside the group and drove while it existed keeps driving.
+        let driving: HashSet<&str> = match self.groups.iter().find(|b| b.id == group.id) {
+            Some(SketchGroup { open: Some(open), .. }) => open.driving.iter().map(String::as_str).collect(),
             Some(old) => self
-                .inside(&self.block_reach(old))
+                .inside(&self.group_reach(old))
                 .into_iter()
                 .filter(|c| !old.held.contains(c))
                 .filter_map(|c| self.constraints.iter().find(|k| k.id == c))
@@ -837,7 +837,7 @@ impl Sketch {
                 .collect(),
             None => HashSet::new(),
         };
-        block.held = inside.into_iter().filter(|c| !driving.contains(c.as_str())).collect();
+        group.held = inside.into_iter().filter(|c| !driving.contains(c.as_str())).collect();
         Ok(())
     }
 
@@ -855,16 +855,16 @@ impl Sketch {
         Reach { curves: members.iter().copied().collect(), points, axis, axis_points }
     }
 
-    /// What block `b`'s constraints reach as the sketch is now.
-    fn block_reach(&self, b: &SketchBlock) -> Reach {
+    /// What group `b`'s constraints reach as the sketch is now.
+    fn group_reach(&self, b: &SketchGroup) -> Reach {
         let ids: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
         let members: Vec<usize> = self.curves.iter().enumerate().filter(|(_, c)| ids.contains(c.id.as_str())).map(|(i, _)| i).collect();
         let axis = self.curves.iter().position(|c| c.id == b.axis);
         self.reach(&members, &self.loose_points(b), axis)
     }
 
-    /// Block `b`'s points that are members on their own (indices).
-    fn loose_points(&self, b: &SketchBlock) -> Vec<usize> {
+    /// Group `b`'s points that are members on their own (indices).
+    fn loose_points(&self, b: &SketchGroup) -> Vec<usize> {
         if b.loose.is_empty() {
             return Vec::new();
         }
@@ -872,100 +872,100 @@ impl Sketch {
         self.points.iter().enumerate().filter(|(_, p)| ids.contains(p.id.as_str())).map(|(i, _)| i).collect()
     }
 
-    /// Change a block: its scale, its name, and its members (`add`, `remove` by curve id), and
-    /// capture its shape again from where its curves are now. Returns what [`Sketch::make_block`]
+    /// Change a group: its scale, its name, and its members (`add`, `remove` by curve id), and
+    /// capture its shape again from where its curves are now. Returns what [`Sketch::make_group`]
     /// returns, and what became of the held constraints no longer inside it (as
-    /// [`Sketch::explode_block`] releases them).
-    pub fn edit_block(
+    /// [`Sketch::ungroup`] releases them).
+    pub fn edit_group(
         &mut self,
         id: &str,
-        scale: Option<BlockScale>,
+        scale: Option<GroupScale>,
         name: Option<Option<String>>,
         add: &[String],
         remove: &[String],
-    ) -> Result<(BlockMade, Released)> {
-        let index = self.blocks.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
-        let block = self.blocks.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
-        if block.is_open() {
-            return Err(SketchError::Invalid(format!("block {} is open for editing its contents: close it first", block.label())));
+    ) -> Result<(GroupMade, Released)> {
+        let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
+        let group = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
+        if group.is_open() {
+            return Err(SketchError::Invalid(format!("group {} is open for editing its contents: close it first", group.label())));
         }
         for r in remove {
-            if !block.curves.contains(r) {
-                return Err(SketchError::Invalid(format!("`{r}` is not a member of block {}", block.label())));
+            if !group.curves.contains(r) {
+                return Err(SketchError::Invalid(format!("`{r}` is not a member of group {}", group.label())));
             }
         }
-        let mut ids: Vec<String> = block.curves.iter().filter(|c| !remove.contains(c)).cloned().collect();
+        let mut ids: Vec<String> = group.curves.iter().filter(|c| !remove.contains(c)).cloned().collect();
         ids.extend(add.iter().cloned());
         // The held constraints count again while the members are worked out: they were held
-        // only because the block existed.
-        let members = self.block_members(&ids, Some(id))?;
-        let name = name.map(block_name).transpose()?;
+        // only because the group existed.
+        let members = self.group_members(&ids, Some(id))?;
+        let name = name.map(group_name).transpose()?;
         self.rescale_held(index);
-        let mut block = self.blocks.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
-        let old_held = block.held.clone();
+        let mut group = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
+        let old_held = group.held.clone();
         if let Some(s) = scale {
-            block.scale = s;
+            group.scale = s;
         }
         if let Some(n) = name {
-            block.name = n;
+            group.name = n;
         }
-        let loose = self.loose_points(&block);
-        self.capture(&mut block, &members, &loose)?;
-        check_block(&block)?;
-        let gone: Vec<String> = old_held.into_iter().filter(|h| !block.held.contains(h)).collect();
-        if let Some(slot) = self.blocks.get_mut(index) {
-            *slot = block.clone();
+        let loose = self.loose_points(&group);
+        self.capture(&mut group, &members, &loose)?;
+        check_group(&group)?;
+        let gone: Vec<String> = old_held.into_iter().filter(|h| !group.held.contains(h)).collect();
+        if let Some(slot) = self.groups.get_mut(index) {
+            *slot = group.clone();
         }
         let released = self.release(&gone);
-        let origin = self.block_origin(&block);
-        Ok((BlockMade { block: block.id, axis: block.axis, origin, held: block.held }, released))
+        let origin = self.group_origin(&group);
+        Ok((GroupMade { group: group.id, axis: group.axis, origin, held: group.held }, released))
     }
 
-    /// Show or hide, while block `id` is closed, the constraints and dimensions it holds. Nothing
-    /// else changes, and an open block takes it too.
-    pub fn set_block_show_held(&mut self, id: &str, show: bool) -> Result<BlockMade> {
-        let b = self.blocks.iter_mut().find(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
+    /// Show or hide, while group `id` is closed, the constraints and dimensions it holds. Nothing
+    /// else changes, and an open group takes it too.
+    pub fn set_group_show_held(&mut self, id: &str, show: bool) -> Result<GroupMade> {
+        let b = self.groups.iter_mut().find(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
         b.show_held = show;
         let b = b.clone();
-        Ok(BlockMade { origin: self.block_origin(&b), block: b.id, axis: b.axis, held: b.held })
+        Ok(GroupMade { origin: self.group_origin(&b), group: b.id, axis: b.axis, held: b.held })
     }
 
-    /// Turn a block back into plain geometry, its axis staying as a plain construction line. Its
-    /// held constraints that hold where the geometry is now drive again (a free block's plain
+    /// Turn a group back into plain geometry, its axis staying as a plain construction line. Its
+    /// held constraints that hold where the geometry is now drive again (a free group's plain
     /// dimensions first scaled to its size now); the others are removed. Returns the former
     /// members and what became of the held constraints.
-    pub fn explode_block(&mut self, id: &str) -> Result<(Vec<String>, Released)> {
-        let index = self.blocks.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
+    pub fn ungroup(&mut self, id: &str) -> Result<(Vec<String>, Released)> {
+        let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
         self.rescale_held(index);
-        let block = self.blocks.remove(index);
-        let released = self.release(&block.held);
-        Ok((block.curves, released))
+        let group = self.groups.remove(index);
+        let released = self.release(&group.held);
+        Ok((group.curves, released))
     }
 
-    /// Open block `id` for editing its contents in place: its frame rows leave the solve, its
-    /// held constraints drive again where they hold where the geometry is now (a free block's
+    /// Open group `id` for editing its contents in place: its frame rows leave the solve, its
+    /// held constraints drive again where they hold where the geometry is now (a free group's
     /// plain dimensions first scaled to its size now), and everything outside its curves, its
     /// axis included, is held where it is until it closes. A held constraint that sets a member
     /// line's direction in the sketch (Horizontal, Vertical, a line angle with a plain value) and
-    /// no longer holds because the block turned becomes the same direction relative to the
-    /// block's axis: Parallel or Perpendicular to it, or an angle to it, as the line lies now.
-    /// The other held constraints that no longer hold are removed, as Explode Block removes them.
-    /// Another open block is closed first (its id is returned). Opening the open block again
+    /// no longer holds because the group turned becomes the same direction relative to the
+    /// group's axis: Parallel or Perpendicular to it, or an angle to it, as the line lies now.
+    /// The other held constraints that no longer hold are removed, as Ungroup removes them.
+    /// Another open group is closed first (its id is returned). Opening the open group again
     /// changes nothing.
-    pub fn open_block(&mut self, id: &str) -> Result<(Released, Option<String>)> {
-        let b = self.blocks.iter().find(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
+    pub fn open_group(&mut self, id: &str) -> Result<(Released, Option<String>)> {
+        let b = self.groups.iter().find(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
         if b.is_open() {
             return Ok((Released::default(), None));
         }
-        let other = self.open_block_now().map(|b| b.id.clone());
+        let other = self.open_group_now().map(|b| b.id.clone());
         if let Some(other) = &other {
-            self.close_block(other)?;
+            self.close_group(other)?;
         }
-        let index = self.blocks.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
+        let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
         self.rescale_held(index);
-        let b = self.blocks.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
+        let b = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
         let held: HashSet<&str> = b.held.iter().map(String::as_str).collect();
-        let driving: Vec<String> = self.inside(&self.block_reach(&b)).into_iter().filter(|c| !held.contains(c.as_str())).collect();
+        let driving: Vec<String> = self.inside(&self.group_reach(&b)).into_iter().filter(|c| !held.contains(c.as_str())).collect();
         let member_ids: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
         let outside: Vec<String> = self.curves.iter().filter(|c| !member_ids.contains(c.id.as_str())).map(|c| c.id.clone()).collect();
         let own: HashSet<&str> = b.points.iter().map(|(p, _)| p.as_str()).collect();
@@ -973,16 +973,16 @@ impl Sketch {
         let own: Vec<String> = b.points.iter().map(|(p, _)| p.clone()).collect();
         let axis = self.curve_index(&b.axis);
         let released = self.release_onto(&b.held, axis);
-        if let Some(slot) = self.blocks.get_mut(index) {
+        if let Some(slot) = self.groups.get_mut(index) {
             slot.held.clear();
-            slot.open = Some(BlockOpen { driving, outside, points, own });
-            check_block(slot)?;
+            slot.open = Some(GroupOpen { driving, outside, points, own });
+            check_group(slot)?;
         }
         Ok((released, other))
     }
 
     /// [`Sketch::release`], putting a direction in the sketch that no longer holds onto the axis
-    /// line `axis` (see [`Sketch::open_block`]).
+    /// line `axis` (see [`Sketch::open_group`]).
     fn release_onto(&mut self, ids: &[String], axis: Option<usize>) -> Released {
         let mut out = Released::default();
         for id in ids {
@@ -1030,29 +1030,29 @@ impl Sketch {
         candidates.into_iter().find(|k| crate::kind_residual(self, k) <= crate::solver::CONSISTENT)
     }
 
-    /// Close the open block `id`: capture its shape again into the same block from where its
+    /// Close the open group `id`: capture its shape again into the same group from where its
     /// curves are now, relative to its axis, which did not move. The curves and the points on no
     /// curve made while it was open join it (curves that cannot be members are left out, see
-    /// [`BlockClosed::left_out`]); the constraints wholly inside it are held again, except those
-    /// that drove when it was opened. A block left with no curve goes with its axis.
-    pub fn close_block(&mut self, id: &str) -> Result<BlockClosed> {
-        self.close_block_taking(id, true)
+    /// [`GroupClosed::left_out`]); the constraints wholly inside it are held again, except those
+    /// that drove when it was opened. A group left with no curve goes with its axis.
+    pub fn close_group(&mut self, id: &str) -> Result<GroupClosed> {
+        self.close_group_taking(id, true)
     }
 
-    /// [`Sketch::close_block`]; without `adopt`, with its members as they are listed, taking
+    /// [`Sketch::close_group`]; without `adopt`, with its members as they are listed, taking
     /// nothing made while it was open.
-    fn close_block_taking(&mut self, id: &str, adopt: bool) -> Result<BlockClosed> {
-        let index = self.blocks.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
-        let b = self.blocks.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
+    fn close_group_taking(&mut self, id: &str, adopt: bool) -> Result<GroupClosed> {
+        let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
+        let b = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
         let Some(open) = &b.open else {
-            return Err(SketchError::Invalid(format!("block {} is not open", b.label())));
+            return Err(SketchError::Invalid(format!("group {} is not open", b.label())));
         };
         let outside: HashSet<&str> = open.outside.iter().map(String::as_str).chain(std::iter::once(b.axis.as_str())).collect();
         let was: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
         let check = MemberCheck::new(self, Some(id));
         let (mut kept, mut added, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
         // The members still there, then the curves drawn since it opened (their splines bring
-        // their guide lines), in sketch order; another block's curves stay that block's.
+        // their guide lines), in sketch order; another group's curves stay that group's.
         let drawn = self
             .curves
             .iter()
@@ -1072,14 +1072,14 @@ impl Sketch {
         }
         let others: HashSet<String> = check.owner.iter().filter(|(_, o)| o.id != id).map(|(c, _)| c.to_string()).collect();
         if kept.is_empty() {
-            self.blocks.remove(index);
-            self.remove_block_axes(vec![b.axis.clone()]);
-            return Ok(BlockClosed { made: None, added, left_out });
+            self.groups.remove(index);
+            self.remove_group_axes(vec![b.axis.clone()]);
+            return Ok(GroupClosed { made: None, added, left_out });
         }
         let mut members = self.with_guides(kept);
-        // Another block's guide line stays that block's.
+        // Another group's guide line stays that group's.
         members.retain(|c| self.curves.get(*c).is_some_and(|c| !others.contains(c.id.as_str())));
-        if members.len() > MAX_BLOCK_CURVES {
+        if members.len() > MAX_GROUP_CURVES {
             return Err(SketchError::TooLarge);
         }
         // The points on no curve: those that were members on their own, and those made since.
@@ -1100,45 +1100,45 @@ impl Sketch {
                     .map(|(i, _)| i),
             );
         }
-        let mut block = b.clone();
-        self.capture(&mut block, &members, &loose)?;
-        block.open = None;
-        check_block(&block)?;
-        let made = BlockMade { block: block.id.clone(), axis: block.axis.clone(), origin: self.block_origin(&block), held: block.held.clone() };
-        if let Some(slot) = self.blocks.get_mut(index) {
-            *slot = block;
+        let mut group = b.clone();
+        self.capture(&mut group, &members, &loose)?;
+        group.open = None;
+        check_group(&group)?;
+        let made = GroupMade { group: group.id.clone(), axis: group.axis.clone(), origin: self.group_origin(&group), held: group.held.clone() };
+        if let Some(slot) = self.groups.get_mut(index) {
+            *slot = group;
         }
-        Ok(BlockClosed { made: Some(made), added, left_out })
+        Ok(GroupClosed { made: Some(made), added, left_out })
     }
 
-    /// Close every open block, taking what was made while it was open (a sketch left). A block
-    /// that cannot be captured again is exploded: its curves stay, with every constraint driving.
-    pub fn close_open_blocks(&mut self) {
+    /// Close every open group, taking what was made while it was open (a sketch left). A group
+    /// that cannot be captured again is ungrouped: its curves stay, with every constraint driving.
+    pub fn close_open_groups(&mut self) {
         self.close_every_open(true);
     }
 
-    /// Close every open block with its members as they are listed, taking nothing else in (a
+    /// Close every open group with its members as they are listed, taking nothing else in (a
     /// design opened: what its file says was drawn while it was open is not trusted).
-    pub fn close_open_blocks_as_saved(&mut self) {
+    pub fn close_open_groups_as_saved(&mut self) {
         self.close_every_open(false);
     }
 
     fn close_every_open(&mut self, adopt: bool) {
-        let open: Vec<String> = self.blocks.iter().filter(|b| b.is_open()).map(|b| b.id.clone()).collect();
+        let open: Vec<String> = self.groups.iter().filter(|b| b.is_open()).map(|b| b.id.clone()).collect();
         for id in open {
-            if self.close_block_taking(&id, adopt).is_err() {
-                self.blocks.retain(|b| b.id != id);
+            if self.close_group_taking(&id, adopt).is_err() {
+                self.groups.retain(|b| b.id != id);
             }
         }
     }
 
-    /// What an edit changed outside the block open in `before` that is still open here: the id
+    /// What an edit changed outside the group open in `before` that is still open here: the id
     /// of the first curve, point or constraint outside its contents the edit changed, moved,
-    /// removed or put in a block, or of a constraint it added that names nothing inside the
-    /// block or names its axis. `None` when no block was open, or the edit closed it.
+    /// removed or put in a group, or of a constraint it added that names nothing inside the
+    /// group or names its axis. `None` when no group was open, or the edit closed it.
     pub fn outside_change(&self, before: &Sketch) -> Option<String> {
-        let open = before.open_block_now()?;
-        if !self.open_block_now().is_some_and(|b| b.id == open.id) {
+        let open = before.open_group_now()?;
+        if !self.open_group_now().is_some_and(|b| b.id == open.id) {
             return None;
         }
         let (free, inside) = before.open_contents()?;
@@ -1146,7 +1146,7 @@ impl Sketch {
         let curves_now: HashMap<&str, usize> = self.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
         let points_now: HashMap<&str, usize> = self.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
         let owners = |sk: &'_ Sketch| -> HashMap<String, String> {
-            sk.blocks.iter().flat_map(|b| b.curves.iter().chain(std::iter::once(&b.axis)).map(|c| (c.clone(), b.id.clone()))).collect()
+            sk.groups.iter().flat_map(|b| b.curves.iter().chain(std::iter::once(&b.axis)).map(|c| (c.clone(), b.id.clone()))).collect()
         };
         let (owned, owned_now) = (owners(before), owners(self));
         for (i, c) in before.curves.iter().enumerate().filter(|(i, _)| !inside.get(*i).copied().unwrap_or(false)) {
@@ -1179,8 +1179,8 @@ impl Sketch {
         self.constraints.iter().find(|c| !had.contains(c.id.as_str()) && fixed(self, c, &free_now, &inside_now)).map(|c| c.id.clone())
     }
 
-    /// The id of block `b`'s origin, the start of its axis.
-    fn block_origin(&self, b: &SketchBlock) -> String {
+    /// The id of group `b`'s origin, the start of its axis.
+    fn group_origin(&self, b: &SketchGroup) -> String {
         self.curve_index(&b.axis)
             .and_then(|c| self.curves.get(c))
             .and_then(|c| c.kind.ends())
@@ -1189,14 +1189,14 @@ impl Sketch {
             .unwrap_or_default()
     }
 
-    /// The curves `ids` as members of one block: each known, once, and able to be a member (see
-    /// [`Sketch::make_block`]); with the guide lines of member splines. `except`: the block
+    /// The curves `ids` as members of one group: each known, once, and able to be a member (see
+    /// [`Sketch::make_group`]); with the guide lines of member splines. `except`: the group
     /// being edited, whose own members and axis may be named.
-    fn block_members(&self, ids: &[String], except: Option<&str>) -> Result<Vec<usize>> {
+    fn group_members(&self, ids: &[String], except: Option<&str>) -> Result<Vec<usize>> {
         if ids.is_empty() {
-            return Err(SketchError::Invalid("name the curves to make a block of".into()));
+            return Err(SketchError::Invalid("name the curves to make a group of".into()));
         }
-        if ids.len() > MAX_BLOCK_CURVES {
+        if ids.len() > MAX_GROUP_CURVES {
             return Err(SketchError::TooLarge);
         }
         let check = MemberCheck::new(self, except);
@@ -1208,7 +1208,7 @@ impl Sketch {
             }
         }
         let members = self.with_guides(members);
-        // A guide line comes with its spline, and only when no other block has it.
+        // A guide line comes with its spline, and only when no other group has it.
         for c in members.iter().filter_map(|c| self.curves.get(*c)).filter(|c| !seen.contains(c.id.as_str())) {
             check.member(self, &c.id)?;
         }
@@ -1260,11 +1260,11 @@ impl Sketch {
         (lo.x.is_finite() && hi.x.is_finite() && lo.y.is_finite() && hi.y.is_finite()).then_some((lo, hi))
     }
 
-    /// Drop from blocks what the sketch no longer has: members, points, radii and held
-    /// constraints. A block whose axis is gone is exploded. Returns the axes of the blocks that
+    /// Drop from groups what the sketch no longer has: members, points, radii and held
+    /// constraints. A group whose axis is gone is ungrouped. Returns the axes of the groups that
     /// lost every member, which are dropped too; the caller removes those lines.
-    pub fn prune_blocks(&mut self) -> Vec<String> {
-        if self.blocks.is_empty() {
+    pub fn prune_groups(&mut self) -> Vec<String> {
+        if self.groups.is_empty() {
             return Vec::new();
         }
         let curves: HashMap<&str, &crate::model::Curve> = self.curves.iter().map(|c| (c.id.as_str(), c)).collect();
@@ -1272,10 +1272,10 @@ impl Sketch {
         let existing: HashSet<&str> = self.points.iter().map(|p| p.id.as_str()).collect();
         let axis_ok = |axis: &str| curves.get(axis).is_some_and(|c| matches!(c.kind, CurveKind::Line { a, b } if a != b));
         let mut empty = Vec::new();
-        let mut kept = Vec::with_capacity(self.blocks.len());
-        let mut shrunk = Vec::with_capacity(self.blocks.len());
+        let mut kept = Vec::with_capacity(self.groups.len());
+        let mut shrunk = Vec::with_capacity(self.groups.len());
         let mut loose = Vec::new();
-        for mut b in std::mem::take(&mut self.blocks) {
+        for mut b in std::mem::take(&mut self.groups) {
             if !axis_ok(&b.axis) {
                 loose.extend(b.held);
                 continue;
@@ -1304,7 +1304,7 @@ impl Sketch {
                 open.own.retain(|p| existing.contains(p.as_str()));
             }
             let shrank = (b.curves.len(), b.points.len()) != before;
-            // An open block stays while its contents are edited, even with no member left.
+            // An open group stays while its contents are edited, even with no member left.
             if b.curves.is_empty() && !b.is_open() {
                 empty.push(b.axis);
             } else {
@@ -1312,64 +1312,64 @@ impl Sketch {
                 shrunk.push(shrank);
             }
         }
-        self.blocks = kept;
-        // A closed block that lost members holds only what is still wholly inside it.
+        self.groups = kept;
+        // A closed group that lost members holds only what is still wholly inside it.
         let kinds: HashMap<&str, &ConstraintKind> = self.constraints.iter().map(|c| (c.id.as_str(), &c.kind)).collect();
         let mut leaving: Vec<(usize, Vec<String>)> = Vec::new();
-        for (i, b) in self.blocks.iter().enumerate() {
+        for (i, b) in self.groups.iter().enumerate() {
             if !shrunk.get(i).copied().unwrap_or(false) || b.is_open() || b.held.is_empty() {
                 continue;
             }
-            let reach = self.block_reach(b);
+            let reach = self.group_reach(b);
             let out: Vec<String> = b.held.iter().filter(|h| kinds.get(h.as_str()).is_some_and(|k| !reach.holds(k))).cloned().collect();
             if !out.is_empty() {
                 leaving.push((i, out));
             }
         }
         for (i, out) in leaving {
-            if let Some(b) = self.blocks.get_mut(i) {
+            if let Some(b) = self.groups.get_mut(i) {
                 b.held.retain(|h| !out.contains(h));
             }
             loose.extend(out);
         }
-        // A block whose axis went is exploded: what it held drives again where it holds.
+        // A group whose axis went is ungrouped: what it held drives again where it holds.
         self.release(&loose);
         empty
     }
 
-    /// [`Sketch::prune_blocks`], removing the axes of the blocks it dropped for having no member.
-    pub fn prune_blocks_and_axes(&mut self) {
-        let axes = self.prune_blocks();
-        self.remove_block_axes(axes);
+    /// [`Sketch::prune_groups`], removing the axes of the groups it dropped for having no member.
+    pub fn prune_groups_and_axes(&mut self) {
+        let axes = self.prune_groups();
+        self.remove_group_axes(axes);
     }
 
-    /// Remove the axis lines `axes` that [`Sketch::prune_blocks`] left without a block.
-    pub(crate) fn remove_block_axes(&mut self, axes: Vec<String>) {
+    /// Remove the axis lines `axes` that [`Sketch::prune_groups`] left without a group.
+    pub(crate) fn remove_group_axes(&mut self, axes: Vec<String>) {
         let which: Vec<usize> = axes.iter().filter_map(|a| self.curve_index(a)).collect();
         if !which.is_empty() {
             self.remove_curves(&which);
         }
     }
 
-    /// A design's blocks check out: within the size limits, unique ids, positive finite lengths
+    /// A design's groups check out: within the size limits, unique ids, positive finite lengths
     /// and finite places.
-    pub fn validate_blocks(&self) -> Result<()> {
-        if self.blocks.len() > crate::CEILING_CURVES {
+    pub fn validate_groups(&self) -> Result<()> {
+        if self.groups.len() > crate::CEILING_CURVES {
             return Err(SketchError::TooLarge);
         }
         let mut ids = HashSet::new();
-        for b in &self.blocks {
+        for b in &self.groups {
             if !ids.insert(b.id.as_str()) {
                 return Err(SketchError::Duplicate(b.id.clone()));
             }
-            check_block(b)?;
+            check_group(b)?;
         }
-        // A closed block holds only constraints wholly inside it.
+        // A closed group holds only constraints wholly inside it.
         let kinds: HashMap<&str, &ConstraintKind> = self.constraints.iter().map(|c| (c.id.as_str(), &c.kind)).collect();
-        for b in self.blocks.iter().filter(|b| !b.is_open() && !b.held.is_empty()) {
-            let reach = self.block_reach(b);
+        for b in self.groups.iter().filter(|b| !b.is_open() && !b.held.is_empty()) {
+            let reach = self.group_reach(b);
             if let Some(h) = b.held.iter().find(|h| kinds.get(h.as_str()).is_some_and(|k| !reach.holds(k))) {
-                return Err(SketchError::Invalid(format!("block {} holds `{h}`, which is not wholly inside it", b.label())));
+                return Err(SketchError::Invalid(format!("group {} holds `{h}`, which is not wholly inside it", b.label())));
             }
         }
         Ok(())
