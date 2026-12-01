@@ -127,23 +127,6 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
     assert_close(solid_volume(&b, "drafted stadium"), want, 1e-6, "drafted stadium");
 }
 
-/// The area inside the loop of the cubic Bézier `p` and the straight sides from its end through
-/// `rest` back to its start, by Green's theorem, `1/2 ∮ (x dy - y dx)`, positive counter-clockwise:
-/// a straight side from a to b gives `(a × b) / 2`, and the Bézier
-/// `(6 p0×p1 + 3 p0×p2 + p0×p3 + 3 p1×p2 + 3 p1×p3 + 6 p2×p3) / 20` (`×` the 2D cross product).
-fn cubic_profile_area(p: [[f64; 2]; 4], rest: &[[f64; 2]]) -> f64 {
-    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
-    let bezier = (6.0 * cross(p[0], p[1])
-        + 3.0 * cross(p[0], p[2])
-        + cross(p[0], p[3])
-        + 3.0 * cross(p[1], p[2])
-        + 3.0 * cross(p[1], p[3])
-        + 6.0 * cross(p[2], p[3]))
-        / 20.0;
-    let corners: Vec<[f64; 2]> = std::iter::once(p[3]).chain(rest.iter().copied()).chain([p[0]]).collect();
-    bezier + corners.windows(2).map(|w| cross(w[0], w[1]) / 2.0).sum::<f64>()
-}
-
 /// #11394: a profile with a cubic 0.89 mm long and 4.3e-7 mm off its chord, extruded 10 mm. The
 /// kernel's sweep took the cubic for an arc of the circle through three of its points (radius
 /// 216 985 mm; 252 423 mm with the profile drawn the other way round) and made its wall that
@@ -157,23 +140,25 @@ fn cubic_profile_area(p: [[f64; 2]; 4], rest: &[[f64; 2]]) -> f64 {
 /// of the circles through their points (radius 135 000 and 137 030 mm): no distance tells those
 /// from arcs.
 ///
-/// Each volume is the profile's area ([`cubic_profile_area`]) times the height: in exact
-/// rationals 5581067920105950431/80000000000000000, 89999991/2000000 and 143189991/2000000 mm³.
+/// Each expected volume is the profile's area times the height, worked out by hand in exact
+/// rationals from the control points and written here as that fraction. The area is Green's
+/// theorem, `1/2 ∮ (x dy - y dx)`: a straight side from a to b gives `(a × b) / 2`, and the Bézier
+/// `(6 p0×p1 + 3 p0×p2 + p0×p3 + 3 p1×p2 + 3 p1×p3 + 6 p2×p3) / 20` (`×` the 2D cross product).
 #[test]
 fn an_almost_straight_spline_extrudes_as_itself_and_its_body_reads_back() {
     use solidcore_record::brep::Surface;
     let height = 10.0;
-    let profiles: [(&str, [[f64; 2]; 4], [[f64; 2]; 2]); 3] = [
+    let profiles: [(&str, [[f64; 2]; 4], [[f64; 2]; 2], f64); 3] = [
         (
             "the issue's",
             [[-69.446366, 2.808157], [-69.743002617, 2.828967043], [-70.039639304, 2.849776091], [-70.336276, 2.870585]],
             [[-70.336276, -5.0], [-69.446366, -5.0]],
+            5_581_067_920_105_950_431.0 / 80_000_000_000_000_000.0,
         ),
-        ("round numbers", [[0.0, 0.0], [0.3, 1e-6], [0.6, 1e-6], [0.9, 0.0]], [[0.9, 5.0], [0.0, 5.0]]),
-        ("symmetric", [[20.0, 3.0], [20.3, 2.969999], [20.6, 2.939999], [20.9, 2.91]], [[20.9, -5.0], [20.0, -5.0]]),
+        ("round numbers", [[0.0, 0.0], [0.3, 1e-6], [0.6, 1e-6], [0.9, 0.0]], [[0.9, 5.0], [0.0, 5.0]], 89_999_991.0 / 2_000_000.0),
+        ("symmetric", [[20.0, 3.0], [20.3, 2.969999], [20.6, 2.939999], [20.9, 2.91]], [[20.9, -5.0], [20.0, -5.0]], 143_189_991.0 / 2_000_000.0),
     ];
-    for (name, cubic, rest) in profiles {
-        let want = height * cubic_profile_area(cubic, &rest).abs();
+    for (name, cubic, rest, want) in profiles {
         // The loop as drawn, and the same loop the other way round.
         let corners: Vec<[f64; 2]> = std::iter::once(cubic[3]).chain(rest).chain([cubic[0]]).collect();
         let at = |q: [f64; 2]| [q[0], q[1], 0.0];
