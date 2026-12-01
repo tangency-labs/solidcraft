@@ -433,4 +433,11 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     ) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
         None
     }
+
+    /// A body this kernel stored ([`HeldBody::store`]), held by it again: what opening a design
+    /// from its model cache reads. An error (another version of the kernel wrote it, say) is a
+    /// cache miss: the design replays. `None`: the kernel reads no stored bodies back.
+    fn restore(&self, _stored: &StoredBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
 }
