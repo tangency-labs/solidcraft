@@ -6,7 +6,7 @@
 
 use crate::camera::Camera;
 use crate::vec::Vec3Ops;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// The drawn point nearest the pointer ([`nearest_drawn_point`]).
 #[derive(Clone, Copy, Debug, PartialEq)]

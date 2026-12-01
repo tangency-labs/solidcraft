@@ -6792,10 +6792,10 @@ dependencies = [
 name = "solidcraft-viewport"
 version = "0.53.0"
 dependencies = [
+ "cad-values",
  "image",
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcore-tess",
  "solidcraft-color",
 ]
@@ -6815,12 +6815,12 @@ dependencies = [
 name = "solidcraft-viewport-gpu"
 version = "0.53.0"
 dependencies = [
+ "cad-values",
  "log",
  "naga",
  "pollster 0.4.0",
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcore-tess",
  "solidcraft-color",
  "solidcraft-viewport",
