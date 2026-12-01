@@ -623,7 +623,6 @@ crates/engine/src/drawing_view_exact.rs:circular dot
 crates/engine/src/drawing_view_exact.rs:lines cross,dot
 crates/engine/src/drawing_view_exact.rs:view_box cross,dot
 crates/engine/src/drawing_view_flat.rs:Turn::apply dot
-crates/engine/src/drawing_view_hatch.rs:facing_out_on dot
 crates/engine/src/drawing_view_lines.rs:exact_arcs dot
 crates/engine/src/drawing_view_lines.rs:lines_with triangles
 crates/engine/src/drawing_view_lines.rs:meshed triangles
