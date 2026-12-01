@@ -482,6 +482,54 @@ fn plane_redefinition_uses_dense_card_and_keeps_command_preview_cancel_and_ok() 
     }
 }
 
+/// #25157: a sketch moved from XY to XZ stands upside down there (XZ runs the sketch's y axis
+/// along -Z), and the panel had no way to turn it. Its Flip row sends `sketch.redefine`'s `flip`:
+/// Vertical puts the sketch upright, and Auto leaves the command's choice as before.
+#[test]
+fn redefine_panel_flip_turns_a_sketch_moved_onto_xz_upright() {
+    use crate::scenario;
+    use crate::sketch_attachment_ui::Flip;
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("solid.extrude", json!({"distance":5})).unwrap();
+    let z_range = |h: &mut Harness| {
+        let m = h.app.run("inspect.measure", json!({})).unwrap();
+        let b = &m["bodies"][0]["bbox"];
+        [b["min"][2].as_f64().unwrap(), b["max"][2].as_f64().unwrap()]
+    };
+    let near = |a: [f64; 2], b: [f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    for (flip, handle, sent, z) in
+        [(Flip::Auto, "redefine:flip:auto", None, [-20.0, -10.0]), (Flip::Vertical, "redefine:flip:vertical", Some(json!("x")), [10.0, 20.0])]
+    {
+        crate::browser::redefine_sketch(&mut h.app, sketch);
+        h.frames(5);
+        assert!(scenario::rect_of(handle).is_none(), "no Flip row before a plane is chosen");
+        h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        h.frames(3);
+        let draft = h.app.tree.redefine_draft.as_ref().unwrap();
+        assert_eq!(draft.flip, flip);
+        let params = &crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1;
+        assert_eq!(params.get("flip"), sent.as_ref(), "{params}");
+        assert_eq!(h.app.preview.error, None);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        assert!(h.app.tree.redefine.is_none(), "applied");
+        let got = z_range(&mut h);
+        assert!(near(got, z), "{flip:?}: z {got:?}, expected {z:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+    // A face already faces outward and the command refuses a flip there: the panel sends none.
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(3);
+    let draft = h.app.tree.redefine_draft.as_mut().unwrap();
+    draft.candidate = Some(json!({"face":[20,0,15],"body":"Body1","index":0,"path":[]}));
+    draft.flip = Flip::Vertical;
+    assert!(draft.commands().unwrap()[0].1.get("flip").is_none());
+}
+
 /// #14675: a construction plane built from a sketch made after this one. The panel says the
 /// sketch moves after the plane, the preview has no error, and OK moves it there and redefines it.
 #[test]
