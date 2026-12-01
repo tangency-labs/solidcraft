@@ -15706,7 +15706,7 @@ fn feature_tools_with_constructor(
             let coil = Traced::unnamed(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?);
             Ok(vec![coil.with_recipe(tool_recipe(doc, f, vals))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, section_rules, .. } => {
+        FeatureKind::Loft { sections, rails, rail_fit, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
             // Which segments come from the drawn curve of the segment before them, outline then
@@ -15725,10 +15725,9 @@ fn feature_tools_with_constructor(
                 sketches.push(ss);
             }
             // Its caps are the first and last sections, its sides named by the curves they run
-            // between. The pieces of one drawn curve are one curve for the loft, unless the design
-            // was saved before that.
+            // between. The pieces of one drawn curve are one curve for the loft (#17014).
             let body = if rails.is_empty() {
-                if section_rules.is_some() { kernel::loft_regions_joined(&secs, &joins)? } else { kernel::loft_regions(&secs)? }
+                kernel::loft_regions_joined(&secs, &joins)?
             } else {
                 // Rails shape the sections' outlines; sections with holes wait for rails that
                 // carry the holes too.

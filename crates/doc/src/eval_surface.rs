@@ -806,10 +806,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, section_rules, stays_surface } => {
-            // The pieces of one drawn curve are one curve for the loft (#17014); designs saved
-            // before that take every piece as a curve of its own.
-            let by_runs = section_rules.is_some() && *faced;
+        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
@@ -853,12 +850,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .unwrap_or_default();
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
-                let body = if by_runs {
+                // The pieces of one drawn curve are one curve for the loft (#17014).
+                let body = if *faced {
                     kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
-                } else if *faced {
-                    kernel::loft_sheet_space_with_rails(&secs, &rails, fit)?
                 } else {
-                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
                 };
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
@@ -899,12 +895,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::eval::rail_polylines(doc, st, rails, f.component, start)?
                 };
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
-                if by_runs {
+                // The pieces of one drawn curve are one curve for the loft (#17014).
+                if *faced {
                     kernel::loft_sheet_with_rails_joined(&secs, &joins, &rails, fit)?
-                } else if *faced {
-                    kernel::loft_sheet_with_rails(&secs, &rails, fit)?
                 } else {
-                    kernel::loft_sheet_with_rails_legacy_sides(&secs, &rails, fit)?
+                    kernel::loft_sheet_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
                 }
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
