@@ -92,6 +92,7 @@ mod legacy_dir;
 pub mod library;
 pub mod library_files;
 pub mod limits;
+pub mod parasolid;
 pub mod mjcf;
 #[cfg(test)]
 mod mutate;
