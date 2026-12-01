@@ -12951,8 +12951,14 @@ pub(crate) fn hole_depth_to(st: &ModelState, at: &Vec3, dir: Vec3, to: &Option<V
     Ok(Some(format!("{d} mm").into()))
 }
 
-/// A hole's spots as given (not yet moved onto the surface) and its direction.
-fn hole_spots_raw<'a>(vals: &BTreeMap<String, Value>, st: &ModelState, f: &'a Feature) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
+/// A hole's spots as given (not yet moved onto the surface) and its direction. A Single hole's
+/// reference edges are found in `placed_in`, the model the hole was placed in, when given.
+fn hole_spots_raw<'a>(
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &'a Feature,
+    placed_in: Option<&ModelState>,
+) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
     let FeatureKind::Hole { position, at, direction, points, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
     match points {
         Some(sp) if !sp.single => {
@@ -12965,11 +12971,18 @@ fn hole_spots_raw<'a>(vals: &BTreeMap<String, Value>, st: &ModelState, f: &'a Fe
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
             let p = single_hole_position(vals, st, position, at, points)?;
-            // The source hole is already drilled at `p`, so projecting `p` along `dir` with
+            // In the model the hole was placed in, the reference edges are found as the hole found
+            // them, from its spot on the face: a later feature may have rounded or cut one of them
+            // since, and its name finds no edge now (#24660). Otherwise, in the model now, the
+            // source hole is already drilled at `p`, so projecting `p` along `dir` with
             // `hole_start` shoots straight through the opening onto an opposite wall of a hollow
-            // body or the bottom of a blind bore (#23221). Resolve the reference frame from `p`
-            // and the reference edges directly.
-            let p = if hole_references(f).is_empty() { p } else { with_references(vals, st, f, p, dir, false)? };
+            // body or the bottom of a blind bore (#23221): the reference frame is resolved from
+            // `p` and the reference edges directly.
+            let p = match placed_in {
+                _ if hole_references(f).is_empty() => p,
+                Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false)?,
+                None => with_references(vals, st, f, p, dir, false)?,
+            };
             Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))))
         }
     }
@@ -17500,7 +17513,7 @@ pub fn pattern_marker_info(
         if matches!(src.kind, FeatureKind::Hole { .. }) {
             let keys = pattern_members::hole_keys(st, src);
             budget(copies.len().checked_mul(keys.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
-            let (spots, dir) = hole_spots_raw(&vals, st, src)?;
+            let (spots, dir) = hole_spots_raw(&vals, st, src, None)?;
             let side = pattern_hole_side(st, src);
             for copy in &copies {
                 let d = pattern_hole_direction(st, src, &copy.transform, &spots, dir, side)?;
@@ -17586,7 +17599,7 @@ fn pattern_seed_center(
                 continue;
             }
             if matches!(src.kind, FeatureKind::Hole { .. }) {
-                let (spots, _) = hole_spots_raw(vals, st, src)?;
+                let (spots, _) = hole_spots_raw(vals, st, src, None)?;
                 for spot in spots {
                     bounds.add(spot.at);
                 }
@@ -19923,7 +19936,17 @@ fn replay_planned(
             // original hole under the original spot. It meets its bodies where its sketch's frame
             // shows them (#17623).
             let from = targets_as_shown(inputs.named_from.unwrap_or(st), src, targets)?;
-            let (spots, dir) = hole_spots_raw(vals, &from, src)?;
+            // A hole placed from reference edges is placed again in the model it was placed in,
+            // shown as the hole saw it (#24660).
+            let seed = if hole_references(src).is_empty() { None } else { inputs.history.seed_inputs(vals, src) };
+            let placed_in = match &seed {
+                Some((stepper, before, _)) => {
+                    let _seed_frames = ToolFrames::install(stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), src, before);
+                    Some(targets_as_shown(before, src, &[])?)
+                }
+                None => None,
+            };
+            let (spots, dir) = hole_spots_raw(vals, &from, src, placed_in.as_deref())?;
             // A body transfer between the hole and this pattern has baked its frame change into
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.
@@ -20416,7 +20439,7 @@ fn replay_planned(
                 previous = Some((st.bodies.iter().map(|b| b.name.clone()).collect(), first.slot.number - 2));
             }
         }
-        if mats.is_empty() && !keep_output_slots && !number_members {
+        if mats.is_empty() && (*placement_count == 0 || !keep_output_slots && !number_members) {
             continue;
         }
         let placements_per_copy = produced.as_ref().and_then(|(_, count)| placement_count.checked_div(*count)).unwrap_or(0);
@@ -23681,9 +23704,8 @@ fn eval_feature_kind(
                         return Err(DocError::Invalid("body_name_template must be nonempty and contain {i} for multiple copies".into()));
                     }
                     let mut taken: std::collections::HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
-                    // Observe identity at each application, before a cut can remove or
-                    // insert bodies. The plan groups nested matrices by outer copy;
-                    // retain its flattened `first` for persistent face naming.
+                    // Track the outer copy that produced each body. Keep the flattened
+                    // placement index for persistent face names inside nested patterns.
                     let plan = copy_plan(doc, vals, st, f.component, features, &mats, Some(pattern), false, None)?;
                     let mut produced = BTreeMap::new();
                     replay_planned(doc, vals, f, st, features, plan, Some((&mut produced, mats.len())), history, warning, sources)?;
