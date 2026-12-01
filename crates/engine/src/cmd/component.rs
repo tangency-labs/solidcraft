@@ -17,7 +17,7 @@ use crate::params::{bad, bool_, name_or_id_values, str_, string_list, vec3};
 use crate::schema::component::{
     ActivateParams, ActivateParentParams, ActivateResult, CapturePositionParams, CapturePositionResult, ChildEntry, CompactPlacement, ComponentNode,
     CopyParams, CopyResult, CreateParams, CreateResult, CycleColorParams, CycleColorResult, DeleteParams, DeleteResult, DragParams, DragResult,
-    EditInPlaceParams, EditInPlaceResult, FinishEditParams, FinishEditResult, FromBodiesParams, FromBodiesResult, GroundParams, GroundResult,
+    EditInPlaceParams, EditInPlaceResult, FinishEditParams, FinishEditResult, FromBodiesParams, FromBodiesResult, GroundParams, GroundResult, GroundSelectedParams, GroundSelectedResult,
     HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MoveBodiesParams, MoveBodiesResult, MoveFeaturesParams,
     MoveFeaturesResult, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult, MoveSketchesToPartsParams, MoveSketchesToPartsResult,
     NamesOrCount, OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams, OccurrencePropertiesResult, PasteNewParams,
@@ -47,6 +47,7 @@ const CAPTURE_POSITION_CONTRACT: TypedContract<CapturePositionParams> = TypedCon
 const COPY_CONTRACT: TypedContract<CopyParams> = TypedContract::new();
 const DRAG_CONTRACT: TypedContract<DragParams> = TypedContract::new();
 const GROUND_CONTRACT: TypedContract<GroundParams> = TypedContract::new();
+const GROUND_SELECTED_CONTRACT: TypedContract<GroundSelectedParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
 const MOVE_BODIES_CONTRACT: TypedContract<MoveBodiesParams> = TypedContract::new();
 const MOVE_SKETCHES_CONTRACT: TypedContract<MoveSketchesParams> = TypedContract::new();
@@ -313,6 +314,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&GROUND_CONTRACT)
         .output(output_schema_for::<GroundResult>)
         .params("occurrence; grounded?: bool (default toggles) → grounded; transform: placement within its parent; moved: names of occurrences whose world placement changed; errors, conflicts: joint issues in the assembly solve"),
+    CommandSpec::new("occurrence.ground_selected", "Ground Selection", crate::checked!("occurrence.ground_selected", ground_selected))
+        .icon("ground")
+        .contract(&GROUND_SELECTED_CONTRACT)
+        .output(output_schema_for::<GroundSelectedResult>)
+        .params("occurrences: [occurrence ids] (usually the selected placements); grounded?: bool (default: ground all if any are free, otherwise free all); applies one assembly solve to the set"),
     CommandSpec::new("occurrence.reparent", "Move to Component", reparent::reparent).icon("move").params(
         "occurrence; path?: exact placement; parent: component id or name (0 or \"root\" for the design); parent_path?: the parent's \
          placement to place it by (default: its only one, else the active one; every instance of the parent gets it). The placement \
@@ -1647,6 +1653,45 @@ fn ground(s: &mut Session, p: &Value) -> Result<Value> {
         occurrence: id,
         grounded: g,
         transform,
+        moved,
+        solved: super::joints::solve_report(&solved, &json!({"quiet": true})),
+        param_warnings: Vec::new(),
+    })
+}
+
+fn ground_selected(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "occurrence.ground_selected";
+    let input: GroundSelectedParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if input.occurrences.is_empty() || input.occurrences.len() > 10_000 {
+        return Err(bad(cmd, "occurrences must list 1..10000 occurrence ids"));
+    }
+    let mut targets = BTreeSet::new();
+    for id in input.occurrences {
+        if id == 0 || !s.doc.active_occurrences().any(|o| o.id == id) {
+            return Err(bad(cmd, format!("no active occurrence with id {id}")));
+        }
+        if let Some(why) = super::component_link::kept_occurrence_refusal(s, id) {
+            return Err(bad(cmd, why));
+        }
+        targets.insert(id);
+    }
+    // Treat the set as one selection: if any is free, ground all; otherwise free all.
+    let grounded = input.grounded.unwrap_or_else(|| {
+        s.doc.active_occurrences().any(|o| targets.contains(&o.id) && !o.grounded)
+    });
+    let before = super::motion::positions(s);
+    for placement in &mut s.doc_mut().occurrences {
+        if targets.contains(&placement.id) {
+            placement.grounded = grounded;
+        }
+    }
+    // Solve once after the entire set changes, not once per occurrence.
+    s.joints_settled = None;
+    let solved = s.refresh_with_joint_report(true).unwrap_or_default();
+    let moved = super::motion::moved(&before, &super::motion::positions(s)).map(|(name, _)| name.clone()).collect();
+    reply(GroundSelectedResult {
+        occurrences: targets.into_iter().collect(),
+        grounded,
         moved,
         solved: super::joints::solve_report(&solved, &json!({"quiet": true})),
         param_warnings: Vec::new(),
