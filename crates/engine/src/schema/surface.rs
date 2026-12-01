@@ -827,15 +827,16 @@ impl JsonSchema for LoftRails {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let sketch = generator.subschema_for::<SketchRef>();
+        let curves = super::types::rail_curves_schema();
         json_schema!({
-            "description": "Guide rails (the command checks how many a loft takes), each {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. Sketch sections only, both ends g0.",
+            "description": "Guide rails (the command checks how many a loft takes), each {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end. Sketch sections only, both ends g0.",
             "type": "array",
             "minItems": 1,
             "items": {
                 "type": "object",
                 "properties": {
                     "sketch": sketch,
-                    "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1000}]}
+                    "curves": curves
                 },
                 "required": ["sketch", "curves"],
                 "additionalProperties": false

@@ -625,14 +625,21 @@ impl Lexer<'_> {
         loop {
             match self.peek() {
                 None => return self.fail("unterminated string"),
+                Some(b'\'') if self.s.get(self.i + 1) == Some(&b'\'') => {
+                    raw.push(b'\'');
+                    self.i += 2;
+                }
+                // A lone quote ends the string only where a string can end: before `,` or `)`
+                // (after blanks and comments) or at the end of the input. Anywhere else it is an
+                // apostrophe the writer did not double (`'Brut d'usinage'`, #21177), kept as
+                // text. A well-formed file never has a lone quote there, so it reads the same.
+                Some(b'\'') if !self.string_may_end_at(self.i + 1) => {
+                    raw.push(b'\'');
+                    self.i += 1;
+                }
                 Some(b'\'') => {
-                    if self.s.get(self.i + 1) == Some(&b'\'') {
-                        raw.push(b'\'');
-                        self.i += 2;
-                    } else {
-                        self.i += 1;
-                        break;
-                    }
+                    self.i += 1;
+                    break;
                 }
                 Some(b'\n' | b'\r') => self.i += 1,
                 Some(c) => {
@@ -642,6 +649,24 @@ impl Lexer<'_> {
             }
         }
         Ok(decode_string(&raw))
+    }
+    /// Whether the next byte at or after `j`, past blanks and `/* */` comments, can follow a
+    /// string: `,`, `)` or the end of the input. Reads ahead without moving.
+    fn string_may_end_at(&self, mut j: usize) -> bool {
+        loop {
+            match self.s.get(j) {
+                None | Some(b',' | b')') => return true,
+                Some(c) if c.is_ascii_whitespace() => j += 1,
+                Some(b'/') if self.s.get(j + 1) == Some(&b'*') => {
+                    let rest = self.s.get(j + 2..).unwrap_or(&[]);
+                    match rest.windows(2).position(|w| w == b"*/") {
+                        Some(p) => j += p + 4,
+                        None => return true,
+                    }
+                }
+                Some(_) => return false,
+            }
+        }
     }
     fn param(&mut self, depth: usize) -> Result<Param, Error> {
         if depth > MAX_DEPTH {
@@ -1392,6 +1417,40 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
     }
 
     #[test]
+    fn an_apostrophe_the_writer_did_not_double_stays_in_the_text() {
+        // Some writers put names like `Brut d'usinage` in strings without doubling the quote
+        // (#21177). A lone quote that is not followed by `,` or `)` is part of the text.
+        let ex = parse(
+            "ISO-10303-21;HEADER;
+FILE_NAME('Brut d'usinage.STEP','',(''),(''),'','','');
+ENDSEC;DATA;
+#1=PRODUCT('Brut d'usinage','l' atelier','',(#3));
+#2=A('d''usinage','it''s' , 'x' /* c */ ,'q''');
+#3=B('a'b'c' );
+#4=DOCUMENT_FILE('D\\X2\\00e9\\X0\\faut_Brut d'usinage_.STEP','',$);
+ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        let s = |id: u64, k: usize| ex.get(id).and_then(|e| e.params()[k].as_str());
+        assert_eq!(ex.header.file_name, "Brut d'usinage.STEP");
+        assert_eq!(s(1, 0), Some("Brut d'usinage"));
+        assert_eq!(
+            s(1, 1),
+            Some("l' atelier"),
+            "a blank after the quote is still text"
+        );
+        assert_eq!(s(1, 2), Some(""));
+        // Doubled quotes, blanks and comments before the comma read as before.
+        assert_eq!(s(2, 0), Some("d'usinage"));
+        assert_eq!(s(2, 1), Some("it's"));
+        assert_eq!(s(2, 2), Some("x"));
+        assert_eq!(s(2, 3), Some("q'"));
+        assert_eq!(s(3, 0), Some("a'b'c"));
+        assert_eq!(s(4, 0), Some("Défaut_Brut d'usinage_.STEP"));
+        assert_eq!(ex.get(4).map(|e| e.params().len()), Some(3));
+    }
+
+    #[test]
     fn hostile_text_is_an_error() {
         for t in [
             String::new(),
@@ -1706,6 +1765,45 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
             assert!(MAX_PARAMS == MAX_COUNT && MAX_RECORDS == MAX_COUNT);
             assert!(MAX_ENTITIES == MAX_COUNT);
         }
+    }
+
+    struct DuplicateProgress {
+        reports: Cell<usize>,
+        cancel_after_first_report: bool,
+    }
+
+    impl Progress for DuplicateProgress {
+        fn cancelled(&self) -> bool {
+            self.cancel_after_first_report && self.reports.get() > 0
+        }
+
+        fn progress(&self, stage: &'static str, done: usize, total: usize) {
+            assert_eq!(stage, "reading");
+            assert!(done <= total);
+            self.reports.set(self.reports.get() + 1);
+        }
+    }
+
+    #[test]
+    fn repeated_instances_still_report_progress_and_allow_cancellation() {
+        let text = data(&"#1=A('repeated instance with enough bytes');".repeat(9000));
+        let watch = DuplicateProgress {
+            reports: Cell::new(0),
+            cancel_after_first_report: false,
+        };
+        let ex = parse_with(&text, Some(&watch)).unwrap();
+        assert_eq!(ex.entities.len(), 1);
+        assert_eq!(ex.duplicates.len(), 8999);
+        assert_eq!(watch.reports.get(), 3);
+        let watch = DuplicateProgress {
+            reports: Cell::new(0),
+            cancel_after_first_report: true,
+        };
+        assert!(matches!(
+            parse_with(&text, Some(&watch)),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(watch.reports.get(), 1);
     }
 
     #[test]

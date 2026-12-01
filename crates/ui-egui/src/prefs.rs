@@ -1156,6 +1156,54 @@ impl LibrarySize {
     }
 }
 
+/// The order the parts library lists a folder's cards in (#23334): by name (A–Z or Z–A) or by
+/// the files' date modified (newest or oldest first). Folders come first in every order, and a
+/// saved value this version doesn't know reads as name A–Z.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibrarySort {
+    #[default]
+    NameAscending,
+    NameDescending,
+    ModifiedDescending,
+    ModifiedAscending,
+}
+
+impl<'de> Deserialize<'de> for LibrarySort {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(v.as_str().and_then(Self::from_id).unwrap_or_default())
+    }
+}
+
+impl LibrarySort {
+    pub const ALL: [Self; 4] = [Self::NameAscending, Self::NameDescending, Self::ModifiedDescending, Self::ModifiedAscending];
+
+    /// The sort as `ui.library` and the saved preferences spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NameAscending => "name_ascending",
+            Self::NameDescending => "name_descending",
+            Self::ModifiedDescending => "modified_descending",
+            Self::ModifiedAscending => "modified_ascending",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// The message id of the order's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::NameAscending => "parts_library.sort_name_ascending",
+            Self::NameDescending => "parts_library.sort_name_descending",
+            Self::ModifiedDescending => "parts_library.sort_modified_descending",
+            Self::ModifiedAscending => "parts_library.sort_modified_ascending",
+        }
+    }
+}
+
 /// Which program reads the 3D mouse on Linux when both spacenavd and the device itself (hidraw)
 /// are there (Preferences: "3D mouse driver"). Read by the app's reader, not by this crate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1555,7 +1603,8 @@ pub struct PrefsWindow {
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
     drawn_quality: Option<solidcraft_engine::doc::display_quality::DisplayQuality>,
-    /// The appearance last asked of the native window ([`sync_window_theme`]).
+    /// The appearance last asked of the native window
+    /// ([`ui_kit::prefs_appearance_themes::sync_window_theme`]).
     window_theme: Option<egui::SystemTheme>,
     /// Last observed OS tone, independent of the selected theme's tone.
     system_theme_dark: Option<bool>,
@@ -1939,14 +1988,6 @@ pub(crate) fn held_panel_layout(app: &SolveApp) -> Option<Option<serde_json::Val
     app.prefs_window.shell.snapshot().map(|snapshot| snapshot.panel_layout.clone())
 }
 
-/// The colour theme (#2255): Dark, Light, System, the built-in theme files and the imported
-/// ones, with Import…, Export… (the theme on now as a complete file, to start a new one from)
-/// and Remove (an imported theme). Like the other preferences, a choice applies at once.
-fn theme_row(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let locked = app.policy.locks("theme");
-    crate::policy::row(ui, locked, |ui| theme_picker::row(app, ui));
-}
-
 fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, action_theme: Option<String>) {
     match action {
         Some("import") => app.pick_open_for(&["json"], |app, path| {
@@ -2173,34 +2214,14 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
     (appearance.is_some() || gnome.is_some() || theme.is_some()).then_some(false)
 }
 
-/// Settings that follow the preferences every frame: the theme when it follows the system, and
-/// the interface scale.
-/// Tell the native window which appearance to take (#8983): the operating system's while the
-/// theme follows it, otherwise the theme's own, so the title bar matches. egui's own window sync
-/// (`Options::sync_window_theme`) went by the egui theme, which [`solidcraft_theme::apply`] always
-/// sets to light or dark. A macOS window told to be light stays light and no longer reports the
-/// system appearance changing, so a theme following the system never turned with it.
-fn sync_window_theme(app: &mut SolveApp, ctx: &egui::Context, follows_system: bool) {
-    let window = if follows_system {
-        egui::SystemTheme::SystemDefault
-    } else if app.ui.dark {
-        egui::SystemTheme::Dark
-    } else {
-        egui::SystemTheme::Light
-    };
-    if app.prefs_window.window_theme != Some(window) {
-        ctx.options_mut(|o| o.sync_window_theme = false);
-        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(window));
-        app.prefs_window.window_theme = Some(window);
-    }
-}
-
 /// The display quality this window's views are drawn at this frame: what its last [`apply`] set
 /// (the process-wide level before the first).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
     app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
 }
 
+/// Settings that follow the preferences every frame: the theme when it follows the system, and
+/// the interface scale.
 pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     sync_surface_analysis(app);
     crate::plugins::sync_policy(app);
@@ -2233,7 +2254,7 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     app.prefs_window.system_theme_dark = Some(os_dark);
     if app.preferences.theme == "system" {
         let id = theme_picker::active_id(&app.preferences, os_dark);
-        app.ui.dark = crate::theme_files::find(id, &app.preferences.custom_themes).map_or(id == "dark", |f| f.base.is_dark());
+        app.ui.dark = ui_kit::prefs_appearance_themes::theme_dark(id, &app.preferences.custom_themes);
     }
     // A theme file's palette, in place of its base's (dark or light); the visuals follow. A
     // followed file (#7573) wins while it is followed and has read completely once.
@@ -2252,7 +2273,8 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::theme::set_file_palette(custom) {
         app.styled = false;
     }
-    sync_window_theme(app, ctx, follows_system);
+    // The native window follows the system while the theme does (#8983), else the theme's tone.
+    ui_kit::prefs_appearance_themes::sync_window_theme(ctx, follows_system, app.ui.dark, &mut app.prefs_window.window_theme);
     if solidcraft_theme::set_logo_accent(app.preferences.logo_accent) {
         app.styled = false;
     }
@@ -2262,25 +2284,13 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
         app.styled = false;
     }
     // egui's end-of-frame shortcuts only change its context; the saved preference would
-    // overwrite that change next frame. Consume the desktop shortcuts into the preference.
-    if ctx.options(|o| o.zoom_with_keyboard) && !crate::keymap::capturing(app) {
-        use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
-        if ctx.input_mut(|i| i.consume_shortcut(&ZOOM_RESET)) {
-            app.preferences.ui_scale = 1.0;
-        } else {
-            let zoom_in = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_IN) || i.consume_shortcut(&ZOOM_IN_SECONDARY));
-            let zoom_out = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_OUT));
-            if zoom_in != zoom_out {
-                app.preferences.ui_scale = (app.preferences.ui_scale + if zoom_in { 0.1 } else { -0.1 }).clamp(0.5, 2.5);
-            }
-        }
+    // overwrite that change next frame. Consume the desktop shortcuts into the preference, but not
+    // while a shortcut is being recorded.
+    if !crate::keymap::capturing(app) {
+        ui_kit::prefs_appearance::zoom_shortcuts(ctx, &mut app.preferences.ui_scale);
     }
-    // Scaling while the pointer is held moves the slider under the pointer, feeding a
-    // different value back into it. Commit the layout change after the drag ends.
-    let z = app.preferences.ui_scale.clamp(0.5, 2.5);
-    if z.is_finite() && !ctx.input(|i| i.pointer.any_down()) && (ctx.zoom_factor() - z).abs() > 1e-3 {
-        ctx.set_zoom_factor(z);
-    }
+    // After a drag ends, as scaling under a held slider would move it.
+    ui_kit::prefs_appearance::apply_ui_scale(ctx, app.preferences.ui_scale);
 }
 
 /// The user's analysis policy applies immediately to every open design, without document edits.
@@ -2964,7 +2974,7 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
         PAGE_ASSISTANT => crate::agent_chat::settings::page(app, ui),
         PAGE_PLUGINS => crate::plugins::page(app, ui),
         PAGE_GENERAL => general::show(app, ui),
-        PAGE_APPEARANCE => interface::appearance(app, ui, t),
+        PAGE_APPEARANCE => interface::appearance(app, ui),
         PAGE_LAYOUT => interface::layout(app, ui),
         PAGE_TOOLS => tools::show(app, ui),
         PAGE_MOUSE3D => {
@@ -3619,26 +3629,11 @@ fn button_jobs_that_read<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-/// Every theme the Theme list offers, as (id, name): Light and Dark first, then the built-in
-/// and imported theme files together by name, ignoring case (#8637).
+/// Every theme the Theme list offers, as (id, name): Light and Dark first, then the built-in,
+/// imported and plugin theme files together by name, ignoring case (#8637). The kit's list
+/// ([`ui_kit::prefs_appearance_themes::theme_choices`]) with SolidCraft's imported themes.
 fn theme_choices(app: &SolveApp) -> Vec<(String, String)> {
-    let modes =
-        THEMES.iter().filter(|(id, _)| *id != "system").map(|(id, label)| ((*id).to_string(), solidcraft_ui_text::tr_label(label).to_string()));
-    // Built-in names are UI labels; a custom theme keeps the name its author gave it.
-    let builtins = crate::theme_files::builtin().iter().map(|t| (t.id.clone(), solidcraft_ui_text::tr_label(&t.name).to_string()));
-    let custom = app.preferences.custom_themes.iter().map(|t| (t.id.clone(), t.name.clone()));
-    let plugins = crate::theme_files::plugin_theme_choices().into_iter();
-    let mut choices: Vec<_> = modes.chain(builtins).chain(custom).chain(plugins).collect();
-    choices.sort_by_cached_key(|(id, name)| {
-        let rank = match id.as_str() {
-            "light" => 0,
-            "dark" => 1,
-            _ => 2,
-        };
-        let name = if rank < 2 { String::new() } else { name.to_lowercase() };
-        (rank, name, id.clone())
-    });
-    choices
+    ui_kit::prefs_appearance_themes::theme_choices(&app.preferences.custom_themes)
 }
 
 /// Turn a theme on (a mode or a theme file's id); dark follows it.
@@ -3780,9 +3775,10 @@ fn active_theme_file(app: &SolveApp) -> Option<&crate::theme_files::ThemeFile> {
     })
 }
 
-/// Whether the Accent preference applies: a theme file with `accepts_accent`, or the built-in Light and Dark.
+/// Whether the Accent preference applies: a theme file with `accepts_accent`, or the built-in Light
+/// and Dark (the kit's rule, [`ui_kit::prefs_appearance_themes::accent_accepted`]).
 fn accent_accepted(file: Option<&crate::theme_files::ThemeFile>) -> bool {
-    file.is_none_or(|f| f.accepts_accent)
+    ui_kit::prefs_appearance_themes::accent_accepted(file)
 }
 
 /// The single runtime decision used by controls, ui.prefs and renderer activation. It never
@@ -4461,6 +4457,11 @@ fn prepare_preferences(
         && v.as_str().and_then(LibrarySize::from_id).is_none()
     {
         return Err("`library_size` must be small, medium, large or list".into());
+    }
+    if let Some(v) = p.get("library_sort")
+        && v.as_str().and_then(LibrarySort::from_id).is_none()
+    {
+        return Err("`library_sort` must be name_ascending, name_descending, modified_descending or modified_ascending".into());
     }
     if let Some(v) = p.get("dimension_input")
         && !matches!(v.as_str(), Some("view" | "window"))
@@ -12328,13 +12329,13 @@ mod tests {
                 .iter()
                 .find(|shape| {
                     matches!(&shape.shape, egui::Shape::Rect(rect)
-                if rect.fill == t.table_fill() && rect.rect.contains_rect(viewport))
+                if rect.fill == t.card_fill && rect.rect.contains_rect(viewport))
                 })
                 .expect("built-in mappings paint the shared card");
             assert!(card.clip_rect.expand(1.0).contains_rect(viewport));
             assert!(
                 !h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(band)
-                if band.fill == t.text.gamma_multiply(0.08) && band.rect.intersects(viewport))),
+                if band.fill == t.card_fill.lerp_to_gamma(t.form_primary, 0.06) && band.rect.intersects(viewport))),
                 "no header band"
             );
             assert!(!h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
@@ -16150,5 +16151,79 @@ mod kit_use_tests {
         assert!(set(&mut app, &serde_json::json!({"workspace_follows_view":"yes"})).is_err());
         defaults(&mut app, PAGE_LAYOUT);
         assert!(app.preferences.workspace_follows_view);
+    }
+}
+
+#[cfg(test)]
+mod appearance_kit_tests {
+    use super::*;
+    use crate::ui_kit::prefs_appearance::{AppearanceSettings, FIELDS};
+    use crate::ui_kit::prefs_appearance_page::AppearanceHost;
+    use solidcraft_theme::ColorVision;
+
+    /// The kit's Appearance settings are fields of the preferences' table on the Appearance page,
+    /// with SolidCraft's defaults, stored the same way: what the kit's page writes is what the saved
+    /// file and `ui.prefs` held before the page moved into the kit.
+    #[test]
+    fn the_kits_appearance_settings_are_stored_as_the_preferences_always_were() {
+        let saved = serde_json::to_value(Prefs::default()).expect("prefs serialise");
+        let kit = serde_json::to_value(AppearanceSettings::default()).expect("the kit's settings serialise");
+        for key in FIELDS {
+            let page = FIELD_PAGES.iter().find(|(field, _)| field == key).map(|(_, page)| *page);
+            assert_eq!(page, Some(Some(PAGE_APPEARANCE)), "{key} is a preference of the Appearance page");
+            assert_eq!(saved.get(*key), kit.get(*key), "{key}: the kit's default is SolidCraft's, stored the same way");
+        }
+        assert!(!saved.as_object().is_some_and(|o| o.contains_key("appearance")), "no nested key: the fields stay at the top level");
+    }
+
+    /// The page reads and writes exactly the shared fields; SolidCraft's own Appearance settings
+    /// are left as they were.
+    #[test]
+    fn the_host_reads_and_writes_the_shared_fields_only() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.logo_accent = true;
+        app.preferences.viewport_background = Some([1, 2, 3]);
+        let chosen = AppearanceSettings {
+            accent: "#ef4444".into(),
+            color_vision: ColorVision::Tritan,
+            theme: "system".into(),
+            theme_day: "light".into(),
+            theme_night: "gruvbox-dark".into(),
+            ui_font: "Test Sans".into(),
+            ui_scale: 1.25,
+        };
+        app.set_appearance(chosen.clone());
+        assert_eq!(app.appearance(), chosen);
+        let p = &app.preferences;
+        assert_eq!(
+            (p.accent.as_str(), p.theme.as_str(), p.theme_night.as_str(), p.ui_font.as_str()),
+            ("#ef4444", "system", "gruvbox-dark", "Test Sans")
+        );
+        assert_eq!((p.color_vision, p.ui_scale), (ColorVision::Tritan, 1.25));
+        assert!(p.logo_accent && p.viewport_background == Some([1, 2, 3]), "SolidCraft's own settings are kept");
+    }
+
+    /// One appearance value this version cannot read costs only that value: the other appearance
+    /// settings and every other preference load as saved (`lenient`, one field at a time).
+    #[test]
+    fn one_unreadable_appearance_value_drops_only_itself() {
+        let saved = json!({
+            "theme": "light",
+            "theme_day": "light",
+            "theme_night": "gruvbox-dark",
+            "accent": "#22c55e",
+            "color_vision": "deutan",
+            "ui_font": "Test Sans",
+            "ui_scale": "twice as large",
+            "logo_accent": true,
+            "default_units": "in"
+        });
+        assert!(serde_json::from_value::<Prefs>(saved.clone()).is_err(), "the file as a whole does not read");
+        let p = lenient(&saved);
+        assert_eq!(p.ui_scale, Prefs::default().ui_scale, "the unreadable scale reads as its default");
+        assert_eq!((p.theme.as_str(), p.theme_day.as_str(), p.theme_night.as_str()), ("light", "light", "gruvbox-dark"));
+        assert_eq!((p.accent.as_str(), p.ui_font.as_str(), p.color_vision), ("#22c55e", "Test Sans", ColorVision::Deutan));
+        assert!(p.logo_accent, "SolidCraft's own Appearance setting loads");
+        assert_eq!(p.default_units, "in", "a preference of another page loads");
     }
 }

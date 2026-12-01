@@ -4457,6 +4457,43 @@ fn plane_tool_opens_as_the_method_its_picks_call_for() {
     assert!(pl.normal().cross(Vec3::Z).len() < 1e-6 && (pl.origin.z - 10.0).abs() < 1e-6, "{pl:?}");
 }
 
+/// Ctrl+Z after a pick in Plane takes the pick back, and the window is the method the picks
+/// before it called for again; Ctrl+Y picks it again. The design's history is left alone
+/// (#24385).
+#[test]
+fn plane_tool_undo_takes_back_the_last_pick_before_the_design() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+    let depth = h.app.session.undo.len();
+    h.app.start("construct.plane");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [20, 15, 20]}})).unwrap();
+    h.frames(2);
+    let first = h.app.dialog.as_ref().map(|d| (d.items(), d.command())).unwrap();
+    assert_eq!(first.0.len(), 1, "the top face: {first:?}");
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    h.frames(2);
+    let both = h.app.dialog.as_ref().map(|d| (d.items(), d.command())).unwrap();
+    assert_eq!(both.0.len(), 2, "and the front face: {both:?}");
+    let key = |h: &mut crate::scenario::Harness, key: &str| {
+        h.step(&json!({"key": key, "cmd": true})).unwrap();
+        h.frames(4);
+    };
+    key(&mut h, "Z");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.items(), d.command()), first, "the front face goes, and the method the top face called for is back");
+    assert!(d.auto.is_some(), "the window still stands in for Plane");
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+    key(&mut h, "Y");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.items(), d.command()), both, "Redo picks the front face again");
+}
+
 /// Plane at Angle draws the tilted plane while its dialog is open, when created and when edited,
 /// and redraws it when the angle changes (it used to show only the picked plane and the label).
 #[test]

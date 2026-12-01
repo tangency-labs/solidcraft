@@ -324,7 +324,7 @@ fn component_names(s: &Session) -> BTreeMap<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use crate::Session;
@@ -612,7 +612,7 @@ mod tests {
 
     /// Build a body at `[0..10, 0..10, 15..25]` whose portable B-rep record is structurally valid
     /// but refused by `solidcore-ops`, so `Body::fire_ray` surfaces that conversion refusal.
-    fn body_without_solidcore_form() -> solidcraft_kernel::Body {
+    pub(crate) fn body_without_solidcore_form() -> solidcraft_kernel::Body {
         use solidcore_record::Vec3;
 
         let base = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 10.0, 25.0)).unwrap();
