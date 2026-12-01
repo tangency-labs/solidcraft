@@ -62,12 +62,31 @@ pub(crate) fn host_usable_in(
     app: &SolveApp,
     viewport: Option<Rect>,
 ) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
+    host_usable_with(app, viewport, true)
+}
+
+/// The same region without the floating dialogs: the view's own controls keep their place
+/// under a dialog, which covers them as it covers the rest of the view (#24928).
+pub(crate) fn host_usable_under_windows(
+    app: &SolveApp,
+    viewport: Option<Rect>,
+) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
+    host_usable_with(app, viewport, false)
+}
+
+fn host_usable_with(
+    app: &SolveApp,
+    viewport: Option<Rect>,
+    with_windows: bool,
+) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
     use crate::panel_runtime::{MAX_USABLE_OBSTACLES, egui_rect, logical_rect, resolve_usable_region};
     use solidcraft_engine::panels::{Rule, error};
     let frame = app.universal_panel_frame().ok_or_else(|| error(Rule::Lifecycle, "universal host geometry is unavailable"))?;
     let windows = app.viewport.host_windows.as_ref().ok_or_else(|| error(Rule::CollectionLimit, "persistent window footprint limit"))?;
     let mut obstacles = frame.layout.usable.obstacles.clone();
-    for bounds in occluding_rects(app, true, false, false).into_iter().chain(windows.iter().copied()).chain(app.viewport.host_confirm) {
+    for bounds in
+        occluding_rects(app, true, false, false).into_iter().chain(windows.iter().copied().filter(|_| with_windows)).chain(app.viewport.host_confirm)
+    {
         if !bounds.is_positive() || !bounds.is_finite() || !bounds.intersect(egui_rect(frame.layout.render_domain)).is_positive() {
             continue;
         }

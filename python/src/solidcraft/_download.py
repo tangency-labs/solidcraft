@@ -39,12 +39,15 @@ class DownloadError(RuntimeError):
 
 
 def package_version() -> str:
-    """The SolidCraft version these bindings were generated from (``0.52.0``), or ``""``."""
+    """The SolidCraft release this package belongs to (``0.52.0``, or a nightly's
+    ``0.53.0-nightly.20261130.180.1``), whose files hold its CLI; ``""`` without generated bindings.
+    Bindings generated before ``RELEASE`` existed have only ``VERSION``, the same for a release."""
     try:
-        from ._generated import VERSION
+        from . import _generated
     except ImportError:
         return ""
-    return VERSION if VERSION and VERSION != "0" else ""
+    version = getattr(_generated, "RELEASE", "") or getattr(_generated, "VERSION", "")
+    return version if version and version != "0" else ""
 
 
 def disabled() -> bool:

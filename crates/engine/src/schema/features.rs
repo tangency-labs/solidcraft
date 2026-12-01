@@ -198,9 +198,10 @@ pub struct ExtrudeParams {
     /// How far past `to` to go.
     #[serde(default)]
     pub to_offset: Option<LengthExpr>,
-    /// On a Join To Object, leave the body the `to` pick is on as its own body, so the join
-    /// changes only the bodies in `targets`. Needs a Join with `to`. Default: a call that names
-    /// its targets leaves that body apart; a call that names none takes it too.
+    /// On a Join To Object, leave the bodies the `to` and `to2` picks are on as their own
+    /// bodies, so the join changes only the bodies in `targets`. Needs a Join with `to` or `to2`.
+    /// Default: a call that names its targets leaves those bodies apart; a call that names none
+    /// takes them too.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -972,9 +973,9 @@ pub struct MirrorParams {
     /// Omit to resolve placements from `bodies` names.
     #[serde(default)]
     pub placements: Option<Vec<Vec<u64>>>,
-    /// The plane to mirror across. The mirror follows a construction plane, and an explicit
-    /// plane's origin given as length expressions.
-    pub plane: PlaneParam,
+    /// The plane to mirror across. A picked planar face, construction plane or an explicit
+    /// plane's origin given as length expressions is followed on rebuild.
+    pub plane: PlaneOrFace,
     /// Join each copy to its original. Default: false.
     #[serde(default)]
     pub combine: Option<bool>,

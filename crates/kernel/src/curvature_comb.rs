@@ -58,25 +58,26 @@ fn fractions(density: usize, closed: bool) -> impl Iterator<Item = f64> {
 /// all on one face, the face meeting itself) and a degenerate edge (a pole) are not edges a comb
 /// is drawn on. `None` when the body has no such edge.
 pub fn comb_edge_near(body: &Body, at: Vec3) -> Result<Option<(f64, usize)>> {
-    body.require_brep_query("a curvature comb")?;
-    if !at.is_finite() {
-        return Err(KernelError::Invalid("the point must be finite".into()));
-    }
-    crate::guard("curvature comb pick", || {
-        let mut coarse: Vec<(f64, usize, usize, crate::EdgeCurve)> = Vec::new();
-        for index in 0..body.topology().edge_count() {
-            let Some((curve, d, k)) = coarse_near(body, index, at) else { continue };
-            coarse.push((d, index, k, curve));
+    body.brep_query("a curvature comb", || {
+        if !at.is_finite() {
+            return Err(KernelError::Invalid("the point must be finite".into()));
         }
-        coarse.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut best: Option<(f64, usize)> = None;
-        for (_, index, k, curve) in coarse.iter().take(PICK_REFINED) {
-            let Some(d) = nearest_on(curve, *k, at) else { continue };
-            if best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, *index));
+        crate::guard("curvature comb pick", || {
+            let mut coarse: Vec<(f64, usize, usize, crate::EdgeCurve)> = Vec::new();
+            for index in 0..body.topology().edge_count() {
+                let Some((curve, d, k)) = coarse_near(body, index, at) else { continue };
+                coarse.push((d, index, k, curve));
             }
-        }
-        Ok(best)
+            coarse.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut best: Option<(f64, usize)> = None;
+            for (_, index, k, curve) in coarse.iter().take(PICK_REFINED) {
+                let Some(d) = nearest_on(curve, *k, at) else { continue };
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, *index));
+                }
+            }
+            Ok(best)
+        })
     })
 }
 
@@ -85,11 +86,12 @@ pub fn comb_edge_near(body: &Body, at: Vec3) -> Result<Option<(f64, usize)>> {
 /// [`comb_edge_near`] measures it. `None` for an edge that is a periodic face's own seam or a
 /// pole, or that is not there.
 pub fn edge_distance(body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
-    body.require_brep_query("an edge distance")?;
-    if !at.is_finite() {
-        return Err(KernelError::Invalid("the point must be finite".into()));
-    }
-    crate::guard("edge distance", || Ok(coarse_near(body, edge, at).and_then(|(curve, _, k)| nearest_on(&curve, k, at))))
+    body.brep_query("an edge distance", || {
+        if !at.is_finite() {
+            return Err(KernelError::Invalid("the point must be finite".into()));
+        }
+        crate::guard("edge distance", || Ok(coarse_near(body, edge, at).and_then(|(curve, _, k)| nearest_on(&curve, k, at))))
+    })
 }
 
 /// The point of edge `edge` of `body` (its index in the body's edge order) at the middle of its
@@ -97,11 +99,12 @@ pub fn edge_distance(body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> 
 /// shares with the edges beside it. `None` for an edge that is not there or whose curve does not
 /// evaluate.
 pub fn edge_middle(body: &Body, edge: usize) -> Result<Option<Vec3>> {
-    body.require_brep_query("an edge's middle")?;
-    crate::guard("edge middle", || {
-        let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
-        let [t0, t1] = curve.interval();
-        Ok(curve.point(0.5 * (t0 + t1)).filter(|p| p.is_finite()))
+    body.brep_query("an edge's middle", || {
+        crate::guard("edge middle", || {
+            let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
+            let [t0, t1] = curve.interval();
+            Ok(curve.point(0.5 * (t0 + t1)).filter(|p| p.is_finite()))
+        })
     })
 }
 
