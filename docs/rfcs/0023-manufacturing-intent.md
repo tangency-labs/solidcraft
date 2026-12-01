@@ -252,7 +252,7 @@ Each item also has an optional `visible` boolean (absent means visible), saved w
 
 The change goes in one new file in `crates/doc/src/format/pending/`, per the repository's rule, with an older-design test: a design saved before this change opens with no intent, no mode and no change in any body or history row. Existing designs keep their meaning, so no legacy value is needed for the layer itself. New kinds and new processes are added by name; a reader that does not know a kind or a process keeps it and writes it back untouched.
 
-**Migration of the counterbore bridge flag.** Today `HoleKind::Counterbore { bridge }` carries a print-bridge flag inside the feature. That flag moves into the intent layer. In the same format change, a step turns an older file's flag into a `print_bridge` item (state On) on that hole, in an FDM setup the step creates, or in the first FDM setup if the design already has one. The feature no longer carries the flag. Old files open with the same bridges, now as intent, and the model and history are unchanged.
+**Old designs keep their shape: the counterbore bridge flag.** Today `HoleKind::Counterbore { bridge }` cuts two print layers into the model. Existing designs keep exactly that: the flag stays as a legacy value, and an old bridged counterbore evaluates with its layers cut, so no existing design changes shape. New holes can't set the flag; a printing bridge is manufacturing intent. A one-click, undoable **Move to manufacturing intent** converts one hole on purpose: it clears the flag and adds an On criss-cross print-bridge item in an FDM setup. Intent never alters the B-rep, and an old file is never rewritten into a different shape.
 
 ## 6. Commands
 
@@ -340,7 +340,7 @@ This RFC stores intent **beside** the history, not in it, keyed by persistent fa
 
 **When a name no longer resolves.** The item stays in the list and is reported as not detected (`detected: false`, `active: false`). `intent::detached` picks out the ones that are saved, not switched off and not found. They are never retargeted by guess. They stop `intent.setup.export` (and `file.export` or `file.save_mesh` with `manufacturing_intent: true`) with an error that names each, unless `export_anyway` is set, and the Manufacturing window shows them with a reason. One narrow case: an item saved On that a kind can rebuild from the picked names (`IntentKind::restore`) stays active.
 
-**Save and load.** The format change is one file, `crates/doc/src/format/pending/manufacturing-intent.rs`. It also moves the old `HoleKind::Counterbore { bridge }` flag into `print_bridge` items, held by `F<id>:bore:side:0`. Renaming a body is followed by `Document::rename_intent_body`.
+**Save and load.** The format change is one file, `crates/doc/src/format/pending/manufacturing-intent.rs`. Old counterbore bridge flags are not converted on load (see the legacy note in §4). Renaming a body is followed by `Document::rename_intent_body`.
 
 **Undo.** The commands that write (`intent.set`, `intent.setup.add|set|remove|activate`) are marked undoable in the engine's command table, the same way feature commands are. `intent.setup.export`, `intent.list` and `intent.detect` are not.
 
