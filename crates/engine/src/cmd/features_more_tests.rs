@@ -4936,6 +4936,39 @@ fn a_rib_or_raised_cell_grid_apart_from_its_body_says_it_left_pieces() {
     assert!(warning.contains(&apart(2)) && warning.contains("(New Body makes it a body of its own)"), "{reply}");
 }
 
+/// #13704: a bent surface (a floor, a quarter-cylinder bend of radius 2 and a wall, 8 wide)
+/// thickened towards the bend's axis by the radius or more. The bend's offset is then no face,
+/// so the sheet cannot close along the bend's two open ends: Thicken says that the bend's
+/// offset collapses and names its radius, where it said only that the result is not a closed
+/// solid. Under the radius it builds: by 1, the two 10 long strips and the quarter ring between
+/// the radii 1 and 2, 8 (20 + 3 pi / 4) mm³.
+#[test]
+fn a_surface_thickened_past_its_bends_radius_is_refused_naming_the_radius() {
+    let bent = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0]], "ids": ["a"]}));
+        let half = std::f64::consts::FRAC_1_SQRT_2 * 2.0;
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [half, 2.0 - half], "end": [2, 2], "id": "b"}));
+        run(&mut s, "sketch.line", json!({"points": [[2, 2], [2, 12]], "ids": ["c"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a", "b", "c"], "distance": 8, "body_name": "Sheet"}));
+        s
+    };
+    for t in [-2.0, -3.0] {
+        let mut s = bent();
+        let e = match s.execute("surface.thicken", &json!({"bodies": ["Sheet"], "thickness": t, "body_name": "Slab"})) {
+            Ok(v) => panic!("by {t}: {v}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("collapses") && e.contains("radius of curvature") && !e.contains("not a closed solid"), "by {t}: {e}");
+    }
+    let mut s = bent();
+    run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": -1, "body_name": "Slab"}));
+    let v = 8.0 * (20.0 + 0.75 * std::f64::consts::PI);
+    assert!((body_volume(&s, "Slab") - v).abs() < 1e-6, "{}", body_volume(&s, "Slab"));
+}
+
 /// #6612: an explicitly fixed face extrusion stays on its fixed plane even when the converted
 /// mesh also supports dynamic attachments. A 20 x 20 x 10 block with a bore of
 /// radius 3, through STL and Convert Mesh, joined 5 up from its top face.

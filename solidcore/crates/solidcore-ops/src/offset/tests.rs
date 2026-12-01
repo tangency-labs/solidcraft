@@ -2670,6 +2670,208 @@ fn a_thickened_sheet_that_is_no_solid_is_refused() {
     assert_eq!(y.to_smb(false).unwrap(), before);
 }
 
+/// A bent sheet, as sheet metal is bent: the profile in the xz plane down the line from
+/// (2, 12) to (2, 2), round the quarter circle of radius 2 about (0, 2) to (0, 0) and along
+/// the line to (-10, 0), swept 8 along +y. Three faces meeting tangentially: a floor, a bend (a
+/// quarter of the cylinder of radius 2 about the line through (0, y, 2)) and a wall. The
+/// bend's two arcs are open edges of the sheet.
+fn bent_sheet() -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    extrude(
+        &[
+            Curve::Line {
+                start: [2.0, 0.0, 12.0],
+                end: [2.0, 0.0, 2.0],
+            },
+            // a quarter turn about +y from +x off the centre, down to the floor
+            Curve::Arc {
+                center: [0.0, 0.0, 2.0],
+                axis: [0.0, 1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 2.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [-10.0, 0.0, 0.0],
+            },
+        ],
+        [0.0, 1.0, 0.0],
+        8.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap()
+}
+
+/// The sign of the thickness that thickens [`bent_sheet`] towards its bend's axis.
+const BENT_INSIDE: f64 = -1.0;
+
+/// #13704: [`bent_sheet`] thickened towards its bend's axis by the bend's radius or more. The
+/// bend's offset is then the cylinder's axis or the cylinder turned inside out, no face of
+/// the solid, and its two arcs have no offset to rule a side wall to, so the thickened sheet
+/// was left open there and refused only as `NotSolid`. It is refused for its cause: the
+/// bend, the distance and the bend's radius, 2, which is the size to stay under.
+///
+/// Thinner than the radius it builds, and away from the axis it builds at any thickness: the
+/// section is the two 10 long strips `t` wide and the quarter ring between the radii 2 and
+/// 2 -+ t, so the volume is 8 (20 t + pi (4 - (2 - t)^2) / 4) inside and
+/// 8 (20 t + pi ((2 + t)^2 - 4) / 4) outside.
+#[test]
+fn a_bent_sheet_thickened_past_its_bend_is_refused_naming_the_radius() {
+    all_fixes();
+    let sheet = bent_sheet();
+    let o = order(&sheet);
+    // the bend alone spans x from 0 to 2 and z from 0 to 2
+    let bend = face(&sheet, &o, |bx| {
+        bx.min().x.abs() < 1e-9
+            && (bx.max().x - 2.0).abs() < 1e-9
+            && (bx.max().z - 2.0).abs() < 1e-9
+    });
+    for t in [2.0, 2.5, 3.0] {
+        let sheet = bent_sheet();
+        let before = sheet.to_smb(false).unwrap();
+        match thicken(&sheet, BENT_INSIDE * t, false) {
+            Err(Error::OffsetRefused {
+                face: Some(f),
+                why: crate::OffsetRefusal::Collapses { distance, radius },
+            }) => {
+                assert_eq!(f, bend, "by {t}");
+                assert!((distance.abs() - t).abs() < 1e-12, "by {t}: {distance}");
+                assert!((radius - 2.0).abs() < 1e-9, "by {t}: {radius}");
+            }
+            other => panic!("by {t}: {other:?}"),
+        }
+        assert_eq!(sheet.to_smb(false).unwrap(), before, "by {t}");
+    }
+    for (t, v) in [
+        (BENT_INSIDE, 8.0 * (20.0 + 0.75 * PI)),
+        (BENT_INSIDE * 1.9, 8.0 * (38.0 + 0.25 * PI * (4.0 - 0.01))),
+        (-BENT_INSIDE, 8.0 * (20.0 + 1.25 * PI)),
+        (-3.0 * BENT_INSIDE, 8.0 * (60.0 + 0.25 * PI * 21.0)),
+    ] {
+        let sheet = bent_sheet();
+        thicken(&sheet, t, false).unwrap_or_else(|e| panic!("by {t}: {e:?}"));
+        assert!(
+            rel(volume(&sheet), v) < 1e-9,
+            "by {t}: {} against {v}",
+            volume(&sheet)
+        );
+    }
+}
+
+/// The quarter circle of radius 5 about the origin from (5, 0, 0) up to (0, 0, 5), turned
+/// once about z: the upper half of the sphere of radius 5, one face whose only edge, the
+/// equator, is open.
+fn half_sphere_sheet() -> Body {
+    use crate::sweep::{revolve, Curve};
+    revolve(
+        &[Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: PI / 2.0,
+        }],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        2.0 * PI,
+        false,
+    )
+    .unwrap()
+}
+
+/// The sign of the thickness that thickens [`half_sphere_sheet`] towards its centre.
+const HALF_SPHERE_INSIDE: f64 = -1.0;
+
+/// #13704: [`half_sphere_sheet`] thickened to its centre. The face's offset is the centre, a
+/// point, so the equator has no offset to rule a side wall to: refused as the collapse it
+/// is, naming the sphere's radius, 5, where it was `NotSolid`. Thickened 1 towards the
+/// centre it is the half shell between the radii 4 and 5, 2 pi (125 - 64) / 3.
+#[test]
+fn a_hemisphere_thickened_to_its_centre_is_refused_naming_the_radius() {
+    all_fixes();
+    let sheet = half_sphere_sheet();
+    let before = sheet.to_smb(false).unwrap();
+    match thicken(&sheet, HALF_SPHERE_INSIDE * 5.0, false) {
+        Err(Error::OffsetRefused {
+            face: Some(0),
+            why: crate::OffsetRefusal::Collapses { distance, radius },
+        }) => {
+            assert!((distance.abs() - 5.0).abs() < 1e-12, "{distance}");
+            assert!((radius - 5.0).abs() < 1e-9, "{radius}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(sheet.to_smb(false).unwrap(), before);
+    let sheet = half_sphere_sheet();
+    thicken(&sheet, HALF_SPHERE_INSIDE, false).unwrap();
+    let v = 2.0 * PI * (125.0 - 64.0) / 3.0;
+    assert!(
+        rel(volume(&sheet), v) < 1e-9,
+        "{} against {v}",
+        volume(&sheet)
+    );
+}
+
+/// A cup with a hole in its floor: the profile in the xz plane along the line from (1, 0) to
+/// (4, 0), round the quarter circle of radius 2 about (4, 2) to (6, 2) and up the line to
+/// (6, 10), turned once about z. Its bend is a quarter of a torus's tube that closes on
+/// itself round the axis, so it has no open edge: the sheet's open edges are the hole's rim,
+/// on the floor, and the cup's rim, on the wall.
+fn cup_sheet() -> Body {
+    use crate::sweep::{revolve, Curve};
+    revolve(
+        &[
+            Curve::Line {
+                start: [1.0, 0.0, 0.0],
+                end: [4.0, 0.0, 0.0],
+            },
+            Curve::Arc {
+                center: [4.0, 0.0, 2.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [0.0, 0.0, -1.0],
+                radius: 2.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [6.0, 0.0, 2.0],
+                end: [6.0, 0.0, 10.0],
+            },
+        ],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        2.0 * PI,
+        false,
+    )
+    .unwrap()
+}
+
+/// The sign of the thickness that thickens [`cup_sheet`] into the cup.
+const CUP_INSIDE: f64 = -1.0;
+
+/// The refusal of a collapsed face with an open edge leaves a collapsed face without one
+/// alone: [`cup_sheet`] thickened 3 into the cup, past its bend's radius 2, still builds, the
+/// floor's and the wall's offsets meeting in a sharp edge where the bend was.
+///
+/// Its section in the (rho, z) half plane is the floor's strip, 1 <= rho <= 3 under z = 3,
+/// and the block 3 <= rho <= 6 under z = 10 less the corner outside the bend: the square
+/// 4 <= rho <= 6, z <= 2 less the quarter disc of radius 2 about (4, 2). Turned about z
+/// (Pappus, the quarter disc's centroid 8 / (3 pi) from its centre): 24 pi + 270 pi -
+/// (40 pi - 2 pi^2 (4 + 8 / (3 pi))) = 778 pi / 3 + 8 pi^2.
+#[test]
+fn a_cup_thickened_past_its_bend_still_builds() {
+    all_fixes();
+    let cup = cup_sheet();
+    thicken(&cup, CUP_INSIDE * 3.0, false).unwrap();
+    let v = 778.0 * PI / 3.0 + 8.0 * PI * PI;
+    assert!(rel(volume(&cup), v) < 1e-9, "{} against {v}", volume(&cup));
+}
+
 /// #23139's sections, at y = 0, 66, 160 and 240: the 16 control points of a closed uniform
 /// cubic spline round a superellipse of exponent 2.6 (half-widths 190, 200, 190 and 150,
 /// heights 95, 100, 90 and 70 above z = 0 and 75, 105, 100 and 80 below), as the report's
