@@ -124,9 +124,6 @@ impl ScreenSession {
             Some(path) => {
                 let opened = std::fs::File::open(path).map_err(|e| HostError::InvalidInput { field: "file".into(), reason: e.to_string() })?;
                 let size = opened.metadata().map_err(|e| HostError::InvalidInput { field: "file".into(), reason: e.to_string() })?.len();
-                if size > craft_plugin::MAX_IMPORT_INPUT_BYTES {
-                    return Err(limit("the picked file is larger than 1 GiB"));
-                }
                 let name = path.file_name().map(|n| n.to_string_lossy().chars().take(255).collect()).unwrap_or_default();
                 Some((opened, name, size))
             }
