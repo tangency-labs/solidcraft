@@ -24,7 +24,8 @@ use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigi
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind, HeldEdge,
-    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody, Validity,
+    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody, UnitNormal,
+    Validity,
 };
 
 /// The probe kernel's name.
@@ -330,7 +331,11 @@ impl HeldBody for ProbeBox {
             near(point[k], if s == 1 { self.max[k] } else { self.min[k] })
         });
         Some(Ok(match on {
-            Some(f) => ClassifiedPoint::On { face: face_id(f) as usize },
+            Some(f) => {
+                let (k, side) = axis_side(f);
+                let normal = UnitNormal { value: axis(k, if side == 1 { 1.0 } else { -1.0 }), bound: 0.0 };
+                ClassifiedPoint::On { face: face_id(f) as usize, normal }
+            }
             None => ClassifiedPoint::Inside,
         }))
     }
