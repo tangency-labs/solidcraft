@@ -217,6 +217,17 @@ fn concentric_mate_dialog_exposes_lock_rotation_and_loads_its_saved_state() {
     assert_eq!(commands[0].1["lock_rotation"], false);
 }
 
+
+#[test]
+fn rigid_subassemblies_option_is_sent_for_new_mates() {
+    let mut app = plate_and_block();
+    picked(&mut app);
+    form(&mut app).rigid_subassemblies = true;
+    let commands = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].0, "assembly.constraint.create");
+    assert_eq!(commands[0].1["rigid_subassemblies"], true);
+}
+
 /// The status line reads the preview's reply while a rule is previewed, and the saved design
 /// otherwise; it is drawn inside the dialog.
 #[test]
