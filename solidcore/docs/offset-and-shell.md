@@ -377,6 +377,22 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   [booleans.md](booleans.md) §6). A boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
+- **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
+  bridged: a cap from the edge to its offset, one wall away, so the wall ends square
+  (`edgeuse_offset`'s shell-tangent gap, `reconcile_shell_tangent_rails`). A round is never
+  continued past its tangent line, whether its offset turns away from the open face or curls
+  back through it. A wall that is straight across the edge is: where its offset is a plane,
+  cone or cylinder whose lines across the edge (the plane's trace in the normal section, a
+  ruling) are certified to cross the open face's quadric on that face's side, for every point
+  of the edge and by more than the body's tolerance (`reach/opening.rs`, `opening_crossing`:
+  interval arithmetic over pieces of the edge, never samples), the edge is mated as one whose
+  faces meet at an angle, on the open face's side of the old edge, and the open face keeps the
+  zone up to the crossing (a capsule open at its dome,
+  `a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_the_inner_wall`,
+  `solidcore-ops/src/offset/tests.rs`). The crossing is not proved to lie inside the open
+  face's own boundary: where the offset with such edges mated is refused, it is made again
+  with every one bridged (`shell_offset_bridging_where_refused`, `p2.rs`), and that offset or
+  its refusal stands.
 - **The merge** joins the offset faces into one body. When it leaves two or more finite regions,
   an inset solid offset keeps those `cavity::is_cavity_region` finds cavity: a region with a face
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
