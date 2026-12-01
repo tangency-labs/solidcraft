@@ -4014,6 +4014,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     show_rename(app, ctx);
     crate::design_properties::show_object(app, ctx);
     crate::quick_menu::watch(app, ctx);
+    show_selection_corner(app, ctx);
     if app.viewport.context_menu.is_none() {
         return;
     }
@@ -4022,7 +4023,132 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         close_on_input_elsewhere(app, ctx);
         return;
     }
+    if app.menu.target == Target::Quick && app.menu.quick.compact {
+        let Some(at) = app.viewport.context_menu else { return };
+        show_selection_toolbar(app, ctx, at);
+        return;
+    }
     show_menu(app, ctx);
+}
+
+fn draw_selection_breadcrumbs(ui: &mut egui::Ui, crumbs: &[(String, Sel)]) -> Option<Sel> {
+    let mut selected = None;
+    ui.horizontal_wrapped(|ui| {
+        for (index, (name, item)) in crumbs.iter().enumerate() {
+            if index != 0 {
+                ui.label("›");
+            }
+            let label = if name.chars().count() > 24 {
+                format!("{}…", name.chars().take(23).collect::<String>())
+            } else {
+                name.clone()
+            };
+            if ui.small_button(label).on_hover_text(name).clicked() {
+                selected = Some(item.clone());
+            }
+        }
+    });
+    selected
+}
+
+fn select_breadcrumb(app: &mut SolveApp, selected: Sel) {
+    let _ = app.run("select.set", json!({ "items": [selected] }));
+    app.menu.quick.remember_selection(&app.session.selection);
+}
+
+fn show_selection_corner(app: &mut SolveApp, ctx: &egui::Context) {
+    if !app.preferences.selection_breadcrumbs
+        || app.preferences.selection_breadcrumbs_at_pointer
+        || app.home.open
+        || app.tool.is_some()
+        || app.dialog.is_some()
+    {
+        return;
+    }
+    let Some(view) = app.viewport.rect else { return };
+    crate::browser::prepare_body_paths_with(app, Some(ctx));
+    let crumbs = crate::quick_menu::breadcrumbs(app);
+    if crumbs.is_empty() {
+        return;
+    }
+    let mut selected = None;
+    Container::new(ctx, Surface::Popup)
+        .area(egui::Id::new("sc_selection_breadcrumbs"))
+        .fixed_pos(view.left_top() + egui::vec2(12.0, 12.0))
+        .constrain(true)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            selected = draw_selection_breadcrumbs(ui, &crumbs);
+        });
+    if let Some(item) = selected {
+        select_breadcrumb(app, item);
+    }
+}
+
+/// The compact selection menu: a placement trail plus the commands that accept the current pick.
+fn show_selection_toolbar(app: &mut SolveApp, ctx: &egui::Context, at: Pos2) {
+    crate::browser::prepare_body_paths_with(app, Some(ctx));
+    let crumbs = if app.preferences.selection_breadcrumbs && app.preferences.selection_breadcrumbs_at_pointer {
+        crate::quick_menu::breadcrumbs(app)
+    } else {
+        Vec::new()
+    };
+    let mut actions: Vec<_> = crate::quick_menu::fitting(app).into_iter().filter(|item| item.enabled).collect();
+    let more = actions.len() > 6;
+    actions.truncate(6);
+    if crumbs.is_empty() && actions.is_empty() {
+        close(app);
+        return;
+    }
+
+    let mut selected = None;
+    let mut picked = None;
+    let mut show_all = false;
+    let mut output_rect = egui::Rect::NOTHING;
+    let output = Container::new(ctx, Surface::Popup)
+        .area(egui::Id::new("sc_selection_toolbar"))
+        .fixed_pos(at + egui::vec2(12.0, 12.0))
+        .constrain(true)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_max_width(340.0);
+            if !crumbs.is_empty() {
+                selected = draw_selection_breadcrumbs(ui, &crumbs);
+            }
+            if !actions.is_empty() {
+                if !crumbs.is_empty() {
+                    ui.separator();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for item in &actions {
+                        let label = solidcraft_ui_text::tr_command(&item.id, &item.label);
+                        if ui.small_button(label).on_hover_text(item.tip.as_deref().unwrap_or(&item.label)).clicked() {
+                            picked = Some(item.clone());
+                        }
+                    }
+                    if more && ui.small_button("More…").clicked() {
+                        show_all = true;
+                    }
+                });
+            }
+        });
+    output_rect = output.response.rect;
+
+    if let Some(item) = selected {
+        select_breadcrumb(app, item);
+    } else if show_all {
+        app.menu.quick.compact = false;
+        ctx.request_repaint();
+    } else if let Some(item) = picked {
+        close(app);
+        run_item(app, &item, at);
+    } else {
+        let pointer = ctx.pointer_hover_pos();
+        let dismiss = ctx.input(|i| i.key_pressed(egui::Key::Escape) || (i.pointer.any_pressed() && !pointer.is_some_and(|p| output_rect.contains(p))));
+        if dismiss || crate::quick_menu::left(output_rect, pointer) {
+            close(app);
+        }
+    }
 }
 
 /// Draw the open menu in `ctx`'s window and act on its picks and on clicks outside it.
