@@ -1071,10 +1071,11 @@ pub(crate) fn fit_cubics(points: &[Vec2], periodic: bool) -> Vec<Seg2> {
         let p = (c..k).max_by(|x, y| a[*x][c].abs().total_cmp(&a[*y][c].abs())).unwrap();
         a.swap(c, p);
         r.swap(c, p);
+        let pivot = a[c].clone();
         for row in c + 1..k {
-            let f = a[row][c] / a[c][c];
-            for j in c..k {
-                a[row][j] -= f * a[c][j];
+            let f = a[row][c] / pivot[c];
+            for (v, p) in a[row].iter_mut().zip(&pivot).skip(c).take(k - c) {
+                *v -= f * p;
             }
             r[row] = r[row] - r[c] * f;
         }
@@ -1082,8 +1083,8 @@ pub(crate) fn fit_cubics(points: &[Vec2], periodic: bool) -> Vec<Seg2> {
     let mut x = vec![Vec2::ZERO; k];
     for c in (0..k).rev() {
         let mut v = r[c];
-        for j in c + 1..k {
-            v = v - x[j] * a[c][j];
+        for (xj, aj) in x.iter().zip(&a[c]).skip(c + 1).take(k - c - 1) {
+            v -= *xj * *aj;
         }
         x[c] = v * (1.0 / a[c][c]);
     }
