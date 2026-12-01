@@ -9,6 +9,9 @@
 //! sorted coordinates per axis, so a plane is nudged off the vertices by the same rule as the
 //! B-rep sectioner ([`crate::flat::section`]). The triangles a plane may cut are found through
 //! per-axis buckets ([`Buckets`]), built on the first query along that axis.
+//! [`MeshSection::cut`] cuts those triangles into [`Segment`]s between [`Node`]s, a node being
+//! the crossed edge (its welded ids in ascending order), by a sign rule that never leaves a
+//! vertex on the plane.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -321,6 +324,87 @@ impl MeshSection {
         let sorted = self.sorted.get(i).map_or(&[][..], Vec::as_slice);
         nudge(sorted, lo, hi, at)
     }
+
+    /// The segments the plane square to `axis` at `plane` cuts out of the mesh, one per cut
+    /// triangle, in slice coordinates (`u`, `v` of [`Axis::directions`]). `plane` is used as
+    /// given (nudge it first with [`MeshSection::nudged`]).
+    ///
+    /// Sign rule: a vertex is above the plane when `coord - plane >= 0`, else below, so every
+    /// vertex has one side shared by all its triangles and adjacent triangles agree whether
+    /// their common edge is crossed. A triangle with corners on both sides crosses exactly two
+    /// edges; one on the plane counts as above, which may give a zero-length segment whose ends
+    /// still chain. Triangle winding is never read.
+    pub fn cut(&mut self, axis: Axis, plane: f64) -> Vec<Segment> {
+        let i = axis.index();
+        let (_, u, v) = axis.directions();
+        let mut out = Vec::new();
+        for t in self.candidates(axis, plane) {
+            let Some(&[a, b, c]) = self.triangles.get(t) else {
+                continue;
+            };
+            let mut ends = [(a, b), (b, c), (c, a)]
+                .into_iter()
+                .filter_map(|(p, q)| crossing(&self.points, i, plane, (u, v), p, q));
+            if let (Some(from), Some(to)) = (ends.next(), ends.next()) {
+                out.push(Segment {
+                    ends: [from, to],
+                    triangle: t,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// One end of a section segment: the mesh edge the plane crosses there and where.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Node {
+    /// The crossed edge's welded vertex ids, ascending: the same key in every triangle sharing
+    /// the edge.
+    pub edge: [usize; 2],
+    /// The crossing point in slice coordinates (mm), computed from the edge in canonical order,
+    /// so bitwise the same in every triangle sharing the edge.
+    pub at: [f64; 2],
+}
+
+/// The piece of a section one triangle gives: from one crossed edge to the other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Segment {
+    /// The two ends.
+    pub ends: [Node; 2],
+    /// The cut triangle (an index into [`MeshSection::triangles`]).
+    pub triangle: usize,
+}
+
+/// Where the plane at `plane` along axis `i` crosses the edge between vertices `a` and `b`,
+/// projected on `(u, v)`; `None` when both ends are on the same side by the sign rule.
+fn crossing(
+    points: &[[f64; 3]],
+    i: usize,
+    plane: f64,
+    (u, v): ([f64; 3], [f64; 3]),
+    a: usize,
+    b: usize,
+) -> Option<Node> {
+    let edge = if a < b { [a, b] } else { [b, a] };
+    let [lo, hi] = edge;
+    let p = *points.get(lo)?;
+    let q = *points.get(hi)?;
+    let dp = p.get(i)? - plane;
+    let dq = q.get(i)? - plane;
+    if (dp >= 0.0) == (dq >= 0.0) {
+        return None;
+    }
+    // the signs differ, so `dp - dq` is not zero
+    let s = dp / (dp - dq);
+    let [px, py, pz] = p;
+    let [qx, qy, qz] = q;
+    let (x, y, z) = (px + (qx - px) * s, py + (qy - py) * s, pz + (qz - pz) * s);
+    let dot = |[dx, dy, dz]: [f64; 3]| x * dx + y * dy + z * dz;
+    Some(Node {
+        edge,
+        at: [dot(u), dot(v)],
+    })
 }
 
 /// The weld grid key of `p`. Finite points only; a coordinate beyond the i64 range saturates.
@@ -705,5 +789,125 @@ mod tests {
         let m = MeshSection::new(&[], &[], 0.01, None).unwrap();
         assert!(m.bounds().iter().all(|c| c.is_nan()));
         assert!(m.triangles().is_empty());
+    }
+
+    /// An octahedron with tips at distance `r` on each axis: 6 corners, 8 outward triangles.
+    fn octahedron(r: f64) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        let p = vec![
+            [r, 0.0, 0.0],
+            [0.0, r, 0.0],
+            [-r, 0.0, 0.0],
+            [0.0, -r, 0.0],
+            [0.0, 0.0, r],
+            [0.0, 0.0, -r],
+        ];
+        let t = vec![
+            [0, 1, 4],
+            [1, 2, 4],
+            [2, 3, 4],
+            [3, 0, 4],
+            [1, 0, 5],
+            [2, 1, 5],
+            [3, 2, 5],
+            [0, 3, 5],
+        ];
+        (p, t)
+    }
+
+    /// Checks that every node of `segs` is used exactly twice with bitwise the same point (a
+    /// closed section), and returns the number of distinct nodes.
+    fn closed_nodes(segs: &[Segment]) -> usize {
+        let mut ends: Vec<Node> = segs.iter().flat_map(|s| s.ends).collect();
+        ends.sort_by_key(|n| n.edge);
+        let mut nodes = 0;
+        for run in ends.chunk_by(|a, b| a.edge == b.edge) {
+            assert_eq!(run.len(), 2, "node {:?} used twice", run[0].edge);
+            assert_eq!(run[0].at.map(f64::to_bits), run[1].at.map(f64::to_bits));
+            nodes += 1;
+        }
+        nodes
+    }
+
+    fn zero_length(segs: &[Segment]) -> usize {
+        segs.iter().filter(|s| s.ends[0].at == s.ends[1].at).count()
+    }
+
+    #[test]
+    fn mesh_section_cut_cube_segment_counts() {
+        let (p, t) = cube(20.0);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let on_square = |segs: &[Segment]| {
+            segs.iter().flat_map(|s| s.ends).all(|n| {
+                let [u, v] = n.at;
+                (u.abs().max(v.abs()) - 10.0).abs() < 1e-12
+            })
+        };
+        // through no vertex: the 8 side triangles, 4 vertical edges + 4 side diagonals
+        let s = m.cut(Axis::Z, 0.0);
+        assert_eq!(s.len(), 8);
+        assert_eq!(closed_nodes(&s), 8);
+        assert_eq!(zero_length(&s), 0);
+        assert!(on_square(&s));
+        // on the top face (not nudged): its corners count as above, so the side triangles are
+        // cut at the top; the 4 with one top corner give zero-length segments
+        let s = m.cut(Axis::Z, 10.0);
+        assert_eq!(s.len(), 8);
+        assert_eq!(closed_nodes(&s), 8);
+        assert_eq!(zero_length(&s), 4);
+        assert!(on_square(&s));
+        // on the bottom face every corner is above: nothing
+        assert!(m.cut(Axis::Z, -10.0).is_empty());
+        assert!(m.cut(Axis::Z, 10.5).is_empty());
+        // along X the slice coordinates are (y, z)
+        let s = m.cut(Axis::X, 3.0);
+        assert_eq!(s.len(), 8);
+        assert_eq!(closed_nodes(&s), 8);
+        assert!(on_square(&s));
+        assert!(s.iter().all(|s| s.triangle < m.triangles().len()));
+    }
+
+    #[test]
+    fn mesh_section_cut_octahedron_segment_counts() {
+        let (p, t) = octahedron(10.0);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        // at the equator its 4 corners count as above: the lower 4 triangles give the square
+        let s = m.cut(Axis::Z, 0.0);
+        assert_eq!(s.len(), 4);
+        assert_eq!(closed_nodes(&s), 4);
+        assert_eq!(zero_length(&s), 0);
+        let mut corners: Vec<[f64; 2]> = s.iter().flat_map(|s| s.ends).map(|n| n.at).collect();
+        corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        corners.dedup();
+        assert_eq!(
+            corners,
+            vec![[-10.0, 0.0], [0.0, -10.0], [0.0, 10.0], [10.0, 0.0]]
+        );
+        // halfway up: a diamond |u| + |v| = 5 from the upper 4 triangles
+        let s = m.cut(Axis::Z, 5.0);
+        assert_eq!(s.len(), 4);
+        assert_eq!(closed_nodes(&s), 4);
+        assert!(s
+            .iter()
+            .flat_map(|s| s.ends)
+            .all(|n| (n.at[0].abs() + n.at[1].abs() - 5.0).abs() < 1e-12));
+        // at the top tip: 4 zero-length segments there, still closed, never a refusal
+        let s = m.cut(Axis::Z, 10.0);
+        assert_eq!(s.len(), 4);
+        assert_eq!(closed_nodes(&s), 4);
+        assert_eq!(zero_length(&s), 4);
+        assert!(s.iter().flat_map(|s| s.ends).all(|n| n.at == [0.0, 0.0]));
+        // at the bottom tip every corner is above: nothing
+        assert!(m.cut(Axis::Z, -10.0).is_empty());
+        // along X the slice coordinates are (y, z): the tips at y = ±10, z = ±10
+        let s = m.cut(Axis::X, 0.0);
+        assert_eq!(s.len(), 4);
+        assert_eq!(closed_nodes(&s), 4);
+        let mut corners: Vec<[f64; 2]> = s.iter().flat_map(|s| s.ends).map(|n| n.at).collect();
+        corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        corners.dedup();
+        assert_eq!(
+            corners,
+            vec![[-10.0, 0.0], [0.0, -10.0], [0.0, 10.0], [10.0, 0.0]]
+        );
     }
 }
