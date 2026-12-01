@@ -1205,6 +1205,60 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
         .map(|f| f.size)
 }
 
+/// The angle (radians, in `(0, pi)`) between the two faces a bead on `edge_id` of `target` lies
+/// between (`pair` when given, else the edge's two faces), at the middle of the edge: the angle
+/// between the directions from the edge into each face, square to the edge, on the side the
+/// bead lies ([`bead_pair`]). An application sizing a bead by its throat reads it here. Only
+/// reads `target`.
+///
+/// # Errors
+///
+/// Those of the pair: invalid input for faces that are not two different faces of the edge,
+/// no pair on an edge with more than two faces, no inside corner between them, or another face
+/// standing in their corner.
+pub fn pair_angle(
+    k: &Kernel,
+    target: &Brep,
+    edge_id: EdgeId,
+    pair: Option<[FaceId; 2]>,
+) -> Result<f64> {
+    let middle = edge::interval(target, edge_id)?.evaluate(0.5);
+    let [first, second] = bead_pair(k, target, edge_id, pair, middle)?;
+    // from the sine and the cosine, so no rounding past 1 needs a clamp
+    let (a, b) = (first.into, second.into);
+    Ok(det::atan2(a.cross(b).length(), a.dot(b)))
+}
+
+/// The inside corners at `edge_id` of `target` a bead can lie in: every two different faces of
+/// the edge that bound an inside corner with no other face of the edge standing in it
+/// ([`bead_pair`] at the middle of the edge), each pair in the order of the faces in `target`'s
+/// face list, the corners in the order of their first face, then their second. An edge between
+/// two faces gives one corner (none on an outside or tangent edge); a T of sheets (three faces
+/// at one edge) gives two, one each side of its stem. Only reads `target`.
+///
+/// # Errors
+///
+/// Those of the edge uses and the faces' reads.
+pub fn inside_corners(k: &Kernel, target: &Brep, edge_id: EdgeId) -> Result<Vec<[FaceId; 2]>> {
+    let faces = edge_faces(target, edge_id)?;
+    let order = target.face_list();
+    let rank = |f: &FaceId| order.iter().position(|g| g == f);
+    let mut sorted = faces;
+    sorted.sort_by_key(rank);
+    let middle = edge::interval(target, edge_id)?.evaluate(0.5);
+    let mut corners = Vec::new();
+    for (i, &f) in sorted.iter().enumerate() {
+        for &g in sorted.iter().skip(i + 1) {
+            match bead_pair(k, target, edge_id, Some([f, g]), middle) {
+                Ok(_) => corners.push([f, g]),
+                Err(e) if e.kind() == crate::error::ErrorKind::InvalidInput => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(corners)
+}
+
 /// The weld bead along `edges` of `target` as one body of its own, built on the foot blend
 /// (#15129, [`crate::blend::foot_blend`]): along each edge, at every station, each toe lies on
 /// its face at its leg's distance from the root, measured straight in the plane square to the

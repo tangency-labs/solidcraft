@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use solidcore::math::det;
-use solidcore_ops::bead::{beads, Joint};
+use solidcore_ops::bead::{beads, inside_corners, pair_angle, weld_body, End, Joint, Run, Size};
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::{edge_faces_along, make_box, Body, Error, FitKind};
 
@@ -438,4 +438,101 @@ fn bad_arguments_are_refused() {
         let got = beads(&bodies, &joints, h);
         assert!(matches!(got, Err(Error::Argument)), "{got:?}");
     }
+}
+
+/// The record index of the edge of `body`'s record through `p`, and the record's order.
+fn record_edge_at(body: &Body, p: [f64; 3]) -> (usize, solidcore_ops::Order) {
+    let (record, order) = body.to_record().unwrap();
+    let e = (0..record.edges.len())
+        .find(|&e| solidcore_ops::pick::stored_edge(&record, e, p).unwrap())
+        .unwrap();
+    (e, order)
+}
+
+/// One weld's beads as one body ([`weld_body`]), by record indices: a throat gives the legs of
+/// its angle (here 90 degrees: `a sqrt 2`), spans lay their share of the edge, shaped ends take
+/// from the spans' ends, and the tee is left as it was whatever is built or refused. The tee's
+/// corner is its one inside corner, at 90 degrees.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed forms
+fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
+    let t = tee(0.0);
+    // the record names the edges and faces; making it gives the union's edge uses the uv curves
+    // it left out (as every body SolidCraft holds already has), so the bytes are read after it
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let before = t.to_smb(false).unwrap();
+    let corners = inside_corners(&t, &order, e).unwrap();
+    assert_eq!(corners.len(), 1, "{corners:?}");
+    let angle = pair_angle(&t, &order, e, None).unwrap();
+    assert!(
+        (angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12,
+        "{angle}"
+    );
+    let triangle = LEG * LEG / 2.0;
+    let run = |size| Run {
+        edge: e,
+        faces: None,
+        size,
+    };
+    let square = [End::Square; 2];
+    for size in [Size::Legs([LEG, LEG]), Size::Throat(LEG / 2.0_f64.sqrt())] {
+        let bead = weld_body(&t, &order, &[run(size)], 0.0, &[], square).unwrap();
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-12).unwrap();
+        assert!(close(v, triangle * LENGTH), "{size:?}: {v}");
+    }
+    let spans = [[0.1, 0.4], [0.6, 0.9]];
+    let bead = weld_body(
+        &t,
+        &order,
+        &[run(Size::Legs([LEG, LEG]))],
+        0.0,
+        &spans,
+        square,
+    )
+    .unwrap();
+    let v = bead.volume(1e-12).unwrap();
+    assert!(close(v, triangle * LENGTH * 0.6), "spans: {v}");
+    for ends in [[End::Taper; 2], [End::Round; 2]] {
+        let shaped = weld_body(
+            &t,
+            &order,
+            &[run(Size::Legs([LEG, LEG]))],
+            1.0,
+            &spans,
+            ends,
+        )
+        .unwrap();
+        shaped.check_solid().unwrap();
+        assert!(shaped.volume(1e-12).unwrap() > 0.0, "{ends:?}");
+    }
+    for (runs, sagitta, spans) in [
+        (vec![], 0.0, vec![]),
+        (vec![run(Size::Throat(f64::NAN))], 0.0, vec![]),
+        (vec![run(Size::Legs([LEG, 0.0]))], 0.0, vec![]),
+        (
+            vec![Run {
+                edge: usize::MAX,
+                faces: None,
+                size: Size::Legs([LEG, LEG]),
+            }],
+            0.0,
+            vec![],
+        ),
+        (vec![run(Size::Legs([LEG, LEG]))], f64::INFINITY, vec![]),
+        (
+            vec![run(Size::Legs([LEG, LEG]))],
+            0.0,
+            vec![[0.5, f64::NAN]],
+        ),
+    ] {
+        assert!(
+            matches!(
+                weld_body(&t, &order, &runs, sagitta, &spans, square),
+                Err(Error::Argument)
+            ),
+            "{runs:?} {sagitta} {spans:?}"
+        );
+    }
+    assert_eq!(t.to_smb(false).unwrap(), before, "the tee changed");
 }
