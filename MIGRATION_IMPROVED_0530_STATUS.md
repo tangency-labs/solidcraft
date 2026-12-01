@@ -10,7 +10,7 @@ The base was verified against the upstream tag: before edits, the fork branch's 
 ## Ported in this branch
 
 ### Batch Ground / Unground
-Adds engine command `occurrence.ground_selected`.
+Adds engine command `occurrence.ground_selected` and exposes it in the viewport multi-selection context menu.
 
 - Accepts explicit occurrence IDs for a multi-selection.
 - Validates every ID and linked-occurrence restriction before changing any placement.
@@ -26,12 +26,14 @@ Files changed:
 - `crates/engine/src/cmd/component.rs`
 - `crates/engine/src/schema/component.rs`
 - `crates/engine/src/cmd/component_drag_tests.rs`
+- `crates/ui-egui/src/context_menu.rs`
 
 Tests added:
 - mixed-state default toggle, explicit state, and duplicate ID handling
 - invalid ID fails before partially changing the set
+- viewport multi-selection exposes the action and toggles the selected placements without changing an unselected occurrence
 
-**UI integration is not yet done.** The command accepts occurrence IDs; the next step is to add a context-menu/selection-toolbar action that resolves selected occurrence paths and calls this command.
+**UI integration:** the viewport context menu now offers Ground Selected / Unground Selected when more than one occurrence is selected. It resolves selected occurrence paths and selected body/face/edge owners to occurrence IDs. The browser tree multi-selection menu is not yet wired to this command.
 
 ## Existing 0.53.0 features — preserve upstream
 
