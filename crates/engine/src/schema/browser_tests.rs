@@ -94,7 +94,7 @@ fn find_strict_keeps_todays_errors() {
         ("browser.find", json!({"kinds": ["bodies"]})),
         ("browser.find", json!({"kinds": [1]})),
         ("browser.find", json!({"kinds": [null]})),
-        ("browser.find", json!({"kinds": ["body", "body", "body", "body", "body", "body"]})),
+        ("browser.find", json!({"kinds": ["body", "body", "body", "body", "body", "body", "body"]})),
     ]);
 }
 

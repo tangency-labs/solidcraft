@@ -106,6 +106,7 @@ pub(crate) struct Hits {
     /// holds one): only those fold during a search.
     holds: HashSet<Vec<u64>>,
     joints: HashSet<u64>,
+    features: HashMap<Vec<u64>, HashSet<u64>>,
 }
 
 fn folder_index(folder: &str) -> usize {
@@ -131,6 +132,7 @@ impl Hits {
             matched: HashSet::new(),
             holds: HashSet::new(),
             joints: HashSet::new(),
+            features: HashMap::new(),
         };
         for f in &search.found {
             for depth in 1..=f.path.len() {
@@ -148,6 +150,13 @@ impl Hits {
                 }
                 Kind::Joint => {
                     hits.joints.extend(f.key.parse::<u64>().ok());
+                    continue;
+                }
+                Kind::Feature => {
+                    hits.holds.insert(f.path.clone());
+                    if let Ok(id) = f.key.parse::<u64>() {
+                        hits.features.entry(f.path.clone()).or_default().insert(id);
+                    }
                     continue;
                 }
                 Kind::Body => 0,
@@ -211,6 +220,10 @@ impl Hits {
         self.search.found.iter().any(|f| matches!(&f.item, Some(Sel::Body { name }) if name == world))
     }
 
+    pub(crate) fn feature_ids(&self, path: &[u64]) -> Option<&HashSet<u64>> {
+        self.features.get(path)
+    }
+
     pub(crate) fn joint(&self, id: u64) -> bool {
         self.joints.contains(&id)
     }
@@ -254,6 +267,7 @@ fn kinds_present(app: &SolveApp) -> Vec<Kind> {
         Kind::Sketch => doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Sketch { .. })),
         Kind::Construction => doc.features.iter().any(|f| f.kind.is_construction()),
         Kind::Joint => !doc.assembly.joints.is_empty(),
+        Kind::Feature => doc.features.iter().any(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction()),
     };
     Kind::ALL.into_iter().filter(|k| has(*k) || app.tree.search.kinds.contains(k)).collect()
 }
@@ -265,6 +279,7 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::Sketch => tr!("ui.sketches"),
         Kind::Construction => tr!("ui.browser_search_construction"),
         Kind::Joint => tr!("ui.joints"),
+        Kind::Feature => tr!("ui.features"),
     }
 }
 

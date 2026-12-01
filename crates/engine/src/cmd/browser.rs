@@ -264,7 +264,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FindResult>)
         .params(
         "text?: what the names hold, ignoring case (with * for any text or ? for any one character it must match the whole name: *:1 ends in :1; at most 256 characters); \
-         kinds?: [component|body|sketch|construction|joint] (default every kind; give text, kinds or both) \
+         kinds?: [component|body|sketch|construction|joint|feature] (default every kind; give text, kinds or both) \
          → {found: [{kind, name, key, path, item?}], total, incomplete}: every placement of a component is its own match, path is the placement it is in, \
          item is what select.set takes (a joint has none; its key is its id); at most 10000 listed, total counts them all",
     ),
@@ -647,8 +647,8 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
             .iter()
             .map(|k| k.as_str().and_then(Kind::from_id))
             .collect::<Option<Vec<Kind>>>()
-            .ok_or_else(|| "`kinds` takes component, body, sketch, construction and joint".into()),
-        Some(_) => Err("`kinds` must list at most 5 of component, body, sketch, construction and joint".into()),
+            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint and feature".into()),
+        Some(_) => Err("`kinds` must list at most 6 of component, body, sketch, construction, joint and feature".into()),
     }
 }
 
