@@ -1916,6 +1916,65 @@ mod tests {
         assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
     }
 
+    /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
+    /// saves the view drawing that exploded view, and picking Assembled puts it back. A projected
+    /// view also offers Same as parent, which it shows until it picks its own. A design with no
+    /// exploded views has no such row.
+    #[test]
+    fn a_views_panel_picks_an_exploded_view() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::Exploded;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(crate::scenario::handle_at("drawing:edit:exploded").is_none(), "no exploded views, no choice");
+        close_panel(&mut h.app);
+
+        h.app.run("explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Arm:1", "translate": [0, 0, 30]}]})).unwrap();
+        let apart = h.app.session.doc.assembly.exploded.iter().find(|v| v.name == "Apart").unwrap().id;
+        h.frames(4);
+        let made = h.app.run("drawing.view.projected", json!({"parent": made["view"], "side": "right"})).unwrap();
+        let right = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        let drawn = |h: &Harness, id: u64| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            (drawing.resolve_view(id).unwrap().exploded.value, drawing.view(id).unwrap().settings.exploded)
+        };
+        // The base view picks Apart, then Assembled; the projected view follows it, then sets its
+        // own and goes back to following.
+        for (id, pick, expected, own) in [
+            (view, "Apart", Exploded::View(apart), Some(Exploded::View(apart))),
+            (right, "Assembled", Exploded::Assembled, Some(Exploded::Assembled)),
+            (right, "Same as parent", Exploded::View(apart), None),
+            (view, "Assembled", Exploded::Assembled, Some(Exploded::Assembled)),
+        ] {
+            edit(&mut h.app, id, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            h.step(&json!({"click": {"handle": "drawing:edit:exploded"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": pick})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(2);
+            assert_eq!(drawn(&h, id), (expected, own), "{pick}");
+            assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        }
+        assert_eq!(drawn(&h, right), (Exploded::Assembled, None), "the projected view follows its parent");
+    }
+
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     #[test]
     fn a_blank_sheets_working_tools_open_from_the_ribbon() {

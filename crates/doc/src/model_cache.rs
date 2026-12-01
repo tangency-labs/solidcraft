@@ -435,7 +435,7 @@ struct Writer {
     last_threads: Option<(Arc<ModelState>, Vec<usize>)>,
     states: Vec<Json>,
     state_index: HashMap<usize, usize>,
-    /// Each kernel body's place in `bodies`, by its record.
+    /// Each kernel body's place in `bodies`, by its solid (`Body::solid_id`: no record is read).
     body_index: HashMap<usize, usize>,
     /// The rounds that made bodies (`Body::rounds`): the body, the body they were made on (both
     /// places in `bodies`), and the edges they rounded there with their radii.
@@ -572,7 +572,7 @@ impl Writer {
     /// were made on, each written once though no state holds it: a later round at a corner where
     /// they meet blends them again, in a model opened from the file as in one evaluated anew.
     fn body(&mut self, body: &Body) -> usize {
-        let key = |b: &Body| std::ptr::from_ref(b.record()).addr();
+        let key = |b: &Body| b.solid_id();
         self.bodies.push(body.clone());
         let first = self.bodies.len() - 1;
         self.body_index.entry(key(body)).or_insert(first);
@@ -1629,7 +1629,7 @@ impl Model {
                 if digest == 0 {
                     return Err(bad("saved model: import heals"));
                 }
-                if heal && let Some((_, step_digest)) = import_digests.steps.get(&id) {
+                if heal && let Some((_, step_digest, _)) = import_digests.steps.get(&id) {
                     import_digests.heals.insert(id, (*step_digest, ImportHeal::Digest(digest)));
                 }
             }
@@ -1692,7 +1692,7 @@ impl Model {
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
                 for body in &mut Arc::make_mut(current).bodies {
-                    let key = (std::ptr::from_ref(body.body.record()).addr(), body.names.id());
+                    let key = (body.body.solid_id(), body.names.id());
                     if original && body.feature == f.id && before.body(&body.name).is_none() {
                         construction.insert(key, f.id);
                     }

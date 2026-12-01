@@ -363,7 +363,7 @@ under its sketch in the browser and history, with the placement it reads and its
 frozen, pending). Its eye hides it without changing the sketch (it still bounds profiles), and
 its menu offers:
 
-- **Update References** (`sketch.update_references {sketch?, capture?, files?}`) reads every
+- **Update References** (`sketch.update_references {sketch?, capture?, files?, reproject?}`) reads every
   projection where its source is now, solves and stores the sketch and rebuilds what follows,
   reporting each projection changed, unchanged, frozen or lost and any feature that failed.
   `capture: true` first captures the pending moves of the placements it reads; `files: true`
@@ -393,6 +393,13 @@ starts a pick: the edge, face or vertex clicked next becomes its source
 new geometry has the same shape. `sketch.references` lists every projection with its source,
 placements and status; `stale` means the model already shows the projection where its source
 is now and only the stored sketch is behind (editing the sketch or Update References stores it).
+Each entry also says `stale` (what it stores differs from what its source gives now, a frozen
+projection too, which `status` reports as `frozen`), `lost`, `missing_edges` (the source edges,
+by persistent name, its curves were projected from that are gone) and `stale_curves` (the curves
+whose edge is gone or whose geometry differs from the source now). `sketch.update_references
+{reproject: true}` also reads the frozen projections once: their stale and orphaned curves
+are brought up to date, the healthy ones keep their ids and the constraints on them, and the
+projections stay frozen.
 
 A sketch on a construction plane built from the model (through a sketch line, through three
 points, midway between two faces…) projects, intersects, includes and holds text like a sketch
@@ -519,6 +526,16 @@ you can change it later. A constraint that held the sharp corner (a fixed point,
 it, a third curve joined there) holds a 3D point that stays at the corner on both lines. Fillet
 takes no other 3D curve, and Chamfer takes none. Scripts call `sketch.fillet` with the two lines
 as `a` and `b`.
+
+**3D Blend Curve**, in the same menu, joins an end of one 3D curve to an end of another with a
+smooth curve that is tangent to both. Click near an end of the first curve, then near an end of
+the second; the curve the second click would make shows before you click. The ends can belong
+to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the
+sketch. The result is a 3D control point spline of four control points, joined to both ends, so
+it follows an end that moves. It keeps the shape it was made with: after you change the direction
+of one of the curves or move an end the blend is joined to, delete the blend and make it again.
+Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a curve's id and
+`.start` or `.end`, such as `w1.end`.
 
 Enable **Select 3D sketch curve points** in **Preferences > Sketch** to show and select drawn
 3D curve points as construction references after finishing the sketch. This option is off by default.

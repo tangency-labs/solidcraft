@@ -8,6 +8,8 @@
 
 use serde_json::{Value, json};
 
+use solidcraft_doc::SolvedSketch;
+
 use crate::Sel;
 use crate::Session;
 use crate::sketch::{Shape, Sketch};
@@ -16,13 +18,20 @@ use crate::sketch::{Shape, Sketch};
 const MOST: usize = 200;
 
 /// The parameters `command` takes from `selection` in `sketch` (the sketch being edited), or
-/// `None` when the selection is not exactly what it takes.
+/// `None` when the selection is not exactly what it takes. An origin axis is taken only where
+/// [`params_for`] knows the sketch's plane.
 pub fn constraint_params(command: &str, selection: &[Sel], sketch: Option<&Sketch>) -> Option<Value> {
+    params_with_axes(command, selection, sketch, &|_| None)
+}
+
+/// [`constraint_params`], where `axis_of` names the sketch's own `x` / `y` that a selected origin
+/// axis stands for ([`own_axis`]).
+fn params_with_axes(command: &str, selection: &[Sel], sketch: Option<&Sketch>, axis_of: &dyn Fn(&str) -> Option<&'static str>) -> Option<Value> {
     use Sel::{SketchCurve, SketchPoint};
     // Horizontal and Vertical on their own take what Horizontal/Vertical takes; the command, not
     // a `mode`, says which way.
     if matches!(command, "sketch.constraint.horizontal" | "sketch.constraint.vertical") {
-        let mut params = constraint_params("sketch.constraint.horizontal_vertical", selection, sketch)?;
+        let mut params = params_with_axes("sketch.constraint.horizontal_vertical", selection, sketch, axis_of)?;
         if let Some(keys) = params.as_object_mut() {
             keys.remove("mode");
         }
@@ -73,6 +82,8 @@ pub fn constraint_params(command: &str, selection: &[Sel], sketch: Option<&Sketc
                 .into_iter()
                 .map(|entity| match entity {
                     SketchPoint { id } | SketchCurve { id, .. } => Some(json!(id)),
+                    // An origin axis along the sketch's own x or y: the symmetry line (#24334).
+                    Sel::Axis { name } => axis_of(name).map(|axis| json!(axis)),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -131,7 +142,9 @@ enum Kind {
     Line,
     /// A circle or an arc.
     Round,
-    /// Any other curve (spline, ellipse, conic).
+    /// An ellipse: Equal takes two (#24228).
+    Ellipse,
+    /// Any other curve (spline, conic).
     Curve,
 }
 
@@ -140,11 +153,13 @@ fn kind(sketch: &Sketch, sel: &Sel) -> Option<Kind> {
     match sel {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => Some(Kind::Point),
         // An origin axis is a straight line of the sketch once projected: Coincident takes it
-        // with a point. The other constraints' own rules take no axis from a selection yet.
+        // with a point, and Symmetry as the symmetry line when it is the sketch's own x or y. The
+        // other constraints' own rules take no axis from a selection yet.
         Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
         Sel::SketchCurve { id, .. } => Some(match sketch.curves.get(sketch.curve_index(id)?)?.kind {
             CurveKind::Line { .. } => Kind::Line,
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => Kind::Round,
+            CurveKind::Ellipse { .. } => Kind::Ellipse,
             _ => Kind::Curve,
         }),
         _ => None,
@@ -152,7 +167,7 @@ fn kind(sketch: &Sketch, sel: &Sel) -> Option<Kind> {
 }
 
 /// Whether the kinds of the selected entities suit `command`: Parallel, Perpendicular and
-/// Collinear take two lines; Equal lines or circles and arcs; Tangent two curves that are not
+/// Collinear take two lines; Equal lines, circles and arcs, or ellipses; Tangent two curves that are not
 /// both lines; Concentric circles or arcs (or one and a point); Curvature a pair with a free-form
 /// curve; MidPoint and Polygon lines where they take curves; Coincident two points, lines or
 /// round curves, or a point with any curve; Horizontal/Vertical a
@@ -160,10 +175,12 @@ fn kind(sketch: &Sketch, sel: &Sel) -> Option<Kind> {
 pub fn kinds_fit(command: &str, selection: &[Sel], sketch: &Sketch) -> bool {
     let Some(kinds) = selection.iter().map(|s| kind(sketch, s)).collect::<Option<Vec<Kind>>>() else { return false };
     let count = |k: Kind| kinds.iter().filter(|x| **x == k).count();
-    let (n, p, l, r, c) = (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Curve));
+    let (n, p, l, r, e) = (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Ellipse));
+    // Free-form curves, the ellipses among them.
+    let c = count(Kind::Curve) + e;
     match command.strip_prefix("sketch.constraint.").unwrap_or_default() {
         "parallel" | "perpendicular" | "collinear" => n == 2 && l == 2,
-        "equal" => n >= 2 && (l == n || r == n),
+        "equal" => n >= 2 && (l == n || r == n || e == n),
         "tangent" => n == 2 && p == 0 && l < 2,
         "concentric" => n == 2 && (r == 2 || (r == 1 && p == 1)),
         "curvature" => n == 2 && p == 0 && c >= 1,
@@ -195,7 +212,8 @@ fn from_session(command: &str, s: &Session) -> Option<Value> {
 /// constraints its lines and points take.
 pub fn params_for(command: &str, s: &Session, selection: &[Sel]) -> Option<Value> {
     let state = s.world_state().ok()?;
-    let sketch = super::sketch_store::active(s).and_then(|id| state.sketch(id)).map(|ss| &ss.sketch)?;
+    let solved = super::sketch_store::active(s).and_then(|id| state.sketch(id))?;
+    let sketch = &solved.sketch;
     // A selected curve the sketch no longer has says nothing of its kind: the command names it
     // in its error, where a pick tool would start over a selection that cannot be completed.
     let stale = selection.iter().any(|sel| matches!(sel, Sel::SketchCurve { id, .. } if sketch.curve_index(id).is_none()));
@@ -203,7 +221,39 @@ pub fn params_for(command: &str, s: &Session, selection: &[Sel]) -> Option<Value
     if command != "sketch.constraint.fix" && !stale && !kinds_fit(command, selection, sketch) {
         return None;
     }
-    constraint_params(command, selection, Some(sketch))
+    params_with_axes(command, selection, Some(sketch), &|name| own_axis(solved, name))
+}
+
+/// `x` or `y` when origin axis `name` (`X`, `Y` or `Z`) is the sketch's own x or y axis: along it,
+/// and through the sketch's origin. None for any other axis.
+pub fn sketch_axis(solved: &SolvedSketch, name: &str) -> Option<&'static str> {
+    let along = match name {
+        "X" => 0,
+        "Y" => 1,
+        "Z" => 2,
+        _ => return None,
+    };
+    let plane = &solved.plane;
+    let [origin, x, y] = [plane.origin, plane.x, plane.y].map(|v| [v.x, v.y, v.z]);
+    // The origin's distance from the axis, from its other two coordinates.
+    let off: f64 = origin.iter().enumerate().filter(|(i, _)| *i != along).map(|(_, c)| c * c).sum();
+    if off.sqrt() > 1e-6 {
+        return None;
+    }
+    let runs_along = |dir: [f64; 3]| dir.get(along).is_some_and(|c| c.abs() > 1.0 - 1e-9);
+    if runs_along(x) {
+        Some("x")
+    } else if runs_along(y) {
+        Some("y")
+    } else {
+        None
+    }
+}
+
+/// [`sketch_axis`], unless a curve or point of the sketch has that `x` / `y` as its id: a command
+/// reads that entity then, not the axis.
+pub fn own_axis(solved: &SolvedSketch, name: &str) -> Option<&'static str> {
+    sketch_axis(solved, name).filter(|id| solved.sketch.curve_index(id).is_none() && solved.sketch.point_index(id).is_none())
 }
 
 macro_rules! takes {

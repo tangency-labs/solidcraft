@@ -830,7 +830,8 @@ fn a_sketch_on_the_mirrored_half_of_a_combined_body_sits_on_that_half() {
 #[test]
 fn a_sketch_on_the_ring_of_a_lid_underside_parted_by_its_lip_keeps_the_cap() {
     let mut s = Session::default();
-    let script: Value = serde_json::from_str(include_str!("../../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
     let world = s.world_state().unwrap();
     let lid = world.body("Lid").unwrap();
@@ -1144,4 +1145,81 @@ fn a_point_where_bodies_touch_picks_the_flat_face_of_the_other_body() {
     let id = run(&mut s, "sketch.create", json!({"plane":{"face":[10,10,10]}}))["sketch"].as_u64().unwrap();
     let plane = s.model.state().sketch(id).unwrap().plane;
     assert!((plane.origin.z - 10.0).abs() < 1e-6 && plane.normal().z > 1.0 - 1e-9, "{plane:?}");
+}
+
+/// #5054: a flat face of a surface body holds a sketch as a solid's flat face does. A Patch on a
+/// sketch, a Boundary Surface through a loop of four lines, and a Patch over a loop of a box's
+/// edges each lie at height `h`; a sketch picked by a point on the face attaches to it exactly, an
+/// extrude of a circle of radius 4 from it is a cylinder of 16π × 6 mm³ standing on the face, and
+/// when `h` moves the first two the sketch and the cylinder follow the face, after a reopen too.
+#[test]
+fn a_flat_face_of_a_surface_body_holds_a_sketch_that_follows_it() {
+    type Build = fn(&mut Session);
+    let on_plane = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": "h", "name": "P"}));
+        run(s, "sketch.create", json!({"plane": "P", "name": "Loop"}));
+    };
+    let patch: Build = |s| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "Loop", "body_name": "Sheet"}));
+    };
+    let boundary: Build = |s| {
+        let mut curves = Vec::new();
+        for [a, b] in [[[0, 0], [20, 0]], [[20, 0], [20, 20]], [[20, 20], [0, 20]], [[0, 20], [0, 0]]] {
+            curves.push(run(s, "sketch.line", json!({"points": [a, b]}))["created"]["curves"][0].clone());
+        }
+        run(s, "surface.boundary", json!({"curves": curves, "body_name": "Sheet"}));
+    };
+    let edges: Build = |s| {
+        run(s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "body_name": "Box"}));
+        run(s, "face.delete", json!({"faces": [[10, 10, 5]], "heal": false}));
+        let rim = json!([[10, 0, 5], [20, 10, 5], [10, 20, 5], [0, 10, 5]]);
+        run(s, "surface.patch", json!({"edges": rim, "body": "Box", "body_name": "Sheet"}));
+    };
+    for (kind, build, moves) in [("patch", patch, true), ("boundary", boundary, true), ("edges", edges, false)] {
+        let mut s = Session::default();
+        if moves {
+            on_plane(&mut s);
+        }
+        build(&mut s);
+        let made =
+            s.execute("sketch.create", &json!({"plane": {"face": [10, 10, 5]}, "name": "OnSheet"})).unwrap_or_else(|error| panic!("{kind}: {error}"));
+        assert_eq!(made["attachment"], json!("exact_face"), "{kind}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(id).unwrap().kind else { panic!("not a sketch") };
+        assert!(super::anchor(plane).is_some(), "{kind}: a durable attachment");
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 6, "operation": "new", "body_name": "Boss"}));
+        let boss = |s: &mut Session| {
+            let volume = run(s, "inspect.measure", json!({"bodies": ["Boss"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+            let bounds = s.world_state().unwrap().body("Boss").unwrap().mesh().bounds();
+            (volume, bounds.min.z, bounds.max.z)
+        };
+        let want = 16.0 * std::f64::consts::PI * 6.0;
+        // The loop of edges is picked by points at the box's first height: that patch stays where it is.
+        let heights: &[(Option<&str>, f64)] = if moves { &[(None, 5.0), (Some("12 mm"), 12.0)] } else { &[(None, 5.0)] };
+        let last = heights.last().map_or(5.0, |(_, at)| *at);
+        for &(h, at) in heights {
+            if let Some(h) = h {
+                run(&mut s, "parameters.change", json!({"name": "h", "expression": h}));
+            }
+            assert_eq!(s.model.result(id).unwrap().error, None, "{kind} at {at}");
+            let sketch = s.model.state().sketch(id).unwrap().plane;
+            assert!((sketch.origin.z - at).abs() < 1e-6 && sketch.normal().z.abs() > 1. - 1e-9, "{kind} at {at}: {sketch:?}");
+            let (volume, low, high) = boss(&mut s);
+            assert!((volume - want).abs() < 1e-3 * want, "{kind} at {at}: {volume} vs {want}");
+            let (below, above) = if sketch.normal().z > 0. { (at, at + 6.) } else { (at - 6., at) };
+            assert!((low - below).abs() < 1e-6 && (high - above).abs() < 1e-6, "{kind} at {at}: {low}..{high}");
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.model.result(id).unwrap().error.is_none(), "{kind}: reopened");
+        let (volume, low, high) = boss(&mut reopened);
+        assert!(
+            (volume - want).abs() < 1e-3 * want && ((low - last).abs() < 1e-6 || (high - last).abs() < 1e-6),
+            "{kind}: reopened {volume} {low}..{high}"
+        );
+    }
 }

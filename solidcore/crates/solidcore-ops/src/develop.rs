@@ -308,9 +308,56 @@ pub fn hole_masses(
     holes: &[(Vec2, f64)],
     t: f64,
 ) -> Result<Vec<HoleMass>, HoleRefusal> {
-    let panels: Vec<k::HolePanel> = panels.iter().map(cv::hole_panel).collect();
-    let material: Vec<_> = material.iter().map(|(i, g)| (*i, region2(g))).collect();
-    let bends: Vec<k::HoleBend> = bends
+    let (panels, material, bends) = hole_sheet(panels, material, bends);
+    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (vec2(c), r)).collect();
+    let masses = k::hole_masses(&panels, &material, &bends, &holes, t)?;
+    Ok(masses.iter().map(cv::record_hole_mass).collect())
+}
+
+/// The holes of a sheet's perforation fields that go into its solid (`cut: model`), each as the
+/// panel it goes through and its outline in the flat (a cut-out's loop), else `None`
+/// ([`solidcore::develop::cut_holes`]): the holes are circles
+/// (centre and radius) in the developed flat, each with its field and whether that field is cut
+/// into the solid; `panels`, `material` and `bends` as for [`hole_masses`]; `keep_out` regions no
+/// hole in the solid may meet (a bead's footprint).
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a hole whose centre or radius is not a number or whose radius is
+/// not positive, holes of two fields that meet in the solid, and one that meets a keep-out region.
+pub fn cut_holes(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[((Vec2, f64), u64, bool)],
+    keep_out: &[Region2],
+) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
+    let (panels, material, bends) = hole_sheet(panels, material, bends);
+    let holes: Vec<(k::Circle, u64, bool)> = holes
+        .iter()
+        .map(|&((c, r), field, cut)| ((vec2(c), r), field, cut))
+        .collect();
+    let keep_out: Vec<_> = keep_out.iter().map(region2).collect();
+    let cut = k::cut_holes(&panels, &material, &bends, &holes, &keep_out)?;
+    Ok(cut
+        .into_iter()
+        .map(|h| h.map(|(i, outline)| (i, solidcore_convert::record_loop2(&outline))))
+        .collect())
+}
+
+/// A sheet's panels, their material and its bends' zones in the kernel's own types, for its
+/// holes ([`hole_masses`], [`cut_holes`]).
+fn hole_sheet(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+) -> (
+    Vec<k::HolePanel>,
+    Vec<(usize, solidcore::prism::profile::Region2)>,
+    Vec<k::HoleBend>,
+) {
+    let panels = panels.iter().map(cv::hole_panel).collect();
+    let material = material.iter().map(|(i, g)| (*i, region2(g))).collect();
+    let bends = bends
         .iter()
         .map(|b| k::HoleBend {
             zone: cv::zone(&b.zone),
@@ -318,9 +365,35 @@ pub fn hole_masses(
             tabs: b.tabs.iter().map(|(g, i)| (region2(g), *i)).collect(),
         })
         .collect();
-    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (vec2(c), r)).collect();
-    let masses = k::hole_masses(&panels, &material, &bends, &holes, t)?;
-    Ok(masses.iter().map(cv::record_hole_mass).collect())
+    (panels, material, bends)
+}
+
+/// The middle of a bend's zone in the flat ([`solidcore::develop::zone_middle`]).
+#[must_use]
+pub fn zone_middle(zone: &Zone) -> Vec2 {
+    record_vec2(k::zone_middle(&cv::zone(zone)))
+}
+
+/// Whether the lines of two bends in the flat cross ([`solidcore::develop::zones_cross`]).
+#[must_use]
+pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
+    k::zones_cross(&cv::zone(a), &cv::zone(b))
+}
+
+/// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs across it into the
+/// part `common` it shares with another piece: its overrun and their overlap
+/// ([`solidcore::develop::overlap_across`]).
+#[must_use]
+pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
+    let common: Vec<_> = common.iter().map(region2).collect();
+    k::overlap_across(&region2(a), &common, &cv::zone(zone))
+}
+
+/// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone
+/// is `zone`, and across it ([`solidcore::develop::shared_edge_ways`]).
+#[must_use]
+pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
+    k::shared_edge_ways(&region2(a), &region2(b), &cv::zone(zone))
 }
 
 /// A developed sheet folded ([`fold`]).
