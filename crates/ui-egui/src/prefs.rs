@@ -1837,6 +1837,7 @@ impl Snapshot {
         // Update bookkeeping isn't a setting: a check that finished while the dialog was open stays.
         let update = std::mem::take(&mut app.preferences.update);
         let stand_up_answers = std::mem::take(&mut app.preferences.stand_up_answers);
+        let touch_set_by_user = app.preferences.touchscreen_navigation_set_by_user;
         let plugin_grants = std::mem::take(&mut app.preferences.plugin_grants);
         let plugin_importer_options = std::mem::take(&mut app.preferences.plugin_importer_options);
         let view_window_setups = std::mem::take(&mut app.preferences.view_window_setups);
@@ -1851,6 +1852,7 @@ impl Snapshot {
         crate::render_workspace::apply_memory_policy(app);
         apply_tolerance_heal(&app.preferences);
         app.preferences.stand_up_answers = stand_up_answers;
+        app.preferences.touchscreen_navigation_set_by_user = touch_set_by_user;
         app.preferences.update = update;
         if units_changed {
             default_units_changed(app);
@@ -1911,6 +1913,7 @@ impl Snapshot {
             let mut held = prefs.clone();
             held.update.clone_from(&app.preferences.update);
             held.stand_up_answers.clone_from(&app.preferences.stand_up_answers);
+            held.touchscreen_navigation_set_by_user = app.preferences.touchscreen_navigation_set_by_user;
             held.plugin_grants.clone_from(&app.preferences.plugin_grants);
             held.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
@@ -1949,6 +1952,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     // Same bookkeeping rule as `restore`: a check that finished while the dialog was open stays.
     prefs.update.clone_from(&app.preferences.update);
     prefs.stand_up_answers.clone_from(&app.preferences.stand_up_answers);
+    prefs.touchscreen_navigation_set_by_user = app.preferences.touchscreen_navigation_set_by_user;
     prefs.plugin_grants.clone_from(&app.preferences.plugin_grants);
     prefs.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);

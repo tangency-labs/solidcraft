@@ -52,6 +52,21 @@ pub(crate) fn is_pen_release(pen: Option<Pos2>, at: Pos2) -> bool {
     pen.is_some_and(|pen| pen.is_finite() && at.is_finite() && pen.distance(at) <= PEN_RELEASE_SLOP)
 }
 
+/// The first pen turns touchscreen navigation on, so fingers move the view on a device with a pen,
+/// until the user has set it themselves. `seen` is the setting as the last frame left it: a change
+/// since then is the user's, and from then on their choice stays.
+pub(crate) fn pen_turns_on_touch(prefs: &mut crate::prefs::Prefs, seen: &mut Option<bool>, input: &crate::input_sources::PointerFrame) {
+    if seen.is_some_and(|s| s != prefs.touchscreen_navigation) {
+        prefs.touchscreen_navigation_set_by_user = true;
+    }
+    let pen_here =
+        input.events.iter().any(|e| e.is_pen() && !matches!(e.phase, crate::input_sources::Phase::Leave | crate::input_sources::Phase::Cancel));
+    if pen_here && !prefs.touchscreen_navigation && !prefs.touchscreen_navigation_set_by_user {
+        prefs.touchscreen_navigation = true;
+    }
+    *seen = Some(prefs.touchscreen_navigation);
+}
+
 /// What the platform knows about this frame's contacts and egui doesn't.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlatformTaps {
