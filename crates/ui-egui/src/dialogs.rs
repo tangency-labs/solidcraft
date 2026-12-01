@@ -5661,8 +5661,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         reset_scroll && matches!(d.kind, Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_)),
     );
     let window = panel.window(ctx);
-    let repeatable =
-        matches!(&d.kind, Kind::SketchModify(k) if crate::sketch_modify_ui::repeatable(k)) && d.editing.is_none() && !d.extra.contains_key("pattern");
+    // Apply keeps a new section and leaves the dialog open, its plane cleared, for the next one.
+    let repeatable = (matches!(&d.kind, Kind::SketchModify(k) if crate::sketch_modify_ui::repeatable(k))
+        || matches!(&d.kind, Kind::Section { add: true, .. }))
+        && d.editing.is_none()
+        && !d.extra.contains_key("pattern");
     let mut painted = false;
     let mut resize = crate::card_resize::Resize::None;
     if let Kind::ConfirmDelete { with, fail, .. } = &d.kind {

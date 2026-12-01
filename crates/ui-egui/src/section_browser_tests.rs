@@ -257,6 +257,29 @@ fn a_new_section_joins_those_on_show_and_done_throws_it_away() {
     assert_eq!(names, [("Section 1".to_string(), 1)], "kept in the design, one plane");
 }
 
+/// Apply keeps a new section, as Save does, and leaves the dialog open with no plane picked for
+/// the next one, which Save then keeps beside it.
+#[test]
+fn apply_keeps_the_section_and_the_dialog_open_for_the_next() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into() }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    h.step(&json!({"widget":"Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.section.len(), 1, "the first section cuts");
+    assert!(h.app.dialog.is_some() && section_dialog(&h).2.is_empty(), "the dialog stays, its plane cleared");
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.inputs[0].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+    }
+    ok(&mut h);
+    let names: Vec<_> = h.app.session.doc.saved_sections.iter().map(|x| x.name.clone()).collect();
+    assert_eq!(names, ["Section 1", "Section 2"]);
+    assert_eq!(h.app.session.section.len(), 2, "both cut");
+}
+
 #[test]
 fn editing_programmatic_sections_keeps_actual_plane_flip_hatch_and_cancel_then_moves_it() {
     for params in [
