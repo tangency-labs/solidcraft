@@ -1008,6 +1008,16 @@ fn finish_decode(
             if key.exprs.iter().flatten().any(|e| e.len() > 4096) {
                 return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long expression", study.name)));
             }
+            let max_segments = key.points.len().saturating_sub(1);
+            if key.easings.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more easings than segments", study.name)));
+            }
+            if key.curves.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more curve formulas than segments", study.name)));
+            }
+            if key.curves.iter().flatten().any(|e| e.len() > 4096) {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long curve formula", study.name)));
+            }
         }
     }
     if !all_unique(d.features.iter().map(|f| f.id))
@@ -1483,6 +1493,7 @@ mod tests {
                     height: "10 mm".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box 1"),
             )
@@ -1509,6 +1520,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Base"),
             )
@@ -2016,6 +2028,7 @@ mod tests {
             height: "twice".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let length = doc.feature(id).unwrap().param_names[0].clone();
@@ -2471,6 +2484,7 @@ mod tests {
                     height: "6".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2748,6 +2762,7 @@ mod tests {
                     height: "5".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2855,6 +2870,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box1"),
             )
@@ -2945,6 +2961,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some(&format!("Box{i}")),
             )
@@ -2976,6 +2993,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -3019,6 +3037,7 @@ mod tests {
             height: "10".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         }
     }
 

@@ -864,6 +864,7 @@ mod tests {
                 height: "10 mm".into(),
                 operation: crate::Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )

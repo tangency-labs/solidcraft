@@ -1414,6 +1414,17 @@ pub fn eval_with(s: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> R
     eval_with_defaults(s, lookup, Defaults::default())
 }
 
+/// Evaluate an expression with extra local bindings (such as `step` or `t`) resolved before
+/// falling back to `lookup`.
+pub fn eval_with_vars(s: &str, vars: &[(&str, Value)], lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
+    eval_with(s, &|name| {
+        if let Some((_, val)) = vars.iter().find(|(k, _)| *k == name) {
+            return Ok(*val);
+        }
+        lookup(name)
+    })
+}
+
 /// Evaluate an expression whose names with dots read a point's coordinate (`p1.x`):
 /// `members` resolves the point's name and the coordinate (`x` or `y`) to its value.
 pub fn eval_with_members(

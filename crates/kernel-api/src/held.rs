@@ -15,6 +15,7 @@
 //! the face the record has, should the record be made later (to store the pick, say).
 
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
+use solidcore_record::brep::{Curve, Surface};
 
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
@@ -170,6 +171,67 @@ pub trait HeldCurve: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> HeldCurveKind {
         HeldCurveKind::Other
     }
+
+    /// The curve's exact definition over the edge, in the exchange form a body crosses kernels
+    /// in ([`crate::ExactEdge`]'s curves): what projecting the edge exactly onto a sketch plane
+    /// reads. The default, `None`, has the router read the record for it.
+    fn exact(&self) -> Option<EdgeExact> {
+        None
+    }
+}
+
+/// An edge's curve, exactly, in the exchange form ([`HeldCurve::exact`], and the router's
+/// `Body::edge_exact` for any body).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeExact {
+    /// What the curve is: a line, circle, ellipse, B-spline or NURBS curve, by its own numbers.
+    pub curve: Curve,
+    /// The B-spline or NURBS curve the kernel takes the edge's parameter on, when that is not
+    /// `curve`'s own (a circle held as a rational B-spline): `interval` is in its parameter then.
+    /// `None`: `interval` is in `curve`'s own parameter.
+    pub form: Option<Curve>,
+    /// The edge's interval, min < max, from its start vertex (at min) to its end vertex.
+    pub interval: [f64; 2],
+}
+
+impl EdgeExact {
+    /// The curve `interval` is in the parameter of: `form` when given, else `curve`.
+    pub fn parameters(&self) -> &Curve {
+        self.form.as_ref().unwrap_or(&self.curve)
+    }
+}
+
+/// A face's surface, exactly, in the exchange form ([`HeldBody::face_exact`], and the router's
+/// `Body::face_exact` for any body): what comparing a free-form face with another reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceExact {
+    /// What the surface is: a plane, cylinder, B-spline or NURBS surface, a blend, by its own
+    /// numbers.
+    pub surface: Surface,
+    /// The B-spline or NURBS surface the kernel takes the face's parameters on, when that is not
+    /// `surface`'s own (a cylinder held as a rational B-spline, a blend's own net). `None`: the
+    /// face is parameterised on `surface`.
+    pub form: Option<Surface>,
+}
+
+/// What a kernel's own validity check says of a body it holds ([`HeldBody::check`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Validity {
+    /// The body passes: every face, edge and vertex holds together within its tolerances.
+    Valid,
+    /// The body fails, and why, in the check's own words (the tests that failed).
+    Invalid(String),
+}
+
+/// A held body in its kernel's own serialised form, for the model cache ([`HeldBody::store`]),
+/// which the router tags with the kernel's name. A build reads it back only through that kernel,
+/// and only from the same version of it; any other build replays the design's timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredBody {
+    /// The version of the kernel that wrote it.
+    pub version: String,
+    /// The body as the kernel writes it.
+    pub bytes: Vec<u8>,
 }
 
 /// What kind of curve an edge of a held body runs on ([`HeldCurve::kind`]): the kernel's own
@@ -286,6 +348,27 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body in the kernel's own serialised form, for the model cache: what the same version
+    /// of the kernel reads back as this body exactly, its faces, edges and vertices numbered as
+    /// they are. `None`: the router stores the body's record.
+    fn store(&self) -> Option<Result<StoredBody, BackendError>> {
+        None
+    }
+
+    /// The surface face `face` (its id in [`HeldBody::topology`]) lies on, exactly, in the
+    /// exchange form. `None`: the router reads the record's.
+    fn face_exact(&self, _face: u64) -> Option<Result<FaceExact, BackendError>> {
+        None
+    }
+
+    /// Which way face `face` (its id in [`HeldBody::topology`]) faces: `true` when its normal
+    /// out of the material, as the body uses the face, is the normal of the surface
+    /// [`HeldBody::face_exact`] gives (`FaceExact::surface`, by its own parameters), `false`
+    /// when it is the reverse. `None`: the router reads the record's.
+    fn face_sense(&self, _face: u64) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
     /// Edge `edge`'s tolerance (mm): how far its curve may stand off the faces it bounds and its
     /// vertices, as the record it exports holds it. `None`: the router reads the record's.
     fn edge_tolerance(&self, _edge: u64) -> Option<Result<f64, BackendError>> {
@@ -295,6 +378,48 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// Vertex `vertex`'s tolerance (mm): how far the edges that meet there may end from its point,
     /// as the record it exports holds it. `None`: the router reads the record's.
     fn vertex_tolerance(&self, _vertex: u64) -> Option<Result<f64, BackendError>> {
+        None
+    }
+
+    /// The body moved by the rigid motion `matrix` (4x4, by columns: rotation, then translation),
+    /// held by the kernel: every face, edge and vertex where the move took it, numbered as they
+    /// are here, so the move's history is the identity. A kernel gives it only when it moves the
+    /// body exactly (a placed copy of a part reads as the part read, moved). `None`: the router
+    /// moves the record.
+    fn moved(&self, _matrix: [[f64; 4]; 4]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The kernel's own full validity check of the body: what the router asks of a body a
+    /// feature keeps (the check at the end of a feature). `None`: the router checks the record.
+    fn check(&self) -> Option<Result<Validity, BackendError>> {
+        None
+    }
+}
+
+/// A kernel whose bodies the router holds in their own form ([`HeldBody`]), object-safe, so the
+/// composition root can hand the router a kernel whose types the router never names: the way a
+/// kernel built outside this tree makes bodies. Each operation is optional: `None` has the router
+/// run solidcore's, as for a kernel that does not take it.
+pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
+    /// The kernel's name, as the bodies it holds give it ([`HeldBody::backend`]).
+    fn backend(&self) -> BackendId;
+
+    /// A primitive solid, held by the kernel. `None`: the router builds solidcore's.
+    fn primitive(&self, _p: &crate::Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `a` with `b` by `op`, both bodies this kernel holds, held by it; `Ok(None)` when nothing
+    /// is left. The result gives its history over `[a, b]` ([`HeldBody::history`], origins in
+    /// the operands' own ids), which the router renumbers and checks. `None`: the router runs
+    /// solidcore's boolean on the operands' records.
+    fn boolean(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _op: crate::BoolOp,
+    ) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
         None
     }
 }

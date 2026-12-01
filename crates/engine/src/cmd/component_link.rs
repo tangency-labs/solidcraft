@@ -44,6 +44,9 @@ mod link_parameters;
 mod tree;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};
 
+#[path = "robot_links.rs"]
+pub(super) mod robot_links;
+
 #[cfg(test)]
 #[path = "component_relink_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

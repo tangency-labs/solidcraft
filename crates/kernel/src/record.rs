@@ -108,7 +108,7 @@ pub(crate) fn of_faces(result: &Brep, operands: usize, mut faces: Vec<FaceProv>,
 /// gives (none where the faces could not be followed, `None`, or the history does not describe
 /// the body: an operation whose history could not be recorded still gives its result).
 pub(crate) fn attach(body: Body, counts: &[(usize, usize)], faces: Option<Vec<FaceProv>>, edges: &[Vec<EdgeOrigin>]) -> Body {
-    let history = faces.map(|faces| of_faces(body.record(), counts.len(), faces, edges));
+    let history = faces.map(|faces| of_faces(body.kernel_record(), counts.len(), faces, edges));
     body.with_checked_history(history, counts)
 }
 
