@@ -15937,7 +15937,16 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
         .sketch(line.sketch.0)
         .ok_or_else(|| DocError::Unknown(format!("centerline sketch {} (it must come earlier in the timeline)", line.sketch)))?;
     let mapped = path_in_frame(doc, cs, consumer)?;
-    let mut segs = path_segments(mapped.as_ref(), &line.curves, start)?;
+    // A centerline is one sketch's chain: its entries are curves of that sketch.
+    let ids = line
+        .curves
+        .iter()
+        .map(|entry| match entry.split(line.sketch) {
+            (sketch, id) if sketch == line.sketch => Ok(id.to_string()),
+            (sketch, _) => Err(DocError::Invalid(format!("a loft's centerline is one sketch's curves, not sketch {sketch}'s"))),
+        })
+        .collect::<Result<Vec<String>>>()?;
+    let mut segs = path_segments(mapped.as_ref(), &ids, start)?;
     // A chain of several curves comes in the order its curves are listed: it is turned round
     // when that runs from its far end, so the loft meets its sections in their order.
     if let (Some(first), Some(last)) = (segs.first(), segs.last())

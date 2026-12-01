@@ -6585,7 +6585,7 @@ fn loft_centerline(s: &Session, p: &Value, cmd: &str) -> Result<Option<SweepRail
     if curves.is_empty() || curves.len() > 1000 {
         return Err(bad(cmd, "the centerline's `curves` must list 1…1000 curve ids in order"));
     }
-    Ok(Some(SweepRail { sketch: SketchId(sketch), curves }))
+    Ok(Some(SweepRail { sketch: SketchId(sketch), curves: curves.into_iter().map(solidcraft_doc::PathEntry::OfPathSketch).collect() }))
 }
 
 fn thread(s: &mut Session, p: &Value) -> Result<Value> {
