@@ -1940,3 +1940,17 @@ fn placed_draft_neutral_plane_in_the_air_maps_into_the_blocks_frame() {
         }
     }
 }
+
+/// Vertex chamfer picks spanning multiple placed bodies without `body` are refused explicitly
+/// rather than silently cutting only the first body, while picks on one moved body target it.
+#[test]
+fn vertex_chamfer_refuses_multi_body_picks_and_targets_moved_body() {
+    let mut s = two_parts(0.0, [0.0, 0.0, 50.0]);
+    let err = refused(&mut s, "solid.vertex_chamfer", json!({"vertices": [[0, 0, 0], [40, 30, 60]], "distance": 1}));
+    assert!(err.contains("the picks lie on 2 bodies, Base block and Cap block"), "{err}");
+    assert_eq!((body_volume(&s, "Base block"), body_volume(&s, "Cap block")), (BLOCK, BLOCK));
+
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[0, 0, 50]], "distance": 3}));
+    assert_eq!(body_volume(&s, "Base block"), BLOCK);
+    assert!((body_volume(&s, "Cap block") - (BLOCK - 4.5)).abs() < 1e-6, "{}", body_volume(&s, "Cap block"));
+}

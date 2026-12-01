@@ -145,6 +145,7 @@ impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
 impl Walk for crate::document::MeshData {}
 impl Walk for crate::document::RevolveConvention {}
+impl Walk for crate::document::LoftTip {}
 impl Walk for crate::document::RailFit {}
 impl Walk for crate::document::DomeShape {}
 impl Walk for crate::document::CoilSection {}

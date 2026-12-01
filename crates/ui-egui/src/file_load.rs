@@ -2164,6 +2164,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| match request.new_tab_at {
                             Some(at) => crate::documents::open_tab_at(app, made.session, at).map_err(|e| app.set_status(e, true)).is_ok(),
                             None if request.new_tab => crate::documents::adopt_in_new_tab(app, made.session),
+                            None if app.preferences.agent_shared_session
+                                && request.chat_turn.is_some()
+                                && !crate::agent_chat::is_turn_on_active_tab(app) =>
+                            {
+                                crate::documents::adopt_in_new_tab(app, made.session)
+                            }
                             None => crate::documents::adopt(app, made.session),
                         })
                     };
@@ -2568,6 +2574,9 @@ mod tests {
                 pictures: Vec::new(),
                 updates: None,
                 themes: Vec::new(),
+                screen: None,
+                screen_shader: None,
+                screen_frames: false,
             }];
             h.app.plugin_menu.loaded = true;
             crate::plugin_menu::open_entry(&mut h.app, 0, 0);

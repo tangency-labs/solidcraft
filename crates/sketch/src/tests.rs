@@ -657,6 +657,54 @@ fn enclosed_gaps_are_regions_crossing_closed_loops_shut_off() {
     assert_eq!(enclosed_gaps(&open, &ps), [false]);
 }
 
+/// Nine 5 x 5 squares in a 3 x 3 grid, 3 apart, cover [0, 11]² with no gap. The centre cell
+/// [5, 6]² is bounded only by the four squares beside the middle one, which do not hold it, but the
+/// middle square [3, 8]² holds it, so it is no gap (#24857).
+#[test]
+fn enclosed_gaps_leave_a_cell_another_crossing_loop_holds() {
+    let mut sk = Sketch::new();
+    for x in [0.0, 3.0, 6.0] {
+        for y in [0.0, 3.0, 6.0] {
+            rect(&mut sk, [v(x, y), v(x + 5.0, y), v(x + 5.0, y + 5.0), v(x, y + 5.0)]);
+        }
+    }
+    let ps = find_profiles(&sk);
+    let centre: Vec<f64> = ps.iter().filter(|p| p.region.contains(v(5.5, 5.5))).map(|p| p.area).collect();
+    assert_eq!(centre.len(), 1, "{centre:?}");
+    assert!((centre[0] - 1.0).abs() < 1e-9, "{centre:?}");
+    let gaps: Vec<f64> = ps.iter().zip(enclosed_gaps(&sk, &ps)).filter(|(_, g)| *g).map(|(p, _)| p.area).collect();
+    assert!(gaps.is_empty(), "{gaps:?}");
+}
+
+/// Only loops that cross the ones around a gap can hold it (#24857). The # of four strips from
+/// `enclosed_gaps_are_regions_crossing_closed_loops_shut_off` inside an outline [-10, 10]² that
+/// crosses none of them keeps its 6 x 6 gap: the outline counts only through nesting. A square
+/// [-5, 5]² that crosses all four strips holds the middle, so there is no gap.
+#[test]
+fn enclosed_gaps_ask_only_loops_crossing_the_ones_around_them() {
+    let strips = |sk: &mut Sketch| {
+        for (x0, y0, x1, y1) in [(-6.0, 3.0, 6.0, 4.0), (-6.0, -4.0, 6.0, -3.0), (-4.0, -6.0, -3.0, 6.0), (3.0, -6.0, 4.0, 6.0)] {
+            rect(sk, [v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)]);
+        }
+    };
+    let gaps = |sk: &Sketch| -> Vec<f64> {
+        let ps = find_profiles(sk);
+        ps.iter().zip(enclosed_gaps(sk, &ps)).filter(|(_, g)| *g).map(|(p, _)| p.area).collect()
+    };
+    let mut outlined = Sketch::new();
+    strips(&mut outlined);
+    rect(&mut outlined, [v(-10.0, -10.0), v(10.0, -10.0), v(10.0, 10.0), v(-10.0, 10.0)]);
+    let found = gaps(&outlined);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0] - 36.0).abs() < 1e-9, "{found:?}");
+
+    let mut crossed = Sketch::new();
+    strips(&mut crossed);
+    rect(&mut crossed, [v(-5.0, -5.0), v(5.0, -5.0), v(5.0, 5.0), v(-5.0, 5.0)]);
+    let found = gaps(&crossed);
+    assert!(found.is_empty(), "{found:?}");
+}
+
 #[test]
 fn profiles_rectangle_with_hole_and_split() {
     let mut sk = Sketch::new();

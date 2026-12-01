@@ -6,6 +6,13 @@ screw sweep). This page gives the forms, the values each uses and where they com
 thread's extent is decided. The code is `crates/doc/src/thread_forms.rs` (forms, sizes,
 designations) and `crates/doc/src/eval_thread.rs` (the thread on its face, the cut).
 
+Scaling a threaded body with `solid.scale` drops the thread records of the bodies it scales and
+warns whenever the scale moves or resizes the thread beyond the identity tolerance (a factor of 1,
+or one within about 1e-12 of 1 about a point on the thread, changes nothing and keeps the
+record), since a scaled thread is no longer a standard thread; bodies it does not scale keep
+theirs. A design saved before this change keeps the records through its
+Scale features, as it did when it was saved.
+
 ## Forms
 
 Every groove is a polygon in an axial half-plane: straight flanks, flat crest and root. Crest and

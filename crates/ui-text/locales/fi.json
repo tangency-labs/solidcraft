@@ -1,8 +1,5 @@
 {
   "policy.set_by_organization": "Organisaatiosi asettama",
-  "prefs.accent": "Korostusväri",
-  "prefs.accent_locked": "Tällä teemalla on oma korostusvärinsä",
-  "prefs.accent_theme": "Teeman oma",
   "prefs.anti_aliasing_amd_dx12": "Reunanpehmennys käyttää tasoa 1×, koska käynnistystarkistus ei piirtänyt mitään moninäytteistyksellä ja onnistui tasolla 1×. Voit valita toisen asetuksen yllä; käynnistä uudelleen ottaaksesi sen käyttöön, jos tarkistus onnistuu.",
   "prefs.appearance.colour": "Väri",
   "prefs.appearance.colour_vision_help": "Muuttaa merkitystä kantavia värejä: luonnosten tilat, akselit, taivutukset, analyysit ja kuvakkeet.",

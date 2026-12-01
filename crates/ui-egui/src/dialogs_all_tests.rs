@@ -4950,3 +4950,34 @@ fn rectangular_pattern_reference_keeps_its_pick_and_offset_on_edit() {
     assert_eq!(params["offset1"], json!("margin"));
     assert!(params.get("spacing1").is_none());
 }
+
+/// Reverse Normal and Thicken show each picked surface's normal as an arrow (#24925): the exact
+/// normal, the way Reverse Normal will turn it, the way Thicken grows (both ways when symmetric).
+#[test]
+fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch": "S", "body_name": "Sheet"})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Sheet".into() }];
+    let dirs = |h: &Harness, d: &Dialog| crate::canvas::normal_arrows(&h.app, d).iter().map(|(_, n)| n.z.round() as i32).collect::<Vec<_>>();
+    let mut thicken = Dialog::for_command(&h.app, "surface.thicken").unwrap();
+    if let Kind::Surface(Surf::Thicken { thickness, .. }) = &mut thicken.kind {
+        *thickness = "2".into();
+    }
+    assert_eq!(dirs(&h, &thicken), [1]);
+    if let Kind::Surface(Surf::Thicken { thickness, .. }) = &mut thicken.kind {
+        *thickness = "-2".into();
+    }
+    assert_eq!(dirs(&h, &thicken), [-1]);
+    if let Kind::Surface(Surf::Thicken { symmetric, .. }) = &mut thicken.kind {
+        *symmetric = true;
+    }
+    assert_eq!(dirs(&h, &thicken), [1, -1]);
+    let reverse = Dialog::for_command(&h.app, "surface.reverse_normal").unwrap();
+    assert_eq!(dirs(&h, &reverse), [-1], "the arrow shows the way the face will point");
+    h.app.run("surface.reverse_normal", json!({"body": "Sheet"})).unwrap();
+    assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
+}
