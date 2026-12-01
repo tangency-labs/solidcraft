@@ -2179,8 +2179,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         s.pending_joint_bases = pending_bases;
     }
     let worked = super::working_features(s);
+    let old_pattern_occurrences = match &f.kind {
+        FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
+        _ => Vec::new(),
+    };
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
+    }
+    if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
+        s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
+        if let Some(FeatureKind::Pattern { occurrences, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+            occurrences.clear();
+        }
     }
     if capture_edited {
         for jid in cleanup_capture_position_bases(s.doc_mut(), &capture_removed_joints) {
@@ -3677,8 +3687,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
         && !occurrences.is_empty()
     {
+        let made_is_comp_pattern = trial.doc.is_component_pattern(made);
         let removed = match &mut new.kind {
-            FeatureKind::Pattern { components: after, occurrences: copies, .. } if after == components => {
+            FeatureKind::Pattern { components: after, occurrences: copies, .. } if made_is_comp_pattern && after == components => {
                 // The constructor built a temporary pattern. Rebuild the edited feature with
                 // its original placements so a spacing or count edit keeps its surviving ids.
                 std::mem::replace(copies, occurrences.clone())

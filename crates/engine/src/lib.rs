@@ -2828,8 +2828,7 @@ impl Session {
         // after the model rebuild so a parameter change updates the placements (#12116).
         // Only a design with such a Pattern is touched, and only when the placements change: the
         // live document stays the same document otherwise (undo, checkpoints and Save rely on it).
-        let patterns_components =
-            self.doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Pattern { components, .. } if !components.is_empty()));
+        let patterns_components = self.doc.features.iter().any(|f| self.doc.is_component_pattern(f.id));
         if patterns_components {
             let state = self.model.state();
             let mut doc = (*self.doc).clone();
