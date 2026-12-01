@@ -1220,6 +1220,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
         if matches!(sel, [Sel::Face { .. }]) {
+            v.push(act("ui.moveFace", "Move Face", "move"));
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
         }
         v.push(cmd(app, "solid.shell", "Shell"));
@@ -2586,6 +2587,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.repeat" => {
             app.repeat_last();
         }
+        "ui.moveFace" => app.start("solid.move_face"),
         "ui.selectOther" => {
             // The list picks instead of the right-click.
             restore_picked(app, at);
