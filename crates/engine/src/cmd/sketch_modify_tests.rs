@@ -7075,6 +7075,36 @@ fn a_fillet_reaches_the_mirrored_corner_of_a_mirrored_copy() {
     assert!(close(area[0], 300.0 - cut) && close(area[1], 300.0 - cut), "{area:?}");
 }
 
+/// A second mirror of the original and its copy produces four symmetric corners.
+#[test]
+fn corner_tools_follow_two_successive_mirrors() {
+    for (command, size, cut) in
+        [("sketch.fillet", "radius", 9.0 * (1.0 - std::f64::consts::PI / 4.0)), ("sketch.chamfer.equal_distance", "distance", 4.5)]
+    {
+        let mut s = new_sketch();
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"closed": true, "points": [[-20, 5], [-20, 20], [-5, 20], [-5, 5]], "ids": ["left", "top", "right", "bottom"]}),
+        );
+        let mut curves = vec!["left".to_string(), "top".into(), "right".into(), "bottom".into()];
+        let first = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": "y"}));
+        curves.extend(ids(&first["curves"]));
+        assert_eq!(curves.len(), 8);
+        let second = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": "x"}));
+        assert_eq!(ids(&second["curves"]).len(), 8);
+        let mut params = json!({"point": "left.start"});
+        params[size] = json!(3);
+        let result = run(&mut s, command, params);
+        assert_eq!(result["sketch"]["solved"], true, "{result}");
+        assert_eq!(ids(&result["virtual_corners"]).len(), 4, "{result}");
+        assert_eq!(ids(&result["curves"]).len(), 4, "{result}");
+        let areas = profiles(&s);
+        assert_eq!(areas.len(), 4, "{areas:?}");
+        assert!(areas.iter().all(|&a| close(a, 225.0 - cut)), "{areas:?}");
+    }
+}
+
 /// #18075: a chamfer reaches the corner symmetric to the one it cuts, and keeps the distances it
 /// measures along the mirrored sides.
 #[test]
@@ -7242,4 +7272,36 @@ fn offset_negative_user_param_symmetric_ladder_and_refusal() {
     assert!(e_shrink.contains("the values were not changed"), "{e_shrink}");
     assert_eq!(s.doc.to_json(), before);
     assert!(s.world_state().unwrap().sketch(1).is_some());
+}
+
+#[test]
+fn break_refuses_drawn_3d_curves_with_a_specific_message() {
+    let mut s = new_sketch();
+    let made = run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0]]}));
+    let line = ids(&made["curves"])[0].clone();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.move", json!({"entities": [format!("{line}.start")], "z": 60}));
+    let wire = sketch(&s).wires[0].id.clone();
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for p in [json!({"curve": wire, "at": [150, 0]}), json!({"curve": wire, "points": [[150, 0]]})] {
+        let error = s.execute("sketch.break", &p).unwrap_err().to_string();
+        assert!(error.contains("Break supports curves in the sketch plane") && error.contains(&wire), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    let planar = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 20], [200, 20]], "infer": false}))["curves"])[0].clone();
+    let result = run(&mut s, "sketch.break", json!({"curve": planar, "points": [[150, 20]]}));
+    assert_eq!(ids(&result["curves"]).len(), 2);
+}
+
+/// `translate` is how far to move, not a place, so a bad one is called a move (#23215).
+#[test]
+fn a_bad_translate_is_named_as_a_move_not_a_point() {
+    for cmd in ["sketch.move", "sketch.transform"] {
+        let mut s = new_sketch();
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "connect": false}))["curves"])[0].clone();
+        let e = s.execute(cmd, &json!({"entities": [line], "translate": "far"})).expect_err("a bad translate is refused").to_string();
+        assert!(e.contains("`translate` must be a move [x, y]"), "{cmd}: {e}");
+    }
 }

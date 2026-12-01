@@ -226,7 +226,9 @@ Windows. Its `python` job ([releasing.md](releasing.md#python-packages)) makes:
   `-windows-<arch>.zip`. macOS has its notarized `solidcraft-cli-<version>-macos-universal.zip`
   already. They are release assets, so `SHA256SUMS.txt` lists them.
 - **Versions** follow PEP 440: `0.52.0`, `0.52.0rc1`, and `0.52.0.dev<date><run><attempt>` for a
-  nightly. The bindings keep the release's own version, which names the tag to download from.
+  nightly. The bindings keep the release's own version (`RELEASE` in `_generated`), which names the
+  tag to download from; a nightly's CLI says only `0.52.0`, so `wheels.sh` passes the nightly's full
+  version with `cargo xtask python --release`.
 - **Checks:** the release job installs the wheel into a clean environment with no `SOLIDCRAFT_CLI`
   and nothing on `PATH`, lets it download the Linux x86_64 archive from a `file://` copy of the
   release's files, checks that the cached binary is the released one, and runs the client's tests
