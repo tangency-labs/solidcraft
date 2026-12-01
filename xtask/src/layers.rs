@@ -494,6 +494,8 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
                 (Some(r), Some(p)) => std::path::Path::new(p).strip_prefix(r).is_ok_and(|rel| rel.starts_with("solidcore")),
                 _ => false,
             };
+            // A kernel-neutral crate kept in the solidcore subtree is not solidcore's.
+            let vendored = vendored && !NEUTRAL_CRATES.contains(&dname.as_str());
             deps.push(Dep { name: dname, kind, workspace, from_solidcore: from_git || vendored });
         }
         out.push(Crate { name, path, deps });
@@ -501,6 +503,12 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
+
+/// Crates kept in the solidcore subtree that belong to no kernel (docs/design/kernel-layer.md §3,
+/// "The neutral crate"): plain values a kernel and the app both name. They live there only so
+/// solidcore's mirror builds on its own; any crate may depend on them, and they are not solidcore
+/// dependencies for the seam, adapter or coupling rules.
+pub const NEUTRAL_CRATES: &[&str] = &["cad-values"];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
@@ -1230,6 +1238,22 @@ mod tests {
         let e = seam_check(&g, "", PUB);
         assert_eq!(e.len(), 1, "{e:?}");
         assert!(e[0].contains("`solidcore`"));
+    }
+
+    /// A kernel-neutral crate in the solidcore subtree (cad-values) is no solidcore dependency:
+    /// an app crate may name it without a seam line.
+    #[test]
+    fn a_neutral_crate_in_the_solidcore_subtree_is_not_solidcore() {
+        let meta: Value = serde_json::from_str(
+            r#"{"packages":[{"name":"solidcraft-viewport","manifest_path":"/w/crates/viewport/Cargo.toml","dependencies":[
+                {"name":"cad-values","kind":null,"path":"/w/solidcore/crates/cad-values"},
+                {"name":"other","kind":null,"path":"/w/solidcore/crates/other"}]}]}"#,
+        )
+        .unwrap();
+        let g = from_metadata(&meta, Some(std::path::Path::new("/w"))).unwrap();
+        assert_eq!(g[0].deps.iter().map(|d| (d.name.as_str(), d.from_solidcore)).collect::<Vec<_>>(), [("cad-values", false), ("other", true)]);
+        let e = seam_check(&g, "", PUB);
+        assert!(e.len() == 1 && e[0].contains("`other`"), "{e:?}");
     }
 
     #[test]
