@@ -1251,6 +1251,42 @@ fn editing_a_joint_keeps_all_three_offsets() {
     assert_eq!(harness.app.session.doc, before, "Undo restores all offsets and the saved attachment");
 }
 
+#[test]
+fn typing_negative_joint_offset_keeps_focus_until_committed() {
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    for point in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)] {
+        d.pick(&app.session, face_sel(&app.session, point).unwrap());
+    }
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint = app.session.doc.assembly.joints[0].id;
+    let mut h = crate::scenario::Harness::new();
+    *h.app = app;
+    h.app.home.open = false;
+    h.app.dialog = edit_joint(&h.app, joint);
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:Offset Y"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"-"})).unwrap();
+    h.frames(3);
+    assert!(pending_offset(&h.app, &h.ctx));
+    assert!(h.app.preview.error.is_none(), "a partial offset must not produce a preview refusal");
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "an unfinished value cannot be applied");
+    h.step(&json!({"text":"71.20"})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("joint form") };
+    assert!((crate::length_input::eval(&h.app.session.doc, &f.offset[1], ValueKind::Length).unwrap() + 71.2).abs() < 1e-9);
+    assert!(!pending_offset(&h.app, &h.ctx));
+    assert!(apply_commands(&h.app, d).is_ok());
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+}
+
 /// Editing a zero offset uses the saved attachment axes of the rotated component.
 #[test]
 fn editing_zero_offsets_uses_the_saved_rotated_attachment_axes() {

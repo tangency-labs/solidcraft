@@ -838,6 +838,14 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
         return;
     }
+    // Do not turn a half-typed joint offset into a preview refusal. In particular,
+    // drawing the refusal scrolls the form away from the active editor.
+    if crate::dialogs_assembly::pending_offset(app, ctx) {
+        if app.preview.error.take().is_some() {
+            app.preview.shown_key = None;
+        }
+        return;
+    }
     crate::dialogs_assembly::update_alignment_order(app);
     app.preview.retain_joint_pose = app.dialog.as_ref().is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d));
     // A Mirror's operation follows whether a copy meets the body it was made from: Join when one

@@ -293,6 +293,8 @@ pub struct JointForm {
     pub angle_shown: String,
     /// Offset X, Y (along world axes, #23822) and Z (along the joint's z), as typed.
     pub offset: [String; 3],
+    /// Editor ids for the offset rows, refreshed whenever Position is drawn.
+    offset_fields: [Option<egui::Id>; 3],
     /// Edit Joint: Offset X and Y as the dialog opened on them; `None` when side A's frame could
     /// not be found, so they show (and are sent) as the joint keeps them.
     pub offset_shown: Option<[String; 2]>,
@@ -354,6 +356,7 @@ impl JointForm {
             angle: "0 deg".into(),
             angle_shown: "0 deg".into(),
             offset: std::array::from_fn(|_| crate::length_input::default(doc, "0")),
+            offset_fields: [None; 3],
             offset_shown: None,
             limits: Vec::new(),
             search: None,
@@ -1995,14 +1998,16 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
                     let id = ui.make_persistent_id("joint_position");
                     ui.ctx().data_mut(|d| d.insert_persisted(id, true));
                 }
+                f.offset_fields = [None; 3];
                 crate::ui_kit::section(ui, "joint_position", "Position", false, |ui| {
-                    for (l, v) in ["Offset X", "Offset Y", "Offset Z"].iter().zip(f.offset.iter_mut()) {
+                    for (i, (l, v)) in ["Offset X", "Offset Y", "Offset Z"].iter().zip(f.offset.iter_mut()).enumerate() {
                         if !lateral && *l != "Offset Z" {
                             continue;
                         }
                         // What the three axes are (#23822), on hover so the rows keep their height.
                         let row = ui.scope(|ui| expr_row(ui, l, v));
                         enter |= row.inner;
+                        f.offset_fields[i] = crate::ui_kit::last_value_field(ui.ctx());
                         if lateral {
                             row.response.on_hover_text(app.tr("ui.joint_offset_axes_hint"));
                         }
@@ -2668,6 +2673,19 @@ pub(crate) fn alignment_side(k: &Kind, input: usize) -> Option<usize> {
     }
     let side = input.checked_sub(f.alignment_base())?;
     f.alignment_order.get(side).copied()
+}
+
+/// An unfinished offset is only a draft while its own editor holds the keyboard.
+pub(crate) fn pending_offset(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let Some(d) = app.dialog.as_ref() else { return false };
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    if f.as_built || ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
+        return false;
+    }
+    let focus = ctx.memory(|m| m.focused());
+    f.offset_fields.iter().zip(&f.offset).any(|(id, text)| {
+        id.is_some() && *id == focus && !text.trim().is_empty() && crate::length_input::eval(&app.session.doc, text, ValueKind::Length).is_err()
+    })
 }
 
 pub(crate) fn alignment_dialog(d: &Dialog) -> bool {
