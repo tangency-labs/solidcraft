@@ -1116,6 +1116,12 @@ impl Body {
         if let Some(alone) = self.held_edge_record(edge) {
             return (std::sync::Arc::new(alone), 0);
         }
+        // An edge past a held body's edges is in no record: an empty one says so, unread.
+        if let RecordCell::Held(cell) = &self.record
+            && cell.topology().is_some_and(|t| edge >= t.edges.len())
+        {
+            return (std::sync::Arc::new(empty_record()), edge);
+        }
         (self.record.arc().clone(), edge)
     }
 
