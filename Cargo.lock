@@ -6211,6 +6211,7 @@ dependencies = [
  "solidcraft-exchange",
  "solidcraft-gpu",
  "solidcraft-kernel",
+ "solidcraft-kernel-probe",
  "solidcraft-mcp",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
