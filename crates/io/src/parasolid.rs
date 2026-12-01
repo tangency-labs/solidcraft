@@ -9,9 +9,10 @@
 use std::path::Path;
 
 use parasolid_core::{
-    BuiltinProfileRegistry, DocumentLimits, InspectionLimits, SchemaKey, XbHeader, XtHeader,
+    BuiltinProfileRegistry, DocumentLimits, InMemorySchemaProvider, InspectionLimits,
+    SchemaCatalogLimits, SchemaKey, SchemaProvider, XbHeader, XtHeader,
     brep::{BrepModel, map_xb_brep, map_xt_brep},
-    inspect_xb, inspect_xt, parse_xb, parse_xt,
+    inspect_xb, inspect_xt, parse_schema_catalog, parse_xb, parse_xt,
 };
 
 /// Parasolid transmit encoding.
@@ -139,6 +140,14 @@ pub enum ParasolidIoError {
         /// The schema key read from the source header.
         schema_key: String,
     },
+    /// The caller-supplied catalog is for a different base schema than the transmit stream.
+    #[error("Parasolid transmit needs schema {expected}, but the supplied catalog is {actual}")]
+    SchemaCatalogMismatch {
+        /// Schema ID requested by the transmit header.
+        expected: String,
+        /// Schema ID stored in the supplied catalog.
+        actual: String,
+    },
 }
 
 /// Whether a path ends in `.x_t` or `.x_b`, case-insensitively.
@@ -195,17 +204,66 @@ pub fn parse_parasolid_with_limits(
             schema_key: header.schema_key().to_owned(),
         })?;
 
+    parse_with_provider(bytes, format, header, &provider, limits)
+}
+
+/// Parse using an explicit Parasolid `sch_*.sch_txt` catalog.
+///
+/// This is the route for valid transmit schema IDs which are not part of the
+/// parser's reviewed built-in profile set. The catalog is treated as the
+/// authoritative provider; a mismatched or incomplete catalog fails closed.
+/// For the archived SolidWorks 2024 / Parasolid 35.1 fixture, the stream
+/// advertises provider schema `100040`, so the matching catalog must be
+/// `sch_100040.sch_txt`.
+pub fn parse_parasolid_with_schema_catalog(
+    bytes: &[u8],
+    format: ParasolidFormat,
+    schema_catalog: &[u8],
+    limits: DocumentLimits,
+) -> Result<ParasolidSourceModel, ParasolidIoError> {
+    let header = inspect_with_limits(bytes, format, limits)?;
+    let key = SchemaKey::parse(header.schema_key())?;
+    let catalog = parse_schema_catalog(schema_catalog, SchemaCatalogLimits::default())?;
+    let expected = key.provider_schema().to_owned();
+    if catalog.schema_id != expected {
+        return Err(ParasolidIoError::SchemaCatalogMismatch {
+            expected,
+            actual: catalog.schema_id,
+        });
+    }
+
+    let mut provider = InMemorySchemaProvider::new();
+    provider.add_schema(catalog.schema_id.clone());
+    for definition in catalog.definitions {
+        let _ = provider.insert(catalog.schema_id.clone(), definition);
+    }
+    parse_with_provider(bytes, format, header, &provider, limits)
+}
+
+fn parse_with_provider<P: SchemaProvider>(
+    bytes: &[u8],
+    format: ParasolidFormat,
+    header: ParasolidHeader,
+    provider: &P,
+    limits: DocumentLimits,
+) -> Result<ParasolidSourceModel, ParasolidIoError> {
+    let document_key = SchemaKey::parse(header.schema_key())?;
+    if !provider.supports_schema_key(&document_key) {
+        return Err(ParasolidIoError::SchemaCatalogMismatch {
+            expected: document_key.provider_schema().to_owned(),
+            actual: "unavailable provider".to_owned(),
+        });
+    }
     let brep = match format {
         ParasolidFormat::Text => {
-            let document = parse_xt(bytes, &provider, limits)?;
+            let document = parse_xt(bytes, provider, limits)?;
             map_xt_brep(&document)?
         }
         ParasolidFormat::Binary => {
-            let document = parse_xb(bytes, &provider, limits)?;
+            let document = parse_xb(bytes, provider, limits)?;
             map_xb_brep(&document)?
         }
     };
-
     Ok(ParasolidSourceModel { format, header, brep })
 }
 
