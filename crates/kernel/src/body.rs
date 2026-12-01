@@ -948,8 +948,9 @@ impl Body {
     }
 
     /// [`Body::from_record`] as solidcore holds it, whatever kernel the build holds the bodies
-    /// solidcore makes with: what the loopback kernel holds ([`crate::loopback::restore`]).
-    #[cfg(feature = "backend-loopback")]
+    /// solidcore makes with: a solidcore body's file read back as it was written
+    /// ([`crate::decode_native_body`]), and what the loopback kernel holds
+    /// ([`crate::loopback::restore`]).
     pub(crate) fn from_record_unheld(record: Brep) -> Result<Body> {
         Ok(Body::bare(solid_record(record)?, None))
     }

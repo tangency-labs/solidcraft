@@ -177,7 +177,9 @@ pub fn decode_native_body(bytes: &[u8]) -> Result<Body> {
     if bytes.starts_with(HELD_MAGIC) {
         return guard("decode native B-rep", || decode_held(bytes));
     }
-    decode_record_body(bytes, Body::from_record)
+    // A body stored as solidcore's is read back as solidcore's, as it was written: a body
+    // another kernel held was stored in that kernel's form.
+    decode_record_body(bytes, Body::from_record_unheld)
 }
 
 /// [`decode_native_body`] of a solidcore body's file, the body made of its record by `make`.
