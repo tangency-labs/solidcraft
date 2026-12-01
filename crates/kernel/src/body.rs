@@ -1,4 +1,4 @@
-﻿use serde::Serialize;
+use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
@@ -1204,7 +1204,7 @@ impl Body {
                 | HeldSurface::Torus { .. }
                 | HeldSurface::Spline => {}
                 HeldSurface::Cylinder { origin, axis, radius } => {
-                    // Only the axis (x Ã— y) and a point on it are read of the frame.
+                    // Only the axis (x ├ù y) and a point on it are read of the frame.
                     let [x_axis, y_axis] = solidcore_ops::affine::frame_axes(axis, [1.0, 0.0, 0.0])
                         .or_else(|_| solidcore_ops::affine::frame_axes(axis, [0.0, 1.0, 0.0]))
                         .ok()?;
@@ -1766,6 +1766,7 @@ impl Body {
         }
     }
 
+    /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
     /// Whether the plane normals of two faces of this body are parallel (same or
     /// opposite direction). Returns alse when either face is not planar or has no normal.
     pub fn face_normals_are_parallel(&self, face_a: usize, face_b: usize) -> Result<bool> {
@@ -1787,15 +1788,13 @@ impl Body {
         ops.is_offset_face_output(order, index, [pick_point.x, pick_point.y, pick_point.z], distance, tolerance)
             .map_err(|e| KernelError::Failed(e.to_string()))
     }
-
-    /// For each edge of self, the faces it bounds (each once) and its exact polyline points.
     pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
         if self.is_mesh() {
             return Vec::new();
         }
         let chord = (self.size() * 1e-3).max(1e-4);
         // A body another kernel holds: the faces by the topology it gives, the points on the
-        // exact curves it gives ([Body::edge_exact]).
+        // exact curves it gives ([`Body::edge_exact`]).
         if let RecordCell::Held(cell) = &self.record
             && let Some(held) = cell.topology()
         {
@@ -1817,8 +1816,7 @@ impl Body {
                 let pts = edge_points(e, chord).unwrap_or_default();
                 (fs, pts)
             })
-            .collect();
-    }
+            .collect()
     }
 
     /// The first face of `self` met by the ray from `origin` along `dir`, as `(distance, face_index)`.
@@ -3482,7 +3480,7 @@ impl Body {
     }
 
     /// The half width of face `face`'s plane band for the zone tolerance `zone`
-    /// ([`solidcore_ops::Body::face_run`]): a unit direction `d` with `|n Â· d|` within it, `n` the
+    /// ([`solidcore_ops::Body::face_run`]): a unit direction `d` with `|n ┬À d|` within it, `n` the
     /// plane's unit normal, is one the face runs straight along within the zone. `None` for a face
     /// the kernel gives no plane band.
     ///
@@ -3978,7 +3976,7 @@ fn exact_boxes_separate(a: &Body, b: &Body, gap: f64, tol: f64) -> bool {
 
 /// `chord`, or a thousandth of the edge's own extent where that is finer: the body's size says
 /// nothing of how finely a small edge on a large body must be followed (a 1 mm chord on a 1 m body
-/// draws a Ã˜0.9 mm circle as two segments over its diameter, which cross a notch beside it, #19687).
+/// draws a ├ÿ0.9 mm circle as two segments over its diameter, which cross a notch beside it, #19687).
 fn edge_chord(e: &brep::Edge, chord: f64) -> f64 {
     let mut b = Aabb3::EMPTY;
     curve_hull(e.parameters(), e.interval, &mut b);
@@ -4118,7 +4116,7 @@ pub enum EdgeCurveKind {
     /// A B-spline or NURBS curve.
     Spline,
     /// Any other curve (a traced intersection of two surfaces), a circle whose numbers do not
-    /// read (an axis with no length, a radius not more than 0, a span not in (0, 2Ï€]), or one
+    /// read (an axis with no length, a radius not more than 0, a span not in (0, 2¤Ç]), or one
     /// whose kind is not given.
     Other,
 }
@@ -4184,7 +4182,7 @@ impl EdgeCurveKind {
         }
     }
 
-    /// A circle whose numbers read (every one finite, a radius more than 0, a span in (0, 2Ï€]);
+    /// A circle whose numbers read (every one finite, a radius more than 0, a span in (0, 2¤Ç]);
     /// [`EdgeCurveKind::Other`] for one that does not.
     fn checked(self) -> EdgeCurveKind {
         match self {
@@ -4343,4 +4341,3 @@ fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
 fn members_closest(c: solidcore_ops::measure::MembersClosest) -> solidcraft_kernel_api::MembersClosest {
     solidcraft_kernel_api::MembersClosest { distance: c.distance, from: c.from, to: c.to }
 }
-
