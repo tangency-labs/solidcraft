@@ -590,8 +590,8 @@ fn write_objects(objects: &[Geometry<'_>]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::blend::dna::File;
-    use solidcore_record::Vec3;
     use solidcraft_geom::{Mesh, Vec3Geom};
+    use solidcraft_kernel::api::record::Vec3;
 
     #[test]
     fn import_reports_unsupported_boundary_smoothing_and_saved_levels_without_changing_the_object() {

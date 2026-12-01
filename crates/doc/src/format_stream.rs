@@ -2758,7 +2758,7 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
                             "curve" => curve = Some(map.next_value_seed(BoundedIdSeed)?),
                             "side" => {
                                 let side = map.next_value::<BorrowedKey<'de>>()?;
-                                if !matches!(side.0.as_ref(), "inside" | "outside" | "left" | "right") {
+                                if !matches!(side.0.as_ref(), "inside" | "outside" | "left" | "right" | "both") {
                                     return Err(de::Error::custom("invalid curve side"));
                                 }
                                 side_ok = true;

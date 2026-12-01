@@ -85,6 +85,117 @@ pub(crate) fn own(body: &Body) -> Option<&Body> {
     body.held_body()?.as_any().downcast_ref::<Loopback>().map(|l| &l.body)
 }
 
+/// The loopback kernel as the composition root hands it to the router
+/// ([`solidcraft_kernel_api::HeldKernel`]): each operation it takes runs solidcore's on its own
+/// form of the bodies and holds the result, so a registered kernel's whole path (the router
+/// asking it, the result held, its history renumbered) is exercised on solidcore's results.
+#[derive(Debug, Default)]
+pub struct LoopbackKernel;
+
+impl LoopbackKernel {
+    /// `body`'s own form, when the loopback holds it.
+    fn own(body: &dyn HeldBody) -> Option<&Body> {
+        body.as_any().downcast_ref::<Loopback>().map(|l| &l.body)
+    }
+
+    /// `made` (solidcore's result on the loopback's own forms) held by the loopback. A result
+    /// the loopback already holds (with `SOLIDCRAFT_KERNEL=loopback` every body solidcore makes
+    /// is) is its own form again.
+    fn held(made: crate::Result<Body>) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Some(match made {
+            Ok(body) => {
+                let body = own(&body).cloned().unwrap_or(body);
+                Ok(Arc::new(Loopback { body }) as Arc<dyn HeldBody>)
+            }
+            Err(e) => Err(BackendError::from(e)),
+        })
+    }
+}
+
+impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId(NAME)
+    }
+
+    fn fillet(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+        turn: solidcraft_kernel_api::FilletTurn,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own = Self::own(body)?;
+        Self::held(match turn {
+            solidcraft_kernel_api::FilletTurn::Mitre => crate::fillet(own, edges, radius),
+            _ => return None,
+        })
+    }
+
+    fn fillet_removing(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+        turn: solidcraft_kernel_api::FilletTurn,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
+        let (made, gone) = match crate::fillet_removing(Self::own(body)?, edges, radius, turn) {
+            Ok((made, gone)) => (Ok(made), gone),
+            Err(e) => (Err(e), Vec::new()),
+        };
+        Some(Self::held(made)?.map(|b| (b, gone)))
+    }
+
+    fn fillet_each(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radii: &[f64],
+        turn: solidcraft_kernel_api::FilletTurn,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_each(Self::own(body)?, edges, radii, turn))
+    }
+
+    fn chamfer_sides(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        d1: f64,
+        side: solidcraft_kernel_api::ChamferSide,
+        flip: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_sides(Self::own(body)?, edges, d1, side, flip))
+    }
+
+    fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer(Self::own(body)?, edges, distance))
+    }
+
+    fn shell(&self, body: &dyn HeldBody, open: &[solidcore_record::Vec3], thickness: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::shell(Self::own(body)?, open, thickness))
+    }
+
+    fn sweep(
+        &self,
+        plane: &solidcore_record::Plane,
+        region: &solidcore_record::Region2,
+        path: &[solidcraft_kernel_api::PathSpan],
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.sweep(plane, region, path, options))
+    }
+
+    fn loft(
+        &self,
+        sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],
+        rails: &[Vec<solidcore_record::Vec3>],
+        fit: solidcraft_kernel_api::RailFit,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.loft(sections, rails, fit))
+    }
+}
+
 /// The loopback kernel's version, as it tags the bodies it stores
 /// ([`solidcraft_kernel_api::HeldBody::store`]).
 const VERSION: &str = concat!("loopback (solidcraft-kernel ", env!("CARGO_PKG_VERSION"), ")");
@@ -518,6 +629,72 @@ mod tests {
             assert_eq!(q.edge_points(e, 1e-3), solid.edge_points(e, 1e-3), "edge {e}");
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered as the kernel the router asks first, a fillet, a chamfer and
+    /// a shell of a body it holds are made by it (solidcore's on its own form), held by it, and carry
+    /// the history solidcore gives the same operation, renumbered through its topology; no
+    /// record of the operand is made.
+    #[test]
+    fn a_registered_kernel_rounds_chamfers_and_shells_the_bodies_it_holds() {
+        let edge = [Vec3::new(5.0, 0.0, 0.0)];
+        let solid = boxed();
+        let want_fillet = crate::fillet(&solid, &edge, 2.0).unwrap();
+        let want_chamfer = crate::chamfer(&solid, &edge, 2.0).unwrap();
+        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+        let (rounded, chamfered) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (crate::fillet(&held, &edge, 2.0).unwrap(), crate::chamfer(&held, &edge, 2.0).unwrap())
+        });
+        let turn = solidcraft_kernel_api::FilletTurn::Mitre;
+        let want_each = crate::fillet_each(&solid, &edge, &[1.5], turn).unwrap();
+        let want_removing = crate::fillet_removing(&solid, &edge, 2.0, turn).unwrap().0;
+        let side = solidcraft_kernel_api::ChamferSide::Distance(1.0);
+        let want_sides = crate::chamfer_sides(&solid, &edge, 2.0, side, false).unwrap();
+        let (each, removing, sides) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (
+                crate::fillet_each(&held, &edge, &[1.5], turn).unwrap(),
+                crate::fillet_removing(&held, &edge, 2.0, turn).unwrap().0,
+                crate::chamfer_sides(&held, &edge, 2.0, side, false).unwrap(),
+            )
+        });
+        let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
+        let shelled = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::shell(&held, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap());
+        for (what, got, want) in [
+            ("fillet", &rounded, &want_fillet),
+            ("chamfer", &chamfered, &want_chamfer),
+            ("shell", &shelled, &want_shell),
+            ("fillet_each", &each, &want_each),
+            ("fillet_removing", &removing, &want_removing),
+            ("chamfer_sides", &sides, &want_sides),
+        ] {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered, a sweep and a loft are made by it and held by it, with the
+    /// faces and the history solidcore gives the same operation.
+    #[test]
+    fn a_registered_kernel_sweeps_and_lofts() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        use solidcraft_geom::prelude::*;
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(4.0, 4.0), Vec2::new(0.0, 4.0)]);
+        let region = Region2 { outer: square.clone(), holes: Vec::new() };
+        let path = [crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(0.0, 0.0, 10.0) }];
+        let top = Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let sections =
+            [(plane, square.clone()), (top, Loop2::polygon(&[Vec2::new(1.0, 1.0), Vec2::new(3.0, 1.0), Vec2::new(3.0, 3.0), Vec2::new(1.0, 3.0)]))];
+        let (want_sweep, want_loft) = (crate::sweep(&plane, &region, &path).unwrap(), crate::loft(&sections).unwrap());
+        let (swept, lofted) =
+            crate::held_kernel::with(Arc::new(LoopbackKernel), || (crate::sweep(&plane, &region, &path).unwrap(), crate::loft(&sections).unwrap()));
+        for (what, got, want) in [("sweep", &swept, &want_sweep), ("loft", &lofted, &want_loft)] {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
     }
 
     /// A placed copy of a held part (an assembly's instance) is moved by its kernel and stays held:

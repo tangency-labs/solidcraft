@@ -24,6 +24,43 @@ pub fn register(kernel: Arc<dyn HeldKernel>) {
     *REGISTERED.write().unwrap_or_else(PoisonError::into_inner) = Some(kernel);
 }
 
+/// The environment variable that names the kernel a run asks first, as for the loopback and
+/// Open CASCADE builds (`SOLIDCRAFT_KERNEL=probe`, say).
+pub const KERNEL_ENV: &str = "SOLIDCRAFT_KERNEL";
+
+/// The kernels the router itself handles by name, never registered: solidcore (the default),
+/// and the loopback and Open CASCADE of builds with those features.
+const BUILT_IN: &[&str] = &["solidcore", "loopback", "occt"];
+
+/// Of the kernels a binary is built with (`compiled`), the one `name` asks for; `None` for no
+/// name, a kernel the router handles itself ([`BUILT_IN`]), or one this binary does not have.
+pub fn choose(name: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> Option<Arc<dyn HeldKernel>> {
+    let name = name.map(str::trim).filter(|n| !n.is_empty() && !BUILT_IN.contains(n))?;
+    compiled.iter().find(|k| k.backend().0 == name).cloned()
+}
+
+/// The composition root's one call: of the kernels this binary is built with (`compiled`, none
+/// in the builds we ship), registers the one [`KERNEL_ENV`] names, and says which. A name this
+/// binary has no kernel for is logged and solidcore runs every operation.
+pub fn install(compiled: Vec<Arc<dyn HeldKernel>>) -> Option<&'static str> {
+    let name = std::env::var(KERNEL_ENV).ok();
+    match choose(name.as_deref(), &compiled) {
+        Some(kernel) => {
+            let chosen = kernel.backend().0;
+            log::info!("{KERNEL_ENV}={chosen}: the kernel {chosen} makes the bodies it takes; solidcore the rest");
+            register(kernel);
+            Some(chosen)
+        }
+        None => {
+            if let Some(name) = name.as_deref().map(str::trim).filter(|n| !n.is_empty() && !BUILT_IN.contains(n)) {
+                let have: Vec<&str> = compiled.iter().map(|k| k.backend().0).collect();
+                log::warn!("{KERNEL_ENV}={name}: this build has no such kernel (it has {have:?}); solidcore runs every operation");
+            }
+            None
+        }
+    }
+}
+
 /// `f` run with `kernel` asked first on this thread only, whatever is registered: for a test, or
 /// work that compares kernels side by side. The thread's earlier choice comes back after, even
 /// when `f` panics.
@@ -44,17 +81,77 @@ fn active() -> Option<Arc<dyn HeldKernel>> {
     SCOPED.with(|s| s.borrow().clone()).or_else(|| REGISTERED.read().unwrap_or_else(PoisonError::into_inner).clone())
 }
 
-/// The active kernel's answer to `ask`, `what` naming the operation: `None` when no kernel is
-/// active, it does not take the operation, or it fails or panics (logged): the caller then runs
-/// solidcore's.
+/// The active kernel's name: the one [`with`] set on this thread, else the registered one.
+pub(crate) fn active_backend() -> Option<solidcraft_kernel_api::BackendId> {
+    active().map(|k| k.backend())
+}
+
+/// The active kernel's answer to `ask`, `what` naming the operation, asked only where the
+/// operation is the kernel's to make (its own bodies, or none). `None` when no kernel is active;
+/// when it does not take the operation, or fails or panics (logged), solidcore runs it and the
+/// fallback is counted ([`fallbacks`]).
 pub(crate) fn run<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>) -> Option<T> {
     let kernel = active()?;
     match crate::guard(what, || ask(&*kernel).transpose().map_err(crate::KernelError::from)) {
         Ok(Some(made)) => Some(made),
-        Ok(None) => None,
-        Err(e) => {
-            log::warn!("{what}: the kernel {} failed ({e}); solidcore runs it", kernel.backend());
+        Ok(None) => {
+            fell_back(&format!("{what}: {} does not take it", kernel.backend()));
             None
         }
+        Err(e) => {
+            log::warn!("{what}: the kernel {} failed ({e}); solidcore runs it", kernel.backend());
+            fell_back(&format!("{what}: {} failed", kernel.backend()));
+            None
+        }
+    }
+}
+
+static FALLBACKS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Counts one fallback to solidcore, by what it was: an operation the active kernel did not
+/// take, or solidcore's own operation reading the record of a body another kernel holds
+/// ([`crate::Body`]'s op internals). The first of each kind is logged; [`fallbacks`] reports all.
+pub(crate) fn fell_back(what: &str) {
+    let mut all = FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let count = all.entry(what.to_owned()).or_insert(0);
+    if *count == 0 {
+        log::info!("fell back to solidcore: {what}");
+    }
+    *count += 1;
+}
+
+/// Every fallback to solidcore since the program started ([`fell_back`]), by kind, with how many
+/// times: what a run with another kernel registered reports, so no operation falls back
+/// unseen.
+pub fn fallbacks() -> Vec<(String, u64)> {
+    FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(k, &n)| (k.clone(), n)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_kernel_api::BackendId;
+
+    #[derive(Debug)]
+    struct Named(&'static str);
+
+    impl HeldKernel for Named {
+        fn backend(&self) -> BackendId {
+            BackendId(self.0)
+        }
+    }
+
+    /// The composition root picks the kernel the environment names from those it is built with;
+    /// solidcore's own names and names it has no kernel for pick none.
+    #[test]
+    fn the_named_compiled_kernel_is_chosen() {
+        let compiled: Vec<Arc<dyn HeldKernel>> = vec![Arc::new(Named("probe")), Arc::new(Named("other"))];
+        let pick = |name: Option<&str>| choose(name, &compiled).map(|k| k.backend().0);
+        assert_eq!(pick(Some("probe")), Some("probe"));
+        assert_eq!(pick(Some(" other ")), Some("other"));
+        for none in [None, Some(""), Some("solidcore"), Some("loopback"), Some("occt"), Some("missing")] {
+            assert_eq!(pick(none), None, "{none:?}");
+        }
+        assert!(choose(Some("probe"), &[]).is_none(), "a build with no kernels compiled in picks none");
     }
 }
