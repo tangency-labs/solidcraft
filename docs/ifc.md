@@ -114,10 +114,10 @@ Products with `IfcLocalPlacement` and 3D axis placements are positioned on impor
 
 The [buildingSMART IFC Validation Service](https://technical.buildingsmart.org/services/validation-service/) can check an individual exported file against the standard. To generate synthetic IFC4 and IFC4X3 samples (a cone and a curved revolution), set `IFC_VALIDATION_DIR` to an existing output folder and run `cargo test -p solidcraft-io --lib cone_and_curved_revolution_keep_their_exact_faces`. This writes the samples locally; it uploads nothing. A passing file report is not buildingSMART software certification; no certification is claimed for this exporter.
 
-The committed regressions check malformed profiles and their warnings, verified face-bound repairs (including Boolean cutters), shell ownership, all three schema round trips and document metadata. Closure is checked on each owning body: a cavity and a separate sibling filling it have coincident surfaces, not one manifold boundary. Run the IFC and application integration tests together with:
+The committed regressions check malformed profiles and their warnings, verified face-bound repairs (including Boolean cutters), shell ownership, all three schema round trips, document metadata and saving and reopening all-solid imports. Closure is checked on each owning body: a cavity and a separate sibling filling it have coincident surfaces, not one manifold boundary. Run the IFC, application and UI integration tests together with:
 
 ```sh
-cargo nextest run --locked --cargo-profile ci --profile ci -p solidcraft-ifc -p solidcraft-io -p solidcraft-doc -p solidcraft-engine -p solidcraft-kernel -p solidcraft-cli -E 'package(=solidcraft-ifc) | test(ifc) | test(a_read_without_the_check_keeps_the_part_its_check_fails_as_read)'
+cargo nextest run --locked --cargo-profile ci --profile ci -p solidcraft-ifc -p solidcraft-io -p solidcraft-doc -p solidcraft-engine -p solidcraft-kernel -p solidcraft-cli -p solidcraft-ui-egui -E 'package(=solidcraft-ifc) | test(ifc) | test(a_read_without_the_check_keeps_the_part_its_check_fails_as_read)'
 ```
 
 Two ignored tests take files from the environment and print what they make of them:

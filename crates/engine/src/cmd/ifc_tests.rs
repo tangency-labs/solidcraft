@@ -36,6 +36,10 @@ const ROOF_VOLUME: f64 = 4000.0 * 4000.0 * 200.0;
 /// extrusion, with two properties; and a roof slab 4 m square and 200 mm thick on top of it,
 /// given as triangles.
 fn house(dir: &std::path::Path) -> String {
+    house_with_roof(dir, false)
+}
+
+fn house_with_roof(dir: &std::path::Path, solid_roof: bool) -> String {
     let extrusion = |profile: Vec<[f64; 2]>, depth_mm: f64, z: f64| Extrusion {
         profile,
         holes: Vec::new(),
@@ -54,6 +58,7 @@ fn house(dir: &std::path::Path) -> String {
     let mut roof = Element::new(GlobalId::from_u128(2), "Roof", ElementClass::Roof);
     roof.storey = Some("Ground floor".into());
     model.elements = vec![wall, roof];
+    let roof_shape = extrusion(vec![[0.0, 0.0], [4000.0, 0.0], [4000.0, 4000.0], [0.0, 4000.0]], 200.0, 3000.0);
     let geometry = vec![
         ExportElement {
             source: "Wall".into(),
@@ -63,8 +68,8 @@ fn house(dir: &std::path::Path) -> String {
         },
         ExportElement {
             source: "Roof".into(),
-            meshes: vec![extrusion(vec![[0.0, 0.0], [4000.0, 0.0], [4000.0, 4000.0], [0.0, 4000.0]], 200.0, 3000.0).to_mesh().unwrap()],
-            extrusion: None,
+            meshes: if solid_roof { Vec::new() } else { vec![roof_shape.to_mesh().unwrap()] },
+            extrusion: solid_roof.then_some(roof_shape),
             ..Default::default()
         },
     ];
@@ -126,6 +131,33 @@ fn with_brep_an_extrusion_is_a_solid_and_the_rest_stay_meshes() {
     assert_eq!((s.doc.body_components.get("Wall"), s.doc.body_components.get("Roof")), (Some(&storey), Some(&storey)));
     assert_eq!(run(&mut s, "ifc.element", json!({"body": "Wall"}))["class"], "wall");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn with_brep_all_solids_survive_open_save_and_reopen() {
+    let dir = scratch("all-solids");
+    let saved = dir.join("house.sc");
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    let opened = run(&mut s, "doc.open", json!({"path": house_with_roof(&dir, true), "representation": "brep"}));
+    assert_eq!(opened["bodies"], json!(["Wall", "Roof"]));
+    assert_eq!(opened["ifc"], json!({"elements": 2, "storeys": 1, "meshes": 0, "solids": 2}));
+    assert_eq!(opened["warnings"], json!([]));
+    run(&mut s, "file.save_as", json!({"path": saved}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": saved}));
+    for session in [&mut s, &mut again] {
+        assert_eq!(session.model.state().bodies.len(), 2);
+        let storey = session.doc.components.iter().find(|c| c.name == "Ground floor").map(|c| c.id).unwrap();
+        for (name, volume, class) in [("Wall", WALL_VOLUME, "wall"), ("Roof", ROOF_VOLUME, "roof")] {
+            let measured = body(session, name);
+            assert!((measured.0 - volume).abs() < 1.0 && !measured.1, "{name}: {measured:?}");
+            assert_eq!(session.doc.body_components.get(name), Some(&storey));
+            let element = run(session, "ifc.element", json!({"body": name}));
+            assert_eq!(element["class"], class);
+            assert_eq!(element["bodies"], json!([name]));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

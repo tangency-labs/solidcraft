@@ -101,7 +101,14 @@ pub(super) fn add_ifc(s: &mut Session, path: &str, bodies: IfcBodies) -> Result<
     let (first, placed, mesh_bodies, solid_bodies) = match (mesh_names.is_empty(), step) {
         (true, Some(step)) => {
             let read = solidcraft_kernel::step_import_shared(&step).map_err(|e| EngineError::Other(format!("import: {e}")))?;
-            let kind = FeatureKind::Import { file: step_file, step: step.into(), components: read.tree.clone(), skip: Vec::new(), records: None };
+            let kind = FeatureKind::Import {
+                file: step_file,
+                step: step.into(),
+                components: read.tree.clone(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            };
             let (id, placed) = import::add_in_component(s, kind, &feature_name, Vec::new(), &[], &[], &component_name, tree)?;
             let built = super::file::created_bodies(s, id);
             (id, placed, Vec::new(), built)
