@@ -87,10 +87,12 @@ impl GapCurve {
     }
 }
 
-/// A record face's surface as the kernel makes it for the face
-/// ([`solidcore::surface::face_surface::face_surface`]), where the kernel takes the record's
+/// The surface a record face evaluates as (a spline, a NURBS form or a plane), made by the
+/// kernel's constructor of a record face's surface
+/// ([`solidcore::surface::face_surface::face_surface`]) where the kernel takes the record's
 /// pcurves as the face's trims: the surface its pcurves' gaps are bounded on
-/// ([`GapFace::same_parameter_gap`]), made once for all of them.
+/// ([`GapFace::same_parameter_gap`]), made once for all of them. A face on a NURBS form is made
+/// from the form alone: the record pairs it with its label, which evaluates as the form.
 pub struct GapFace(FaceSurface);
 
 impl GapFace {
@@ -119,8 +121,8 @@ impl GapFace {
     }
 
     /// A proved upper bound on how far the image of `pcurve` on the face's surface lies from
-    /// `curve` at each equal parameter of `interval`, `sup |C(t) - S(W(t))|`: the gap the
-    /// record's check takes along an edge use
+    /// `curve` at each equal parameter of `interval`, `sup |C(t) - S(W(t))|`: the distance the
+    /// kernel holds a trim to, within its edge's zone
     /// ([`solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_within`]), with the
     /// curve and the pcurve made as the kernel makes a record edge's curve and its use's trim
     /// ([`solidcore::curve::from_parameters::from_parameters`],
@@ -128,13 +130,14 @@ impl GapFace {
     /// mean what they mean there: a bound at most `enough` may be any value up to it, and a gap
     /// shown past `over` is `Some(f64::INFINITY)`. `None` where the kernel refuses the curve or
     /// the pcurve ([`SolidError::InvalidInput`]) or has no exact data to bound the pair from (a
-    /// straight pcurve, a curve of another kind than a B-spline, an ellipse or a line);
-    /// `Some(f64::INFINITY)` where it has but does not enclose the gap.
+    /// surface without an exact net there); `Some(f64::INFINITY)` where it has but does not
+    /// enclose the gap.
     ///
     /// # Errors
     /// [`Error::Argument`] for a curve or a pcurve that is not a valid record, an `interval` that
     /// is not increasing or not in the curve's natural range, a `floor` that is not finite and
-    /// non-negative, or an `enough` or `over` that is NaN; the kernel's error otherwise.
+    /// non-negative, or an `enough` or `over` that is NaN; the kernel's error otherwise (a curve
+    /// it does not make, such as a traced intersection; a cancel).
     pub fn same_parameter_gap(
         &self,
         curve: &Record,

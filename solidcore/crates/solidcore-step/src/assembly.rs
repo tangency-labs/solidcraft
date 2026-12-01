@@ -88,13 +88,15 @@ pub(crate) const MAX_NAMED_FAILURES: usize = 64;
 /// margin, as a vertex's.
 pub(crate) const EDGE_GAP_MARGIN: f64 = 1.5;
 /// An edge's tolerance over its pcurve gap where the kernel proves the gap at every parameter
-/// (`Assembly::raise_edges`): the record check holds the gap to the zone, half the tolerance
-/// (`convert.rs`), and a proved bound needs no margin over it.
+/// (`Assembly::raise_edges`): the kernel holds a trim's distance from its edge within the zone,
+/// half the tolerance (a pcurve is accepted within half its edge's tolerance,
+/// [`pcurve::SURFACE_GAP_MARGIN`]; a trim the kernel attaches raises its edge to at least twice
+/// its proved distance, `trim_raise_distance`), and a proved bound needs no margin over it.
 pub(crate) const PROVED_GAP_FACTOR: f64 = 2.0;
 /// The scale, as a fraction of what an edge already holds, below which a tighter proof of its
 /// pcurve gap changes nothing ([`GapFace::same_parameter_gap`]'s `floor`: a hundredth of the
 /// gap the caller expects, here the allowance the proof is asked against).
-const GAP_PROOF_FLOOR: f64 = 1e-2;
+pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
@@ -828,9 +830,9 @@ impl<'t> Assembly<'t> {
     /// An edge's curve as the file has it may lie off a face's surface by more than the file's
     /// uncertainty states (an intersection curve written looser than its context). Each use's
     /// gap, between its pcurve on the surface and its edge's curve at each parameter of the edge,
-    /// as the record check takes it, is covered by the edge's tolerance, as a vertex's covers its
-    /// gap: the pcurves are as made and the record says how far its geometry agrees. The check
-    /// takes half the tolerance (the zone), so an edge whose zone holds its gap keeps its
+    /// is covered by the edge's tolerance, as a vertex's covers its gap: the pcurves are as made
+    /// and the record says how far its geometry agrees. The kernel holds that gap to half the
+    /// tolerance (the zone, [`PROVED_GAP_FACTOR`]), so an edge whose zone holds its gap keeps its
     /// tolerance. Where the kernel proves the gap over the whole edge
     /// ([`GapFace::same_parameter_gap`], #17740) the tolerance covers the bound
     /// [`PROVED_GAP_FACTOR`] times, with no margin: the bound holds between any two parameters.
@@ -843,11 +845,17 @@ impl<'t> Assembly<'t> {
     /// named in the body's note.
     fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>]) -> R<()> {
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
-        // The surface as the record check makes it, once for all the face's pcurves, over its
-        // natural box or, on a plane, the box of the pcurves. A surface the kernel does not take
-        // (or whose trims it builds itself) leaves every gap to the samples.
+        // The surface the record's face evaluates as (its spline, its NURBS form or its plane),
+        // made once for all the face's pcurves, over its natural box or, on a plane, the box of
+        // the pcurves. A surface the kernel does not take (or whose trims it builds itself)
+        // leaves every gap to the samples, as a proof the reader asks for elsewhere does
+        // (`measure_boundary_edges`); a cancelled read stops.
         let domain = natural_box(surface).unwrap_or_else(|| pcurve_box(pcs));
-        let proving = GapFace::new(surface, domain).ok().flatten();
+        let proving = match GapFace::new(surface, domain) {
+            Ok(face) => face,
+            Err(solidcore_ops::Error::Cancelled) => return Err(solidcore_ops::Error::Cancelled.to_string()),
+            Err(_) => None,
+        };
         for (l, pc) in edge_loops.iter().zip(pcs) {
             for (&(e, _), c) in l.iter().zip(pc) {
                 let edge = self.edges.get(e as usize).ok_or("edge reference")?;
@@ -859,17 +867,17 @@ impl<'t> Assembly<'t> {
                 // A bound within half of what the edge already holds (its tolerance and its
                 // pcurve allowance) raises neither, whatever its value; one that would take the
                 // tolerance past the most an edge is given is not one the edge can cover. A pair
-                // the kernel does not take (an error is its refusal of the records) is measured
-                // as one it does not enclose.
+                // the kernel does not take (an error other than a cancel is its refusal of the
+                // records) is measured as one it does not enclose.
                 let held = tolerance.min(edge.pcurve_tolerance);
-                let proved = proving
+                let asked = proving
                     .as_ref()
-                    .and_then(|f| {
-                        f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, MAX_TOLERANCE / PROVED_GAP_FACTOR])
-                            .ok()
-                            .flatten()
-                    })
-                    .filter(|b| b.is_finite());
+                    .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, MAX_TOLERANCE / PROVED_GAP_FACTOR]));
+                let proved = match asked {
+                    Some(Ok(Some(bound))) if bound.is_finite() => Some(bound),
+                    Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
+                    _ => None,
+                };
                 let (gap, margin) = match proved {
                     Some(bound) => (bound, PROVED_GAP_FACTOR),
                     None => {

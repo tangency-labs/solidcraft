@@ -1822,6 +1822,63 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
             .err(),
         Some(Error::Argument)
     );
+    assert_eq!(
+        face.same_parameter_gap(&line, [0.0, 1.0], &pcurve([1.0, 1.0]), -1.0, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(
+            &line,
+            [0.0, 1.0],
+            &pcurve([1.0, 1.0]),
+            1e-9,
+            [f64::NAN, 1.0]
+        )
+        .err(),
+        Some(Error::Argument)
+    );
+    let no_curve = Curve::Spline {
+        knots: vec![0.0, 1.0],
+        points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
+    };
+    assert_eq!(
+        face.same_parameter_gap(&no_curve, [0.0, 1.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    // A plane's box of no area is the kernel's refusal: no face to bound on.
+    assert!(GapFace::new(&plane, [[0.0, 0.0], [0.0, 1.0]])
+        .unwrap()
+        .is_none());
+
+    // The same plane, line and pcurves 1e4 mm from the origin: the bound of the exact pcurve
+    // stays far below a tolerance, and the moved one's is its gap.
+    let far = Surface::Plane {
+        origin: [1e4, 1e4, 0.0],
+        u_axis: [2.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let far_face = GapFace::new(&far, [[-1.0, 3.0], [-1.0, 3.0]])
+        .unwrap()
+        .unwrap();
+    let far_line = Curve::Line {
+        start: [1e4, 1e4, 0.0],
+        end: [1e4 + 4.0, 1e4 + 2.0, 0.0],
+    };
+    let far_gap = |pc: &Curve2| {
+        far_face
+            .same_parameter_gap(&far_line, [0.0, 1.0], pc, 1e-9, [0.0, f64::INFINITY])
+            .unwrap()
+            .unwrap()
+    };
+    let far_exact = far_gap(&pcurve([1.0, 1.0]));
+    assert!(far_exact < 1e-6, "the exact pcurve far out: {far_exact}");
+    let far_moved = far_gap(&pcurve([1.1, 1.0]));
+    assert!(
+        (0.1..=0.1 * (1.0 + 2e-3) + 1e-6).contains(&far_moved),
+        "the moved pcurve far out: {far_moved}"
+    );
 }
 
 /// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside
