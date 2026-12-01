@@ -386,7 +386,9 @@ fn designs_that_link_each_other_are_expanded_once_and_the_link_back_stays_welded
     run(&mut second, "file.save", json!({"path": b}));
     let mut third = Session::default();
     run(&mut third, "component.insert_design", json!({"path": b, "name": "Inner"}));
-    run(&mut third, "file.save", json!({"path": a}));
+    // Write the cyclic container directly so the defensive cycle guard stays covered even after
+    // #24121 refuses saving component-link cycles through `file.save`.
+    std::fs::write(&a, crate::io::write_design_container(&third.doc).unwrap()).unwrap();
     let mut top = Session::default();
     run(&mut top, "component.insert_design", json!({"path": a, "name": "Loop"}));
     let r = run(&mut top, "file.export_urdf", json!({"path": dir.join("r.urdf"), "expand_linked": true}));
