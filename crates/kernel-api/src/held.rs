@@ -243,6 +243,39 @@ pub enum Validity {
     Invalid(String),
 }
 
+/// What splits a body a kernel holds ([`HeldKernel::split_faces`], [`HeldKernel::split_body`],
+/// [`HeldKernel::trim_keep`]): [`crate::SplitTool`] with a tool body named the way the kernel
+/// names it, by its own face ids.
+#[derive(Clone, Copy, Debug)]
+pub enum HeldSplitTool<'a> {
+    /// A plane (unbounded).
+    Plane(crate::Plane),
+    /// The surface of face `face` (its id in [`HeldBody::topology`]) of `body`, a body the same
+    /// kernel holds, extended, as [`crate::SplitTool::Face`] says.
+    Face {
+        /// The body the face is on.
+        body: &'a dyn HeldBody,
+        /// The face, by the kernel's id.
+        face: u64,
+    },
+    /// Sketch curves (chains of segments in `plane`) swept along `along` (none: the plane's
+    /// normal), as [`crate::SplitTool::Curves`] says.
+    Curves {
+        /// The sketch plane.
+        plane: crate::Plane,
+        /// The chains of segments.
+        curves: &'a [Vec<crate::Seg2>],
+        /// The direction they are swept along.
+        along: Option<crate::Vec3>,
+    },
+    /// Curves in space, each swept along its own direction, as [`crate::SplitTool::Curves3d`]
+    /// says.
+    Curves3d {
+        /// The curves, each with its sweep direction.
+        wires: &'a [crate::SweptCurve],
+    },
+}
+
 /// A held body in its kernel's own serialised form, for the model cache ([`HeldBody::store`]),
 /// which the router tags with the kernel's name. A build reads it back only through that kernel,
 /// and only from the same version of it; any other build replays the design's timeline.
@@ -719,6 +752,66 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _whole: bool,
         _sides: crate::RevolveSides<'_>,
     ) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// The faces `faces` (ids in `body`'s [`HeldBody::topology`]) of `body` (a body this kernel
+    /// holds) split where `tool` meets them; the solid is unchanged. Held by this kernel, with
+    /// its history over `[body]`: each piece of a split face Split from it, every other face
+    /// Kept (the router reads which face each piece came from there). `None`: the router runs
+    /// solidcore's.
+    fn split_faces(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: &[u64],
+        _tool: &HeldSplitTool<'_>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `body` (a body this kernel holds) split into the closed parts on either side of `tool`,
+    /// those on its back first, each held by this kernel with its history over `[body]` (its
+    /// faces the body's or pieces of them, the section new); a body the tool misses or only nicks
+    /// comes back whole. `None`: the router runs solidcore's.
+    fn split_body(&self, _body: &dyn HeldBody, _tool: &HeldSplitTool<'_>) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// `body` split by the faces `faces` of `sheet` exactly as they are, never extended, `face`
+    /// giving the sides (ids in `sheet`'s topology; both bodies this kernel holds): the parts,
+    /// those on `face`'s back first, each with its history over `[body]`. Refused unless they cut
+    /// it into closed solids. `None`: the router runs solidcore's.
+    fn split_body_by_faces(
+        &self,
+        _body: &dyn HeldBody,
+        _sheet: &dyn HeldBody,
+        _face: u64,
+        _faces: &[u64],
+    ) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// `body` split by every face of the surface body `sheet` as it is, where that cuts it into
+    /// closed solids (`Ok(None)` where it does not), `face` (an id in `sheet`'s topology) giving
+    /// the sides. `None`: the router runs solidcore's.
+    fn split_body_by_sheet_where_it_cuts(
+        &self,
+        _body: &dyn HeldBody,
+        _sheet: &dyn HeldBody,
+        _face: u64,
+    ) -> Option<Result<Option<Vec<std::sync::Arc<dyn HeldBody>>>, BackendError>> {
+        None
+    }
+
+    /// The surface body `body` (a body this kernel holds) trimmed by `tool`, keeping what `keep`
+    /// says, held by this kernel with its history over `[body]` (each kept face the face it is a
+    /// piece of). `None`: the router runs solidcore's.
+    fn trim_keep(
+        &self,
+        _body: &dyn HeldBody,
+        _tool: &HeldSplitTool<'_>,
+        _keep: crate::TrimKeep<'_>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 

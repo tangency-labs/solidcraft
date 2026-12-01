@@ -1041,6 +1041,15 @@ impl Body {
         }
     }
 
+    /// The ids its kernel gives faces `faces` (canonical indices) by, when another kernel holds
+    /// the body and gives a topology to find them by; `None` otherwise, or for a face past the
+    /// body's faces.
+    pub(crate) fn held_face_ids(&self, faces: &[usize]) -> Option<Vec<u64>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        faces.iter().map(|&f| numbering.face_id(f)).collect()
+    }
+
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as
     /// any mesh from outside is, an error when they do not hold together.
     fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
