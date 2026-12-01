@@ -231,6 +231,8 @@ Manufacturing intent adopts the same model:
 
 The difference between the two is when they apply. A weld belongs to the design and is always built. An intent item applies under the active setup's process. We propose that the shared layer is the generalized mechanism: records, end-of-timeline rebuild, status, Browser folder and convert-to-bodies. Welds become a kind on it that applies in every setup, unless a setup turns it off (a print setup that merges the parts, for example). Whether the layer should take over the weld code's record and rebuild, or the weld code should become the layer's first always-on kind, depends on that code. We've asked on #15130.
 
+**Agreed split (with the weld work, #15130).** Welds become the layer's first always-on kind. The shared layer owns only what is common: the item envelope (id, kind, persistent-name target, visibility, status with the fitting size), the rebuild pass after the last feature, the Browser folder, and per-setup on and off (welds on by default in every setup). Weld settings, symbols, bead building and fit checks stay in the weld code, and the saved weld record is wrapped, not migrated. The kind interface gains a second path: besides changing an export copy, an always-on kind can contribute bodies to the scene after the rebuild pass (weld beads have mass, collide, and hold parts rigid in the solver), without ever changing a part.
+
 ## 5. File format
 
 The design gains an optional **intent layer**, an optional list of `setups` with an `active_setup`, and optional per-process settings. A design with none of them saves exactly as it does today, and an existing design loads with no setups and no items. Each intent item is:
