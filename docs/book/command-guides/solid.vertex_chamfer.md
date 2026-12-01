@@ -21,7 +21,7 @@ Cut a sharp outside corner off a solid with one flat face: the corner where thre
 2. Run Vertex Chamfer with the corner at (40, 30, 10) and Distance 4 mm.
 3. The corner is replaced by a flat triangle with sides through the points 4 mm along each edge. The block loses 4 × 4 × 4 / 6 ≈ 10.7 mm³.
 4. To cut all four top corners, give the four points (0, 0, 10), (40, 0, 10), (0, 30, 10) and (40, 30, 10) in one feature.
-5. To change it, edit the feature or its distance in the parameters. Distance 1 mm, Distance 2 2 mm and Distance 3 3 mm on the same corner give a cut 1 mm along X, 2 mm along Y and 3 mm along Z, and take away 1 × 2 × 3 / 6 = 1 mm³.
+5. To change its distance, update it in the parameters (or run `timeline.edit` from a script or assistant). Distance 1 mm, Distance 2 2 mm and Distance 3 3 mm on the same corner give a cut 1 mm along X, 2 mm along Y and 3 mm along Z, and take away 1 × 2 × 3 / 6 = 1 mm³.
 
 #### Tips and common mistakes
 
@@ -30,7 +30,7 @@ Cut a sharp outside corner off a solid with one flat face: the corner where thre
 - **Don't** pick a corner with a curved edge or a curved face beside it, or one where more or fewer than three edges meet. Use Fillet or Chamfer on its edges instead.
 - **Don't** set a distance as long as the edge it runs along, or longer: the cut must end before the edge's other end.
 - **Don't** cut two corners at the ends of one edge with distances that reach each other along it: the two cuts would overlap, so they are refused. Make the distances smaller, so that together they stay shorter than the edge.
-- **Do** pick the corners again when a size changes. The corners are kept as points, not as the edges that meet there: when a change of size moves a corner, edit the feature and pick it again, or the command is refused with "no vertex at" that point.
+- **Do** pick the corners again when a size changes. The corners are kept as points, not as the edges that meet there: when a change of size moves a corner, run Vertex Chamfer again with the new points (or update `vertices` via `timeline.edit`), or the feature is refused with "no vertex at" that point.
 - Each refusal names its reason and leaves the body as it was.
 
 #### See also

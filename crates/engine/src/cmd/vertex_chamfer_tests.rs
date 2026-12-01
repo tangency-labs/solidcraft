@@ -137,3 +137,14 @@ fn what_cannot_be_cut_is_refused_and_leaves_the_block() {
     assert!(e.contains("angle"), "unknown key should be refused under strict mode: {e}");
     assert!(rel(volume(&mut s), BLOCK) < 1e-12);
 }
+
+#[test]
+fn non_string_body_is_refused_even_with_param_check_off() {
+    let mut s = block();
+    s.param_check = crate::schema::ParamCheck::Off;
+    for bad_body in [json!(123), json!(true), json!([]), json!({})] {
+        let err = s.execute("solid.vertex_chamfer", &json!({"vertices": [[0, 0, 0]], "distance": 1, "body": bad_body})).unwrap_err().to_string();
+        assert!(err.contains("`body` must be a body name"), "{bad_body}: {err}");
+    }
+    assert!(rel(volume(&mut s), BLOCK) < 1e-12);
+}

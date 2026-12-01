@@ -103,6 +103,7 @@ pub(crate) use face::face_ref_form;
 pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub(crate) use features::PLANE_FORMS;
+pub(crate) use features::and_list;
 pub use features::auto_operation;
 #[cfg(test)]
 pub(crate) use features::auto_operation_point_tests;

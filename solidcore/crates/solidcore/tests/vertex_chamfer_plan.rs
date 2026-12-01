@@ -264,3 +264,20 @@ fn edges_as_much_along_x_to_an_ulp_go_the_same_way_in_any_order() {
         );
     }
 }
+
+#[test]
+fn unequal_valid_corner_with_small_distances_succeeds() {
+    let at = v(0.0, 0.0, 0.0);
+    let (d0, d1, d2) = (1.0, 1e-5, 1e-5);
+    let cut = one(corner(
+        0,
+        at,
+        &[v(10.0, 0.0, 0.0), v(0.0, 10.0, 0.0), v(0.0, 0.0, 10.0)],
+        [d0, d1, d2],
+    ));
+    assert!(near(cut.points[0], v(d0, 0.0, 0.0)));
+    assert!(near(cut.points[1], v(0.0, d1, 0.0)));
+    assert!(near(cut.points[2], v(0.0, 0.0, d2)));
+    assert!((cut.volume - d0 * d1 * d2 / 6.0).abs() < 1e-20);
+    holds(&cut, at);
+}

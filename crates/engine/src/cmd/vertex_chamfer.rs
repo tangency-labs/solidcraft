@@ -5,7 +5,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, Expr, FeatureKind, Position};
 
 use super::CommandSpec;
-use crate::params::{bad, req_expr, str_, vec3};
+use crate::params::{bad, req_expr, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::vertex_chamfer::{VERTICES_MESSAGE, VertexChamferParams};
 use crate::schema::{TypedContract, output_schema_for};
@@ -52,7 +52,11 @@ fn vertex_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let distance = length(s, p, cmd, "distance")?.ok_or_else(|| bad(cmd, "`distance` is required: a length"))?;
     let distance2 = length(s, p, cmd, "distance2")?;
     let distance3 = length(s, p, cmd, "distance3")?;
-    let body = str_(p, "body").map(|n| BodyName(n.to_string()));
+    let body = match p.get("body") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) => Some(BodyName(n.clone())),
+        Some(_) => return Err(bad(cmd, "`body` must be a body name")),
+    };
     super::features::add_feature(s, p, FeatureKind::VertexChamfer { vertices, distance, distance2, distance3, body })
 }
 

@@ -11030,6 +11030,78 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
         .ok_or_else(|| DocError::Invalid("there is no body".into()))
 }
 
+/// Distance from `p` to the nearest exact B-rep vertex of `b`, if within vertex-chamfer reach.
+fn nearest_vertex_dist(b: &ModelBody, p: Vec3) -> Option<f64> {
+    let reach = (b.body.size() * 1e-3).max(1e-6);
+    if let Ok(bb) = b.body.exact_bounds()
+        && !bb.is_empty()
+        && !bb.inflated(reach).contains(p)
+    {
+        return None;
+    }
+    let mut best = f64::INFINITY;
+    for v in 0..b.body.vertex_count() {
+        if let Some(vp) = b.body.vertex_point(v) {
+            let d = vp.dist(p);
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    (best <= reach).then_some(best)
+}
+
+/// The body a vertex chamfer applies to: by explicit name, or the unique solid body whose exact
+/// B-rep vertices contain every picked point. Refuses ambiguous matches and multi-body picks.
+fn vertex_chamfer_body(st: &ModelState, body: &Option<crate::BodyName>, picks: &[Vec3]) -> Result<usize> {
+    if let Some(n) = body {
+        return st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")));
+    }
+    if st.bodies.is_empty() {
+        return Err(DocError::Invalid("there is no body".into()));
+    }
+    if st.bodies.len() == 1 {
+        return Ok(0);
+    }
+    let solids: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).collect();
+    if solids.is_empty() {
+        return Err(no_solid_body_error(st));
+    }
+    let mut per_pick: Vec<Vec<usize>> = Vec::with_capacity(picks.len());
+    for p in picks {
+        let mut hits: Vec<(usize, f64)> = solids.iter().filter_map(|(i, b)| Some((*i, nearest_vertex_dist(b, *p)?))).collect();
+        if hits.is_empty() {
+            return Err(DocError::Invalid(format!("Vertex Chamfer: no vertex at [{}, {}, {}]", p.x, p.y, p.z)));
+        }
+        let d_min = hits.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
+        hits.retain(|(_, d)| *d <= 2.0 * d_min + 1e-6);
+        per_pick.push(hits.into_iter().map(|(i, _)| i).collect());
+    }
+    let common: Vec<usize> = solids.iter().map(|(i, _)| *i).filter(|i| per_pick.iter().all(|hits| hits.contains(i))).collect();
+    match common.as_slice() {
+        [only] => Ok(*only),
+        [] => {
+            let mut seen = Vec::new();
+            for hits in &per_pick {
+                for &i in hits {
+                    if !seen.contains(&i) {
+                        seen.push(i);
+                    }
+                }
+            }
+            let names: Vec<&str> = seen.iter().filter_map(|&i| st.bodies.get(i).map(|b| b.name.as_str())).collect();
+            Err(DocError::Invalid(format!(
+                "Vertex Chamfer: the picked vertices belong to multiple bodies ({}); chamfer each body separately or specify `body`",
+                names.join(", ")
+            )))
+        }
+        many => {
+            let names: Vec<&str> = many.iter().filter_map(|&i| st.bodies.get(i).map(|b| b.name.as_str())).collect();
+            Err(DocError::Invalid(format!("Vertex Chamfer: ambiguous vertex pick matches multiple bodies ({}); specify `body`", names.join(", "))))
+        }
+    }
+}
+
 /// How far `p` is from body `b`'s exact box (0 inside it).
 fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
     #[cfg(test)]
@@ -23739,7 +23811,7 @@ fn eval_feature_kind(
             if picks.is_empty() {
                 return Err(DocError::Invalid("Vertex Chamfer: pick a vertex".into()));
             }
-            let i = body_at(st, body, &picks)?;
+            let i = vertex_chamfer_body(st, body, &picks)?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             if mb.body.is_mesh() {
                 return Err(DocError::Invalid(format!("{} is a mesh body: a vertex chamfer needs a solid", mb.name)));
@@ -26545,6 +26617,32 @@ mod named_face_lookup_tests {
         let st = parts(3);
         let hit = body_at(&st, &None, &[Vec3::new(22.0, 5.0, 5.0)]).unwrap();
         assert_eq!(st.bodies[hit].name, "Part1");
+    }
+
+    #[test]
+    fn vertex_chamfer_body_resolves_by_exact_vertex_membership_and_refuses_ambiguity() {
+        // An inner block inside an outer block's bounding box resolves to Inner by vertex membership.
+        let mut st = ModelState::default();
+        let outer = kernel::box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
+        let inner = kernel::box_solid(Vec3::new(10.0, 10.0, 10.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        st.bodies.push(ModelBody::new("Outer".into(), outer, 1));
+        st.bodies.push(ModelBody::new("Inner".into(), inner, 2));
+        let hit = vertex_chamfer_body(&st, &None, &[Vec3::new(10.0, 10.0, 10.0)]).unwrap();
+        assert_eq!(st.bodies[hit].name, "Inner");
+
+        // Picks spanning multiple bodies are refused when `body` is omitted.
+        let multi = vertex_chamfer_body(&st, &None, &[Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)]).unwrap_err().to_string();
+        assert!(multi.contains("multiple bodies (Outer, Inner)"), "{multi}");
+
+        // Two touching bodies sharing a vertex at [10, 0, 0] refuse ambiguously without `body`.
+        let mut touching = ModelState::default();
+        let left = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let right = kernel::box_solid(Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
+        touching.bodies.push(ModelBody::new("Left".into(), left, 1));
+        touching.bodies.push(ModelBody::new("Right".into(), right, 2));
+        let ambig = vertex_chamfer_body(&touching, &None, &[Vec3::new(10.0, 0.0, 0.0)]).unwrap_err().to_string();
+        assert!(ambig.contains("ambiguous vertex pick matches multiple bodies (Left, Right)"), "{ambig}");
+        assert_eq!(vertex_chamfer_body(&touching, &Some(crate::BodyName("Right".into())), &[Vec3::new(10.0, 0.0, 0.0)]).unwrap(), 1);
     }
 }
 

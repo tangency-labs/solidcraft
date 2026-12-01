@@ -6367,6 +6367,23 @@ fn vertex_chamfer_takes_the_selected_vertices() {
     app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
     app.start("solid.vertex_chamfer");
     assert_eq!(count(&app), features + 1, "the selected corner is cut: {:?}", app.status);
+
+    // Cross-body vertex picks and >1000 selected vertices are refused upfront rather than
+    // silently filtering or truncating.
+    app.session.selection = vec![
+        Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) },
+        Sel::Vertex { body: "Other".into(), point: Vec3::new(20.0, 0.0, 0.0) },
+    ];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("one body"), "{status}");
+    assert_eq!(count(&app), features + 1, "cross-body selection adds nothing");
+
+    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) }; 1001];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("1000"), "{status}");
+    assert_eq!(count(&app), features + 1, ">1000 selection adds nothing");
 }
 
 /// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not

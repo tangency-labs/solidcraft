@@ -144,32 +144,37 @@ fn grid(v: f64) -> i64 {
 /// their other components (X, then Y, then Z; the absolute values, then the signed ones), then by
 /// where their far ends are: never by the order the corner lists them in.
 fn ordered(at: Vec3, edges: [(usize, Vec3); 3]) -> Option<[(usize, Vec3); 3]> {
+    type EdgeKey = ([i64; 3], [i64; 3], [f64; 3]);
     let dir = |p: Vec3| (p - at).normalized();
-    let mut left: Vec<(usize, Vec3, Vec3)> = Vec::with_capacity(3);
-    for (e, far) in edges {
-        left.push((e, far, dir(far)?));
-    }
+    let [(e0, f0), (e1, f1), (e2, f2)] = edges;
+    let mut left = [
+        Some((e0, f0, dir(f0)?)),
+        Some((e1, f1, dir(f1)?)),
+        Some((e2, f2, dir(f2)?)),
+    ];
     let mut take = |along: fn(Vec3) -> f64| -> Option<(usize, Vec3)> {
         let most = left
             .iter()
+            .flatten()
             .map(|(_, _, u)| along(*u).abs())
             .fold(f64::NEG_INFINITY, f64::max);
-        let key = |(_, far, u): &(usize, Vec3, Vec3)| {
+        let key = |(_, far, u): &(usize, Vec3, Vec3)| -> EdgeKey {
             (
                 [grid(u.x.abs()), grid(u.y.abs()), grid(u.z.abs())],
                 [grid(u.x), grid(u.y), grid(u.z)],
                 [far.x, far.y, far.z],
             )
         };
-        let mut best: Option<usize> = None;
+        let mut best: Option<(usize, EdgeKey)> = None;
         for (i, item) in left.iter().enumerate() {
+            let Some(item) = item else { continue };
             if along(item.2).abs() < most - AXIS_TIE {
                 continue;
             }
-            let better = match best.and_then(|j| left.get(j)) {
+            let a = key(item);
+            let better = match best {
                 None => true,
-                Some(held) => {
-                    let (a, b) = (key(item), key(held));
+                Some((_, b)) => {
                     a.0.cmp(&b.0)
                         .then(a.1.cmp(&b.1))
                         .then_with(|| {
@@ -183,10 +188,10 @@ fn ordered(at: Vec3, edges: [(usize, Vec3); 3]) -> Option<[(usize, Vec3); 3]> {
                 }
             };
             if better {
-                best = Some(i);
+                best = Some((i, a));
             }
         }
-        let (e, far, _) = left.remove(best?);
+        let (e, far, _) = left.get_mut(best?.0)?.take()?;
         Some((e, far))
     };
     let first = take(|u| u.x)?;
@@ -235,9 +240,8 @@ fn cut(c: &Corner, reach: f64) -> Result<Cut, Refusal> {
     let [p0, p1, p2] = points;
     let det = (p0 - at).dot((p1 - at).cross(p2 - at));
     let span = (p1 - p0).cross(p2 - p0);
-    let scale = d0.max(d1).max(d2);
     // The edges in one plane, or two along one line: no corner to cut.
-    if det.abs() <= 1e-9 * scale * scale * scale {
+    if det.abs() <= 1e-9 * d0 * d1 * d2 {
         return Err(Refusal::Flat { at });
     }
     let n = {
