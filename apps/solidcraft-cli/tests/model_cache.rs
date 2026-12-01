@@ -79,12 +79,40 @@ fn edit(s: &mut Session) {
     }
 }
 
+/// When another kernel holds the bodies (`SOLIDCRAFT_KERNEL=loopback`, say), where saving and
+/// opening `name` still read a held body's record: the lines read since `before`, most first.
+/// Printed (run with `--nocapture --test-threads 1`, the counts are the process's), never failed.
+fn report_reads(name: &str, phase: &str, before: &solidcraft_kernel::RecordReads) -> solidcraft_kernel::RecordReads {
+    let now = solidcraft_kernel::record_reads();
+    if now.reads > before.reads {
+        let earlier = |file: &str, line: u32| before.sites.iter().find(|s| s.file == file && s.line == line).map_or((0, 0), |s| (s.reads, s.conversions));
+        let mut sites: Vec<(u64, u64, String)> = now
+            .sites
+            .iter()
+            .map(|s| {
+                let (reads, made) = earlier(s.file, s.line);
+                (s.conversions - made, s.reads - reads, format!("{}:{}", s.file, s.line))
+            })
+            .filter(|s| s.1 > 0)
+            .collect();
+        sites.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        eprintln!("{name}: {phase} read held records {} times", now.reads - before.reads);
+        for (made, reads, at) in sites.iter().take(20) {
+            eprintln!("  {made:>6} made {reads:>8} reads  {at}");
+        }
+    }
+    now
+}
+
 fn check(name: &str, mut built: Session) {
     let path = temp(name);
+    let reads = solidcraft_kernel::record_reads();
     built.execute("file.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+    let reads = report_reads(name, "saving", &reads);
     let bytes = std::fs::read(&path).unwrap();
     assert!(solidcraft_engine::io::read_design_geometry(&bytes).is_some(), "{name}: the save keeps the model");
     let mut cached = open(&path);
+    report_reads(name, "opening", &reads);
     assert_eq!(cached.model.last_recomputed, 0, "{name}: opened without evaluating");
     let mut rebuilt = Session::new(solidcraft_engine::io::read_design(&bytes).unwrap());
     assert!(rebuilt.model.last_recomputed > 0);
