@@ -3149,6 +3149,7 @@ const END_PLANE_REFUSALS: &[&str] = &[
     "s = 0.5, sweep 200, at 190, mirrored true, 0.9 tol in",
     "s = 0.5, sweep 270, at 250, mirrored false, 0.9 tol in",
     "s = 0.5, sweep 270, at 45, mirrored false, 0.9 tol in",
+    "s = 0.5, sweep 270, at 45, mirrored true, 0.9 tol in",
     "s = 0.5, sweep 360, at 0, mirrored false, 0.9 tol in",
     "s = 0.5, sweep 360, at 0, mirrored true, 0.9 tol in",
     "s = 3, sweep 270, at 0.000000001, mirrored false, 0.001 tol in",
