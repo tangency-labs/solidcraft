@@ -253,6 +253,7 @@ Listed, not designed here:
 - Other CNC intents: setups, tolerances, and fixture or tab hints.
 - Process-neutral kinds in core: hole fit and tolerance class (a hole says "M3 clearance, normal fit" once, and each process turns that into its own size or callout).
 - Hollowing with drain holes for resin printing, as a process kind.
+- **Welding as a process, with weld beads as its intent.** A welded assembly and the same assembly merged into one body for 3D printing are two setups of one design. Under a welding setup, fillet-weld beads are intent items on the joint's edges, with their bodies generated on the setup's copy for display, mass properties and export. Under a print setup the bodies are merged instead, and the beads don't apply. The design's parts stay as modeled in both. This is the "branched" view a contributor described: one history, with each setup applying its own intent on top. The weld feature work in #15130 can move into this kind once the layer lands.
 - Targets that name a feature ("Hole 3") instead of faces, with faces as the fallback, so an item survives a face rename inside the feature.
 - Store a hole's function once, with per-process recipe defaults, instead of per-item values.
 - Slicer hand-off that passes intent through a slicer's own project format, possibly through RFC 0018 targets.
