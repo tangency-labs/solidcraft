@@ -2332,6 +2332,7 @@
   "constrain.dof_one": "{part}: 1 bậc tự do",
   "constrain.fixed": "{part}: ràng buộc hoàn toàn",
   "constrain.flip": "Lật",
+  "constrain.lock_rotation": "Khóa xoay",
   "constrain.none_fit": "Không có quy tắc nào hợp với các tham chiếu này",
   "constrain.offset": "Độ lệch",
   "constrain.pick_hint": "Chọn một mặt, một cạnh tròn hoặc một điểm trên mỗi chi tiết",
