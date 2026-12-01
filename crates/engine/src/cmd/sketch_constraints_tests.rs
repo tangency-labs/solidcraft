@@ -2761,9 +2761,12 @@ fn a_point_with_an_id_landing_on_a_point_keeps_its_id() {
     assert!(matches!(c.kind, ConstraintKind::Coincident { p, q } if [p, q] == [a, b] || [p, q] == [b, a]), "{:?}", c.kind);
 
     // The issue's script runs through: `second` can be dimensioned, and stays on `first`.
-    run(&mut s, "sketch.point", json!({"point": [5, 2], "id": "third"}));
-    run(&mut s, "sketch.dimension", json!({"entities": ["second", "third"], "value": "4", "type": "distance"}));
+    // `third` starts 8 mm away, so only the solved dimension brings it to 4.
+    run(&mut s, "sketch.point", json!({"point": [9, 2], "id": "third"}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["second", "third"], "value": "4", "type": "distance"}));
+    assert_eq!(d["sketch"]["solved"], true, "{d}");
     let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Distance { .. })), "the dimension is kept: {d}");
     let at = |id: &str| sk.points[sk.resolve_point(id).unwrap()].pos;
     assert!((at("second").dist(at("third")) - 4.0).abs() < 1e-9, "{:?} {:?}", at("second"), at("third"));
     assert!(at("first").dist(at("second")) < 1e-9);
