@@ -125,7 +125,8 @@ fn the_type_row_offers_the_rules_the_references_fit() {
     assert_eq!(Constraint::fitting(Plane, Plane), [Mate, Flush, Distance, Parallel, Perpendicular, Angle]);
     assert_eq!(Constraint::fitting(Round, Round).first(), Some(&Concentric));
     assert_eq!(Constraint::fitting(Plane, Round).first(), Some(&Tangent));
-    assert_eq!(Constraint::fitting(Point, Plane).first(), Some(&Distance));
+    assert_eq!(Constraint::fitting(Point, Plane), [Mate, Distance]);
+    assert_eq!(Constraint::fitting(Point, Point), [Mate]);
     assert_eq!(Constraint::fitting(Round, Point).first(), Some(&PointOnAxis));
     // An orientation rule needs a direction on both sides: an edge has its face's, a point none.
     for c in [Parallel, Perpendicular, Angle] {
@@ -151,7 +152,7 @@ fn the_type_row_offers_the_rules_the_references_fit() {
     assert_eq!(shape(&snap(SnapKind::CircleCenter, json!({"circle": [0, 0, 0]}))), Round);
     assert_eq!(shape(&snap(SnapKind::EdgeMid, json!({"occurrence": 0, "axis": "Z"}))), Axis);
     assert_eq!(shape(&snap(SnapKind::EdgeMid, json!({"edge": [0, 0, 0]}))), Edge);
-    assert_eq!(shape(&snap(SnapKind::Vertex, json!({"edge": [0, 0, 0], "corner": "e2"}))), Edge);
+    assert_eq!(shape(&snap(SnapKind::Vertex, json!({"edge": [0, 0, 0], "corner": "e2"}))), Point);
     assert_eq!(shape(&snap(SnapKind::Vertex, json!({"point": [0, 0, 0], "z": [0, 0, 1]}))), Point);
     // A datum axis and a round face: concentric first, as a shaft on an axis.
     assert_eq!(Constraint::fitting(Axis, Round).first(), Some(&Concentric));
