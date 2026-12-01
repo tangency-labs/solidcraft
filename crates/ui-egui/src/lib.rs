@@ -2164,7 +2164,7 @@ impl SolveApp {
             self.status_undo = false;
             self.status = None;
         }
-        let done = self.command_completed(id, r);
+        let done = self.command_completed_with_params(id, Some(params), r);
         if done.is_ok()
             && id == "view.navigate"
             && params.get("action").and_then(Value::as_str) == Some("turn_around")
@@ -2208,6 +2208,10 @@ impl SolveApp {
 
     /// Host effects shared by directly executed and already evaluated commands.
     pub(crate) fn command_completed(&mut self, id: &str, r: Result<Value, String>) -> Result<Value, String> {
+        self.command_completed_with_params(id, None, r)
+    }
+
+    fn command_completed_with_params(&mut self, id: &str, params: Option<&Value>, r: Result<Value, String>) -> Result<Value, String> {
         if self.dialog.as_ref().is_some_and(|dialog| dialog.command() == Some(id)) {
             self.sketch_edit_sequences.insert(self.session.uid, self.session.edit_start_sequence());
         }
@@ -2549,8 +2553,13 @@ impl SolveApp {
                     self.animate_to(to);
                 }
             }
-            // Curves drawn in construction (or centerline) mode take that line type.
-            sketch_palette::apply_mode(self, id, v);
+            // Curves drawn in construction (or centerline) mode take that line type. In
+            // Construction mode a command that says `construction` itself (Project and
+            // Intersect's checkbox) keeps its own choice; Centerline and Infinite still apply (#9945).
+            let explicit = params.and_then(|p| p.get("construction")).and_then(Value::as_bool).is_some();
+            if !(explicit && sketch_palette::mode(self) == 1) {
+                sketch_palette::apply_mode(self, id, v);
+            }
         }
         // Settings profiles live in the app: the engine only checked the parameters.
         let r = match r {

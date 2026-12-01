@@ -14,8 +14,8 @@
 //! and edges are numbered in every answer as in the record the body exports, so a pick names
 //! the face the record has, should the record be made later (to store the pick, say).
 
-use solidcore_record::brep::Curve;
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
+use solidcore_record::brep::{Curve, Surface};
 
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
@@ -201,6 +201,19 @@ impl EdgeExact {
     }
 }
 
+/// A face's surface, exactly, in the exchange form ([`HeldBody::face_exact`], and the router's
+/// `Body::face_exact` for any body): what comparing a free-form face with another reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceExact {
+    /// What the surface is: a plane, cylinder, B-spline or NURBS surface, a blend, by its own
+    /// numbers.
+    pub surface: Surface,
+    /// The B-spline or NURBS surface the kernel takes the face's parameters on, when that is not
+    /// `surface`'s own (a cylinder held as a rational B-spline, a blend's own net). `None`: the
+    /// face is parameterised on `surface`.
+    pub form: Option<Surface>,
+}
+
 /// What kind of curve an edge of a held body runs on ([`HeldCurve::kind`]): the kernel's own
 /// kind for the curve, not its shape (a straight B-spline is a spline).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -312,6 +325,12 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The curve edge `edge` (its id in [`HeldBody::topology`]) runs on, over the edge. `None`:
     /// the router reads the record's.
     fn edge_curve(&self, _edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        None
+    }
+
+    /// The surface face `face` (its id in [`HeldBody::topology`]) lies on, exactly, in the
+    /// exchange form. `None`: the router reads the record's.
+    fn face_exact(&self, _face: u64) -> Option<Result<FaceExact, BackendError>> {
         None
     }
 

@@ -165,6 +165,11 @@ impl HeldBody for Loopback {
         )
     }
 
+    fn face_exact(&self, face: u64) -> Option<Result<solidcraft_kernel_api::FaceExact, BackendError>> {
+        let exact = usize::try_from(face).ok().and_then(|f| self.body.face_exact(f));
+        Some(exact.ok_or_else(|| BackendError::Invalid(format!("no face {face}"))))
+    }
+
     fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
         let t = usize::try_from(edge).ok().and_then(|e| self.body.edge_tolerance(e));
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))))
@@ -277,16 +282,19 @@ mod tests {
     /// An edge is projected onto a sketch plane from the exact curve, vertices and tolerance
     /// its kernel gives, as solidcore projects it from the record: the same sketch geometry, in
     /// planes it lies in, is parallel to, and is seen edge on or at a slant from. An edge of a
-    /// cylinder is read along the cylinder's axis by that face, from the record (counted); every
-    /// other edge reads none.
+    /// cylinder is read along the cylinder's axis by that face, from the cylinder its kernel
+    /// gives, whichever way the axis runs (a hole along z, and one along x where the frame's
+    /// first guess is the axis itself). No edge reads the record.
     #[test]
     fn a_held_edge_projects_as_solidcore_projects_it() {
         let ball = crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap();
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let across = crate::cylinder(Vec3::new(-1.0, 12.0, 20.0), Vec3::new(1.0, 0.0, 0.0), 2.5, 20.0).unwrap();
+        let cross_drilled = crate::boolean(&drilled, &across, crate::BoolOp::Cut).unwrap().unwrap();
         let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.6, 0.8) };
         let planes = [solidcore_record::Plane::XY, solidcore_record::Plane::XZ, solidcore_record::Plane::YZ, slant];
-        for (what, solid, reads) in [("box", boxed(), false), ("ball", ball, false), ("drilled box", drilled, true)] {
+        for (what, solid) in [("box", boxed()), ("ball", ball), ("drilled box", drilled), ("cross-drilled box", cross_drilled)] {
             let held = hold(solid.clone());
             for e in 0..=solid.edge_count() {
                 assert_eq!(held.edge_exact(e), solid.edge_exact(e), "{what}: edge {e}");
@@ -300,8 +308,38 @@ mod tests {
                 let all: Vec<usize> = (0..solid.edge_count()).collect();
                 assert_eq!(held.planar_edges(plane, &all), solid.planar_edges(plane, &all), "{what}");
             }
-            assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), reads, "{what}: {:?}", crate::record_reads().sites);
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
+    }
+
+    /// A face's exact surface comes from its kernel, as solidcore reads it from the record, and
+    /// compares the same: no face reads the record.
+    #[test]
+    fn a_held_face_gives_its_exact_surface_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        for (what, solid) in [("box", boxed()), ("drilled box", drilled)] {
+            let held = hold(solid.clone());
+            for f in 0..=solid.face_count() {
+                assert_eq!(held.face_exact(f), solid.face_exact(f), "{what}: face {f}");
+            }
+            let all = |b: &Body| (0..b.face_count()).filter_map(|f| b.face_exact(f)).collect::<Vec<_>>();
+            for (a, b) in all(&held).iter().zip(&all(&solid)) {
+                assert!(crate::same_exact_surface(a, b, 1e-9), "{what}");
+            }
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// The evaluation cache weighs a held body by the topology its kernel gives, as solidcore
+    /// weighs it by its record, with no record made.
+    #[test]
+    fn a_held_body_is_weighed_by_its_topology_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        assert_eq!(held.retained_bytes(), drilled.retained_bytes());
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
     #[test]
