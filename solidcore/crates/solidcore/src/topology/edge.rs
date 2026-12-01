@@ -2256,44 +2256,6 @@ fn is_topological_with(
         }
     }
 
-    // The two uses of a periodic face's seam have distinct parameter-space
-    // boundaries. A fitted surface may close there within the seam edge's own
-    // tolerance (#25210). Removing it as a slit would cut the face's trim open.
-    if same_surf {
-        let domain = uv_domain[0];
-        for (direction, interval, closed) in [
-            (SurfParamType::U, domain.u_interval(), closed_u[0]),
-            (SurfParamType::V, domain.v_interval(), closed_v[0]),
-        ] {
-            if closed {
-                continue;
-            }
-            let opposite = uv[0].iter().zip(&uv[1]).all(|(a, b)| {
-                let (p, q) = if direction == SurfParamType::U {
-                    (a.x, b.x)
-                } else {
-                    (a.y, b.y)
-                };
-                let zero = scaled_zero2(a, b);
-                matches!(
-                    (
-                        interval.classify_point(p, zero),
-                        interval.classify_point(q, zero)
-                    ),
-                    (ExtentPointType::Start, ExtentPointType::End)
-                        | (ExtentPointType::End, ExtentPointType::Start)
-                )
-            });
-            if opposite
-                && surf1
-                    .is_closed(k, &domain, direction, Some(tolerance(b, e)?), false)?
-                    .0
-            {
-                return Ok(out);
-            }
-        }
-    }
-
     if closed_u.iter().chain(closed_v.iter()).any(|&c| c) {
         for ii in 0..2usize {
             // skip testing the same surface twice

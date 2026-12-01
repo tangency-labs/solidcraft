@@ -736,17 +736,9 @@ impl<O: ClassObject> CurveClassification<O> {
         let end_end_dist = start_pt.distance(end_pt);
         let closed_xsect_tol_3d =
             xsect_tol_3d_from_zones(a.kernel(), start_obj_zone_tol_3d, end_obj_zone_tol_3d);
-        let ends_together = end_end_dist < closed_xsect_tol_3d
-            || (self.doing_fillets()
-                && ivl.mid.point_class() == Pc::Face
-                && ivl.start.point_class() == Pc::Face
-                && ivl.end.point_class() == Pc::Face
-                && ivl.start.object() == ivl.mid.object()
-                && ivl.end.object() == ivl.mid.object()
-                && self.imprints_closed_fillet_edge(a, index, peer, start_pt, end_pt)?);
 
         let mut closed = false;
-        if ends_together {
+        if end_end_dist < closed_xsect_tol_3d {
             // find out if interval is closed or degenerate
             closed = !self.is_degenerate_interval(a, index, closed_xsect_tol_3d)?;
         }
@@ -804,7 +796,7 @@ impl<O: ClassObject> CurveClassification<O> {
             // When StartPt and EndPt are close together -
             //  - handle closed curves so that ends share a vertex (use start vertex)
             //  - handle short edges - add only start vertex to topology graph
-            if ends_together {
+            if end_end_dist < closed_xsect_tol_3d {
                 // find out if interval is closed or degenerate
                 let degenerate = self.is_degenerate_interval(a, index, closed_xsect_tol_3d)?;
                 closed = !degenerate;
@@ -1340,40 +1332,6 @@ impl<O: ClassObject> CurveClassification<O> {
         // vertex; FALSE: don't pass along RefreshTolerance() to connected objects)
         let v1 = edge_vertex(a.geometry(), e)?;
         a.refresh_vertex_tolerance(v1)
-    }
-
-    /// One whole edge of the fillet can bound a new face inside its support (#25210).
-    /// Its two curve ends fit its one vertex even when the receiving face's tighter
-    /// tolerance would classify them as two points. Keep that edge's incidence.
-    fn imprints_closed_fillet_edge(
-        &self,
-        a: &impl Imprint<O>,
-        index: usize,
-        peer: FilletPeer<'_, O>,
-        start: Point3,
-        end: Point3,
-    ) -> Result<bool> {
-        let FilletPeer::Linked(other) = peer else {
-            return Ok(false);
-        };
-        if other.size() != 1 || self.size() != 1 {
-            return Ok(false);
-        }
-        let source = other.at(index)?;
-        let (Some(vertex), Some(edge)) = (vertex_cast(&source.start), edge_cast(&source.mid))
-        else {
-            return Ok(false);
-        };
-        if vertex_cast(&source.end) != Some(vertex)
-            || edge_vertices(a.geometry(), edge)? != (vertex, vertex)
-        {
-            return Ok(false);
-        }
-        let point = vertex_point(a.geometry(), vertex)?;
-        let tol = other.point_obj_zone_tol_3d(a.kernel(), a.geometry(), index)?;
-        Ok(start.distance(point) <= tol
-            && end.distance(point) <= tol
-            && !self.is_degenerate_interval(a, index, tol)?)
     }
 
     /// `sm_SetDoFilletingGeometry(index, *this, todo)` when doing fillets with fillet

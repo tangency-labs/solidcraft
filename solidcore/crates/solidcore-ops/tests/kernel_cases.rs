@@ -1173,7 +1173,7 @@ struct Measured {
     volume: Option<f64>,
 }
 
-fn measure(result: &[Slot]) -> Result<Measured, String> {
+fn measure(result: &[Slot], valid_after_reimport: bool) -> Result<Measured, String> {
     let mut m = Measured {
         bodies: result.len(),
         ..Measured::default()
@@ -1184,6 +1184,25 @@ fn measure(result: &[Slot]) -> Result<Measured, String> {
         // line where the body touches itself is one edge in the kernel's list and one per pair
         // of faces in the record.
         let (record, _) = s.body.to_record().map_err(|e| format!("record: {e}"))?;
+        if valid_after_reimport {
+            use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+
+            // A saved part must also open in a kernel without the writer's cached proofs.
+            let mut kernel = solidcore::Kernel {
+                fixes: solidcraft_fixes::solidcraft_fixes(),
+                ..Default::default()
+            };
+            let (mut body, _) = solidcore_convert::brep::to_kernel(&mut kernel, &record, true)
+                .map_err(|e| format!("reimport: {e:?}"))?;
+            let report = check_brep(&mut kernel, &mut body, CheckLevel::Level2)
+                .map_err(|e| format!("reimport validation: {e}"))?;
+            if !report.is_valid() {
+                return Err(format!(
+                    "invalid after reimport: {}",
+                    report.lines().join("\n")
+                ));
+            }
+        }
         let c = [
             record.faces.len(),
             record.edges.len(),
@@ -1517,7 +1536,13 @@ fn run_case_with_records(
         );
     }
     write_smb(e, &result);
-    let got = measure(&result).map_err(Stop::Fail)?;
+    let valid_after_reimport = match e["expected"].get("valid_after_reimport") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| Stop::Fail("valid_after_reimport must be a boolean".into()))?,
+        None => false,
+    };
+    let got = measure(&result, valid_after_reimport).map_err(Stop::Fail)?;
     if let Some(seams) = e["expected"].get("seams") {
         grade_seams(&result, seams)?;
     }
