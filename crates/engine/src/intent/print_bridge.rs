@@ -385,6 +385,11 @@ impl IntentKind for PrintBridge {
         ))
     }
 
+    fn style(&self, cx: &Ctx, entry: &Entry) -> Option<String> {
+        let floor = entry.data::<Floor>()?;
+        Some(style_of(cx.doc, entry, floor, cx.profile.line_width).name().to_string())
+    }
+
     fn overlay(&self, cx: &Ctx, entry: &Entry) -> Vec<OverlayShape> {
         let Some(floor) = entry.data::<Floor>() else { return Vec::new() };
         let fdm = cx.profile;

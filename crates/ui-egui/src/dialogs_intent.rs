@@ -39,13 +39,15 @@ const COMMAND: &str = "intent.set";
 pub struct Intent {
     /// What a pick does: 0 the next of off, on, auto; 1 auto; 2 on; 3 off.
     pub state: usize,
+    /// The style a pick gives a print bridge: 0 leaves it as it is, 1 criss-cross, 2 floor.
+    pub style: usize,
 }
 
 pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if id != COMMAND {
         return None;
     }
-    Some((Kind::Intent(Intent { state: 0 }), vec![SelInput::new("ui.intent.items", EDGES | FACES, true)]))
+    Some((Kind::Intent(Intent { state: 0, style: 0 }), vec![SelInput::new("ui.intent.items", EDGES | FACES, true)]))
 }
 
 pub fn title() -> &'static str {
@@ -61,6 +63,16 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
         &[tr!(app, "ui.intent.next"), tr!(app, "ui.intent.auto"), tr!(app, "ui.intent.on"), tr!(app, "ui.intent.off")],
     );
     let mode = app.session.doc.fabrication_mode();
+    // A print bridge's style is a value of the FDM process.
+    if mode == solidcraft_engine::doc::FabricationMode::Fdm {
+        choice_row(
+            ui,
+            tr!(app, "ui.intent.item_style"),
+            "intent_style",
+            &mut c.style,
+            &[tr!(app, "ui.intent.style_keep"), tr!(app, "ui.intent.style_criss_cross"), tr!(app, "ui.intent.style_floor")],
+        );
+    }
     let shown_now = computed(app);
     let overlays = &shown_now.overlays;
     let message = if mode.is_none() {
@@ -75,14 +87,24 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
 }
 
 /// The commands OK runs: one `intent.set` for each pick.
-pub fn commands(_app: &SolveApp, c: &Intent, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+pub fn commands(app: &SolveApp, c: &Intent, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let mut out = Vec::new();
     let state = ["toggle", "auto", "on", "off"].get(c.state).copied().unwrap_or("toggle");
     for pick in crate::selection::items(inputs, 0) {
         let (Sel::Face { body, point, .. } | Sel::Edge { body, point, .. }) = pick else { continue };
-        out.push((COMMAND.to_string(), json!({"body": body, "point": [point.x, point.y, point.z], "state": state})));
+        let mut p = json!({"body": body, "point": [point.x, point.y, point.z], "state": state});
+        if let Some(value) = style_value(app, c) {
+            p["value"] = value;
+        }
+        out.push((COMMAND.to_string(), p));
     }
     Ok(out)
+}
+
+/// The `value` a pick gives a print bridge, for the style the tool is set to; none for Keep.
+pub(crate) fn style_value(app: &SolveApp, c: &Intent) -> Option<Value> {
+    let style = c.style.checked_sub(1).and_then(|i| ["criss_cross", "floor"].get(i))?;
+    Some(json!({"mode": app.session.doc.fabrication_mode().name(), "text": style}))
 }
 
 /// What the view and the Browser show, worked out again only when the model or the intent (its
@@ -135,7 +157,17 @@ pub(crate) fn shown(app: &SolveApp) -> bool {
 /// What the viewport's scene must be rebuilt for: whether the intent is drawn, and what.
 pub(crate) fn scene_key(app: &SolveApp) -> usize {
     let mode = app.session.doc.fabrication_mode();
-    if !shown(app) || mode.is_none() { 0 } else { Rc::as_ptr(&computed(app)) as usize }
+    if !shown(app) || mode.is_none() {
+        return 0;
+    }
+    // The picked item is drawn apart, so picking one draws the scene again.
+    let picked = app.tree.picked_intent.as_ref().map_or(0, |p| {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        p.hash(&mut h);
+        h.finish() as usize
+    });
+    Rc::as_ptr(&computed(app)) as usize ^ picked
 }
 
 /// The active items as a translucent green solid in the viewport's scene: triangles of its top,
@@ -152,7 +184,10 @@ pub(crate) fn scene(app: &SolveApp, sc: &mut crate::gpu::GpuScene) {
     let t = Tokens::get();
     let fill = sc.color(crate::viewport::c4(t.intent_floor));
     let edge = sc.color(crate::viewport::c4(t.intent_floor_edge));
+    let picked = sc.color(crate::viewport::c4(t.accent));
     for item in computed(app).overlays.items.iter().filter(|i| i.active) {
+        // The item picked in the Browser: its rims in the accent colour, heavier.
+        let (edge, width) = if is_picked(app, item) { (picked, 3.0) } else { (edge, 1.5) };
         for shape in &item.shapes {
             match shape {
                 OverlayShape::Solid(solids) => {
@@ -169,16 +204,21 @@ pub(crate) fn scene(app: &SolveApp, sc: &mut crate::gpu::GpuScene) {
                 OverlayShape::Polyline { points, closed } => {
                     let at = |p: &[f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
                     for w in points.windows(2) {
-                        sc.line(at(&w[0]), at(&w[1]), edge, 1.5, false);
+                        sc.line(at(&w[0]), at(&w[1]), edge, width, false);
                     }
                     if *closed && let (Some(first), Some(last)) = (points.first(), points.last()) {
-                        sc.line(at(last), at(first), edge, 1.5, false);
+                        sc.line(at(last), at(first), edge, width, false);
                     }
                 }
                 OverlayShape::Label { .. } => {}
             }
         }
     }
+}
+
+/// Whether `item` is the one picked in the Browser's Manufacturing intent group.
+fn is_picked(app: &SolveApp, item: &solidcraft_engine::intent::Overlay) -> bool {
+    app.tree.picked_intent.as_ref().is_some_and(|p| p.kind == item.kind && p.body == item.instance && p.face == item.first)
 }
 
 /// Draw what the scene does not: an item set to Off is a dashed ring outline (not hidden, not a
@@ -198,12 +238,13 @@ pub(crate) fn overlay(app: &SolveApp, painter: &Painter, proj: &Proj) {
         for shape in &item.shapes {
             match shape {
                 OverlayShape::Polyline { points, closed } if !item.active => {
+                    let (colour, width) = if is_picked(app, item) { (t.accent, 3.0) } else { (t.intent_floor_edge, 1.5) };
                     let mut screen: Vec<egui::Pos2> = points.iter().filter_map(|p| at(*p)).collect();
                     if screen.len() == points.len() && screen.len() >= 2 {
                         if *closed && let Some(first) = screen.first().copied() {
                             screen.push(first);
                         }
-                        painter.extend(egui::Shape::dashed_line(&screen, Stroke::new(1.5, t.intent_floor_edge), 5.0, 4.0));
+                        painter.extend(egui::Shape::dashed_line(&screen, Stroke::new(width, colour), 5.0, 4.0));
                     }
                 }
                 OverlayShape::Label { at: p, text } => {

@@ -24,6 +24,7 @@ mod model;
 
 mod features;
 mod manufacturing_intent;
+pub(crate) use manufacturing_intent::{Pick as IntentPick, item_items as intent_item_items};
 mod point_clouds;
 pub use point_clouds::CloudPanel;
 pub(crate) use point_clouds::point_cloud_tracks;
@@ -361,6 +362,9 @@ pub struct TreeState {
     pub picked_canvases: Vec<u64>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
     pub picked_joints: Vec<u64>,
+    /// The manufacturing intent item picked in the tree: its overlay is drawn highlighted and its
+    /// panel is open.
+    pub(crate) picked_intent: Option<IntentPick>,
     /// Motion links picked in the tree, as `joint.list` numbers them (#6825).
     pub picked_links: Vec<usize>,
     /// Folders picked in the feature history (features use the engine selection).
@@ -1967,6 +1971,7 @@ pub(crate) fn cancel_content_drag(ctx: &egui::Context, session: u64) {
 pub(crate) fn editors(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser_prompts::capture_prompt(app, ui.ctx());
     crate::browser_canvas::panel(app, ui.ctx());
+    manufacturing_intent::panel(app, ui.ctx());
     point_clouds::panel(app, ui.ctx());
     crate::sketch_attachment_ui::panel(app, ui.ctx());
 }

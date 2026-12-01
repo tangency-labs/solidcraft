@@ -70,7 +70,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("MODEL", "MANUFACTURING")
         .contract(&SET_CONTRACT)
         .output(crate::schema::output_schema_for::<SetResult>)
-        .params("body; kind?: print_bridge (default the first kind that finds something there); face?: the item's first face by persistent name | point?: [x, y, z] on one of its faces or the edge between them, in mm; state?: auto | on | off | toggle (default toggle: auto, off, on, auto); visible?: bool (the item's eye in the view, apart from state); value?: {mode, number? | text? | flag?} (for kinds that take one; none of the three forgets it); setup?: read the intent as this setup (id or name; default the active one, required: an item is read in a process) → {item}: auto follows the search, on applies wherever the search finds the thing, off never applies. On where no rule finds anything is allowed at a picked circular edge (point on it): the floor uses that circle, with a warning in param_warnings (the item is then `detected: false`, variant `picked`); anywhere else it is refused, nothing is guessed. A print bridge's value, in the fdm mode, is its style as text: `floor` (one whole layer across the hole, drilled out) or `criss_cross` (no drilling: two layers over the counterbore, the first its outline less a slot as wide as the hole, the second the outline less a square the hole's diameter across); the default is criss_cross for a hole at least two 0.45 mm line widths across, else floor. A floor fills whole layers: it starts at the step plane and its top snaps up to the next multiple of the layer height from the body's lowest point along the print direction. Saved in the design as manufacturing intent, held by the exact face name so it follows edits that keep the face. The body's shape never changes. Undoable"),
+        .params("body; kind?: print_bridge (default the first kind that finds something there); face?: the item's first face by persistent name | point?: [x, y, z] on one of its faces or the edge between them, in mm; state?: auto | on | off | toggle (default toggle: auto, off, on, auto); visible?: bool (the item's eye in the view, apart from state); value?: {mode, number? | text? | flag?} (for kinds that take one; none of the three forgets it); setup?: read the intent as this setup (id or name; default the active one, required: an item is read in a process) → {item} (print bridges carry `style`: floor | criss_cross): auto follows the search, on applies wherever the search finds the thing, off never applies. On where no rule finds anything is allowed at a picked circular edge (point on it): the floor uses that circle, with a warning in param_warnings (the item is then `detected: false`, variant `picked`); anywhere else it is refused, nothing is guessed. A print bridge's value, in the fdm mode, is its style as text: `floor` (one whole layer across the hole, drilled out) or `criss_cross` (no drilling: two layers over the counterbore, the first its outline less a slot as wide as the hole, the second the outline less a square the hole's diameter across); the default is criss_cross for a hole at least two 0.45 mm line widths across, else floor. A floor fills whole layers: it starts at the step plane and its top snaps up to the next multiple of the layer height from the body's lowest point along the print direction. Saved in the design as manufacturing intent, held by the exact face name so it follows edits that keep the face. The body's shape never changes. Undoable"),
     CommandSpec::new("intent.show", "Show Manufacturing Intent", crate::checked!("intent.show", show))
         .icon("select")
         .at("MODEL", "MANUFACTURING")
@@ -172,6 +172,7 @@ fn item(e: &Entry) -> ItemOut {
         fits_mm: e.status.fits(),
         at: e.suggestion.as_ref().and_then(|x| x.at),
         radius_mm: e.suggestion.as_ref().and_then(|x| x.radius_mm),
+        style: e.style.clone(),
     }
 }
 
@@ -472,7 +473,7 @@ fn setup_export(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::export_with_parts_noted(&state, &listed, &[], format, &name, &s.doc.metadata, solidcraft_io::MeshQuality::Standard, None)?;
     solidcraft_io::vfs::write(&path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut warnings = added.warnings.clone();
-    warnings.extend(notes);
+    warnings.extend(bridge_mesh_notes(notes, &added.names));
     if format == Format::Step && !s.doc.occurrences.is_empty() {
         warnings.push("the design has components: the file holds the bodies as placed, not the assembly".to_string());
     }
@@ -488,6 +489,29 @@ fn setup_export(s: &mut Session, p: &Value) -> Result<Value> {
         warnings,
         param_warnings: Vec::new(),
     })
+}
+
+/// The mesh notes of an export, with those about the bodies the intent added put in the user's
+/// words. A note such as "its shaping stopped at a bound (Points) with the 25° asked reached" is
+/// the mesher's own and says the face is fine, so it is dropped; any other note about an added
+/// body says only that its mesh falls a little short of the quality asked. Kernel text is never
+/// passed on for them.
+fn bridge_mesh_notes(notes: Vec<String>, added: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for note in notes {
+        let Some(name) = added.iter().find(|n| note.strip_prefix(n.as_str()).is_some_and(|rest| rest.starts_with(": "))) else {
+            out.push(note);
+            continue;
+        };
+        if note.contains("asked reached") {
+            continue;
+        }
+        let line = format!("`{name}`: its mesh is a little coarser than the quality asked for; the print is not affected");
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
@@ -667,6 +691,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 fits_mm: None,
                 at: None,
                 radius_mm: None,
+                style: None,
             }
         }
         None => return Err(bad(cmd, "the item is gone")),

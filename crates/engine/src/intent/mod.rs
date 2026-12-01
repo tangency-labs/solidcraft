@@ -147,6 +147,9 @@ pub struct Entry {
     pub suggestion: Option<Suggestion>,
     /// How the item stands now: OK, lost or no longer fits.
     pub status: Status,
+    /// The kind's own style for it (a print bridge: `floor` or `criss_cross`), for a found item
+    /// of a kind that has styles; `None` otherwise.
+    pub style: Option<String>,
 }
 
 impl Entry {
@@ -186,6 +189,9 @@ impl PartialEq for Solids {
 #[derive(Clone, Debug)]
 pub struct Overlay {
     pub kind: String,
+    /// The body as the model shows it, and the item's first face: which item this is.
+    pub instance: String,
+    pub first: String,
     /// It applies in an export (drawn in the preview colour); else it is switched off (dim).
     pub active: bool,
     pub shapes: Vec<OverlayShape>,
@@ -319,6 +325,12 @@ pub trait IntentKind: Sync {
         None
     }
 
+    /// The style this kind gives a found entry, as the name `intent.set` takes in `value.text`
+    /// (a print bridge: `floor` or `criss_cross`). Default none: the kind has no styles.
+    fn style(&self, _cx: &Ctx, _entry: &Entry) -> Option<String> {
+        None
+    }
+
     /// Search the exact model for the things this kind's rules find in `cx.mode`.
     fn detect(&self, cx: &Ctx) -> Result<Vec<Suggestion>, String>;
 
@@ -395,10 +407,12 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
                 active: choice != IntentState::Off,
                 suggestion: Some(s),
                 status: Status::Ok,
+                style: None,
             };
             if let Some((reason, fits)) = k.no_longer_fits(&cx, &entry) {
                 entry.status = Status::NoLongerFits { reason, fits };
             }
+            entry.style = k.style(&cx, &entry);
             out.push(entry);
             if out.len() >= solidcraft_doc::manufacturing_intent::MAX_ITEMS {
                 return Ok(out);
@@ -426,12 +440,14 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
                     active: restored.is_some(),
                     suggestion: restored,
                     status: Status::Ok,
+                    style: None,
                 };
                 if entry.suggestion.is_none() {
                     entry.status = Status::Lost { reason: LOST_REASON.to_string() };
                 } else if let Some((reason, fits)) = k.no_longer_fits(&cx, &entry) {
                     entry.status = Status::NoLongerFits { reason, fits };
                 }
+                entry.style = k.style(&cx, &entry);
                 out.push(entry);
             }
         }
@@ -471,7 +487,13 @@ pub fn overlays_of(doc: &Document, state: &ModelState, setup: &IntentSetup, entr
         let Some(k) = kind(&e.kind) else { continue };
         let shapes = k.overlay(&cx, e);
         if !shapes.is_empty() {
-            out.items.push(Overlay { kind: e.kind.clone(), active: e.active, shapes });
+            out.items.push(Overlay {
+                kind: e.kind.clone(),
+                instance: e.instance.clone(),
+                first: e.target.first().cloned().unwrap_or_default(),
+                active: e.active,
+                shapes,
+            });
         }
     }
     out

@@ -557,6 +557,85 @@ fn the_manufacturing_group_shows_intent_and_opens_the_setups_without_a_dialog_fr
     assert!(h.app.manufacturing_settings.is_some(), "Setups... opens the Manufacturing window");
 }
 
+/// A plate with a counterbore opening downwards, printed with +Z up, and an FDM setup: one print
+/// bridge. Returns its first face, as `intent.list` names it.
+fn plate_with_a_bridge(h: &mut Harness) -> String {
+    h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+    h.app
+        .run(
+            "solid.hole",
+            json!({"diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4, "position": [15, 15, 0], "direction": [0, 0, 1]}),
+        )
+        .unwrap();
+    h.app.run("intent.setup.add", json!({"name": "FDM", "process": "fdm"})).unwrap();
+    let items = h.app.run("intent.list", json!({})).unwrap();
+    items["items"][0]["target"][0].as_str().unwrap_or_default().to_string()
+}
+
+/// A manufacturing intent item is picked in the Browser, has an item menu of its own (state, style,
+/// Delete: each an `intent.set`, never a dialog) and shows its style; the Print bridges tool can set
+/// the style of each pick too.
+#[test]
+fn an_intent_item_has_its_own_menu_style_and_pick() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = Harness::new();
+    let face = plate_with_a_bridge(&mut h);
+    let entry = crate::dialogs_intent::computed(&h.app).entries[0].clone();
+    let pick = crate::browser::IntentPick::of(&entry);
+    assert_eq!((pick.kind.as_str(), pick.face.as_str()), ("print_bridge", face.as_str()));
+    let target = Target::IntentItem { kind: pick.kind.clone(), body: pick.body.clone(), face: pick.face.clone() };
+    // The menu: the three states, the two styles, Show/Hide and Delete, as `intent.set` calls.
+    let menu = items(&h.app, &target);
+    let labels: Vec<&str> = menu.iter().filter(|i| !i.is_sep()).map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Auto", "On", "Off", "Criss-cross", "Floor", "Show/Hide", "Delete"], "{labels:?}");
+    assert!(menu.iter().filter(|i| !i.is_sep()).all(|i| i.id == "intent.set" && i.params.is_some()));
+    let checked = |menu: &[crate::ui_kit::Item], label: &str| menu.iter().find(|i| i.label == label).and_then(|i| i.checked);
+    assert_eq!((checked(&menu, "Auto"), checked(&menu, "Criss-cross"), checked(&menu, "Floor")), (Some(true), Some(true), Some(false)));
+    assert!(!menu.iter().find(|i| i.label == "Delete").is_some_and(|i| i.enabled), "nothing is saved for it yet: nothing to delete");
+    // Floor, then Off, through the menu: the item says so, and no dialog opens.
+    let floor = menu.iter().find(|i| i.label == "Floor").unwrap().clone();
+    run_item(&mut h.app, &floor, egui::pos2(0.0, 0.0));
+    let listed = h.app.run("intent.list", json!({})).unwrap();
+    assert_eq!(listed["items"][0]["style"], "floor", "{listed}");
+    let menu = items(&h.app, &target);
+    let off = menu.iter().find(|i| i.label == "Off").unwrap().clone();
+    run_item(&mut h.app, &off, egui::pos2(0.0, 0.0));
+    let listed = h.app.run("intent.list", json!({})).unwrap();
+    assert_eq!((listed["items"][0]["state"].as_str(), listed["items"][0]["style"].as_str()), (Some("off"), Some("floor")), "{listed}");
+    assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "the menu runs commands and opens nothing");
+    // Delete forgets the choices: auto and the default style again.
+    let menu = items(&h.app, &target);
+    let delete = menu.iter().find(|i| i.label == "Delete").unwrap().clone();
+    assert!(delete.enabled);
+    run_item(&mut h.app, &delete, egui::pos2(0.0, 0.0));
+    let listed = h.app.run("intent.list", json!({})).unwrap();
+    assert_eq!((listed["items"][0]["state"].as_str(), listed["items"][0]["style"].as_str()), (Some("auto"), Some("criss_cross")), "{listed}");
+    // The Print bridges tool takes a style for each pick: Keep sends none, the others send theirs.
+    let value = |style| crate::dialogs_intent::style_value(&h.app, &crate::dialogs_intent::Intent { state: 0, style });
+    assert_eq!(
+        (value(0), value(1), value(2)),
+        (None, Some(json!({"mode": "fdm", "text": "criss_cross"})), Some(json!({"mode": "fdm", "text": "floor"})))
+    );
+    // A pick of the Browser row is remembered, and an item that is gone lets it go.
+    h.app.tree.picked_intent = Some(pick);
+    assert!(h.app.tree.picked_intent.is_some());
+}
+
+/// Save As Mesh says what the file includes in a line that wraps (no form row clips it to one line),
+/// and the plain-design box sits under it: both are drawn, and the line is as wide as the dialog's body.
+#[test]
+fn save_as_mesh_shows_the_intent_line_in_full() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    h.app.intent_shown.set(true);
+    h.app.start("file.save_mesh");
+    h.frames(4);
+    let line = crate::scenario::rect_of("dialog:hint:intent_export_line").expect("the dialog says the file includes the intent");
+    let text = crate::export_intent::line(&h.app).expect("the line");
+    assert!(text.contains("1 print bridge"), "{text}");
+    assert!(line.width() > 100.0 && line.height() >= 10.0, "{line:?}");
+}
+
 #[test]
 fn origin_axes_display_menu_and_preferences_share_an_opt_in_setting() {
     let mut h = Harness::new();

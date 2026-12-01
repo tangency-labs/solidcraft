@@ -759,3 +759,47 @@ fn an_older_designs_counterbore_bridge_flag_becomes_an_item_in_an_fdm_setup() {
     assert_eq!(s.doc.manufacturing_intent.items.len(), 1, "the body-less item is bound, not duplicated");
     assert_eq!(s.doc.manufacturing_intent.items[0].target.body, "Plate");
 }
+
+#[test]
+fn intent_set_and_list_report_the_style_of_a_print_bridge() {
+    let mut s = plate(true);
+    // The default for a hole this wide is criss-cross; list and set both say so.
+    let items = detect(&mut s);
+    assert_eq!(items[0]["style"], "criss_cross", "{items:?}");
+    let listed = run(&mut s, "intent.list", json!({}));
+    assert_eq!(listed["items"][0]["style"], "criss_cross", "{listed}");
+    let r = run(&mut s, "intent.set", json!({"body": "Plate", "point": [19.0, 15.0, 4.0], "value": {"mode": "fdm", "text": "floor"}}));
+    assert_eq!(r["item"]["style"], "floor", "{r}");
+    assert_eq!(run(&mut s, "intent.list", json!({}))["items"][0]["style"], "floor");
+    // Changing only the state keeps the style; the other style can be set back.
+    let r = run(&mut s, "intent.set", json!({"body": "Plate", "point": [19.0, 15.0, 4.0], "state": "on"}));
+    assert_eq!((r["item"]["style"].as_str(), r["item"]["state"].as_str()), (Some("floor"), Some("on")), "{r}");
+    let r = run(&mut s, "intent.set", json!({"body": "Plate", "point": [19.0, 15.0, 4.0], "value": {"mode": "fdm", "text": "criss_cross"}}));
+    assert_eq!(r["item"]["style"], "criss_cross", "{r}");
+}
+
+#[test]
+fn a_floor_export_reports_no_raw_mesher_text() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
+    for format in ["stl", "3mf"] {
+        let r = from_setup(&mut s, dir.path(), &format!("floor.{format}"), json!({}));
+        let text = r["warnings"].to_string();
+        assert!(!text.contains("shaping stopped") && !text.contains("(Points)"), "{text}");
+    }
+}
+
+#[test]
+fn mesh_notes_about_added_bridges_are_put_in_plain_words() {
+    let added = vec!["Print bridge 1".to_string()];
+    let notes = vec![
+        "Print bridge 1: face 0: its shaping stopped at a bound (Points) with the 25° asked reached (smallest angle 29.30°)".to_string(),
+        "Print bridge 1: face 2: smallest angle 20.00°, short of the 25° asked (stopped by: Points)".to_string(),
+        "Plate: face 3: its shaping stopped at a bound (Points) with the 25° asked reached (smallest angle 27.00°)".to_string(),
+    ];
+    let out = super::bridge_mesh_notes(notes, &added);
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(out[0].starts_with("`Print bridge 1`: its mesh is a little coarser") && !out[0].contains("Points"), "{out:?}");
+    assert!(out[1].starts_with("Plate: face 3"), "other bodies' notes pass unchanged: {out:?}");
+}

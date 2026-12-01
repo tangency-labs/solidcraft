@@ -285,6 +285,11 @@ pub struct ItemOut {
     /// A size, in mm (a bridge's disc or hole radius).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_mm: Option<f64>,
+    /// The kind's style for it, as `value.text` takes it (print bridge: `floor` or
+    /// `criss_cross`, the saved choice or the default for its hole). Absent when not detected
+    /// or the kind has no styles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
 }
 
 /// What `intent.detect` and `intent.list` return.

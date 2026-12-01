@@ -590,8 +590,13 @@ fn intent_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
         return;
     }
     let Some(line) = crate::export_intent::line(app) else { return };
-    form_row(ui, "", |ui| crate::ui_kit::text(ui, &line, crate::ui_kit::Text::Hint("intent_export_line")));
-    form_row(ui, "", |ui| crate::ui_kit::checkbox(ui, tr!("ui.intent.export_plain"), &mut k.plain));
+    // Outside a form row: a row is one line tall and clips its control, which cut the count off the
+    // line and ellipsized the box's label. Here the line wraps and the label shows in full.
+    crate::ui_kit::text(ui, &line, crate::ui_kit::Text::Hint("intent_export_line"));
+    ui.scope(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        crate::ui_kit::checkbox(ui, tr!("ui.intent.export_plain"), &mut k.plain);
+    });
 }
 
 /// Keep the file in a folder of the user's (#18311): the choice, the folder, and whether each send

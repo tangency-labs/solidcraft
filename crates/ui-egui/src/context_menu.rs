@@ -100,6 +100,13 @@ pub enum Target {
     Joint {
         id: u64,
     },
+    /// A manufacturing intent item under the browser's Manufacturing intent group, named as
+    /// `intent.set` names it: its kind, its body as the model shows it and its first face.
+    IntentItem {
+        kind: String,
+        body: String,
+        face: String,
+    },
     /// A motion link under the browser's Joints folder, as `joint.list` numbers them (#6825).
     Link {
         index: usize,
@@ -729,6 +736,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Analysis => crate::browser::analysis_items(app),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
+        Target::IntentItem { kind, body, face } => crate::browser::intent_item_items(app, kind, body, face),
         Target::Link { index } => link_items(app, *index),
         Target::ToolbarCommand { id } => crate::toolbar_custom::command_items(app, id),
         Target::Toolbar => crate::toolbar_custom::toolbar_items(app),
@@ -3881,6 +3889,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             component(*id) && ["bodies", "sketches", "construction"].contains(&folder.as_str()) && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
+        Target::IntentItem { kind, body, face } => !crate::browser::intent_item_items(app, kind, body, face).is_empty(),
         Target::Link { index } => *index < doc.assembly.links.len(),
         Target::ToolbarCommand { id } => solidcraft_engine::find_command(id).is_some(),
         Target::NamedView { name } => {
