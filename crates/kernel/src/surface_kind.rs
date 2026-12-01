@@ -872,7 +872,7 @@ mod tests {
         assert!((tori[0].1 - 2.0).abs() < 1e-3, "minor radius: {:?}", tori[0].1);
     }
 
-    /// T5 (drawings spec): a side face held as a rational quadratic NURBS cylinder of radius 5
+    /// A side face held as a rational quadratic NURBS cylinder of radius 5
     /// about the line x = 10, y = 0 is that cylinder; its end face as a bilinear NURBS patch at
     /// z = 10 is the plane z = 10 with its outward normal +z; a bumped one is neither.
     #[test]
