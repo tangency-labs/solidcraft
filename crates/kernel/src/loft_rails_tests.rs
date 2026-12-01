@@ -890,10 +890,15 @@ fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_geom::brep::eval::Surfa
             let mut lines: Vec<f64> = knots.iter().copied().filter(|k| *k > lo && *k < hi).collect();
             lines.dedup();
             let eps = 1e-7 * (hi - lo);
-            for k in lines {
+            // Each knot line with the knots (or ends) either side of it: its probes stay in the
+            // two spans that meet there, however short, at most half way across each.
+            let bounds: Vec<f64> = std::iter::once(lo).chain(lines.iter().copied()).chain(std::iter::once(hi)).collect();
+            for w in bounds.windows(3) {
+                let &[before, k, after] = w else { continue };
+                let (below, above) = (k - eps.min(0.5 * (k - before)), k + eps.min(0.5 * (after - k)));
                 for j in 1..64 {
                     let t = across.0 + (across.1 - across.0) * f64::from(j) / 64.0;
-                    let (a, c) = if std::ptr::eq(knots, uk) { ((k - eps, t), (k + eps, t)) } else { ((t, k - eps), (t, k + eps)) };
+                    let (a, c) = if std::ptr::eq(knots, uk) { ((below, t), (above, t)) } else { ((t, below), (t, above)) };
                     if let (Some(na), Some(nc)) = (normal(&e, a.0, a.1), normal(&e, c.0, c.1)) {
                         worst = worst.max(angle(na, nc));
                     }
