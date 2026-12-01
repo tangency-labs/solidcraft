@@ -434,7 +434,7 @@ impl Asm {
                 _ => "SCREW",
             },
             Asm::Cam(_) => "CAM",
-            Asm::Constrain(_) => "CONSTRAIN",
+            Asm::Constrain(_) => "cmd.assembly_constraint_create",
             Asm::Interference { .. } => "INTERFERENCE",
             Asm::Trace(_) => "MOTION TRACE",
         }
