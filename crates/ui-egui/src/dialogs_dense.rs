@@ -498,15 +498,20 @@ fn chamfer_cell(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::
     response
 }
 
+const CHAMFER_POINT_WIDTH: f32 = 40.0;
+const CHAMFER_POSITION_WIDTH: f32 = 56.0;
+const CHAMFER_REMOVE_WIDTH: f32 = 28.0;
+
 fn chamfer_point_row(
     ui: &mut egui::Ui,
     id: u64,
-    label: &str,
+    point: (&str, bool),
     position: Option<&mut f64>,
     first: &mut String,
     second: Option<&mut String>,
-    selected: bool,
+    value_width: f32,
 ) -> (bool, bool, bool, bool) {
+    let (label, selected) = point;
     let tokens = Tokens::get();
     let mut enter = false;
     let mut commit = false;
@@ -514,20 +519,19 @@ fn chamfer_point_row(
     let mut picked = false;
     let focus_before = ui.memory(|memory| memory.focused());
     let background = ui.painter().add(egui::Shape::Noop);
-    let count = if second.is_some() { 2.0 } else { 1.0 };
-    let value_width = ((ui.available_width() - 40.0 - 52.0 - 24.0 - tokens.space_4 * (count + 2.0)) / count).max(1.0);
     let row = ui
         .push_id(("chamfer_point", id), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = tokens.space_4;
-                chamfer_cell(ui, 40.0, |ui| {
+                chamfer_cell(ui, CHAMFER_POINT_WIDTH, |ui| {
                     picked |= ui.selectable_label(selected, tr(label)).clicked();
                 });
-                chamfer_cell(ui, 52.0, |ui| {
+                chamfer_cell(ui, CHAMFER_POSITION_WIDTH, |ui| {
                     if let Some(position) = position {
                         let mut percent = *position * 100.0;
                         let response = ui.add(
                             egui::DragValue::new(&mut percent)
+                                .min_size(vec2(CHAMFER_POSITION_WIDTH, tokens.control_height))
                                 .speed(0.25)
                                 .range(0.001..=99.999)
                                 .min_decimals(0)
@@ -553,9 +557,11 @@ fn chamfer_point_row(
                     });
                     crate::scenario::publish_handle(&format!("chamfer:side:{}:{id}", side + 1), response.rect.center());
                 }
-                chamfer_cell(ui, 24.0, |ui| {
+                chamfer_cell(ui, CHAMFER_REMOVE_WIDTH, |ui| {
                     if id >= 2 {
-                        remove = ui_kit::button(ui, "×", ui_kit::Button::Small).on_hover_text(tr("Remove this point")).clicked();
+                        let response = ui_kit::button(ui, "×", ui_kit::Button::Small).on_hover_text(tr!("Remove this point"));
+                        crate::scenario::publish_handle(&format!("chamfer:remove:{id}"), response.rect.center());
+                        remove = response.clicked();
                     }
                 });
             })
@@ -574,7 +580,7 @@ fn chamfer_point_row(
     (enter, picked, remove, commit)
 }
 
-fn chamfer_profile_table(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, Value>, size: &mut String, mut second: Option<&mut String>) -> bool {
+fn chamfer_profile_table(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, Value>, size: &mut String, second: Option<&mut String>) -> bool {
     let mut ids = chamfer_point_ids(extra);
     if extra.get("_chamfer_sort").and_then(Value::as_bool).unwrap_or(false) {
         sort_chamfer_points(extra);
@@ -585,25 +591,26 @@ fn chamfer_profile_table(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, 
     let two = second.is_some();
     let fallback = second.as_deref().cloned().unwrap_or_else(|| size.clone());
     let tokens = Tokens::get();
+    let count = if two { 2.0 } else { 1.0 };
+    let fixed = CHAMFER_POINT_WIDTH + CHAMFER_POSITION_WIDTH + CHAMFER_REMOVE_WIDTH + tokens.space_4 * (count + 2.0);
+    let width = ((ui.available_width() - fixed) / count).floor().max(1.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = tokens.space_4;
-        let count = if two { 2.0 } else { 1.0 };
-        let width = ((ui.available_width() - 40.0 - 52.0 - 24.0 - tokens.space_4 * (count + 2.0)) / count).max(1.0);
-        chamfer_cell(ui, 40.0, |ui| {
-            ui.label(tr("ui.point"));
+        chamfer_cell(ui, CHAMFER_POINT_WIDTH, |ui| {
+            ui.add(egui::Label::new(tr!("ui.point")).truncate());
         });
-        chamfer_cell(ui, 52.0, |ui| {
-            ui.label(tr("Position"));
+        chamfer_cell(ui, CHAMFER_POSITION_WIDTH, |ui| {
+            ui.add(egui::Label::new(tr!("Position")).truncate());
         });
         let sides: &[&str] = if two { &["sheet.flange.side_1", "sheet.flange.side_2"] } else { &["ui.fillet_setback"] };
         for label in sides {
             chamfer_cell(ui, width, |ui| {
-                ui.label(tr(label));
+                ui.add(egui::Label::new(tr(label)).truncate());
             });
         }
-        chamfer_cell(ui, 24.0, |_| {});
+        chamfer_cell(ui, CHAMFER_REMOVE_WIDTH, |_| {});
     });
-    let (applied, picked, _, _) = chamfer_point_row(ui, 0, "ui.start", None, size, second.as_deref_mut(), selected == 0);
+    let (applied, picked, _, _) = chamfer_point_row(ui, 0, ("ui.start", selected == 0), None, size, second, width);
     enter |= applied;
     if picked {
         selected = 0;
@@ -620,8 +627,15 @@ fn chamfer_profile_table(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, 
     let mut sort = false;
     for (index, (position, value)) in points.iter_mut().enumerate() {
         let Some(id) = ids.get(index).copied() else { continue };
-        let (applied, picked, removed, committed) =
-            chamfer_point_row(ui, id, "ui.chamfer_mid", Some(position), value, if two { other.get_mut(index) } else { None }, selected == id);
+        let (applied, picked, removed, committed) = chamfer_point_row(
+            ui,
+            id,
+            ("ui.chamfer_mid", selected == id),
+            Some(position),
+            value,
+            if two { other.get_mut(index) } else { None },
+            width,
+        );
         enter |= applied;
         sort |= committed;
         if picked {
@@ -633,7 +647,8 @@ fn chamfer_profile_table(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, 
     }
     let mut end = extra.get("end_distance").and_then(Value::as_str).unwrap_or(size).to_owned();
     let mut end2 = extra.get("end_distance2").and_then(Value::as_str).unwrap_or(&fallback).to_owned();
-    let (applied, picked, _, _) = chamfer_point_row(ui, 1, "ui.end", None, &mut end, if two { Some(&mut end2) } else { None }, selected == 1);
+    let (applied, picked, _, _) =
+        chamfer_point_row(ui, 1, ("ui.end", selected == 1), None, &mut end, if two { Some(&mut end2) } else { None }, width);
     enter |= applied;
     if picked {
         selected = 1;
@@ -645,7 +660,7 @@ fn chamfer_profile_table(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, 
     let mut positions: Vec<f64> = points.iter().map(|point| point.0).chain([0.0, 1.0]).collect();
     positions.sort_by(f64::total_cmp);
     if positions.windows(2).any(|pair| (pair[1] - pair[0]).abs() <= 1e-9) {
-        ui.label(RichText::new(tr("ui.chamfer_duplicate_positions")).color(tokens.warning));
+        ui.label(RichText::new(tr!("ui.chamfer_duplicate_positions")).color(tokens.warning));
     }
     if let Some(index) = remove {
         if ids.get(index) == Some(&selected) {
@@ -655,7 +670,7 @@ fn chamfer_profile_table(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, 
         other.remove(index);
         ids.remove(index);
     }
-    if ui_kit::button(ui, tr("ui.chamfer_add_profile_point"), ui_kit::Button::Normal).clicked() && points.len() < 20 {
+    if ui_kit::button(ui, tr!("ui.chamfer_add_profile_point"), ui_kit::Button::Normal).clicked() && points.len() < 20 {
         let position = positions
             .windows(2)
             .max_by(|first, second| (first[1] - first[0]).total_cmp(&(second[1] - second[0])))
@@ -680,19 +695,7 @@ fn chamfer_profile_table(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, 
 }
 
 fn chamfer_profile_rows(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, Value>, size: &mut String, second: Option<&mut String>) -> bool {
-    // Keep every setback cell usable in a narrow floating panel without widening the panel.
-    let columns = if second.is_some() { 2.0 } else { 1.0 };
-    let t = Tokens::get();
-    let minimum = 40.0 + 52.0 + 24.0 + t.space_4 * (columns + 2.0) + columns * 60.0;
-    let width = ui.available_width().max(minimum);
-    let mut enter = egui::ScrollArea::horizontal()
-        .id_salt("chamfer_profile_table")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.set_width(width);
-            chamfer_profile_table(ui, extra, size, second)
-        })
-        .inner;
+    let mut enter = chamfer_profile_table(ui, extra, size, second);
     form_row(ui, "Swap Ends", |ui| {
         extra_check(ui, extra, "swap_ends");
     });
@@ -2492,6 +2495,38 @@ pub(crate) fn edge_on_origin_planes(cam: &solidcraft_viewport::Camera) -> Vec<&'
 mod tests {
     use super::*;
     use crate::scenario::{self, Harness};
+
+    #[test]
+    fn variable_chamfer_removes_a_point_without_horizontal_scrolling() {
+        let _language = solidcraft_ui_text::scope("en");
+        for width in [244.0, 260.0] {
+            let ctx = egui::Context::default();
+            crate::fonts::setup_bundled_fonts(&ctx);
+            let mut extra = serde_json::Map::new();
+            extra.insert("mid".into(), json!([[0.5, "5 mm"], [0.75, "30 mm"]]));
+            extra.insert("mid2".into(), json!(["17 mm", "4 mm"]));
+            let mut size = "5 mm".to_owned();
+            let mut second = "3 mm".to_owned();
+            let mut draw = |events| {
+                solidcraft_ui_registry::clear_handles();
+                solidcraft_ui_kit::test_support::raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                    ui.set_width(width);
+                    let right = ui.available_rect_before_wrap().right();
+                    ui_kit::scope(ui, |ui| chamfer_profile_rows(ui, &mut extra, &mut size, Some(&mut second)));
+                    assert!(ui.min_rect().right() <= right + 1.0, "table overflowed at {width} points");
+                })
+            };
+            for _ in 0..3 {
+                draw(vec![]);
+            }
+            let remove = scenario::handle_at("chamfer:remove:2").unwrap();
+            for pressed in [true, false] {
+                draw(solidcraft_ui_kit::test_support::pointer(remove, pressed));
+            }
+            assert_eq!(extra.get("mid"), Some(&json!([[0.75, "30 mm"]])));
+            assert_eq!(extra.get("mid2"), Some(&json!(["4 mm"])));
+        }
+    }
 
     #[test]
     fn dual_measure_values_wrap_at_high_precision_in_a_narrow_panel() {

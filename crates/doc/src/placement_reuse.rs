@@ -467,7 +467,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
         FeatureKind::Fillet { edges: _, radius: _, body, style: _, fit: _, corner: _, setbacks: _, turn: _, tangent_chain: _, edge_radii: _ }
-        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
+        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, profile: None } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, before, &name.0, f.component),

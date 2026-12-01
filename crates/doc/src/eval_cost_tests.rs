@@ -9323,6 +9323,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 flip: false,
                 body: Some("BasePlate".into()),
                 tangent_chain: false,
+                profile: None,
             },
             Some("BaseChamfer"),
         )
@@ -9437,6 +9438,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 flip: false,
                 body: Some("ArmBar".into()),
                 tangent_chain: false,
+                profile: None,
             },
             Some("ArmChamfer"),
         )
@@ -9911,6 +9913,7 @@ fn bench_placement_reuse_parametric() {
                     flip: false,
                     body: Some(body_name.into()),
                     tangent_chain: false,
+                    profile: None,
                 },
                 Some(&format!("Chamfer{i}")),
             )

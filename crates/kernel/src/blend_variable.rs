@@ -233,9 +233,8 @@ pub fn chamfer_variable_points(body: &Body, edge_at: Vec3, start: Vec3, points: 
 /// Chamfer with two independent setback values per profile point. Positions run from the
 /// end nearest `start` and the first distance is on the face facing up most (reversed by `flip`).
 ///
-/// The current exact subset is two endpoints, positive setbacks with a fixed ratio, and a
-/// full-length convex polyhedral edge with square ends. With two points, smooth interpolation
-/// is linear too. Other profiles and partial extents are refused, not approximated.
+/// Supports linear or smooth independent positive setbacks along a full-length convex
+/// polyhedral edge with square ends. Other profiles and partial extents are refused.
 pub fn chamfer_variable_two_distances(
     body: &Body,
     edge: Vec3,
@@ -271,15 +270,12 @@ pub fn chamfer_variable_two_distances(
     let (Some(&(_, a, b)), Some(&(_, c, d))) = (profile.first(), profile.last()) else {
         return Err(KernelError::Invalid("give both chamfer profile ends".into()));
     };
-    if let Some(interior) = profile.get(1..profile.len() - 1).filter(|p| !p.is_empty()) {
-        let on_line = |t: f64, value: f64, from: f64, to: f64| (value - (from + t * (to - from))).abs() <= 1e-12 * from.max(to);
-        if options.smooth || interior.iter().any(|&(t, left, right)| !on_line(t, left, a, c) || !on_line(t, right, b, d)) {
-            return Err(unsupported_profile("only a single linear span is supported"));
-        }
-    }
     if a == 0.0 || c == 0.0 {
         return Err(unsupported_profile("zero-size ends need a setback transition"));
     }
+    let ends = [(0.0, a, b), (1.0, c, d)];
+    let on_line = |t: f64, value: f64, from: f64, to: f64| (value - (from + t * (to - from))).abs() <= 1e-12 * from.max(to);
+    let spans = if profile.iter().all(|&(t, left, right)| on_line(t, left, a, c) && on_line(t, right, b, d)) { &ends[..] } else { &profile[..] };
     guard("variable chamfer", || {
         let form = body.ops_body().ok_or_else(|| KernelError::Failed("variable chamfer: no kernel body".into()))?;
         let point = |p: Vec3| [p.x, p.y, p.z];
@@ -296,7 +292,8 @@ pub fn chamfer_variable_two_distances(
             point(start),
             [1e-6, 1e-3, 1.0],
             options.flip,
-            [[a, b], [c, d]],
+            spans,
+            options.smooth,
         )
         .map_err(map_err)?;
         let (record, _) = result.to_record().map_err(map_err)?;
@@ -665,7 +662,77 @@ mod tests {
     }
 
     #[test]
-    fn variable_chamfer_refuses_nonplanar_profiles_and_partial_extents() {
+    fn variable_chamfer_keeps_peak_and_valley_stations() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let at = Vec3::new(10.0, 10.0, 30.0);
+        let start = Vec3::new(10.0, 0.0, 30.0);
+        for (end, middle) in [(1.0, 3.0), (3.0, 1.0)] {
+            let profile = [(0.0, end, end), (0.25, middle, middle), (1.0, end, end)];
+            let result = chamfer_variable_two_distances(&body, at, start, &profile, &Default::default()).unwrap();
+            let removed = 20.0 * (end * end + end * middle + middle * middle) / 6.0;
+            assert!((measure(&result).unwrap().volume - (6000.0 - removed)).abs() < 1e-5);
+            assert_eq!(result.face_count(), 8);
+            for foot in [[10.0 - middle, 5.0, 30.0], [10.0, 5.0, 30.0 - middle]] {
+                assert!(result.record().vertices.iter().any(|v| Vec3::from(v.point).dist(Vec3::from(foot)) < 1e-6), "missing rail station {foot:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn variable_chamfer_smooths_a_six_millimetre_midpoint() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let result =
+            chamfer_variable_points(&body, Vec3::new(10.0, 10.0, 30.0), Vec3::new(10.0, 0.0, 30.0), &[(0.0, 1.0), (0.5, 6.0), (1.0, 1.0)], true)
+                .unwrap();
+        // On each half, the setback is 1 + 5(x + x² − x³), from end to middle.
+        // Integrate half its square along the 20 mm edge.
+        let volume = measure(&result).unwrap().volume;
+        assert!((volume - (6000.0 - 3760.0 / 21.0)).abs() < 0.01, "measured {volume}");
+        assert_eq!(result.face_count(), 7);
+    }
+
+    #[test]
+    fn variable_chamfer_keeps_independent_side_distances() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let (at, start) = (Vec3::new(10.0, 10.0, 30.0), Vec3::new(10.0, 0.0, 30.0));
+        let profile = [(0.0, 1.0, 1.0), (0.25, 7.0, 1.0), (0.5, 3.0, 1.0), (0.75, 8.0, 1.0), (1.0, 1.0, 1.0)];
+        for (smooth, removed, faces) in [(false, 47.5, 10), (true, 47.5 + 130.0 / 48.0, 7)] {
+            let options = VariableChamferOptions { smooth, ..Default::default() };
+            let part = chamfer_variable_two_distances(&body, at, start, &profile, &options).unwrap();
+            let volume = measure(&part).unwrap().volume;
+            assert!((volume - (6000.0 - removed)).abs() < 0.01, "smooth={smooth}: measured {volume}");
+            assert_eq!(part.face_count(), faces);
+        }
+        let part = chamfer_variable_two_distances(&body, at, start, &[(0.0, 2.0, 1.0), (1.0, 6.0, 2.0)], &Default::default()).unwrap();
+        let volume = measure(&part).unwrap().volume;
+        // The triangular sections have area (2 + 4t)(1 + t)/2 on a 20 mm edge.
+        assert!((volume - (6000.0 - 190.0 / 3.0)).abs() < 0.01, "measured {volume}");
+        assert_eq!(part.face_count(), 7);
+    }
+
+    #[test]
+    fn variable_chamfer_smooths_a_deep_valley_between_unequal_sides() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(30.0, 40.0, 30.0)).unwrap();
+        let options = VariableChamferOptions { smooth: true, ..Default::default() };
+        // Integrate half the product of the two cubic setbacks along the 40 mm edge.
+        for (middle, peak, removed) in [
+            (15.0, 18.0, 546_271.0 / 504.0),
+            (12.0, 1.0, 130_195.0 / 336.0),
+            (12.0, 2.0, 427_807.0 / 1008.0),
+            (12.0, 14.0, 1_700_315.0 / 2016.0),
+            (12.0, 15.0, 253_537.0 / 288.0),
+        ] {
+            let profile = [(0.0, 3.0, 10.0), (0.5, middle, 1.0), (0.75, 7.0, peak), (1.0, 1.0, 1.0)];
+            let part = chamfer_variable_two_distances(&body, Vec3::new(30.0, 20.0, 30.0), Vec3::new(30.0, 0.0, 30.0), &profile, &options)
+                .unwrap_or_else(|error| panic!("setbacks {middle}, {peak}: {error}"));
+            let volume = measure(&part).unwrap().volume;
+            assert!((volume - (36_000.0 - removed)).abs() < 0.01, "setbacks {middle}, {peak}: measured {volume}");
+            assert_eq!(part.face_count(), 7);
+        }
+    }
+
+    #[test]
+    fn variable_chamfer_refuses_oversized_cuts_and_partial_extents() {
         let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let (at, start) = (Vec3::new(10.0, 10.0, 30.0), Vec3::new(10.0, 0.0, 30.0));
         let refused = |profile: &[_], options: &_| {
@@ -674,8 +741,7 @@ mod tests {
                 Err(KernelError::Invalid(reason)) if reason.starts_with("variable chamfer not supported:")
             ));
         };
-        refused(&[(0.0, 2.0, 1.0), (1.0, 6.0, 2.0)], &Default::default());
-        refused(&[(0.0, 2.0, 1.0), (0.5, 6.0, 3.0), (1.0, 2.0, 1.0)], &VariableChamferOptions { smooth: true, ..Default::default() });
+        refused(&[(0.0, 2.0, 1.0), (0.5, 12.0, 2.0), (1.0, 2.0, 1.0)], &Default::default());
         refused(&[(0.0, 2.0, 1.0), (1.0, 6.0, 3.0)], &VariableChamferOptions { end_offset: 2.0, ..Default::default() });
         refused(&[(0.0, 0.0, 0.0), (1.0, 6.0, 3.0)], &Default::default());
         refused(&[(0.0, 2.0, 1.0), (1.0, 12.0, 6.0)], &Default::default());

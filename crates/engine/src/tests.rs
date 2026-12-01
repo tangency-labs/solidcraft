@@ -5949,6 +5949,24 @@ fn variable_chamfer_survives_reopen() {
     assert!((volume(&mut reopened) - expected).abs() < 0.01);
 }
 
+#[test]
+fn variable_chamfer_builds_a_larger_midpoint() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[20, 0, 20]], "start": [0, 0, 20], "type": "variable",
+            "distance": 1, "end_distance": 1, "mid": [[0.5, 3]]
+        }),
+    );
+    // Both halves remove a triangular section with linearly varying equal legs.
+    let expected = 24000.0 - 40.0 * (1.0 + 3.0 + 9.0) / 6.0;
+    let actual = volume(&mut s);
+    assert!((actual - expected).abs() < 0.01, "expected {expected}, got {actual}");
+}
+
 /// Unequal chamfers of a cylinder's circular rims: each cross-section is a right triangle
 /// revolved about the axis (Pappus: area × the path of its centroid).
 #[test]

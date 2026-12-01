@@ -8103,7 +8103,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     1 => p["distance2"] = json!(distance2),
                     2 => p["angle"] = json!(angle),
                     3 => {
-                        let error = || tr("ui.chamfer_pick_one_edge").to_string();
+                        let error = || tr!("ui.chamfer_pick_one_edge").to_string();
                         let [edge @ Sel::Edge { body, .. }] = sels(d, 0) else { return Err(error()) };
                         let (first, last) = chamfer_edge_ends(s, edge).ok_or_else(error)?;
                         let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);

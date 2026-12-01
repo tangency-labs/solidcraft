@@ -14,6 +14,7 @@ use solidcraft_engine::doc::PatternDistance;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::services::form_curves::segment_direction;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -478,7 +479,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
         || app.dialog.as_ref().and_then(|dialog| chamfer_extent(app, dialog)).is_some_and(|(start, end, head, tail)| {
-            let direction = (end - start).normalized().unwrap_or(Vec3::ZERO);
+            let Some(direction) = segment_direction(end - start) else { return false };
             [start + direction * head, end - direction * tail]
                 .into_iter()
                 .filter_map(|point| proj.to_screen(point))
@@ -537,7 +538,7 @@ fn chamfer_profile_span(app: &SolveApp, dialog: &Dialog) -> Option<(Vec3, Vec3)>
         .unwrap_or(active * 0.1);
     let first = head + if head > 0.0 { transition } else { 0.0 };
     let last = tail + if tail > 0.0 { transition } else { 0.0 };
-    let direction = (end - start).normalized()?;
+    let direction = segment_direction(end - start)?;
     (transition.is_finite() && ((head == 0.0 && tail == 0.0) || transition > 0.0) && first + last < start.dist(end))
         .then_some((start + direction * first, direction * (start.dist(end) - first - last)))
 }
@@ -574,7 +575,7 @@ fn chamfer_profile_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
             dialog.focus = false;
         }
         if response.dragged()
-            && let (Some(index), Some(pointer), Some(direction)) = (index, response.interact_pointer_pos(), delta.normalized())
+            && let (Some(index), Some(pointer), Some(direction)) = (index, response.interact_pointer_pos(), segment_direction(delta))
             && let Some(distance) = along(proj, pointer, start, direction)
         {
             crate::tool_modifiers::set_manipulator_dragging(true);
@@ -608,7 +609,7 @@ fn chamfer_profile_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
                 tokens.text,
             );
         }
-        response.on_hover_text(format!("{}: {:.2} %", solidcraft_ui_text::tr_label("Position"), position * 100.0));
+        response.backing_on_hover_text(format!("{}: {:.2} %", solidcraft_ui_text::tr_label("Position"), position * 100.0));
     }
     dialog.extra.insert("_chamfer_selected".into(), serde_json::json!(selected));
 }
@@ -616,7 +617,7 @@ fn chamfer_profile_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
 fn chamfer_extent_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, dialog: &mut Dialog) {
     let Some((start, end, head, tail)) = chamfer_extent(app, dialog) else { return };
     let length = start.dist(end);
-    let Some(direction) = (end - start).normalized() else { return };
+    let Some(direction) = segment_direction(end - start) else { return };
     let tokens = Tokens::get();
     if let (Some(first), Some(last)) = (proj.to_screen(start + direction * head), proj.to_screen(end - direction * tail)) {
         painter.line_segment([first, last], Stroke::new(2.0, tokens.manipulator));
@@ -631,7 +632,7 @@ fn chamfer_extent_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Pai
         crate::scenario::publish_handle(key, marker);
         let response = ui
             .interact(chamfer_handle_rect(marker), egui::Id::unique(("chamfer_extent", key)), egui::Sense::click_and_drag())
-            .on_hover_text(solidcraft_ui_text::tr_label(label));
+            .backing_on_hover_text(solidcraft_ui_text::tr_label(label));
         let hot = response.hovered() || response.dragged();
         painter.line_segment([point, marker], Stroke::new(1.0, tokens.manipulator));
         painter.rect_filled(egui::Rect::from_center_size(marker, vec2(8.0, 8.0)), 0.0, tokens.overlay);

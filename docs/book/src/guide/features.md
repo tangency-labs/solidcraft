@@ -354,6 +354,15 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
+For a chamfer that changes size along one straight outside edge, choose **Variable Distance**
+in the Chamfer dialog. Set the distances at 0% and 100%, then add points between them.
+For example, 1 mm at both ends and 3 mm at 50% makes the chamfer widest at the middle.
+The distances change linearly between points by default. Turn on **Smooth** for a cubic
+curve that still goes through every point and keeps the distances positive between them.
+Choose **Two Distances** to set each side
+independently. The edge must have square ends; partial edges and zero distances are
+not supported.
+
 **Curvature continuous** (G2) in the Fillet dialog's **Type** blends straight edges between two
 planar faces with an exact quintic section. The tangent plane and curvature match each side
 face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. Each end
