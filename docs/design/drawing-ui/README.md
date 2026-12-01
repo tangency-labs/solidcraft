@@ -58,7 +58,7 @@ as they arrive.
 | Annotate | Notes | Note, Leader Note | Chamfer note |
 | Annotate | Symbols | Centre Mark, GD&T, Surface Texture, Weld | |
 | Annotate | Arrange | Tidy, Align, Space | |
-| Parts & Tables | Assembly | Parts List, Balloon, Auto Balloon | Bill of Materials, Renumber |
+| Parts & Tables | Assembly | Parts List, Balloon, Balloon Each Part | Bill of Materials, Renumber |
 | Parts & Tables | Tables | Revision Table, Edit Table | |
 | Review | Changes | Update, Check Drawing, Replace Model | |
 | Review | Revision | Add Revision, Issue Revision, Revision Tag | |

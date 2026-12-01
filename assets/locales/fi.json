@@ -1448,7 +1448,7 @@
   "cmd.document_metadata_set": "Muuta mallin ominaisuuksia",
   "cmd.document_revision": "Mallin revisio",
   "cmd.document_units": "Muuta mallin yksiköitä",
-  "cmd.drawing.balloon.auto": "Automaattiset osanumerokuplat",
+  "cmd.drawing.balloon.auto": "Lisää osanumerokupla jokaiseen osaan",
   "cmd.drawing.center_line.add": "Lisää keskiviiva",
   "cmd.drawing.center_line.edit": "Muokkaa keskiviivaa",
   "cmd.drawing.center_line.inspect": "Tarkastele keskiviivaa",

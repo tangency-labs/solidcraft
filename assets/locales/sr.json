@@ -1411,7 +1411,7 @@
   "cmd.document_metadata_set": "Промени својства дизајна",
   "cmd.document_revision": "Ревизија дизајна",
   "cmd.document_units": "Промени јединице дизајна",
-  "cmd.drawing.balloon.auto": "Аутоматске ознаке позиција",
+  "cmd.drawing.balloon.auto": "Додај ознаку позиције сваком делу",
   "cmd.drawing.dimension.chain": "Ланац",
   "cmd.drawing.dimension.from_model.planned": "Коте модела",
   "cmd.drawing.dimension.suggest": "Предложи",

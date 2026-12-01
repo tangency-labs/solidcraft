@@ -1524,7 +1524,7 @@
   "cmd.drawing.auto_center_mark.include": "Inclure le repère central automatique",
   "cmd.drawing.auto_center_mark.inspect": "Inspecter les repères centraux automatiques",
   "cmd.drawing.auto_center_mark.set": "Définir les repères centraux automatiques",
-  "cmd.drawing.balloon.auto": "Repérage automatique",
+  "cmd.drawing.balloon.auto": "Ajouter un repère à chaque pièce",
   "cmd.drawing.center_line.add": "Ajouter un axe de symétrie",
   "cmd.drawing.center_line.edit": "Modifier l’axe de symétrie",
   "cmd.drawing.center_line.inspect": "Inspecter l’axe de symétrie",

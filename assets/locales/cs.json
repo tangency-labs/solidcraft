@@ -1501,7 +1501,7 @@
   "cmd.drawing.auto_center_mark.include": "Zahrnout automatickou středovou značku",
   "cmd.drawing.auto_center_mark.inspect": "Zkontrolovat automatické středové značky",
   "cmd.drawing.auto_center_mark.set": "Nastavit automatické středové značky",
-  "cmd.drawing.balloon.auto": "Automatické bubliny",
+  "cmd.drawing.balloon.auto": "Přidat bublinu ke každému dílu",
   "cmd.drawing.center_line.add": "Přidat středovou osu",
   "cmd.drawing.center_line.edit": "Upravit středovou osu",
   "cmd.drawing.center_line.inspect": "Zkontrolovat středovou osu",

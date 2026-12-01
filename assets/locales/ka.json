@@ -1479,7 +1479,7 @@
   "cmd.drawing.auto_center_mark.include": "ავტომატური ცენტრის ნიშნის ჩართვა",
   "cmd.drawing.auto_center_mark.inspect": "ავტომატური ცენტრის ნიშნების შემოწმება",
   "cmd.drawing.auto_center_mark.set": "ავტომატური ცენტრის ნიშნების დაყენება",
-  "cmd.drawing.balloon.auto": "ბუშტების ავტომატური დასმა",
+  "cmd.drawing.balloon.auto": "ბუშტის დასმა თითოეულ დეტალზე",
   "cmd.drawing.center_line.add": "ღერძული ხაზის დამატება",
   "cmd.drawing.center_line.edit": "ღერძული ხაზის რედაქტირება",
   "cmd.drawing.center_line.inspect": "ღერძული ხაზის შემოწმება",

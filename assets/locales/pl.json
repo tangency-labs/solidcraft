@@ -1414,7 +1414,7 @@
   "cmd.document_metadata_set": "Zmień właściwości projektu",
   "cmd.document_revision": "Wersja projektu",
   "cmd.document_units": "Zmień jednostki projektu",
-  "cmd.drawing.balloon.auto": "Automatyczne odnośniki pozycji",
+  "cmd.drawing.balloon.auto": "Dodaj odnośnik pozycji do każdej części",
   "cmd.drawing.dimension.chain": "Łańcuch",
   "cmd.drawing.dimension.from_model.planned": "Wymiary z modelu",
   "cmd.drawing.dimension.suggest": "Zaproponuj",

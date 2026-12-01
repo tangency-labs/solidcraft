@@ -598,7 +598,7 @@
     "cmd.drawing.auto_center_mark.include": "Medtag automatisk centermærke",
     "cmd.drawing.auto_center_mark.inspect": "Undersøg automatiske centermærker",
     "cmd.drawing.auto_center_mark.set": "Indstil automatiske centermærker",
-    "cmd.drawing.balloon.auto": "Automatiske positionsnumre",
+    "cmd.drawing.balloon.auto": "Tilføj positionsnummer til hver del",
     "cmd.drawing.center_line.add": "Tilføj centerlinje",
     "cmd.drawing.center_line.edit": "Redigér centerlinje",
     "cmd.drawing.center_line.inspect": "Undersøg centerlinje",

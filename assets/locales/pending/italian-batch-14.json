@@ -397,7 +397,7 @@
     "cmd.drawing.auto_center_mark.include": "Includi segno di centro automatico",
     "cmd.drawing.auto_center_mark.inspect": "Ispeziona segni di centro automatici",
     "cmd.drawing.auto_center_mark.set": "Imposta segni di centro automatici",
-    "cmd.drawing.balloon.auto": "Pallinatura automatica",
+    "cmd.drawing.balloon.auto": "Aggiungi pallinatura a ogni parte",
     "cmd.drawing.center_line.add": "Aggiungi linea d'asse",
     "cmd.drawing.center_line.edit": "Modifica linea d'asse",
     "cmd.drawing.center_line.inspect": "Ispeziona linea d'asse",

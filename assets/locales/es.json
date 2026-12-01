@@ -1524,7 +1524,7 @@
   "cmd.drawing.auto_center_mark.include": "Incluir marca central automática",
   "cmd.drawing.auto_center_mark.inspect": "Inspeccionar marcas centrales automáticas",
   "cmd.drawing.auto_center_mark.set": "Establecer marcas centrales automáticas",
-  "cmd.drawing.balloon.auto": "Globos automáticos",
+  "cmd.drawing.balloon.auto": "Añadir globo a cada pieza",
   "cmd.drawing.center_line.add": "Añadir línea central",
   "cmd.drawing.center_line.edit": "Editar línea central",
   "cmd.drawing.center_line.inspect": "Inspeccionar línea central",

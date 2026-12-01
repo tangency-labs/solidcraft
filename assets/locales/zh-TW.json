@@ -1315,7 +1315,7 @@
   "cmd.document_metadata_set": "更改設計屬性",
   "cmd.document_revision": "設計版本號",
   "cmd.document_units": "更改設計單位",
-  "cmd.drawing.balloon.auto": "自動氣泡",
+  "cmd.drawing.balloon.auto": "為每個零件添加序號",
   "cmd.drawing.dimension.chain": "鏈式標注",
   "cmd.drawing.dimension.from_model.planned": "模型尺寸",
   "cmd.drawing.dimension.suggest": "建議",

@@ -1411,7 +1411,7 @@
   "cmd.document_metadata_set": "Alterar propriedades do projeto",
   "cmd.document_revision": "Revisão do projeto",
   "cmd.document_units": "Alterar unidades do projeto",
-  "cmd.drawing.balloon.auto": "Balão automático",
+  "cmd.drawing.balloon.auto": "Adicionar balão a cada peça",
   "cmd.drawing.dimension.chain": "Em cadeia",
   "cmd.drawing.dimension.from_model.planned": "Cotas do modelo",
   "cmd.drawing.dimension.suggest": "Sugerir",

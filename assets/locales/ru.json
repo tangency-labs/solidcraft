@@ -1499,7 +1499,7 @@
   "cmd.drawing.auto_center_mark.include": "Включить автоматическую отметку центра",
   "cmd.drawing.auto_center_mark.inspect": "Проверить автоматические отметки центров",
   "cmd.drawing.auto_center_mark.set": "Настроить автоматические отметки центров",
-  "cmd.drawing.balloon.auto": "Автоматические позиционные выноски",
+  "cmd.drawing.balloon.auto": "Добавить позиционную выноску к каждой детали",
   "cmd.drawing.center_line.add": "Добавить осевую линию",
   "cmd.drawing.center_line.edit": "Изменить осевую линию",
   "cmd.drawing.center_line.inspect": "Просмотреть сведения об осевой линии",

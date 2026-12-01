@@ -1410,7 +1410,7 @@
   "cmd.document_metadata_set": "Canviar les propietats del disseny",
   "cmd.document_revision": "Revisió del disseny",
   "cmd.document_units": "Canviar les unitats del disseny",
-  "cmd.drawing.balloon.auto": "Globusos automàtics",
+  "cmd.drawing.balloon.auto": "Afegir un globus a cada peça",
   "cmd.drawing.dimension.chain": "En cadena",
   "cmd.drawing.dimension.from_model.planned": "Cotes del model",
   "cmd.drawing.dimension.suggest": "Suggerir",

@@ -1413,7 +1413,7 @@
   "cmd.document_metadata_set": "Змінити властивості проєкту",
   "cmd.document_revision": "Редакція проєкту",
   "cmd.document_units": "Змінити одиниці проєкту",
-  "cmd.drawing.balloon.auto": "Автопозиції",
+  "cmd.drawing.balloon.auto": "Додати позицію кожній деталі",
   "cmd.drawing.dimension.chain": "Ланцюг",
   "cmd.drawing.dimension.from_model.planned": "Розміри моделі",
   "cmd.drawing.dimension.suggest": "Запропонувати",

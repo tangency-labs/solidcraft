@@ -1312,7 +1312,7 @@
   "cmd.document_metadata_set": "Tasarım özelliklerini değiştir",
   "cmd.document_revision": "Tasarım Revizyonu",
   "cmd.document_units": "Tasarımın birimlerini değiştir",
-  "cmd.drawing.balloon.auto": "Otomatik Balon",
+  "cmd.drawing.balloon.auto": "Her Parçaya Balon Ekle",
   "cmd.drawing.dimension.chain": "Zincir",
   "cmd.drawing.dimension.from_model.planned": "Model Ölçüleri",
   "cmd.drawing.dimension.suggest": "Öner",
