@@ -564,7 +564,7 @@ pub(super) fn edit_solved<T>(
     let mut doc = (*s.doc).clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let mut sk = sketch_store::read(&doc, id)?.clone();
-    if sk.patterns.iter().any(|p| p.count_expression.is_some() || !p.expressions.is_empty()) {
+    if sk.patterns.iter().any(solidcraft_sketch::SketchPattern::has_expressions) {
         doc.apply_pattern_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
     }
     // The next frame of a live gesture on this sketch, nothing else run since the last one: its
@@ -3143,7 +3143,7 @@ fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 }
 
 /// [`constrain`], replying as the commands that add one constraint do.
-fn constrain_reply(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Sketch) -> Result<ConstraintKind>) -> Result<Value> {
+pub(super) fn constrain_reply(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Sketch) -> Result<ConstraintKind>) -> Result<Value> {
     let made = constrain(s, p, cmd, f)?;
     reply(cmd, ConstraintResult { made, param_warnings: Vec::new() })
 }

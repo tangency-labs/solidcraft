@@ -268,6 +268,8 @@ pub struct Documents {
     /// The design being shown was opened through the control channel or by the assistant: it
     /// never asks whether to load linked files from other folders (`link_folders_prompt`).
     pub(crate) quiet_open: bool,
+    /// While adopting a design whose dependency check warned, keep its saved linked bodies.
+    pub(crate) keep_saved_links_on_open: bool,
     /// The folders the caller that opened the shown design may use, when a model that reaches
     /// files only through the app opened it (`file_load::Request::link_scope`): the links it reads
     /// by itself are read within them too. `None` for a design the user, an MCP client or an

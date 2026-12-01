@@ -295,6 +295,40 @@ mod tests {
     }
 
     #[test]
+    fn browser_save_refusals_leave_the_document_dirty_and_keep_its_path() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let original = h.app.session.doc.to_json();
+        for path in ["/x/part.sc", "/upload/part.sc", "/opfs/folder/part.sc", "/disk/unknown/part.sc"] {
+            assert!(super::start(&mut h.app, "file.save_as", json!({"path":path})));
+            let (sent_path, _, done) = writes.borrow_mut().pop().unwrap();
+            assert_eq!(sent_path, path);
+            done.send(Err("use Save As to choose the file again".into())).unwrap();
+            super::tick(&mut h.app, false);
+            assert!(h.app.session.is_dirty());
+            assert!(h.app.session.path.is_none());
+            assert_eq!(h.app.session.doc.to_json(), original);
+            assert!(h.app.home.recent.is_empty());
+            assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+        }
+        let allowed = h.dir.join("part.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path":allowed})));
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(h.app.session.path.as_deref(), allowed.to_str());
+        h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"operation":"new"})).unwrap();
+        assert!(super::start(&mut h.app, "file.save", json!({})));
+        let (sent_path, _, done) = writes.borrow_mut().pop().unwrap();
+        assert_eq!(Some(sent_path.as_str()), allowed.to_str());
+        done.send(Err("permission denied".into())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(h.app.session.is_dirty());
+        assert_eq!(h.app.session.path.as_deref(), allowed.to_str());
+    }
+
+    #[test]
     fn a_failed_browser_save_as_leaves_the_original_background_tab_dirty() {
         let mut h = crate::scenario::Harness::new();
         let writes = browser_writes(&mut h.app);

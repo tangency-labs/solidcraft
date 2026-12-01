@@ -33,7 +33,9 @@ path tracer. The view says "Started in safe graphics mode"; **Try full graphics*
 full graphics at the next start and offers a restart.
 
 The launch after a single failure tries full graphics again. If two full-graphics launches in a
-row fail, safe graphics mode stays on until you click **Try full graphics**. A full-graphics
+row fail, safe graphics mode stays on until you click **Try full graphics**, or until SolidCraft or
+a graphics driver is updated: a new version or driver tries full graphics again. The log says
+why a launch is in safe graphics mode. A full-graphics
 launch that runs a minute without losing its device clears the failures. To try it yourself, tick
 Preferences › Graphics › **Start in safe graphics mode**; it applies to the next launch only.
 

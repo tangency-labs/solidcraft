@@ -687,18 +687,18 @@ fn cpu_and_peak_memory() -> Option<(std::time::Duration, u64, u64)> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     // utime and stime, in clock ticks (100 a second on Linux), after the command's name.
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-    let ticks: u64 = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    let ticks = fields.get(11)?.parse::<u64>().ok()?.checked_add(fields.get(12)?.parse::<u64>().ok()?)?;
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let peak = proc_status_bytes(&status, "VmHWM")?;
     let resident = proc_status_bytes(&status, "VmRSS")?;
-    Some((std::time::Duration::from_millis(ticks * 10), peak, resident))
+    Some((std::time::Duration::from_millis(ticks.checked_mul(10)?), peak, resident))
 }
 
 /// One `Vm*:` field from `/proc/self/status`, in bytes (the kB figure times 1024).
 fn proc_status_bytes(status: &str, field: &str) -> Option<u64> {
     let prefix = format!("{field}:");
     let kb: u64 = status.lines().find_map(|line| line.strip_prefix(&prefix))?.trim().trim_end_matches("kB").trim().parse().ok()?;
-    Some(kb * 1024)
+    kb.checked_mul(1024)
 }
 
 fn own_work_memory_error(hwm_before: u64, rss_before: u64, hwm_after: u64, rss_after: u64) -> Option<String> {
@@ -735,6 +735,10 @@ fn neighbour_len() -> usize {
 /// Bytes of neighbour this process has already written and freed. Each leaves its size in the
 /// peak-minus-resident gap, which the next neighbour must not cover again (it grew to 2.1 GiB).
 static FREED_NEIGHBOURS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Held by [`in_own_process`] while its child measures, so two such tests of one test process
+/// never hold neighbour buffers at once.
+static OWN_PROCESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Set in the child process that [`in_own_process`] runs a test in.
 const OWN_PROCESS: &str = "SOLIDCRAFT_TEST_OWN_PROCESS";
@@ -897,6 +901,159 @@ impl Drop for OwnProcessChild {
     }
 }
 
+/// The most of one pipe's output [`drain_child`] and [`drain_pipe`] keep: the first
+/// [`HEAD_KEPT`] bytes and the last [`TAIL_KEPT`], so a child that never stops writing cannot fill
+/// this process's memory and libtest's summary and a panic message, which come last, survive.
+const OUTPUT_KEPT: usize = HEAD_KEPT + TAIL_KEPT;
+const HEAD_KEPT: usize = 4 << 20;
+const TAIL_KEPT: usize = 4 << 20;
+/// The most one read takes, so a stream with no newline is cut into pieces and not held whole.
+const READ_CHUNK: u64 = 1 << 20;
+/// The head and the tail of a byte stream, with a count of the bytes between them that were dropped.
+#[derive(Default)]
+struct HeadAndTail {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    omitted: u64,
+}
+
+impl HeadAndTail {
+    fn push(&mut self, mut data: &[u8]) {
+        let room = HEAD_KEPT - self.head.len();
+        let (first, rest) = data.split_at(room.min(data.len()));
+        self.head.extend_from_slice(first);
+        data = rest;
+        if data.len() >= TAIL_KEPT {
+            self.omitted += (self.tail.len() + data.len() - TAIL_KEPT) as u64;
+            self.tail.clear();
+            data = &data[data.len() - TAIL_KEPT..];
+        } else {
+            let over = (self.tail.len() + data.len()).saturating_sub(TAIL_KEPT);
+            self.tail.drain(..over);
+            self.omitted += over as u64;
+        }
+        self.tail.extend(data);
+    }
+
+    /// Decoded once, whole, so a character cut by a read is not two replacements. With nothing
+    /// omitted the head and the tail are one buffer, so a character across the head's end is
+    /// whole. With bytes omitted, the head ends and the tail starts at character boundaries (the
+    /// half characters are counted as omitted), so the cut invents no replacement character.
+    fn into_text(self) -> String {
+        let mut tail: Vec<u8> = self.tail.into_iter().collect();
+        if self.omitted == 0 {
+            let mut all = self.head;
+            all.append(&mut tail);
+            return String::from_utf8_lossy(&all).into_owned();
+        }
+        let mut omitted = self.omitted;
+        let mut head = self.head;
+        // Cut on the raw bytes: the last character boundary is at most 3 bytes back, whatever
+        // invalid bytes the head holds before it (`from_utf8` would stop at the first of them).
+        let mut start = head.len();
+        for back in 1..=3.min(head.len()) {
+            let at = head.len() - back;
+            let byte = head[at];
+            if byte & 0xC0 == 0x80 {
+                continue;
+            }
+            let wanted = match byte {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF7 => 4,
+                _ => 1,
+            };
+            if back < wanted {
+                start = at;
+            }
+            break;
+        }
+        omitted += (head.len() - start) as u64;
+        head.truncate(start);
+        // A character is at most 4 bytes, so at most 3 continuation bytes start a cut tail.
+        let lead = tail.iter().take(3).take_while(|b| **b & 0xC0 == 0x80).count();
+        omitted += lead as u64;
+        let mut text = String::from_utf8_lossy(&head).into_owned();
+        text.push_str(&format!("\n[{omitted} bytes omitted]\n"));
+        text.push_str(&String::from_utf8_lossy(&tail[lead..]));
+        text
+    }
+}
+
+/// Reads `child`'s stdout and stderr to their ends and waits for it, returning its status and
+/// both outputs as text, each with its head and tail kept (see [`OUTPUT_KEPT`]). Both pipes are
+/// drained as they fill (a child that writes more than a pipe holds, 64 KiB, blocks until they
+/// are). Bytes are read, not text: output that is not UTF-8 is decoded lossily, and is not the end
+/// of the output (`read_line` fails on it, the pipe is then left unread, and a child that writes
+/// more waits for ever). `on_measuring` runs when a stdout line ends with [`MEASURING`], also when
+/// that line is longer than a read.
+///
+/// There is no time limit here: a limit that kills the child (see [`wait_child_output`]) does not
+/// stop a grandchild that inherited the pipes and keeps them open, and the pipes are read to their
+/// ends, so such a grandchild holds this up until it exits or closes them.
+fn drain_child(child: &mut OwnProcessChild, mut on_measuring: impl FnMut(&str)) -> (std::process::ExitStatus, String) {
+    use std::io::{BufRead, Read};
+    let errors = drain_pipe(child.take_stderr());
+    let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
+    let mut kept = HeadAndTail::default();
+    let mut bytes = Vec::new();
+    // The last bytes of the line so far, its trailing white space left out, never more than the
+    // marker's length: a line ends with the marker, and then only white space (any amount),
+    // exactly when this ends with it. `gap` holds the white space since, also at most that
+    // long (only the last bytes of a run can be in the window), and is put before the next
+    // content, so the window is what a scan of the whole line would see.
+    let mut line_end: Vec<u8> = Vec::new();
+    let mut gap: Vec<u8> = Vec::new();
+    let mut check = |line_end: &mut Vec<u8>, gap: &mut Vec<u8>| {
+        // libtest's "test <name> ... " can open the line.
+        if line_end.ends_with(MEASURING.as_bytes()) {
+            on_measuring(&String::from_utf8_lossy(line_end));
+        }
+        line_end.clear();
+        gap.clear();
+    };
+    let mut line_open = false;
+    loop {
+        bytes.clear();
+        if (&mut stdout).take(READ_CHUNK).read_until(b'\n', &mut bytes).unwrap_or(0) == 0 {
+            break;
+        }
+        kept.push(&bytes);
+        let core = bytes.trim_ascii_end();
+        if core.is_empty() {
+            gap.extend_from_slice(&bytes);
+        } else {
+            line_end.append(&mut gap);
+            line_end.extend_from_slice(core);
+            gap.extend_from_slice(&bytes[core.len()..]);
+        }
+        for buffer in [&mut line_end, &mut gap] {
+            if buffer.len() > MEASURING.len() {
+                buffer.drain(..buffer.len() - MEASURING.len());
+            }
+        }
+        line_open = !bytes.ends_with(b"\n");
+        if !line_open {
+            check(&mut line_end, &mut gap);
+        }
+    }
+    if line_open {
+        check(&mut line_end, &mut gap);
+    }
+    let status = child.wait().unwrap();
+    let mut text = kept.into_text();
+    text.push_str(&errors.join().unwrap());
+    (status, text)
+}
+
+/// Whether an own-process child passed: it exited with success, it said it was measuring, and
+/// libtest reported its one test passed (that summary is the last thing written, so the kept tail has it). `measured` is what the stream scan saw (`on_measuring`
+/// ran), not a search of `text`, which has its middle dropped (see [`OUTPUT_KEPT`]); `--exact`
+/// matches nothing (and passes) if the name is wrong, so the child must have run the test.
+fn own_process_passed(success: bool, measured: bool, text: &str) -> bool {
+    success && measured && text.contains("1 passed")
+}
+
 /// `Some` only in the child this process spawned to run `test` alone (a leaked env value is not
 /// enough). Otherwise runs that child, fails unless it passed, and returns `None`. A test that
 /// bounds its own work by the whole process's peak memory or CPU time measures only that work
@@ -907,7 +1064,6 @@ impl Drop for OwnProcessChild {
 /// growth is bounded too, so a reading of this process still fails when the peak was already
 /// higher than the cap.
 fn in_own_process(test: &str) -> Option<OwnProcess> {
-    use std::io::{BufRead, Read, Write};
     if is_own_process_child(test) {
         return Some(OwnProcess);
     }
@@ -920,6 +1076,9 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
         std::env::var(OWN_PROCESS).unwrap_or_default(),
         std::env::temp_dir().display()
     );
+    // One neighbour at a time: parallel tests of this binary would otherwise each hold a buffer of
+    // over a gibibyte in this process while their children measure.
+    let _alone = OWN_PROCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let nonce = own_process_nonce();
     let _proof = OwnProcessProof::create(&nonce, test);
     // `--include-ignored` always: the parent was selected, ignored or not, and `--` keeps the name
@@ -935,36 +1094,237 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stderr = child.take_stderr().unwrap();
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
     let mut stdin = child.take_stdin();
-    let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
-    let (mut text, mut line, mut neighbour) = (String::new(), String::new(), None);
-    while stdout.read_line(&mut line).unwrap_or(0) > 0 {
-        // libtest's "test <name> ... " can open the line.
-        if line.trim_end().ends_with(MEASURING) {
-            // Held until the child exits, so this process's neighbour stays inside the measurement.
-            neighbour = Some(std::hint::black_box(vec![1u8; neighbour_len()]));
-            if let Some(mut stdin) = stdin.take() {
-                let _ = stdin.write_all(b"go\n");
-            }
+    let mut neighbour = None;
+    let (status, text) = drain_child(&mut child, |_| {
+        // Held until the child exits, so this process's neighbour stays inside the measurement.
+        neighbour = Some(std::hint::black_box(vec![1u8; neighbour_len()]));
+        if let Some(mut stdin) = stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(b"go\n");
         }
-        text.push_str(&line);
-        line.clear();
-    }
+    });
     drop(stdin);
-    let status = child.wait().unwrap();
+    // Whether the stream scan saw the measuring line (the neighbour is made then).
+    let measured = neighbour.is_some();
     if let Some(neighbour) = neighbour.take() {
         FREED_NEIGHBOURS.fetch_add(neighbour.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    text.push_str(&errors.join().unwrap());
     // `--exact` matches nothing (and passes) if the name is wrong: the child must have run it.
-    assert!(status.success() && text.contains(MEASURING) && text.contains("1 passed"), "{test} in its own process:\n{text}");
+    assert!(own_process_passed(status.success(), measured, &text), "{test} in its own process:\n{text}");
     None
+}
+
+/// A child that writes bytes that are not UTF-8 and then more than a pipe holds on stdout and on
+/// stderr is read to its end: reading stopped at the first such byte, so the child blocked on a
+/// full pipe for ever and `in_own_process` waited for it for ever.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_drains_non_utf8_and_large_output() {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "printf '\\377\\n'; head -c 300000 /dev/zero | tr '\\0' x; echo; printf '\\377' >&2; head -c 300000 /dev/zero | tr '\\0' y >&2"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.child.id();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(drain_child(&mut child, |_| {}));
+    });
+    let Ok((status, text)) = receiver.recv_timeout(std::time::Duration::from_secs(20)) else {
+        // Hung: kill the child (by its pid only) so the test ends and leaves nothing behind.
+        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        panic!("the child's output was not read to its end within 20 s");
+    };
+    assert!(status.success(), "{status}");
+    assert_eq!(text.matches('x').count(), 300_000, "stdout was cut short");
+    assert_eq!(text.matches('y').count(), 300_000, "stderr was cut short");
+}
+
+/// Runs `script` under `sh` through [`drain_child`] on its own thread, so a read that never ends
+/// fails the test after 30 s (the child is killed by its pid) and does not hang it. Returns the text
+/// and how many times `on_measuring` ran.
+#[cfg(unix)]
+fn drain_script(script: &str) -> (String, usize) {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.child.id();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut calls = 0;
+        let (status, text) = drain_child(&mut child, |_| calls += 1);
+        let _ = sender.send((status, text, calls));
+    });
+    let Ok((status, text, calls)) = receiver.recv_timeout(std::time::Duration::from_secs(30)) else {
+        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        panic!("the child's output was not read to its end within 30 s");
+    };
+    assert!(status.success(), "{status}");
+    (text, calls)
+}
+
+/// A child that writes more than [`OUTPUT_KEPT`] on stdout, ending with libtest's summary, and
+/// more than that on stderr, ending with a panic message, is read with both ends kept and a
+/// marker that counts exactly the bytes left out. Only the first bytes were kept, so a passing
+/// child was reported as failed and a failing child's panic message was dropped.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_keeps_the_head_and_the_tail_of_large_output() {
+    let summary = "test result: ok. 1 passed";
+    let panic_text = "panicked at the end";
+    let filler = OUTPUT_KEPT + 2 * READ_CHUNK as usize;
+    let script = format!(
+        "echo '{MEASURING}'; head -c {filler} /dev/zero | tr '\\0' a; echo; echo '{summary}'; head -c {filler} /dev/zero | tr '\\0' e >&2; echo >&2; echo '{panic_text}' >&2"
+    );
+    let (text, calls) = drain_script(&script);
+    assert_eq!(calls, 1, "the measuring line was not seen");
+    assert!(text.starts_with(MEASURING), "the head was not kept");
+    assert!(text.contains(summary), "the stdout summary was dropped ({} bytes kept)", text.len());
+    assert!(text.trim_end().ends_with(panic_text), "the stderr tail was dropped");
+    let stdout_total = MEASURING.len() + 1 + filler + 1 + summary.len() + 1;
+    let stderr_total = filler + 1 + panic_text.len() + 1;
+    for total in [stdout_total, stderr_total] {
+        let marker = format!("[{} bytes omitted]", total - OUTPUT_KEPT);
+        assert!(text.contains(&marker), "no `{marker}` in the text");
+    }
+    assert!(text.len() < 2 * OUTPUT_KEPT + 200, "{} bytes kept", text.len());
+}
+
+/// The measuring line is seen when it straddles a read boundary, wherever it is cut: the line was
+/// tested one read at a time, so `on_measuring` never ran and the child waited for ever.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_sees_a_measuring_line_split_at_every_read_boundary() {
+    for before_boundary in 0..=MEASURING.len() {
+        let padding = READ_CHUNK as usize - before_boundary;
+        let script = format!("head -c {padding} /dev/zero | tr '\\0' a; echo '{MEASURING}'");
+        let (text, calls) = drain_script(&script);
+        assert_eq!(calls, 1, "{before_boundary} bytes of the marker before the boundary: the line was not seen");
+        assert!(text.contains(MEASURING));
+    }
+}
+
+/// A multi-byte character cut by a read boundary is one character, not two replacements.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_keeps_a_character_split_at_a_read_boundary() {
+    let script = format!("head -c {} /dev/zero | tr '\\0' a; printf '\\303\\251\\n'", READ_CHUNK - 1);
+    let (text, _) = drain_script(&script);
+    assert!(text.contains('\u{e9}') && !text.contains('\u{fffd}'), "the character was cut");
+}
+
+/// A passing child is reported as passed whether its measuring line is in the kept text or not:
+/// the verdict was read from the kept text, so a line in the dropped middle, or cut by the head's
+/// end, failed a child that passed.
+#[cfg(unix)]
+#[test]
+fn own_process_verdict_does_not_depend_on_the_kept_text() {
+    let summary = "echo 'test result: ok. 1 passed'";
+    let straddles = format!(
+        "head -c {} /dev/zero | tr '\\0' a; echo '{MEASURING}'; head -c {} /dev/zero | tr '\\0' b; echo; {summary}",
+        HEAD_KEPT - 5,
+        OUTPUT_KEPT
+    );
+    let in_middle = format!(
+        "head -c {} /dev/zero | tr '\\0' a; echo; echo '{MEASURING}'; head -c {} /dev/zero | tr '\\0' b; echo; {summary}",
+        HEAD_KEPT + 10,
+        TAIL_KEPT + 10
+    );
+    for (what, script) in [("straddling the head cut", straddles), ("in the omitted middle", in_middle)] {
+        let (text, calls) = drain_script(&script);
+        assert_eq!(calls, 1, "{what}: the measuring line was not seen");
+        assert!(own_process_passed(true, calls > 0, &text), "{what}: a passing child was reported as failed");
+        assert!(!own_process_passed(true, false, &text), "{what}: a child that never measured passed");
+    }
+}
+
+/// Output between one and two buffers long, with nothing omitted, is decoded as one text: a
+/// character across byte [`HEAD_KEPT`] was two replacements. When bytes are omitted, neither the
+/// head nor the tail ends or starts in a half character, so the cut makes no replacement.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_keeps_a_character_at_the_head_cut() {
+    let script = format!("head -c {} /dev/zero | tr '\\0' a; printf '\\303\\251\\n'", HEAD_KEPT - 1);
+    let (text, _) = drain_script(&script);
+    assert!(text.contains('\u{e9}') && !text.contains('\u{fffd}'), "the character was cut: {} replacements", text.matches('\u{fffd}').count());
+    assert!(!text.contains("omitted"), "nothing was omitted");
+    // Omitted: a character across the head cut and one across the tail's start.
+    let script = format!(
+        "head -c {} /dev/zero | tr '\\0' a; printf '\\303\\251'; head -c {} /dev/zero | tr '\\0' b; printf '\\303\\251'; head -c {} /dev/zero | tr '\\0' c; echo",
+        HEAD_KEPT - 1,
+        TAIL_KEPT,
+        TAIL_KEPT - 1
+    );
+    let (text, _) = drain_script(&script);
+    assert!(text.contains("bytes omitted"), "bytes were omitted");
+    assert!(!text.contains('\u{fffd}'), "a cut made {} replacements", text.matches('\u{fffd}').count());
+}
+
+/// The measuring line is seen with any amount of white space after it, also across a read
+/// boundary: only 64 bytes after the marker were carried, so 100 spaces hid it.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_sees_a_measuring_line_followed_by_long_white_space() {
+    for (before, spaces) in [(READ_CHUNK as usize, 100), (2_000_000, 100), (10, 100), (READ_CHUNK as usize - 5, 3 * READ_CHUNK as usize)] {
+        let script = format!("head -c {before} /dev/zero | tr '\\0' a; printf '\\n{MEASURING}'; head -c {spaces} /dev/zero | tr '\\0' ' '; echo");
+        let (_, calls) = drain_script(&script);
+        assert_eq!(calls, 1, "{before} bytes before and {spaces} spaces after: the line was not seen");
+    }
+    // White space inside the marker does not make one.
+    let (_, calls) = drain_script(&format!("printf 'own process:  measuring\\n'; printf '{MEASURING}x\\n'"));
+    assert_eq!(calls, 0);
+}
+
+/// White space that ends within 3 bytes of a read boundary is kept exactly: a run of it was
+/// collapsed to one space, so `own process:<tab>measuring` was seen as the marker. What is seen is
+/// what a scan of the whole line sees, at every offset from -3 to +3 around the boundary.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_keeps_white_space_exact_at_a_read_boundary() {
+    for offset in -3i64..=3 {
+        for (ws, ws_len) in [("\\t", 1usize), ("   ", 3), ("\\r", 1), (" \\t ", 3)] {
+            // The white space ends `offset` bytes from the boundary.
+            let marker_text = "own process:";
+            for (between, label) in [(true, "white space inside the marker"), (false, "white space after the marker")] {
+                let (head, tail) = if between { (marker_text, "measuring") } else { (MEASURING, "") };
+                let padding = (READ_CHUNK as i64 + offset) as usize - head.len() - ws_len;
+                let script = format!("head -c {padding} /dev/zero | tr '\\0' a; printf '{head}{ws}'; printf '{tail}\\n'");
+                let (_, calls) = drain_script(&script);
+                let expected = if between { 0 } else { 1 };
+                assert_eq!(calls, expected, "{label} {ws:?} ending {offset} bytes from the read boundary");
+            }
+        }
+    }
+}
+
+/// A character cut by the head's end is dropped whole, wherever it falls from -3 to +3 bytes around
+/// the cut and whatever invalid bytes came first: the cut was found by the first decoding error, so an
+/// early invalid byte left the half character as an extra replacement.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_cuts_the_head_on_a_character_after_an_invalid_byte() {
+    for (character, bytes) in [("\\303\\251", 2usize), ("\\342\\202\\254", 3), ("\\360\\237\\230\\200", 4)] {
+        for offset in -3i64..=3 {
+            // The character starts `offset` bytes from the head's end, after one invalid byte.
+            let padding = (HEAD_KEPT as i64 + offset) as usize - 1;
+            let script = format!(
+                "printf '\\377'; head -c {padding} /dev/zero | tr '\\0' a; printf '{character}'; head -c {} /dev/zero | tr '\\0' b; echo",
+                TAIL_KEPT + 100
+            );
+            let (text, _) = drain_script(&script);
+            assert!(text.contains("bytes omitted"), "{bytes}-byte character at {offset}: nothing omitted");
+            assert_eq!(text.matches('\u{fffd}').count(), 1, "{bytes}-byte character at {offset}: the cut made extra replacements");
+        }
+    }
 }
 
 /// Press/pull on the sensor enclosure's lid top: joining the pulled face's prism imprints the
@@ -2061,8 +2421,8 @@ fn spherical_shell_cuts_and_joins_a_block_crossing_its_hollow() {
 
 /// #4434: a Join whose profile stands apart from the body still joins it, as a second piece of
 /// `Body1`, and says so; scripts read it from the reply as History shows it. A join that meets
-/// the body, one that closes a cavity (a void is not a piece) and a Combine of bodies chosen
-/// apart say nothing.
+/// the body or closes a cavity (a void is not a piece) says nothing. Combine of bodies
+/// chosen apart explicitly reports the disconnected result (#18974).
 #[test]
 fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
     let apart = "`Body1` is now in 2 separate pieces";
@@ -2112,12 +2472,29 @@ fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
     assert_eq!(s.model.state().body("Body1").map(|b| b.body.shell_count()), Some(2));
     assert!(lid["warning"].is_null(), "{lid}");
 
-    // Combine joins the bodies it is given, apart or not.
+    // Combine keeps the disconnected pieces in one body and reports them.
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "A"})).unwrap();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "center": [30, 0, 5], "operation": "new", "body_name": "B"})).unwrap();
     let combine = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
-    assert!(combine["warning"].is_null(), "{combine}");
+    assert!(combine["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{combine}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!((volume(&s, "A") - 2000.0).abs() < 1e-6);
+}
+
+#[test]
+fn combine_join_reports_disconnected_pieces_but_not_a_connected_union() {
+    for keep_tools in [false, true] {
+        for (x, disconnected) in [(5.0, false), (30.0, true)] {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"A"})).unwrap();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new","body_name":"B"})).unwrap();
+            let reply = s.execute("solid.combine", &json!({"target":"A","tools":["B"],"operation":"join","keep_tools":keep_tools})).unwrap();
+            assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), disconnected, "{reply}");
+            assert_eq!(s.model.state().bodies.len(), if keep_tools { 2 } else { 1 });
+            assert!((volume(&s, "A") - if disconnected { 2000.0 } else { 1500.0 }).abs() < 1e-6);
+        }
+    }
 }
 
 /// #12996: a circular pattern of an untargeted cut made in a component, run with another
@@ -2276,9 +2653,9 @@ fn cut_that_leaves_a_closed_cavity_says_so() {
 /// The join's boolean union used to be refused by solidcore's boolean check as "Bad Gap:
 /// Edge/Vertex gap across Edgeuse start larger than tol" (offset=7.7878382e-06,
 /// tolerance=7.5978919e-06). Every failing seed of the boolean fuzzer is a reproducible bug,
-/// fixed with a regression test that fails without the fix.
-/// Root cause not yet found — grows tolerances but gap may exceed platform-specific limits.
-#[ignore = "fails until the tolerance root cause for seed 73 is found (#10)"]
+/// fixed with a regression test that fails without the fix. Since the move to SMLib the fillet
+/// before the join failed at its corner (Vertex Computation Failure): the two rounds' rails
+/// cross twice on the back face and the solve took the far crossing (solidcore#3453, #24551).
 #[test]
 fn fuzz_seed_73_boolean_join_builds() {
     let s = replay(include_str!("../../../examples/regressions/fuzz_seed_73_boolean_join.json"));
@@ -3320,32 +3697,45 @@ fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_to
     }
 }
 
-/// `Some` when `child` exits within `limit`. The 20 ms sleep is only how a hang is noticed.
-fn wait_child_for(child: &mut std::process::Child, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return Some(status);
+/// Reads `pipe` to its end on its own thread, so a child that fills a pipe's buffer (about 64 KiB)
+/// is never left blocked on a write. Bytes that are not UTF-8 are replaced, not an error, and past
+/// [`OUTPUT_KEPT`] the middle is read and dropped, with a marker that counts it.
+fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut kept = HeadAndTail::default();
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 64 << 10];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                kept.push(&chunk[..n]);
+            }
         }
-        if start.elapsed() >= limit {
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+        kept.into_text()
+    })
 }
 
-/// Stdout and stderr, read only after the child has exited or been killed.
-fn child_pipes(child: &mut std::process::Child) -> (String, String) {
-    use std::io::Read;
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut stdout).unwrap();
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_string(&mut stderr).unwrap();
-    }
-    (stdout, stderr)
+/// The exit status of `child` (`None` if it did not exit within `limit` and was killed and reaped),
+/// with its stdout and stderr, both read while it runs. The 20 ms sleep is only how a hang is noticed.
+/// Only `child` is killed: a grandchild that inherited the pipes and keeps them open holds the
+/// reads, and so this call, up past `limit` until it exits.
+fn wait_child_output(child: &mut std::process::Child, limit: std::time::Duration) -> (Option<std::process::ExitStatus>, String, String) {
+    let stdout = drain_pipe(child.stdout.take());
+    let stderr = drain_pipe(child.stderr.take());
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    (status, stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default())
 }
 
 /// One `Vm*:` field of a `/proc` status file, in bytes.
@@ -3383,18 +3773,14 @@ fn own_process_leaked_env_does_not_hang_or_drop_isolation() {
     // Never written: the child branch blocks in `measuring`.
     let leaked = "1";
     let mut hung = spawn(leaked, std::process::Stdio::piped());
-    if wait_child_for(&mut hung, std::time::Duration::from_secs(45)).is_none() {
-        let _ = hung.kill();
-        let _ = hung.wait();
-        panic!("leaked SOLIDCRAFT_TEST_OWN_PROCESS={leaked:?} hung on an open stdin");
-    }
+    let (status, stdout, stderr) = wait_child_output(&mut hung, std::time::Duration::from_secs(45));
+    assert!(status.is_some(), "leaked SOLIDCRAFT_TEST_OWN_PROCESS={leaked:?} hung on an open stdin\nstdout:\n{stdout}\nstderr:\n{stderr}");
     for value in [leaked, "", probe, "zzzz"] {
         let mut child = spawn(value, std::process::Stdio::null());
-        let status = child.wait().unwrap();
-        let (stdout, stderr) = child_pipes(&mut child);
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(45));
         assert!(
-            status.success() && stdout.contains("probe-parent"),
-            "leaked SOLIDCRAFT_TEST_OWN_PROCESS={value:?} status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"),
+            "leaked SOLIDCRAFT_TEST_OWN_PROCESS={value:?} status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }
@@ -3422,17 +3808,11 @@ fn own_process_ignored_child_runs() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let status = match wait_child_for(&mut child, std::time::Duration::from_secs(90)) {
-            Some(status) => status,
-            None => {
-                let _ = child.kill();
-                let status = child.wait().unwrap();
-                let (stdout, stderr) = child_pipes(&mut child);
-                panic!("flag {flag} timed out, status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            }
-        };
-        let (stdout, stderr) = child_pipes(&mut child);
-        assert!(status.success() && stdout.contains("ignored-parent"), "flag {flag} status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(90));
+        assert!(
+            status.is_some_and(|s| s.success()) && stdout.contains("ignored-parent"),
+            "flag {flag} status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 }
 
@@ -3449,17 +3829,8 @@ fn own_process_neighbour_clears_a_high_water_gap() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let status = match wait_child_for(&mut child, std::time::Duration::from_secs(120)) {
-            Some(status) => status,
-            None => {
-                let _ = child.kill();
-                let status = child.wait().unwrap();
-                let (stdout, stderr) = child_pipes(&mut child);
-                panic!("high-water gap child timed out, status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            }
-        };
-        let (stdout, stderr) = child_pipes(&mut child);
-        assert!(status.success(), "high-water gap child status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(120));
+        assert!(status.is_some_and(|s| s.success()), "high-water gap child status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
         return;
     }
 
@@ -3502,6 +3873,70 @@ fn own_process_memory_bound_counts_resident_growth() {
 
 const PROBE: &str = "boolean_regression_tests::own_process_probe_is_isolated";
 
+/// The helper reads both pipes while the child runs: a child that writes far more than a pipe holds
+/// (64 KiB), bytes that are not UTF-8 included, to both of them, neither blocks nor loses output.
+/// Read only after the exit, as the helper once did, it waits on a full pipe until the limit
+/// kills it. The limit is only how a hang is noticed.
+#[test]
+fn own_process_helper_drains_large_and_non_utf8_output() {
+    let name = "boolean_regression_tests::own_process_helper_drains_large_and_non_utf8_output";
+    if std::env::var_os("SOLIDCRAFT_LARGE_PIPE_PROBE").is_some() {
+        use std::io::Write;
+        let payload = vec![b'a'; 256 * 1024];
+        let mut out = std::io::stdout().lock();
+        out.write_all(b"\xff\n").unwrap();
+        out.write_all(&payload).unwrap();
+        out.flush().unwrap();
+        let mut err = std::io::stderr().lock();
+        err.write_all(b"\xfe\n").unwrap();
+        err.write_all(&payload).unwrap();
+        err.flush().unwrap();
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", "--test-threads=1", "--", name])
+        .env("SOLIDCRAFT_LARGE_PIPE_PROBE", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(60));
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "status {status:?} (None: it blocked on a full pipe), stdout {} B, stderr {} B",
+        stdout.len(),
+        stderr.len()
+    );
+    assert!(stdout.len() >= 256 * 1024 && stdout.contains('\u{FFFD}'), "stdout is {} B", stdout.len());
+    assert!(stderr.len() >= 256 * 1024 && stderr.contains('\u{FFFD}'), "stderr is {} B", stderr.len());
+}
+
+/// A child that outlives its limit is killed and reaped, and what it wrote so far is returned.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_kills_and_reaps_a_child_past_its_limit() {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "echo started; exec sleep 1000"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (status, stdout, _) = wait_child_output(&mut child, std::time::Duration::ZERO);
+    assert!(status.is_none(), "{status:?}");
+    // Reaped: a second wait finds the status already taken, with no process left to signal.
+    assert!(child.try_wait().unwrap().is_some_and(|s| !s.success()));
+    assert!(stdout.is_empty() || stdout == "started\n", "{stdout:?}");
+}
+
+/// The `/proc` readings refuse a number that would overflow instead of wrapping to a small one.
+#[test]
+fn own_process_proc_readings_refuse_an_overflowing_number() {
+    assert_eq!(proc_status_bytes("VmHWM:\t18446744073709551615 kB\n", "VmHWM"), None);
+    assert_eq!(proc_status_bytes("VmHWM:\t64 kB\n", "VmHWM"), Some(65536));
+}
+
 /// A fresh temp dir for one own-process regression run.
 fn own_process_scratch(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("solidcraft-own-process-test-{label}-{}", std::process::id()));
@@ -3527,12 +3962,7 @@ fn own_process_stale_proof_with_a_leaked_nonce_is_not_a_child() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let status = wait_child_for(&mut child, std::time::Duration::from_secs(90));
-        if status.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let (stdout, stderr) = child_pipes(&mut child);
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(90));
         assert!(
             status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"),
             "stale proof {body:?}: status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -3551,12 +3981,7 @@ fn own_process_skip_value_ignored_is_not_the_flag() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let status = wait_child_for(&mut child, std::time::Duration::from_secs(90));
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let (stdout, stderr) = child_pipes(&mut child);
+    let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(90));
     assert!(status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"), "status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
 }
 
@@ -3583,6 +4008,7 @@ fn own_process_child_with_an_unreadable_proof_fails_and_does_not_respawn() {
         .spawn()
         .unwrap();
     let group = child.id();
+    let (out, err) = (drain_pipe(child.stdout.take()), drain_pipe(child.stderr.take()));
     let start = std::time::Instant::now();
     let (mut status, mut runaway) = (None, false);
     while status.is_none() {
@@ -3596,8 +4022,9 @@ fn own_process_child_with_an_unreadable_proof_fails_and_does_not_respawn() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let _ = child.wait();
     let proofs = std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
-    let (stdout, stderr) = child_pipes(&mut child);
+    let (stdout, stderr) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     let as_root = std::process::Command::new("id").arg("-u").output().is_ok_and(|out| out.stdout.starts_with(b"0"));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!runaway, "the own-process chain kept spawning (killed)\nstdout:\n{stdout}\nstderr:\n{stderr}");
@@ -3626,12 +4053,7 @@ fn own_process_second_neighbour_does_not_grow() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let status = wait_child_for(&mut child, std::time::Duration::from_secs(180));
-        if status.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let (stdout, stderr) = child_pipes(&mut child);
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(180));
         assert!(status.is_some_and(|s| s.success()), "status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
         return;
     }

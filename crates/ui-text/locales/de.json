@@ -1,4 +1,6 @@
 {
+  "policy.set_by_organization": "Von Ihrer Organisation festgelegt",
+  "prefs.accent_locked": "Dieses Design behält seine eigene Akzentfarbe",
   "prefs.anti_aliasing_amd_dx12": "Die Kantenglättung verwendet 1×, da der Starttest mit Multisampling keine Ausgabe erzeugt hat, während der Test mit 1× erfolgreich war. Sie können oben eine andere Einstellung wählen. Starten Sie SolidCraft neu, damit die Änderung übernommen wird, sofern der Test erfolgreich ist.",
   "prefs.appearance.colour_vision_help": "Ändert die bedeutungstragenden Farben: Skizzenzustände, Achsen, Biegungen, Analysen und Symbole.",
   "prefs.appearance.interface_scale": "Oberflächenskalierung",
@@ -220,5 +222,12 @@
   "prefs.windows_smooth_window_drag_help": "Während Sie das Fenster an der Titelleiste ziehen, zeichnet SolidCraft nichts, und das Fenster folgt dem Zeiger flüssig. Animationen und Fortschrittsanzeigen pausieren, bis Sie loslassen. Aus: SolidCraft zeichnet während des Ziehens weiter, und das Fenster kann sich ungleichmäßig bewegen.",
   "prefs.zoom_stop_at_model": "Zoom am Modell stoppen",
   "prefs.zoom_stop_at_model_tip": "3D-Maus und Geräte-App zoomen zur Oberfläche in der Ansichtsmitte; Zieh-Zoom hält den Punkt am Beginn des Ziehens fest. Aus: Zoom kann durch das Modell gehen. Mausrad und Pinch verwenden separat Zoom zum Mauszeiger",
-  "prefs.zoom_toward_cursor": "Zoomen zum Mauszeiger hin"
+  "prefs.zoom_toward_cursor": "Zoomen zum Mauszeiger hin",
+  "ui.colour_vision": "Farbsehen",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Modus",
+  "ui.colour_vision_off": "Aus",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Design"
 }

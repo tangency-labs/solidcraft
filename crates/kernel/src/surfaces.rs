@@ -1281,7 +1281,14 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
         let (body, same) = record_body(&c.brep)?;
         return Ok(record::attach(body, &counts, faces.filter(|_| same), &[]));
     }
-    let (body, h) = imp::stitched(&c.brep, c.brep.tolerance * 10.0)?;
+    let (body, sewn) = stitch_joined(&c.brep, faces)?;
+    Ok(record::attach(body, &counts, sewn, &[]))
+}
+
+/// The joined record `r` sewn where its faces share edges, each sewn face with the history of
+/// the face of `r` it was (from `faces`; `None` where that can't be told).
+fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option<Vec<FaceProv>>)> {
+    let (body, h) = imp::stitched(r, r.tolerance * 10.0)?;
     // A stitched face keeps the tag of the joined record's face it was.
     let sewn = h.zip(faces).and_then(|(h, faces)| {
         h.faces
@@ -1292,7 +1299,18 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
             })
             .collect::<Option<Vec<_>>>()
     });
-    Ok(record::attach(body, &counts, sewn, &[]))
+    Ok((body, sewn))
+}
+
+/// [`sheet_of`]'s sewn pieces as one piece again, to be joined with others unsewn.
+pub(crate) fn sewn(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<FaceProv>)> {
+    let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
+    let (parts, offsets) = Parts::joined(&records)?;
+    let c = parts.canonical()?;
+    let faces = c.faces.iter().map(|p| owner(&offsets, *p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned())).collect();
+    let (body, faces) = stitch_joined(&c.brep, faces)?;
+    let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
+    Ok((body.record().clone(), faces))
 }
 
 /// A surface extruded from chains of sketch segments on `plane`: each chain (open, or closed such
