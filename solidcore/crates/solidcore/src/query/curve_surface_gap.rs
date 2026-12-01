@@ -131,7 +131,9 @@ impl TrimBoundKey {
 }
 
 /// Not upstream (#22467): exact-input memo of [`bound_trim_pair`] outcomes, keyed by the exact
-/// content of the pair's data and bound parameters ([`TrimBoundKey`]). Each key is stored once
+/// content of the pair's data and bound parameters ([`TrimBoundKey`]), and by the content
+/// digests of a surface or curve that evaluates from more than that data (#22596,
+/// [`PairEvaluation`]). Each key is stored once
 /// behind an [`Arc`] and retained memory is bounded by both [`TRIM_MEMO_CAPACITY`] and
 /// [`TRIM_MEMO_MAX_BYTES`]. Clearing it changes no result, only speed.
 #[derive(Debug, Default)]
@@ -226,6 +228,37 @@ fn pure_nurbs_flags(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<u64>
     )
 }
 
+/// What decides how a [`bound_trim_pair`] call evaluates its surface, curve and trim, besides
+/// the [`TrimPair`] data its key holds bit for bit ([`trim_bound_key`]).
+#[derive(Clone, Copy)]
+enum PairEvaluation {
+    /// All three evaluate from the pair's own NURBS data, with these flags
+    /// ([`pure_nurbs_flags`], below `2^4`).
+    Nurbs(u64),
+    /// Not upstream (#22596): the content digests ([`crate::geom::content`]) of the surface,
+    /// the curve and the trim, for a pair whose surface or curves evaluate from more than
+    /// that data (a cone's or a cylinder's analytic definition): the bound evaluates them
+    /// when it fits its reparametrisation ([`reparametrisation`]), and two pairs with equal
+    /// data and equal digests evaluate alike bit for bit.
+    Content([crate::geom::content::ContentId; 3]),
+}
+
+impl PairEvaluation {
+    /// The pair's evaluation as [`trim_bound_key`] keys it: [`pure_nurbs_flags`] where they
+    /// apply, otherwise the three content digests, `None` where one has none (the bound is
+    /// then not kept).
+    fn of(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<Self> {
+        if let Some(flags) = pure_nurbs_flags(surface, curve, uv) {
+            return Some(Self::Nurbs(flags));
+        }
+        Some(Self::Content([
+            surface.content_id()?,
+            curve.content_id()?,
+            uv.content_id()?,
+        ]))
+    }
+}
+
 /// Exact content key of a [`bound_trim_pair`] call over `range` with net-to-surface residual
 /// `residual`; `None` for a pair past [`TRIM_MEMO_MAX_FLOATS`], a net carrying a cone apex, or
 /// a failed fallible reservation.
@@ -238,7 +271,7 @@ fn trim_bound_key(
     budget: Option<usize>,
     collapse_unproved: bool,
     any_within_enough: bool,
-    eval_flags: u64,
+    evaluation: PairEvaluation,
 ) -> Option<TrimBoundKey> {
     if pair.net.ends.apex.is_some() {
         return None;
@@ -257,7 +290,16 @@ fn trim_bound_key(
     if floats > TRIM_MEMO_MAX_FLOATS {
         return None;
     }
-    let header = if pair.net.offset.is_some() { 26 } else { 24 };
+    // (the digests' words, and a flag bit above the NURBS flags' four that tells the two kinds
+    // of key apart)
+    let (eval_flags, digests) = match evaluation {
+        PairEvaluation::Nurbs(flags) => (flags, None),
+        PairEvaluation::Content(ids) => (1 << 4, Some(ids)),
+    };
+    let mut header = if pair.net.offset.is_some() { 26 } else { 24 };
+    if digests.is_some() {
+        header += 6;
+    }
     let cap = floats.checked_add(header)?;
     let mut bits = Vec::new();
     bits.try_reserve_exact(cap).ok()?;
@@ -281,6 +323,12 @@ fn trim_bound_key(
     ]);
     if let Some(off) = pair.net.offset {
         bits.extend([off.lo.to_bits(), off.hi.to_bits()]);
+    }
+    if let Some(ids) = digests {
+        for id in ids {
+            // (a `u128` as its low and high words: the casts keep each half's bits)
+            bits.extend([id as u64, (id >> 64) as u64]);
+        }
     }
     let push_curve = |bits: &mut Vec<u64>, c: &NurbsCurve| -> Option<()> {
         bits.extend([
@@ -2204,15 +2252,14 @@ pub fn point_face_gap_bound(
     if !base.is_finite() {
         return Ok(None);
     }
-    let off = match surface.kind() {
-        crate::surface::surface::SurfaceKind::Cone(c) if net.offset.is_none() => {
-            let box_opt = Some([[uv.x, uv.x], [uv.y, uv.y]]);
-            let Some(o) = cone_residual::cone_net_residual_within(k, c, &net.net, box_opt)? else {
-                return Ok(None);
-            };
-            o
-        }
-        _ => 0.0,
+    let off = if net.offset.is_none() {
+        let box_opt = Some([[uv.x, uv.x], [uv.y, uv.y]]);
+        let Some(o) = net_to_surface_bound_within(k, &surface, &net.net, box_opt)? else {
+            return Ok(None);
+        };
+        o
+    } else {
+        0.0
     };
     Ok(plus_net_offset(base, off))
 }
@@ -6588,64 +6635,17 @@ fn bound_trim_pair(
     let Some(to_surface) = bisection_residual(k, surface, net, nurbs_uv_box(wn))? else {
         return Ok(TrimBoundOutcome::Unproved);
     };
-    if enough.is_finite() {
-        let meets = |bound: f64| bound <= enough && bound <= over;
-        let structured = structured_pair_bound(k, cn, c_slack, wn, net, range, !fitted, || {
-            Ok(Some(to_surface))
-        })?;
-        if let Some(bound) = structured {
-            if meets(bound) {
-                return Ok(TrimBoundOutcome::Proved(bound));
-            }
-        }
-        // (#22467: a same-parameter structured bound also bounds the Hausdorff distance and
-        // covers end rows/columns of higher-degree nets such as ball patches and spheres as
-        // well as sub-interval lines; only used when the caller treats all bounds <= `enough`
-        // identically so exact bound values for other callers stay bit-for-bit unchanged.)
-        if fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn)) {
-            if let Some(bound) =
-                structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
-                    Ok(Some(to_surface))
-                })?
-            {
-                if meets(bound) {
-                    return Ok(TrimBoundOutcome::Proved(bound));
-                }
-            }
-        }
-        // (#22273, #22820: where those cases give no bound or one above the cutoffs, a trim
-        // along a piece of a row is bounded on that piece ([`row_piece_pair_bound`], the same
-        // slack and residual added): a full row's check of a trim along a piece of it compares
-        // the piece's ends with the row's. The smaller of the two certified bounds (`structured`
-        // includes #23142's ruling bound) is the answer where it meets the cutoffs. The piece's
-        // bound is at equal parameters, and it is a certified bound on the gap as sets too:
-        // that gap is taken over the reparametrisations `ψ`, and the identity is one of them
-        // where the curve and the trim share `range`, as the piece's bound asks. So it is taken
-        // for a fitted trim as for one at equal parameters, whatever `any_within_enough`
-        // (#22820 took it for a fitted trim only where that is set, and the stitch cover does
-        // not set it, so it bisected every flank trim). For a fitted trim it can be tighter
-        // than the bound bisection stops at (`topology.brep_mirror` mat0019, mat0032 and
-        // mat0049's edge 42, through the mirror's move cover, which sets `any_within_enough`
-        // since #22820). A screw sweep's joined flank holds such a trim, along half a turn of
-        // its row, for each cylinder piece beside it, and each was bisected down to just under
-        // its tolerance without it: stress corpus S0252, a modelled M100x6 thread, 22 turns)
-        if let Some(piece) = row_piece_pair_bound(k, to_surface, cn, c_slack, wn, net, range)? {
-            let bound = structured.map_or(piece, |s| s.min(piece));
-            if meets(bound) {
-                return Ok(TrimBoundOutcome::Proved(bound));
-            }
-        }
-    }
-    if fitted {
-        k.work_counters.add_fitted_trim_bisection();
-    } else {
-        k.work_counters.add_same_parameter_bisection();
-    }
-    // (#22467: pure exact-input memoisation of `bound_trim_pair` for NURBS-evaluated move pairs.
-    // Every input that affects the outcome is encoded in `memo_key` bit for bit, so clearing
-    // `k.caches` or turning off `k.memoize_curve_caches` never changes any result.)
+    // (#22467: pure exact-input memoisation of `bound_trim_pair` for move pairs. Every input
+    // that affects the outcome is encoded in `memo_key`, the pair's data bit for bit and, for
+    // a surface or curve evaluated from more than that data, its content digest, so clearing
+    // `k.caches` or turning off `k.memoize_curve_caches` never changes any result. #22596:
+    // looked up before the structured bounds and keeping their answers too, since a boolean
+    // far from the origin moves the whole body there and back, and each move asked again for
+    // every trim of every earlier hole: a countersink's cone rims were bisected on both moves
+    // of each later boolean, and every other trim's structured bound was worked out again.
+    // A bound read back runs no bisection and counts none.)
     let memo_key = if k.memoize_curve_caches && fitted && count_move_pieces {
-        pure_nurbs_flags(surface, curve, uv).and_then(|eval_flags| {
+        PairEvaluation::of(surface, curve, uv).and_then(|evaluation| {
             trim_bound_key(
                 pair,
                 range,
@@ -6655,7 +6655,7 @@ fn bound_trim_pair(
                 budget,
                 collapse_unproved,
                 any_within_enough,
-                eval_flags,
+                evaluation,
             )
         })
     } else {
@@ -6683,6 +6683,59 @@ fn bound_trim_pair(
         }
         Ok(outcome)
     };
+    if enough.is_finite() {
+        let meets = |bound: f64| bound <= enough && bound <= over;
+        let structured = structured_pair_bound(k, cn, c_slack, wn, net, range, !fitted, || {
+            Ok(Some(to_surface))
+        })?;
+        if let Some(bound) = structured {
+            if meets(bound) {
+                return finish(memo_key, TrimBoundOutcome::Proved(bound));
+            }
+        }
+        // (#22467: a same-parameter structured bound also bounds the Hausdorff distance and
+        // covers end rows/columns of higher-degree nets such as ball patches and spheres as
+        // well as sub-interval lines; only used when the caller treats all bounds <= `enough`
+        // identically so exact bound values for other callers stay bit-for-bit unchanged.)
+        if fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn)) {
+            if let Some(bound) =
+                structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
+                    Ok(Some(to_surface))
+                })?
+            {
+                if meets(bound) {
+                    return finish(memo_key, TrimBoundOutcome::Proved(bound));
+                }
+            }
+        }
+        // (#22273, #22820: where those cases give no bound or one above the cutoffs, a trim
+        // along a piece of a row is bounded on that piece ([`row_piece_pair_bound`], the same
+        // slack and residual added): a full row's check of a trim along a piece of it compares
+        // the piece's ends with the row's. The smaller of the two certified bounds (`structured`
+        // includes #23142's ruling bound) is the answer where it meets the cutoffs. The piece's
+        // bound is at equal parameters, and it is a certified bound on the gap as sets too:
+        // that gap is taken over the reparametrisations `ψ`, and the identity is one of them
+        // where the curve and the trim share `range`, as the piece's bound asks. So it is taken
+        // for a fitted trim as for one at equal parameters, whatever `any_within_enough`
+        // (#22820 took it for a fitted trim only where that is set, and the stitch cover does
+        // not set it, so it bisected every flank trim). For a fitted trim it can be tighter
+        // than the bound bisection stops at (`topology.brep_mirror` mat0019, mat0032 and
+        // mat0049's edge 42, through the mirror's move cover, which sets `any_within_enough`
+        // since #22820). A screw sweep's joined flank holds such a trim, along half a turn of
+        // its row, for each cylinder piece beside it, and each was bisected down to just under
+        // its tolerance without it: stress corpus S0252, a modelled M100x6 thread, 22 turns)
+        if let Some(piece) = row_piece_pair_bound(k, to_surface, cn, c_slack, wn, net, range)? {
+            let bound = structured.map_or(piece, |s| s.min(piece));
+            if meets(bound) {
+                return finish(memo_key, TrimBoundOutcome::Proved(bound));
+            }
+        }
+    }
+    if fitted {
+        k.work_counters.add_fitted_trim_bisection();
+    } else {
+        k.work_counters.add_same_parameter_bisection();
+    }
     // (only a positive residual is added: an interval sum rounds outward, so adding `0`
     // would move the slack an ulp)
     let c_slack = if to_surface > 0.0 {
@@ -12142,6 +12195,45 @@ mod tests {
         assert!(
             b_bs >= lift && (b_bs - lift).abs() < 1e-9,
             "bspline {b_bs:e} vs {lift:e}"
+        );
+
+        // Plane face whose stored net is lifted 1e-8 along z (within the 20x20x10 corner probe,
+        // so the net is kept and the residual adds 1e-8)
+        let mut lifted_brep =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 20.0, 20.0, 10.0)
+                .unwrap();
+        let lifted_top = crate::query::api_queries::get_faces(&lifted_brep)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let rec = lifted_brep.face(f).unwrap();
+                let s = rec.surface.as_ref().unwrap();
+                let uv = mid(&rec.uv_domain);
+                (s.evaluate_point(&k, uv).unwrap().z - 10.0).abs() < 1e-9
+            })
+            .unwrap();
+        let dz = 1e-8;
+        let uv_lifted = mid(&lifted_brep.face(lifted_top).unwrap().uv_domain);
+        let orig_surf = lifted_brep
+            .face(lifted_top)
+            .unwrap()
+            .surface
+            .clone()
+            .unwrap();
+        let s_lifted = orig_surf.evaluate_point(&k, uv_lifted).unwrap();
+        lifted_brep.face_mut(lifted_top).unwrap().surface = Some(lifted_plane(&orig_surf, dz));
+        let b_lifted = point_face_gap_bound(
+            &k,
+            &lifted_brep,
+            lifted_top,
+            Point3::new(s_lifted.x, s_lifted.y, s_lifted.z + dz),
+            uv_lifted,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            b_lifted >= dz && b_lifted <= dz * 1.05,
+            "lifted plane {b_lifted:e} vs {dz:e}"
         );
     }
 }

@@ -330,7 +330,6 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         user_storage: false,
         folders: BTreeMap::new(),
         input_folders: BTreeMap::new(),
-        folder_bytes: 0,
         folder_files: BTreeSet::new(),
         staged: BTreeMap::new(),
         created_dirs: Vec::new(),

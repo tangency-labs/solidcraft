@@ -553,7 +553,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                         let transform = footprint_world(&footprint);
                         for stroke in &footprint.graphics {
                             if stroke.layer == "Edge.Cuts" {
-                                push_stroke_segments(stroke, &transform, &mut segments);
+                                push_stroke_segments(stroke, &transform, &mut segments)?;
                             }
                         }
                         board.footprints.push(footprint);
@@ -568,7 +568,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                     None => continue,
                 };
                 if layer == "Edge.Cuts" {
-                    push_stroke_segments(&stroke, &board_to_world(), &mut segments);
+                    push_stroke_segments(&stroke, &board_to_world(), &mut segments)?;
                 } else if is_silk(&layer) || is_copper_layer(&layer) {
                     if board.graphics.len() >= MAX_GRAPHICS {
                         board.warnings.push("additional board graphics were skipped".into());
@@ -1075,33 +1075,52 @@ fn copper_layer(name: &str) -> Option<CopperLayer> {
     }
 }
 
-/// Turn a stroke into line segments in its containing frame, applying `transform`.
-fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<Seg2>) {
+/// Check the aggregate outline segment budget before expanding each stroke.
+fn reserve_outline_segments(out: &mut Vec<Seg2>, count: usize) -> Result<()> {
+    if out.len().checked_add(count).is_none_or(|total| total > MAX_OUTLINE_SEGMENTS) {
+        return Err(IoError::Invalid(format!("KiCad board exceeds {MAX_OUTLINE_SEGMENTS} Edge.Cuts segments")));
+    }
+    out.try_reserve(count).map_err(|_| IoError::Invalid("KiCad outline segment allocation failed".into()))?;
+    Ok(())
+}
+
+/// Turn a stroke into segments in its containing frame, applying `transform`.
+fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<Seg2>) -> Result<()> {
     if let Some(circular) = &stroke.circular {
-        let points: Vec<_> = circular.iter().map(|p| apply2(transform, p[0], p[1])).collect();
-        match points.as_slice() {
+        match circular.as_slice() {
             [c, e] => {
-                out.extend(Loop2::circle(Vec2::new(c[0], c[1]), distance2(*c, *e)).segs);
-                return;
+                let c = apply2(transform, c[0], c[1]);
+                let e = apply2(transform, e[0], e[1]);
+                let segs = Loop2::circle(Vec2::new(c[0], c[1]), distance2(c, e)).segs;
+                reserve_outline_segments(out, segs.len())?;
+                out.extend(segs);
+                return Ok(());
             }
             [a, m, b] => {
-                out.push(arc_segment(*a, *m, *b));
-                return;
+                reserve_outline_segments(out, 1)?;
+                out.push(arc_segment(apply2(transform, a[0], a[1]), apply2(transform, m[0], m[1]), apply2(transform, b[0], b[1])));
+                return Ok(());
             }
             _ => {}
         }
     }
-    let points: Vec<_> = stroke.points.iter().map(|p| apply2(transform, p[0], p[1])).collect();
-    for pair in points.windows(2) {
-        if let [a, b] = pair {
-            out.push(Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) });
-        }
+    let len = stroke.points.len();
+    let count = len.saturating_sub(1) + usize::from(stroke.closed && len > 0);
+    reserve_outline_segments(out, count)?;
+    let mut points = stroke.points.iter().map(|p| {
+        let p = apply2(transform, p[0], p[1]);
+        Vec2::new(p[0], p[1])
+    });
+    let Some(first) = points.next() else { return Ok(()) };
+    let mut previous = first;
+    for point in points {
+        out.push(Seg2::Line { a: previous, b: point });
+        previous = point;
     }
-    if stroke.closed
-        && let (Some(a), Some(b)) = (points.last(), points.first())
-    {
-        out.push(Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) });
+    if stroke.closed {
+        out.push(Seg2::Line { a: previous, b: first });
     }
+    Ok(())
 }
 
 /// A graphical item as a stroke. Points are in the object's frame (no mapping applied).
@@ -2101,6 +2120,10 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// How many characters of a searched folder a warning shows: more than an ordinary path has, as
+/// every missing model has such a warning.
+const MAX_SHOWN_FOLDER: usize = 300;
+
 /// The warning for a model that could not be read. The loader's reason starts with the path it
 /// tried (`<path>: no such file or directory (os error 2)`): a missing file says which folder was
 /// searched, in words rather than the operating system's, so the reader knows where to look.
@@ -2126,6 +2149,11 @@ fn load_failure(reference: &str, reason: &str, board_folder: Option<&Path>) -> S
             (None, _) => String::new(),
         };
         if !folder.is_empty() {
+            // A very long folder is told by its end, which tells folders apart.
+            let folder = match folder.char_indices().rev().nth(MAX_SHOWN_FOLDER - 1) {
+                Some((start, _)) if start > 0 => format!("…{}", &folder[start..]),
+                _ => folder,
+            };
             return format!("{label}: not found in {folder}");
         }
     }

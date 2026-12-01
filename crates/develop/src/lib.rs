@@ -70,6 +70,7 @@ pub use solidcraft_kernel::develop::bead_flank_angle;
 pub use solidcraft_kernel::develop::bead_footprint;
 pub use solidcraft_kernel::develop::crossings;
 pub use solidcraft_kernel::develop::curve_through;
+pub use solidcraft_kernel::develop::cut_holes;
 pub use solidcraft_kernel::develop::flat_hole_masses;
 pub use solidcraft_kernel::develop::hermite;
 pub use solidcraft_kernel::develop::hole_masses;
