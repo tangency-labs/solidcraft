@@ -1346,8 +1346,11 @@ Declare required `host@0.1` when importing this interface. Its read-only `get()`
 `execution-limits`: `fuel` (total allowed fuel), `memory-bytes` (allowed linear memory),
 `fuel-left` (remaining fuel), and `deadline-ms` (remaining guest execution time in milliseconds).
 The values reflect the effective manifest budgets after host ceilings and installation approval,
-including smaller hook budgets and the fixed deadline for long jobs. Host calls do not consume
-guest execution time. The query uses one host call and does not raise any limit.
+including smaller hook budgets and the fixed deadline for long jobs. An import the user started
+has no fuel or time limit, so it reads `fuel` and `deadline-ms` as the largest `u64` (and
+`fuel-left` as nearly that) and `memory-bytes` as 4 GiB: an importer that checks a file's size against its budget
+should read it here rather than assume its manifest's. Host calls do not consume guest execution
+time. The query uses one host call and does not raise any limit.
 
 This interface is linked alongside both plugin WIT versions; existing imports and worlds stay
 unchanged. Older guests need no rebuild. A guest importing limits requires a host release that
