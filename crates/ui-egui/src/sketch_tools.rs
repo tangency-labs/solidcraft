@@ -1246,6 +1246,17 @@ pub fn refine_snap(
         return finish(state, lined, None);
     }
 
+    // 3. A single horizontal or vertical guide that shows takes the cursor onto it (#25163); the
+    // free coordinate follows the grid as above. Shift and Snap off leave the cursor where it is.
+    if !mid_only
+        && !sk.view.no_snap
+        && app.viewport.tracking.meeting(sk, plane, proj, a).is_none()
+        && let Some((from, horizontal)) = app.viewport.tracking.single_guide(sk, proj, lp, a, &|p: Vec2| proj.to_screen(plane.to_world(p)))
+    {
+        let at = if horizontal { Vec2::new(g(lp.x, from.y), from.y) } else { Vec2::new(from.x, g(lp.y, from.x)) };
+        return finish(SnapState::new(at), lined, None);
+    }
+
     SNAP.with(|s| *s.borrow_mut() = None);
     None
 }

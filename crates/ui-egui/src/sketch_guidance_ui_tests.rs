@@ -422,6 +422,43 @@ fn two_recent_midpoints_snap_where_their_guides_meet() {
 }
 
 #[test]
+fn a_single_guide_pulls_the_cursor_onto_its_axis_25163() {
+    let mut h = tracking_fixture();
+    // An end off the grid, so only the guide can place a point exactly in line with it.
+    let end = Vec2::new(6.52, -5.37);
+    h.app.run("sketch.line", json!({"points":[[6.52,-5.37],[14,-5.37]]})).unwrap();
+    h.app.start("sketch.line");
+    let point_held = |h: &mut Harness, at: [f64; 2], shift: bool| {
+        let [x, y] = h.at(&json!({ "sketch": at })).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("viewport"));
+        crate::tool_modifiers::set_target_midpoint(shift);
+        let point = crate::viewport::sketch_point_at(&h.app, &proj, egui::pos2(x as f32, y as f32));
+        crate::tool_modifiers::set_target_midpoint(false);
+        point.unwrap().0
+    };
+    let point_at = |h: &mut Harness, at: [f64; 2]| point_held(h, at, false);
+    step(&mut h, json!({"move":{"sketch":[6.52,-5.37]}}));
+    step(&mut h, json!({"move":{"sketch":[6.6,10]}}));
+    let (from, _) = h.app.viewport.tracking.guide.expect("the vertical guide shows");
+    assert!(from.dist(end) < 1e-12);
+    assert_eq!(point_at(&mut h, [6.6, 10.0]).x, end.x, "on the vertical guide");
+    step(&mut h, json!({"move":{"sketch":[-2,-5.3]}}));
+    assert_eq!(point_at(&mut h, [-2.0, -5.3]).y, end.y, "on the horizontal guide");
+    step(&mut h, json!({"move":{"sketch":[6.6,10]}}));
+    assert_ne!(point_held(&mut h, [6.6, 10.0], true).x, end.x, "Shift midpoint mode skips the guide");
+    h.app.run("sketch.options", json!({"snap": false})).unwrap();
+    assert_ne!(point_at(&mut h, [6.6, 10.0]).x, end.x, "Snap off leaves the cursor where it is");
+    h.app.run("sketch.options", json!({"snap": true})).unwrap();
+    // A changed document lets the references go: the end is hovered again.
+    step(&mut h, json!({"move":{"sketch":[6.52,-5.37]}}));
+    step(&mut h, json!({"move":{"sketch":[20,20]}}));
+    assert_ne!(point_at(&mut h, [20.0, 20.0]).x, end.x, "no guide, no pull");
+    step(&mut h, json!({"move":{"sketch":[6.6,10]}}));
+    step(&mut h, json!({"click":{"sketch":[6.6,10]}}));
+    assert_eq!(h.app.tool.as_ref().unwrap().pts[0].0.x, end.x, "the click lands on the guide");
+}
+
+#[test]
 fn tracking_clears_on_escape_sketch_exit_and_preference_and_respects_suppression() {
     let mut h = tracking_fixture();
     for action in ["suppression", "preference", "escape", "exit"] {
