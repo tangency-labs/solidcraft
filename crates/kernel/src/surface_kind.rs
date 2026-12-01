@@ -102,8 +102,10 @@ pub enum FaceSurfaceKind {
     /// A plane, cylinder, cone, sphere or torus ([`face_surface`]).
     Analytic(FaceSurface),
     /// A B-spline or NURBS surface in which [`face_surface`] finds no analytic surface. A flat or
-    /// round face held as one is [`FaceSurfaceKind::Analytic`] where its whole net is proved to
-    /// lie on a plane, cylinder, cone, sphere or torus.
+    /// round face the record holds as one is [`FaceSurfaceKind::Analytic`] where its whole net is
+    /// proved to lie on a plane, cylinder, cone, sphere or torus, or where samples of it fit a
+    /// torus. On a body another kernel holds, the kind is the one that kernel gives; the net is
+    /// not read.
     Spline,
     /// Any other face: a blend or sweep held by its definition that is not a torus, a profile
     /// revolved and placed (even one whose profile is a line or an arc: such a face is not read
