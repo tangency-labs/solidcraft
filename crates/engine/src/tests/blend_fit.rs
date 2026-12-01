@@ -610,3 +610,96 @@ fn keep_edge_without_the_chain_rounds_the_picked_edge_of_a_split_circle() {
         assert!((got - want).abs() < 1e-6, "pick {pick:?}: {got} vs {want}");
     }
 }
+
+// ---- chamfer of a rim cut by a torus groove ----
+
+/// A cylinder of radius 10 and height 8 on the XY plane, axis Z.
+fn rim_cylinder(s: &mut Session) {
+    run(s, "solid.cylinder", json!({"radius": 10, "height": 8, "base": [0, 0, 0], "axis": "Z", "body_name": "B"}));
+}
+
+fn step(s: &mut Session, id: &str, p: serde_json::Value) -> Result<(), String> {
+    s.execute(id, &p).map(|_| ()).map_err(|e| format!("{id}: {e}"))
+}
+
+fn no_feature_error(s: &Session) -> Result<(), String> {
+    let err = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect::<Vec<_>>().join("; ");
+    if err.is_empty() { Ok(()) } else { Err(err) }
+}
+
+/// A torus groove: a circle of radius `tube` at `center` on the YZ plane, revolved a full turn
+/// about the line through `[0, 0, axis_z]` along Y.
+fn cut_torus_groove(s: &mut Session, tube: f64, center: [f64; 2], axis_z: f64) -> Result<(), String> {
+    step(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}))?;
+    step(s, "sketch.circle.center", json!({"center": center, "radius": tube}))?;
+    step(s, "sketch.finish", json!({}))?;
+    step(s, "solid.revolve", json!({"axis": {"origin": [0, 0, axis_z], "dir": [0, 1, 0]}, "angle": "360 deg", "operation": "cut"}))?;
+    no_feature_error(s)
+}
+
+/// The cylinder of `rim_cylinder` with a torus groove (tube radius 2.5, centre circle of radius
+/// 14 about the line x = 0, z = 18 along Y) cut through its top, then the two pieces of top rim
+/// on either side of the groove chamfered by `distance` (picks at y = +10 and y = -10).
+///
+/// The expected volumes below are derived, not read from the kernel or from chamfering the rim
+/// first. A chamfer is the cut that takes equal distances along the two faces at the edge, at
+/// 45 degrees: with r the distance from the cylinder's axis, it removes the points of the
+/// cylinder where r + z > 18 - distance (the cone through (r, z) = (10 - distance, 8) and
+/// (10, 8 - distance)). The groove has already removed its own material, and the chamfer
+/// removes exactly the cone region that is still there, so the solid is the cylinder less the
+/// union of the groove's torus and that cone region.
+///
+/// Take the vertical line through (x, y). The solid on it is the interval 0 <= z <= zt, with
+/// zt = min(8, 18 - distance - r), r = sqrt(x^2 + y^2), less the torus. The torus is the set
+/// where (sqrt(x^2 + (18 - z)^2) - 14)^2 + y^2 <= 2.5^2; for |y| < 2.5 put w = sqrt(2.5^2 - y^2)
+/// and u = 18 - z, and it is u1 <= u <= u2 with u1 = sqrt((14 - w)^2 - x^2) and
+/// u2 = sqrt((14 + w)^2 - x^2) (real over the whole cylinder, |x| <= 10). In u the solid is
+/// 18 - zt <= u <= 18, so the length of the line inside the solid is
+/// zt - max(0, min(18, u2) - max(18 - zt, u1)), and for |y| >= 2.5 it is zt. The volume is the
+/// integral of that length over the disc x^2 + y^2 <= 100, the sum of the slice areas at
+/// constant y: each slice is the rectangle |x| <= sqrt(100 - y^2), 0 <= z <= 8 with its top
+/// corners cut by the chamfer cone and the band 14 - w <= sqrt(x^2 + (18 - z)^2) <= 14 + w taken
+/// out. The band overlaps the chamfer corner near the rim, where the groove leaves it, and
+/// that overlap is bounded by a conic and a circle, so the slice area has no elementary closed
+/// form and there is one integral that is evaluated numerically, not a formula.
+///
+/// The integral was evaluated before the kernel was run on this shape, by an adaptive 15-point
+/// Gauss-Kronrod rule in each variable, with the places where the line's structure changes
+/// (the kinks of the integrand) found by scanning and bisection and used as panel ends, and
+/// substitutions (y = 2.5 sin, y = 10 sin) that remove the square-root ends. Done twice, in
+/// the two orders (y outside and x inside, then x outside and y inside), the two results
+/// agree to 3e-9 mm^3 at every distance; the values are given to 1e-7. Without any chamfer the
+/// same integral gives 2126.5202469 (800 pi less the groove, 386.7538760 mm^3), and the
+/// chamfer removes from that: the whole corner ring is pi d^2 (10 - d/3) (0.3: 2.79916,
+/// 0.6: 11.08354, 1: 30.36873, 2: 117.28613 mm^3), less the part of it the groove had already
+/// taken (0.3: 0.45441, 0.6: 1.81469, 1: 5.02007, 2: 19.66133 mm^3), giving the values below.
+#[test]
+fn groove_then_chamfer_tube_2_5_has_the_derived_volume() {
+    // (distance, volume of the grooved cylinder after the rim chamfer)
+    let rows = [(0.3, 2_124.175_494_4), (0.6, 2_117.251_394_5), (1.0, 2_101.171_591_2), (2.0, 2_028.895_447_4)];
+    let mut lines = Vec::new();
+    for (distance, want) in rows {
+        let mut s = Session::default();
+        rim_cylinder(&mut s);
+        let built = cut_torus_groove(&mut s, 2.5, [0.0, 4.0], 18.0).and_then(|()| {
+            step(&mut s, "solid.chamfer", json!({"edges": [[0, 10, 8], [0, -10, 8]], "distance": distance}))?;
+            no_feature_error(&s)
+        });
+        match built {
+            Err(e) => lines.push(format!("distance {distance}: FAIL {e}")),
+            Ok(()) => {
+                let got = volume(&mut s);
+                // `want` is the integral in the doc comment, known to 1e-7 (its two orders agree to
+                // 3e-9). 1e-2 mm^3 is far above that and above rounding in the kernel's own volume,
+                // and far below what it must catch: the smallest chamfer, 0.3, removes 2.34475 mm^3
+                // in two equal pieces, so a missing piece is off by 1.17.
+                if (got - want).abs() < 1e-2 {
+                    lines.push(format!("distance {distance}: passed"));
+                } else {
+                    lines.push(format!("distance {distance}: FAIL volume {got}, derived {want} (difference {})", got - want));
+                }
+            }
+        }
+    }
+    assert!(!lines.iter().any(|l| l.contains("FAIL")), "{}", lines.join("\n"));
+}
