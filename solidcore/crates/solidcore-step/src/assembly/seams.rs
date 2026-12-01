@@ -996,7 +996,8 @@ impl Assembly<'_> {
     /// rest so: read as the patch turned over, the solid came in with both faces on the patch
     /// and no volume. Turning such a face over is still right where the file has its loop the
     /// wrong way round, so a face is completed only where a face it shares an edge with lies on
-    /// a torus facing the same way: then the patch is that face's, and this one is the rest. That
+    /// a torus facing the same way, or on a plane that settles the loop's way round
+    /// ([`Self::patch_beside`]): then the patch is that face's, and this one is the rest. That
     /// torus may be another: two rings joined into one body are each the torus less the disc of
     /// it inside the other (#20550). The face gets the torus's two seams (a circle round the axis and one round the
     /// tube, through a new vertex, in the middle of the widest stretches of longitude and tube
@@ -1218,15 +1219,67 @@ impl Assembly<'_> {
     }
 
     /// A face sharing an edge with one of `loops` (of face `fi`; `users` the faces each edge
-    /// bounds) lies on a surface `same` takes for face `fi`'s, and faces the same way as face `fi`.
+    /// bounds) lies on a surface `same` takes for face `fi`'s, and faces the same way as face `fi`;
+    /// or it lies on a plane that settles the loops' way round (#25090): a ring cut flat is the
+    /// flat and the rest of the torus round it. A plane face's outer loop can only run
+    /// counter-clockwise about its normal round the region it bounds, so one whose largest loop
+    /// does so has its loops the right way round, and where it runs the shared edge against face
+    /// `fi` (as the faces of a closed shell run each edge they share), face `fi`'s loops are the
+    /// right way round too.
     fn patch_beside(&self, fi: usize, loops: &[Vec<(u32, bool)>], users: &HashMap<u32, Vec<usize>>, same: impl Fn(&BSurface) -> bool) -> bool {
         let Some(forward) = self.faces.get(fi).map(|f| f.forward) else { return false };
-        loops
-            .iter()
-            .flatten()
-            .filter_map(|u| users.get(&u.0))
-            .flatten()
-            .any(|&gi| gi != fi && self.faces.get(gi).is_some_and(|g| g.forward == forward && same(&g.surface)))
+        loops.iter().flatten().any(|&(e, way)| {
+            users.get(&e).into_iter().flatten().any(|&gi| {
+                gi != fi
+                    && self.faces.get(gi).is_some_and(|g| {
+                        (g.forward == forward && same(&g.surface)) || self.plane_runs_against(g, e, way == forward).unwrap_or(false)
+                    })
+            })
+        })
+    }
+
+    /// Face `g` lies on a plane, its largest loop (by the area it encloses, sampled along its
+    /// edges) runs counter-clockwise about the plane's natural normal, and it runs edge `e` in
+    /// the file the other way from `against` (a use's way in the file is its way about the
+    /// natural normal, turned where the face is not `forward`: `way == forward`).
+    fn plane_runs_against(&self, g: &super::FaceB, e: u32, against: bool) -> R<bool> {
+        let (o, u, v) = match &g.surface {
+            BSurface::Plane { origin, u_axis, v_axis } => (Vec3::from(*origin), Vec3::from(*u_axis), Vec3::from(*v_axis)),
+            BSurface::PlaneThrough { origin, u_point, v_point } => {
+                let o = Vec3::from(*origin);
+                (o, Vec3::from(*u_point) - o, Vec3::from(*v_point) - o)
+            }
+            _ => return Ok(false),
+        };
+        let mut runs = None;
+        let mut largest = 0.0_f64;
+        let mut ccw = false;
+        for l in &g.loops {
+            let Bound::Edges(es) = l else { continue };
+            // Twice the signed area in (p·u, p·v): a map that keeps the plane's way round, as
+            // its Gram determinant is positive.
+            let mut path: Vec<[f64; 2]> = Vec::new();
+            for &(ge, way) in es {
+                if ge == e {
+                    runs = Some(way == g.forward);
+                }
+                let edge = self.edges.get(ge as usize).ok_or("edge reference")?;
+                let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+                let [lo, hi] = edge.interval;
+                for k in 0..SAMPLES {
+                    let s = k as f64 / SAMPLES as f64;
+                    let t = if way { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
+                    let d = c.point(t).ok_or("edge point")? - o;
+                    path.push([d.dot(u), d.dot(v)]);
+                }
+            }
+            let twice: f64 = path.iter().zip(path.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+            if twice.abs() > largest {
+                largest = twice.abs();
+                ccw = twice > 0.0;
+            }
+        }
+        Ok(ccw && runs.is_some_and(|r| r != against))
     }
 
     /// Complete face `fi`, on the sphere about `frame` of `radius`, when it is the outside of its
@@ -1236,7 +1289,8 @@ impl Assembly<'_> {
     /// A ball written as two faces sharing one loop, a cap and the rest round it, has the rest
     /// so, and read as the cap turned over it came in with both faces on the cap and no mass.
     /// As on a torus, the face is completed only where a face it shares an edge with lies on the
-    /// same sphere facing the same way. Its sphere is turned (any frame about its centre is the
+    /// same sphere facing the same way, or on a plane that settles the loop's way round (a ball
+    /// cut flat). Its sphere is turned (any frame about its centre is the
     /// same surface) to put the upper pole inside the patch, towards the loop's mean point, and
     /// its x axis through the loop's first vertex: the loop then runs once round the axis the
     /// way u falls, so the face covers the lower pole, and gets its seam to it as a cap bounded
