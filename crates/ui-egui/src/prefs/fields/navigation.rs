@@ -104,6 +104,8 @@ macro_rules! navigation_preferences {
             selection_breadcrumbs: bool = true, PAGE_NAVIGATION => check_tr("prefs.selection_breadcrumbs");
             /// Show the breadcrumb trail beside the pointer instead of in the viewport corner.
             selection_breadcrumbs_at_pointer: bool = true, PAGE_NAVIGATION => check_tr("prefs.selection_breadcrumbs_at_pointer");
+            /// Optional actions shown on the compact selection toolbar.
+            selection_toolbar_extra: Vec<String> = Vec::new(), PAGE_NAVIGATION;
             /// Show the radial ring and enable hold/flick gestures for viewport context menus.
             radial_context_menu: bool = false, PAGE_NAVIGATION => check("Radial context menu");
             /// Off: a right drag that the mouse mapping would orbit leaves the camera alone (#6492).
