@@ -6516,6 +6516,7 @@ dependencies = [
 name = "solidcraft-kernel-api"
 version = "0.53.0"
 dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "solidcore-record",
