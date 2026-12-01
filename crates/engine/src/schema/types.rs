@@ -1362,7 +1362,7 @@ impl JsonSchema for ProfilesParam {
                                 "loops": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
                                     "type": "array", "minItems": 1, "maxItems": 512, "items": {
                                         "type": "object",
-                                        "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right"]}},
+                                        "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right", "both"]}},
                                         "required": ["curve", "side"], "additionalProperties": false
                                     }
                                 }}

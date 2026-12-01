@@ -510,7 +510,7 @@ struct KnownSolid {
 /// requires and SolidCraft's export does not yet write: its status a definition (use flag 02),
 /// and its empty name left out rather than written as a zero-length Hollerith string (`0H`).
 fn known_solids_iges() -> (String, [KnownSolid; 3]) {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     use std::f64::consts::PI;
     let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let pin = solidcraft_kernel::cylinder(Vec3::new(30.0, 0.0, 0.0), Vec3::Z, 5.0, 12.0).unwrap();
@@ -665,7 +665,8 @@ fn the_cadmpeg_iges_reader_refuses_what_is_not_iges() {
 /// `description` (FILE_DESCRIPTION), `preprocessor` and `system` (FILE_NAME's preprocessor version
 /// and originating system), each written as it stands between the quotes.
 fn box_step(description: &str, preprocessor: &str, system: &str) -> String {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
+        .unwrap();
     let text = solidcraft_kernel::step_export(&[&block], "").unwrap();
     let (described, named) = ("FILE_DESCRIPTION(('SolidCraft model')", "'SolidCraft','SolidCraft'");
     assert!(text.contains(described) && text.contains(named), "{text}");
@@ -673,7 +674,8 @@ fn box_step(description: &str, preprocessor: &str, system: &str) -> String {
 }
 
 fn named_box_iges(name: &str) -> String {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
+        .unwrap();
     let body = solidcraft_kernel::ExportBody { name: name.into(), body: &block, color: None };
     let header = solidcraft_kernel::StepHeader { file_name: "box.igs".into(), ..Default::default() };
     solidcraft_kernel::iges_export_bodies(&[body], &header).unwrap()
@@ -776,7 +778,7 @@ fn a_step_header_read_alone_is_the_whole_files() {
     assert!(files.len() > 30, "{} files", files.len());
     for p in files {
         let bytes = std::fs::read(&p).unwrap();
-        let Ok(ex) = solidcore_record::step::p21::parse(&crate::step_text(&bytes)) else { continue };
+        let Ok(ex) = solidcraft_kernel::api::record::step::p21::parse(&crate::step_text(&bytes)) else { continue };
         let got = super::step_producer(&bytes);
         assert_eq!((got.system, got.preprocessor, got.description), (ex.originating_system, ex.preprocessor, ex.description), "{}", p.display());
     }
@@ -975,7 +977,7 @@ fn a_placed_parts_centre_is_checked_in_its_own_coordinates() {
 // own dimensions and looks; nothing is taken from SolidCraft's output.
 
 /// A box `size` with its corner at `at`, as a new body in component `component`.
-fn add_box(doc: &mut solidcraft_doc::Document, at: solidcore_record::Vec3, size: [f64; 3], component: u64) {
+fn add_box(doc: &mut solidcraft_doc::Document, at: solidcraft_kernel::api::record::Vec3, size: [f64; 3], component: u64) {
     let id = doc
         .add_feature(
             solidcraft_doc::FeatureKind::Box {
@@ -997,8 +999,8 @@ fn add_box(doc: &mut solidcraft_doc::Document, at: solidcore_record::Vec3, size:
 fn add_cylinder(doc: &mut solidcraft_doc::Document) {
     doc.add_feature(
         solidcraft_doc::FeatureKind::Cylinder {
-            base: solidcraft_doc::point_expr(solidcore_record::Vec3::new(80.0, 0.0, 0.0)),
-            axis: solidcraft_doc::dir_expr(solidcore_record::Vec3::Z),
+            base: solidcraft_doc::point_expr(solidcraft_kernel::api::record::Vec3::new(80.0, 0.0, 0.0)),
+            axis: solidcraft_doc::dir_expr(solidcraft_kernel::api::record::Vec3::Z),
             radius: "6".into(),
             height: "15".into(),
             operation: solidcraft_doc::Operation::NewBody,
@@ -1059,7 +1061,7 @@ fn rhino_model(bytes: &[u8]) -> cadmpeg_ir::document::CadIr {
 /// 100 mm along X, the second moved 50 mm along Y. Each box is 10 × 20 × 30 mm; the needle's
 /// corner is at x = 5 mm in its component.
 fn galvanometer() -> solidcraft_doc::Document {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut doc = solidcraft_doc::Document::new("Galvanometer");
     let frame = doc.add_component(Some("Frame"), 0).unwrap();
     let needle = doc.add_component(Some("Needle"), frame).unwrap();
@@ -1088,7 +1090,7 @@ fn galvanometer_solids() -> Vec<(i64, [i64; 6])> {
 #[test]
 fn a_box_exports_to_rhino_and_reads_back() {
     let mut doc = solidcraft_doc::Document::new("Block");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     let (bytes, warnings) = exported(&doc, "block.3dm", crate::Format::Rhino).unwrap();
     assert!(bytes.starts_with(b"3D Geometry File Format "), "{:?}", bytes.get(..32));
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -1116,7 +1118,7 @@ fn a_box_exports_to_rhino_and_reads_back() {
 #[test]
 fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
     let mut doc = solidcraft_doc::Document::new("Parts");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     add_cylinder(&mut doc);
     let names: Vec<String> = evaluated(&doc).state().bodies.iter().map(|b| b.name.clone()).collect();
     doc.appearances.bodies.insert(names[0].clone(), solidcraft_doc::appearance::Look::custom([255, 128, 0], 1.0));
@@ -1166,7 +1168,7 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
 #[test]
 fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let mut doc = solidcraft_doc::Document::new("Parts");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     add_cylinder(&mut doc);
     let model = evaluated(&doc);
     let names: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
@@ -1201,7 +1203,7 @@ fn an_assembly_exports_to_rhino_where_the_design_shows_it() {
 #[test]
 fn cadmpeg_export_refuses_what_it_cannot_write() {
     let mut doc = solidcraft_doc::Document::new("Block");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     let e = exported(&doc, "block.FCStd", crate::Format::FreeCad).unwrap_err();
     assert!(e.contains("FreeCAD files cannot be exported yet"), "{e}");
     let e = exported(&doc, "block.obj", crate::Format::Obj).unwrap_err();
@@ -1230,7 +1232,7 @@ fn cadmpeg_export_refuses_what_it_cannot_write() {
         .is_err()
     );
     let mut odd = solidcraft_doc::Document::new("\0\u{7}  ");
-    add_box(&mut odd, solidcore_record::Vec3::new(1e9, -1e9, 0.0), [1e-3, 1e6, 1.0], 0);
+    add_box(&mut odd, solidcraft_kernel::api::record::Vec3::new(1e9, -1e9, 0.0), [1e-3, 1e6, 1.0], 0);
     let r = std::panic::catch_unwind(|| exported(&odd, "\0.3dm", crate::Format::Rhino));
     assert!(r.is_ok(), "an odd design panicked");
 }
@@ -1255,7 +1257,7 @@ fn colour_of(b: &solidcraft_kernel::ImportedBody) -> Option<[f32; 3]> {
 /// π·36·15), coloured #0040FF.
 fn box_and_cylinder() -> (solidcraft_doc::Document, Vec<(i64, [i64; 6])>) {
     let mut doc = solidcraft_doc::Document::new("Parts");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     add_cylinder(&mut doc);
     let names: Vec<String> = evaluated(&doc).state().bodies.iter().map(|b| b.name.clone()).collect();
     doc.appearances.bodies.insert(names[1].clone(), solidcraft_doc::appearance::Look::custom([0, 64, 255], 1.0));
@@ -1330,12 +1332,12 @@ fn cadmpeg_writes_step_and_iges_that_both_readers_read_back() {
 #[test]
 fn cadmpeg_step_keeps_a_faces_own_colour() {
     let mut doc = solidcraft_doc::Document::new("Block");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     let body = evaluated(&doc).state().bodies[0].name.clone();
     doc.appearances.bodies.insert(body.clone(), solidcraft_doc::appearance::Look::custom([128, 128, 128], 1.0));
     doc.appearances.faces.push(solidcraft_doc::appearance::FaceLook {
         body,
-        point: solidcore_record::Vec3::new(5.0, 10.0, 30.0),
+        point: solidcraft_kernel::api::record::Vec3::new(5.0, 10.0, 30.0),
         look: solidcraft_doc::appearance::Look::custom([255, 0, 0], 1.0),
         name: None,
         strict_name: false,

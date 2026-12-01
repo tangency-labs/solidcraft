@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::fonts::find_family_in;
 use crate::tests::v;

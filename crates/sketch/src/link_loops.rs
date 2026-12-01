@@ -2,9 +2,9 @@
 //! Endpoint walks exclude support centres. Crossings/touches refuse before nesting.
 use super::{LCurve, curve_points};
 use crate::{Shape, intersections};
-use solidcore_record::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 use std::f64::consts::TAU;
 
 struct Boundary {

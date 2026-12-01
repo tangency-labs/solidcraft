@@ -89,7 +89,7 @@ fn step_producer(bytes: &[u8]) -> Producer {
     for _ in 0..STEP_HEADER_ENDS {
         let Some(end) = next_end_section(&text, from) else { break };
         let header = format!("{};\nEND-ISO-10303-21;\n", text.get(..end).unwrap_or_default());
-        if let Ok(ex) = solidcore_record::step::p21::parse(&header) {
+        if let Ok(ex) = solidcraft_kernel::api::record::step::p21::parse(&header) {
             return Producer { system: ex.originating_system, preprocessor: ex.preprocessor, description: ex.description };
         }
         from = end;
@@ -818,8 +818,8 @@ mod convert {
             let whole = link.get("subelements").and_then(|s| s.as_array()).is_none_or(|s| s.iter().all(|e| e.as_str().is_none_or(str::is_empty)));
             let Some(line) = link.get("object").and_then(object_name).filter(|l| whole && lines.contains(l)) else { continue };
             if let Some(m) = arenas.placements.get(&line) {
-                let at = solidcore_record::Vec3::new(m[0][3], m[1][3], m[2][3]);
-                let along = solidcore_record::Vec3::new(m[0][0], m[1][0], m[2][0]);
+                let at = solidcraft_kernel::api::record::Vec3::new(m[0][3], m[1][3], m[2][3]);
+                let along = solidcraft_kernel::api::record::Vec3::new(m[0][0], m[1][0], m[2][0]);
                 arenas.pattern_axes.insert(owner, (at, along));
             }
         }
@@ -830,14 +830,14 @@ mod convert {
     const EDGE_WORK: usize = 1 << 22;
 
     /// A point on model edge `id`: its carrier at the middle of its range.
-    fn edge_point(ir: &CadIr, index: &ModelIndex<'_>, work: &WorkBudget, id: &str) -> Option<solidcore_record::Vec3> {
+    fn edge_point(ir: &CadIr, index: &ModelIndex<'_>, work: &WorkBudget, id: &str) -> Option<solidcraft_kernel::api::record::Vec3> {
         let edge = ir.model.edges.iter().find(|e| e.id.as_str() == id)?;
         let curve = edge.carrier.curve()?;
         let [a, b] = edge.param_range()?.get();
         let t = 0.5 * (a + b);
         let p =
             finite_or_refusal(EvaluationAdmission::Standard.within_work_slice(work, |adm| model_curve_point_by_id(adm, index, curve, t))).ok()??;
-        Some(solidcore_record::Vec3::new(p.x, p.y, p.z))
+        Some(solidcraft_kernel::api::record::Vec3::new(p.x, p.y, p.z))
     }
 }
 

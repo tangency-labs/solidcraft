@@ -1338,7 +1338,7 @@ mod tests {
         let doc = Document::new("Unwritten");
         let hidden = crate::Hidden::default();
         let mut b = Builder::new(&doc, MeshQuality::Standard, Writes::USD, &hidden);
-        let mesh = solidcraft_geom::Mesh { positions: vec![solidcore_record::Vec3::new(0.0, 0.0, 0.0); 3], ..Default::default() };
+        let mesh = solidcraft_geom::Mesh { positions: vec![solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0); 3], ..Default::default() };
         assert!(b.charge(mesh.positions.len(), mesh.triangles.len()).is_some());
         assert_eq!(b.bytes, 3 * BYTES_PER_POINT);
         assert!(b.tessellation("solidcraft:body-000000000", None, &mesh, &BTreeMap::new(), None).is_err());

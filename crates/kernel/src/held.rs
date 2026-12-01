@@ -684,4 +684,37 @@ mod tests {
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
         assert!(crate::decode_native_body(&bytes).is_err(), "without the probe kernel the cache misses");
     }
+
+    /// With another kernel registered, an operation it does not take falls back to solidcore
+    /// visibly: counted by what it was, and solidcore's operation on that kernel's body is
+    /// counted where it read the body's record. The probe gives no record, so such an operation
+    /// is refused, never run on an empty body.
+    #[test]
+    fn an_operation_a_registered_kernel_does_not_take_falls_back_counted() {
+        use solidcraft_kernel_probe::ProbeKernel;
+        let (ball, chamfered) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+            (crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0), crate::chamfer(&boxed, &[Vec3::new(5.0, 0.0, 0.0)], 1.0))
+        });
+        assert!(ball.is_ok_and(|b| b.held_body().is_none()), "solidcore makes the sphere");
+        assert!(chamfered.is_err(), "solidcore cannot chamfer a body whose kernel gives no record");
+        let fallbacks = crate::held_kernel::fallbacks();
+        let has = |text: &str| fallbacks.iter().any(|(what, n)| what.contains(text) && *n > 0);
+        assert!(has("sphere: probe does not take it"), "{fallbacks:?}");
+        assert!(has("chamfer: probe does not take it"), "{fallbacks:?}");
+        assert!(has("a solidcore operation on a body of probe"), "{fallbacks:?}");
+    }
+
+    /// A body a kernel outside the tree holds is measured by that kernel: its volume, area and
+    /// centre, with no record asked for and no fallback.
+    #[test]
+    fn a_probe_box_is_measured_by_its_kernel() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]).unwrap()));
+        let m = crate::measure_mass(&body).unwrap();
+        assert_eq!((m.volume, m.area, m.measured_by), (6000.0, 2200.0, "probe"));
+        assert_eq!(m.centroid, Vec3::new(5.0, 10.0, 15.0));
+        let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+    }
 }
