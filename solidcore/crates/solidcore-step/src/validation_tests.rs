@@ -1,8 +1,10 @@
 //! The geometric validation properties: reading them (targets, names, units) from small files
-//! written here. Expected values follow from the numbers in the files.
+//! written here, and checking figures against bodies measured as given. Expected values follow
+//! from the numbers in the files and the bodies.
 
-use super::{Quantity, Stated, Target, read};
+use super::{Measured, Part, Quantity, Solid, Stated, Target, check, read};
 use crate::p21::{self, Exchange};
+use solidcore::math::det;
 
 /// A file of one part (`PRODUCT_DEFINITION` #12, its shape #13) with two solids (#20 and #22)
 /// and a surface model (#24), lengths in the unit #1 (`length_unit`), and `entities` after them.
@@ -117,4 +119,115 @@ fn a_shape_aspects_property_is_about_its_solids() {
     assert_eq!(read(&part(MM, &property(150, &[102], &a_shell))), Vec::<Stated>::new());
     let occurrence = format!("{volume}#160=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#12,#12,$);\n#161=PRODUCT_DEFINITION_SHAPE('','',#160);\n");
     assert_eq!(read(&part(MM, &property(161, &[102], &occurrence))), Vec::<Stated>::new());
+}
+
+const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// A unit cube's figures where it is built: 1 mm³, 6 mm², one shell, centre `at`.
+fn cube(at: [f64; 3]) -> Measured {
+    Measured { volume: 1.0, area: 6.0, shells: 1, centroid: at, closed: true }
+}
+
+fn stated(target: Target, quantity: Quantity) -> Stated {
+    Stated { property: 100, target, quantity }
+}
+
+/// The bracket (#12) at the identity, with `solids`.
+fn bracket(solids: Vec<Solid>) -> Part {
+    Part { definition: 12, name: "bracket".into(), assembly: false, world: IDENTITY, solids }
+}
+
+/// A part's volume and area are its bodies' totals, its centre their volume-weighted centre;
+/// within a thousandth they match, and past it the warning names the part with both figures.
+#[test]
+fn a_parts_bodies_are_totalled_and_compared() {
+    let ex = part(MM, "");
+    let parts = [bracket(vec![Solid { item: 20, body: Some(0) }, Solid { item: 22, body: Some(1) }])];
+    let bodies = [cube([0.5, 0.5, 0.5]), Measured { volume: 3.0, ..cube([2.5, 0.5, 0.5]) }];
+    let whole = Target::Part(12);
+    // 1 + 3 mm³, 6 + 6 mm², centre (0.5 + 3 × 2.5) / 4 = 2 along x.
+    let right = [
+        stated(whole.clone(), Quantity::Volume(4.0)),
+        stated(whole.clone(), Quantity::Area(12.0)),
+        stated(whole.clone(), Quantity::Centre([2.0, 0.5, 0.5])),
+    ];
+    let mut measured = Vec::new();
+    let warnings = check(&ex, &right, &parts, &mut |k| {
+        measured.push(k);
+        bodies.get(k).copied()
+    });
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(measured, [0, 1], "each body measured once");
+    let run = |s: &[Stated]| check(&ex, s, &parts, &mut |k| bodies.get(k).copied());
+    // The part's size is the side of a cube of 4 mm³.
+    let close =
+        [stated(whole.clone(), Quantity::Volume(4.0 * 1.0009)), stated(whole.clone(), Quantity::Centre([2.0 + 0.9e-3 * det::cbrt(4.0), 0.5, 0.5]))];
+    assert_eq!(run(&close), Vec::<String>::new(), "within a thousandth");
+    let off = [stated(whole.clone(), Quantity::Volume(5.0)), stated(whole.clone(), Quantity::Centre([2.0, 3.5, 0.5]))];
+    assert_eq!(
+        run(&off),
+        [
+            "part 'bracket': the file states its volume as 5.000000 mm³; it imported as 4.000000 mm³ (20.000% off)",
+            "part 'bracket': the file states its centre at (2.0000, 3.5000, 0.5000) mm; it imported at (2.0000, 0.5000, 0.5000) mm, 3.0000 mm away"
+        ]
+    );
+}
+
+/// A part placed turned and moved has its centre stated in its own coordinates, and is checked
+/// there; a figure on an assembly is not compared.
+#[test]
+fn a_centre_is_compared_in_the_parts_coordinates() {
+    let ex = part(MM, "");
+    // Turned a quarter about z (x → y) and moved by (10, 20, 30): its centre (1, 0, 0) is built at (10, 21, 30).
+    let world = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [10.0, 20.0, 30.0, 1.0]];
+    let placed = Part { world, ..bracket(vec![Solid { item: 20, body: Some(0) }]) };
+    let mut built = |_: usize| Some(cube([10.0, 21.0, 30.0]));
+    let own = [stated(Target::Part(12), Quantity::Centre([1.0, 0.0, 0.0]))];
+    assert_eq!(check(&ex, &own, std::slice::from_ref(&placed), &mut built), Vec::<String>::new());
+    let world_centre = [stated(Target::Part(12), Quantity::Centre([10.0, 21.0, 30.0]))];
+    assert_eq!(check(&ex, &world_centre, std::slice::from_ref(&placed), &mut built).len(), 1);
+    let assembly = Part { assembly: true, ..placed };
+    assert_eq!(check(&ex, &world_centre, &[assembly], &mut built), Vec::<String>::new());
+}
+
+/// A figure is not checked, and says so, when a solid it covers did not come in, could not be
+/// measured, or came in open; a shape aspect's figure covers only its solids.
+#[test]
+fn a_figure_over_solids_that_did_not_come_in_whole_is_said_not_checked() {
+    let ex = part(MM, "");
+    let volume = |target: Target| [stated(target, Quantity::Volume(1.0))];
+    let one = |body: Option<usize>| [bracket(vec![Solid { item: 20, body: Some(0) }, Solid { item: 22, body }])];
+    let not_imported = check(&ex, &volume(Target::Part(12)), &one(None), &mut |_| Some(cube([0.0; 3])));
+    assert_eq!(not_imported, ["part 'bracket': its volume the file states was not checked: some of its bodies were not imported"]);
+    let unmeasured = check(&ex, &volume(Target::Part(12)), &one(Some(1)), &mut |k| (k == 0).then(|| cube([0.0; 3])));
+    assert_eq!(unmeasured, not_imported);
+    let open = check(&ex, &volume(Target::Part(12)), &one(Some(1)), &mut |k| Some(Measured { closed: k == 0, ..cube([0.0; 3]) }));
+    assert_eq!(open, ["part 'bracket': its volume the file states was not checked: some of its solids came in as open surfaces"]);
+    // The aspect covers #20 alone: #22 missing does not matter to it.
+    assert_eq!(check(&ex, &volume(Target::Solids(vec![20])), &one(None), &mut |_| Some(cube([0.0; 3]))), Vec::<String>::new());
+}
+
+/// A surface model's figures are its sheets': a sheet area and centre are compared with the
+/// surface models, the solids' figures with the solids; an outer area is compared only for
+/// bodies of one shell, and a part without a name is "a part".
+#[test]
+fn sheets_and_outer_shells_are_compared_with_their_own_figures() {
+    let ex = part(MM, "");
+    let parts = [Part { name: " ".into(), ..bracket(vec![Solid { item: 20, body: Some(0) }, Solid { item: 24, body: Some(1) }]) }];
+    let sheet = Measured { volume: 0.0, area: 2.0, shells: 1, centroid: [0.0, 0.0, 9.0], closed: false };
+    let bodies = [Measured { shells: 2, ..cube([0.5, 0.5, 0.5]) }, sheet];
+    let mut measure = |k: usize| bodies.get(k).copied();
+    let whole = Target::Part(12);
+    let right = [
+        stated(whole.clone(), Quantity::SheetArea(2.0)),
+        stated(whole.clone(), Quantity::SheetCentre([0.0, 0.0, 9.0])),
+        stated(whole.clone(), Quantity::Area(6.0)),
+        stated(whole.clone(), Quantity::WettedArea(99.0)),
+    ];
+    assert_eq!(check(&ex, &right, &parts, &mut measure), Vec::<String>::new());
+    let off = [stated(whole.clone(), Quantity::SheetArea(3.0))];
+    assert_eq!(
+        check(&ex, &off, &parts, &mut measure),
+        ["a part: the file states its sheet area as 3.000000 mm²; it imported as 2.000000 mm² (33.333% off)"]
+    );
 }
