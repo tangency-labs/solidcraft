@@ -36,7 +36,7 @@ const AXES: [[f64; 3]; 6] = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0],
 /// The index that keeps the design's own direction.
 const AS_SET: usize = 6;
 /// The modes the picker lists, in order.
-const MODES: [FabricationMode; 3] = FabricationMode::ALL;
+const MODES: &[FabricationMode] = FabricationMode::ALL;
 
 #[derive(Clone, Debug)]
 pub struct Intent {

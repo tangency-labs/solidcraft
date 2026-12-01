@@ -68,7 +68,7 @@ impl FabricationMode {
 
     /// The mode a name stands for: `none`, `fdm` or `cnc`.
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|m| m.name() == name)
+        Self::ALL.iter().copied().find(|m| m.name() == name)
     }
 
     /// Its name.
