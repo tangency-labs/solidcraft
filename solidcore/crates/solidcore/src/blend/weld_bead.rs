@@ -1097,8 +1097,8 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// each section face the foot blend builds keeps its definition with the weld's spans and end
 /// shapes ([`crate::blend::foot_blend::FootBlendDefinition`]). Which build a bead takes is
 /// decided here from the geometry, never by the caller: beads that meet no other, square at
-/// both ends along their whole edges, each straight between two planes, are the planar
-/// bead's ([`beads_apart`]: exact, no net, so nothing to certify); every other bead,
+/// both ends along their whole edges (no span named), each straight between two planes, are
+/// the planar bead's ([`beads_apart`]: exact, no net, so nothing to certify); every other bead,
 /// and legs whose toe is obtuse (which the planar bead does not build), the foot blend's.
 ///
 /// `sizes` are one per edge, as the two legs ([`ChamferSize::Distances`]: support 1's,
@@ -1200,8 +1200,9 @@ pub fn bead_body(
     }
     seen.retain(|_, at| at.len() > 1);
     // one entry point: beads that meet no other, square at both ends along their whole
-    // edges, each straight between two planes, are the planar bead's, exact ([`beads_apart`],
-    // no net, no ε); every other bead is the foot blend's
+    // edges (no span named: the planar bead has none), each straight between two planes,
+    // are the planar bead's, exact ([`beads_apart`], no net, no ε); every other bead is the
+    // foot blend's
     if seen.is_empty() && spans.is_empty() && ends == [BeadEnd::Square; 2] {
         if let Some(body) = planar_beads(k, target, edges, sizes, sagitta, pairs)? {
             return Ok(body);
