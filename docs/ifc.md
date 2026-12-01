@@ -104,6 +104,7 @@ Products with `IfcLocalPlacement` and 3D axis placements are positioned on impor
 - An element its openings cut apart is a body for each piece; written out and opened again it is one body of the same shape: a file has no word for which of an element's shapes go together.
 - Only the end of an opening along its sweep is carried out past the face it all but reaches; an outline that ends a hair short of an edge of the element is cut as the file gives it, and leaves a sliver that thin.
 - A solid with another taken away that is no prism (`IfcBooleanResult` with a faceted body) is worked out by SolidCore's source-facet subtraction, not its B-rep Boolean operations; where the two have faces in one plane that overlap in part, the result may stay open.
+- Some half-space-clipped profiles remain open in both import modes even when the source describes a closed solid. These meshes have no reported volume or mass.
 - Of an element made of constituents (`IfcMaterialConstituentSet`: a window's frame and glazing) the first one's material is the element's.
 - Spaces, zones, grids and annotations are not imported.
 - There is no window for the building model yet: `ifc.model`, `ifc.element` and `ifc.property.set` are commands (scripts, the control channel, MCP).
