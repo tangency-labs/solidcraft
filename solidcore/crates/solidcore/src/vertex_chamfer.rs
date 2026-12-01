@@ -166,10 +166,10 @@ fn ordered(at: Vec3, edges: [(usize, Vec3); 3]) -> Option<[(usize, Vec3); 3]> {
             if along(item.2).abs() < most - AXIS_TIE {
                 continue;
             }
-            let better = match best {
+            let better = match best.and_then(|j| left.get(j)) {
                 None => true,
-                Some(j) => {
-                    let (a, b) = (key(item), key(&left[j]));
+                Some(held) => {
+                    let (a, b) = (key(item), key(held));
                     a.0.cmp(&b.0)
                         .then(a.1.cmp(&b.1))
                         .then_with(|| {
@@ -280,7 +280,7 @@ fn cut(c: &Corner, reach: f64) -> Result<Cut, Refusal> {
 /// # Errors
 /// The first [`Refusal`] met, corner by corner.
 pub fn plan(corners: &[Corner], reach: f64) -> Result<Vec<Cut>, Refusal> {
-    let mut cuts: Vec<Cut> = Vec::with_capacity(corners.len());
+    let mut cuts: Vec<Cut> = Vec::new();
     for c in corners {
         for d in c.distances {
             if !d.is_finite() || d <= 0.0 {
