@@ -149,8 +149,8 @@ mod tests {
         );
         let side = ChamferSide::Distance(3.0);
         assert_eq!(
-            chamfer_sides_carrying_face(&b, &edges[..1], 2.0, side, true).unwrap().record(),
-            crate::blend::chamfer_sides_carrying_face(&b, &edges[..1], 2.0, side, true).unwrap().record()
+            chamfer_sides_carrying_face(&b, &edges[..1], 2.0, side, &[crate::blend::up(true)]).unwrap().record(),
+            crate::blend::chamfer_sides_carrying_face(&b, &edges[..1], 2.0, side, &[crate::blend::up(true)]).unwrap().record()
         );
     }
 

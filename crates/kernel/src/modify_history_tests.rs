@@ -209,7 +209,7 @@ fn chamfer_cutters_mitre_at_a_corner() {
 fn chamfer_with_two_sides() {
     let b = cube();
     let at = Vec3::new(20.0, 30.0, 20.0);
-    let r = crate::chamfer_sides(&b, &[at], 2.0, crate::ChamferSide::Distance(4.0), false).unwrap();
+    let r = crate::chamfer_sides(&b, &[at], 2.0, crate::ChamferSide::Distance(4.0), &[crate::blend::up(false)]).unwrap();
     let h = verified(&r, &b, reach(4.0));
     assert_eq!(blends(h), [vec![edge(edge_at(&b, at))]]);
 }

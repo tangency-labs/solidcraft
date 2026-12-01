@@ -333,11 +333,18 @@ impl Modelling for Occt {
         self.chamfer(body, edges, distance)
     }
 
-    fn chamfer_sides_carrying_face(&self, _body: &Shape, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<Shape, BackendError> {
+    fn chamfer_sides_carrying_face(
+        &self,
+        _body: &Shape,
+        _edges: &[Vec3],
+        _d1: f64,
+        _side: ChamferSide,
+        _first: &[Vec3],
+    ) -> Result<Shape, BackendError> {
         unsupported("a chamfer")
     }
 
-    fn chamfer_sides(&self, _body: &Shape, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<Shape, BackendError> {
+    fn chamfer_sides(&self, _body: &Shape, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _first: &[Vec3]) -> Result<Shape, BackendError> {
         unsupported("a chamfer")
     }
 

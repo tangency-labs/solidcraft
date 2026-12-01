@@ -345,9 +345,10 @@ pub trait Modelling: Backend {
     /// [`Modelling::chamfer`], and where a single concave chamfer runs off the flat face it
     /// rolls on, that face carried on.
     fn chamfer_carrying_face(&self, body: &Self::Form, edges: &[Vec3], distance: f64) -> Result<Self::Form, Self::Error>;
-    /// An unequal chamfer: `d1` along the first face (the one facing up most, the other with
-    /// `flip`), the second side by distance or angle.
-    fn chamfer_sides(&self, body: &Self::Form, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Self::Form, Self::Error>;
+    /// An unequal chamfer: `d1` along, per edge, the face whose outward normal leans most along
+    /// `first` (one direction for every edge, or one per edge; straight up names the face facing
+    /// up most), the second side by distance or angle.
+    fn chamfer_sides(&self, body: &Self::Form, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Self::Form, Self::Error>;
     /// [`Modelling::chamfer_sides`], carrying a flat face on as [`Modelling::chamfer_carrying_face`].
     fn chamfer_sides_carrying_face(
         &self,
@@ -355,7 +356,7 @@ pub trait Modelling: Backend {
         edges: &[Vec3],
         d1: f64,
         side: ChamferSide,
-        flip: bool,
+        first: &[Vec3],
     ) -> Result<Self::Form, Self::Error>;
     /// The body hollowed to `thickness`, open at the faces nearest `open`.
     fn shell(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<Self::Form, Self::Error>;

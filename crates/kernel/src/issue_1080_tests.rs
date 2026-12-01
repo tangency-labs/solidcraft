@@ -53,10 +53,10 @@ fn chamfer_into_a_pocket_is_cut_by_it() {
     // (40 − x) / 6 + (20 − z) / 2 <= 1, area 6 along 20, less its part over the pocket
     // (x in [34, 36], a triangle 2 by 2/3), along 10: 120 − 20/3. The other way round it stays
     // clear of the pocket: 120.
-    let b = crate::chamfer_sides(&p, &[EDGE], 6.0, ChamferSide::Distance(2.0), false).unwrap();
+    let b = crate::chamfer_sides(&p, &[EDGE], 6.0, ChamferSide::Distance(2.0), &[crate::blend::up(false)]).unwrap();
     let v = crate::measure(&b).unwrap().volume;
     assert!((v - (POCKETED - (120.0 - 20.0 / 3.0))).abs() < 1e-6, "{v}");
-    let b = crate::chamfer_sides(&p, &[EDGE], 2.0, ChamferSide::Distance(6.0), false).unwrap();
+    let b = crate::chamfer_sides(&p, &[EDGE], 2.0, ChamferSide::Distance(6.0), &[crate::blend::up(false)]).unwrap();
     let v = crate::measure(&b).unwrap().volume;
     assert!((v - (POCKETED - 120.0)).abs() < 1e-6, "{v}");
 }

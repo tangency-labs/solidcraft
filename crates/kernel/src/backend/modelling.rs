@@ -74,12 +74,12 @@ impl Modelling for Solidcore {
         crate::blend::chamfer_carrying_face(body, edges, distance)
     }
 
-    fn chamfer_sides_carrying_face(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-        crate::blend::chamfer_sides_carrying_face(body, edges, d1, side, flip)
+    fn chamfer_sides_carrying_face(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
+        crate::blend::chamfer_sides_carrying_face(body, edges, d1, side, first)
     }
 
-    fn chamfer_sides(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-        crate::blend::chamfer_sides(body, edges, d1, side, flip)
+    fn chamfer_sides(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
+        crate::blend::chamfer_sides(body, edges, d1, side, first)
     }
 
     fn shell(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {

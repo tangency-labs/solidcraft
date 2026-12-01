@@ -12328,7 +12328,7 @@ fn with_failing_edge_hint(
 ) -> DocError {
     enum ProbeKind {
         Chamfer,
-        ChamferSides(kernel::ChamferSide, bool),
+        ChamferSides(kernel::ChamferSide),
         Fillet(kernel::FilletTurn),
     }
 
@@ -12345,13 +12345,13 @@ fn with_failing_edge_hint(
         return DocError::Kernel(kernel::KernelError::Failed(msg));
     }
     let probe_kind = match &f.kind {
-        FeatureKind::Chamfer { distance2, angle, flip, .. } => match (distance2, angle) {
+        FeatureKind::Chamfer { distance2, angle, .. } => match (distance2, angle) {
             (Some(expr), _) => match val(vals, expr, Kind::Length) {
-                Ok(d2) => ProbeKind::ChamferSides(kernel::ChamferSide::Distance(d2), *flip),
+                Ok(d2) => ProbeKind::ChamferSides(kernel::ChamferSide::Distance(d2)),
                 Err(_) => return DocError::Kernel(kernel::KernelError::Failed(msg)),
             },
             (None, Some(expr)) => match val(vals, expr, Kind::Angle) {
-                Ok(a) => ProbeKind::ChamferSides(kernel::ChamferSide::Angle(a), *flip),
+                Ok(a) => ProbeKind::ChamferSides(kernel::ChamferSide::Angle(a)),
                 Err(_) => return DocError::Kernel(kernel::KernelError::Failed(msg)),
             },
             (None, None) => ProbeKind::Chamfer,
@@ -12381,7 +12381,10 @@ fn with_failing_edge_hint(
             };
             match probe_kind {
                 ProbeKind::Chamfer => kernel::chamfer(body, &sub_edges, r).is_ok(),
-                ProbeKind::ChamferSides(side, flip) => kernel::chamfer_sides(body, &sub_edges, r, side, flip).is_ok(),
+                // Each edge's first face as the chamfer itself takes it ([`chamfer_first`]).
+                ProbeKind::ChamferSides(side) => {
+                    chamfer_first(body, &sub_edges, &f.kind).is_ok_and(|first| kernel::chamfer_sides(body, &sub_edges, r, side, &first).is_ok())
+                }
                 ProbeKind::Fillet(turn) => kernel::fillet_removing(body, &sub_edges, r, turn).is_ok(),
             }
         },
@@ -21909,7 +21912,7 @@ fn chamfer_with(
         (None, None) => None,
     };
     Ok(match side {
-        Some(s) => match kernel::chamfer_sides_facing_carrying_face(b, edges, d, s, first) {
+        Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, first) {
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
             // the blend (status 1001) instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale.

@@ -834,7 +834,7 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
         };
-        chamfer_sides_facing_carrying_face(body, edges, d1 * scale, side, first)
+        chamfer_sides_carrying_face(body, edges, d1 * scale, side, first)
     })
 }
 
@@ -1170,21 +1170,16 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
 
 pub use solidcraft_kernel_api::ChamferSide;
 
-/// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
-/// (the one facing up most, the other with `flip`), the second side by distance or angle.
-pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    chamfer_sides_facing(body, edges, d1, side, &[up(flip)])
-}
-
 /// The direction a two-sided chamfer's first face leans most along by default: up, down with `flip`.
 pub(crate) fn up(flip: bool) -> Vec3 {
     Vec3::new(0.0, 0.0, if flip { -1.0 } else { 1.0 })
 }
 
-/// [`chamfer_sides`] with `d1` along, per edge, the face whose outward normal leans most along
-/// `first` (one direction for every edge, or one per edge): a face's outward normal at the middle
-/// of its edge ([`chamfer_first_faces`]) names that face.
-fn chamfer_sides_facing(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
+/// A chamfer with different setbacks on the two faces of each edge: `d1` along, per edge, the
+/// face whose outward normal leans most along `first` (one direction for every edge, or one per
+/// edge; straight up names the face facing up most), the second side by distance or angle. A
+/// face's outward normal at the middle of its edge ([`chamfer_first_faces`]) names that face.
+pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides");
     body.require_brep("chamfer")?;
     let ok = |x: f64| x.is_finite() && x > 1e-6 && x < 1e6;
@@ -1229,14 +1224,8 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// ([`first_face_normal_along`]), and the angle is from that face: the body with the face carried on
 /// is another body, whose edge may list its two faces the other way round, so there the chamfer
 /// is asked along that face's normal, which only that face leans along.
-pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    chamfer_sides_facing_carrying_face(body, edges, d1, side, &[up(flip)])
-}
-
-/// [`chamfer_sides_carrying_face`] with each edge's first face named by a direction, as
-/// [`chamfer_sides_facing`] takes it (one for every edge, or one per edge).
-pub fn chamfer_sides_facing_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
-    match (chamfer_sides_facing(body, edges, d1, side, first), edges, first) {
+pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
+    match (chamfer_sides(body, edges, d1, side, first), edges, first) {
         // As the equal chamfer: past its face SMLib refuses it as too large, and just past the
         // largest that fits it fails it as an operation (its status 1001).
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_))), [pick], [dir]) => {
@@ -1260,7 +1249,7 @@ pub fn chamfer_sides_facing_carrying_face(body: &Body, edges: &[Vec3], d1: f64, 
 
 /// Per edge `edges` take, the outward unit normal at its middle of the face [`chamfer_sides`]
 /// gives its first distance on `body` ([`first_face_normal_along`]): the directions
-/// [`chamfer_sides_facing_carrying_face`] takes for the same faces, on this body or on a moved or
+/// [`chamfer_sides_carrying_face`] takes for the same faces, on this body or on a moved or
 /// mirrored copy of it (moved with it). Where an edge's face cannot be told, up (down with
 /// `flip`): the direction the chamfer chooses that edge's face by anyway.
 ///
@@ -2576,11 +2565,11 @@ mod tests {
         let before = crate::measure(&body).unwrap().volume;
         let bytes = |b: &Body| crate::encode_native_body(b).unwrap();
         for (d1, side) in [(3.0, ChamferSide::Distance(5.0)), (5.0, ChamferSide::Distance(3.0)), (5.0, ChamferSide::Angle(60f64.to_radians()))] {
-            let unflipped = bytes(&chamfer_sides(&body, &[BOSS_EDGE], d1, side, false).unwrap());
+            let unflipped = bytes(&chamfer_sides(&body, &[BOSS_EDGE], d1, side, &[up(false)]).unwrap());
             for flip in [false, true] {
-                let plain = chamfer_sides(&body, &[BOSS_EDGE], d1, side, flip).unwrap();
+                let plain = chamfer_sides(&body, &[BOSS_EDGE], d1, side, &[up(flip)]).unwrap();
                 assert_eq!(bytes(&plain), unflipped, "{d1} {side:?}: flipped");
-                let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, side, flip).unwrap();
+                let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, side, &[up(flip)]).unwrap();
                 assert_eq!(bytes(&out), bytes(&plain), "{d1} {side:?} flip {flip}");
                 let first = first_face_normal_along(&body, BOSS_EDGE, up(flip)).expect("the first face");
                 assert_eq!(first, Vec3::new(0.0, -1.0, 0.0), "the plate's front face");
@@ -2615,8 +2604,11 @@ mod tests {
         for (d1, d2) in [(9.0, 10.0), (10.0, 9.0), (8.0, 4.0)] {
             for flip in [false, true] {
                 let side = ChamferSide::Distance(d2);
-                assert!(matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, side, flip), Err(KernelError::TooLarge(_))), "SMLib refuses {d1} and {d2}");
-                let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, side, flip).unwrap_or_else(|e| panic!("{d1} and {d2}: {e}"));
+                assert!(
+                    matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, side, &[up(flip)]), Err(KernelError::TooLarge(_))),
+                    "SMLib refuses {d1} and {d2}"
+                );
+                let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, side, &[up(flip)]).unwrap_or_else(|e| panic!("{d1} and {d2}: {e}"));
                 let m = crate::measure(&out).unwrap();
                 let (p, q, area) = boss_chamfer_sides_section(d1, d2);
                 assert!(p.0 > 32.5, "{d1} and {d2}: the contact on the plate is past its face");
@@ -2668,7 +2660,7 @@ mod tests {
         let mut across_x = 0;
         for edge in [Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 0.0, 15.0), Vec3::new(10.0, 20.0, 15.0), Vec3::new(0.0, 20.0, 15.0)] {
             for flip in [false, true] {
-                let plain = chamfer_sides(&body, &[edge], 2.0, ChamferSide::Distance(3.0), flip).unwrap();
+                let plain = chamfer_sides(&body, &[edge], 2.0, ChamferSide::Distance(3.0), &[up(flip)]).unwrap();
                 let first = first_face_normal_along(&body, edge, up(flip)).expect("the first face");
                 let along = crate::blend_smlib::chamfer_sides_along(&body, &[edge], 2.0, ChamferSide::Distance(3.0), &[first]).unwrap();
                 assert_eq!(bytes(&along), bytes(&plain), "{edge:?} flip {flip}");
@@ -2686,15 +2678,15 @@ mod tests {
     fn a_two_distance_chamfer_just_past_its_face_builds() {
         let body = boss_on_rounded_plate();
         let side = ChamferSide::Distance(5.0);
-        let plain = |d: f64| chamfer_sides(&body, &[BOSS_EDGE], d, side, false);
+        let plain = |d: f64| chamfer_sides(&body, &[BOSS_EDGE], d, side, &[up(false)]);
         assert!(matches!(plain(6.4), Err(KernelError::Failed(_))));
         assert!(matches!(plain(6.45), Err(KernelError::TooLarge(_))));
-        let fits = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.38, side, false).unwrap();
+        let fits = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.38, side, &[up(false)]).unwrap();
         assert_eq!(crate::encode_native_body(&fits).unwrap(), crate::encode_native_body(&plain(6.38).unwrap()).unwrap());
         let before = crate::measure(&body).unwrap().volume;
         let mut last = before;
         for d in [6.38, 6.39, 6.4, 6.42, 6.45, 6.6, 8.0] {
-            let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d, side, false).unwrap_or_else(|e| panic!("{d}: {e}"));
+            let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d, side, &[up(false)]).unwrap_or_else(|e| panic!("{d}: {e}"));
             let m = crate::measure(&out).unwrap();
             let (p, q, area) = boss_chamfer_sides_section(d, 5.0);
             let full = 24.0 * area - past_corner_arc(p, q);
@@ -2714,7 +2706,7 @@ mod tests {
         let body = boss_on_rounded_plate();
         let before = crate::measure(&body).unwrap().volume;
         let added = |d1: f64, d2: f64| {
-            let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), false)
+            let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), &[up(false)])
                 .unwrap_or_else(|e| panic!("{d1} and {d2}: {e}"));
             let (p, q, area) = boss_chamfer_sides_section(d1, d2);
             assert!(q.0 < BOSS_EDGE.x, "{d1} and {d2}: the contact on the boss is behind the edge's line");
@@ -2727,11 +2719,11 @@ mod tests {
             assert_eq!(faces_from_edge(&out, &body, BOSS_EDGE), 1, "{d1} and {d2}");
             added
         };
-        assert!(chamfer_sides(&body, &[BOSS_EDGE], 9.0, ChamferSide::Distance(12.0), false).is_ok(), "SMLib builds 9 and 12");
+        assert!(chamfer_sides(&body, &[BOSS_EDGE], 9.0, ChamferSide::Distance(12.0), &[up(false)]).is_ok(), "SMLib builds 9 and 12");
         let fits = added(9.0, 12.0);
         for (d1, d2) in [(10.0, 12.0), (11.0, 13.0), (12.0, 15.0)] {
             assert!(
-                matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), false), Err(KernelError::TooLarge(_))),
+                matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), &[up(false)]), Err(KernelError::TooLarge(_))),
                 "{d1} and {d2}"
             );
             assert!(added(d1, d2) > fits, "{d1} and {d2}");
@@ -2756,8 +2748,9 @@ mod tests {
             for flip in [false, true] {
                 let first = first_face_normal_along(&body, WALL_EDGE, up(flip)).expect("the first face");
                 assert!(first.dist(Vec3::new(sin, -cos, 0.0)) < 1e-12, "{wedge}° flip {flip}: {first:?}");
-                assert!(matches!(chamfer_sides(&body, &[WALL_EDGE], 5.0, side, flip), Err(KernelError::TooLarge(_))), "{wedge}°");
-                let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, side, flip).unwrap_or_else(|e| panic!("{wedge}° flip {flip}: {e}"));
+                assert!(matches!(chamfer_sides(&body, &[WALL_EDGE], 5.0, side, &[up(flip)]), Err(KernelError::TooLarge(_))), "{wedge}°");
+                let out =
+                    chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, side, &[up(flip)]).unwrap_or_else(|e| panic!("{wedge}° flip {flip}: {e}"));
                 let m = crate::measure(&out).unwrap();
                 assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "{wedge}° flip {flip}: added {} of {full}", m.volume - before);
                 assert_eq!(faces_from_edge(&out, &body, WALL_EDGE), 1, "{wedge}° flip {flip}");
@@ -2788,8 +2781,8 @@ mod tests {
             for flip in [false, true] {
                 let what = format!("{wedge}°, {d} at {degrees}°, flip {flip}");
                 let side = ChamferSide::Angle(angle);
-                assert!(matches!(chamfer_sides(&body, &[WALL_EDGE], d, side, flip), Err(KernelError::TooLarge(_))), "{what}");
-                let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], d, side, flip).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(matches!(chamfer_sides(&body, &[WALL_EDGE], d, side, &[up(flip)]), Err(KernelError::TooLarge(_))), "{what}");
+                let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], d, side, &[up(flip)]).unwrap_or_else(|e| panic!("{what}: {e}"));
                 let m = crate::measure(&out).unwrap();
                 assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "{what}: added {} of {full}", m.volume - before);
                 for z in [0.0, 20.0] {
@@ -2814,14 +2807,14 @@ mod tests {
         let slab = 4.0 * (body.size() + 5.0);
         let (short, past) = (88.6_f64.to_radians(), 88.7_f64.to_radians());
         assert!(5.0 * short.tan() < slab && slab < 5.0 * past.tan(), "the slab reaches {slab}");
-        let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(short), false).unwrap();
+        let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(short), &[up(false)]).unwrap();
         let along_top = 5.0 * short.tan();
         let full = 20.0 * 0.5 * (5.0 * along_top - (along_top - 10.0).powi(2) * 5.0 / along_top);
         let m = crate::measure(&out).unwrap();
         assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "added {} of {full}", m.volume - before);
-        let plain = chamfer_sides(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(past), false).unwrap_err();
+        let plain = chamfer_sides(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(past), &[up(false)]).unwrap_err();
         assert!(matches!(plain, KernelError::TooLarge(_)), "{plain}");
-        let kept = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(past), false).unwrap_err();
+        let kept = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(past), &[up(false)]).unwrap_err();
         assert_eq!(kept.to_string(), plain.to_string());
     }
 
@@ -2843,9 +2836,10 @@ mod tests {
         let before = crate::measure(&body).unwrap().volume;
         let wedge = ((-10.5_f64 + 14.038301415494109) / 12.90348790056394).acos();
         let section = |d: f64, angle: f64| boss_chamfer_sides_section(d, d * angle.sin() / (wedge + angle).sin());
-        let plain = |d: f64, angle: f64| chamfer_sides(&body, &[BOSS_EDGE], d, ChamferSide::Angle(angle), false);
+        let plain = |d: f64, angle: f64| chamfer_sides(&body, &[BOSS_EDGE], d, ChamferSide::Angle(angle), &[up(false)]);
         let carried = |d: f64, angle: f64| {
-            let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d, ChamferSide::Angle(angle), false).unwrap_or_else(|e| panic!("{d}: {e}"));
+            let out =
+                chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d, ChamferSide::Angle(angle), &[up(false)]).unwrap_or_else(|e| panic!("{d}: {e}"));
             let (p, q, area) = section(d, angle);
             let m = crate::measure(&out).unwrap();
             let (added, full) = (m.volume - before, 24.0 * area - past_corner_arc(p, q));
@@ -2891,9 +2885,9 @@ mod tests {
     fn a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error() {
         let body = boss_on_rounded_plate();
         let side = ChamferSide::Distance(12.0);
-        let plain = chamfer_sides(&body, &[BOSS_EDGE], 6.0, side, false).unwrap_err();
+        let plain = chamfer_sides(&body, &[BOSS_EDGE], 6.0, side, &[up(false)]).unwrap_err();
         assert!(matches!(&plain, KernelError::Failed(why) if why.contains("reach past the rails")), "{plain}");
-        let kept = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.0, side, false).unwrap_err();
+        let kept = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.0, side, &[up(false)]).unwrap_err();
         assert_eq!(kept.to_string(), plain.to_string());
         assert_eq!(std::mem::discriminant(&kept), std::mem::discriminant(&plain));
     }
@@ -4023,7 +4017,7 @@ mod tests {
             let body = crate::boolean(&step, &deeper, crate::BoolOp::Cut).unwrap().unwrap();
             let before = crate::measure(&body).unwrap().volume;
             let pick = Vec3::new(10.0, 10.0, 10.0);
-            let out = chamfer_sides_carrying_face(&body, &[pick], 1.5, ChamferSide::Angle(std::f64::consts::FRAC_PI_4), false).unwrap();
+            let out = chamfer_sides_carrying_face(&body, &[pick], 1.5, ChamferSide::Angle(std::f64::consts::FRAC_PI_4), &[up(false)]).unwrap();
             assert!(out.validity().is_empty(), "len={side_edge_len}: {:?}", out.validity());
             let after = crate::measure(&out).unwrap().volume;
             let removed = 10.0 * 0.5 * 1.5 * 1.5;

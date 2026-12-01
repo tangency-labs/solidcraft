@@ -289,9 +289,9 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 }
 
 /// [`chamfer_sides`], carrying a flat face on as [`chamfer_carrying_face`].
-pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip),
+        Which::Solidcore => Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, first),
     }
 }
 
@@ -309,11 +309,13 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     }
 }
 
-/// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
-/// (the one facing up most, the other with `flip`), the second side by distance or angle.
-pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+/// A chamfer with different setbacks on the two faces of each edge: `d1` along, per edge, the
+/// face whose outward normal leans most along `first` (one direction for every edge, or one per
+/// edge; straight up names the face facing up most, [`crate::chamfer_first_faces`] each edge's),
+/// the second side by distance or angle.
+pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_sides(body, edges, d1, side, flip),
+        Which::Solidcore => Solidcore.chamfer_sides(body, edges, d1, side, first),
     }
 }
 
