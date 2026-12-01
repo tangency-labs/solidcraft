@@ -497,4 +497,42 @@ mod tests {
         let nan = solidcraft_kernel_api::HeldMesh { positions: vec![[f64::NAN; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], ..tri };
         assert!(mesh_of(nan, None).is_err());
     }
+
+    /// A body a kernel outside this tree holds (the probe kernel, built against the kernel
+    /// interface alone) is counted, framed, edged and named by the router from what that kernel
+    /// gives in its own ids, and the router never asks it for a record: the probe refuses to give
+    /// one and counts the ask. Its answers match solidcore's box of the same corners.
+    #[test]
+    fn a_body_an_outside_kernel_holds_is_read_with_no_record() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let (lo, hi) = ([1.0, 2.0, 3.0], [11.0, 22.0, 33.0]);
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new(lo, hi).unwrap()));
+        let probe = || body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        let solid = crate::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 8));
+        assert_eq!(body.outline_bounds(), solid.exact_bounds().unwrap());
+        assert_eq!(crate::merged_topology(&body).unwrap(), crate::merged_topology(&solid).unwrap());
+        assert!(crate::seam_flags(&body, &solidcraft_geom::Mesh::default()).iter().all(|s| !s), "a box has no seams");
+        for e in 0..12 {
+            assert_eq!(crate::whole_edge(&body, e), vec![e], "edge {e} is a whole edge");
+        }
+        let lengths = |b: &Body| {
+            let mut l: Vec<u64> = b.edges(1e-3).unwrap().iter().map(|e| (e.length * 1e6).round() as u64).collect();
+            l.sort_unstable();
+            l
+        };
+        assert_eq!(lengths(&body), lengths(&solid));
+        let corners = |b: &Body| {
+            let mut c: Vec<[i64; 3]> = (0..8).map(|v| b.vertex_point(v).unwrap()).map(|p| [p.x, p.y, p.z].map(|x| (x * 1e6).round() as i64)).collect();
+            c.sort_unstable();
+            c
+        };
+        assert_eq!(corners(&body), corners(&solid));
+        let near = body.edge_lines().nearest(Vec3::new(6.0, 2.0, 3.0)).unwrap();
+        let exact = body.edge_exact(near).unwrap();
+        assert!(matches!(exact.curve, solidcore_record::brep::Curve::Line { .. }), "the edge nearest a point on an edge is that line");
+        assert_eq!(body.ray_tolerance(), 1e-7);
+        assert_eq!(crate::offset::with_same_surface(&body, &[0]), vec![0], "no other face lies on its plane");
+        assert_eq!(probe().exports(), 0, "the router asked the probe for a record: {:?}", record_reads().sites);
+    }
 }

@@ -45,8 +45,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("kernel-services", Class::Layer(0)),
     // the kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md); solidcore-record only
     ("kernel-api", Class::Layer(0)),
-    // a tiny kernel of its own built against kernel-api alone, proving an adapter outside the tree can hold bodies (PROBE_CRATES)
-    ("kernel-probe", Class::Layer(1)),
+    // a tiny kernel of its own built against kernel-api alone, proving an adapter outside the tree can hold bodies (PROBE_CRATES); tests only
+    ("kernel-probe", Class::Testkit),
     // the derive macros (proc-macro, no workspace dependencies)
     ("derive", Class::Standalone),
     // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
@@ -992,7 +992,7 @@ mod tests {
     #[test]
     fn a_probe_kernel_depends_on_the_kernel_interface_alone() {
         let probe = "solidcraft-kernel-probe";
-        assert_eq!(classify(probe), Some(Class::Layer(1)));
+        assert_eq!(classify(probe), Some(Class::Testkit));
         assert!(check(&[c(probe, &[("solidcraft-kernel-api", Normal, true), ("serde_json", Dev, false)])]).is_empty());
         for (dep, workspace) in [("solidcore-record", false), ("solidcraft-geom", true), ("serde", false)] {
             for kind in [Normal, Build] {
