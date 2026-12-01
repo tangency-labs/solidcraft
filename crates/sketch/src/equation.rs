@@ -5,7 +5,7 @@
 //! still share its end points.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::model::{CurveKind, Result, Sketch, SketchError};
 
