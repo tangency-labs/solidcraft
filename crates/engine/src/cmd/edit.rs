@@ -1873,6 +1873,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -3685,6 +3686,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             _ => occurrences.clone(),
         };
         trial.doc_mut().remove_occurrences(&removed.into_iter().collect());
+    }
+    // A box moved or pasted into a turned component keeps its turn through an edit of its size:
+    // the edit rebuilds it square to the component, which would swing it (and its holes) back.
+    if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. }) = (&old.kind, &mut new.kind) {
+        *after = *before;
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;

@@ -2,8 +2,9 @@
 //! 5 from a projected line stays on the side it was drawn on wherever a parameter takes the
 //! line, also past the place the point is stored at.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;

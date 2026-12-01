@@ -1,6 +1,7 @@
 //! The Join/New Body test agrees with what the Join makes: one body, or a body in pieces.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{Addition, addition};
 use crate::Session;

@@ -2,8 +2,9 @@
 //! inserted design) mirrors each body where it is shown. Before, it mirrored the component's own
 //! geometry and put the copy in the active component, so the copy lost the placement.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::tess::EvaluateMesh as _;
 
 use super::run;
