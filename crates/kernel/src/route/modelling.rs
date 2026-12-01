@@ -248,7 +248,11 @@ fn held_one(
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
     let held = body.held_body()?;
-    let made = super::held_kernel::run(op.name(), |k| if held.backend() == k.backend() { ask(k, held) } else { None })?;
+    // Only the active kernel's own bodies are its to operate on.
+    if super::held_kernel::active_backend()? != held.backend() {
+        return None;
+    }
+    let made = super::held_kernel::run(op.name(), |k| ask(k, held))?;
     let result = Body::held(made);
     Some(match result.kernel_history(Some(&[body])) {
         Some(Ok(history)) => result.with_history(history, &[body]),
@@ -262,10 +266,16 @@ fn held_one(
 /// kernel is registered, it does not hold both bodies, or it does not take the boolean: solidcore
 /// runs it then.
 fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
-    let (ha, hb) = (a.held_body()?, b.held_body()?);
-    let made = super::held_kernel::run(OpKind::Boolean.name(), |k| {
-        let ours = |h: &dyn solidcraft_kernel_api::HeldBody| h.backend() == k.backend();
-        if ours(ha) && ours(hb) { k.boolean(ha, hb, op) } else { None }
+    let kernel = super::held_kernel::active_backend()?;
+    let ours = |b: &Body| b.held_body().is_some_and(|h| h.backend() == kernel);
+    // Neither operand the kernel's: solidcore's boolean, no fallback.
+    if !ours(a) && !ours(b) {
+        return None;
+    }
+    let made = super::held_kernel::run(OpKind::Boolean.name(), |k| match (a.held_body(), b.held_body()) {
+        // One operand another kernel's (or solidcore's): solidcore runs it, counted as a fallback.
+        (Some(ha), Some(hb)) if ours(a) && ours(b) => k.boolean(ha, hb, op),
+        _ => None,
     })?;
     let Some(made) = made else { return Some(Ok(None)) };
     let body = Body::held(made);

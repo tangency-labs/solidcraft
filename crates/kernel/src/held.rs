@@ -684,4 +684,24 @@ mod tests {
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
         assert!(crate::decode_native_body(&bytes).is_err(), "without the probe kernel the cache misses");
     }
+
+    /// With another kernel registered, an operation it does not take falls back to solidcore
+    /// visibly: counted by what it was, and solidcore's operation on that kernel's body is
+    /// counted where it read the body's record. The probe gives no record, so such an operation
+    /// is refused, never run on an empty body.
+    #[test]
+    fn an_operation_a_registered_kernel_does_not_take_falls_back_counted() {
+        use solidcraft_kernel_probe::ProbeKernel;
+        let (ball, chamfered) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+            (crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0), crate::chamfer(&boxed, &[Vec3::new(5.0, 0.0, 0.0)], 1.0))
+        });
+        assert!(ball.is_ok_and(|b| b.held_body().is_none()), "solidcore makes the sphere");
+        assert!(chamfered.is_err(), "solidcore cannot chamfer a body whose kernel gives no record");
+        let fallbacks = crate::held_kernel::fallbacks();
+        let has = |text: &str| fallbacks.iter().any(|(what, n)| what.contains(text) && *n > 0);
+        assert!(has("sphere: probe does not take it"), "{fallbacks:?}");
+        assert!(has("chamfer: probe does not take it"), "{fallbacks:?}");
+        assert!(has("a solidcore operation on a body of probe"), "{fallbacks:?}");
+    }
 }
