@@ -9,7 +9,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Resolve-SchemaCatalog {
+function Find-SchemaCatalog {
     param([string]$RequestedPath)
 
     if ($RequestedPath) {
@@ -31,7 +31,7 @@ function Resolve-SchemaCatalog {
     $roots = @($roots | Where-Object { Test-Path -LiteralPath $_ })
 
     if ($roots.Count -eq 0) {
-        throw "Could not find a standard SOLIDWORKS/Dassault installation folder. Supply -SchemaCatalogPath."
+        return $null
     }
 
     $matches = @(
@@ -39,7 +39,7 @@ function Resolve-SchemaCatalog {
             Select-Object -ExpandProperty FullName -Unique
     )
     if ($matches.Count -eq 0) {
-        throw "sch_100040.sch_txt was not found under the standard installation folders. Supply -SchemaCatalogPath."
+        return $null
     }
     if ($matches.Count -gt 1) {
         $matches | ForEach-Object { Write-Host $_ }
@@ -52,7 +52,7 @@ $xt = (Resolve-Path -LiteralPath $XtPath).Path
 if ([IO.Path]::GetExtension($xt) -ine ".x_t") {
     throw "This probe expects an X_T text transmit file: $xt"
 }
-$schema = Resolve-SchemaCatalog -RequestedPath $SchemaCatalogPath
+$schema = Find-SchemaCatalog -RequestedPath $SchemaCatalogPath
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw "Cargo was not found. Install the Rust toolchain required by SolidCraft 0.53.0 (Rust 1.95) and retry."
@@ -64,13 +64,20 @@ $oldSchema = $env:SOLIDCRAFT_PARASOLID_SCHEMA
 
 try {
     $env:SOLIDCRAFT_PARASOLID_XT = $xt
-    $env:SOLIDCRAFT_PARASOLID_SCHEMA = $schema
     Push-Location $repoRoot
     try {
         Write-Host "X_T fixture: $xt"
-        Write-Host "Schema catalog: $schema"
-        Write-Host "Running the read-only Parasolid source-B-rep gate..."
-        cargo test -p solidcraft-io --lib parasolid::tests::real_xt_fixture_maps_auditable_source_brep -- --ignored --nocapture
+        if ($schema) {
+            $env:SOLIDCRAFT_PARASOLID_SCHEMA = $schema
+            Write-Host "Schema catalog: $schema"
+            Write-Host "Running the schema-catalog source-B-rep gate..."
+            cargo test -p solidcraft-io --lib parasolid::tests::real_xt_fixture_maps_auditable_source_brep -- --ignored --nocapture
+        }
+        else {
+            Remove-Item Env:SOLIDCRAFT_PARASOLID_SCHEMA -ErrorAction SilentlyContinue
+            Write-Warning "sch_100040.sch_txt was not found. Using the EXPERIMENTAL V10/13006 fallback; it is not release-qualified."
+            cargo test -p solidcraft-io --lib parasolid::tests::real_xt_fixture_uses_experimental_v10_100040_profile -- --ignored --nocapture
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "Parasolid preflight test failed (cargo exit code $LASTEXITCODE)."
         }
