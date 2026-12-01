@@ -144,6 +144,75 @@ fn a_body_that_falls_apart_names_its_pieces() {
     assert!(w["message"].as_str().unwrap().contains("falls apart"));
 }
 
+/// The block with two channels cut down to z = 10 across it: layers L3 to L8 fall apart into
+/// three pieces, 30 x 60 (1800 mm²), 25 x 60 (1500 mm²) and 15 x 60 (900 mm²), nothing holding
+/// them (stacked layers hold nothing).
+fn three_piece_block() -> Session {
+    let mut s = block();
+    for x in [30, 70] {
+        run(&mut s, "solid.box", json!({"length": 15, "width": 80, "height": 40, "corner": [x, -10, 10], "operation": "cut", "targets": ["Block"]}));
+    }
+    s
+}
+
+fn warnings<'a>(r: &'a Value, code: &str) -> Vec<&'a Value> {
+    r["warnings"].as_array().unwrap().iter().filter(|w| w["code"] == code).collect()
+}
+
+/// Keep (the default) leaves every piece a part; drop_all leaves only each layer's largest piece,
+/// one warning a layer in the plural; drop_below leaves out only the pieces under its area, one
+/// a layer, in the singular.
+#[test]
+fn loose_pieces_are_kept_or_left_out_as_asked() {
+    let mut s = three_piece_block();
+    let base = json!({"thickness": 5, "dowels": 0, "sheets": false});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let keep = run(&mut s, "fab.slice", base.clone());
+    assert_eq!(keep, run(&mut s, "fab.slice", with(json!({"loose": "keep", "loose_area": 5000}))));
+    assert_eq!(names(&keep).len(), 2 + 6 * 3, "{:?}", names(&keep));
+    assert!(warnings(&keep, "loose_dropped").is_empty());
+    assert_eq!(warnings(&keep, "falls_apart").len(), 6);
+
+    let all = run(&mut s, "fab.slice", with(json!({"loose": "drop_all"})));
+    assert_eq!(names(&all), (1..=8).map(|i| format!("L{i}")).collect::<Vec<_>>());
+    assert!(warnings(&all, "falls_apart").is_empty());
+    let w = warnings(&all, "loose_dropped");
+    assert_eq!(w.len(), 6);
+    assert_eq!((w[0]["part"].as_str(), w[0]["pieces"].as_u64()), (Some("L3"), Some(2)));
+    assert!(close(w[0]["area"].as_f64().unwrap(), 2400.0, 1.0), "{}", w[0]);
+    assert_eq!(w[0]["message"], "L3: 2 loose pieces (2400 mm²) were left out");
+
+    let below = run(&mut s, "fab.slice", with(json!({"loose": "drop_below", "loose_area": 1000})));
+    let n = names(&below);
+    assert_eq!(n.len(), 2 + 6 * 2, "{n:?}");
+    assert!(n.contains(&"L3a".to_string()) && n.contains(&"L3b".to_string()) && !n.contains(&"L3c".to_string()), "{n:?}");
+    let w = warnings(&below, "loose_dropped");
+    assert_eq!(w.len(), 6);
+    assert_eq!(w[0]["pieces"], 1);
+    assert_eq!(w[0]["message"], "L3: 1 loose piece (900 mm²) was left out");
+    assert_eq!(warnings(&below, "falls_apart")[0]["pieces"], 2);
+}
+
+/// A bad `loose` or `loose_area` is refused; drop_below needs its area.
+#[test]
+fn bad_loose_values_are_refused() {
+    let mut s = three_piece_block();
+    for (p, want) in [
+        (json!({"loose": "drop_some"}), "drop_some"),
+        (json!({"loose": "drop_below"}), "`loose` drop_below needs `loose_area`"),
+        (json!({"loose": "drop_below", "loose_area": 0}), "`loose_area` is out of range: it must be more than 0"),
+        (json!({"loose": "drop_below", "loose_area": -5}), "`loose_area` is out of range"),
+        (json!({"loose": "drop_below", "loose_area": "big"}), "invalid type: string \"big\""),
+    ] {
+        let e = s.execute("fab.slice", &p).unwrap_err().to_string();
+        assert!(e.contains(want), "{p}: {e}");
+    }
+}
+
 #[test]
 fn the_parts_follow_a_parameter_change() {
     let mut s = Session::default();

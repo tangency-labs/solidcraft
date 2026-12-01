@@ -14,7 +14,7 @@ use solidcraft_kernel::fab::{self as kfab, FabResult, FabSettings, FlatError, Ma
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::fab::{
-    FabAxis, FabDoesNotFit, FabExportParams, FabExportResult, FabFile, FabFormat, FabMachine, FabPartInfo, FabSettingsParams, FabSheetInfo,
+    FabAxis, FabDoesNotFit, FabExportParams, FabExportResult, FabFile, FabFormat, FabLoose, FabMachine, FabPartInfo, FabSettingsParams, FabSheetInfo,
     FabSliceParams, FabSliceResult, FabStyle, FabWarning, read,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -33,6 +33,8 @@ macro_rules! settings_doc {
     wall? (material round holes, spacer ring width, default 4); plate_margin? (base/back, default 10); guide_outline? (stacked: engrave where the next layer goes, default true); \
     machine?: laser|cnc (default laser); kerf? (laser, default 0.15); tool_diameter? (cnc bit, default 3.175); \
     mesh_gap? (mesh bodies: open gaps up to this many mm are closed with straight lines, wider ones refuse; 0 never; default automatic, 5 % of the mesh's largest side and at least 1); \
+    loose?: keep|drop_below|drop_all (pieces of a slice besides its largest that no slot or plate holds: keep them as parts, drop those under loose_area, or drop them all; default keep); \
+    loose_area? (mm², needed with loose drop_below); \
     sheet_width?, sheet_height? (default 600 x 400); gap? (between the machine's paths, default 3); margin? (from the sheet edge to the machine's path, default 5); labels? (engrave part names, default true); label_height? (default 5)"
     };
 }
@@ -101,6 +103,12 @@ pub(crate) fn settings(p: &FabSettingsParams) -> (FabSettings, SheetSettings) {
         plate_margin: p.plate_margin.unwrap_or(d.plate_margin),
         guide_outline: p.guide_outline.unwrap_or(d.guide_outline),
         mesh_gap: p.mesh_gap.or(d.mesh_gap),
+        loose: match p.loose.unwrap_or_default() {
+            FabLoose::Keep => kfab::Loose::Keep,
+            // a missing area is refused before the slicing ([`run_slice`]); NaN never passes the kernel's check
+            FabLoose::DropBelow => kfab::Loose::DropBelow { area: p.loose_area.unwrap_or(f64::NAN) },
+            FabLoose::DropAll => kfab::Loose::DropAll,
+        },
         ..d
     };
     let sd = kfab::DEFAULT_SHEETS;
@@ -133,6 +141,7 @@ fn param_name(setting: &str) -> &str {
     match setting {
         "width" => "sheet_width",
         "height" => "sheet_height",
+        "loose" => "loose_area",
         other => other,
     }
 }
@@ -221,7 +230,9 @@ fn warning(w: &Warning) -> FabWarning {
             d.insert("part".into(), json!(part));
             d.insert("pieces".into(), json!(pieces));
             d.insert("area".into(), json!(area));
-            ("loose_dropped", format!("{part}: {pieces} loose pieces ({area:.0} mm²) were left out"))
+            let what = if *pieces == 1 { "1 loose piece".to_string() } else { format!("{pieces} loose pieces") };
+            let were = if *pieces == 1 { "was" } else { "were" };
+            ("loose_dropped", format!("{part}: {what} ({area:.0} mm²) {were} left out"))
         }
         Warning::DowelsShort { placed, wanted } => {
             d.insert("placed".into(), json!(placed));
@@ -327,6 +338,9 @@ fn body_of(s: &Session, p: &FabSettingsParams, cmd: &str) -> Result<(String, sol
 /// The body cut into parts.
 fn run_slice(s: &Session, p: &FabSettingsParams, cmd: &str) -> Result<(String, FabResult, SheetSettings)> {
     let (name, body) = body_of(s, p, cmd)?;
+    if p.loose == Some(FabLoose::DropBelow) && p.loose_area.is_none() {
+        return Err(bad(cmd, "`loose` drop_below needs `loose_area`, the area (mm²) under which a loose piece is left out"));
+    }
     let (fs, ss) = settings(p);
     let res = kfab::slice_body(&body, &fs).map_err(|e| kernel(cmd, e))?.map_err(|e| refusal(cmd, &e, None, &ss))?;
     Ok((name, res, ss))

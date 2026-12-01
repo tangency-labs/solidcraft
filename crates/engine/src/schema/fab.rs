@@ -54,6 +54,20 @@ pub enum FabMachine {
     Cnc,
 }
 
+/// What happens to loose pieces: the pieces of a slice besides its largest one that nothing
+/// holds in place (no slot crosses them, no plate carries them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FabLoose {
+    /// Every piece becomes a part.
+    #[default]
+    Keep,
+    /// Loose pieces smaller than `loose_area` are left out.
+    DropBelow,
+    /// Every loose piece is left out.
+    DropAll,
+}
+
 /// The slicing and sheet settings both commands read. Every length is in mm; a key left out
 /// takes its default.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
@@ -145,6 +159,15 @@ pub struct FabSettingsParams {
     /// solid bodies.
     #[serde(default)]
     pub mesh_gap: Option<f64>,
+    /// Loose pieces: keep them as parts, drop those smaller than `loose_area`, or drop them all.
+    /// The largest piece of a slice always stays, and so does a piece a slot or plate holds.
+    /// Default: keep.
+    #[serde(default)]
+    pub loose: Option<FabLoose>,
+    /// With `loose` drop_below (and needed there): the area (mm²) under which a loose piece is
+    /// left out, more than 0 and at most 100000000. Ignored with the other `loose` choices.
+    #[serde(default)]
+    pub loose_area: Option<f64>,
 }
 
 /// What `fab.slice` reads: the settings, and what to return besides the parts.
