@@ -7263,7 +7263,7 @@ fn a_hole_whose_two_points_merge_keeps_the_face_names_of_the_surviving_point() {
     run(&mut s, "sketch.finish", json!({}));
     let bevel = s.model.results.iter().find(|r| r.name == "Bevel").cloned().unwrap();
     assert_eq!((bevel.error, bevel.warning), (None, None), "the chamfer still finds the bore's edge");
-    let faces = run(&mut s, "model.faces", json!({}));
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
     let names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
     assert!(names.iter().any(|n| n.contains(":point:l1.end:")), "{names:?}");
     assert!(!names.iter().any(|n| n.contains("c1.center")), "{names:?}");
