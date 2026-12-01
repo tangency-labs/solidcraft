@@ -21,8 +21,7 @@ use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_primitives::{
-    create_box, create_cone, create_cylinder, create_partial_cylinder, create_partial_sphere,
-    create_sphere,
+    create_box, create_cone, create_cylinder, create_partial_cylinder,
 };
 use solidcore::query::brep::calculate_tight_bounding_box;
 use solidcore::query::edge as qe;
@@ -151,6 +150,7 @@ fn cone_and_cylinder_faces_keep_the_box_of_every_entity() {
 /// time or calling `face_directed_max`.
 #[test]
 fn sphere_faces_keep_the_box_of_every_entity_without_re_solving_edges() {
+    use solidcore::primitive::api_primitives::{create_partial_sphere, create_sphere};
     let mut k = Kernel::default();
 
     for deg in [0.0_f64, 18.0, 25.0, 89.0] {

@@ -623,10 +623,10 @@ pub(crate) fn sphere_face_into_brep_box(
     brep_bbox: &mut Extent3d,
 ) -> Result<bool> {
     let b = lb.get();
-    check_face_coordinates(k, b, f, OP_TIGHT)?;
     if !matches!(face_surface(b, f, OP_TIGHT)?.kind(), SurfaceKind::Sphere(_)) {
         return Ok(false);
     }
+    check_face_coordinates(k, b, f, OP_TIGHT)?;
     let edges = face_edges(b, f)?;
     if edges.is_empty() {
         return Ok(false);
@@ -765,6 +765,7 @@ pub fn calculate_tight_bounding_box_into(
     let uv_domain = b.face(f)?.uv_domain;
     if all_edges_boxed {
         let levels = face_bbox;
+        let mut grown = face_bbox;
         let done = match surface.kind() {
             SurfaceKind::Cone(cone) => cone_tight_box_complete(
                 k,
@@ -774,7 +775,7 @@ pub fn calculate_tight_bounding_box_into(
                 &uv_domain,
                 face_zone_tol_3d,
                 &levels,
-                &mut face_bbox,
+                &mut grown,
             )?,
             SurfaceKind::Sphere(sphere) => sphere_tight_box_complete(
                 k,
@@ -783,11 +784,12 @@ pub fn calculate_tight_bounding_box_into(
                 sphere,
                 &uv_domain,
                 face_zone_tol_3d,
-                &mut face_bbox,
+                &mut grown,
             )?,
             _ => false,
         };
         if done {
+            face_bbox = grown;
             *out = face_bbox;
             return Ok(());
         }
@@ -1051,7 +1053,7 @@ fn cone_tight_box_complete(
     Ok(true)
 }
 
-/// For a [`Sphere`] face whose edges all have tight boxes, any linear height `S(u, v) . dir`
+/// For a [`crate::surface::sphere::Sphere`] face whose edges all have tight boxes, any linear height `S(u, v) . dir`
 /// on the sphere `O + r n(u, v)` has unique interior critical points where the surface normal
 /// aligns with `±dir` — i.e., the six cardinal points `O ± r e_i` for the coordinate axes —
 /// so every extremum over the face lies either at one of those six cardinal points, on the
