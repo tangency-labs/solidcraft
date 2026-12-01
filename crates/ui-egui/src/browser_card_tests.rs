@@ -2262,15 +2262,12 @@ fn component_rows_carry_the_identification_colour() {
     assert_eq!(component_colour_bar(&h.app, 0), None, "still not the design row");
     h.app.run("inspect.colored_components", json!({"enabled": false})).unwrap();
     assert_eq!(bar(&h), None);
-    // Preferences › Interface keeps the plain rows for whoever wants them (#16677).
+    // A colour of its own marks the row whatever the switch says, so the mark follows the colour.
     h.app.run("component.set_color", json!({"component": component, "color": [12, 34, 56]})).unwrap();
-    assert_eq!(h.call("ui.prefs", json!({"browser_component_colors": false}))["ok"], true);
-    assert_eq!(bar(&h), None, "the preference takes the colours off the rows");
     h.app.run("inspect.colored_components", json!({"enabled": true})).unwrap();
-    assert_eq!(bar(&h), None, "Component Colors does not put them back");
+    assert_eq!(bar(&h), Some(Color32::from_rgb(12, 34, 56)), "its own colour wins over the automatic one");
     h.app.run("inspect.colored_components", json!({"enabled": false})).unwrap();
-    assert_eq!(h.call("ui.prefs", json!({"browser_component_colors": true}))["ok"], true);
-    assert_eq!(bar(&h), Some(Color32::from_rgb(12, 34, 56)), "and back on, the colour returns");
+    assert_eq!(bar(&h), Some(Color32::from_rgb(12, 34, 56)), "and stays when the switch goes off");
     // The tree draws with the colour in place: the component's row is still there.
     h.settle();
     let rows = drawn_rows();

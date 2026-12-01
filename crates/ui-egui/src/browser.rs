@@ -2037,13 +2037,12 @@ fn component_name(app: &SolveApp, id: u64) -> String {
 
 /// The identification colour a component's rows are marked with (#16677): the colour it was
 /// given, or, while Component Colors is on, the automatic colour the 3D view tints its bodies
-/// with. None for the design row, for a component left on its automatic colour while the switch
-/// is off, and while the Browser's component colours are turned off in Preferences
-/// (`browser_component_colors`, #16677). The row draws it as a bar down its left edge, left of
-/// every control it has, so it marks the row without crowding the select button, the icon or the
-/// name; the appearance swatch the Render workspace draws in place of the icon keeps its own slot.
+/// with. None for the design row and for a component left on its automatic colour while the
+/// switch is off. The row draws it as a bar down its left edge, left of every control it has, so
+/// it marks the row without crowding the select button, the icon or the name; the appearance
+/// swatch the Render workspace draws in place of the icon keeps its own slot.
 fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
-    if component == 0 || !app.preferences.browser_component_colors || crate::render_workspace::active(app) {
+    if component == 0 || crate::render_workspace::active(app) {
         return None;
     }
     let own = app.session.doc.components.iter().any(|c| c.id == component && c.identification_color.is_some());
