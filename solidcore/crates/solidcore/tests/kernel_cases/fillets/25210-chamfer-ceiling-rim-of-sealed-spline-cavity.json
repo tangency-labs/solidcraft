@@ -1,0 +1,106 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b8": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b8"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b10"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  49.76117365509912,
+                  -0.02370605368446274,
+                  0.76
+                ],
+                [
+                  49.76117365509912,
+                  -0.02370605368446274,
+                  0.76
+                ]
+              ],
+              "index": 4
+            }
+          ],
+          "points": [
+            [
+              -49.55180081439797,
+              0.611932524191658,
+              0.76
+            ]
+          ],
+          "tolerance": 5.096585496406625
+        },
+        "kind": "chamfer",
+        "sizes": [
+          0.2
+        ],
+        "turn": "mitre"
+      }
+    }
+  ],
+  "case": "25210-chamfer-ceiling-rim-of-sealed-spline-cavity",
+  "expected": {
+    "body_count": 1,
+    "method": "On the plate's outer cubic Bezier spans, integrating (x dy - y dx)/2 gives area A = 1605.62243752 mm^2. After 12 midpoint subdivisions per span, the sum of chords and the sum of control-polygon lengths bound the perimeter L between 210.45500504 and 210.45500602 mm. For inset w = 0.24, the cavity area is A - w L + pi w^2 and its height is 0.52. The right-triangle chamfer of leg d = 0.2 adds (d^2/2) (L - 2 pi (w + d/3)), using the perimeter through its centroid. The solid volume is A - 0.52 (A - w L + pi w^2) plus that chamfer. For the volume tolerance, allow the operand's 0.00002 mm linear tolerance over the cavity side, the ceiling's modified strip and the bevel: 0.00002 L (0.52 + d + d sqrt(2)) < 0.00423 mm^3.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#25210"
+    ],
+    "tolerance": {
+      "abs_mm": 0.0043
+    },
+    "volume_mm3": 801.040020957,
+    "what": "A 100 by 20 mm spline plate is 1 mm thick, with a sealed cavity inset 0.24 mm on every side. Chamfer the concave edge where its ceiling meets its side by 0.2 mm. This adds material around the cavity."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "25210-chamfer-ceiling-rim-of-sealed-spline-cavity.bodies.json.gz",
+  "result": [
+    {
+      "body": "Part",
+      "made": "b11"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#25210"
+  ],
+  "ungraded": [],
+  "what": "A 100 by 20 mm spline plate is 1 mm thick, with a sealed cavity inset 0.24 mm on every side. Chamfer the concave edge where its ceiling meets its side by 0.2 mm. This adds material around the cavity.",
+  "why_not": []
+}
