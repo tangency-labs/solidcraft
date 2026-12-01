@@ -6508,7 +6508,6 @@ dependencies = [
 name = "solidcraft-kernel-api"
 version = "0.53.0"
 dependencies = [
- "cadmpeg-ir",
  "serde",
  "serde_json",
  "solidcore-record",
