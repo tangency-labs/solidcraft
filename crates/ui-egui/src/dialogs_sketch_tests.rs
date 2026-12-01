@@ -112,7 +112,20 @@ form_case!(scale, "sketch.scale", ["Factor"]);
 form_case!(offset, "sketch.offset", ["Direction", "Distance", "Instances"]);
 form_case!(mirror, "sketch.mirror", []);
 form_case!(move_copy, "sketch.move", ["Position", "Angle"]);
-form_case!(rectangular_pattern, "sketch.pattern.rectangular", ["Quantity", "Spacing", "Alignment", "Quantity 2", "Spacing 2", "Alignment 2"]);
+form_case!(
+    rectangular_pattern,
+    "sketch.pattern.rectangular",
+    [
+        "ui.pattern_distance_type",
+        "ui.quantity",
+        "ui.spacing",
+        "pattern.alignment",
+        "ui.pattern_distance_type_2",
+        "ui.quantity_2",
+        "ui.spacing_2",
+        "pattern.alignment_2"
+    ]
+);
 form_case!(circular_pattern, "sketch.pattern.circular", ["Quantity", "Total angle", "Alignment"]);
 form_case!(fillet, "sketch.fillet", ["Radius"]);
 form_case!(chamfer_equal, "sketch.chamfer.equal_distance", ["Chamfer Type", "Distance"]);
@@ -698,17 +711,17 @@ fn rectangular_pattern_quantity_arrows_keep_both_directions_within_the_copy_limi
         other => panic!("not a sketch pattern window: {other:?}"),
     };
     let (one, _) = counts(&h);
-    h.step(&json!({"click":{"handle":"dialog:Quantity 2 up"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity_2 up"}})).unwrap();
     assert_eq!(counts(&h), (one.clone(), "2".into()));
     if let Some(Kind::SketchModify(Mod::PatternRect { count, count2, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
         (*count, *count2) = ("250".into(), "2".into());
     }
     h.frames(2);
     // 250 × 2 is the 500 copies a sketch pattern makes at most.
-    h.step(&json!({"click":{"handle":"dialog:Quantity up"}})).unwrap();
-    h.step(&json!({"click":{"handle":"dialog:Quantity 2 up"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity up"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity_2 up"}})).unwrap();
     assert_eq!(counts(&h), ("250".into(), "2".into()));
-    h.step(&json!({"click":{"handle":"dialog:Quantity down"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity down"}})).unwrap();
     assert_eq!(counts(&h), ("249".into(), "2".into()));
 }
 

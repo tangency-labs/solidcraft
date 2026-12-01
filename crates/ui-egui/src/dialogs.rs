@@ -4775,6 +4775,15 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     d.pick_refused = None;
 }
 
+/// The distance types a rectangular pattern direction offers, in the order of
+/// [`PatternDistance`]'s words: the solid and the sketch Rectangular Pattern windows show the same.
+pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
+    (PatternDistance::CountSpacing, "ui.pattern_count_spacing"),
+    (PatternDistance::CountExtent, "ui.pattern_count_extent"),
+    (PatternDistance::SpacingExtent, "ui.pattern_spacing_extent"),
+    (PatternDistance::CountList, "ui.pattern_count_list"),
+];
+
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
 pub(crate) fn pattern_distance(extra: &serde_json::Map<String, Value>, index: usize) -> PatternDistance {
