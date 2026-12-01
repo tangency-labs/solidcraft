@@ -108,8 +108,9 @@ SolidCraft changes to egui and eframe:
   on an iPad sends key events without them when Apple Pencil's Scribble writes into the text
   agent, and web-sys's `KeyboardEvent::key` then throws in the middle of eframe's keydown
   listener while it holds the runner. The lock was never let go, so every later event was dropped
-  and the app froze until a reload (#24020). No test: eframe's web code has none, as it runs only
-  in a browser.
+  and the app froze until a reload (#24020). A keydown without a `key` clears the text agent the
+  way a named key does, so a later correction (`insertReplacementText`) isn't worked out against
+  stale text. No test: eframe's web code has none, as it runs only in a browser.
 - `crates/egui/src/data/input/pointer_button.rs`, `crates/egui-winit/src/lib.rs`,
   `crates/eframe/src/web/input.rs`: mice with more than five buttons. `PointerButton` has
   `Extra3` to `Extra13` (buttons 6 to 16; `NUM_POINTER_BUTTONS` is 16), `PointerButton::ALL`,

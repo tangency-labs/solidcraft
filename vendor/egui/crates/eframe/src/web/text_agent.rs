@@ -425,8 +425,11 @@ impl InputState {
         if event.is_composing() || !matches!(special_case, KeydownSpecialCase::None) {
             true
         } else {
-            // SolidCraft: the key may be missing (#24020).
-            if super::key_field(&event, "key").chars().count() > 1
+            // SolidCraft: the key may be missing (#24020). A key without a name is cleared for
+            // like a named one, so a later correction doesn't diff against stale text.
+            let key = super::key_field(&event, "key");
+            if key.is_empty()
+                || key.chars().count() > 1
                 || event.ctrl_key()
                 || event.alt_key()
                 || event.meta_key()
