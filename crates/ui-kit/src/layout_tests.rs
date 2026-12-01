@@ -230,13 +230,13 @@ fn mouse_mapping_paints_a_headerless_card_and_keycaps_beside_the_figure() {
             .iter()
             .find(|shape| {
                 matches!(&shape.shape, egui::Shape::Rect(rect)
-            if rect.fill == t.table_fill() && rect.rect.contains_rect(viewport))
+            if rect.fill == t.card_fill && rect.rect.contains_rect(viewport))
             })
             .expect("the mapping table paints its card");
         assert!(card.clip_rect.contains_rect(viewport), "the card is visible beside the picture: {card:?}");
         assert!(
             !output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-            if rect.fill == t.text.gamma_multiply(0.08) && rect.rect.intersects(viewport))),
+            if rect.fill == t.card_fill.lerp_to_gamma(t.form_primary, 0.06) && rect.rect.intersects(viewport))),
             "no header band"
         );
         let first = registry::rect_of("dialog:table:mouse_mapping:0").unwrap();
