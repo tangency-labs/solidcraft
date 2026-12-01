@@ -4665,6 +4665,7 @@
   "prefs.quick_menu_after_selection": "Quick menu after a selection",
   "prefs.selection_breadcrumbs": "Selection breadcrumbs",
   "prefs.selection_breadcrumbs_at_pointer": "Show breadcrumbs beside the pointer",
+  "prefs.selection_toolbar_extra": "Extra selection toolbar actions",
   "ui.selection_crumb_face": "Face",
   "ui.selection_crumb_edge": "Edge",
   "ui.selection_crumb_vertex": "Vertex",
