@@ -398,7 +398,7 @@ pub(crate) fn attach(app: &mut SolveApp) {
     if let Some(old) = app.edit_in_place.active.as_ref().filter(|c| crate::documents::same_path(&c.part, &context.part)) {
         context.opened |= old.opened;
     }
-    let camera = context.camera;
+    let camera = context.camera.take();
     app.edit_in_place.active = Some(context);
     if let Some(camera) = camera {
         app.cam = camera;
