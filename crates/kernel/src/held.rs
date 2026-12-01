@@ -665,4 +665,23 @@ mod tests {
         let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
     }
+
+    /// A body a registered kernel holds is stored in that kernel's form for the model cache and
+    /// read back by that kernel, with no record made either way; a build without that kernel
+    /// misses the cache (the design replays).
+    #[test]
+    fn a_registered_kernel_reads_back_the_bodies_it_stored() {
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        let (bytes, back) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            let boxed = crate::box_solid(Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)).unwrap();
+            let bytes = crate::encode_native_body(&boxed).unwrap();
+            let back = crate::decode_native_body(&bytes).unwrap();
+            (bytes, back)
+        });
+        let probe = back.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).expect("the probe holds what it read back");
+        let bounds = back.outline_bounds();
+        assert_eq!((bounds.min, bounds.max), (Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)));
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+        assert!(crate::decode_native_body(&bytes).is_err(), "without the probe kernel the cache misses");
+    }
 }
