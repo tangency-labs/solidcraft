@@ -5738,6 +5738,29 @@ mod tests {
         assert_eq!(h.app.session.active_component, 0);
         assert!(h.app.session.active_occurrence_path.is_none());
         assert!(h.app.body_visible(&bodies_b[0]), "the assembly becomes visible again");
+
+        // A second instance of the same component must get a distinct part view and transform.
+        let copy = h.app.run(
+            "occurrence.copy",
+            json!({"occurrence": occ_a, "translate": [0, 0, 30]}),
+        ).unwrap()["occurrence"].as_u64().unwrap();
+        let copy_path = vec![copy];
+        let copy_placement = h.app.session.occurrence_placement(&copy_path).unwrap();
+        let original_view_subject = h.app.docs.views.views().iter()
+            .find(|view| view.id != assembly_view && view.subject.as_deref().is_some_and(|subject| subject.contains(&occ_a.to_string())))
+            .and_then(|view| view.subject.clone());
+
+        let menu = items(&h.app, &Target::Occurrence { path: copy_path.clone() });
+        let open_copy = menu.iter().find(|item| item.id == "ui.openPartInPosition")
+            .expect("the repeated instance also offers Open Part in Position")
+            .clone();
+        run_item(&mut h.app, &open_copy, Pos2::ZERO);
+        assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some(copy_path.as_slice()));
+        assert_eq!(h.app.session.occurrence_placement(&copy_path).unwrap().world, copy_placement.world);
+        assert_ne!(h.app.docs.views.active().subject, original_view_subject, "each occurrence owns a distinct view subject");
+        assert_eq!(h.app.session.uid, session);
+        assert!(crate::documents::finish_embedded_part(&mut h.app));
+        assert_eq!(h.app.docs.views.active().id, assembly_view);
     }
 
     #[test]
