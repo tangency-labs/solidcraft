@@ -1084,6 +1084,18 @@ fn build_to(
             return Err(bad(CMD, format!("copy geometry differs for body {}", body.name)));
         }
     }
+    // What the source placement hides, its copy hides (#25107).
+    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none()) {
+        let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
+        let before = s.placed_body_names();
+        scratch.hide_copied_bodies(
+            &before,
+            &s.visibility.hidden_bodies,
+            (&from, &clone_path),
+            |b| bodies.get(b).cloned(),
+            |o| occurrences.get(&o).copied(),
+        );
+    }
     scratch.selection = vec![Sel::Occurrence { path: clone_path }];
     let out = super::component::reply(PasteNewResult {
         component: root,
