@@ -26,7 +26,8 @@ use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 #[path = "wire_dual.rs"]
 mod dual;
 use dual::{Dual, Num, V};
-use solidcraft_kernel::services::constraint::{self, circle_points, circumcenter, circumradius, size, unit, weight};
+use solidcraft_kernel::planar::{arc_circle_points, circle_points, plane_normal, plane_point};
+use solidcraft_kernel::services::constraint::{self, circumcenter, circumradius, size, unit, weight};
 
 /// Every residual below this (mm) ends the solve.
 const TOL: f64 = 1e-10;
@@ -221,7 +222,7 @@ impl PlaneOf {
     pub fn frame(&self) -> Option<(Vec3, Vec3)> {
         match self {
             PlaneOf::Origin(p) => Some((Vec3::ZERO, p.normal())),
-            PlaneOf::Model(m) => m.resolved.map(|p| (p.origin, constraint::plane_normal(&p))),
+            PlaneOf::Model(m) => m.resolved.map(|p| (p.origin, plane_normal(&p))),
         }
     }
     /// Whether these references currently identify the same origin plane or model target.
@@ -688,6 +689,9 @@ pub struct WireConstraint {
     /// A driven (reference) dimension: it measures, it does not constrain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub driven: bool,
+    /// For a driven dimension: the read-only parameter name exposing its measured value (#14426).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driven_param: Option<String>,
 }
 
 /// How a 3D solve went: apart from the planar sketch's report, whose freedoms and failures it
@@ -945,7 +949,7 @@ impl Sketch {
         if p.index == 0
             && let Some(q) = ids.points.get(p.wire.as_str()).and_then(|i| self.points.get(*i))
         {
-            return Some(Op::Fixed(constraint::plane_point(&frame, q.pos)));
+            return Some(Op::Fixed(plane_point(&frame, q.pos)));
         }
         // A 2D line's ends, for a line operand.
         match ids.curves.get(p.wire.as_str()).and_then(|i| self.curves.get(*i)).map(|c| &c.kind) {
@@ -957,7 +961,7 @@ impl Sketch {
                 } else {
                     return None;
                 };
-                self.points.get(i).map(|q| Op::Fixed(constraint::plane_point(&frame, q.pos)))
+                self.points.get(i).map(|q| Op::Fixed(plane_point(&frame, q.pos)))
             }
             _ => None,
         }
@@ -994,16 +998,14 @@ impl Sketch {
         let frame = self.frame.0?;
         let pos = |i: usize| self.points.get(i).map(|q| q.pos);
         match &self.curves.get(*ids.curves.get(id)?)?.kind {
-            crate::model::CurveKind::Line { a, b } => {
-                Some(vec![Op::Fixed(constraint::plane_point(&frame, pos(*a)?)), Op::Fixed(constraint::plane_point(&frame, pos(*b)?))])
-            }
+            crate::model::CurveKind::Line { a, b } => Some(vec![Op::Fixed(plane_point(&frame, pos(*a)?)), Op::Fixed(plane_point(&frame, pos(*b)?))]),
             crate::model::CurveKind::Circle { c, r } => {
-                let c = constraint::plane_point(&frame, pos(*c)?);
+                let c = plane_point(&frame, pos(*c)?);
                 Some(circle_points(c, frame.x, frame.y, *r, 0.0).into_iter().map(Op::Fixed).collect())
             }
             crate::model::CurveKind::Arc { c, a, .. } => {
                 let (c2, a2) = (pos(*c)?, pos(*a)?);
-                Some(constraint::arc_circle_points([c2.x, c2.y], [a2.x, a2.y], &frame).into_iter().map(Op::Fixed).collect())
+                Some(arc_circle_points([c2.x, c2.y], [a2.x, a2.y], &frame).into_iter().map(Op::Fixed).collect())
             }
             _ => None,
         }
@@ -1087,7 +1089,7 @@ impl Sketch {
         }
         let id = self.fresh("k")?;
         let param = if driven || !kind.is_dimension() { None } else { param };
-        self.wire_constraints.push(WireConstraint { id: id.clone(), kind, param, driven });
+        self.wire_constraints.push(WireConstraint { id: id.clone(), kind, param, driven, driven_param: None });
         Ok(id)
     }
 
@@ -1185,6 +1187,42 @@ impl Sketch {
             .collect()
     }
 
+    /// Read-only parameter names exposed by driven dimensions, planar and 3D (#14426).
+    pub fn driven_dimension_params(&self) -> Vec<&String> {
+        self.constraints
+            .iter()
+            .filter(|c| c.driven)
+            .filter_map(|c| c.driven_param.as_ref())
+            .chain(self.wire_constraints.iter().filter(|c| c.driven).filter_map(|c| c.driven_param.as_ref()))
+            .collect()
+    }
+
+    /// Mutable view of [`Sketch::driven_dimension_params`] (for renaming them).
+    pub fn driven_dimension_params_mut(&mut self) -> Vec<&mut Option<String>> {
+        self.constraints
+            .iter_mut()
+            .filter(|c| c.driven)
+            .map(|c| &mut c.driven_param)
+            .chain(self.wire_constraints.iter_mut().filter(|c| c.driven).map(|c| &mut c.driven_param))
+            .collect()
+    }
+
+    /// Named driven dimensions as `(constraint_id, param_name, measured_value, is_angle)`, planar
+    /// and 3D (#14426).
+    pub fn driven_dimensions(&self) -> Vec<(&str, &str, Option<f64>, bool)> {
+        self.constraints
+            .iter()
+            .filter(|c| c.driven)
+            .filter_map(|c| c.driven_param.as_deref().map(|name| (c.id.as_str(), name, c.kind.value(), c.kind.is_angle())))
+            .chain(
+                self.wire_constraints
+                    .iter()
+                    .filter(|c| c.driven)
+                    .filter_map(|c| c.driven_param.as_deref().map(|name| (c.id.as_str(), name, c.kind.value(), c.kind.is_angle()))),
+            )
+            .collect()
+    }
+
     /// The expressions placing 3D points, each with what it sets.
     pub fn wire_point_exprs(&self) -> Vec<(&'static str, &String)> {
         self.wire_constraints
@@ -1212,21 +1250,34 @@ impl Sketch {
     /// Join drawn 3D curves that meet: each end of the curves `ids` (a 3D point is its own end)
     /// that is at the same place as an end of another drawn curve, in the same space, gets a
     /// Coincident with it, unless the two are joined already. Lines drawn end to end, one call
-    /// or one segment at a time, stay joined when their constraints are solved. Returns the
-    /// constraints added.
+    /// or one segment at a time, stay joined when their constraints are solved. Ink strokes
+    /// do not get automatic joints. Returns the constraints added.
     pub fn join_drawn_ends(&mut self, ids: &[String]) -> Result<Vec<String>> {
-        let ends: Vec<(WirePoint, Vec3, crate::WireSpace)> = self
+        struct End {
+            point: WirePoint,
+            at: Vec3,
+            space: crate::WireSpace,
+            joinable: bool,
+        }
+        let ends: Vec<End> = self
             .wires
             .iter()
             .filter(|w| w.link.is_none() && !w.fit.is_empty())
             .flat_map(|w| {
                 let last = w.fit.len() - 1;
                 let idx: Vec<usize> = if last == 0 { vec![0] } else { vec![0, last] };
-                idx.into_iter().filter_map(move |index| w.fit.get(index).map(|at| (WirePoint { wire: w.id.clone(), index }, *at, w.space)))
+                idx.into_iter().filter_map(move |index| {
+                    w.fit.get(index).map(|&at| End {
+                        point: WirePoint { wire: w.id.clone(), index },
+                        at,
+                        space: w.space,
+                        joinable: w.ink_diameter.is_none(),
+                    })
+                })
             })
             .collect();
-        // The ends already joined, as sets.
-        let slot: HashMap<&WirePoint, usize> = ends.iter().enumerate().map(|(i, e)| (&e.0, i)).collect();
+        // Include explicitly joined ink ends when finding which ends already move together.
+        let slot: HashMap<&WirePoint, usize> = ends.iter().enumerate().map(|(i, e)| (&e.point, i)).collect();
         let mut parent: Vec<usize> = (0..ends.len()).collect();
         for c in &self.wire_constraints {
             if let WireConstraintKind::Coincident { a, b } = &c.kind
@@ -1235,10 +1286,10 @@ impl Sketch {
                 union(&mut parent, *i, *j);
             }
         }
-        // Ends sorted along x, so each looks only at its near neighbours.
-        let mut order: Vec<usize> = (0..ends.len()).collect();
+        // Only ordinary ends can get automatic joints. Sort them along x to search nearby ends.
+        let mut order: Vec<usize> = ends.iter().enumerate().filter_map(|(i, e)| e.joinable.then_some(i)).collect();
         order.sort_by(|a, b| {
-            let (pa, pb) = (ends.get(*a).map_or(0.0, |e| e.1.x), ends.get(*b).map_or(0.0, |e| e.1.x));
+            let (pa, pb) = (ends.get(*a).map_or(0.0, |e| e.at.x), ends.get(*b).map_or(0.0, |e| e.at.x));
             pa.total_cmp(&pb)
         });
         let rank: Vec<usize> = {
@@ -1252,21 +1303,23 @@ impl Sketch {
         };
         let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
         let mut pairs = Vec::new();
-        for (i, (p, at, space)) in ends.iter().enumerate() {
-            if !wanted.contains(p.wire.as_str()) {
+        for (i, end) in ends.iter().enumerate() {
+            if !end.joinable || !wanted.contains(end.point.wire.as_str()) {
                 continue;
             }
-            let near = |j: &usize| ends.get(*j).is_some_and(|(q, b, s)| q.wire != p.wire && s == space && at.dist(*b) < MEET);
+            let near = |j: &usize| {
+                ends.get(*j).is_some_and(|other| other.point.wire != end.point.wire && other.space == end.space && end.at.dist(other.at) < MEET)
+            };
             let k = rank.get(i).copied().unwrap_or(0);
-            let below = order.get(..k).unwrap_or(&[]).iter().rev().take_while(|j| ends.get(**j).is_some_and(|e| at.x - e.1.x < MEET));
-            let above = order.get(k + 1..).unwrap_or(&[]).iter().take_while(|j| ends.get(**j).is_some_and(|e| e.1.x - at.x < MEET));
+            let below = order.get(..k).unwrap_or(&[]).iter().rev().take_while(|j| ends.get(**j).is_some_and(|e| end.at.x - e.at.x < MEET));
+            let above = order.get(k + 1..).unwrap_or(&[]).iter().take_while(|j| ends.get(**j).is_some_and(|e| e.at.x - end.at.x < MEET));
             let mut found: Vec<usize> = below.chain(above).copied().filter(near).collect();
             found.sort_unstable();
             for j in found {
                 if find(&mut parent, i) != find(&mut parent, j) {
                     union(&mut parent, i, j);
                     if let (Some(a), Some(b)) = (ends.get(j), ends.get(i)) {
-                        pairs.push((a.0.clone(), b.0.clone()));
+                        pairs.push((a.point.clone(), b.point.clone()));
                     }
                 }
             }

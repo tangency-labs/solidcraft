@@ -101,6 +101,7 @@
 //! | [`TopologyFailure::MergeGaveNoVertex`] | `SM_ERR` |
 //! | [`TopologyFailure::MergedGroupNotOneFace`] | `SM_ERR` |
 //! | [`TopologyFailure::Missing`]         | `SM_ERR_NULL_POINTER`         |
+//! | [`TopologyFailure::NearSingularTrialInvalid`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::NewPrimaryNotOnEdge`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::NoBrepGiven`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::NoClassifiablePoint`] | `SM_ERR` |
@@ -187,6 +188,7 @@
 //! | [`TopologyFailure::TooFewEdgeuses`] | `SM_ERR` |
 //! | [`TopologyFailure::TooFewSurfaces`] | `SM_ERR_NULL_POINTER` |
 //! | [`TopologyFailure::TooManyOutputSlots`] | `SM_ERR_OUT_OF_MEMORY` |
+//! | [`TopologyFailure::TouchPointNotClassified`] | `SM_ERR` |
 //! | [`TopologyFailure::TrimBoundaryNotBuilt`] | `SM_ERR` |
 //! | [`TopologyFailure::TrimCurveOffEnd`] | `SM_ERR` |
 //! | [`TopologyFailure::UnknownShellType`] | `SM_ERR` |
@@ -595,6 +597,9 @@ pub enum TopologyFailure {
     /// Something the routine needs is missing, as the phrase says (for example "the
     /// edge's curve").
     Missing(&'static str),
+    /// The near-singular affine trial image did not pass the Level 2 body check.
+    /// [`ErrorKind::InvalidInput`].
+    NearSingularTrialInvalid,
     /// The edge use the caller gave as the edge's new primary is not one of the edge's.
     NewPrimaryNotOnEdge,
     /// The caller gave no B-rep. [`ErrorKind::InvalidInput`].
@@ -887,6 +892,10 @@ pub enum TopologyFailure {
         /// A number of slots below this fits.
         fits_below: u64,
     },
+    /// A planar section's touch point (the plane touching a face at a point) could not be
+    /// classified on its face; the classification's error is kept as the cause. Class
+    /// `failed`.
+    TouchPointNotClassified,
     /// The face's oriented trim boundary could not be built; the builder's error is kept as the
     /// cause.
     TrimBoundaryNotBuilt,
@@ -1171,6 +1180,7 @@ impl TopologyFailure {
             | Self::SurfaceNotTransformable { .. }
             | Self::TestVectorZero
             | Self::TooFewEdgeuses { .. }
+            | Self::TouchPointNotClassified
             | Self::TrimBoundaryNotBuilt
             | Self::TrimCurveOffEnd { .. }
             | Self::UnknownShellType { .. }
@@ -1232,6 +1242,7 @@ impl TopologyFailure {
             | Self::EdgeuseWithoutEdge
             | Self::InvalidValue(_)
             | Self::LoopIndexOutOfRange { .. }
+            | Self::NearSingularTrialInvalid
             | Self::NewPrimaryNotOnEdge
             | Self::NoBrepGiven
             | Self::NoCurveGiven
@@ -1337,6 +1348,7 @@ impl TopologyFailure {
             | Self::LoopWithoutNormal
             | Self::LoopsMisoriented
             | Self::LoopsNotClosedOrPlanar { .. }
+            | Self::NearSingularTrialInvalid
             | Self::NewPrimaryNotOnEdge
             | Self::NoBrepGiven
             | Self::NoCurveGiven
@@ -1643,6 +1655,9 @@ impl core::fmt::Display for TopologyFailure {
                 f.write_str("merged faces that do not leave exactly one face")
             }
             Self::Missing(what) => write!(f, "{what} is missing"),
+            Self::NearSingularTrialInvalid => {
+                f.write_str("near-singular transform would produce an invalid body")
+            }
             Self::NewPrimaryNotOnEdge => {
                 f.write_str("the new primary edge use is not one of the edge's")
             }
@@ -1831,6 +1846,9 @@ impl core::fmt::Display for TopologyFailure {
                 f,
                 "{asked} curve output slots were asked for; fewer than {fits_below} fit"
             ),
+            Self::TouchPointNotClassified => {
+                f.write_str("the section's touch point could not be classified on its face")
+            }
             Self::TrimBoundaryNotBuilt => {
                 f.write_str("the face's trim boundary could not be built")
             }
@@ -2756,6 +2774,11 @@ mod tests {
             (TopologyFailure::RayHitsAtStart, SM_ERR, ErrorKind::Failed),
             (
                 TopologyFailure::TrimBoundaryNotBuilt,
+                SM_ERR,
+                ErrorKind::Failed,
+            ),
+            (
+                TopologyFailure::TouchPointNotClassified,
                 SM_ERR,
                 ErrorKind::Failed,
             ),

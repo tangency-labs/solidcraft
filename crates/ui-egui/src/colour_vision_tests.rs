@@ -5,7 +5,7 @@
 //! with their paper, Brettel on white and its own anchors.
 //!
 //! When a token edit breaks a mode here, adjust its measured variant. Shared icon accents live
-//! in `crates/look/icons/design/palette.toml`; `crates/theme/src/palettes.rs` holds the primary
+//! in `crates/color/inputs/palette.toml`; `crates/theme/src/palettes.rs` holds the primary
 //! strokes the UI tokens share with them (`icon_strokes`, held equal by an icon test) and owns the remaining UI-only colour-vision adjustments.
 
 use std::collections::BTreeSet;
@@ -518,6 +518,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("nav_tip_ink", "neutral tooltip text; words identify the control and value"),
     ("nav_tip_key_border", "neutral keycap outline; its key label carries the meaning"),
     ("nav_viewport", "neutral preview-stage background, not model or status colour"),
+    ("viewport_middle", "the user's own background colour halfway down the view (#9230); themes have none"),
     ("borders.primary", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
     ("borders.secondary", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
     ("borders.secondary_dotted", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
@@ -621,6 +622,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("dialog_label", "dense dialog field label"),
     ("selected_ink", "foreground of selected elements"),
     ("selected_bg", "background of selected elements"),
+    ("card_fill", "neutral nested card ground"),
     ("render_accent", "the Render workspace's identity colour"),
     // The window's chrome: grounds, text and borders (measured as grounds where meaning sits on them).
     ("panel_header", "chrome"),
@@ -643,6 +645,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("sel_edge_rim", "selection highlight"),
     ("hover_edge", "hover highlight"),
     ("hover_edge_halo", "hover highlight"),
+    ("hover_edge_lit", "hover highlight"),
     ("sel_profile", "selection highlight"),
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),
@@ -1068,8 +1071,8 @@ fn onyx_keeps_gold_dimensions_distinct_from_grey_construction_lines() {
     crate::test_support::host_data();
     use crate::theme_files::{OptionValue, builtin, resolve_with};
     let onyx = builtin().iter().find(|theme| theme.id == "onyx").unwrap();
-    for (foreground, gold, driven) in [("muted", [199, 178, 139], [165, 148, 116]), ("vibrant", [255, 209, 102], [255, 177, 102])] {
-        let values = std::collections::BTreeMap::from([("foreground_colours".into(), OptionValue::Choice(foreground.into()))]);
+    for (foreground, gold, driven) in [("vibrant", [255, 209, 102], [255, 177, 102])] {
+        let values = std::collections::BTreeMap::<String, OptionValue>::new();
         let t = resolve_with(onyx, &values);
         assert_eq!(rgb(t.dimension), gold, "{foreground}: retain authored dimensions");
         assert_eq!(rgb(t.dimension_driven), driven, "{foreground}: retain authored driven dimensions");
