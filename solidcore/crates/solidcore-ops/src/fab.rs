@@ -13,7 +13,7 @@
 //! The settings a slicing starts from are chosen here ([`DEFAULT_SETTINGS`], [`DEFAULT_SHEETS`]
 //! and the machines' [`DEFAULT_KERF`] and [`DEFAULT_TOOL_DIAMETER`]); the kernel holds none.
 
-use solidcore::flat::{finish, section, slice};
+use solidcore::flat::{finish, mesh_section, section, slice};
 
 pub use solidcore::flat::finish::{Machine, Sheet, SheetSettings};
 pub use solidcore::flat::slice::{
@@ -87,6 +87,31 @@ pub fn slice_body(
         Ok(Out(slice::make(&mut model, settings)))
     })?;
     Ok(out.0)
+}
+
+/// A triangle mesh cut into flat parts as `settings` say: `positions` (mm) and `triangles`
+/// (indices into them), sectioned directly ([`mesh_section::MeshSection`]) without building a
+/// B-rep. Open gaps up to `settings.mesh_gap` are bridged; the mesh's defects and the gaps
+/// closed come back as warnings.
+///
+/// # Errors
+/// None of its own (outer, the same shape as [`slice_body`]); the slicing's refusal (inner),
+/// also for a point that is not a number or a mesh that is too big.
+pub fn slice_mesh(
+    positions: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+    settings: &FabSettings,
+) -> Result<std::result::Result<FabResult, FlatError>> {
+    let mut model = match mesh_section::MeshSection::new(
+        positions,
+        triangles,
+        settings.chord,
+        settings.mesh_gap,
+    ) {
+        Ok(m) => m,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(slice::make(&mut model, settings))
 }
 
 /// The parts of `result` finished for the machine of `sheets` and packed onto sheets.
@@ -244,5 +269,109 @@ mod tests {
             "{:?}",
             res.warnings
         );
+    }
+
+    /// The box from `o` with sides `s` as a mesh: 8 corners, 12 outward triangles.
+    fn box_mesh(o: [f64; 3], s: [f64; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        let [x0, y0, z0] = o;
+        let [x1, y1, z1] = [x0 + s[0], y0 + s[1], z0 + s[2]];
+        let p = vec![
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ];
+        let t = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        (p, t)
+    }
+
+    /// A box as a mesh gives the parts the same box as a B-rep body gives, in a stack and a
+    /// waffle; a doubled triangle comes back as the mesh's repair warning, first.
+    #[test]
+    fn a_mesh_box_is_sliced_like_the_brep_box() {
+        let (o, size) = ([0.0, 0.0, 0.0], [200.0, 120.0, 80.0]);
+        let body = crate::body::make_box(o, size).unwrap();
+        let (p, mut t) = box_mesh(o, size);
+        for s in [
+            FabSettings {
+                thickness: 6.0,
+                dowels: 0,
+                ..DEFAULT_SETTINGS
+            },
+            FabSettings {
+                style: Style::Waffle,
+                axis: Axis::X,
+                thickness: 5.0,
+                count: 4,
+                ..DEFAULT_SETTINGS
+            },
+        ] {
+            let brep = slice_body(&body, &s).unwrap().unwrap();
+            let mesh = slice_mesh(&p, &t, &s).unwrap().unwrap();
+            assert_eq!(mesh.parts.len(), brep.parts.len(), "{:?}", s.style);
+            for (m, b) in mesh.parts.iter().zip(&brep.parts) {
+                assert_eq!((&m.name, m.kind), (&b.name, b.kind));
+                let (am, ab) = (part_area(&m.shape), part_area(&b.shape));
+                assert!((am - ab).abs() < 1e-6 * ab, "{}: {am} vs {ab}", m.name);
+            }
+            let kinds = |r: &FabResult| {
+                r.warnings
+                    .iter()
+                    .map(std::mem::discriminant)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(kinds(&mesh), kinds(&brep), "{:?}", mesh.warnings);
+        }
+        t.push([0, 2, 1]);
+        let s = FabSettings {
+            thickness: 6.0,
+            dowels: 0,
+            ..DEFAULT_SETTINGS
+        };
+        let res = slice_mesh(&p, &t, &s).unwrap().unwrap();
+        assert_eq!(res.parts.len(), 13);
+        assert!(
+            matches!(
+                res.warnings.first(),
+                Some(Warning::MeshRepaired { duplicates: 1, .. })
+            ),
+            "{:?}",
+            res.warnings
+        );
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| matches!(w, Warning::NotCovered { .. })),
+            "{:?}",
+            res.warnings
+        );
+        let bad = FabSettings {
+            mesh_gap: Some(-1.0),
+            ..s
+        };
+        assert!(matches!(
+            slice_mesh(&p, &t, &bad).unwrap(),
+            Err(FlatError::Setting {
+                name: "mesh_gap",
+                ..
+            })
+        ));
     }
 }
