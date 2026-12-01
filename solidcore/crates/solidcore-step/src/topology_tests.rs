@@ -2609,43 +2609,6 @@ fn a_cylinder_with_edges_across_closed_spline_seams_is_solid() {
     assert!((mass.area - 6.0 * PI).abs() < 1e-3, "{mass:?}");
 }
 
-/// A ball of radius 5 cut flat by the plane z = 3, the sphere less the cap above it, written as
-/// the flat disc of radius 4 and the rest of the sphere sharing the disc's circle (#25090). With
-/// the sphere's axis across the flat the circle winds round neither its axis nor a pole, so the
-/// sphere face is the outside of its one loop beside a plane; along z it is a latitude. Volume
-/// 4/3 π 5³ less the cap's π 2² (3·5 − 2)/3, 448π/3; area 4π 5² less the cap's 2π·5·2 plus the
-/// disc's 16π, 96π.
-#[test]
-fn a_ball_cut_flat_has_the_sphere_less_the_cap_its_one_loop_bounds() {
-    for axis in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
-        let mut w = W::default();
-        let v = w.vertex([4.0, 0.0, 3.0]);
-        let k = w.circle([0.0, 0.0, 3.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 4.0);
-        let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
-        let plane = w.plane([0.0, 0.0, 3.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-        let x = w.oe(rim, true);
-        let bx = w.bound(&[x], true, true);
-        let flat = w.face(&[bx], plane, true);
-        let reference = if axis[0] == 0.0 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
-        let a = w.axis([0.0; 3], axis, reference);
-        let sphere = w.add(format!("SPHERICAL_SURFACE('',#{a},{})", real(5.0)));
-        let x = w.oe(rim, false);
-        let bx = w.bound(&[x], true, true);
-        let rest = w.face(&[bx], sphere, true);
-        let shell = closed_shell(&mut w, &[flat, rest]);
-        let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
-        let s = one_solid(&w.file(&[solid]));
-        assert!(!s.notes.iter().any(|n| n.contains("turned over")), "axis {axis:?}: {:?}", s.notes);
-        assert_eq!(s.brep.faces.len(), 2, "axis {axis:?}");
-        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
-        assert!(body.is_manifold_solid().unwrap());
-        let mass = body.mass_properties(1e-6).unwrap();
-        let (volume, area) = (448.0 * PI / 3.0, 96.0 * PI);
-        assert!((mass.volume - volume).abs() < 1e-3, "axis {axis:?}: {mass:?}, {volume} expected");
-        assert!((mass.area - area).abs() < 1e-3, "axis {axis:?}: {mass:?}, {area} expected");
-    }
-}
-
 #[test]
 fn closed_spline_seam_mapping_preserves_sense_and_geometry() {
     let points = vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 0.]];

@@ -493,6 +493,41 @@ fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
     assert!((m.volume - volume).abs() < 0.06, "volume {} vs {volume}", m.volume);
 }
 
+/// The same on a sphere (#25090): a ball of radius 5 cut flat by the plane z = 3, written as the
+/// flat disc of radius 4 and the rest of the sphere sharing the disc's circle. With the sphere's
+/// axis along x or y the circle winds round neither its axis nor a pole, so the sphere face is
+/// the outside of its one loop beside a plane; along z the circle is a latitude, read so before.
+/// Each reads as one closed body of two faces; the circle and the rest's seam from it to the pole
+/// the rest covers as its edges; the circle's vertex and that pole. Volume 4/3·π·5³ less the
+/// cap's π·2²·(3·5 − 2)/3, so 448π/3; area 4π·5² less the cap's 2π·5·2 plus the disc's 16π, so
+/// 96π.
+#[test]
+fn a_ball_cut_flat_imports_as_the_sphere_less_the_cap_its_one_loop_bounds() {
+    use std::f64::consts::PI;
+    let (volume, area) = (448.0 * PI / 3.0, 96.0 * PI);
+    for (what, axis, reference) in [("x", "1.,0.,0.", "0.,0.,1."), ("y", "0.,1.,0.", "1.,0.,0."), ("z", "0.,0.,1.", "1.,0.,0.")] {
+        let mut t = String::from(HEAD);
+        t += "#1=CARTESIAN_POINT('',(0.,0.,3.));\n#2=DIRECTION('',(0.,0.,1.));\n#3=DIRECTION('',(1.,0.,0.));\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n#5=PLANE('',#4);\n";
+        t += "#6=CIRCLE('',#4,4.);\n#7=CARTESIAN_POINT('',(4.,0.,3.));\n#8=VERTEX_POINT('',#7);\n#9=EDGE_CURVE('',#8,#8,#6,.T.);\n";
+        t += "#10=ORIENTED_EDGE('',*,*,#9,.T.);\n#11=EDGE_LOOP('',(#10));\n#12=FACE_OUTER_BOUND('',#11,.T.);\n#13=ADVANCED_FACE('Flat',(#12),#5,.T.);\n";
+        t += &format!(
+            "#14=CARTESIAN_POINT('',(0.,0.,0.));\n#15=DIRECTION('',({axis}));\n#16=DIRECTION('',({reference}));\n#17=AXIS2_PLACEMENT_3D('',#14,#15,#16);\n#18=SPHERICAL_SURFACE('',#17,5.);\n"
+        );
+        t += "#19=ORIENTED_EDGE('',*,*,#9,.F.);\n#20=EDGE_LOOP('',(#19));\n#21=FACE_OUTER_BOUND('',#20,.T.);\n#22=ADVANCED_FACE('Rest',(#21),#18,.T.);\n";
+        t += "#23=CLOSED_SHELL('',(#13,#22));\n#24=MANIFOLD_SOLID_BREP('Ball',#23);\n#25=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#24),#70);\n";
+        t += &context(70, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        t += TAIL;
+        let imp = step_import(&t).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out")), "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((m.faces, m.edges, m.vertices, m.shells), (2, 2, 2, 1), "{what}");
+        assert!(rel(m.volume, volume) < 1e-6, "{what}: volume {} vs {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-6, "{what}: area {} vs {area}", m.area);
+    }
+}
+
 /// Two rings (tori about z: R 20 at the origin and R 30 at x = 52, both r 5) written as one
 /// body or as their overlap, each of the two faces a torus less or within a disc cut out of it
 /// by the curve the surfaces meet in: two cubic B-spline edges between (21, 0, ±4.899), built
