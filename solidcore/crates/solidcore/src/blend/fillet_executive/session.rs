@@ -3541,7 +3541,10 @@ impl<'target> FilletSession<'target> {
     /// as on the top of a block whose corners a sphere trims), the target edges of each such
     /// pair, two by two in the check's order; empty otherwise. Each pair's blends, built one
     /// after the other, meet where their surfaces cross: the later one runs on into the
-    /// earlier one's face and the two are trimmed at their mitre there.
+    /// earlier one's face and the two are trimmed at their mitre there. Also (#24996) a pair
+    /// where one blend's rail lies on the other's run-on past a free end of the other's edge
+    /// (two rounds of one radius on collinear edges): one surface there, built one after the
+    /// other.
     #[must_use]
     pub fn bands_crossing_past_ends(&self) -> &[EdgeId] {
         &self.objects.bands_crossing_past_ends
@@ -7627,6 +7630,37 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                     || on_rail.parameter >= kept_b.max()
                                     || band_ends_b.iter().any(|&q| (r - q).length() <= tol))
                             {
+                                // Not the fork's (#24996): past a free end of edge `b`, rail
+                                // `a`'s kept part lies on rail `b`'s run-on, the part the trace
+                                // extends past the edge's end for the merge to cut. The two
+                                // blends are one surface there (two rounds of one radius on
+                                // collinear edges, as either side of a notch in one edge): in
+                                // one merge, blend `b`'s extended face overlaps blend `a`'s, and
+                                // both cut the faces at `a`'s end along one curve, which the
+                                // merge cannot relate twice. Neither band reaches the other, so
+                                // the two built one after the other take off what both together
+                                // do: noted, as bands crossing past free ends are.
+                                if past_end.is_some()
+                                    && (r - p).length() <= tol
+                                    && matches!(
+                                        past_free_end(
+                                            k,
+                                            edge_curves.get(b),
+                                            corner_ends.get(b).map_or(&[][..], Vec::as_slice),
+                                            p,
+                                            tol,
+                                        ),
+                                        Ok(true)
+                                    )
+                                {
+                                    let pair = [edge_a, edge_b];
+                                    let noted = crossing
+                                        .chunks(2)
+                                        .any(|c| c == pair || c == [edge_b, edge_a]);
+                                    if !noted {
+                                        crossing.extend(pair);
+                                    }
+                                }
                                 continue; // past the section that ends the band
                             }
                             if let Some([q0, q1]) = past_end {

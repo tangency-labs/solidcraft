@@ -1970,7 +1970,8 @@ const NO_COMMENT: &str = "<no comment>";
 /// mitred ([`blend_ordered`] takes the [`Turn`]). Rounds whose bands cross only past free ends
 /// of their edges (neighbouring edges that share no vertex and end on a face beyond, such as a
 /// block's top edges where a sphere trims its corners) are built in turns and mitred where they
-/// cross.
+/// cross; so are rounds whose rail lies on another's run-on past a free end of its edge (rounds
+/// of one radius either side of a notch in one edge, on one surface).
 ///
 /// # Errors
 /// [`Error::Argument`] for no edges, an index past its list or repeated, sizes neither one nor
