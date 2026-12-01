@@ -540,7 +540,9 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let mut best: Option<(f64, Option<CylinderFace>)> = None;
     for (face, d) in candidates {
         let cylinder = match &faces {
-            Some(faces) => cylinder_of(faces, face as usize).map(|(axis, o, r, internal)| CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) }),
+            Some(faces) => {
+                cylinder_of(faces, face as usize).map(|(axis, o, r, internal)| CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) })
+            }
             None => held_cylinder(b, &mesh, face),
         };
         let (off, cyl) = match cylinder {
