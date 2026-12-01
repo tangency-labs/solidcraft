@@ -17,6 +17,7 @@
 //! - [`curve_points`]: a free curve's points at a [`MeshTolerance`], by the edge rules;
 //! - [`simplify`]: display levels of detail of a large mesh;
 //! - [`preview`]: a bounded coarse mesh of a decoded body;
+//! - [`plate()`]: a flat part drawn as a slab of sheet stock, and [`fill()`] for polygons on a page.
 //! - [`eval`]: the plan evaluator's basis, partials and parameters, for clients that evaluate a
 //!   plan's forms themselves.
 //! - [`weld_symbol`]: a welding symbol's contour mark and V groove depth, the kernel's
@@ -40,6 +41,7 @@ mod mesh;
 mod mesher;
 mod par;
 mod plan;
+mod plate;
 mod pole;
 pub mod preview;
 mod ring;
@@ -64,6 +66,10 @@ pub use mesher::plan;
 pub use par::guarded;
 pub use plan::FacePlan;
 pub use plan::TessPlan;
+pub use plate::PlateFrame;
+pub use plate::fill;
+pub use plate::plate;
+pub use plate::shaded_corners;
 pub use pole::AveragedPole;
 pub use pole::PoleNode;
 pub use pole::PoleRule;

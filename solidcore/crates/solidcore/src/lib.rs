@@ -57,6 +57,7 @@ pub mod dogbone;
 pub mod eval;
 pub mod faceted_exchange;
 pub mod finger_joint;
+pub mod flat;
 pub mod gap_wedge;
 pub mod geom;
 pub mod heal;

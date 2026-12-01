@@ -95,6 +95,7 @@ pub mod drawing_table;
 pub mod drawing_view;
 pub mod edit;
 pub mod end_cap;
+pub mod fab;
 pub mod face_edits;
 pub mod fastener_rationalize;
 pub mod features;

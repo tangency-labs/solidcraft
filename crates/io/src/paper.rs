@@ -17,6 +17,8 @@ pub use dxf::{DxfReport, paper_dxf};
 pub use pdf::{PdfOptions, PdfPictures, PdfReport, PdfText, paper_pdf, paper_pdf_pages, paper_pdf_pages_with};
 pub use png::{DPI, MAX_PICTURE_DPI, MAX_POINTS, PICTURE_DPI, PngColour, PngOptions, PngReport, paper_png};
 pub use svg::{SvgReport, paper_svg, paper_svg_on};
+/// The SVG number writer, shared with the sheets of `fab_out`.
+pub(crate) use svg::{nano, number, push_number};
 
 /// A coloured paper a sheet can be exported on, besides the default white (#10679). It belongs to
 /// the export: a sheet holds no colour, and nothing here is saved.

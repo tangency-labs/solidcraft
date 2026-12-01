@@ -205,6 +205,8 @@ engine.describe                   the command registry itself
 explode.delete                    exploded views: display offsets
 explode.list                      exploded views: display offsets
 expr.evaluate                     expression evaluation
+fab.export_sheets                 writes the flat parts' sheets as DXF/SVG, no B-rep result; tested in crates/engine/src/cmd/fab_tests.rs and crates/io/src/fab_out.rs
+fab.slice                         flat parts for sheet stock, no B-rep result; unit tests in solidcore/crates/solidcore/src/flat/*.rs, tested in crates/engine/src/cmd/fab_tests.rs
 file.copy                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.export_mjcf                 writes a MuJoCo model and its STL meshes: tested in crates/engine/src/cmd/mjcf_tests.rs
 file.export_sdf                  writes a robot model folder from the meshes: tested in crates/io/src/sdf.rs and crates/engine/src/tests.rs

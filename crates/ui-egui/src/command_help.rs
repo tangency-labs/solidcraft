@@ -75,6 +75,7 @@ pub const DOCUMENTED: &[&str] = &[
     "edit.checkpoint",
     "edit.restore_checkpoint",
     "explode.create",
+    "fab.slice",
     "face.delete",
     "file.insert_gerber",
     "file.insert_mesh",

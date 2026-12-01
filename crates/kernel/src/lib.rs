@@ -45,6 +45,7 @@ mod emboss;
 pub mod entry_rise;
 mod eval_geometry;
 pub mod exact;
+pub mod fab;
 mod face_flux;
 #[cfg(test)]
 mod face_source_tests;

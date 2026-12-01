@@ -26,8 +26,9 @@
 //! distances and normals), [`contact`] (whether bodies meet, their boundary distance),
 //! [`pick`] (the edge or vertex nearest a point), [`boolean`], [`stitch`], [`prism`] (planar
 //! region booleans and extrusion, prism sections),
-//! [`cell_grid`] (the cells of a grid over a profile), [`profile`] (line families clipped to a
-//! region), [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
+//! [`cell_grid`] (the cells of a grid over a profile), [`fab`] (a solid sliced into flat parts for
+//! laser or CNC cutting, packed onto sheets), [`profile`] (line families clipped to a region),
+//! [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
 //!
 //! Operations change the body they are given, as the kernel does. An application that keeps
 //! its input copies it first ([`Body::copy`]).
@@ -73,6 +74,7 @@ pub mod error;
 pub mod eval_curve;
 pub mod extend;
 pub mod extended_levels;
+pub mod fab;
 pub mod face_pair;
 pub mod face_surface;
 pub mod faceted;

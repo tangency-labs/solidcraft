@@ -341,6 +341,11 @@ impl Body {
     pub fn triangle_mesh(&self) -> Option<(&[Vec3], &[[u32; 3]])> {
         self.mesh.as_ref().map(|m| (m.positions.as_slice(), m.triangles.as_slice()))
     }
+    /// A mesh body's points as plain coordinates (mm, transforms baked in) and its triangles:
+    /// what slicing a mesh body takes. `None` for a B-rep body.
+    pub(crate) fn packed_triangle_mesh(&self) -> Option<(Vec<[f64; 3]>, &[[u32; 3]])> {
+        self.triangle_mesh().map(|(points, triangles)| (points.iter().map(|p| [p.x, p.y, p.z]).collect(), triangles))
+    }
     /// Shading metadata independent of the mesh body's certified geometric triangles.
     pub fn triangle_corner_normals(&self) -> Option<&[[Vec3; 3]]> {
         self.mesh.as_ref().map(|m| m.corner_normals.as_slice())

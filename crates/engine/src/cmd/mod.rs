@@ -67,6 +67,7 @@ mod drawing_ui;
 mod drawing_view;
 mod edit;
 mod envelopes;
+mod fab;
 mod face;
 mod fastener_rationalize;
 mod features;
@@ -779,6 +780,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(parameters::COMMANDS.iter());
     v.extend(parameter_sweep::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());
+    v.extend(fab::COMMANDS.iter());
     v.extend(file_library::COMMANDS.iter());
     v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());

@@ -119,8 +119,10 @@ const AHEAD_AREAS: &[&str] = &[
 /// Parameters that name a file or folder: a command given one runs here, as before.
 const NAMES_A_FILE: &[&str] = &["path", "paths", "file", "files", "dir", "folder", "url", "out"];
 
-/// Commands that change nothing in the design and write a file: they run on a copy.
+/// Commands that change nothing in the design and write a file: they run on a copy. Writing the
+/// sheets for laser or CNC slices the body again first, seconds on a detailed one.
 const ANSWERED_ON_A_COPY: &[&str] = &[
+    "fab.export_sheets",
     "file.export",
     "file.export_3mf",
     "file.export_mjcf",
@@ -161,6 +163,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
+    // Slicing a body into flat parts and packing them onto sheets: seconds on a detailed body.
+    "fab.slice",
 ];
 
 /// Exports and readings computing at once; more run here.

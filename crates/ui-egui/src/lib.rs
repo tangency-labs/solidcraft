@@ -77,6 +77,7 @@ pub mod dialogs_constrain;
 pub mod dialogs_coupling;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
+pub mod dialogs_fab;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
 pub mod dialogs_gusset;
@@ -1256,6 +1257,8 @@ pub struct SolveApp {
     fit_waits: u32,
     /// The sheet metal flat pattern's own pan and zoom.
     pub flat_view: dialogs_sheet::FlatView,
+    /// Slice for Laser / CNC: its slicings and exports, and the settings it had last.
+    pub fab: dialogs_fab::FabRun,
     /// The start page.
     pub home: home::HomeState,
     /// The parts library panel's folder listing and pictures.
@@ -1562,6 +1565,7 @@ impl SolveApp {
             pending_fit: None,
             fit_waits: 0,
             flat_view: Default::default(),
+            fab: Default::default(),
             embedded: false,
             embed_editor: false,
             home: home::HomeState::default(),
