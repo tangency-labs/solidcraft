@@ -107,7 +107,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let m = resolve_study(s, &m, CMD)?;
         let n = samples(p, &m, 3, CMD)?;
         let mut sample_rows: Vec<StabilitySample> = Vec::with_capacity(n);
-        let stopped = play(s, &m, n, false, |t, k| {
+        let stopped = play(s, &m, n, false, CMD, |t, k| {
             let (com, _, points, _) = at_pose(t, &contacts, payload.as_ref())?;
             let (polygon, margin, stable, _) = polygon_and_margin(&points, com);
             let _ = polygon;

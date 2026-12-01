@@ -471,8 +471,9 @@ pub fn asset_name(kind: &InstallKind, arch: &str, version: &str) -> Option<Strin
         InstallKind::LinuxTarball => format!("solidcraft-{version}-linux-{}.tar.gz", linux?),
         InstallKind::WindowsMsi | InstallKind::WindowsMsiPerUser => format!("solidcraft-windows-{}.msi", windows?),
         InstallKind::WindowsPortable => format!("solidcraft-windows-{}-portable.zip", windows?),
-        // Only x64 has the lone .exe; elsewhere the portable zip is the same thing.
-        InstallKind::WindowsExe if windows == Some("x64") => format!("SolidCraft-{version}-windows-x64.exe"),
+        // The lone .exe updates from the portable zip: the same solidcraft.exe, compressed (the
+        // raw x64 .exe is 2-3 times the download). Releases without the zip fall back to the .exe
+        // (`Release::asset_for`).
         InstallKind::WindowsExe => format!("solidcraft-windows-{}-portable.zip", windows?),
         InstallKind::MacApp(_) => "solidcraft-macos-universal.dmg".into(),
         InstallKind::Dev | InstallKind::Web | InstallKind::Other => return None,
@@ -555,7 +556,11 @@ impl Release {
     /// The asset that fits `kind` on `arch`, if this release has it.
     pub fn asset_for(&self, kind: &InstallKind, arch: &str) -> Option<&Asset> {
         let name = asset_name(kind, arch, self.version())?;
-        self.assets.iter().find(|a| a.name == name)
+        self.assets.iter().find(|a| a.name == name).or_else(|| {
+            // A release without the portable zip: the raw x64 .exe it has always had.
+            let lone = format!("SolidCraft-{}-windows-x64.exe", self.version());
+            (*kind == InstallKind::WindowsExe && arch == "x86_64").then(|| self.assets.iter().find(|a| a.name == lone)).flatten()
+        })
     }
 
     /// What Download opens: the fitting file, else the release page. Package-managed
@@ -1301,7 +1306,8 @@ pub enum Block {
 
 /// The Markdown GitHub release notes use, enough to read them: headings, paragraphs (soft line
 /// breaks joined), `-`/`*` lists, `|` tables, `**strong**`, `` `code` ``, `[links](…)` and bare
-/// pull-request URLs (shown as `#123`, linking to them). Anything else shows as written.
+/// pull-request URLs (shown as `#123`, linking to them). Disclosure tags are displayed as
+/// an expanded section, with the summary as a heading. Other HTML shows as written.
 pub fn parse_markdown(src: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut para = String::new();
@@ -1318,8 +1324,11 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
     for line in src.lines() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || matches!(trimmed.trim_end(), "<details>" | "</details>") {
             flush(&mut blocks, &mut para, &mut item);
+        } else if let Some(s) = trimmed.trim_end().strip_prefix("<summary>").and_then(|s| s.strip_suffix("</summary>")) {
+            flush(&mut blocks, &mut para, &mut item);
+            blocks.push(Block::Heading(inline(s.trim())));
         } else if let Some(row) = trimmed.strip_prefix('|') {
             flush(&mut blocks, &mut para, &mut item);
             let row = row.trim_end().strip_suffix('|').unwrap_or(row);

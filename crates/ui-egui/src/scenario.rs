@@ -275,10 +275,23 @@ impl Harness {
         self.frame_with_taps(events, crate::pencil::PlatformTaps { pen_release, ..Default::default() });
     }
 
+    /// One frame with the platform's raw pointer events beside egui's (`input_sources`), as the
+    /// web app hands them over.
+    pub fn frame_with_input(&mut self, events: Vec<egui::Event>, input: crate::input_sources::PointerFrame) {
+        let mut raw = self.input(events);
+        self.app.raw_input_hook_with_input(&self.ctx, &mut raw, input);
+        self.run_raw(raw);
+    }
+
     /// One frame with what the platform says about its taps (a pen tip lifted, a finger down).
     pub fn frame_with_taps(&mut self, events: Vec<egui::Event>, taps: crate::pencil::PlatformTaps) {
         let mut raw = self.input(events);
         self.app.raw_input_hook_with_taps(&self.ctx, &mut raw, taps);
+        self.run_raw(raw);
+    }
+
+    /// Run one frame of prepared input.
+    fn run_raw(&mut self, raw: egui::RawInput) {
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());

@@ -2,6 +2,7 @@
 //! with no picks, its own thickness and modelled bends measured exactly from its faces; a body of
 //! two thicknesses, and a surface body, are no sheet to recognize.
 
+use solidcraft_derive::json;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 use super::*;

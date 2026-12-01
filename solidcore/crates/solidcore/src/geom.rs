@@ -60,6 +60,7 @@ pub mod pseudo_box;
 pub mod regularized_fit;
 pub mod rim_coincidence;
 pub mod scan_frame;
+pub mod section_reach;
 pub mod segment_band;
 pub mod solution_array;
 pub mod spline_interpolation;

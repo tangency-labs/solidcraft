@@ -36,6 +36,70 @@ pub struct Track {
     pub index: usize,
     /// (step, value expression), in step order.
     pub points: Vec<(u32, String)>,
+    /// Per-segment easing preserved across dialog edits.
+    pub easings: Vec<solidcraft_engine::doc::motion::StudyEasing>,
+    /// Per-segment `step`/`t` formulas preserved across dialog edits.
+    pub curves: Vec<Option<String>>,
+}
+
+impl Track {
+    /// Insert a key at `step`, shifting `easings` and `curves` so subsequent segments keep their
+    /// timing metadata. No-op when `step` already exists.
+    pub fn insert_point(&mut self, step: u32, value: String) {
+        if self.points.iter().any(|(s, _)| *s == step) {
+            return;
+        }
+        let old_segs = self.points.len().saturating_sub(1);
+        let idx = self.points.partition_point(|(s, _)| *s < step);
+        let new_segs = self.points.len(); // points.len() + 1 - 1 after insertion
+        if !self.easings.is_empty() {
+            self.easings.resize(old_segs, solidcraft_engine::doc::motion::StudyEasing::Linear);
+            if idx == 0 {
+                self.easings.insert(0, solidcraft_engine::doc::motion::StudyEasing::Linear);
+            } else if idx < self.points.len() {
+                let inherited = self.easings[idx - 1];
+                self.easings.insert(idx, inherited);
+            } else {
+                self.easings.resize(new_segs, solidcraft_engine::doc::motion::StudyEasing::Linear);
+            }
+        }
+        if !self.curves.is_empty() {
+            self.curves.resize(old_segs, None);
+            if idx == 0 {
+                self.curves.insert(0, None);
+            } else if idx < self.points.len() {
+                self.curves.insert(idx, None);
+            } else {
+                self.curves.resize(new_segs, None);
+            }
+        }
+        self.points.insert(idx, (step, value));
+    }
+
+    /// Remove the key at `step`, dropping the adjacent segment entry so remaining segments keep
+    /// their timing metadata.
+    pub fn remove_point(&mut self, step: u32) {
+        let Some(idx) = self.points.iter().position(|(s, _)| *s == step) else {
+            return;
+        };
+        let old_segs = self.points.len().saturating_sub(1);
+        self.points.remove(idx);
+        let new_segs = self.points.len().saturating_sub(1);
+        if new_segs == 0 {
+            self.easings.clear();
+            self.curves.clear();
+            return;
+        }
+        let seg = idx.min(old_segs.saturating_sub(1));
+        if !self.easings.is_empty() {
+            self.easings.resize(old_segs, solidcraft_engine::doc::motion::StudyEasing::Linear);
+            self.easings.remove(seg);
+        }
+        if !self.curves.is_empty() {
+            self.curves.resize(old_segs, None);
+            self.curves.remove(seg);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -254,7 +318,7 @@ pub fn study_tracks(s: &Session, key: &str, id_first: bool) -> Result<(u64, Stri
                 .enumerate()
                 .map(|(i, (st, v))| (st.round().clamp(0.0, f64::from(m.steps)) as u32, k.expr(i).map(str::to_string).unwrap_or_else(|| value(*v))))
                 .collect();
-            Some(Track { joint, index: k.index, points })
+            Some(Track { joint, index: k.index, points, easings: k.easings.clone(), curves: k.curves.clone() })
         })
         .collect();
     Ok((m.id, m.name.clone(), m.steps.to_string(), tracks))
@@ -289,7 +353,15 @@ pub fn study_params(s: &Session, name: &str, study: Option<&str>, steps: &str, t
             let j = s.doc.assembly.joints.get(t.joint).ok_or("no such joint")?;
             let kind = if j.kind.is_angle(t.index) { solidcraft_engine::doc::expr::Kind::Angle } else { solidcraft_engine::doc::expr::Kind::Length };
             let points: Vec<_> = t.points.iter().map(|(st, v)| json!([st, crate::length_input::expression(&s.doc, v, kind)])).collect();
-            Ok(json!({"joint": j.id, "index": t.index, "points": points}))
+            let segs = t.points.len().saturating_sub(1);
+            let mut obj = json!({"joint": j.id, "index": t.index, "points": points});
+            if t.easings.iter().any(|e| !e.is_linear()) {
+                obj["easings"] = json!(t.easings.iter().take(segs).collect::<Vec<_>>());
+            }
+            if t.curves.iter().any(Option::is_some) {
+                obj["curves"] = json!(t.curves.iter().take(segs).collect::<Vec<_>>());
+            }
+            Ok(obj)
         })
         .collect::<Result<_, &str>>()?;
     if keys.is_empty() {
@@ -766,11 +838,10 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
                         .get(tr.joint)
                         .map(|j| if j.kind.is_angle(tr.index) { "deg" } else { crate::length_input::unit(&app.session.doc) })
                         .unwrap_or(crate::length_input::unit(&app.session.doc));
-                    tr.points.push((now, format!("0 {unit}")));
-                    tr.points.sort_by_key(|p| p.0);
+                    tr.insert_point(now, format!("0 {unit}"));
                 }
                 if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Delete key"), crate::ui_kit::Button::Small).clicked() {
-                    tr.points.retain(|(s, _)| *s != now);
+                    tr.remove_point(now);
                 }
             });
         });
@@ -787,7 +858,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
                 && let Some((ji, _, kind)) = moving.first()
             {
                 let unit = if kind.is_angle(0) { "deg" } else { crate::length_input::unit(&app.session.doc) };
-                tracks.push(Track { joint: *ji, index: 0, points: vec![(now, format!("0 {unit}"))] });
+                tracks.push(Track { joint: *ji, index: 0, points: vec![(now, format!("0 {unit}"))], easings: Vec::new(), curves: Vec::new() });
             }
             export = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Export Animation…"), crate::ui_kit::Button::Normal)
                 .backing_on_hover_text(solidcraft_ui_text::tr_label("Save the study as an animated GIF, seen as the viewport shows it"))
@@ -955,7 +1026,13 @@ mod tests {
                 panic!("no Motion Study dialog");
             };
             *steps = "1000".into();
-            *tracks = vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (1000, "90 deg".into())] }];
+            *tracks = vec![Track {
+                joint: 0,
+                index: 0,
+                points: vec![(0, "0 deg".into()), (1000, "90 deg".into())],
+                easings: Vec::new(),
+                curves: Vec::new(),
+            }];
             (*step, *playing, *looping, *chosen) = (0.0, true, false, index);
             // One second at 60 frames a second, nothing touched.
             h.frames(60);
@@ -998,7 +1075,8 @@ mod tests {
     fn show_step(h: &mut crate::scenario::Harness, to: f64) {
         if let Some(Kind::Motion(Mo::MotionStudy { steps, tracks, step, playing, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
             *steps = "10".into();
-            *tracks = vec![Track { joint: 0, index: 0, points: vec![(0, "90 deg".into()), (10, "0 deg".into())] }];
+            *tracks =
+                vec![Track { joint: 0, index: 0, points: vec![(0, "90 deg".into()), (10, "0 deg".into())], easings: Vec::new(), curves: Vec::new() }];
             (*step, *playing) = (to, false);
         }
         h.frames(3);
@@ -1519,7 +1597,8 @@ mod tests {
         };
         *name = "Swing".into();
         *steps = "4".into();
-        *tracks = vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (4, "90 deg".into())] }];
+        *tracks =
+            vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (4, "90 deg".into())], easings: Vec::new(), curves: Vec::new() }];
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |name, extensions| {
             assert_eq!((name, extensions), ("Swing.gif", &["gif", "apng"][..]));
@@ -1560,7 +1639,8 @@ mod tests {
             &json!({"type": "revolute", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
         )
         .unwrap();
-        let tracks = vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (30, "90 deg".into())] }];
+        let tracks =
+            vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (30, "90 deg".into())], easings: Vec::new(), curves: Vec::new() }];
         let p = study_params(&s, "Study1", None, "60", &tracks).unwrap();
         assert_eq!(p["steps"], 60);
         assert_eq!(p["keys"][0]["joint"], s.doc.assembly.joints[0].id);
@@ -1652,5 +1732,52 @@ mod tests {
         let rev_after = h.app.session.revision;
         h.frame();
         assert_eq!(h.app.session.revision, rev_after);
+    }
+
+    #[test]
+    fn track_insert_and_remove_point_keep_segment_easings_and_curves_aligned() {
+        use solidcraft_engine::doc::motion::StudyEasing;
+        let mut tr = Track {
+            joint: 0,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (10, "30 deg".into()), (20, "60 deg".into())],
+            easings: vec![StudyEasing::EaseIn, StudyEasing::Step],
+            curves: vec![None, Some("30 deg + t * 30 deg".into())],
+        };
+        // Inserting in segment 0 shifts segment 1 (`Step`, formula) to index 2.
+        tr.insert_point(5, "15 deg".into());
+        assert_eq!(tr.points.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![0, 5, 10, 20]);
+        assert_eq!(tr.easings, vec![StudyEasing::EaseIn, StudyEasing::EaseIn, StudyEasing::Step]);
+        assert_eq!(tr.curves, vec![None, None, Some("30 deg + t * 30 deg".into())]);
+
+        // Inserting before first key prepends a linear segment, keeping subsequent segments intact.
+        tr.insert_point(0, "dup".into()); // existing step: no-op
+        assert_eq!(tr.points.len(), 4);
+        let mut tr_head = tr.clone();
+        let shifted_points: Vec<(u32, String)> = tr_head.points.into_iter().map(|(s, v)| (s + 2, v)).collect();
+        tr_head.points = shifted_points;
+        tr_head.insert_point(0, "-5 deg".into());
+        assert_eq!(tr_head.easings, vec![StudyEasing::Linear, StudyEasing::EaseIn, StudyEasing::EaseIn, StudyEasing::Step]);
+        assert_eq!(tr_head.curves, vec![None, None, None, Some("30 deg + t * 30 deg".into())]);
+
+        // Appending past last key appends a linear segment at the end.
+        tr.insert_point(30, "90 deg".into());
+        assert_eq!(tr.easings, vec![StudyEasing::EaseIn, StudyEasing::EaseIn, StudyEasing::Step, StudyEasing::Linear]);
+        assert_eq!(tr.curves, vec![None, None, Some("30 deg + t * 30 deg".into()), None]);
+
+        // Removing step 5 merges the first half and brings segment 2 (`Step`, formula) back to index 1.
+        tr.remove_point(5);
+        assert_eq!(tr.easings, vec![StudyEasing::EaseIn, StudyEasing::Step, StudyEasing::Linear]);
+        assert_eq!(tr.curves, vec![None, Some("30 deg + t * 30 deg".into()), None]);
+
+        // Removing the first point drops segment 0; removing trailing points down to 1 clears metadata.
+        tr.remove_point(0);
+        assert_eq!(tr.easings, vec![StudyEasing::Step, StudyEasing::Linear]);
+        assert_eq!(tr.curves, vec![Some("30 deg + t * 30 deg".into()), None]);
+        tr.remove_point(30);
+        assert_eq!(tr.easings, vec![StudyEasing::Step]);
+        assert_eq!(tr.curves, vec![Some("30 deg + t * 30 deg".into())]);
+        tr.remove_point(10);
+        assert!(tr.easings.is_empty() && tr.curves.is_empty());
     }
 }

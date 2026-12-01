@@ -57,8 +57,8 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
-use crate::topology::{face, vertex, Brep, FaceId, VertexId};
-use std::collections::BTreeSet;
+use crate::topology::{face, vertex, Brep, EdgeuseId, FaceId, VertexId};
+use std::collections::{BTreeMap, BTreeSet};
 
 const OP: &str = "blend::fillet_executive::session::band_cuts";
 
@@ -73,7 +73,7 @@ fn null_defect(why: &'static str) -> SolidError {
 /// The solver's first edge use, `edgeuse`, has no edge. The caller passes both the body and
 /// the solver (whose edge uses are public), so this is the caller's input:
 /// [`BlendFailure::EdgeUseWithoutEdge`] at the edge use, status `SM_ERR_NULL_POINTER`.
-fn edge_use_without_edge(edgeuse: crate::topology::EdgeuseId) -> SolidError {
+fn edge_use_without_edge(edgeuse: EdgeuseId) -> SolidError {
     SolidError::blend_at(
         OP,
         BlendFailure::EdgeUseWithoutEdge,
@@ -146,7 +146,22 @@ pub(crate) struct BandCutCache {
     /// or `faces`, so nothing about the band is known in closed form ([`Band::events`]).
     unseen: bool,
     query: BrepQuery<'static>,
+    /// The sections [`keeps`] found at a solver's own radius (#21435): the cut check and the
+    /// break-through check judge the same stations, and a section solved from the same inputs
+    /// is the same section.
+    sections: BTreeMap<SectionInputs, Option<(TsectPnt, [Point3; 3])>>,
 }
+
+/// What a section at a solver's own radius is solved from: the solver's edge use and its two
+/// offset surfaces (their keys: a rolled rail's new surface has a new one), the edge's `t`,
+/// the radius and the guess's contacts, as bits.
+type SectionInputs = (
+    Option<EdgeuseId>,
+    [Option<u64>; 2],
+    u64,
+    u64,
+    Option<[u64; 4]>,
+);
 
 impl BandCutCache {
     fn new(k: &Kernel, body: &mut Brep) -> Result<Self> {
@@ -201,6 +216,7 @@ impl BandCutCache {
             faces,
             unseen,
             query,
+            sections: BTreeMap::new(),
         })
     }
 }
@@ -567,7 +583,7 @@ fn section_points(
 fn keeps(
     k: &Kernel,
     target: &mut Brep,
-    cache: &BandCutCache,
+    cache: &mut BandCutCache,
     solver: &mut SolverObject,
     edge_curve: &Curve,
     chord: bool,
@@ -585,7 +601,36 @@ fn keeps(
     if trial > 0.0 && !set_ball_radius(solver, trial)? {
         return Ok(out);
     }
-    let evaluated = section_points(k, target, solver, edge_curve, t, near.as_ref());
+    let inputs: Option<SectionInputs> = if trial > 0.0 {
+        None
+    } else {
+        let guess = near.as_ref().map(|g| {
+            let [a, b] = [g.uv_pos(SrfIndex::First), g.uv_pos(SrfIndex::Second)];
+            [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()]
+        });
+        let base = solver.base();
+        let surfaces = [
+            base.surface(0)?.map(|s| s.key),
+            base.surface(1)?.map(|s| s.key),
+        ];
+        Some((
+            base.edgeuse(0)?,
+            surfaces,
+            t.to_bits(),
+            own.to_bits(),
+            guess,
+        ))
+    };
+    let cached = inputs.and_then(|key| cache.sections.get(&key).cloned());
+    let evaluated = if let Some(found) = cached {
+        Ok(found)
+    } else {
+        let solved = section_points(k, target, solver, edge_curve, t, near.as_ref());
+        if let (Some(key), Ok(found)) = (inputs, &solved) {
+            cache.sections.insert(key, found.clone());
+        }
+        solved
+    };
     if trial > 0.0 {
         // the solver's own radius back, whatever the solve did
         let _ = set_ball_radius(solver, own);
@@ -599,10 +644,10 @@ fn keeps(
     out.setback = p.distance(rail1);
     out.keeps = match judge {
         Judge::KeepsMaterial(crossings) => {
-            keeps_material_behind(k, target, cache, centre, [rail1, rail2], chord, crossings)?
+            keeps_material_behind(k, target, &*cache, centre, [rail1, rail2], chord, crossings)?
         }
         Judge::StaysInside(faces) => {
-            !section_breaks_through(k, target, cache, centre, [rail1, rail2], chord, faces)?
+            !section_breaks_through(k, target, &*cache, centre, [rail1, rail2], chord, faces)?
         }
     };
     Ok(out)
