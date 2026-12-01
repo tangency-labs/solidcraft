@@ -2783,14 +2783,8 @@ mod imp {
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
     /// ([`railed_skin`]), capped into a solid.
-    pub(crate) fn loft_many_rails(
-        sections: &[(Plane, Vec<Piece>)],
-        first: usize,
-        rails: &[Vec<Vec3>],
-        fit: crate::RailFit,
-        runs: bool,
-    ) -> Result<Body> {
-        loft_roles(body_from_record(&railed_skin(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true)?, "loft")?, sections, first)
+    pub(crate) fn loft_many_rails(sections: &[(Plane, Vec<Piece>)], first: usize, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
+        loft_roles(body_from_record(&railed_skin(&skin_sections(&matched(sections)?)?, rails, fit, true)?, "loft")?, sections, first)
     }
 
     /// Refused unless a loft has 1…[`crate::MAX_LOFT_RAILS`] guide rails.

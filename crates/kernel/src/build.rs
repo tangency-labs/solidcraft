@@ -1241,8 +1241,9 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
 /// [`loft_with_rails`] where the pieces of one drawn curve are one curve for the loft (#17014):
 /// `joins` as [`LoftJoins`] says. Without rails, each run of one curve that the sections' matching
 /// keeps (`solidcore_ops::sweep::match_loft_section_runs`) is skinned as one curve, so points pair
-/// by that curve's own parameter and the walls are as smooth as the sections; with guide rails,
-/// the stations are made from those runs too.
+/// by that curve's own parameter and the walls are as smooth as the sections; with one or two
+/// guide rails, the stations are made from those runs too. Along three or more rails the pieces
+/// stay curves of their own, as [`loft_with_rails`] takes them.
 pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit)
 }
@@ -1253,12 +1254,16 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         let (pieces, first) = if joins.is_some() { loft_plan_by(sections, joins)? } else { loft_plan(sections)? };
         return if joins.is_some() { crate::smlib_sweeps::loft_joined(&pieces, first) } else { crate::smlib_sweeps::loft(&pieces, first) };
     }
+    if rails.len() > 2 {
+        // Along three or more rails every piece stays a curve of its own, as before #17014:
+        // solidcore's railed skin fails on a closed section given as one curve ("decompose_to_bez:
+        // index out of range" for the fuselage of `a_fuselage_lofted_along_four_rails_can_be_shelled`).
+        let (_, _, loops, first) = loft_start(sections, None)?;
+        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit);
+    }
     let (reversed, numbered, loops, first) = loft_start(sections, joins)?;
     let runs = joins.is_some();
     let mut pieces = loft_pieces_of(&loops);
-    if rails.len() > 2 {
-        return crate::smlib_sweeps::loft_many_rails(&pieces, first, rails, fit, runs);
-    }
     let mut all = crate::smlib_sweeps::rail_curves(&pieces, rails, fit, runs)?;
     if all.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins)?);
