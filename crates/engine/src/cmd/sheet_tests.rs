@@ -12610,3 +12610,82 @@ fn flange_set_backs_follow_parameters_and_bad_ones_are_refused() {
         assert_eq!(s.doc.features.len(), features, "{p}");
     }
 }
+
+/// `sheet.flat_pattern` reports the blank's own length × width (`blank_size_mm`), the
+/// counter-clockwise turn (`blank_angle_deg`, kept to 0.01°) that brings its length horizontal,
+/// and how its axes were chosen (`blank_axes`: `"bends"` or `"min_area"`), while keeping
+/// `flat_size_mm` as the axis-aligned bounding box (#25204).
+#[test]
+fn flat_pattern_reports_blank_size_angle_and_axes() {
+    // 1. The 120 × 20 mm blank tilted at 30° from #23254 / #25204.
+    let rad = 30.0_f64.to_radians();
+    let (c, sn) = (rad.cos(), rad.sin());
+    let p0 = [0.0, 0.0];
+    let p1 = [120.0 * c, 120.0 * sn];
+    let p2 = [120.0 * c - 20.0 * sn, 120.0 * sn + 20.0 * c];
+    let p3 = [-20.0 * sn, 20.0 * c];
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Strip"}));
+    run(&mut s, "sketch.line", json!({"points": [p0, p1, p2, p3, p0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Strip"}));
+
+    let f = flat(&mut s);
+    let t = f["thickness"].as_f64().unwrap();
+    let want_box_x = 120.0 * c + 20.0 * sn; // 113.923048...
+    let want_box_y = 120.0 * sn + 20.0 * c; // 77.320508...
+    assert!((f["flat_size_mm"][0].as_f64().unwrap() - want_box_x).abs() < 1e-6, "{f}");
+    assert!((f["flat_size_mm"][1].as_f64().unwrap() - want_box_y).abs() < 1e-6, "{f}");
+    assert!((f["flat_size_mm"][2].as_f64().unwrap() - t).abs() < 1e-9, "{f}");
+    assert!((f["blank_size_mm"][0].as_f64().unwrap() - 120.0).abs() < 1e-6, "{f}");
+    assert!((f["blank_size_mm"][1].as_f64().unwrap() - 20.0).abs() < 1e-6, "{f}");
+    assert_eq!(f["blank_angle_deg"].as_f64().unwrap(), 330.0, "{f}");
+    assert_eq!(f["blank_axes"], "min_area", "{f}");
+
+    // Summary mode reports the exact same blank fields.
+    let summary = run(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    for key in ["flat_size_mm", "blank_size_mm", "blank_angle_deg", "blank_axes"] {
+        assert_eq!(summary[key], f[key], "{key}");
+    }
+
+    // 2. Add a 90° flange on the short end of that 30° strip: blank_axes switches to "bends",
+    // keeping blank_angle_deg == 330° and blank width == 20 mm.
+    let mid_end = [0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]), t];
+    run(&mut s, "sheet.flange", json!({"edges": [mid_end], "height": "30 mm", "angle": "90 deg"}));
+    let bent = flat(&mut s);
+    let allowance = bent["bends"][0]["allowance"].as_f64().unwrap();
+    assert_eq!(bent["blank_axes"], "bends", "{bent}");
+    assert_eq!(bent["blank_angle_deg"].as_f64().unwrap(), 330.0, "{bent}");
+    assert!((bent["blank_size_mm"][1].as_f64().unwrap() - 20.0).abs() < 1e-6, "{bent}");
+    // With inside/outside flange length, the developed blank length is strictly larger than 120 mm
+    // and strictly smaller than the inflated axis-aligned box area.
+    let blank_len = bent["blank_size_mm"][0].as_f64().unwrap();
+    let box_area = bent["flat_size_mm"][0].as_f64().unwrap() * bent["flat_size_mm"][1].as_f64().unwrap();
+    assert!(blank_len > 120.0 + allowance * 0.5, "{bent}");
+    assert!(blank_len * 20.0 < box_area * 0.5, "oriented blank area should be far smaller than tilted bbox: {bent}");
+
+    // 3. Axis-aligned vertical strip (40 × 100): length = 100, width = 40, turn = 90°.
+    let mut vert = Session::default();
+    run(&mut vert, "sketch.create", json!({"plane": "XY", "name": "Vert"}));
+    run(&mut vert, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 100]}));
+    run(&mut vert, "sketch.finish", json!({}));
+    run(&mut vert, "sheet.flange", json!({"type": "base", "sketch": "Vert"}));
+    let fv = flat(&mut vert);
+    assert!((fv["blank_size_mm"][0].as_f64().unwrap() - 100.0).abs() < 1e-6, "{fv}");
+    assert!((fv["blank_size_mm"][1].as_f64().unwrap() - 40.0).abs() < 1e-6, "{fv}");
+    assert_eq!(fv["blank_angle_deg"].as_f64().unwrap(), 90.0, "{fv}");
+    assert_eq!(fv["blank_axes"], "min_area", "{fv}");
+
+    // 4. Circular blank (radius 25 mm): exact diameter 50 × 50 at 0°.
+    let mut disc = Session::default();
+    run(&mut disc, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+    run(&mut disc, "sketch.circle.center", json!({"center": [0, 0], "radius": 25}));
+    run(&mut disc, "sketch.finish", json!({}));
+    run(&mut disc, "sheet.flange", json!({"type": "base", "sketch": "Disc"}));
+    let fd = flat(&mut disc);
+    assert!((fd["blank_size_mm"][0].as_f64().unwrap() - 50.0).abs() < 1e-6, "{fd}");
+    assert!((fd["blank_size_mm"][1].as_f64().unwrap() - 50.0).abs() < 1e-6, "{fd}");
+    assert_eq!(fd["blank_angle_deg"].as_f64().unwrap(), 0.0, "{fd}");
+    assert_eq!(fd["blank_axes"], "min_area", "{fd}");
+}

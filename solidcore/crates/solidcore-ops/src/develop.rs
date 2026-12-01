@@ -32,6 +32,9 @@ pub use solidcore::develop::{
     PanelRefusal, Refusal, RuleRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS,
 };
 
+/// How the flat blank's own axes were chosen, and its length, width and horizontal-alignment angle.
+pub use solidcore::develop::{BlankAxes, BlankBounds};
+
 /// Original contour construction indices returned by the kernel.
 pub use solidcore::develop::CornerTailParent;
 
@@ -372,6 +375,16 @@ fn hole_sheet(
 #[must_use]
 pub fn zone_middle(zone: &Zone) -> Vec2 {
     record_vec2(k::zone_middle(&cv::zone(zone)))
+}
+
+/// The blank's own length, width and horizontal-alignment angle in the flat frame
+/// ([`solidcore::develop::blank_bounds`]).
+#[must_use]
+pub fn blank_bounds(regions: &[Region2], bends: &[[Vec2; 2]]) -> Option<BlankBounds> {
+    let regions: Vec<_> = regions.iter().map(region2).collect();
+    let bends: Vec<[solidcore::math::Vec2; 2]> =
+        bends.iter().map(|[a, b]| [vec2(*a), vec2(*b)]).collect();
+    k::blank_bounds(&regions, &bends)
 }
 
 /// Whether the lines of two bends in the flat cross ([`solidcore::develop::zones_cross`]).

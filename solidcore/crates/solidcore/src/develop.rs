@@ -69,6 +69,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 mod bead;
+mod blank;
 mod chart;
 mod contour;
 mod corner_tail;
@@ -92,6 +93,7 @@ pub use bead::{
     BeadRefusal, BeadSection, FormEdge, FormFace, FormSurface, CREASE_TOL, MIN_BEAD_RADIUS,
     MIN_BEND_RISE,
 };
+pub use blank::{blank_bounds, BlankAxes, BlankBounds};
 pub use contour::{offset_closed_contour, offset_contour, ContourRefusal};
 pub use corner_tail::{
     retarget_corner_tail, retarget_corner_tail_with_history, set_back_past,

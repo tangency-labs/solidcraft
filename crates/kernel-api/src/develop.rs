@@ -305,6 +305,29 @@ pub struct Folded<F, B> {
     pub form: F,
 }
 
+/// How a flat blank's own axes were chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlankAxes {
+    /// Aligned to the flat's bend lines.
+    Bends,
+    /// Minimum-area enclosing rectangle around the flat's outer contours.
+    MinArea,
+}
+
+/// The blank's own length, width and horizontal-alignment angle in the flat frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlankBounds {
+    /// Length along the blank's longer own axis (mm), `length >= width >= 0`.
+    pub length: f64,
+    /// Width along the blank's shorter own axis (mm).
+    pub width: f64,
+    /// Counter-clockwise turn in degrees `[0, 360)`, kept to 0.01°, that brings the blank's length
+    /// horizontal.
+    pub angle_deg: f64,
+    /// How the axes were chosen.
+    pub axes: BlankAxes,
+}
+
 /// One original contour segment consumed by an edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CornerTailParent {
@@ -421,6 +444,8 @@ pub trait Develop: Backend {
     ) -> Result<Vec<HoleMass>, HoleRefusal>;
     /// The middle of a bend's zone in the flat: the mean of its edges' ends.
     fn zone_middle(&self, zone: &Zone) -> Vec2;
+    /// The blank's own length, width and horizontal-alignment angle in the flat frame.
+    fn blank_bounds(&self, regions: &[Region2], bends: &[[Vec2; 2]]) -> Option<BlankBounds>;
     /// Whether the lines of two bends in the flat cross: both have a length and they are not
     /// parallel.
     fn zones_cross(&self, a: &Zone, b: &Zone) -> bool;

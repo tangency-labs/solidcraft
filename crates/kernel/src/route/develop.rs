@@ -12,8 +12,8 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::develop::Develop;
 
 pub use solidcraft_kernel_api::develop::{
-    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, HoleRefusal, JointRefusal, PanelRefusal,
-    Refusal, RuleRefusal,
+    BeadAgainst, BeadRefusal, BlankAxes, BlankBounds, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, HoleRefusal,
+    JointRefusal, PanelRefusal, Refusal, RuleRefusal,
 };
 
 use super::{Which, which};
@@ -187,6 +187,12 @@ fn kernel_bends(bends: &[HoleBend]) -> Vec<solidcraft_kernel_api::develop::HoleB
 #[must_use]
 pub fn zone_middle(zone: &Zone) -> Vec2 {
     kernel().zone_middle(zone)
+}
+
+/// The blank's own length, width and horizontal-alignment angle in the flat frame.
+#[must_use]
+pub fn blank_bounds(regions: &[Region2], bends: &[[Vec2; 2]]) -> Option<BlankBounds> {
+    kernel().blank_bounds(regions, bends)
 }
 
 /// Whether the lines of two bends in the flat cross: both have a length and they are not
