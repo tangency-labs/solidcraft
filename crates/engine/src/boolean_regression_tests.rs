@@ -4067,14 +4067,13 @@ fn own_process_second_neighbour_does_not_grow() {
     assert!(hwm < 1800 << 20, "the second neighbour raised this process's peak to {} MB", hwm >> 20);
 }
 
-/// Joining a ring that carries four diagonal ribs into a tube with four diagonal ribs of
-/// the same thickness was refused once one tube-rib root (the side face meeting the bore) had
-/// been rounded 0.5 mm. At z = -60 the refusal is MergedVertexReaches; at z = -40, "result is
-/// not a closed solid". The same join builds with no round, with ring ribs 3.5 mm thick, and
-/// with the ring at z = -120, where the ribs do not meet.
+/// A ring that carries four diagonal ribs joins a tube with four diagonal ribs of the same
+/// thickness, one of whose roots (the side face meeting the bore) is rounded 0.5 mm. The ribs' sides
+/// coincide at z = -60 and z = -40. The control cases have no round, ring ribs 3.5 mm thick, or the
+/// ring at z = -120, where the ribs do not meet.
 #[test]
 fn a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs() {
-    // These three already build. A volume or validity miss panics here, before the refused joins.
+    // The control cases: a miss here panics before the joins of coinciding ribs.
     for (z, tr, fillet) in [(-60.0, 3.0, false), (-60.0, 3.5, true), (-120.0, 3.0, true)] {
         ribbed_ring_join(z, tr, fillet).unwrap_or_else(|e| panic!("Z={z} TR={tr} fillet={fillet}: {e}"));
     }
@@ -4089,17 +4088,19 @@ fn a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs() {
 
 /// A 0.0001 mm round on the same bore-root edge is valid input. It must leave the tube
 /// valid, and the ring at z = -40 with 3 mm ribs must join. The round's own volume delta is
-/// about 1e-8 mm³, so the 0.05 mm³ tolerance on the unrounded closed form still covers it.
+/// about 2e-7 mm³, so the 0.05 mm³ tolerance on the unrounded closed form still covers it.
 #[test]
 fn a_tiny_rib_root_round_leaves_a_valid_tube_the_ring_joins() {
     let z = -40.0;
     let tr = 3.0;
     let mut s = Session::default();
     tube_with_diagonal_ribs(&mut s, None).unwrap_or_else(|e| panic!("{e}"));
+    let sharp_faces = s.model.state().body("Tube").expect("Tube").body.face_count();
     let fillet = s.execute("solid.fillet", &json!({"body": "Tube", "radius": "0.0001 mm", "edges": [bore_root_point()]}));
     assert!(fillet.is_ok(), "fillet: {fillet:?}");
     let tube = s.model.state().body("Tube").expect("Tube").body.clone();
     assert!(tube.validity().is_empty(), "Tube after fillet: {:?}", tube.validity());
+    assert_eq!(tube.face_count(), sharp_faces + 1, "the round adds one face");
     ring_with_diagonal_ribs(&mut s, z, tr).unwrap_or_else(|e| panic!("{e}"));
     let joined = s.execute("solid.combine", &json!({"target": "Tube", "tools": ["Ring"], "operation": "join"}));
     assert!(joined.is_ok(), "join Ring into Tube: {joined:?}");
@@ -4130,7 +4131,7 @@ fn rib_points(angle_deg: f64, r0: f64, r1: f64, thickness: f64) -> Vec<[f64; 2]>
     let half = thickness / 2.0;
     let t = angle_deg.to_radians();
     let (c, s) = (t.cos(), t.sin());
-    // Six decimals, as the construction that refuses does. Fuller precision builds.
+    // Six decimals, as a typed sketch point has, so the ribs' sides coincide only to that precision.
     let at = |x: f64, y: f64| [((x * c - y * s) * 1.0e6).round() / 1.0e6, ((x * s + y * c) * 1.0e6).round() / 1.0e6];
     vec![at(r0, -half), at(r1, -half), at(r1, half), at(r0, half)]
 }
@@ -4202,17 +4203,42 @@ fn check_joined_tube(s: &Session, z: f64, tr: f64, fillet: bool) {
     assert_eq!(measured.measured_by, "smlib");
     let want = ribbed_tube_and_ring_volume(z, tr);
     let got = measured.volume;
-    if fillet {
-        // The rib side is asin(1.5/22) off radial, so the corner at the bore is near a right
-        // angle and internal: the round fills it and adds material. A round of the opposite
-        // sense would remove material. Either change sits inside a radius-0.5 canal along the
-        // 80 mm edge, volume π*(0.5)²*80 = 20π, widened by the 0.05 mm³ integration tolerance.
-        let canal = 20.0 * std::f64::consts::PI;
-        let (lo, hi) = (want - canal - 0.05, want + canal + 0.05);
-        assert!(got >= lo && got <= hi, "Z={z} TR={tr} fillet: volume {got} not in [{lo}, {hi}] (closed form {want})");
+    let want = if fillet { want + rib_root_round_volume(0.5, z, tr) } else { want };
+    assert!((got - want).abs() < 0.05, "Z={z} TR={tr} fillet={fillet}: volume {got}, closed form {want}");
+}
+
+/// Closed form, in mm³, of the material a round of radius `r` adds in the corner between the 45° tube rib's
+/// side (local y = 1.5) and the bore (radius 22) over the rib's 80 mm. The corner is internal, so the round fills it.
+/// The round's axis is at `c = (sqrt((22-r)²-(1.5+r)²), 1.5+r)`, at radius 22-r. It meets the side at
+/// `(c.x, 1.5)` and the bore at `22/(22-r)*c`. The section is the quadrilateral of those two points, the corner
+/// and `c`, plus the bore's segment between the corner and the round's bore contact (subtending `theta`), less the round's
+/// sector, whose angle is 90° plus the axis's own angle `beta` off the rib's local x.
+/// A ring rib 3.5 mm thick (half 1.75) covers the strip of it below `y = 1.75`, for its 6 mm height. The strip's area is
+/// the integral of `sqrt(22²-y²) - c.x - sqrt(r²-(y-1.5-r)²)` from 1.5 to 1.75, from the primitives
+/// `(y*sqrt(22²-y²) + 22²*asin(y/22))/2` and `(u*sqrt(r²-u²) + r²*asin(u/r))/2`, with `u = y-1.5-r` going from -r to 0.25-r.
+/// A ring rib 3 mm thick has its side in the tube rib's, so it covers nothing; at z = -120 the ring rib is below the ribs.
+fn rib_root_round_volume(r: f64, z: f64, tr: f64) -> f64 {
+    let (bore, side) = (22.0_f64, 1.5_f64);
+    let cy = side + r;
+    let cx = ((bore - r).powi(2) - cy * cy).sqrt();
+    let beta = (cy / cx).atan();
+    let corner = ((bore * bore - side * side).sqrt(), side);
+    let contact = (bore * beta.cos(), bore * beta.sin());
+    let quad = [(cx, side), corner, contact, (cx, cy)];
+    let twice: f64 = (0..4).map(|i| quad[i].0 * quad[(i + 1) % 4].1 - quad[(i + 1) % 4].0 * quad[i].1).sum();
+    let theta = beta - (side / bore).asin();
+    let segment = bore * bore / 2.0 * (theta - theta.sin());
+    let sector = r * r / 2.0 * (std::f64::consts::FRAC_PI_2 + beta);
+    let section = twice.abs() / 2.0 + segment - sector;
+    let half = tr / 2.0;
+    let covered = if half > side && z - 14.0 > -80.0 {
+        let big = |y: f64| (y * (bore * bore - y * y).sqrt() + bore * bore * (y / bore).asin()) / 2.0;
+        let small = |u: f64| (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).clamp(-1.0, 1.0).asin()) / 2.0;
+        6.0 * (big(half) - big(side) - cx * (half - side) - (small(half - cy) - small(-r)))
     } else {
-        assert!((got - want).abs() < 0.05, "Z={z} TR={tr}: volume {got}, closed form {want}");
-    }
+        0.0
+    };
+    80.0 * section - covered
 }
 
 /// Closed form with no fillet, in mm³. A rib's local x runs along the diagonal and local y
