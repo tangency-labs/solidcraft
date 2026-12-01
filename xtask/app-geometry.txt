@@ -553,7 +553,6 @@ crates/engine/src/cmd/sketch.rs:ellipse_half_axis cross,dot
 crates/engine/src/cmd/sketch.rs:infer_at_start dot,normalized
 crates/engine/src/cmd/sketch.rs:polygon_edge normalized
 crates/engine/src/cmd/sketch.rs:rect_edge_center dot
-crates/engine/src/cmd/sketch.rs:rect_three_point dot,normalized
 crates/engine/src/cmd/sketch.rs:slot_overall normalized
 crates/engine/src/cmd/sketch.rs:slot_parts normalized
 crates/engine/src/cmd/sketch.rs:tangent_at dot,normalized

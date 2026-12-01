@@ -271,6 +271,9 @@ pub struct MenuState {
     pub section_plane: Option<u64>,
     /// The face under the cursor when the viewport menu opened: Section View cuts on its plane.
     pub face: Option<Sel>,
+    /// The sketch of the profile under the cursor when the viewport menu opened. With several
+    /// profiles selected, the sketch entries of the menu act on this one (#22106).
+    pub(crate) profile_sketch: Option<u64>,
     /// The construction axis under the cursor when the viewport menu opened. A right-click leaves
     /// it unselected, as it does a plane; the menu offers Find in Browser for it (#15355).
     pub axis: Option<String>,
@@ -1114,6 +1117,15 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     v
 }
 
+/// The sketch whose entries the menu of selected profiles offers: the sketch of the profile under
+/// the right-click when it is among them, else the first selected profile's sketch.
+fn profile_menu_sketch(app: &SolveApp, sel: &[Sel]) -> Option<u64> {
+    let mut sketches = sel.iter().filter_map(|s| if let Sel::Profile { sketch, .. } = s { Some(*sketch) } else { None });
+    let first = sketches.next()?;
+    let under = app.menu.profile_sketch.filter(|id| *id == first || sketches.any(|s| s == *id));
+    Some(under.unwrap_or(first))
+}
+
 fn viewport_items(app: &SolveApp) -> Vec<Item> {
     if crate::drawing_workspace::active(app) {
         return drawing_items(app);
@@ -1304,9 +1316,14 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": occ_paths })));
         v.extend(enable_item(app, &occ_paths));
         v.push(zoom_item(occ_paths.into_iter().map(|path| Sel::Occurrence { path }).collect(), true));
-    } else if has(|s| matches!(s, Sel::Profile { .. })) {
+    } else if let Some(sketch) = profile_menu_sketch(app, sel) {
+        // Extrude and Revolve act on the selected profiles. The sketch's own menu follows, as on
+        // a sketch curve, so the sketch can be edited or moved to another plane from here
+        // (#22106). Its whole-sketch Extrude and Revolve are left out: the profile's ones
+        // replace them.
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.revolve", "Revolve"));
+        v.extend(sketch_items(app, sketch, true).into_iter().filter(|i| i.id != "ui.extrudeSketch" && i.id != "ui.revolveSketch"));
     } else {
         // Empty space, or a plane: both lead with Create Sketch (#3032). On a plane it sketches
         // there, with Look At beside it; on empty space it is the toolbar's, which asks for the
@@ -3606,6 +3623,10 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
     let (hit, under) = app.viewport.hover.as_ref().and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();
+    app.menu.profile_sketch = match &under {
+        Some(Sel::Profile { sketch, .. }) => Some(*sketch),
+        _ => None,
+    };
     // A right-click leaves a plane unselected, but the menu offers a sketch on it.
     app.menu.plane = under.as_ref().and_then(|sel| match sel {
         Sel::Plane { name } => Some(name.clone()),
@@ -3672,6 +3693,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.over_geometry = false;
     app.menu.section_plane = None;
     app.menu.face = None;
+    app.menu.profile_sketch = None;
     app.menu.plane = None;
     app.menu.drawing_line = None;
     crate::select_other::close(app);
@@ -3790,6 +3812,7 @@ pub fn open_from(app: &SolveApp, opener: Rect, target: &Target) -> bool {
 pub fn close(app: &mut SolveApp) {
     app.viewport.context_menu = None;
     app.menu.ink_sketch = None;
+    app.menu.profile_sketch = None;
     app.menu.opener = None;
     app.menu.window = None;
 }
@@ -5715,8 +5738,13 @@ mod workspace_menu_tests {
         assert!(bloco.body.smlib_refused().is_none());
         assert!(crate::browser_defects::body_tip(&h.app.session.model, bloco).is_some());
         assert!(crate::refused_part::needs_repair(&h.app.session.model, bloco));
-        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, ["Bloco"]), Some("Bloco".to_string()));
-        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, ["Clean"]), None);
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &st, ["Bloco"]), Some("Bloco".to_string()));
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &st, ["Clean"]), None);
+        // When placement fails (`session_world` returns an empty state), root bodies still fall back to `model.state()`.
+        assert_eq!(
+            crate::refused_part::needs_repair_among(&h.app.session.model, &solidcraft_engine::doc::ModelState::default(), ["Bloco"]),
+            Some("Bloco".to_string())
+        );
 
         for in_browser in [true, false] {
             let bloco_menu = body_items(&h.app, &["Bloco".to_string()], in_browser);
@@ -5725,6 +5753,21 @@ mod workspace_menu_tests {
             let clean_menu = body_items(&h.app, &["Clean".to_string()], in_browser);
             assert!(clean_menu.iter().all(|i| i.id != crate::refused_part::REPAIR), "clean box should not offer Repair Part");
         }
+
+        // A second placement of a needs-repair body exists only in the placed world state.
+        h.app.run("component.from_bodies", json!({"bodies": ["Bloco"]})).unwrap();
+        let comp = h.app.session.doc.components.last().unwrap().id;
+        h.app.run("occurrence.copy", json!({"component": comp, "translate": [20, 0, 0]})).unwrap();
+        let model_st = h.app.session.model.state();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let placed = world
+            .bodies
+            .iter()
+            .find(|b| b.name.starts_with("Bloco ("))
+            .map(|b| b.name.as_str())
+            .expect("second placement of imported body in world state");
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &model_st, [placed]), None);
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &world, [placed]), Some(placed.to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -188,6 +188,56 @@ fn right_click_on_an_unselected_sketch_line_offers_its_line_types() {
     assert!(sk.curves.iter().any(|c| c.id == "l1" && c.centerline), "the menu's Centerline makes the line a centerline");
 }
 
+/// A right-click inside a finished sketch's closed shape (a profile) keeps Extrude and Revolve for
+/// that profile, and also offers the sketch's own entries, Edit Sketch and Redefine Sketch Plane
+/// among them (#22106).
+#[test]
+fn a_sketch_profile_in_the_viewport_offers_the_sketch_menu() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.world_state().unwrap().sketches.first().expect("the design has one sketch").feature;
+    app.run("select.set", json!({"items": [{"type": "profile", "sketch": sketch, "index": 0}]})).unwrap();
+    let items = context_menu::items(&app, &Target::Viewport);
+    let labels = items.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
+    // Extrude and Revolve act on the selected profile, as before, and appear once each.
+    assert_eq!(find(&items, "Extrude").id, "solid.extrude");
+    assert_eq!(find(&items, "Revolve").id, "solid.revolve");
+    assert_eq!(labels.iter().filter(|l| *l == "Extrude").count(), 1, "{labels:?}");
+    assert_eq!(labels.iter().filter(|l| *l == "Revolve").count(), 1, "{labels:?}");
+    let redefine = find(&items, "Redefine Sketch Plane");
+    assert_eq!(redefine.params, Some(json!({"sketch": sketch})));
+    let edit = find(&items, "Edit Sketch");
+    assert_eq!(edit.params, Some(json!({"sketch": sketch})));
+    assert!(edit.enabled);
+    context_menu::run_item(&mut app, &edit, pos2(0.0, 0.0));
+    assert_eq!(app.session.active_sketch, Some(sketch), "Edit Sketch opens the sketch whose profile was right-clicked");
+}
+
+/// With profiles of two sketches selected, the sketch entries follow the profile under the
+/// right-click, not the first one selected (#22106).
+#[test]
+fn a_profile_menu_with_two_sketches_selected_follows_the_profile_under_the_pointer() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, p0, p1) in [("First", [0, 0], [40, 30]), ("Second", [60, 0], [100, 30])] {
+        app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = |app: &SolveApp, name: &str| app.session.doc.features.iter().find(|f| f.name == name).unwrap().id;
+    let (first, second) = (id(&app, "First"), id(&app, "Second"));
+    let items = json!([{"type": "profile", "sketch": first, "index": 0}, {"type": "profile", "sketch": second, "index": 0}]);
+    app.run("select.set", json!({"items": items})).unwrap();
+    let edit_params = |app: &SolveApp| find(&context_menu::items(app, &Target::Viewport), "Edit Sketch").params;
+    // No profile under the pointer (the menu opened another way): the first selected one.
+    assert_eq!(edit_params(&app), Some(json!({"sketch": first})));
+    app.menu.profile_sketch = Some(second);
+    assert_eq!(edit_params(&app), Some(json!({"sketch": second})));
+    let redefine = find(&context_menu::items(&app, &Target::Viewport), "Redefine Sketch Plane");
+    assert_eq!(redefine.params, Some(json!({"sketch": second})));
+}
+
 #[test]
 fn brush_3d_from_the_context_menu_discards_an_untouched_empty_sketch() {
     let mut h = crate::scenario::Harness::new();
