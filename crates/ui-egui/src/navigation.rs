@@ -845,6 +845,55 @@ pub(crate) fn hold_perspective_distance(app: &mut SolveApp) {
     }
 }
 
+/// `?touch-log` (a diagnostic for touchscreens we don't have): a line for each finger that comes
+/// or goes over the view, with what touchscreen navigation made of it and every check it took.
+#[allow(clippy::too_many_arguments)]
+fn touch_log(
+    app: &SolveApp,
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    input_rect: Rect,
+    hover: Option<Pos2>,
+    inside: bool,
+    enabled: bool,
+    pen: bool,
+    caps: NavCaps,
+    touch: &TouchMotion,
+    controls: [Rect; 3],
+) {
+    for event in ui.input(|i| i.events.clone()) {
+        let egui::Event::Touch { id, phase, pos, .. } = event else { continue };
+        if phase == egui::TouchPhase::Move {
+            continue;
+        }
+        let raw_hover = ui.input(|i| i.pointer.hover_pos());
+        let menu = app.viewport.context_menu.is_some();
+        let layer = raw_hover.and_then(|p| ui.ctx().layer_id_at(p));
+        let [axes, nav_bar, readout] = controls.map(|r| hover.is_some_and(|p| r.contains(p)));
+        log::warn!(
+            "touch-log: navigation saw finger {} {phase:?} at {pos:?}: enabled {enabled}, taken {}, active {}, mode {:?}, inside the view {inside} (view enabled {}, response has the pointer {}, pointer in the view {}, pointer {raw_hover:?}, after panels {hover:?}, top layer is the view's {}, on the axes {axes}, on the navigation bar {nav_bar} {:?}, on the view angles {readout} {:?}), setting {}, pencil mode {}, a pen or Pencil mode {pen}, tool {}, dialog {}, menu {}, focused {}, dragging {:?}, orbit {}",
+            id.0,
+            app.viewport.touch.owned,
+            touch.active,
+            touch.mode,
+            ui.is_enabled(),
+            resp.contains_pointer(),
+            ui.rect_contains_pointer(input_rect),
+            layer.is_none_or(|l| l == ui.layer_id()),
+            controls[1],
+            controls[2],
+            app.preferences.touchscreen_navigation,
+            app.preferences.pencil_mode,
+            app.tool.is_some(),
+            app.dialog.is_some(),
+            menu,
+            ui.input(|i| i.focused),
+            ui.ctx().dragged_id(),
+            caps.orbit,
+        );
+    }
+}
+
 fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
     // A framed Render image and its gray letterbox share input ownership, but
     // camera deltas and anchors use the exact image projection's pixel scale.
@@ -930,24 +979,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let had_touch = app.viewport.touch.owned;
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit);
     if crate::pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed) {
-        let menu = app.viewport.context_menu.is_some();
-        for event in ui.input(|i| i.events.clone()) {
-            if let egui::Event::Touch { id, phase: egui::TouchPhase::Start, pos, .. } = event {
-                log::warn!(
-                    "touch-log: finger {} down at {pos:?}: taken {}, setting {}, pencil mode {}, a pen or Pencil mode {pen}, tool {}, dialog {}, menu {}, focused {}, view enabled {}, inside the view {inside}, orbit {}",
-                    id.0,
-                    app.viewport.touch.owned,
-                    app.preferences.touchscreen_navigation,
-                    app.preferences.pencil_mode,
-                    app.tool.is_some(),
-                    app.dialog.is_some(),
-                    menu,
-                    ui.input(|i| i.focused),
-                    ui.is_enabled(),
-                    caps.orbit,
-                );
-            }
-        }
+        touch_log(app, ui, resp, input_rect, hover, inside, touch_enabled, pen, caps, &touch, [axes, nav_bar, readout.unwrap_or(Rect::NOTHING)]);
     }
 
     // ---- navigation ----

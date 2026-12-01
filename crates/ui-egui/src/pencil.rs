@@ -54,12 +54,25 @@ pub(crate) fn is_pen_release(pen: Option<Pos2>, at: Pos2) -> bool {
 /// until the user has set it themselves. `seen` is the setting as the last frame left it: a change
 /// since then is the user's, and from then on their choice stays. Returns whether a pen was here.
 pub(crate) fn pen_turns_on_touch(prefs: &mut crate::prefs::Prefs, seen: &mut Option<bool>, pen: &PenFrame) -> bool {
+    let log = crate::pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed);
     if seen.is_some_and(|s| s != prefs.touchscreen_navigation) {
         prefs.touchscreen_navigation_set_by_user = true;
+        if log {
+            log::warn!("touch-log: touchscreen navigation set to {} by the user", prefs.touchscreen_navigation);
+        }
     }
     let pen_here = pen.samples.iter().any(|s| !matches!(s.phase, crate::pen::PenPhase::Leave | crate::pen::PenPhase::Cancel));
-    if pen_here && !prefs.touchscreen_navigation_set_by_user {
-        prefs.touchscreen_navigation = true;
+    if pen_here && !prefs.touchscreen_navigation {
+        if prefs.touchscreen_navigation_set_by_user {
+            if log && seen.is_none_or(|s| s) {
+                log::warn!("touch-log: a pen, and touchscreen navigation stays off: the user turned it off");
+            }
+        } else {
+            prefs.touchscreen_navigation = true;
+            if log {
+                log::warn!("touch-log: a pen: touchscreen navigation turned on");
+            }
+        }
     }
     *seen = Some(prefs.touchscreen_navigation);
     pen_here

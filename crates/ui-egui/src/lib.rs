@@ -5544,6 +5544,19 @@ impl SolveApp {
         self.preferences.dialog_buttons.publish(ui.ctx());
         self.preferences.toast_place.publish(ui.ctx());
         scenario::clear_handles();
+        if pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed)
+            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, .. })))
+        {
+            log::warn!(
+                "touch-log: the app's frame for a finger: Home open {}, clean view {}, design shown {}, view {:?}, screen {:?} at {} pixels a point",
+                self.home.open,
+                view_windows::is_clean(self),
+                toolbar::design_shown(self),
+                self.viewport.rect,
+                ui.ctx().content_rect(),
+                ui.ctx().pixels_per_point(),
+            );
+        }
         self.poll_feature_edit(ui.ctx());
         self.poll_deferred(ui.ctx());
         self.poll_delete_check(ui.ctx());

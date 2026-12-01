@@ -1823,11 +1823,14 @@ mod web {
                                 .and_then(|style| style.get_property_value("touch-action").ok())
                                 .unwrap_or_default();
                             log::warn!(
-                                "touch-log on: touchscreen navigation {}, chosen by the user {}, Pencil mode {}, canvas touch-action {touch_action:?}, touch points {}",
+                                "touch-log on: touchscreen navigation {}, set by the user {}, Pencil mode {}, canvas touch-action {touch_action:?}, touch points {}, window {:?} by {:?} at {} device pixels a CSS pixel",
                                 app.preferences.touchscreen_navigation,
                                 app.preferences.touchscreen_navigation_set_by_user,
                                 app.preferences.pencil_mode,
                                 window.navigator().max_touch_points(),
+                                window.inner_width().ok().and_then(|w| w.as_f64()),
+                                window.inner_height().ok().and_then(|h| h.as_f64()),
+                                window.device_pixel_ratio(),
                             );
                         }
                         let wheel_samples = crate::wheel_samples::install(&window);
