@@ -1057,73 +1057,13 @@ fn knot_lines(b: &crate::Body) -> usize {
         .sum()
 }
 
-/// Natural (open) or cyclic (`periodic`) chord-length cubic interpolation through `points`, as
-/// the sketch's fit point spline holds it: one cubic Bézier per span.
+/// The sketch's fit point spline through `points`, open with natural ends or closed
+/// (`periodic`), chord-length parametrised, as its cubic Bézier spans: the kernel's fit
+/// (`crate::curves::fit_beziers`), which the sketch's spline is.
 pub(crate) fn fit_cubics(points: &[Vec2], periodic: bool) -> Vec<Seg2> {
+    // A closed fit takes its first point again at the end.
     let q: Vec<Vec2> = if periodic { points.iter().chain(points.first()).copied().collect() } else { points.to_vec() };
-    let h: Vec<f64> = q.windows(2).map(|w| w[0].dist(w[1])).collect();
-    let spans = h.len();
-    // The second derivatives at the points: all of them round a closed curve, the inner ones of
-    // an open one (0 at its ends).
-    let unknown: Vec<usize> = if periodic { (0..points.len()).collect() } else { (1..spans).collect() };
-    let k = unknown.len();
-    let mut a = vec![vec![0.0; k + 1]; k];
-    let mut rhs = vec![Vec2::ZERO; k];
-    for (row, &i) in unknown.iter().enumerate() {
-        let im = if periodic { (i + spans - 1) % spans } else { i - 1 };
-        let (hm, hp) = (h[im], h[i]);
-        let col = |j: usize| unknown.iter().position(|u| *u == j);
-        let prev = if periodic { (i + spans - 1) % spans } else { i - 1 };
-        let next = if periodic { (i + 1) % spans } else { i + 1 };
-        if let Some(c) = col(prev) {
-            a[row][c] += hm;
-        }
-        a[row][row] += 2.0 * (hm + hp);
-        if let Some(c) = col(next) {
-            a[row][c] += hp;
-        }
-        let before = if periodic { q[(i + spans - 1) % spans] } else { q[i - 1] };
-        rhs[row] = ((q[i + 1] - q[i]) * (1.0 / hp) - (q[i] - before) * (1.0 / hm)) * 6.0;
-    }
-    // Gaussian elimination, both coordinates at once.
-    let mut r = rhs;
-    for c in 0..k {
-        let p = (c..k).max_by(|x, y| a[*x][c].abs().total_cmp(&a[*y][c].abs())).unwrap();
-        a.swap(c, p);
-        r.swap(c, p);
-        let pivot = a[c].clone();
-        for row in c + 1..k {
-            let f = a[row][c] / pivot[c];
-            for (v, p) in a[row].iter_mut().zip(&pivot).skip(c).take(k - c) {
-                *v -= f * p;
-            }
-            r[row] = r[row] - r[c] * f;
-        }
-    }
-    let mut x = vec![Vec2::ZERO; k];
-    for c in (0..k).rev() {
-        let mut v = r[c];
-        for (xj, aj) in x.iter().zip(&a[c]).skip(c + 1).take(k - c - 1) {
-            v -= *xj * *aj;
-        }
-        x[c] = v * (1.0 / a[c][c]);
-    }
-    let mut m = vec![Vec2::ZERO; q.len()];
-    for (row, &i) in unknown.iter().enumerate() {
-        m[i] = x[row];
-    }
-    if periodic {
-        m[spans] = m[0];
-    }
-    (0..spans)
-        .map(|i| {
-            let (a, b, hi) = (q[i], q[i + 1], h[i]);
-            let chord = b - a;
-            let t0 = chord - (m[i] * 2.0 + m[i + 1]) * (hi * hi / 6.0);
-            let t1 = chord + (m[i] + m[i + 1] * 2.0) * (hi * hi / 6.0);
-            Seg2::Cubic { p0: a, p1: a + t0 * (1.0 / 3.0), p2: b - t1 * (1.0 / 3.0), p3: b }
-        })
-        .collect()
+    crate::curves::fit_beziers(&q, periodic).unwrap().into_iter().map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect()
 }
 
 /// Every piece after the first of each section joins the one before: one drawn curve each.
