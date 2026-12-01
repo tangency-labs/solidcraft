@@ -4029,6 +4029,32 @@ fn pattern_on_path_with_a_gap_is_still_refused() {
     }
 }
 
+/// #24969: a sketch picked with the features built from it is left out of a mirror or pattern,
+/// which copies those features, instead of failing with "Sketch cannot be patterned or mirrored
+/// yet". A pin of radius 3 and height 10 on a 100 x 40 x 10 plate is patterned 3 times 10 apart
+/// (x = 20, 30, 40) and mirrored across x = 50 with its sketch picked: six pins. A pick of the
+/// sketch alone still fails.
+#[test]
+fn mirror_and_pattern_leave_out_a_picked_sketch() {
+    let pin = std::f64::consts::PI * 9.0 * 10.0;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Boss"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Boss", "distance": 10, "operation": "join", "name": "Pin"}));
+    let r =
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss", "Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    assert!(r["error"].is_null(), "pattern: {r}");
+    assert!(rel(volume(&mut s), 40000.0 + 3.0 * pin) < 1e-6, "pattern: {}", volume(&mut s));
+    let plane = json!({"origin": [50, 0, 0], "normal": [1, 0, 0]});
+    let error = s.execute("solid.mirror", &json!({"features": ["Boss"], "plane": plane})).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("Boss"), "{error}");
+    let r = run(&mut s, "solid.mirror", json!({"features": ["Boss", "Pin", "Row"], "plane": plane}));
+    assert!(r["error"].is_null(), "mirror: {r}");
+    assert!(rel(volume(&mut s), 40000.0 + 6.0 * pin) < 1e-6, "mirror: {}", volume(&mut s));
+}
+
 /// #12585: a pattern or mirror of an Offset Face repeats it at the copied faces instead of
 /// failing with "cannot be patterned or mirrored yet". A 40 x 30 x 20 box whose top is split into
 /// strips at x = 10 and x = 30 has its left strip raised 5; the copy raises the right strip.
