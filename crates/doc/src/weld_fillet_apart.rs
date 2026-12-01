@@ -30,10 +30,11 @@
 //! along the joint gives one section, its legs grown by the largest gap (the notice names both
 //! ends). Corners between welds, spans and shaped ends are not built here.
 
-use solidcraft_kernel::api::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_kernel::{Body, FillFailure, FillOptions, KernelError, affine, extrude_planar_regions, fill_channel, profiles};
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel::{Body, BoolOp, FillFailure, FillOptions, KernelError, affine, boolean, extrude_planar_regions, fill_channel, profiles};
 
 use crate::weld::WeldSettings;
+use crate::weld_groove::{ALLOWANCE, MARK_HEIGHT};
 use crate::weld_joints::{FoundJoint, JointKind};
 use crate::weld_tolerance::{Band, Deviation, Joint, Level, Sizes};
 
@@ -137,12 +138,13 @@ pub fn fillet_weld_between(
     let mut notices = Vec::new();
     let mut size = legs;
     let gap = band(Deviation::Gap);
+    // the standard's limit holds whatever silent band the user set
+    if let Some(limit) = gap.refused_past
+        && largest > limit
+    {
+        return Err(FilletRefusal::GapPastStandard { gap: largest, limit, standard: gap.source });
+    }
     if largest > gap.silent.max(zone) {
-        if let Some(limit) = gap.refused_past
-            && largest > limit
-        {
-            return Err(FilletRefusal::GapPastStandard { gap: largest, limit, standard: gap.source });
-        }
         size = legs + largest;
         notices.push(FilletNotice::Gap { smallest, largest, band: gap.silent, standard: gap.source, asked: legs, legs: size });
     }
@@ -153,14 +155,15 @@ pub fn fillet_weld_between(
 
     // where the faces' planes meet, C, at each end: from the edge down the rising face's plane
     // (square to the edge) to the other face's plane, the gap along that face's normal
-    let e = affine::directed_unit(sub(joint.path[1], joint.path[0])).ok_or(FilletRefusal::Invalid("a joint of no length"))?;
+    let e = affine::directed_unit(affine::parallelogram_point(joint.path[1], joint.path[0], o, -1.0, 0.0))
+        .ok_or(FilletRefusal::Invalid("a joint of no length"))?;
     let up = up_face(e, m, n, joint.air)?;
     let rise = affine::distance_along(o, n, up);
     if rise <= zone {
         return Err(FilletRefusal::Invalid("the rising face runs along the other face"));
     }
     let c = [0, 1].map(|i| affine::parallelogram_point(joint.path[i], up, o, -joint.gap[i] / rise, 0.0));
-    let d = affine::directed_unit(sub(c[1], c[0])).ok_or(FilletRefusal::Invalid("a joint of no length"))?;
+    let d = affine::directed_unit(affine::parallelogram_point(c[1], c[0], o, -1.0, 0.0)).ok_or(FilletRefusal::Invalid("a joint of no length"))?;
     let length = affine::distance_along(c[0], d, c[1]);
     // the section's frame: its normal along the joint, y the face's normal
     let [x, y] = affine::frame_axes(d, n).map_err(|e| KernelError::Failed(format!("joint frame: {e:?}")))?;
@@ -168,15 +171,19 @@ pub fn fillet_weld_between(
     let away = if affine::distance_along(o, x, joint.air) > 0.0 { 1.0 } else { -1.0 };
     let on_base = Vec2::new(away * size, 0.0);
     let on_web = Vec2::new(size * affine::distance_along(o, x, up), size * affine::distance_along(o, y, up));
-    let at = |p: Vec2, along: f64| affine::parallelogram_point(affine::parallelogram_point(c[0], x, y, p.x, p.y), d, o, along, 0.0);
+    let frame = Plane { origin: Vec3::from(c[0]), x: Vec3::from(x), y: Vec3::from(y) };
 
-    // each leg on its face all along the joint
-    let tol = zone * 4.0;
-    for (part, body, face, toe) in [(0, base, on.face, on_base), (1, web, rising.face, on_web)] {
-        for along in [0.0, length / 2.0, length] {
-            if !body.closest_to_point(&[face], &[], at(toe, along))?.is_some_and(|h| h.distance <= tol) {
-                return Err(FilletRefusal::LegPastFace { part, legs: size });
-            }
+    // each leg on a whole face all along the joint: the base's from C, the rising face's from where
+    // it starts above the gap
+    let in_frame = |v: [f64; 3]| Vec2::new(affine::distance_along(o, x, v), affine::distance_along(o, y, v));
+    let start = largest.max(0.0) / rise;
+    let web_from = Vec2::new(on_web.x * start / size, on_web.y * start / size);
+    let into = |v: [f64; 3]| in_frame(affine::parallelogram_point(o, v, o, -1.0, 0.0));
+    for (part, body, from, toe, leg, inward) in
+        [(0, base, Vec2::new(0.0, 0.0), on_base, size, into(n)), (1, web, web_from, on_web, size - start, into(m))]
+    {
+        if !whole_under(body, &frame, length, [from, toe], leg, inward, zone)? {
+            return Err(FilletRefusal::LegPastFace { part, legs: size });
         }
     }
 
@@ -189,9 +196,30 @@ pub fn fillet_weld_between(
         Ok(fill) => fill,
         Err(refusal) => return Err(FilletRefusal::Fill { why: refusal.why, fit: refusal.fit }),
     };
-    let frame = Plane { origin: Vec3::from(c[0]), x: Vec3::from(x), y: Vec3::from(y) };
     let body = extrude_planar_regions(&frame, std::slice::from_ref(&fill.region), 0.0, length)?;
     Ok(FilletBetween { body, legs: size, notices })
+}
+
+/// Whether `body` is whole under a leg `leg` long from `from` to `toe` (in the section's frame,
+/// on a face whose way into the part is `inward`) all along the joint: a thin slab just under the
+/// leg, cut by the part, leaves nothing, so a notch or a hole under the leg is caught (as
+/// `weld_groove`'s `whole_under`).
+fn whole_under(body: &Body, frame: &Plane, length: f64, [from, toe]: [Vec2; 2], leg: f64, inward: Vec2, zone: f64) -> Result<bool> {
+    let gap = zone * ALLOWANCE;
+    let (dx, dy) = (toe.x - from.x, toe.y - from.y);
+    if leg <= 2.0 * gap || length <= 2.0 * gap {
+        return Ok(true);
+    }
+    let at = |s: f64, depth: f64| Vec2::new(from.x + dx * s + inward.x * depth, from.y + dy * s + inward.y * depth);
+    let (a, b) = (gap / leg, 1.0 - gap / leg);
+    let mut corners = [at(a, gap), at(b, gap), at(b, MARK_HEIGHT), at(a, MARK_HEIGHT)];
+    // counter-clockwise
+    if dx * inward.y - dy * inward.x < 0.0 {
+        corners.reverse();
+    }
+    let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+    let under = extrude_planar_regions(frame, &[region], gap, length - gap)?;
+    Ok(boolean(&under, body, BoolOp::Cut)?.is_none())
 }
 
 /// The unit direction up the rising face, square to `along`: in the plane of the face (normal
@@ -210,7 +238,7 @@ fn up_face(along: [f64; 3], m: [f64; 3], n: [f64; 3], air: [f64; 3]) -> Result<[
 /// it cannot be read (the ray misses).
 fn thickness(body: &Body, face: usize, n: [f64; 3], joint: &FoundJoint, zone: f64) -> Result<Option<f64>> {
     let o = [0.0; 3];
-    let mid = affine::parallelogram_point(joint.path[0], sub(joint.path[1], joint.path[0]), o, 0.5, 0.0);
+    let mid = affine::parallelogram_point(o, joint.path[0], joint.path[1], 0.5, 0.5);
     // onto the face's plane, then 1 mm out over it, a little into the air
     let foot = body.closest_to_point(&[face], &[], affine::parallelogram_point(mid, joint.air, o, 1.0, 0.0))?;
     let Some(foot) = foot else { return Ok(None) };
@@ -221,10 +249,6 @@ fn thickness(body: &Body, face: usize, n: [f64; 3], joint: &FoundJoint, zone: f6
         [top, under, ..] if top.face == face && under.distance - top.distance > zone => Some(under.distance - top.distance),
         _ => None,
     })
-}
-
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[cfg(test)]
