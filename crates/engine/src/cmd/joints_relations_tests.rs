@@ -390,6 +390,39 @@ fn constrain(s: &mut Session, kind: &str, a: Value, b: Value, extra: Value) -> V
     run(s, "assembly.constraint.create", p)
 }
 
+#[test]
+fn rigid_subassemblies_mate_anchors_child_geometry_to_the_parent_placement() {
+    let mut s = Session::default();
+    let parent = run(&mut s, "component.create", json!({"name":"Carrier"}));
+    let carrier = parent["occurrence"].as_u64().unwrap();
+    let plate = run(&mut s, "component.create", json!({"name":"Plate"}));
+    let plate_occurrence = plate["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    run(&mut s, "component.activate", json!({"component": parent["component"]}));
+    let block = run(&mut s, "component.create", json!({"name":"Block"}));
+    let block_occurrence = block["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[15,0,0]}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence":carrier,"grounded":false}));
+
+    let before = s.occurrence_placement(&[carrier, block_occurrence]).unwrap();
+    let result = constrain(
+        &mut s,
+        "mate",
+        json!({"occurrence":0,"point":[0,0,50]}),
+        json!({"occurrence":plate_occurrence,"path":[carrier,plate_occurrence],"point":[5,5,10]}),
+        json!({"rigid_subassemblies":true}),
+    );
+    assert!(clean(&result), "{result}");
+    let joint = s.doc.assembly.joints.last().unwrap();
+    assert_eq!(joint.b.occurrence, carrier);
+    assert_eq!(joint.b.inside, vec![plate_occurrence]);
+
+    let after = s.occurrence_placement(&[carrier, block_occurrence]).unwrap();
+    assert_eq!(before.local, after.local, "the block keeps its position inside the carrier");
+    assert_ne!(before.world, after.world, "the block travels with the carrier as one rigid subassembly");
+}
+
 fn dof_of(r: &Value, s: &Session, component: &str) -> Option<u64> {
     let o = occ(s, component);
     r["dof"].as_array()?.iter().find(|d| d["occurrence"] == json!(o))?["dof"].as_u64()
