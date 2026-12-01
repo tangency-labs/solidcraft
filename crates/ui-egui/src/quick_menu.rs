@@ -97,6 +97,15 @@ pub(crate) fn supports_selection_toolbar(app: &SolveApp) -> bool {
         && !crate::drawing_workspace::active(app)
 }
 
+/// Optional commands a user can pin beside the breadcrumb and suggested-command row.
+pub(crate) const EXTRA: &[(&str, &str)] = &[
+    ("ui.isolateOccurrence", "Isolate"),
+    ("ui.zoomTo", "Zoom to Selection"),
+    ("ui.moveOccurrence", "Move/Copy"),
+    ("ui.properties", "Properties"),
+    ("ui.export", "Export…"),
+];
+
 /// The commands that take the session's selection, in toolbar order: constraints with the
 /// parameters it gives them, other commands to start as from the toolbar.
 pub(crate) fn fitting(app: &SolveApp) -> Vec<Item> {
