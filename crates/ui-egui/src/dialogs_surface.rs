@@ -311,7 +311,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Blend { .. } => vec![
             SelInput::new("From edges", EDGES, true).chains(),
             SelInput::new("To edges", EDGES, true).chains(),
-            SelInput::new("Align points", VERTICES | FACES | POINTS, true).tip("ui.surface_blend_align_tip"),
+            SelInput::new("Align points", VERTICES | FACES | POINTS, true).places().tip("ui.surface_blend_align_tip"),
         ],
         Surf::Boundary { .. } => {
             vec![SelInput::new("Curves", CURVES | EDGES, true).chains(), SelInput::new("Cross curves", CURVES | EDGES, true).chains()]
