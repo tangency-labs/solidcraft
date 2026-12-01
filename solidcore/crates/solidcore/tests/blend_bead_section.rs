@@ -3825,7 +3825,15 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         );
     }
     let size = ChamferSize::Distances([1.0, 5.0]);
-    let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &[], &[], SQUARE)
+    // with no span the planar bead's no room; the whole edge named, the foot blend's
+    let planar = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &[], &[], SQUARE)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(planar.blend_failure(), Some(BlendFailure::NoRoom(_))),
+        "planar: {planar:?}"
+    );
+    let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &[], WHOLE, SQUARE)
         .err()
         .unwrap();
     assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");
