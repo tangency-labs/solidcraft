@@ -612,6 +612,48 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// `region` on `plane` swept along `helix`, held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's.
+    fn sweep_helix(
+        &self,
+        _plane: &crate::Plane,
+        _region: &crate::Region2,
+        _helix: &crate::Helix<'_>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft through closed planar `sections` with holes (each a region on its plane), held by
+    /// this kernel, with its history over no operands. `None`: the router runs solidcore's.
+    fn loft_regions(&self, _sections: &[(crate::Plane, crate::Region2)]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft from the loop `section` on `plane` to `apex` off it, guided by `rails` fitted as
+    /// `fit`, held by this kernel, with its history over no operands. `None`: the router runs
+    /// solidcore's.
+    fn loft_to_point(
+        &self,
+        _plane: &crate::Plane,
+        _section: &crate::Loop2,
+        _apex: crate::Vec3,
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::loft_to_point`] closing in a dome: the walls reach `apex` tangent to the
+    /// plane through it parallel to the section's. `None`: the router runs solidcore's.
+    fn loft_to_point_tangent(
+        &self,
+        _plane: &crate::Plane,
+        _section: &crate::Loop2,
+        _apex: crate::Vec3,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A loft through `sections` (each a loop on its plane), guided by `rails` fitted as `fit`
     /// says, held by this kernel, with its history over no operands. `None`: the router runs
     /// solidcore's.

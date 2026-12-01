@@ -681,6 +681,9 @@ pub fn sweep_helix_radial(
 }
 
 fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
+    if let Some(made) = held_make(OpKind::Sweep, |k| k.sweep_helix(plane, region, helix)) {
+        return made;
+    }
     match which(OpKind::Sweep) {
         Which::Solidcore => Solidcore.sweep_helix(plane, region, helix),
     }
@@ -718,6 +721,9 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
 /// A loft through regions with matching hole counts: hole walls are built alongside the outline
 /// and share the end caps.
 pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
+    if let Some(made) = held_make(OpKind::Loft, |k| k.loft_regions(sections)) {
+        return made;
+    }
     match which(OpKind::Loft) {
         Which::Solidcore => Solidcore.loft_regions(sections),
     }
@@ -731,6 +737,9 @@ pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
 /// [`loft_to_point`] with a tangent tip: the solid closes in a dome instead of a point, its walls
 /// reaching the apex tangent to the plane through it parallel to `plane`.
 pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
+    if let Some(made) = held_make(OpKind::Loft, |k| k.loft_to_point_tangent(plane, lp, apex)) {
+        return made;
+    }
     match which(OpKind::Loft) {
         Which::Solidcore => Solidcore.loft_to_point_tangent(plane, lp, apex),
     }
@@ -739,6 +748,9 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
 /// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),
 /// `fit` saying how they reshape the section on the way. Without rails, the plain loft to a point.
 pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
+    if let Some(made) = held_make(OpKind::Loft, |k| k.loft_to_point(plane, lp, apex, rails, fit)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if rails.is_empty()
         && let Some(made) = super::foreign::run_each(
