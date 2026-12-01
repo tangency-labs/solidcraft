@@ -4,8 +4,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -2661,6 +2662,100 @@ fn a_thread_goes_on_a_body_of_its_own_component() {
     let on: Vec<String> = s.model.state().threads.iter().map(|t| t.body.clone()).collect();
     assert_eq!(on, [body_of(&s, "Stud B")]);
 }
+
+#[test]
+fn thread_designation_follows_text_parameters_and_configuration_rows() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"size_name", "expression":"M5", "unit":"text"}));
+    run(&mut s, "parameters.add", json!({"name":"stock_radius", "expression":"2.5 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius":"stock_radius", "height":10}));
+    run(&mut s, "solid.thread", json!({"face":[2.5,0,5], "designation":"size_name + ''"}));
+    let check = |s: &Session, designation: &str, major: f64, pitch: f64| {
+        let state = s.model.state();
+        let t = &state.threads[0];
+        assert_eq!(t.designation, designation);
+        assert!((t.major_diameter - major).abs() < 1e-9);
+        assert!((t.pitch - pitch).abs() < 1e-9);
+    };
+    check(&s, "M5", 5.0, 0.8);
+    run(&mut s, "parameters.change", json!({"name":"size_name", "expression":"M5x0.5"}));
+    check(&s, "M5x0.5", 5.0, 0.5);
+    // Configure both the stock and designation so the thread continues to fit its face.
+    run(&mut s, "config.configure", json!({"params":["size_name", "stock_radius"]}));
+    run(&mut s, "config.row", json!({"name":"Six", "values":{"size_name":"M6", "stock_radius":"3 mm"}}));
+    run(&mut s, "config.activate", json!({"row":"Six"}));
+    check(&s, "M6", 6.0, 1.0);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened, "M6", 6.0, 1.0);
+}
+
+#[test]
+fn thread_designation_evaluates_text_and_preserves_literal_sizes() {
+    for designation in ["M5", "size_name", "'M' + '5'"] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"size_name", "expression":"M5", "unit":"text"}));
+        run(&mut s, "solid.cylinder", json!({"radius":2.5, "height":10}));
+        run(&mut s, "solid.thread", json!({"face":[2.5,0,5], "designation":designation}));
+        assert_eq!(s.model.state().threads[0].designation, "M5");
+    }
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"size_name", "expression":"unknown_size", "unit":"text"}));
+    run(&mut s, "solid.cylinder", json!({"radius":2.5, "height":10}));
+    let error = s.execute("solid.thread", &json!({"face":[2.5,0,5], "designation":"size_name"})).unwrap_err().to_string();
+    assert!(error.contains("unknown metric thread"), "{error}");
+    assert!(error.contains("unknown_size"), "{error}");
+}
+
+#[test]
+fn tapped_hole_designation_follows_text_parameter_and_drill_size() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"size_name", "expression":"M5", "unit":"text"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+    run(&mut s, "solid.hole", json!({"position":[10,10,10],"thread":"size_name","depth":8}));
+    let check = |s: &Session, major: f64, pitch: f64| {
+        let state = s.model.state();
+        assert_eq!(state.threads.len(), 1);
+        assert!((state.threads[0].major_diameter - major).abs() < 1e-9);
+        assert!((state.threads[0].pitch - pitch).abs() < 1e-9);
+    };
+    check(&s, 5.0, 0.8);
+    run(&mut s, "parameters.change", json!({"name":"size_name", "expression":"M6"}));
+    check(&s, 6.0, 1.0);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened, 6.0, 1.0);
+    run(&mut s, "config.configure", json!({"params":["size_name"]}));
+    run(&mut s, "config.row", json!({"name":"Small", "values":{"size_name":"M5"}}));
+    run(&mut s, "config.activate", json!({"row":"Small"}));
+    check(&s, 5.0, 0.8);
+}
+#[test]
+fn tapped_hole_designation_follows_a_text_expression() {
+    let thread = "'M' + number(max(m_left, 2 mm) / (1 mm), 0)";
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"m_left", "expression":"5 mm"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+    run(&mut s, "solid.hole", json!({"position":[10,10,10],"thread":thread,"depth":8}));
+    let major = |s: &Session| {
+        let state = s.model.state();
+        assert_eq!(state.threads.len(), 1);
+        state.threads[0].major_diameter
+    };
+    assert!((major(&s) - 5.0).abs() < 1e-9);
+    run(&mut s, "parameters.change", json!({"name":"m_left", "expression":"4 mm"}));
+    assert!((major(&s) - 4.0).abs() < 1e-9);
+    run(&mut s, "parameters.change", json!({"name":"m_left", "expression":"1 mm"}));
+    assert!((major(&s) - 2.0).abs() < 1e-9, "max() clamps to M2");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((major(&reopened) - 2.0).abs() < 1e-9);
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"m_left", "expression":"5 mm"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+    let error =
+        s.execute("solid.hole", &json!({"position":[10,10,10],"thread":"'X' + number(m_left / (1 mm), 0)","depth":8})).unwrap_err().to_string();
+    assert!(error.contains("unknown tapped thread `X5`"), "{error}");
+}
+
 /// A plain `solid.move` (no copy) must carry the body's thread record with the body.
 /// The record keeps the thread feature's id and its hand; a rigid turn does not flip that hand,
 /// and a body left out of the move keeps the record it had. A copied move is covered above.
@@ -3184,6 +3279,23 @@ fn placed_thread_up_to_an_unmappable_plane_name_is_refused() {
     assert!(e.contains("cannot be mapped") && e.contains("explicit"), "{e}");
 }
 
+#[test]
+fn literal_thread_size_ignores_an_errored_parameter_with_the_same_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":4,"height":10}));
+    // Insert an invalid expression directly: parameter commands reject it at entry.
+    s.doc_mut().params.push(solidcraft_doc::Param {
+        name: "M8".into(),
+        expr: "missing_parameter".into(),
+        unit: String::new(),
+        comment: String::new(),
+        model: false,
+    });
+    run(&mut s, "solid.thread", json!({"face":[4,0,5],"designation":"M8"}));
+    assert!(s.model.param_errors.contains_key("M8"));
+    assert_eq!(s.model.state().threads[0].designation, "M8");
+}
+
 /// A cosmetic thread in a bore that a cross hole cut before it runs its asked length across the
 /// cross hole, as it does when the thread comes first (#23507): the cut splits the bore's wall
 /// into two coaxial faces, 0 to 10 - sqrt(3.675^2 - 2.1^2) = 6.984 mm and from 13.016 mm on.
@@ -3231,4 +3343,382 @@ fn a_thread_through_an_earlier_cross_hole_keeps_its_length() {
     assert_eq!(st.threads.len(), 1, "{:?}", st.threads);
     let length = (st.threads[0].end - st.threads[0].start).abs();
     assert!((length - 30.0).abs() < 1e-6, "{length}");
+}
+
+fn assert_scale_warning(reply: &Value, s: &Session, scale_id: u64, expected_tokens: &[&str]) -> String {
+    let reply_warn = reply["warning"].as_str().unwrap_or_else(|| panic!("expected reply warning, got: {reply}"));
+    let result_warn =
+        s.model.result(scale_id).and_then(|r| r.warning.as_deref()).unwrap_or_else(|| panic!("expected model.result({scale_id}).warning"));
+    assert_eq!(reply_warn, result_warn, "reply warning must match timeline result warning");
+    for token in expected_tokens {
+        assert!(reply_warn.contains(token), "warning `{reply_warn}` should mention `{token}`");
+    }
+    reply_warn.to_string()
+}
+
+fn assert_no_scale_warning(reply: &Value, s: &Session, scale_id: u64) {
+    assert!(reply["warning"].is_null(), "expected no reply warning, got: {reply}");
+    assert_eq!(s.model.result(scale_id).and_then(|r| r.warning.as_deref()), None, "expected no timeline warning for feature {scale_id}");
+}
+
+#[test]
+fn scale_threads_uniform_scale_drops_cosmetic_thread_with_warning_and_keeps_other_bodies() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 20, 0], "radius": 3, "height": 20, "body_name": "Other"}));
+    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
+    run(&mut s, "solid.thread", json!({"face": [53, 20, 5], "designation": "M6"}));
+    {
+        let st = s.model.state();
+        assert_eq!(st.threads.len(), 2);
+        let pin = st.body("Pin").unwrap();
+        assert!(!crate::cosmetic_threads::segments(pin, &pin.mesh(), &st.threads).is_empty());
+    }
+
+    // A failing scale (missing body) is atomic and leaves Pin's thread untouched.
+    let before_doc = s.doc.to_json();
+    assert!(s.execute("solid.scale", &json!({"bodies": ["Pin", "Missing"], "factor": 2.0})).is_err());
+    assert_eq!(s.doc.to_json(), before_doc);
+    assert_eq!(s.model.state().threads.len(), 2);
+
+    let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 2.0}));
+    let scale_id = scaled["feature"].as_u64().unwrap();
+    assert_scale_warning(&scaled, &s, scale_id, &["Pin", "M8"]);
+
+    {
+        let st = s.model.state();
+        assert_eq!(st.threads.len(), 1, "expected only Other's thread to remain: {:?}", st.threads);
+        assert_eq!(st.threads[0].body, "Other");
+        assert_eq!(st.threads[0].designation, "M6");
+        let pin = st.body("Pin").unwrap();
+        assert!(crate::cosmetic_threads::segments(pin, &pin.mesh(), &st.threads).is_empty(), "scaled Pin should have no cosmetic thread segments");
+    }
+    let listed = run(&mut s, "model.threads", json!({}));
+    let threads = listed["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "{listed}");
+    assert_eq!(threads[0]["body"], "Other");
+    assert_eq!(threads[0]["designation"], "M6");
+
+    run(&mut s, "solid.thread", json!({"face": [28, 20, 5], "designation": "M16"}));
+    {
+        let st = s.model.state();
+        assert_eq!(st.threads.len(), 2, "expected Other M6 + Pin M16: {:?}", st.threads);
+        assert!(st.threads.iter().any(|t| t.body == "Other" && t.designation == "M6"));
+        assert!(st.threads.iter().any(|t| t.body == "Pin" && t.designation == "M16"));
+    }
+
+    // Scaling down (factor < 1) and small shrinkage scale (1.001) both drop the thread with a warning.
+    for factor in [0.5, 1.001] {
+        let mut s2 = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        run(&mut s2, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
+        run(&mut s2, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
+        let reply = run(&mut s2, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": factor}));
+        let id = reply["feature"].as_u64().unwrap();
+        assert_scale_warning(&reply, &s2, id, &["Pin", "M8"]);
+        assert!(s2.model.state().threads.is_empty(), "factor {factor} should drop Pin's thread: {:?}", s2.model.state().threads);
+    }
+}
+
+#[test]
+fn scale_threads_non_uniform_and_tapped_hole_and_taper_drop_with_warning() {
+    for factors in [[2.0, 1.0, 1.0], [1.0, 1.0, 2.0], [2.0, 2.0, 1.0]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Pin"}));
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 5], "designation": "M8"}));
+        let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "factors": factors}));
+        let id = scaled["feature"].as_u64().unwrap();
+        assert_scale_warning(&scaled, &s, id, &["Pin", "M8"]);
+        assert!(s.model.state().threads.is_empty(), "factors {factors:?} should drop thread");
+    }
+
+    // Tapped hole.
+    let mut hole = Session::default();
+    run(&mut hole, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut hole, "solid.hole", json!({"position": [15, 15, 10], "thread": "M8", "depth": 8}));
+    assert_eq!(hole.model.state().threads.len(), 1);
+    let scaled = run(&mut hole, "solid.scale", json!({"bodies": ["Block"], "factor": 2.0}));
+    let id = scaled["feature"].as_u64().unwrap();
+    assert_scale_warning(&scaled, &hole, id, &["Block", "M8"]);
+    assert!(hole.model.state().threads.is_empty(), "scaled tapped hole thread should be dropped");
+
+    // Taper pipe thread (1/4-18 NPT, pipe OD 0.540 in).
+    let r_npt = 0.270 * 25.4;
+    let mut taper = Session::default();
+    run(&mut taper, "solid.cylinder", json!({"radius": r_npt, "height": 15, "body_name": "Pipe"}));
+    run(&mut taper, "solid.thread", json!({"face": [r_npt, 0.0, 12.0], "from": [r_npt, 0.0, 15.0], "designation": "1/4-18 NPT"}));
+    assert_eq!(taper.model.state().threads.len(), 1);
+    let scaled = run(&mut taper, "solid.scale", json!({"bodies": ["Pipe"], "factor": 2.0}));
+    let id = scaled["feature"].as_u64().unwrap();
+    assert_scale_warning(&scaled, &taper, id, &["Pipe", "1/4-18 NPT"]);
+    assert!(taper.model.state().threads.is_empty(), "scaled taper pipe thread should be dropped");
+}
+
+#[test]
+fn scale_threads_identity_scale_and_unthreaded_body_keep_records_without_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 20, "body_name": "Pin"}));
+    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
+    let before = s.model.state().threads[0].clone();
+
+    let r1 = run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 1}));
+    let id1 = r1["feature"].as_u64().unwrap();
+    assert_no_scale_warning(&r1, &s, id1);
+    assert_eq!(s.model.state().threads, vec![before.clone()]);
+
+    let r2 = run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factors": [1, 1, 1]}));
+    let id2 = r2["feature"].as_u64().unwrap();
+    assert_no_scale_warning(&r2, &s, id2);
+    let st = s.model.state();
+    assert_eq!(st.threads, vec![before]);
+    let t = &st.threads[0];
+    assert!((t.radius - 4.0).abs() < 1e-9);
+    assert!((t.major_diameter - 8.0).abs() < 1e-9);
+    assert!((t.pitch - 1.25).abs() < 1e-9);
+
+    // Near-1 scale at large coordinates (|k - 1| <= 1e-12): a shift larger than tolerance drops the
+    // thread, while scaling about the body's own position keeps it without warning.
+    let mut far_drop = Session::default();
+    run(&mut far_drop, "solid.cylinder", json!({"base": [1e7, 0, 0], "radius": 4, "height": 20, "body_name": "FarPin"}));
+    run(&mut far_drop, "solid.thread", json!({"face": [10_000_004.0, 0, 5], "designation": "M8"}));
+    let r_far = run(&mut far_drop, "solid.scale", json!({"bodies": ["FarPin"], "origin": [0, 0, 0], "factor": "1 + 5e-13"}));
+    let id_far = r_far["feature"].as_u64().unwrap();
+    assert_scale_warning(&r_far, &far_drop, id_far, &["FarPin", "M8"]);
+    assert!(far_drop.model.state().threads.is_empty(), "body shifted by 5e-6 mm must drop stale thread");
+
+    let mut far_keep = Session::default();
+    run(&mut far_keep, "solid.cylinder", json!({"base": [1e6, 0, 0], "radius": 4, "height": 20, "body_name": "LocalPin"}));
+    run(&mut far_keep, "solid.thread", json!({"face": [1_000_004.0, 0, 5], "designation": "M8"}));
+    let r_local = run(&mut far_keep, "solid.scale", json!({"bodies": ["LocalPin"], "origin": [1e6, 0, 0], "factor": "1 + 5e-13"}));
+    let id_local = r_local["feature"].as_u64().unwrap();
+    assert_no_scale_warning(&r_local, &far_keep, id_local);
+    assert_eq!(far_keep.model.state().threads.len(), 1);
+
+    // Scaling an unthreaded body emits no warning.
+    let mut plain = Session::default();
+    run(&mut plain, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let r3 = run(&mut plain, "solid.scale", json!({"bodies": ["Block"], "factor": 2.0}));
+    let id3 = r3["feature"].as_u64().unwrap();
+    assert_no_scale_warning(&r3, &plain, id3);
+}
+
+#[test]
+fn scale_threads_multiple_threads_duplicate_body_and_component_occurrence() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 50, "width": 30, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 10], "thread": "M6", "depth": 8}));
+    run(&mut s, "solid.hole", json!({"position": [35, 15, 10], "thread": "M8", "depth": 8}));
+    run(&mut s, "solid.cylinder", json!({"base": [80, 15, 0], "radius": 5, "height": 20, "body_name": "Pin"}));
+    run(&mut s, "solid.thread", json!({"face": [85, 15, 4], "designation": "M10"}));
+    assert_eq!(s.model.state().threads.len(), 3);
+
+    let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Plate", "Pin", "Plate"], "factor": 1.5}));
+    let id = scaled["feature"].as_u64().unwrap();
+    let w = assert_scale_warning(&scaled, &s, id, &["Plate", "M6", "M8", "Pin", "M10"]);
+    assert_eq!(w.matches("Plate").count(), 1, "duplicate body in `bodies` must not duplicate warning: `{w}`");
+    assert!(s.model.state().threads.is_empty(), "all 3 threads should be dropped: {:?}", s.model.state().threads);
+
+    // Component with a threaded cylinder whose occurrence is moved and copied.
+    let mut asm = Session::default();
+    let part = run(&mut asm, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut asm, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "SubPin"}));
+    run(&mut asm, "solid.thread", json!({"face": [4, 0, 4], "designation": "M8"}));
+    run(&mut asm, "component.activate", json!({"component": 0}));
+    run(&mut asm, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [30, 0, 0], "capture": true}));
+    run(&mut asm, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [60, 0, 0]}));
+    assert_eq!(asm.world_state().unwrap().threads.len(), 2);
+    run(&mut asm, "component.activate", json!({"component": part["component"]}));
+    let comp_scaled = run(&mut asm, "solid.scale", json!({"bodies": ["SubPin"], "factor": 2.0}));
+    let comp_id = comp_scaled["feature"].as_u64().unwrap();
+    assert_scale_warning(&comp_scaled, &asm, comp_id, &["SubPin", "M8"]);
+    assert!(asm.model.state().threads.is_empty());
+    assert!(asm.world_state().unwrap().threads.is_empty(), "world_state threads should be dropped across all occurrences");
+}
+
+#[test]
+fn scale_threads_undo_redo_param_edit_and_cached_reopen() {
+    // Parameter edit toggling k = 1 -> 2 -> 1.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "1", "unit": ""}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Pin"}));
+    run(&mut s, "solid.thread", json!({"face": [4, 0, 4], "designation": "M8"}));
+    let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "factor": "k"}));
+    let scale_id = scaled["feature"].as_u64().unwrap();
+    assert_no_scale_warning(&scaled, &s, scale_id);
+    assert_eq!(s.model.state().threads.len(), 1);
+
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "2"}));
+    assert!(s.model.state().threads.is_empty(), "k=2 should drop M8");
+    let warn_k2 = s.model.result(scale_id).and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(warn_k2.contains("Pin") && warn_k2.contains("M8"), "expected Pin/M8 warning for k=2, got `{warn_k2}`");
+
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "1"}));
+    assert_eq!(s.model.state().threads.len(), 1, "k=1 should restore M8");
+    assert_eq!(s.model.result(scale_id).and_then(|r| r.warning.as_deref()), None, "k=1 should clear warning");
+
+    // timeline.redefine toggling between non-identity and identity.
+    run(&mut s, "timeline.redefine", json!({"feature": scale_id, "command": "solid.scale", "params": {"bodies": ["Pin"], "factor": 2}}));
+    assert!(s.model.state().threads.is_empty(), "redefine to factor=2 should drop M8");
+    let redef_warn = s.model.result(scale_id).and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(redef_warn.contains("Pin") && redef_warn.contains("M8"), "redefine warning `{redef_warn}`");
+    run(&mut s, "timeline.redefine", json!({"feature": scale_id, "command": "solid.scale", "params": {"bodies": ["Pin"], "factor": 1}}));
+    assert_eq!(s.model.state().threads.len(), 1, "redefine to factor=1 should restore M8");
+    assert_eq!(s.model.result(scale_id).and_then(|r| r.warning.as_deref()), None, "redefine to factor=1 should clear warning");
+
+    // Undo / redo of solid.scale.
+    let mut ur = Session::default();
+    run(&mut ur, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Pin"}));
+    run(&mut ur, "solid.thread", json!({"face": [4, 0, 4], "designation": "M8"}));
+    let ur_scaled = run(&mut ur, "solid.scale", json!({"bodies": ["Pin"], "factor": 2}));
+    let ur_id = ur_scaled["feature"].as_u64().unwrap();
+    assert_scale_warning(&ur_scaled, &ur, ur_id, &["Pin", "M8"]);
+    assert!(ur.model.state().threads.is_empty());
+
+    run(&mut ur, "edit.undo", json!({}));
+    assert_eq!(ur.model.state().threads.len(), 1, "undo should restore M8");
+    run(&mut ur, "edit.redo", json!({}));
+    assert!(ur.model.state().threads.is_empty(), "redo should drop M8 again");
+    let redo_warn = ur.model.result(ur_id).and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(redo_warn.contains("Pin") && redo_warn.contains("M8"), "redo warning `{redo_warn}`");
+
+    // Cached container save/reopen.
+    let dir = std::env::temp_dir().join(format!("solidcraft-scale-threads-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("scaled.sc");
+    run(&mut ur, "file.save_as", json!({"path": path, "format": "container", "cache": true}));
+    let mut reopened = Session::default();
+    let open_res = reopened.execute("doc.open", &json!({"path": path, "read_only": true}));
+    let _ = std::fs::remove_dir_all(&dir);
+    open_res.unwrap();
+    assert_eq!(reopened.model.last_recomputed, 0, "reopen should adopt the cached model");
+    assert!(reopened.model.state().threads.is_empty(), "reopened cached model should have no stale threads");
+    let reopened_warn = reopened.model.result(ur_id).and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(reopened_warn.contains("Pin") && reopened_warn.contains("M8"), "reopened warning `{reopened_warn}`");
+}
+
+/// The design JSON as a build from before scaled bodies dropped their thread records saved it: no
+/// per-Scale mark and the change not listed among the format's pending changes.
+fn saved_before_scale_dropped_threads(s: &Session) -> String {
+    let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in v["features"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("keeps_thread_records");
+    }
+    if let Some(pending) = v.get_mut("format_pending").and_then(Value::as_array_mut) {
+        pending.retain(|name| name != "scale-drops-thread-records");
+    }
+    v.to_string()
+}
+
+#[test]
+fn scale_threads_old_designs_keep_their_records_and_new_designs_drop_them() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 2.0}));
+    assert!(s.model.state().threads.is_empty(), "a Scale made now drops the record");
+    let saved_now = s.doc.to_json();
+
+    // An old design (threaded body, then a Scale) replays as it did: the record survives reopen
+    // and rebuild, exactly as the build that saved it kept it.
+    let old = saved_before_scale_dropped_threads(&s);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+    let kept: Vec<_> = reopened.model.state().threads.iter().map(|t| (t.body.clone(), t.designation.clone())).collect();
+    assert_eq!(kept, [("Pin".to_string(), "M8".to_string())], "old design lost its thread record on open");
+    let scale = reopened.model.results.iter().find(|r| r.warning.is_some());
+    assert!(scale.is_none(), "old design gained a warning: {:?}", scale.map(|r| &r.warning));
+    run(&mut reopened, "solid.cylinder", json!({"base": [80, 20, 0], "radius": 2, "height": 5, "body_name": "Later"}));
+    assert_eq!(reopened.model.state().threads.len(), 1, "record lost on a later edit");
+    // Saving it again keeps the old meaning.
+    let resaved = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert_eq!(resaved.model.state().threads.len(), 1, "record lost after save and reopen");
+
+    // A new design keeps the drop across save and reopen.
+    let again = Session::new(solidcraft_doc::Document::from_json(&saved_now).unwrap());
+    assert!(again.model.state().threads.is_empty(), "a new design's scaled thread came back");
+    let warned = again.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("Pin") && w.contains("M8"));
+    assert!(warned, "a new design's warning is gone after reopen");
+}
+
+/// An edit never sets or clears a Scale's thread-record marker: a current Scale still drops its
+/// records when an edit supplies the marker, and a legacy one keeps them when an edit clears it.
+#[test]
+fn scale_threads_an_edit_cannot_set_or_clear_the_keep_marker() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
+    let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 1.5}));
+    let scale_id = scaled["feature"].as_u64().unwrap();
+    assert!(s.model.state().threads.is_empty());
+    let _ = s.execute("timeline.edit", &json!({"feature": scale_id, "set": {"keeps_thread_records": true}}));
+    run(&mut s, "timeline.edit", json!({"feature": scale_id, "set": {"factor": 2.0}}));
+    assert!(s.model.state().threads.is_empty(), "an edit made a current Scale keep the records");
+
+    let old = saved_before_scale_dropped_threads(&s);
+    let mut legacy = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+    assert_eq!(legacy.model.state().threads.len(), 1);
+    let _ = legacy.execute("timeline.edit", &json!({"feature": scale_id, "set": {"keeps_thread_records": false}}));
+    run(&mut legacy, "timeline.edit", json!({"feature": scale_id, "set": {"factor": 2.0}}));
+    assert_eq!(legacy.model.state().threads.len(), 1, "an edit made a legacy Scale drop the records");
+}
+
+/// Redefining a legacy Scale behind the history marker reports no thread-drop warning, since the
+/// Scale keeps its records; a current Scale redefined the same way still reports the drop.
+#[test]
+fn scale_threads_redefine_behind_the_marker_warns_only_for_current_scales() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
+    let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 1.5}));
+    let scale_id = scaled["feature"].as_u64().unwrap();
+    let redefine = json!({"feature": scale_id, "command": "solid.scale", "params": {"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 2}});
+
+    let old = saved_before_scale_dropped_threads(&s);
+    let mut legacy = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+    run(&mut legacy, "timeline.rollback", json!({"position": 2}));
+    let reply = run(&mut legacy, "timeline.redefine", redefine.clone());
+    assert!(reply["warning"].is_null(), "a legacy Scale's redefine warned: {reply}");
+
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    let reply = run(&mut s, "timeline.redefine", redefine);
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("Pin") && warning.contains("M8"), "a current Scale's redefine lost its drop warning: {reply}");
+}
+
+/// A tolerance class is text: a number, a flag or an object is refused by name, and a hole made
+/// with a text class still keeps it.
+#[test]
+fn a_hole_thread_class_that_is_not_text_is_refused() {
+    for class in [json!(6), json!(true), json!({"a": 1})] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+        let before = s.doc.to_json();
+        for params in [
+            json!({"position":[10,10,10],"thread":"M8","depth":8,"thread_class":class}),
+            json!({"position":[10,10,10],"diameter":6,"depth":8,"thread_class":class}),
+        ] {
+            let error = s.execute("solid.hole", &params).expect_err("a non-text thread_class is refused");
+            assert!(
+                matches!(&error, crate::EngineError::BadParams { cmd, msg } if cmd == "solid.hole" && msg.contains("thread_class")),
+                "{params}: {error:?}"
+            );
+            assert_eq!(s.doc.to_json(), before);
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+    run(&mut s, "solid.hole", json!({"position":[10,10,10],"thread":"M8","depth":8,"thread_class":"6H","name":"H"}));
+}
+
+/// Editing a hole's class to something that is not text is refused too.
+#[test]
+fn editing_a_hole_thread_class_to_a_non_text_value_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+    run(&mut s, "solid.hole", json!({"position":[10,10,10],"thread":"M8","depth":8,"thread_class":"6H","name":"H"}));
+    let before = s.doc.to_json();
+    for class in [json!(6), json!(true), json!([1]), json!({"a": 1})] {
+        let error = s.execute("timeline.edit", &json!({"feature":"H","set":{"thread_class":class}})).expect_err("refused");
+        assert!(matches!(&error, crate::EngineError::BadParams { .. }), "{class}: {error:?}");
+        assert_eq!(s.doc.to_json(), before);
+    }
 }

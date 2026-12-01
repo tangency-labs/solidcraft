@@ -82,8 +82,8 @@ pub(crate) struct Draft {
 pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_many_rails,
-    loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_radial, skin_sections,
-    sphere, sweep, sweep_controlled, torus,
+    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin,
+    revolve, screw, screw_holds_axis, screw_radial, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -490,7 +490,7 @@ mod imp {
         let distance = hi - lo;
         let base = plane.offset(lo);
         let top = plane.offset(hi);
-        let r = body.record();
+        let r = body.kernel_record();
         let size = body.size().max(1e-9);
         let tol = (size * 1e-5 + 1e-9).min(0.25 * distance);
         let seg = region.outer.segs.first().copied().ok_or_else(|| KernelError::Failed("cylinder profile segment".into()))?;
@@ -589,7 +589,7 @@ mod imp {
     fn roles(body: &Body, start: &Plane, end: Option<&Plane>, edges: &[Seed], inside: &[Seed], rest_is_end: bool) -> Result<Vec<Role>> {
         use solidcore_record::brep::{Curve as RecordCurve, Surface};
         use solidcraft_geom::brep::eval::CurveEval;
-        let r = body.record();
+        let r = body.kernel_record();
         let size = body.size().max(1e-9);
         // A cap lies on its plane to the evaluation's precision. Sized to the body, that can exceed
         // the gap between parallel start and end planes (a box 0.1 µm thick in a 14 mm body), which
@@ -743,6 +743,42 @@ mod imp {
                 }
             })
             .collect())
+    }
+
+    /// The pieces each profile curve of [`curves`] is made of: a piece that joins the one before
+    /// it continues that curve.
+    fn curve_pieces(pieces: &[Piece]) -> Vec<BTreeSet<usize>> {
+        let mut out: Vec<BTreeSet<usize>> = Vec::new();
+        for (i, x) in pieces.iter().enumerate() {
+            match out.last_mut() {
+                Some(run) if x.joins_previous => {
+                    run.insert(i);
+                }
+                _ => out.push(BTreeSet::from([i])),
+            }
+        }
+        out
+    }
+
+    /// The roles with each wall named by the pieces of the profile curve it comes from: `faces[i]`
+    /// is that curve's index for face `i` of the body, `None` for a cap (its role stays).
+    fn named_by_curve(roles: Vec<Role>, faces: &[Option<usize>], pieces: &[Piece]) -> Result<Vec<Role>> {
+        if roles.len() != faces.len() {
+            return Err(KernelError::Failed(format!("sweep history: {} faces, {} profile curves", roles.len(), faces.len())));
+        }
+        let curves = curve_pieces(pieces);
+        roles
+            .into_iter()
+            .zip(faces)
+            .map(|(role, face)| match face {
+                None => Ok(role),
+                Some(k) => curves
+                    .get(*k)
+                    .cloned()
+                    .map(Role::Wall)
+                    .ok_or_else(|| KernelError::Failed(format!("sweep history: profile curve {k} is no piece"))),
+            })
+            .collect()
     }
 
     /// The history the roles give: caps, and walls from their pieces' profile segments.
@@ -1100,7 +1136,7 @@ mod imp {
         if runs.len() > 1 {
             return cornered(plane, pieces, path, &runs, translate);
         }
-        let (brep, [_, middle, last]) = swept_run(plane, pieces, path, translate)?;
+        let (brep, [_, middle, last]) = swept_open(plane, pieces, path, translate)?;
         let body = body_of(brep, "sweep")?;
         // The walls known by the profile carried half way (past the start's edges: a wall the
         // start touches by no edge, as round a closed path), and half way along each segment of
@@ -1606,6 +1642,53 @@ mod imp {
         Ok((brep, [IDENTITY, middle, total]))
     }
 
+    /// [`swept_run`] of a route that may end back to back on its own start: a route that comes
+    /// back onto the plane it left, heading the way it set out, less than the profile's width
+    /// from where it started. Swept in one piece its two caps lie in one plane, facing opposite
+    /// ways, and over the area they share the solid goes on through both: two faces that bound
+    /// nothing, on which the next boolean finds two edges of the body at one place (and which a
+    /// path of more segments does not even stitch). Whether the ends stand so is the kernel's
+    /// answer ([`solidcore_ops::sweep::ends_back_to_back`]) from the profile and the motion to
+    /// the route's end: the route's own where it gives one ([`carried_along`], along lines and
+    /// arcs), else the one the sweep in one piece reports. Where they do, or the kernel leaves
+    /// it undecided, the route is swept in two stretches, cut at the joint in its middle, and
+    /// the stretches are joined: the union drops what the caps share, with the section the
+    /// stretches meet in. A closed route has no caps, and a route of one segment no joint: both
+    /// are swept as they are, and so is a profile only moved along the route (`translate`), which
+    /// never comes back onto its plane (a smooth route that did would run along the plane
+    /// somewhere between, which [`crate::sweep_path::crossing_check`] refuses).
+    fn swept_open(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
+        let closed = match (route.first(), route.last()) {
+            (Some(f), Some(l)) => l.end().dist(f.start()) <= 1e-6,
+            _ => false,
+        };
+        let (head, tail) = route.split_at_checked(route.len() / 2).unwrap_or((route, &[]));
+        if translate || closed || head.is_empty() || tail.is_empty() {
+            return swept_run(plane, pieces, route, translate);
+        }
+        let section: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
+        let apart = |to_end: &Affine| {
+            solidcore_ops::sweep::ends_back_to_back(&section, plane, &placed(plane, to_end))
+                .map(|shared| shared == Some(false))
+                .map_err(|e| KernelError::Failed(format!("sweep: {e}")))
+        };
+        match carried_along(route, route.iter().map(seg_len).sum()) {
+            Some(to_end) if apart(&to_end)? => return swept_run(plane, pieces, route, translate),
+            Some(_) => {}
+            None => {
+                let whole = swept_run(plane, pieces, route, translate)?;
+                let [_, _, to_end] = whole.1;
+                if apart(&to_end)? {
+                    return Ok(whole);
+                }
+            }
+        }
+        let (first, [_, middle, to_joint]) = swept_open(plane, pieces, head, translate)?;
+        let (second, [_, _, onward]) = swept_open(&placed(plane, &to_joint), pieces, tail, translate)?;
+        let joined = combined(&first, &second, solidcraft_smlib::BooleanOp::Union, "sweep ends")?;
+        Ok((joined, [IDENTITY, middle, affine_after(&onward, &to_joint)]))
+    }
+
     /// A sweep along a path with corners: each smooth run of it swept on its own, and the runs
     /// joined at each corner. Turning with the path, the profile turns at a corner about the
     /// line square to both directions, and the runs meet in a mitre: each run is swept on
@@ -1840,11 +1923,24 @@ mod imp {
     }
 
     /// The point of `path` (its segments `lens` long) nearest `q`, and the length along the path
-    /// to it: the nearest of points read along each segment, then narrowed between its neighbours.
+    /// to it.
     fn nearest_on_path(path: &[crate::PathSeg], lens: &[f64], q: Vec3) -> Option<(Vec3, f64)> {
-        let mut best: Option<(Vec3, f64, f64)> = None;
+        nearest_piece(path, lens, q).map(|(p, _, _, along)| (p, along))
+    }
+
+    /// Which segment of `path` holds the point nearest `q`, and how far (0…1) along it.
+    pub(crate) fn nearest_on_chain(path: &[crate::PathSeg], q: Vec3) -> Option<(usize, f64)> {
+        let lens: Vec<f64> = path.iter().map(seg_len).collect();
+        nearest_piece(path, &lens, q).map(|(_, i, f, _)| (i, f))
+    }
+
+    /// The point of `path` (its segments `lens` long) nearest `q`, the segment and share of it
+    /// that holds it, and the length along the path to it: the nearest of points read along each
+    /// segment, then narrowed between its neighbours.
+    fn nearest_piece(path: &[crate::PathSeg], lens: &[f64], q: Vec3) -> Option<(Vec3, usize, f64, f64)> {
+        let mut best: Option<(Vec3, usize, f64, f64, f64)> = None;
         let mut before = 0.0;
-        for (s, len) in path.iter().zip(lens) {
+        for (k, (s, len)) in path.iter().zip(lens).enumerate() {
             let dist = |f: f64| seg_at(s, f).map_or(f64::INFINITY, |(p, _)| p.dist(q));
             let n = CROSSING_SAMPLES as f64;
             let Some(i) = (0..=CROSSING_SAMPLES).min_by(|a, b| dist(*a as f64 / n).total_cmp(&dist(*b as f64 / n))) else { continue };
@@ -1859,13 +1955,13 @@ mod imp {
             }
             let f = 0.5 * (lo + hi);
             if let Some((p, _)) = seg_at(s, f)
-                && best.is_none_or(|(_, _, d)| p.dist(q) < d)
+                && best.is_none_or(|(_, _, _, _, d)| p.dist(q) < d)
             {
-                best = Some((p, before + f * len, p.dist(q)));
+                best = Some((p, k, f, before + f * len, p.dist(q)));
             }
             before += len;
         }
-        best.map(|(p, along, _)| (p, along))
+        best.map(|(p, k, f, along, _)| (p, k, f, along))
     }
 
     /// The rigid motion carrying a section from the start of `path` to `along` (clamped to the
@@ -2809,6 +2905,14 @@ mod imp {
         name_loft_to_point(body_of(brep, "loft to a point")?, plane, pieces)
     }
 
+    /// [`loft_to_point`] with a tangent tip: a dome, the base the start cap, each curved wall
+    /// from the segment it stands on.
+    pub(crate) fn loft_to_point_tangent(plane: &Plane, pieces: &[Piece], apex: Vec3) -> Result<Body> {
+        let c = curves(plane, pieces)?;
+        let brep = Brep::loft_to_point_tangent(&c, p(apex)).map_err(|e| failed("loft to a point", e))?;
+        name_loft_to_point(body_of(brep, "loft to a point")?, plane, pieces)
+    }
+
     /// `body`, a loft of `pieces` on `plane` to a point, with the roles and history
     /// [`loft_to_point`] gives its own: the base is the start cap, each wall comes from the
     /// segment it stands on.
@@ -2840,16 +2944,22 @@ mod imp {
         with_history(body, &roles, pieces)
     }
 
+    /// Whether the section's pieces lie in one half-plane through the axis: [`screw`]'s own test.
+    pub(crate) fn screw_holds_axis(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3) -> Result<bool> {
+        let c = curves(plane, pieces)?;
+        Brep::screw_section_holds_axis(&c, p(origin), p(axis)).map_err(|e| failed("screw sweep", e))
+    }
+
     /// The profile `pieces` on `plane` carried by a screw motion about the axis through `origin`
     /// along `axis`: `turns` right-handed turns, rising `pitch` per turn.
     pub(crate) fn screw(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
         let c = curves(plane, pieces)?;
         // Walls within a ten-thousandth of the pitch of the true screw surfaces.
         let tolerance = (pitch.abs() * 1e-4).clamp(1e-6, 1e-2);
-        let brep = Brep::screw_sweep(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
+        let (brep, faces) = Brep::screw_sweep_faces(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
         let body = body_of(brep, "screw sweep")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], true)?;
-        with_history(body, &roles, pieces)
+        with_history(body, &named_by_curve(roles, &faces, pieces)?, pieces)
     }
 
     /// [`screw`] with the profile moved `offset(t)` mm off the axis at turn t (negative: towards

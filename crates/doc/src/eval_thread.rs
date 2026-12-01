@@ -594,9 +594,9 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
     let picked = kernel::FaceSurface::Cylinder { origin: cyl.axis_point, axis: cyl.axis, radius: cyl.radius };
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let host = CylinderFace { axis_point: arr(cyl.axis_point), axis: arr(*cyl.axis), radius: cyl.radius, material_toward_axis: !cyl.internal };
-    let q = solidcraft_develop::Query::new(body.record());
+    let q = solidcraft_develop::Query::of(body);
     let (mut count, mut lo, mut hi) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
-    for f in 0..body.record().faces.len() {
+    for f in 0..body.face_count() {
         let Some(s @ kernel::FaceSurface::Cylinder { origin, axis, radius }) = kernel::face_surface(body, f) else { continue };
         if !kernel::same_surface(&picked, &s, tol * 100.0, &region) {
             continue;
@@ -1017,6 +1017,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     // A default form keeps historical inference (`Tr20x4`), but never opts into Unified.
     // New Unified Thread features store their form explicitly at command creation.
     let form = (*form != ThreadForm::Metric).then_some(*form);
+    let designation = designation.as_deref().map(|text| doc.eval_thread_designation(text, vals));
     let ask = ThreadAsk {
         form,
         designation: designation.as_deref(),
@@ -1164,7 +1165,7 @@ fn cut_grouped(st: &ModelState, selected: &[ThreadOn], continuous_flanks: bool) 
         let body = kernel::boolean(&original.body, &tool, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the threads removed everything".into()))?;
         // The check also keeps a bad shoulder trim on the established per-face fallback path.
         super::check_feature_body(&body)?;
-        let faces = crate::lineage::Lineage::unnamed(&tool);
+        let faces = crate::lineage::Lineage::groove(&tool);
         let lineage = original.traced().lineage.and_then(|lineage| crate::lineage::Lineage::step(&body, &[&lineage, &faces]));
         checked.push((original.name.clone(), body.clone()));
         if let Some(slot) = next.bodies.get_mut(index) {
@@ -1250,7 +1251,7 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn]) -> Result<Option
         if super::check_feature_body(&body).is_err() {
             return Ok(None);
         }
-        let faces = crate::lineage::Lineage::unnamed(&tool);
+        let faces = crate::lineage::Lineage::groove(&tool);
         let lineage = original.traced().lineage.and_then(|lineage| crate::lineage::Lineage::step(&body, &[&lineage, &faces]));
         checked.push((original.name.clone(), body.clone()));
         if let Some(slot) = next.bodies.get_mut(index) {
@@ -1379,8 +1380,8 @@ fn cut_with_flanks(
     });
     let (nb, groove_tool, checked) = made?;
     let nb = nb.ok_or_else(|| DocError::Invalid("the thread removed everything".into()))?;
-    // The groove's faces have no role to name them by.
-    let groove = crate::lineage::Lineage::unnamed(&groove_tool);
+    // The groove's ends are its sweep's caps; its walls have no role to name them by.
+    let groove = crate::lineage::Lineage::groove(&groove_tool);
     let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&nb, &[&l, &groove]));
     let nb = Traced { body: nb, lineage, recipe: None };
     let nb = if continuous_flanks { nb } else { chamfer(nb)? };

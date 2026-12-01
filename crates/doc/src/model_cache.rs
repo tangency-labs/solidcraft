@@ -348,6 +348,7 @@ struct BodyKey {
     name: String,
     source_name: Option<String>,
     source_transform: [u64; 16],
+    support_frame: Option<[[u64; 4]; 4]>,
 }
 
 impl BodyKey {
@@ -370,6 +371,7 @@ impl BodyKey {
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
+            support_frame: b.support_frame.map(|m| m.map(|col| col.map(f64::to_bits))),
         }
     }
 }
@@ -435,7 +437,7 @@ struct Writer {
     last_threads: Option<(Arc<ModelState>, Vec<usize>)>,
     states: Vec<Json>,
     state_index: HashMap<usize, usize>,
-    /// Each kernel body's place in `bodies`, by its record.
+    /// Each kernel body's place in `bodies`, by its solid (`Body::solid_id`: no record is read).
     body_index: HashMap<usize, usize>,
     /// The rounds that made bodies (`Body::rounds`): the body, the body they were made on (both
     /// places in `bodies`), and the edges they rounded there with their radii.
@@ -534,6 +536,9 @@ impl Writer {
         if b.source_transform != crate::IDENTITY {
             r["source_transform"] = json!(b.source_transform);
         }
+        if let Some(m) = b.support_frame {
+            r["support_frame"] = json!(m);
+        }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
         }
@@ -572,7 +577,7 @@ impl Writer {
     /// were made on, each written once though no state holds it: a later round at a corner where
     /// they meet blends them again, in a model opened from the file as in one evaluated anew.
     fn body(&mut self, body: &Body) -> usize {
-        let key = |b: &Body| std::ptr::from_ref(b.record()).addr();
+        let key = |b: &Body| b.solid_id();
         self.bodies.push(body.clone());
         let first = self.bodies.len() - 1;
         self.body_index.entry(key(body)).or_insert(first);
@@ -705,7 +710,7 @@ impl Writer {
                 Some(record)
             })
             .collect::<Option<Vec<_>>>()?;
-        let r = json!({
+        let mut r = json!({
             "bodies": runs(&bodies), "sketches": runs(&sketches), "body_counter": st.body_counter,
             "reserved_body_names": st.reserved_body_names.iter().collect::<Vec<_>>(),
             "surface_sheets": surface_sheets, "construct": serde_json::to_value(&st.construct).ok()?,
@@ -717,6 +722,10 @@ impl Writer {
             "tapered": serde_json::to_value(&st.tapered).ok()?,
             "pattern_left_out": serde_json::to_value(&st.pattern_left_out).ok()?,
         });
+        // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
+        if !st.member_ends.is_empty() {
+            r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -976,6 +985,13 @@ impl SavedModel {
                 }
                 b.source_transform = m;
             }
+            if let Some(m) = r.get("support_frame") {
+                let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
+                if m.iter().flatten().any(|x| !x.is_finite()) {
+                    return Err(bad("saved model: support frame"));
+                }
+                b.support_frame = Some(m);
+            }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
             if let Some(record) = r.get("round_member") {
@@ -1192,9 +1208,16 @@ impl SavedModel {
                     Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
+                // Older saved models have none: a cache is read back only by the source that wrote it.
+                member_ends: match s.get("member_ends") {
+                    Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 named_faces,
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
+                // A Tab and Slot's report is for the evaluation that made it too.
+                tab_slots: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.
@@ -1302,6 +1325,19 @@ impl SavedModel {
     /// and the bytes it counted: over `budget` when the final state alone is. `None` only for
     /// records it cannot read.
     pub fn thinned(&self, pieces: &[Vec<(usize, usize)>], budget: usize) -> Option<(SavedModel, Vec<usize>, usize)> {
+        self.thinned_without(pieces, budget, &[])
+    }
+
+    /// [`Self::thinned`] for a model some of whose kernel bodies cannot be stored (`unusable[i]`
+    /// is set for `self.bodies[i]`, a body that did not survive the cache's round-trip, #21610).
+    /// A state is whole: it lists every body of the model at that point, so one body cannot be
+    /// left out of it (the state would open as another model). A state holding an unusable body
+    /// (or one whose rounds were made on it) is left out as a whole, with the features that
+    /// result in it, and opening evaluates those again from the state before them; the other
+    /// states and their bodies keep the cache. `None` also when the final state is one of them:
+    /// it is what the design shows and is kept whatever it costs, so there is nothing sound left
+    /// to keep.
+    pub fn thinned_without(&self, pieces: &[Vec<(usize, usize)>], budget: usize, unusable: &[bool]) -> Option<(SavedModel, Vec<usize>, usize)> {
         let list = |key: &str| self.records.get(key).and_then(Json::as_array);
         let (features, states, model_bodies) = (list("features")?, list("states")?, list("model_bodies")?);
         let (names, sketches) = (list("names")?, list("sketches")?);
@@ -1370,7 +1406,18 @@ impl SavedModel {
         let named_faces = list("named_faces")?.clone();
         let mut used =
             [&surface_sheets, &threads, &key_sets, &named_faces].iter().flat_map(|l| bytes(l.as_slice())).fold(0usize, |t, b| t.saturating_add(b));
+        // Per model body: whether it, or a body its rounds were made on, cannot be stored.
+        let any_unusable = unusable.contains(&true);
+        let bad: Vec<bool> =
+            if any_unusable { body_of.iter().map(|&k| with_before(k).iter().any(|b| unusable.get(*b) == Some(&true))).collect() } else { Vec::new() };
         for s in std::iter::once(last).chain(order) {
+            // A state holding a body the cache cannot store exactly is not kept (see above).
+            if any_unusable && state_bodies.get(s)?.iter().any(|&m| bad.get(m) == Some(&true)) {
+                if s == last {
+                    return None;
+                }
+                continue;
+            }
             let (mut adds, mut new_names, mut new_sketches) = (HashMap::new(), std::collections::HashSet::new(), std::collections::HashSet::new());
             let mut records = *state_bytes.get(s)?;
             for &m in state_bodies.get(s)? {
@@ -1507,6 +1554,42 @@ impl SavedModel {
 }
 
 impl Model {
+    /// A model that only shows `state`, the final state of a model another build computed for
+    /// `doc` (a stale model cache, whose per-feature results this build cannot take): every
+    /// feature has that state as its result, and none was evaluated here. For a design that is
+    /// only looked at while this build evaluates it: it is never current, so a save keeps
+    /// nothing of it ([`Model::saved_now`]), and it is never evaluated ([`Model::evaluate`]).
+    pub fn showing(doc: &Document, state: Arc<ModelState>) -> Model {
+        let results = doc
+            .features
+            .iter()
+            .map(|f| FeatureResult {
+                id: f.id,
+                name: f.name.clone(),
+                error: None,
+                error_code: None,
+                internal: false,
+                warning: None,
+                import_report: None,
+                repair: None,
+                lost_projections: None,
+                ms: 0.0,
+                skipped: false,
+                stale: false,
+                fingerprint: 0,
+                unkept: false,
+                unkept_error: false,
+                state: state.clone(),
+            })
+            .collect();
+        Model { results, shown_only: true, ..Model::default() }
+    }
+
+    /// Whether this model only shows another build's state ([`Model::showing`]).
+    pub fn is_shown_only(&self) -> bool {
+        self.shown_only
+    }
+
     /// The model a design file kept for `doc` ([`Model::saved`]), taken as `doc`'s evaluation:
     /// every feature's result as saved, nothing evaluated but the features whose state the file
     /// did not keep ([`SavedModel::thinned`]), under the check mode it was evaluated in
@@ -1558,7 +1641,7 @@ impl Model {
                 if digest == 0 {
                     return Err(bad("saved model: import heals"));
                 }
-                if heal && let Some((_, step_digest)) = import_digests.steps.get(&id) {
+                if heal && let Some((_, step_digest, _)) = import_digests.steps.get(&id) {
                     import_digests.heals.insert(id, (*step_digest, ImportHeal::Digest(digest)));
                 }
             }
@@ -1621,7 +1704,7 @@ impl Model {
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
                 for body in &mut Arc::make_mut(current).bodies {
-                    let key = (std::ptr::from_ref(body.body.record()).addr(), body.names.id());
+                    let key = (body.body.solid_id(), body.names.id());
                     if original && body.feature == f.id && before.body(&body.name).is_none() {
                         construction.insert(key, f.id);
                     }

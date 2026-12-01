@@ -456,7 +456,7 @@ pub(crate) fn placement_paths(picks: &[Sel], copy: bool, editing: bool) -> Vec<V
 }
 
 /// The row-major 3x4 matrix `occurrence.move` takes for the rigid move `m`.
-fn matrix_rows(m: &Mat) -> Vec<f64> {
+pub(crate) fn matrix_rows(m: &Mat) -> Vec<f64> {
     (0..3).flat_map(|r| (0..4).map(move |c| m[c][r])).collect()
 }
 
@@ -864,7 +864,9 @@ fn bake_turn(app: &SolveApp, d: &mut Dialog) {
     }
 }
 
-fn deg(v: f64) -> String {
+/// An angle in radians as the text a dialog field shows: degrees to four decimals, trailing
+/// zeros dropped, so a snapped ring turn reads "30 deg" rather than "29.999999999999996 deg".
+pub(crate) fn deg(v: f64) -> String {
     let s = format!("{:.4}", v.to_degrees());
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s })
@@ -1160,7 +1162,7 @@ fn kept_axis_line(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
 pub fn kept_axis_note(ui: &mut egui::Ui, inputs: &[SelInput], extra: &serde_json::Map<String, Value>) {
     if kept_axis(inputs, extra).is_some() {
         let key = if extra.contains_key("about") { "dialog.move_kept_edge" } else { "dialog.move_kept_axis" };
-        let text = solidcraft_ui_text::tr(key);
+        let text = solidcraft_ui_text::tr_by_id(key);
         ui.add(egui::Label::new(egui::RichText::new(text).color(solidcraft_theme::Tokens::get().text_dim)).wrap());
     }
 }

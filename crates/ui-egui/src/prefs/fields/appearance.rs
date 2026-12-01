@@ -8,7 +8,7 @@
 macro_rules! appearance_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
-            /// An accent colour (`#rrggbb`) over a theme that accepts one; empty (the default): the theme's.
+            /// Retired: a `#rrggbb` here is folded into the accent option of the theme in use, and this is emptied.
             accent: String = String::new(), PAGE_APPEARANCE;
             /// A picture behind the model in place of the view's background; empty for none.
             background_image: String = String::new(), PAGE_APPEARANCE;
@@ -31,8 +31,8 @@ macro_rules! appearance_preferences {
             /// Interface font: an installed font family (or a font file), or empty for the built-in one
             /// (#1290). Menus, dialogs and labels use it; glyphs it lacks fall back as before.
             ui_font: String = String::new(), PAGE_APPEARANCE;
-            /// Interface scale (1 = 100 %).
-            ui_scale: f32 = 1.0, PAGE_APPEARANCE, accept(0.5..=2.5);
+            /// Interface scale (1 = 100 %), within the kit's range (0.5 to 2.5).
+            ui_scale: f32 = 1.0, PAGE_APPEARANCE, accept(crate::ui_kit::prefs_appearance::UI_SCALE);
             /// The 3D view's background, one colour for the whole application (#7688), or `None` (the
             /// default) for the theme's gradient.
             viewport_background: Option<[u8; 3]> = None, PAGE_APPEARANCE;

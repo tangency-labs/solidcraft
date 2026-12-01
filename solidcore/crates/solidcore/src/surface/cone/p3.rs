@@ -54,7 +54,11 @@
 //! only while its two crossings lie within `tol` of the generator, the cylinder's own test.
 //! WR-787 (#15429): parallel cylinders that both bound faces and overlap past touching by
 //! up to [`contact_tol_3d`] (`within_contact_tol`) touch along one line; bare surfaces keep
-//! two crossings.
+//! two crossings. Not upstream: the walls of a cone and a cone or cylinder with parallel axes
+//! that both bound faces are read by the same rule (`parallel_walls_in_contact`): where their
+//! overlap over the faces' common heights is greatest at an end and within the contact
+//! tolerance, they touch at the end circles' touching points instead of going to the general
+//! intersection, which traced the thin lens between the end circles' crossings.
 //! No input-driven recursion is introduced.
 
 use super::{Cone, ConeStepInversion};
@@ -80,6 +84,7 @@ use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, min2, EFF_ZERO, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
+use crate::nurbs::b_spline_curve::p3::bounded_scale;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BoundingBoxRequest, LocationType};
 use crate::surface::plane::p2::PlaneOwner;
@@ -325,6 +330,171 @@ fn sweep_end_on_the_lens(
         }
     }
     Ok(None)
+}
+
+/// Not upstream (#20390 follow-up): the section of a cone by a plane along its axis that
+/// comes within the contact tolerance of the cone's nearer rim circle without reaching it
+/// (`d`, the plane's distance from the axis, a hair under that rim's radius `r`). The rim
+/// then touches the plane at one point, the foot of the axis on the plane at that rim
+/// (an arc that starts on a line a hair inside its circle touches it there,
+/// `Ellipse::intersect_with_line`, docs/booleans.md §6), and a cylinder that ends on the
+/// same rim reads the plane as tangent along the generator through it (WR-510); the
+/// general intersector's two pieces instead end where the rim crosses the plane,
+/// `sqrt(r^2 - d^2)` either side of that point, so an edge of the plane's face that ends
+/// at the touch meets the cone at a vertex the rim and the wall do not have. This is the
+/// section as one hyperbola through the touch, its branch on the plane over the cone's
+/// whole height and sweep, `x = d / tan(a) cosh u` along the axis from the apex and
+/// `y = d sinh u` square to it: within the rim's contact tolerance of the cone below the
+/// rim, on the cone above it. `None` keeps the general intersector: no lens within that
+/// tolerance, the apex inside the height, or the touch off the sweep.
+///
+/// # Errors
+///
+/// Those of the angles and the plane's trim.
+#[allow(clippy::too_many_arguments)]
+fn section_touching_a_rim(
+    k: &Kernel,
+    cone: &Cone,
+    plane: &Plane,
+    other_domain: &Extent2d,
+    normal: Vec3,
+    distance: f64,
+    tol: f64,
+    ang_tol: f64,
+) -> Result<Option<SurfaceIntersection>> {
+    let position = cone.rev().position();
+    let axis = position.z_axis();
+    let origin = position.origin();
+    let slope = cone.tan_semi_angle();
+    if !slope.is_finite() || slope.abs() <= EFF_ZERO {
+        return Ok(None);
+    }
+    let step = cone.rev().step_uv_domain();
+    let apex_h = -cone.base_radius() / slope;
+    if !apex_h.is_finite() || (apex_h >= step.v_min() && apex_h <= step.v_max()) {
+        return Ok(None);
+    }
+    let (rb, rt) = (
+        cone.radius(step.v_min()).abs(),
+        cone.radius(step.v_max()).abs(),
+    );
+    let (near, near_h, far) = if rb <= rt {
+        (rb, step.v_min(), rt)
+    } else {
+        (rt, step.v_max(), rb)
+    };
+    let d = distance.abs();
+    let rim = origin + near_h * axis;
+    // (the rim's contact with the plane as every contact site reads it, `within_contact_tol`,
+    // with the rim's tolerance, `contact_tol_3d`)
+    let size = rim
+        .max_dimension()
+        .max(plane.position().origin().max_dimension())
+        + near;
+    let lens = near - d;
+    // The hyperbola's vertex lies on the generator through the touch, below the rim by
+    // `lens` across the axis and `lens / |slope|` along it: `lens / sin(a)` from the touch,
+    // the farthest any of its points between the rim's two crossings lies from the face
+    // (#24264: a wall of slope 1e-3 a hair inside its rim put the vertex 1e-3 below it,
+    // and 1e-5 inside a wall of slope 1 put it 1.4e-5 off). Only a vertex within the
+    // contact tolerance of the touch is the touch.
+    let off = lens * det::hypot(1.0, slope) / slope.abs();
+    if !(lens > 0.0
+        && far > d
+        && off.is_finite()
+        && within_contact_tol(off, contact_tol_3d(k), size))
+    {
+        return Ok(None);
+    }
+    // the touch, from the axis
+    let dir = if distance > 0.0 { -normal } else { normal };
+    let start = cone.rev().start_angle_deg();
+    let end = cone.rev().end_angle_deg();
+    let mut u_range = Extent1d::from_min_max(-det::acosh(far / d), det::acosh(far / d));
+    if end - start < 360.0 - ang_tol {
+        if !angle_in_sweep(cone, axis, dir, ang_tol)? {
+            return Ok(None);
+        }
+        // The point at `u` lies `atan(t sinh u)` round the axis from the touch
+        // (counterclockwise), with `t` the side `axis x dir` takes of `axis x normal`;
+        // the sweep holds the touch, so its part within a quarter turn either side is one
+        // interval round it.
+        let touch_deg = axis.ccw_angle_between(position.x_axis(), dir)? * 180.0 / PI;
+        let mut rel = (touch_deg - start) % 360.0;
+        if rel < 0.0 {
+            rel += 360.0;
+        }
+        let before = (-rel).max(-90.0);
+        let after = (end - start - rel).min(90.0);
+        let side = if distance > 0.0 { -1.0 } else { 1.0 };
+        let at = |deg: f64| -> f64 {
+            if deg.abs() >= 90.0 {
+                side * deg.signum() * f64::INFINITY
+            } else {
+                side * det::asinh(det::tan(deg * PI / 180.0))
+            }
+        };
+        let sweep = Extent1d::from_min_max(at(before), at(after));
+        let lo = u_range.min().max(sweep.min());
+        let hi = u_range.max().min(sweep.max());
+        if lo >= hi || lo.is_nan() || hi.is_nan() {
+            return Ok(None);
+        }
+        u_range = Extent1d::from_min_max(lo, hi);
+    }
+    let sigma = if (step.v_min() + step.v_max()) / 2.0 > apex_h {
+        1.0
+    } else {
+        -1.0
+    };
+    let apex = origin + apex_h * axis;
+    let (a, b) = (d / slope.abs(), d);
+    let curve = Curve::from(crate::curve::hyperbola::Hyperbola::new(
+        apex - distance * normal,
+        sigma * axis,
+        axis.cross(normal).unitize_or_z(),
+        u_range,
+        a,
+        b,
+        3,
+    ));
+    let pieces = plane.trim_curve_to_plane_domain(k, other_domain, &curve, tol)?;
+    for piece in &pieces {
+        if !resolves_its_vertex(piece.natural_interval(), u_range, a, b) {
+            return Ok(None);
+        }
+    }
+    let mut out = SurfaceIntersection::default();
+    for piece in pieces {
+        add(&mut out, piece, TsectCurveType::Crossing);
+    }
+    Ok(Some(out))
+}
+
+/// Not upstream (#24264): whether the piece over `piece` (within `u_range`) of the
+/// hyperbola `(a cosh u, b sinh u)` passes the radius test of `AssertValid` (13 on its
+/// trims, 14 on the curve): its smallest radius of curvature, `(a^2 sinh^2 u +
+/// b^2 cosh^2 u)^(3/2) / (a b)` at the `u` nearest the vertex, above a ten-thousandth of
+/// its average speed, the diagonal of its box over the length of `piece`
+/// ([`bounded_scale`], read as [`BSplineCurve::split_sharp_ends`] reads it). The radius at
+/// the vertex is `b^2 / a`, `d tan(a)` of the cone, while the speed grows to `a sinh u`
+/// along the axis: a slender wall (slope 1e-3, radius 0.004) cut over its height reads as
+/// a kink, which the general intersector's pieces do not.
+fn resolves_its_vertex(piece: Extent1d, u_range: Extent1d, a: f64, b: f64) -> bool {
+    let (u0, u1) = (piece.min(), piece.max());
+    let slack = EFF_ZERO * (1.0 + u_range.min().abs().max(u_range.max().abs()));
+    if !(u0 < u1 && u0 >= u_range.min() - slack && u1 <= u_range.max() + slack) {
+        return false;
+    }
+    let nearest = u0.max(0.0).min(u1);
+    let farthest = u0.abs().max(u1.abs());
+    let along = a * (det::cosh(farthest) - det::cosh(nearest));
+    let across = b * (det::sinh(u1) - det::sinh(u0));
+    let (tol, _) = bounded_scale(det::hypot(along, across), u1 - u0);
+    let (sh, ch) = (det::sinh(nearest), det::cosh(nearest));
+    let speed_sq = a * a * sh * sh + b * b * ch * ch;
+    let radius = speed_sq * sqrt(speed_sq) / (a * b);
+    radius.is_finite() && tol.is_finite() && radius > tol
 }
 
 fn add_plane_line(
@@ -573,6 +743,23 @@ impl Cone {
                 }
             } else {
                 if distance.abs() > EFF_ZERO {
+                    let zone_tol = zone_tols[0].unwrap_or(0.0).max(zone_tols[1].unwrap_or(0.0));
+                    // (bare surfaces keep the general intersector's pieces, as the
+                    // cylinder's tangent reading above takes faces only)
+                    if zone_tol > 0.0 {
+                        if let Some(found) = section_touching_a_rim(
+                            k,
+                            self,
+                            plane,
+                            other_domain,
+                            normal,
+                            distance,
+                            tol,
+                            ang_tol,
+                        )? {
+                            return Ok((false, found));
+                        }
+                    }
                     return Ok((true, out));
                 }
                 for direction in [-vec, vec] {
@@ -864,8 +1051,15 @@ impl Cone {
             {
                 return Ok(false);
             }
+            // walls a hair less than tangent touch where both are faces' (`within_contact_tol`)
+            let faces = surfaces
+                .iter()
+                .all(|s| s.is_some_and(|s| s.owner_zone_tol_3d().is_some()));
             if !self.is_cylinder() || !other.is_cylinder() {
-                return Ok(true);
+                if !faces || distance <= tol {
+                    return Ok(true);
+                }
+                return parallel_walls_in_contact(k, self, domain, other, other_domain, tol, out);
             }
             // Face domains can be shorter than either underlying cylinder, where
             // upstream spans the full cylinders (WR-259). Work relative to
@@ -939,9 +1133,6 @@ impl Cone {
             let start = bottom + param * axis;
             // walls a hair less than tangent touch along one line where both are faces'
             // (WR-787, #15429); bare surfaces keep upstream's two crossings
-            let faces = surfaces
-                .iter()
-                .all(|s| s.is_some_and(|s| s.owner_zone_tol_3d().is_some()));
             let intersection = circle_coplanar_circle_intersect_in_contact(
                 axis,
                 start,
@@ -1090,6 +1281,172 @@ impl Cone {
         }
         Ok(false)
     }
+}
+
+/// Not upstream: the walls of two cones with parallel axes, one of them not a cylinder, that
+/// both bound faces, read by the contact rule (`within_contact_tol`, docs/booleans.md §6), as
+/// the walls of parallel cylinders are. Every plane square to the axes cuts the walls in two
+/// circles, whose radii are linear in the height and whose centres lie a fixed distance
+/// apart, so the two ways they overlap past touching, `r1 + r2 - d` from outside and
+/// `d - |r1 - r2|` one inside the other, are linear in the height, and the overlap, the
+/// smaller of the two, is concave and piecewise linear: over the faces' common heights it is
+/// greatest at an end or where a radius equals `d` or the radii are equal.
+///
+/// Where it is nowhere past the contact tolerance and greatest at an end, the walls cross
+/// nowhere inside the faces: the end circles touch or are apart by
+/// `circle_coplanar_circle_intersect_in_contact`, which reads the faces' end edges the same way,
+/// and the walls touch at each end circle's touching point, along the generator between the two
+/// when both ends touch. A traced curve would instead follow the thin lens in which the walls
+/// lie within that tolerance of each other from one crossing of the end circles to the other
+/// (a hole whose wall grazes a hollow cone's inner wall at its rim), whose ends the end edges'
+/// touch does not have.
+///
+/// Returns whether the general intersection is still needed: where the overlap is past the
+/// contact tolerance, greatest between the ends, or a radius is negative, and where the faces
+/// share no more than one height (a drill's point against the other drill's wall, which meet
+/// only at their rims, where the walls' own touching line ends).
+fn parallel_walls_in_contact(
+    k: &Kernel,
+    cone: &Cone,
+    domain: &Extent2d,
+    other: &Cone,
+    other_domain: &Extent2d,
+    tol: f64,
+    out: &mut SurfaceIntersection,
+) -> Result<bool> {
+    let axis = cone.rev().position().z_axis();
+    let origin = cone.rev().position().origin();
+    let other_axis = other.rev().position().z_axis();
+    let other_origin = other.rev().position().origin();
+    let trim = cone.convert_domain_from_nurbs_to_step(k, domain)?;
+    let other_trim = other.convert_domain_from_nurbs_to_step(k, other_domain)?;
+    // Heights along `axis` from `origin`, this cone's STEP v; the other's v at height `h` is
+    // `(h - base) * sign`, its axis parallel or antiparallel.
+    let base = line_closest_point(origin, axis, other_origin);
+    let sign = if axis.dot(other_axis) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let other_ends = [
+        base + sign * other_trim.v_min(),
+        base + sign * other_trim.v_max(),
+    ];
+    let low = max2(trim.v_min(), min2(other_ends[0], other_ends[1]));
+    let high = min2(trim.v_max(), max2(other_ends[0], other_ends[1]));
+    // Faces that share one height only meet at their end circles, where the walls next to
+    // them decide the contact; that is left to the general intersection as before.
+    if low.is_nan() || high.is_nan() || high - low <= tol {
+        return Ok(true);
+    }
+    let circles = |h: f64| {
+        let centre = origin + h * axis;
+        let other_centre = other_origin + ((h - base) * sign) * other_axis;
+        let gap = other_centre - centre;
+        let distance = (gap - gap.dot(axis) * axis).length();
+        (
+            centre,
+            cone.radius(h),
+            other_centre,
+            other.radius((h - base) * sign),
+            distance,
+        )
+    };
+    let overlap = |h: f64| {
+        let (_, r1, _, r2, d) = circles(h);
+        min2(r1 + r2 - d, d - (r1 - r2).abs())
+    };
+    let (_, r1_low, _, r2_low, d) = circles(low);
+    let (_, r1_high, _, r2_high, _) = circles(high);
+    if min2(min2(r1_low, r1_high), min2(r2_low, r2_high)) < 0.0 {
+        return Ok(true);
+    }
+    // The breakpoints between the ends: a radius equal to the distance, or the radii equal.
+    let slope1 = cone.tan_semi_angle();
+    let slope2 = sign * other.tan_semi_angle();
+    let mut inner = Vec::new();
+    for (rate, offset) in [
+        (slope1, r1_low - d),
+        (slope2, r2_low - d),
+        (slope1 - slope2, r1_low - r2_low),
+    ] {
+        if rate.abs() > 0.0 {
+            let h = low - offset / rate;
+            if h > low && h < high {
+                inner.push(h);
+            }
+        }
+    }
+    let ends = max2(overlap(low), overlap(high));
+    if inner.into_iter().any(|h| overlap(h) > ends) {
+        return Ok(true);
+    }
+    let size = origin.max_dimension().max(other_origin.max_dimension())
+        + max2(max2(r1_low, r1_high), max2(r2_low, r2_high))
+        + max2(low.abs(), high.abs());
+    let contact = contact_tol_3d(k);
+    if !within_contact_tol(ends, contact, size) {
+        return Ok(true);
+    }
+    let mut touches = Vec::new();
+    for h in [low, high] {
+        let (centre, r1, other_centre, r2, _) = circles(h);
+        match circle_coplanar_circle_intersect_in_contact(
+            axis,
+            centre,
+            r1,
+            other_centre,
+            r2,
+            tol,
+            contact,
+        )? {
+            CircleCircle::None => {}
+            CircleCircle::Tangent(p) => touches.push(p),
+            CircleCircle::Crossing(..) | CircleCircle::Coincident => return Ok(true),
+        }
+    }
+    let (curve, kind, test_point) = match touches.as_slice() {
+        [] => return Ok(false),
+        [p] => (None, TsectCurveType::Touching, *p),
+        [p, q] if p.distance(*q) < tol => (None, TsectCurveType::Touching, *p),
+        [p, q] => {
+            let length = p.distance(*q);
+            let line = Line::bounded(
+                *p,
+                (*q - *p).unitize()?,
+                &Extent1d::from_min_max(0.0, length),
+                &BoundedLineOptions {
+                    scale: 1.0,
+                    ..BoundedLineOptions::default()
+                },
+            );
+            (Some(line), TsectCurveType::Tangent, *p + 0.5 * (*q - *p))
+        }
+        _ => return Ok(true),
+    };
+    // Both walls must hold the touch: its heights are the faces' own, so only where it lies
+    // round each axis is left to decide, to the tolerance the heights were matched with.
+    let zero = EFF_ZERO * (1.0 + test_point.max_dimension());
+    let (Some(inv), Some(other_inv)) = (
+        intersection_inversion(cone, k, test_point, zero)?,
+        intersection_inversion(other, k, test_point, zero)?,
+    ) else {
+        return Ok(false);
+    };
+    if inv.location == LocationType::Exterior || other_inv.location == LocationType::Exterior {
+        return Ok(false);
+    }
+    let uv = nurbs_uv_status_ignored(cone, k, inv.uv)?;
+    let other_uv = nurbs_uv_status_ignored(other, k, other_inv.uv)?;
+    if !domain.contains_point(uv, tol) || !other_domain.contains_point(other_uv, tol) {
+        return Ok(false);
+    }
+    let curve = match curve {
+        Some(line) => Curve::from(line),
+        None => Curve::from(BSplineCurve::create_degenerate_curve(3, test_point)?),
+    };
+    add(out, curve, kind);
+    Ok(false)
 }
 
 // The native intersection ignores STEPInversion's status, then skips an

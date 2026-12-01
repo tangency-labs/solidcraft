@@ -6,8 +6,253 @@
 //! time a caller reads the record. Every such read is counted by the router, by where it was
 //! asked from, so a measurement shows which callers still need the record of a body that
 //! another kernel holds.
+//!
+//! What a viewport needs of a body, the kernel answers itself on its own form: its box, its
+//! triangles ([`HeldBody::tessellate`]), the faces a ray meets and which side of the body a
+//! point is ([`HeldBody::ray`], [`HeldBody::classify`]). Each answer is optional: a kernel
+//! that gives `None` has the router read the record and answer as for a solidcore body. Faces
+//! and edges are numbered in every answer as in the record the body exports, so a pick names
+//! the face the record has, should the record be made later (to store the pick, say).
 
-use crate::{BackendError, BackendId, Exported};
+use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
+use solidcore_record::brep::{Curve, Surface};
+
+use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
+
+/// A held body's triangles ([`HeldBody::tessellate`]), faces and edges numbered as in the
+/// record it exports: what a viewport draws and picks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeldMesh {
+    /// Vertex positions.
+    pub positions: Vec<[f64; 3]>,
+    /// Vertex normals, one per position (unit, pointing out of the material).
+    pub normals: Vec<[f64; 3]>,
+    /// Triangles as vertex index triples, counter-clockwise seen from outside.
+    pub triangles: Vec<[u32; 3]>,
+    /// The face each triangle lies on.
+    pub tri_face: Vec<u32>,
+    /// Each edge as a polyline.
+    pub edges: Vec<Vec<[f64; 3]>>,
+    /// Per edge, the faces it bounds (one or two).
+    pub edge_faces: Vec<Vec<u32>>,
+    /// Per edge: a seam between two pieces of one smooth surface, not drawn. Empty: none is.
+    pub seams: Vec<bool>,
+    /// Per edge: a tangent join between two faces, drawn as a smooth edge. Empty: none is.
+    pub smooth: Vec<bool>,
+    /// Per edge: a crease kept sharp however the faces beside it turn. Empty: none is.
+    pub sharp: Vec<bool>,
+}
+
+/// A held body's topology in its kernel's own ids ([`HeldBody::topology`]): which faces, edges
+/// and vertices it has and how they bound each other, with no geometry. The router numbers it
+/// into the record's canonical order (`docs/native-brep.md`, "Canonical order") by walking it,
+/// so a kernel's ids and the order of these lists never reach a name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldTopology {
+    /// The regions, the infinite region first.
+    pub regions: Vec<HeldRegion>,
+    /// Every face, in any order.
+    pub faces: Vec<HeldFace>,
+    /// Every edge, in any order.
+    pub edges: Vec<HeldEdge>,
+}
+
+/// A region of a held body: its shells, and whether it is a void.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldRegion {
+    pub shells: Vec<HeldShell>,
+    pub void: bool,
+}
+
+/// A shell of a held body, in its kernel's ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldShell {
+    /// Faces, each with whether the shell uses it forward, and the loose edges it holds.
+    Faces { faces: Vec<(u64, bool)>, wires: Vec<u64> },
+    /// Edges alone.
+    Wire { edges: Vec<u64> },
+    /// One vertex alone.
+    Vertex { vertex: u64 },
+}
+
+/// A face of a held body: its id and its loops, in the kernel's stored order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldFace {
+    pub id: u64,
+    pub loops: Vec<HeldLoop>,
+}
+
+/// A loop of a held face.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldLoop {
+    /// Edges in order round the loop, each with whether the loop runs along it.
+    Edges(Vec<(u64, bool)>),
+    /// One vertex (a face's degenerate loop, a cone's apex).
+    Vertex(u64),
+}
+
+/// An edge of a held body: its id and its start and end vertices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldEdge {
+    pub id: u64,
+    pub vertices: [u64; 2],
+}
+
+/// The history of the operation that made a held body, in kernel ids ([`HeldBody::history`]):
+/// each face and edge of the body by its id in [`HeldBody::topology`], with what it came from.
+/// Origins name the operands' faces and edges by the operands' own ids: a held operand's ids in
+/// its kernel's topology, a solidcore operand's its record indices. The router renumbers it all
+/// into canonical indices through the walk of each body's topology, so no kernel's ids reach a
+/// name. An origin's id must fit a `usize`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeldHistory {
+    /// How many operands the operation had.
+    pub operands: usize,
+    /// Each face of the body, by its id, and where it came from.
+    pub faces: Vec<(u64, FaceProv)>,
+    /// Each edge of the body, by its id, and where it came from. The faces an edge separates are
+    /// the topology's, so they are not given.
+    pub edges: Vec<(u64, Vec<EdgeOrigin>)>,
+}
+
+/// The surface a face of a held body lies on ([`HeldBody::face_surface`]), with the defining
+/// numbers of an analytic one. Directions are unit vectors; the router checks the numbers (a
+/// radius more than 0, a half-angle between 0 and a right angle, every number finite) and takes
+/// a surface whose numbers are out of range as [`HeldSurface::Other`] where a kind is asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HeldSurface {
+    /// A plane: a point on it, and its normal out of the material as the face is used.
+    Plane { point: [f64; 3], normal: [f64; 3] },
+    /// A cylinder: a point on its axis, the axis, the radius.
+    Cylinder { origin: [f64; 3], axis: [f64; 3], radius: f64 },
+    /// A cone: its apex, its axis pointing from the apex into the cone, its half-angle (radians).
+    Cone { apex: [f64; 3], axis: [f64; 3], half_angle: f64 },
+    /// A sphere: its centre and radius.
+    Sphere { center: [f64; 3], radius: f64 },
+    /// A torus: the centre of its ring, its axis, the ring (major) and tube (minor) radii. A face
+    /// the kernel holds as a spline or a blend that is a torus (a constant-radius round) is one.
+    Torus { center: [f64; 3], axis: [f64; 3], major: f64, minor: f64 },
+    /// A B-spline or NURBS surface that is none of the above. A flat face held as a B-spline is
+    /// one too: the kernel's own kind for the face is given, not the face's shape.
+    Spline,
+    /// Any other surface (a blend or sweep held by its definition that is not a torus, a profile
+    /// revolved and placed), or an analytic one whose outward side or numbers the kernel could
+    /// not read.
+    Other,
+}
+
+/// The plane a flat face of a held body lies on ([`HeldBody::face_plane`]), with its frame: a
+/// point on it, and two unit directions in it at a right angle whose cross product points out
+/// of the material as the face is used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldPlane {
+    pub origin: [f64; 3],
+    pub x: [f64; 3],
+    pub y: [f64; 3],
+}
+
+/// The curve an edge of a held body runs on, over the edge ([`HeldBody::edge_curve`]): the
+/// parameter range the edge covers, and the curve's points and tangents in it. The parameter is
+/// the kernel's own (any monotone parameter along the edge will do): the router asks only for
+/// points, tangents and the range, never compares parameters across kernels.
+pub trait HeldCurve: Send + Sync + std::fmt::Debug {
+    /// The edge's parameter range, from its start vertex to its end vertex as the edge runs.
+    fn interval(&self) -> [f64; 2];
+
+    /// The curve's point at `t`. `None` where it has none (`t` not finite, say).
+    fn point(&self, t: f64) -> Option<[f64; 3]>;
+
+    /// The curve's unit tangent at `t`, along the edge's parameter. `None` where the curve has
+    /// none: it stops there (a pole), or a value is not finite.
+    fn tangent(&self, t: f64) -> Option<[f64; 3]>;
+
+    /// What kind of curve it is, with the defining numbers of a circle. The default,
+    /// [`HeldCurveKind::Other`], has the router read the curve by its points alone.
+    fn kind(&self) -> HeldCurveKind {
+        HeldCurveKind::Other
+    }
+
+    /// The curve's exact definition over the edge, in the exchange form a body crosses kernels
+    /// in ([`crate::ExactEdge`]'s curves): what projecting the edge exactly onto a sketch plane
+    /// reads. The default, `None`, has the router read the record for it.
+    fn exact(&self) -> Option<EdgeExact> {
+        None
+    }
+}
+
+/// An edge's curve, exactly, in the exchange form ([`HeldCurve::exact`], and the router's
+/// `Body::edge_exact` for any body).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeExact {
+    /// What the curve is: a line, circle, ellipse, B-spline or NURBS curve, by its own numbers.
+    pub curve: Curve,
+    /// The B-spline or NURBS curve the kernel takes the edge's parameter on, when that is not
+    /// `curve`'s own (a circle held as a rational B-spline): `interval` is in its parameter then.
+    /// `None`: `interval` is in `curve`'s own parameter.
+    pub form: Option<Curve>,
+    /// The edge's interval, min < max, from its start vertex (at min) to its end vertex.
+    pub interval: [f64; 2],
+}
+
+impl EdgeExact {
+    /// The curve `interval` is in the parameter of: `form` when given, else `curve`.
+    pub fn parameters(&self) -> &Curve {
+        self.form.as_ref().unwrap_or(&self.curve)
+    }
+}
+
+/// A face's surface, exactly, in the exchange form ([`HeldBody::face_exact`], and the router's
+/// `Body::face_exact` for any body): what comparing a free-form face with another reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceExact {
+    /// What the surface is: a plane, cylinder, B-spline or NURBS surface, a blend, by its own
+    /// numbers.
+    pub surface: Surface,
+    /// The B-spline or NURBS surface the kernel takes the face's parameters on, when that is not
+    /// `surface`'s own (a cylinder held as a rational B-spline, a blend's own net). `None`: the
+    /// face is parameterised on `surface`.
+    pub form: Option<Surface>,
+}
+
+/// What a kernel's own validity check says of a body it holds ([`HeldBody::check`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Validity {
+    /// The body passes: every face, edge and vertex holds together within its tolerances.
+    Valid,
+    /// The body fails, and why, in the check's own words (the tests that failed).
+    Invalid(String),
+}
+
+/// A held body in its kernel's own serialised form, for the model cache ([`HeldBody::store`]),
+/// which the router tags with the kernel's name. A build reads it back only through that kernel,
+/// and only from the same version of it; any other build replays the design's timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredBody {
+    /// The version of the kernel that wrote it.
+    pub version: String,
+    /// The body as the kernel writes it.
+    pub bytes: Vec<u8>,
+}
+
+/// What kind of curve an edge of a held body runs on ([`HeldCurve::kind`]): the kernel's own
+/// kind for the curve, not its shape (a straight B-spline is a spline).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HeldCurveKind {
+    /// A straight line.
+    Line,
+    /// Straight pieces end to end.
+    Polyline,
+    /// A circle, or an arc of one: its centre, the unit axis the edge turns counter-clockwise
+    /// about from its start to its end, its radius, and the angle the edge spans (radians, a
+    /// full turn for a closed edge).
+    Circle { center: [f64; 3], axis: [f64; 3], radius: f64, span: f64 },
+    /// An ellipse, or an arc of one.
+    Ellipse,
+    /// A B-spline or NURBS curve that is none of the above.
+    Spline,
+    /// Any other curve (a traced intersection of two surfaces), or one whose kind is not given.
+    Other,
+}
 
 /// A body a kernel holds in its own form, object-safe so the router can keep any kernel's body
 /// behind one handle.
@@ -21,4 +266,133 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
 
     /// The body's own form, for the kernel's adapter to find its own type again.
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// The body's tight box, `[min, max]`: the exact box of its faces, edges and vertices, as
+    /// an exact measure of the body gives it (a box worked out from control points is not
+    /// tight). `None`: the router measures the record's.
+    fn bounds(&self) -> Option<[[f64; 3]; 2]> {
+        None
+    }
+
+    /// The body's tolerance (mm): how far apart two of its points may be and still be one, as
+    /// the record it exports holds it. `None`: the router reads the record's.
+    fn tolerance(&self) -> Option<f64> {
+        None
+    }
+
+    /// How many faces and edges the body has, numbered as in its record. `None`: the router
+    /// counts the record's.
+    fn counts(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Whether the body is a sheet: an edge of it bounds one face only. `None`: the router reads
+    /// the record's edges.
+    fn is_sheet(&self) -> Option<bool> {
+        None
+    }
+
+    /// The body's triangles, no facet standing off its surface by more than `chord` (mm), nor
+    /// turning more than `angle` (radians) where one is given. `None`: the router meshes the
+    /// record.
+    fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+        None
+    }
+
+    /// The faces the ray from `origin` along `direction` meets, nearest first. `None`: the
+    /// router asks the record.
+    fn ray(&self, _origin: [f64; 3], _direction: [f64; 3]) -> Option<Result<Vec<FaceHit>, BackendError>> {
+        None
+    }
+
+    /// Where `point` is: in the material, outside it, or on a face within the body's
+    /// tolerance. `None`: the router asks the record.
+    fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
+        None
+    }
+
+    /// The body's topology in the kernel's own ids, which the router numbers into canonical
+    /// order with no record. `None`: the router reads the record's.
+    fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+        None
+    }
+
+    /// The history of the operation that made the body, in kernel ids ([`HeldHistory`]). `None`:
+    /// the kernel reports none, and the body has no history.
+    fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
+        None
+    }
+
+    /// The surface face `face` (its id in [`HeldBody::topology`]) lies on. `None`: the router
+    /// reads the record's.
+    fn face_surface(&self, _face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        None
+    }
+
+    /// Where vertex `vertex` (its id in [`HeldBody::topology`]) is. `None`: the router reads the
+    /// record's.
+    fn vertex_point(&self, _vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
+        None
+    }
+
+    /// The plane face `face` (its id in [`HeldBody::topology`]) lies on, with its frame, when the
+    /// face is flat: a plane, or a B-spline face the kernel finds flat. `Some(Ok(None))`: the face
+    /// is not flat. `None`: the router reads the record's.
+    fn face_plane(&self, _face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        None
+    }
+
+    /// The curve edge `edge` (its id in [`HeldBody::topology`]) runs on, over the edge. `None`:
+    /// the router reads the record's.
+    fn edge_curve(&self, _edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        None
+    }
+
+    /// The body in the kernel's own serialised form, for the model cache: what the same version
+    /// of the kernel reads back as this body exactly, its faces, edges and vertices numbered as
+    /// they are. `None`: the router stores the body's record.
+    fn store(&self) -> Option<Result<StoredBody, BackendError>> {
+        None
+    }
+
+    /// The surface face `face` (its id in [`HeldBody::topology`]) lies on, exactly, in the
+    /// exchange form. `None`: the router reads the record's.
+    fn face_exact(&self, _face: u64) -> Option<Result<FaceExact, BackendError>> {
+        None
+    }
+
+    /// Which way face `face` (its id in [`HeldBody::topology`]) faces: `true` when its normal
+    /// out of the material, as the body uses the face, is the normal of the surface
+    /// [`HeldBody::face_exact`] gives (`FaceExact::surface`, by its own parameters), `false`
+    /// when it is the reverse. `None`: the router reads the record's.
+    fn face_sense(&self, _face: u64) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
+    /// Edge `edge`'s tolerance (mm): how far its curve may stand off the faces it bounds and its
+    /// vertices, as the record it exports holds it. `None`: the router reads the record's.
+    fn edge_tolerance(&self, _edge: u64) -> Option<Result<f64, BackendError>> {
+        None
+    }
+
+    /// Vertex `vertex`'s tolerance (mm): how far the edges that meet there may end from its point,
+    /// as the record it exports holds it. `None`: the router reads the record's.
+    fn vertex_tolerance(&self, _vertex: u64) -> Option<Result<f64, BackendError>> {
+        None
+    }
+
+    /// The body moved by the rigid motion `matrix` (4x4, by columns: rotation, then translation),
+    /// held by the kernel: every face, edge and vertex where the move took it, numbered as they
+    /// are here, so the move's history is the identity. A kernel gives it only when it moves the
+    /// body exactly (a placed copy of a part reads as the part read, moved). `None`: the router
+    /// moves the record.
+    fn moved(&self, _matrix: [[f64; 4]; 4]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The kernel's own full validity check of the body: what the router asks of a body a
+    /// feature keeps (the check at the end of a feature). `None`: the router checks the record.
+    fn check(&self) -> Option<Result<Validity, BackendError>> {
+        None
+    }
 }

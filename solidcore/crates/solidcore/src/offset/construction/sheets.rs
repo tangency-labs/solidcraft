@@ -54,8 +54,10 @@
 //! recursion; the kernel's cancel token is polled per round, per row of patches and per
 //! patch examined). A face is refused when a point with `Q < 0` is proved (it folds) or
 //! when the budget runs out uncertified (D5: not certified regular, never a fold), which
-//! includes a base whose normal vanishes on the face (a pole), where no regular sheet is
-//! certified. A patch's middle where `Q` evaluates below 0 is a fold only once proved: the
+//! includes cones, cusps and higher-order poles where the normal vanishes without a single
+//! tangent plane; a smooth order-1 polar cap (a collapsed boundary whose leaving tangents
+//! lie in one tangent plane) is certified by factoring its linear boundary parameter out of
+//! the reduced normal. A patch's middle where `Q` evaluates below 0 is a fold only once proved: the
 //! face's own point and partials there are enclosed in interval arithmetic from its net
 //! (`nurbs_partials_over_box`), not from the Bernstein forms, whose coefficients carry
 //! the rounding of their construction, and `det(I - d W) |N|^4 = |N|^4 - d |N| H + d^2 K`
@@ -78,9 +80,10 @@ use crate::nurbs::nurbs_srf::decompose_srf;
 use crate::nurbs::srf_basic::Surface as Nurb;
 
 use super::bernstein::{
-    cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3, deriv_v3_bounded, dot, dot_bounded,
-    eval3, mul3, mul3_bounded, restrict3, sub3, sub3_bounded, unbounded3, Bernstein2, Bernstein3,
-    Binomials, Bounded, Bounded3, MAX_DEGREE,
+    add3, add3_bounded, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
+    deriv_v3_bounded, div_v1_3, div_v1_3_bounded, dot, dot_bounded, eval3, flip_v3, mul3,
+    mul3_bounded, restrict3, scale3, scale3_bounded, sub3, sub3_bounded, transpose_uv3, unbounded3,
+    Bernstein2, Bernstein3, Binomials, Bounded, Bounded3, MAX_DEGREE,
 };
 
 const OP: &str = "offset::construction::sheets";
@@ -141,6 +144,10 @@ struct Patch {
     /// `None` for a non-rational patch (`w = 1`).
     w: Option<Bernstein2>,
 }
+
+/// A net's parameter map in one direction: the base's parameter is `a + b t` for the net's `t`
+/// (`b > 0`).
+pub(crate) type AxisMap = (f64, f64);
 
 /// The distinct breakpoints of the knots `k` of degree `deg` over the domain, with the
 /// multiplicity of each interior one.
@@ -318,6 +325,41 @@ fn reduced_normal(patch: &Patch, b: &Binomials) -> Result<Bernstein3> {
     Ok(unbounded3(reduced_normal_bounded(&p, w.as_ref(), b)?))
 }
 
+/// The patch's reduced normal `N'` ([`reduced_normal`]), with its vanishing linear boundary
+/// factor divided out when `patch` has a single collapsed pole side ([`detect_pole`]). Away
+/// from the pole the factored normal is a positive scalar multiple of `N'`, and at an
+/// order-1 pole it equals the non-zero limit normal direction.
+fn factored_reduced_normal(patch: &Patch, b: &Binomials) -> Result<Bernstein3> {
+    if let Some((side, pole)) = detect_pole(patch) {
+        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+        let p_v1 = side.to_v1_vec(&p_shifted);
+        if let Some(q) = div_v1_3(&p_v1) {
+            let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
+            let l = Bernstein2::one_minus_v();
+            let qu = deriv_u3(&q);
+            let qv = deriv_v3(&q);
+            let qu_x_qv = cross(&qu, &qv, b)?;
+            let qu_x_q = cross(&qu, &q, b)?;
+            let n_tilde_v1 = match &w_v1 {
+                None => sub3(&mul3(&qu_x_qv, &l, b)?, &qu_x_q, b)?,
+                Some(w) => {
+                    let wu = w.deriv_u();
+                    let wv = w.deriv_v();
+                    let lw = mul3(&qu_x_qv, &w.mul(&l, b)?, b)?;
+                    let lwv_plus_w = wv.mul(&l, b)?.add(w, b)?;
+                    let term2 = mul3(&qu_x_q, &lwv_plus_w, b)?;
+                    let q_x_qv = cross(&q, &qv, b)?;
+                    let term3 = mul3(&q_x_qv, &wu.mul(&l, b)?, b)?;
+                    sub3(&sub3(&lw, &term2, b)?, &term3, b)?
+                }
+            };
+            let signed = scale3(&n_tilde_v1, side.normal_sign());
+            return Ok(side.unmap_v1_vec(&signed));
+        }
+    }
+    reduced_normal(patch, b)
+}
+
 /// [`reduced_normal`] of the net `p` with weights `w`, with error bounds.
 fn reduced_normal_bounded(p: &Bounded3, w: Option<&Bounded>, b: &Binomials) -> Result<Bounded3> {
     let pu = deriv_u3_bounded(p);
@@ -415,8 +457,354 @@ fn own_frame(patch: &Patch) -> Result<(Bounded3, Option<Bounded>)> {
     ))
 }
 
+/// Which boundary side of a Bezier patch collapses to a single point (a pole).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoleSide {
+    /// `u = 0` (`S_v = 0`).
+    U0,
+    /// `u = 1` (`S_v = 0`).
+    U1,
+    /// `v = 0` (`S_u = 0`).
+    V0,
+    /// `v = 1` (`S_u = 0`).
+    V1,
+}
+
+impl PoleSide {
+    /// Whether canonicalising this side to `V1` swaps `(u, v)`.
+    const fn transpose(self) -> bool {
+        matches!(self, Self::U0 | Self::U1)
+    }
+
+    /// Whether canonicalising this side to `V1` reverses the second parameter after any swap.
+    const fn flip_v(self) -> bool {
+        matches!(self, Self::U0 | Self::V0)
+    }
+
+    /// Normal sign change (`+1.0` or `-1.0`) under the canonical transformation to `V1`.
+    const fn normal_sign(self) -> f64 {
+        match self {
+            Self::V1 | Self::U0 => 1.0,
+            Self::V0 | Self::U1 => -1.0,
+        }
+    }
+
+    /// Whether a sub-box `[s0, s1, t0, t1]` in `[0, 1]^2` touches this boundary side.
+    fn touched_by(self, s0: f64, s1: f64, t0: f64, t1: f64) -> bool {
+        match self {
+            Self::U0 => s0 == 0.0,
+            Self::U1 => s1 == 1.0,
+            Self::V0 => t0 == 0.0,
+            Self::V1 => t1 == 1.0,
+        }
+    }
+
+    fn to_v1_scalar(self, f: &Bernstein2) -> Bernstein2 {
+        let g = if self.transpose() {
+            f.transpose_uv()
+        } else {
+            f.clone()
+        };
+        if self.flip_v() {
+            g.flip_v()
+        } else {
+            g
+        }
+    }
+
+    fn unmap_v1_scalar(self, f: &Bernstein2) -> Bernstein2 {
+        let g = if self.flip_v() { f.flip_v() } else { f.clone() };
+        if self.transpose() {
+            g.transpose_uv()
+        } else {
+            g
+        }
+    }
+
+    fn unmap_v1_bounded(self, f: &Bounded) -> Bounded {
+        let g = if self.flip_v() { f.flip_v() } else { f.clone() };
+        if self.transpose() {
+            g.transpose_uv()
+        } else {
+            g
+        }
+    }
+
+    fn to_v1_vec(self, p: &Bernstein3) -> Bernstein3 {
+        let g = if self.transpose() {
+            transpose_uv3(p)
+        } else {
+            p.clone()
+        };
+        if self.flip_v() {
+            flip_v3(&g)
+        } else {
+            g
+        }
+    }
+
+    fn unmap_v1_vec(self, p: &Bernstein3) -> Bernstein3 {
+        let g = if self.flip_v() { flip_v3(p) } else { p.clone() };
+        if self.transpose() {
+            transpose_uv3(&g)
+        } else {
+            g
+        }
+    }
+
+    fn to_v1_uv(self, s: f64, t: f64) -> (f64, f64) {
+        let (sc, tc) = if self.transpose() { (t, s) } else { (s, t) };
+        if self.flip_v() {
+            (sc, 1.0 - tc)
+        } else {
+            (sc, tc)
+        }
+    }
+}
+
+/// Detects a single collapsed boundary side (pole) of `patch` whose boundary control points
+/// `P_k / w_k` coincide at one point `pole` to floating-point rounding (`gamma(8)` of the
+/// coordinate magnitude, matching `eval::collapse`). Returns `None` if no side collapses or
+/// more than one side collapses.
+fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
+    let [px, py, pz] = &patch.p;
+    let (du, dv) = px.degrees();
+    if du == 0 || dv == 0 {
+        return None;
+    }
+    let (cx, cy, cz) = (px.coefficients(), py.coefficients(), pz.coefficients());
+    let cw = patch.w.as_ref().map(Bernstein2::coefficients);
+    let stride = dv + 1;
+    let at = |i: usize, j: usize| -> Option<(Vec3, f64)> {
+        let idx = i * stride + j;
+        let x = *cx.get(idx)?;
+        let y = *cy.get(idx)?;
+        let z = *cz.get(idx)?;
+        let w = match cw {
+            Some(ws) => *ws.get(idx)?,
+            None => 1.0,
+        };
+        if !(positive(w) && x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite()) {
+            return None;
+        }
+        Some((Vec3::new(x, y, z), w))
+    };
+
+    let check_line = |coords: Vec<(Vec3, f64)>| -> Option<Vec3> {
+        // Prefer an unweighted (w == 1) control point as the reference apex to avoid division rounding.
+        let (p_ref, w_ref) = coords
+            .iter()
+            .copied()
+            .find(|&(_, w)| w == 1.0)
+            .or_else(|| coords.first().copied())?;
+        let pole = p_ref * (1.0 / w_ref);
+        if !(pole.x.is_finite() && pole.y.is_finite() && pole.z.is_finite()) {
+            return None;
+        }
+        for &(p, w) in &coords {
+            for (pc, cc) in [(p.x, pole.x), (p.y, pole.y), (p.z, pole.z)] {
+                let tol = gamma(32) * (pc.abs() + cc.abs() * w) + f64::MIN_POSITIVE;
+                if (-cc).mul_add(w, pc).abs() > tol {
+                    return None;
+                }
+            }
+        }
+        Some(pole)
+    };
+
+    let mut found: Option<(PoleSide, Vec3)> = None;
+    let sides = [
+        (
+            PoleSide::V1,
+            (0..=du).map(|i| at(i, dv)).collect::<Option<Vec<_>>>(),
+        ),
+        (
+            PoleSide::V0,
+            (0..=du).map(|i| at(i, 0)).collect::<Option<Vec<_>>>(),
+        ),
+        (
+            PoleSide::U1,
+            (0..=dv).map(|j| at(du, j)).collect::<Option<Vec<_>>>(),
+        ),
+        (
+            PoleSide::U0,
+            (0..=dv).map(|j| at(0, j)).collect::<Option<Vec<_>>>(),
+        ),
+    ];
+    for (side, pts) in sides {
+        if let Some(pole) = pts.and_then(check_line) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((side, pole));
+        }
+    }
+    found
+}
+
+/// Shifts `patch.p` by `-pole * w` (in the patch's own `(u, v)` coordinates) and zeroes the
+/// collapsed boundary `side`, returning `(p_shifted, max_pole_residual)`.
+fn shift_and_zero_pole(patch: &Patch, side: PoleSide, pole: Vec3) -> Result<(Bernstein3, f64)> {
+    let [px, py, pz] = &patch.p;
+    let (du, dv) = px.degrees();
+    let stride = dv + 1;
+    let cw = patch.w.as_ref().map(Bernstein2::coefficients);
+    let mut residual = 0.0_f64;
+    let mut shift_comp = |f: &Bernstein2, shift: f64| -> Result<Bernstein2> {
+        let mut out = Vec::new();
+        for i in 0..=du {
+            for j in 0..=dv {
+                let idx = i * stride + j;
+                let x = f.coefficients().get(idx).copied().unwrap_or(0.0);
+                let w = cw.and_then(|ws| ws.get(idx).copied()).unwrap_or(1.0);
+                let val = (-shift).mul_add(w, x);
+                let on_pole = match side {
+                    PoleSide::U0 => i == 0,
+                    PoleSide::U1 => i == du,
+                    PoleSide::V0 => j == 0,
+                    PoleSide::V1 => j == dv,
+                };
+                if on_pole {
+                    residual = residual.max(val.abs());
+                    out.push(0.0);
+                } else {
+                    out.push(val);
+                }
+            }
+        }
+        Bernstein2::new(du, dv, out)
+    };
+    let sx = shift_comp(px, pole.x)?;
+    let sy = shift_comp(py, pole.y)?;
+    let sz = shift_comp(pz, pole.z)?;
+    Ok(([sx, sy, sz], residual))
+}
+
+/// If every patch on the domain boundary `side` collapses to one smooth order-1 pole (all
+/// boundary points coincide at `pole` and all leaving tangent vectors across the whole
+/// boundary lie in one tangent plane), returns `Some((pole, unit_normal))` oriented with
+/// the surface normal (`S_u x S_v`).
+fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec3, Vec3)>> {
+    let border: Vec<&Patch> = match side {
+        PoleSide::U0 => ps.first().map(|r| r.iter().collect()).unwrap_or_default(),
+        PoleSide::U1 => ps.last().map(|r| r.iter().collect()).unwrap_or_default(),
+        PoleSide::V0 => ps.iter().filter_map(|r| r.first()).collect(),
+        PoleSide::V1 => ps.iter().filter_map(|r| r.last()).collect(),
+    };
+    if border.is_empty() {
+        return Ok(None);
+    }
+    let mut pole_ref: Option<Vec3> = None;
+    let mut tangents: Vec<Vec3> = Vec::new();
+    let mut best_raw = Vec3::ZERO;
+    let mut best_raw_len = 0.0_f64;
+    for patch in border {
+        let Some((p_side, pole)) = detect_pole(patch) else {
+            return Ok(None);
+        };
+        if p_side != side {
+            return Ok(None);
+        }
+        match pole_ref {
+            None => pole_ref = Some(pole),
+            Some(pref) => {
+                for (a, b) in [(pole.x, pref.x), (pole.y, pref.y), (pole.z, pref.z)] {
+                    let tol = gamma(32) * (a.abs() + b.abs()) + f64::MIN_POSITIVE;
+                    if (a - b).abs() > tol {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+        let p_v1 = side.to_v1_vec(&p_shifted);
+        let Some(q) = div_v1_3(&p_v1) else {
+            return Ok(None);
+        };
+        let [qx, qy, qz] = &q;
+        let (du, dv_q) = qx.degrees();
+        let stride = dv_q + 1;
+        for i in 0..=du {
+            let idx = i * stride + dv_q;
+            let (Some(&x), Some(&y), Some(&z)) = (
+                qx.coefficients().get(idx),
+                qy.coefficients().get(idx),
+                qz.coefficients().get(idx),
+            ) else {
+                return Ok(None);
+            };
+            let v = Vec3::new(x, y, z);
+            if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+                return Ok(None);
+            }
+            tangents.push(v);
+        }
+        // Orient with the widest/strongest patch's pole-midpoint normal (avoiding any
+        // narrow extension span whose tangential derivative across the span is tiny).
+        let q_pt = eval3(&q, 0.5, 1.0);
+        let qu = eval3(&deriv_u3(&q), 0.5, 1.0);
+        let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
+        let raw = match &w_v1 {
+            None => qu.cross(-q_pt) * side.normal_sign(),
+            Some(w) => {
+                let wv = w.eval(0.5, 1.0);
+                let wu = w.deriv_u().eval(0.5, 1.0);
+                (qu * wv - q_pt * wu).cross(-(q_pt * wv)) * side.normal_sign()
+            }
+        };
+        let raw_len = raw.length();
+        if raw_len > best_raw_len && raw_len.is_finite() {
+            best_raw_len = raw_len;
+            best_raw = raw;
+        }
+    }
+    let Some(pole) = pole_ref else {
+        return Ok(None);
+    };
+    if !positive(best_raw_len) {
+        return Ok(None);
+    }
+    let mut best_cross = Vec3::ZERO;
+    let mut best_cross_len = 0.0_f64;
+    for (a, &va) in tangents.iter().enumerate() {
+        for &vb in tangents.iter().skip(a + 1) {
+            let c = va.cross(vb);
+            let l = c.length();
+            if l > best_cross_len {
+                best_cross_len = l;
+                best_cross = c;
+            }
+        }
+    }
+    if !positive(best_cross_len) || !best_cross_len.is_finite() {
+        return Ok(None);
+    }
+    let mut n_hat = best_cross * (1.0 / best_cross_len);
+    let max_v = tangents.iter().map(|v| v.length()).fold(0.0_f64, f64::max);
+    if !positive(max_v) || !max_v.is_finite() {
+        return Ok(None);
+    }
+    let off_plane = tangents
+        .iter()
+        .map(|v| v.dot(n_hat).abs())
+        .fold(0.0_f64, f64::max);
+    if off_plane > gamma(64) * max_v + f64::MIN_POSITIVE {
+        return Ok(None);
+    }
+    let align = n_hat.dot(best_raw);
+    if align.abs() < 0.5 * best_raw_len {
+        return Ok(None);
+    }
+    if align < 0.0 {
+        n_hat = -n_hat;
+    }
+    Ok(Some((pole, n_hat)))
+}
+
 /// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface whose
-/// patches are `ps` at `(u, v)`.
+/// patches are `ps` at `(u, v)`. On a patch with a collapsed boundary side (order-1 pole),
+/// factors out the vanishing boundary parameter so the exact limit normal is evaluated all
+/// the way to the pole.
 fn point_and_normal(
     ub: &[f64],
     vb: &[f64],
@@ -429,6 +817,40 @@ fn point_and_normal(
         .and_then(|r| r.get(span_of(vb, v)))
         .ok_or_else(|| invalid("no patch at the parameter"))?;
     let (s, t) = local(patch.range, u, v);
+    if let Some((side, pole)) = detect_pole(patch) {
+        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+        let p_v1 = side.to_v1_vec(&p_shifted);
+        let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
+        if let Some(q) = div_v1_3(&p_v1) {
+            let (sc, tc) = side.to_v1_uv(s, t);
+            let l = 1.0 - tc;
+            let qv_pt = eval3(&q, sc, tc);
+            let qu = eval3(&deriv_u3(&q), sc, tc);
+            let qdv = eval3(&deriv_v3(&q), sc, tc);
+            let (point, au_tilde, av) = match &w_v1 {
+                None => (pole + qv_pt * l, qu, qdv * l - qv_pt),
+                Some(w) => {
+                    let wv = w.eval(sc, tc);
+                    let wu = w.deriv_u().eval(sc, tc);
+                    let wdv = w.deriv_v().eval(sc, tc);
+                    (
+                        pole + qv_pt * (l / wv),
+                        qu * wv - qv_pt * wu,
+                        (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
+                    )
+                }
+            };
+            let n = au_tilde.cross(av) * side.normal_sign();
+            let len = n.length();
+            if !positive(len) {
+                return Err(SolidError::Degenerate {
+                    operation: OP,
+                    entity: None,
+                });
+            }
+            return Ok((point, n * (1.0 / len)));
+        }
+    }
     let p = eval3(&patch.p, s, t);
     let pu = eval3(&deriv_u3(&patch.p), s, t);
     let pv = eval3(&deriv_v3(&patch.p), s, t);
@@ -560,8 +982,8 @@ fn joint_meets(
             .collect::<Result<_>>()?
     };
     for (left, right) in pairs {
-        let nl = reduced_normal(left, b)?;
-        let nr = reduced_normal(right, b)?;
+        let nl = factored_reduced_normal(left, b)?;
+        let nr = factored_reduced_normal(right, b)?;
         // the edge: the left patch's high end, the right patch's low end, in the joint's
         // direction (a polynomial constant in it, of the edge's parameter in the other)
         let (el, er) = if along_u {
@@ -733,8 +1155,17 @@ fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3
 }
 
 /// The bicubic B-spline on the knots `ku`, `kv` interpolating `grid[i][j]` at
-/// `(gu[i], gv[j])`: columns in u, then rows in v.
-fn interpolate(grid: &[Vec<Vec3>], gu: &[f64], gv: &[f64], ku: &[f64], kv: &[f64]) -> Result<Nurb> {
+/// `(gu[i], gv[j])`: columns in u, then rows in v. Any boundary in `pole_clamps` is clamped
+/// bit-identically to its exact offset pole point so floating-point back-substitution noise
+/// does not turn an exact pole boundary into an approximate one.
+fn interpolate(
+    grid: &[Vec<Vec3>],
+    gu: &[f64],
+    gv: &[f64],
+    ku: &[f64],
+    kv: &[f64],
+    pole_clamps: &[(PoleSide, Vec3)],
+) -> Result<Nurb> {
     let m = gv.len();
     let mut cols: Vec<Vec<Vec3>> = Vec::new();
     for j in 0..m {
@@ -744,7 +1175,7 @@ fn interpolate(grid: &[Vec<Vec3>], gu: &[f64], gv: &[f64], ku: &[f64], kv: &[f64
             .collect::<Result<_>>()?;
         cols.push(interpolate_1d(ku, gu, &column)?);
     }
-    let mut net = Vec::new();
+    let mut net: Vec<Vec<CPoint>> = Vec::new();
     for i in 0..gu.len() {
         let row: Vec<Vec3> = cols
             .iter()
@@ -756,6 +1187,35 @@ fn interpolate(grid: &[Vec<Vec3>], gu: &[f64], gv: &[f64], ku: &[f64], kv: &[f64
                 .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
                 .collect(),
         );
+    }
+    for &(side, q) in pole_clamps {
+        let cp = CPoint::new(q.x, q.y, q.z, NOW);
+        match side {
+            PoleSide::U0 => {
+                if let Some(row) = net.first_mut() {
+                    row.fill(cp);
+                }
+            }
+            PoleSide::U1 => {
+                if let Some(row) = net.last_mut() {
+                    row.fill(cp);
+                }
+            }
+            PoleSide::V0 => {
+                for row in &mut net {
+                    if let Some(slot) = row.first_mut() {
+                        *slot = cp;
+                    }
+                }
+            }
+            PoleSide::V1 => {
+                for row in &mut net {
+                    if let Some(slot) = row.last_mut() {
+                        *slot = cp;
+                    }
+                }
+            }
+        }
     }
     Nurb::new(net, DEGREE, DEGREE, ku.to_vec(), kv.to_vec())
 }
@@ -800,6 +1260,72 @@ impl ErrorForms {
             side: dot(&dn, &ax, b)?.scale(d.signum()),
             w: s.w.clone(),
         })
+    }
+
+    /// Pole-factored [`ErrorForms`] on a sub-patch touching collapsed side `side` at `pole`:
+    /// `p_shifted` is `(P - pole * w)` already shifted and zeroed on `side` before restriction,
+    /// so canonicalising to `V1` gives `p_shifted_v1 = (1 - v) Q` exactly and the vanishing
+    /// factor `(1 - v)` cancels identically from `T / |A_u x A_v|^2` and `sign(d) D' . (A_u x A_v)`.
+    fn new_pole(
+        p_shifted: &Bernstein3,
+        w_sub: Option<&Bernstein2>,
+        g: &Bernstein3,
+        side: PoleSide,
+        pole: Vec3,
+        d: f64,
+        b: &Binomials,
+    ) -> Result<Option<Self>> {
+        let p_v1 = side.to_v1_vec(p_shifted);
+        let Some(q) = div_v1_3(&p_v1) else {
+            return Ok(None);
+        };
+        let w_v1 = w_sub.map(|w| side.to_v1_scalar(w));
+        let [gx, gy, gz] = g;
+        let g_shifted = [
+            gx.add_scaled(&Bernstein2::constant(1.0), -pole.x, b)?,
+            gy.add_scaled(&Bernstein2::constant(1.0), -pole.y, b)?,
+            gz.add_scaled(&Bernstein2::constant(1.0), -pole.z, b)?,
+        ];
+        let g_v1 = side.to_v1_vec(&g_shifted);
+        let l = Bernstein2::one_minus_v();
+        let qu = deriv_u3(&q);
+        let qv = deriv_v3(&q);
+        let (au_tilde, av) = match &w_v1 {
+            None => (qu, add3(&scale3(&q, -1.0), &mul3(&qv, &l, b)?, b)?),
+            Some(w) => {
+                let wu = w.deriv_u();
+                let wv = w.deriv_v();
+                let au_t = sub3(&mul3(&qu, w, b)?, &mul3(&q, &wu, b)?, b)?;
+                let av_tail = sub3(&mul3(&qv, w, b)?, &mul3(&q, &wv, b)?, b)?;
+                let av_f = add3(&scale3(&mul3(&q, w, b)?, -1.0), &mul3(&av_tail, &l, b)?, b)?;
+                (au_t, av_f)
+            }
+        };
+        let dn = match &w_v1 {
+            None => sub3(&g_v1, &p_v1, b)?,
+            Some(w) => sub3(&mul3(&g_v1, w, b)?, &p_v1, b)?,
+        };
+        let ax = cross(&au_tilde, &av, b)?;
+        let dd = dot(&dn, &dn, b)?;
+        let e = match &w_v1 {
+            None => dd.add_scaled(&Bernstein2::constant(1.0), -d * d, b)?,
+            Some(w) => dd.add_scaled(&w.mul(w, b)?, -d * d, b)?,
+        };
+        let ru = dot(&dn, &au_tilde, b)?;
+        let rv = dot(&dn, &av, b)?;
+        let t = dot(&av, &av, b)?
+            .mul(&ru.mul(&ru, b)?, b)?
+            .add_scaled(&dot(&au_tilde, &av, b)?.mul(&ru.mul(&rv, b)?, b)?, -2.0, b)?
+            .add(&dot(&au_tilde, &au_tilde, b)?.mul(&rv.mul(&rv, b)?, b)?, b)?;
+        let x2 = dot(&ax, &ax, b)?;
+        let side_poly = dot(&dn, &ax, b)?.scale((d * side.normal_sign()).signum());
+        Ok(Some(Self {
+            e: side.unmap_v1_scalar(&e),
+            t: side.unmap_v1_scalar(&t),
+            x2: side.unmap_v1_scalar(&x2),
+            side: side.unmap_v1_scalar(&side_poly),
+            w: w_sub.cloned(),
+        }))
     }
 
     /// The certified bound on this patch (infinite where a denominator or the side is
@@ -870,14 +1396,7 @@ fn error_forms(
         .get(span_of(ub, 0.5 * (a + bb)))
         .and_then(|r| r.get(span_of(vb, 0.5 * (c + e))))
         .ok_or_else(|| invalid("no base patch under an offset patch"))?;
-    let (s0, t0) = local(spatch.range, a, c);
-    let (s1, t1) = local(spatch.range, bb, e);
-    let restricted = Patch {
-        range,
-        p: restrict3(&spatch.p, s0, s1, t0, t1),
-        w: spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
-    };
-    ErrorForms::new(&restricted, gpatch, d, b)
+    error_forms_for_patch(spatch, range, gpatch, d, b)
 }
 
 /// Not upstream (#22809): the certified bound of `|G(u, v) - (S + d n)(u, v)|` over `G`'s
@@ -974,6 +1493,194 @@ fn offset_patches(g: &Nurb) -> Result<Vec<Vec<Bernstein3>>> {
     Ok(out)
 }
 
+/// The base patch `spatch` restricted to the range `sub = [u0, u1, v0, v1]` of the
+/// surface's domain, in its own local coordinates.
+fn restrict_patch(spatch: &Patch, sub: [f64; 4]) -> Patch {
+    let [a, bb, c, e] = sub;
+    let (s0, t0) = local(spatch.range, a, c);
+    let (s1, t1) = local(spatch.range, bb, e);
+    Patch {
+        range: sub,
+        p: restrict3(&spatch.p, s0, s1, t0, t1),
+        w: spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+    }
+}
+
+/// The error forms of `gpatch` over `sub` against `spatch` restricted to `sub`, factoring a
+/// smooth order-1 pole of `spatch` whenever `sub` touches that pole boundary.
+fn error_forms_for_patch(
+    spatch: &Patch,
+    sub: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    b: &Binomials,
+) -> Result<ErrorForms> {
+    let [a, bb, c, e] = sub;
+    let (s0, t0) = local(spatch.range, a, c);
+    let (s1, t1) = local(spatch.range, bb, e);
+    if let Some((side, pole)) = detect_pole(spatch) {
+        if side.touched_by(s0, s1, t0, t1) {
+            let (p_shifted, _) = shift_and_zero_pole(spatch, side, pole)?;
+            let p_sub = restrict3(&p_shifted, s0, s1, t0, t1);
+            let w_sub = spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1));
+            if let Some(forms) =
+                ErrorForms::new_pole(&p_sub, w_sub.as_ref(), gpatch, side, pole, d, b)?
+            {
+                return Ok(forms);
+            }
+        }
+    }
+    let restricted = restrict_patch(spatch, sub);
+    ErrorForms::new(&restricted, gpatch, d, b)
+}
+
+/// The certified bound of one offset patch `gpatch` (local coordinates over `sub`) against
+/// the base patch `spatch` restricted to `sub`, and the splits a patch above `tol` asks for:
+/// the u breakpoint at `mid.0` and/or the v breakpoint at `mid.1`, returned per direction.
+/// The bound is the sheet's own certificate on the patch, or the smaller of it and the
+/// quarter patches' when the patch is above `tol`.
+fn patch_bound(
+    spatch: &Patch,
+    sub: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    tol: f64,
+    b: &Binomials,
+    mid: (f64, f64),
+) -> Result<(f64, [Option<f64>; 2])> {
+    let forms = error_forms_for_patch(spatch, sub, gpatch, d, b)?;
+    let mut bound = forms.bound(d);
+    let mut splits = [None, None];
+    if bound > tol {
+        let (quarters, by_u, by_v) = forms.split_bounds(d);
+        bound = bound.min(quarters);
+        if bound > tol {
+            if by_u <= by_v {
+                splits[0] = Some(mid.0);
+            } else {
+                splits[1] = Some(mid.1);
+            }
+            if !by_u.is_finite() && !by_v.is_finite() {
+                splits = [Some(mid.0), Some(mid.1)];
+            }
+        }
+    }
+    Ok((bound, splits))
+}
+
+/// The net `g` as a polynomial spline. A net stored with a weight on every point whose weights are
+/// all exactly one is the polynomial net itself (the homogeneous coordinates `(x, y, z, 1)` are the
+/// points): dropping the weights changes no number, so the certificate reads it as one, with no
+/// tolerance on the weights. A net with a weight other than one is rational, which the certificate
+/// does not cover.
+fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
+    if !g.is_rational() {
+        return Ok(std::borrow::Cow::Borrowed(g));
+    }
+    if g.cpts().iter().flatten().any(|c| c.w != 1.0) {
+        return Err(invalid("a net is a polynomial spline, not rational"));
+    }
+    let rows = g
+        .cpts()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|c| CPoint::new(c.x, c.y, c.z, NOW))
+                .collect()
+        })
+        .collect();
+    Ok(std::borrow::Cow::Owned(Nurb::new(
+        rows,
+        g.p(),
+        g.q(),
+        g.u_knots().to_vec(),
+        g.v_knots().to_vec(),
+    )?))
+}
+
+/// `offset_net_bound`: the distance of the net `g` from the offset `S + d n` of the base `s`,
+/// proved from the two numbers alone: the sheet's certificate on each patch, the smaller of the
+/// patch's bound and its quarter patches' (no tolerance, so a writer and a reader that hold the
+/// same numbers prove the same value). `g`'s parameters reach `s`'s by `map` (the affine map of
+/// each direction, `(a, b)` with `b > 0`, the orientation the offset definition gives the net).
+/// Each patch of `g` must lie in one patch of `s` once mapped; a net whose patch crosses a base
+/// breakpoint is refused, not certified.
+///
+/// # Errors
+///
+/// `InvalidInput` for a net with a weight other than one, a net not bicubic, a non-finite or zero distance, or a
+/// patch that crosses a breakpoint of the base; `Degenerate` where a normal vanishes; a
+/// cancel.
+pub(crate) fn offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Result<f64> {
+    if !(d.is_finite() && d != 0.0) {
+        return Err(invalid("an offset distance is finite and not zero"));
+    }
+    let g = polynomial_form(g)?;
+    let g = g.as_ref();
+    if g.degrees() != (DEGREE, DEGREE) {
+        return Err(invalid("a net is a bicubic spline"));
+    }
+    let b = Binomials::new();
+    let (ub, vb, ps) = patches(s)?;
+    let gp = offset_patches(g)?;
+    let (gub, _) = breakpoints(g.u_knots(), DEGREE)?;
+    let (gvb, _) = breakpoints(g.v_knots(), DEGREE)?;
+    // The map `a + scale x` is enclosed with the rounding of computing it. A net breakpoint whose
+    // enclosure holds a breakpoint of the base is that breakpoint: the map sends a stored knot to the
+    // joint it was made at, and the rounding must not read as a patch crossing it.
+    let to_base = |(a, scale): AxisMap, x: f64, breaks: &[f64]| {
+        let at = Ivl::from(a) + Ivl::from(scale) * Ivl::from(x);
+        breaks
+            .iter()
+            .copied()
+            .find(|&t| at.lo <= t && t <= at.hi)
+            .unwrap_or(0.5 * (at.lo + at.hi))
+    };
+    let mut worst: f64 = 0.0;
+    for (iu, row) in gp.iter().enumerate() {
+        let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
+            return Err(invalid("net u breakpoint"));
+        };
+        let (a, bb) = (to_base(map[0], a, &ub), to_base(map[0], bb, &ub));
+        for (iv, gpatch) in row.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
+                return Err(invalid("net v breakpoint"));
+            };
+            let (c, e) = (to_base(map[1], c, &vb), to_base(map[1], e, &vb));
+            let (ui, vi) = (span_of(&ub, a), span_of(&vb, c));
+            let piece_fits = matches!(
+                (ub.get(ui), ub.get(ui + 1), vb.get(vi), vb.get(vi + 1)),
+                (Some(&u0), Some(&u1), Some(&v0), Some(&v1))
+                    if u0 <= a && bb <= u1 && v0 <= c && e <= v1
+            );
+            if !piece_fits {
+                return Err(invalid("a net patch crosses a breakpoint of the base"));
+            }
+            let spatch = ps
+                .get(ui)
+                .and_then(|r| r.get(vi))
+                .ok_or_else(|| invalid("no base patch under a net patch"))?;
+            // Both are certified upper bounds of one quantity, the distance of this patch of the net
+            // from the offset: the patch's own certificate, and the certificate over its four quarter
+            // patches. The minimum of two upper bounds is an upper bound, so the smaller is taken
+            // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
+            // same value.
+            let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
+            let (quarters, _, _) = forms.split_bounds(d);
+            let bound = forms.bound(d).min(quarters);
+            worst = worst.max(bound);
+        }
+    }
+    Ok(worst)
+}
+
 /// The certified offset of `s` by `d` along its normal (`S_u x S_v`, as the NURB's),
 /// to within `tol` at every parameter, over `s`'s whole domain and in its
 /// parametrisation (`O(u, v) = S(u, v) + d n(u, v)`).
@@ -1010,6 +1717,15 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
     };
     let smooth_u = smooth(&sub_mults, p, true)?;
     let smooth_v = smooth(&svb_mults, q, false)?;
+    // On a smooth order-1 polar cap boundary, the exact offset is one constant point
+    // `pole + n_apex * d` across all patches touching that boundary; evaluating it once from
+    // the common tangent plane avoids narrow-span derivative noise and spline ringing.
+    let mut pole_clamps: Vec<(PoleSide, Vec3)> = Vec::new();
+    for side in [PoleSide::U0, PoleSide::U1, PoleSide::V0, PoleSide::V1] {
+        if let Some((pole, n_apex)) = smooth_pole_boundary(&ps, side)? {
+            pole_clamps.push((side, pole + n_apex * d));
+        }
+    }
     let mut extra_u: Vec<f64> = Vec::new();
     let mut extra_v: Vec<f64> = Vec::new();
     for _round in 0..MAX_ROUNDS {
@@ -1018,16 +1734,31 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
         let kv = offset_knots(&svb, &svb_mults, &smooth_v, q, &extra_v)?;
         let gu = greville(&ku);
         let gv = greville(&kv);
+        let (nu_g, nv_g) = (gu.len(), gv.len());
         let mut grid: Vec<Vec<Vec3>> = Vec::new();
-        for &u in &gu {
+        for (i, &u) in gu.iter().enumerate() {
             let mut row = Vec::new();
-            for &v in &gv {
-                let (point, n) = point_and_normal(&ub, &vb, &ps, u, v)?;
-                row.push(point + n * d);
+            for (j, &v) in gv.iter().enumerate() {
+                let clamped = pole_clamps.iter().find_map(|&(side, q)| {
+                    let on = match side {
+                        PoleSide::U0 => i == 0,
+                        PoleSide::U1 => i + 1 == nu_g,
+                        PoleSide::V0 => j == 0,
+                        PoleSide::V1 => j + 1 == nv_g,
+                    };
+                    on.then_some(q)
+                });
+                let pt = if let Some(q) = clamped {
+                    q
+                } else {
+                    let (point, n) = point_and_normal(&ub, &vb, &ps, u, v)?;
+                    point + n * d
+                };
+                row.push(pt);
             }
             grid.push(row);
         }
-        let g = interpolate(&grid, &gu, &gv, &ku, &kv)?;
+        let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
@@ -1045,23 +1776,14 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
                 };
                 let um = 0.5 * (a + bb);
                 let vm = 0.5 * (c + e);
-                let forms = error_forms(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, &b)?;
-                let mut bound = forms.bound(d);
-                if bound > tol {
-                    let (quarters, by_u, by_v) = forms.split_bounds(d);
-                    bound = bound.min(quarters);
-                    if bound > tol {
-                        if by_u <= by_v {
-                            split_u.push(um);
-                        } else {
-                            split_v.push(vm);
-                        }
-                        if !by_u.is_finite() && !by_v.is_finite() {
-                            split_u.push(um);
-                            split_v.push(vm);
-                        }
-                    }
-                }
+                let spatch = ps
+                    .get(span_of(&ub, um))
+                    .and_then(|r| r.get(span_of(&vb, vm)))
+                    .ok_or_else(|| invalid("no base patch under an offset patch"))?;
+                let (bound, splits) =
+                    patch_bound(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
+                split_u.extend(splits[0]);
+                split_v.extend(splits[1]);
                 worst = worst.max(bound);
             }
         }
@@ -1094,12 +1816,14 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
 /// ([`Bounded`]).
 #[derive(Debug, Clone)]
 struct RegularityForms {
-    /// `X'^4 + d^2 w^2 K'`.
+    /// `X'^4 + d^2 w^2 K'` (with the order-1 pole factor `L^4` divided out when `pole_factored`).
     q0: Bounded,
-    /// `d H'`.
+    /// `d H'` (with `L^3` divided out when `pole_factored`).
     q1: Bounded,
-    /// `X'^2`.
+    /// `X'^2` (with `L^2` divided out when `pole_factored`).
     x2: Bounded,
+    /// Whether an order-1 smooth pole factor `L` was factored out of `N' = L N_tilde`.
+    pole_factored: bool,
 }
 
 /// A patch's net and the form that bounds its tangents ([`Geometry::reach`]), for a region
@@ -1243,6 +1967,11 @@ impl Geometry {
 
 impl RegularityForms {
     fn new(s: &Patch, d: f64, b: &Binomials) -> Result<Self> {
+        if let Some((side, pole)) = detect_pole(s) {
+            if let Some(forms) = Self::new_pole(s, side, pole, d, b)? {
+                return Ok(forms);
+            }
+        }
         let (p, w) = own_frame(s)?;
         let w = w.as_ref();
         let (au, av) = homogeneous_tangents_bounded(&p, w, b)?;
@@ -1278,7 +2007,255 @@ impl RegularityForms {
         // `d^2 w^2 K'` as `d (d w^2 K')`, each product with `d` counted
         let q0 = x2.mul(&x2, b)?.add_scaled(&w2.mul(&k, b)?.scale(d), d, b)?;
         let q1 = h.scale(d);
-        Ok(Self { q0, q1, x2 })
+        Ok(Self {
+            q0,
+            q1,
+            x2,
+            pole_factored: false,
+        })
+    }
+
+    /// Pole-factored [`RegularityForms`] for a smooth order-1 polar cap (e.g. a spherical cap or
+    /// rational biquadratic polar corner patch whose tangent vectors leaving `pole` lie in one
+    /// tangent plane):
+    /// canonicalises `side` to `v = 1`, divides `P - pole * w = (1 - v) Q`, verifies that all
+    /// pole-edge tangent vectors `Q(u, 1)` are coplanar (refusing cones and cusps by returning
+    /// `Ok(None)`), rotates into that tangent plane's orthonormal frame so `Q_uu . (Q x Q_u)`
+    /// vanishes identically on `v = 1`, and factors out `(1 - v)^4` from `Q = X'^4 - d X' H' + d^2 w^2 K'`.
+    fn new_pole(
+        s: &Patch,
+        side: PoleSide,
+        pole: Vec3,
+        d: f64,
+        b: &Binomials,
+    ) -> Result<Option<Self>> {
+        let (p_shifted_orig, pole_residual) = shift_and_zero_pole(s, side, pole)?;
+        let p_v1 = side.to_v1_vec(&p_shifted_orig);
+        let w_v1 = s.w.as_ref().map(|w| Bounded::exact(side.to_v1_scalar(w)));
+        let make_bounded = |f: Bernstein2| -> Bounded {
+            let size = f.max_abs_coefficient();
+            let err = if size.is_finite() {
+                gamma(1) * size + pole_residual + f64::MIN_POSITIVE
+            } else {
+                f64::INFINITY
+            };
+            Bounded { f, err }
+        };
+        let [px, py, pz] = p_v1;
+        let p_bounded: Bounded3 = [make_bounded(px), make_bounded(py), make_bounded(pz)];
+        let Some(q_raw) = div_v1_3_bounded(&p_bounded) else {
+            return Ok(None);
+        };
+        let [qx, qy, qz] = &q_raw;
+        let (du, dv_q) = qx.f.degrees();
+        let stride = dv_q + 1;
+        // Extract the v = 1 tangent vectors leaving the apex pole.
+        let mut tangents: Vec<Vec3> = Vec::new();
+        for i in 0..=du {
+            let idx = i * stride + dv_q;
+            let (Some(&x), Some(&y), Some(&z)) = (
+                qx.f.coefficients().get(idx),
+                qy.f.coefficients().get(idx),
+                qz.f.coefficients().get(idx),
+            ) else {
+                return Ok(None);
+            };
+            let v = Vec3::new(x, y, z);
+            if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+                return Ok(None);
+            }
+            tangents.push(v);
+        }
+        let mut best_cross = Vec3::ZERO;
+        let mut best_cross_len = 0.0_f64;
+        for (a, &va) in tangents.iter().enumerate() {
+            for &vb in tangents.iter().skip(a + 1) {
+                let c = va.cross(vb);
+                let l = c.length();
+                if l > best_cross_len {
+                    best_cross_len = l;
+                    best_cross = c;
+                }
+            }
+        }
+        if !positive(best_cross_len) || !best_cross_len.is_finite() {
+            return Ok(None);
+        }
+        let n_hat = best_cross * (1.0 / best_cross_len);
+        let max_v = tangents.iter().map(|v| v.length()).fold(0.0_f64, f64::max);
+        if !positive(max_v) || !max_v.is_finite() {
+            return Ok(None);
+        }
+        // Smooth cap test: every tangent vector leaving the apex must lie in the tangent plane
+        // perpendicular to `n_hat` to floating-point rounding (cones and cusps fail here).
+        let off_plane = tangents
+            .iter()
+            .map(|v| v.dot(n_hat).abs())
+            .fold(0.0_f64, f64::max);
+        if off_plane > gamma(64) * max_v + f64::MIN_POSITIVE {
+            return Ok(None);
+        }
+        let best_v = tangents
+            .iter()
+            .copied()
+            .max_by(|a, b_v| a.length().total_cmp(&b_v.length()))
+            .unwrap_or(Vec3::ZERO);
+        let t1 = best_v - n_hat * best_v.dot(n_hat);
+        let t1_len = t1.length();
+        if !positive(t1_len) || !t1_len.is_finite() {
+            return Ok(None);
+        }
+        let e1 = t1 * (1.0 / t1_len);
+        let e2 = n_hat.cross(e1);
+        let e2_len = e2.length();
+        if !positive(e2_len) || !e2_len.is_finite() {
+            return Ok(None);
+        }
+        let e2 = e2 * (1.0 / e2_len);
+
+        // Rotate `q_raw` into the right-handed orthonormal tangent frame `(e1, e2, n_hat)`,
+        // zeroing the tiny rounding residual on `v = 1` of the normal (`z`) component and
+        // accounting for it in `err`.
+        let rotate_axis = |axis: Vec3, zero_v1: bool| -> Result<Bounded> {
+            let cx = qx.f.coefficients();
+            let cy = qy.f.coefficients();
+            let cz = qz.f.coefficients();
+            let mut out = Vec::new();
+            let mut z_res = 0.0_f64;
+            for i in 0..=du {
+                for j in 0..=dv_q {
+                    let idx = i * stride + j;
+                    let x = cx.get(idx).copied().unwrap_or(0.0);
+                    let y = cy.get(idx).copied().unwrap_or(0.0);
+                    let z = cz.get(idx).copied().unwrap_or(0.0);
+                    let val = axis.x * x + axis.y * y + axis.z * z;
+                    if zero_v1 && j == dv_q {
+                        z_res = z_res.max(val.abs());
+                        out.push(0.0);
+                    } else {
+                        out.push(val);
+                    }
+                }
+            }
+            let f = Bernstein2::new(du, dv_q, out)?;
+            let carried = axis.x.abs() * qx.err + axis.y.abs() * qy.err + axis.z.abs() * qz.err;
+            let size =
+                qx.f.max_abs_coefficient()
+                    .max(qy.f.max_abs_coefficient())
+                    .max(qz.f.max_abs_coefficient());
+            let err = (carried + z_res + gamma(16) * size) * (1.0 + gamma(16)) + f64::MIN_POSITIVE;
+            Ok(Bounded { f, err })
+        };
+        let q: Bounded3 = [
+            rotate_axis(e1, false)?,
+            rotate_axis(e2, false)?,
+            rotate_axis(n_hat, true)?,
+        ];
+
+        let l_fac = Bounded::exact(Bernstein2::one_minus_v());
+        let qu = deriv_u3_bounded(&q);
+        let qv = deriv_v3_bounded(&q);
+        let quu = deriv_u3_bounded(&qu);
+        let quv = deriv_v3_bounded(&qu);
+        let qvv = deriv_v3_bounded(&qv);
+
+        let q_x_qu = cross_bounded(&q, &qu, b)?;
+        let qu_x_qv = cross_bounded(&qu, &qv, b)?;
+        let q_x_qv = cross_bounded(&q, &qv, b)?;
+
+        // Since q[2] == 0 on v = 1, g = Q_uu . (Q x Q_u) vanishes identically on v = 1.
+        let g = dot_bounded(&quu, &q_x_qu, b)?;
+        let Some(g_tilde) = g.div_v1() else {
+            return Ok(None);
+        };
+
+        let (au_tilde, av, n_tilde, r_vec, w2, l_form, m_form, n_form) = if let Some(w) =
+            w_v1.as_ref()
+        {
+            let wu = w.deriv_u();
+            let wv = w.deriv_v();
+            let wuu = wu.deriv_u();
+            let wuv = wu.deriv_v();
+            let wvv = wv.deriv_v();
+            let w2 = w.mul(w, b)?;
+
+            let au_t = sub3_bounded(&mul3_bounded(&qu, w, b)?, &mul3_bounded(&q, &wu, b)?, b)?;
+            let av_tail = sub3_bounded(&mul3_bounded(&qv, w, b)?, &mul3_bounded(&q, &wv, b)?, b)?;
+            let av_f = add3_bounded(
+                &scale3_bounded(&mul3_bounded(&q, w, b)?, -1.0),
+                &mul3_bounded(&av_tail, &l_fac, b)?,
+                b,
+            )?;
+            let r_v = sub3_bounded(
+                &add3_bounded(
+                    &mul3_bounded(&qu_x_qv, w, b)?,
+                    &mul3_bounded(&q_x_qu, &wv, b)?,
+                    b,
+                )?,
+                &mul3_bounded(&q_x_qv, &wu, b)?,
+                b,
+            )?;
+            let n_t = add3_bounded(
+                &mul3_bounded(&q_x_qu, w, b)?,
+                &mul3_bounded(&r_v, &l_fac, b)?,
+                b,
+            )?;
+
+            let buu = sub3_bounded(&mul3_bounded(&quu, w, b)?, &mul3_bounded(&q, &wuu, b)?, b)?;
+            let l_f = w2.mul(&g_tilde, b)?.add(&dot_bounded(&buu, &r_v, b)?, b)?;
+            let buv = sub3_bounded(&mul3_bounded(&quv, w, b)?, &mul3_bounded(&q, &wuv, b)?, b)?;
+            let m_f =
+                dot_bounded(&buv, &n_t, b)?.sub(&w.mul(&dot_bounded(&qu, &r_v, b)?, b)?, b)?;
+            let pvv_b = add3_bounded(
+                &scale3_bounded(&qv, -2.0),
+                &mul3_bounded(&qvv, &l_fac, b)?,
+                b,
+            )?;
+            let bvv = sub3_bounded(
+                &mul3_bounded(&pvv_b, w, b)?,
+                &mul3_bounded(&mul3_bounded(&q, &l_fac, b)?, &wvv, b)?,
+                b,
+            )?;
+            let n_f = dot_bounded(&bvv, &n_t, b)?;
+            (au_t, av_f, n_t, r_v, w2, l_f, m_f, n_f)
+        } else {
+            let w2 = Bounded::exact(Bernstein2::constant(1.0));
+            let au_t = qu.clone();
+            let av_f = add3_bounded(&scale3_bounded(&q, -1.0), &mul3_bounded(&qv, &l_fac, b)?, b)?;
+            let r_v = qu_x_qv;
+            let n_t = add3_bounded(&q_x_qu, &mul3_bounded(&r_v, &l_fac, b)?, b)?;
+            let l_f = g_tilde.add(&dot_bounded(&quu, &r_v, b)?, b)?;
+            let m_f = dot_bounded(&quv, &n_t, b)?.sub(&dot_bounded(&qu, &r_v, b)?, b)?;
+            let pvv_b = add3_bounded(
+                &scale3_bounded(&qv, -2.0),
+                &mul3_bounded(&qvv, &l_fac, b)?,
+                b,
+            )?;
+            let n_f = dot_bounded(&pvv_b, &n_t, b)?;
+            (au_t, av_f, n_t, r_v, w2, l_f, m_f, n_f)
+        };
+        let _ = r_vec;
+
+        let d_canon = d * side.normal_sign();
+        let x2 = dot_bounded(&n_tilde, &n_tilde, b)?;
+        let e1 = dot_bounded(&au_tilde, &au_tilde, b)?;
+        let f1 = dot_bounded(&au_tilde, &av, b)?;
+        let g1 = dot_bounded(&av, &av, b)?;
+        let h = e1
+            .mul(&n_form, b)?
+            .add(&g1.mul(&l_form, b)?, b)?
+            .add_scaled(&f1.mul(&m_form, b)?, -2.0, b)?;
+        let k = l_form.mul(&n_form, b)?.sub(&m_form.mul(&m_form, b)?, b)?;
+        let q0 = x2
+            .mul(&x2, b)?
+            .add_scaled(&w2.mul(&k, b)?.scale(d_canon), d_canon, b)?;
+        let q1 = h.scale(d_canon);
+        Ok(Some(Self {
+            q0: side.unmap_v1_bounded(&q0),
+            q1: side.unmap_v1_bounded(&q1),
+            x2: side.unmap_v1_bounded(&x2),
+            pole_factored: true,
+        }))
     }
 
     /// Whether `Q > 0` is certified on the whole patch: by the coefficients' ranges, or
@@ -1386,6 +2363,7 @@ impl RegularityForms {
             q0: self.q0.quarter(upper_u, upper_v),
             q1: self.q1.quarter(upper_u, upper_v),
             x2: self.x2.quarter(upper_u, upper_v),
+            pole_factored: self.pole_factored,
         };
         [
             r(false, false),
@@ -1542,8 +2520,13 @@ pub fn certify_regular_on(
     let mut region = Vec::new();
     // each patch with whether it lies on the face whole, and its first box's larger side
     let reach = |forms: &RegularityForms, g: &Option<Geometry>, scale: f64| {
-        g.as_ref()
-            .map_or(Reach::NONE, |g| g.reach(&forms.x2, scale))
+        g.as_ref().map_or(Reach::NONE, |g| {
+            let mut r = g.reach(&forms.x2, scale);
+            if forms.pole_factored {
+                r.stretch = 0.0;
+            }
+            r
+        })
     };
     let mut stack: Vec<RegularityEntry> = Vec::new();
     for patch in patches_in(s, uv_box)? {
@@ -1797,10 +2780,16 @@ struct Derivatives {
 
 impl Derivatives {
     fn of(patch: &Patch) -> Self {
-        let pu = deriv_u3(&patch.p);
-        let pv = deriv_v3(&patch.p);
+        let p = match detect_pole(patch)
+            .and_then(|(side, pole)| shift_and_zero_pole(patch, side, pole).ok())
+        {
+            Some((shifted, _)) => shifted,
+            None => patch.p.clone(),
+        };
+        let pu = deriv_u3(&p);
+        let pv = deriv_v3(&p);
         Self {
-            p: patch.p.clone(),
+            p,
             puu: deriv_u3(&pu),
             puv: deriv_v3(&pu),
             pvv: deriv_v3(&pv),
@@ -2452,6 +3441,7 @@ mod tests {
             q0: form(1.0, err),
             q1: form(1.0, 0.0),
             x2: form((1.0 - margin) * (1.0 - margin), 0.0),
+            pole_factored: false,
         };
         assert!(!forms(1e-12, 1e-10).certified(&b).unwrap());
         assert!(forms(1e-8, 1e-10).certified(&b).unwrap());
@@ -2626,6 +3616,7 @@ mod tests {
             q0: along_u(1.0, 1.3),
             q1,
             x2: along_u(0.86 * 0.86, 1.12 * 1.12),
+            pole_factored: false,
         };
         assert!(figure(one(0)).tangent_certified(&b).unwrap());
         assert!(figure(one(0)).certified(&b).unwrap());
@@ -2634,6 +3625,7 @@ mod tests {
             q0: along_u(-0.5, -0.5),
             q1: along_u(-1.0, -1.0),
             x2: along_u(0.01, 4.0),
+            pole_factored: false,
         };
         assert!(!saddle.certified(&b).unwrap());
     }
@@ -2704,5 +3696,141 @@ mod tests {
         }
         assert!(proved_singular(&s, f64::NAN, None, res).is_err());
         assert!(proved_singular(&s, -10.0, None, -1.0).is_err());
+    }
+
+    /// A smooth order-1 polar cap (rational biquadratic with `v = 0` collapsed to an apex `P`
+    /// whose leaving tangents lie in one base plane) is certified regular for offsets within the
+    /// corner radius (`|d| < r`), folds past `-r`, and yields
+    /// a certified bicubic offset both on its own and after a `Ruled` extension across the
+    /// pole side (which creates a multiplicity-2 C1 joint touching the pole).
+    #[test]
+    fn smooth_order1_pole_patch_is_certified_and_offset() {
+        use crate::surface::extend::Continuity;
+
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let net = vec![
+            vec![
+                pt(5.0, 5.0, 0.0, 1.0),
+                pt(0.0, 2.0, 0.0, c),
+                pt(0.0, 2.0, 5.0, 1.0),
+            ],
+            vec![
+                pt(5.0, 5.0, 0.0, c),
+                pt(0.0, 0.0, 0.0, c * c),
+                pt(0.0, 0.0, 5.0, c),
+            ],
+            vec![
+                pt(5.0, 5.0, 0.0, 1.0),
+                pt(2.0, 0.0, 0.0, c),
+                pt(2.0, 0.0, 5.0, 1.0),
+            ],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Nurb::new(net.clone(), 2, 2, knots.clone(), knots.clone()).unwrap();
+        let k = Kernel::default();
+
+        // Certified regular on both sides within the patch's minimum curvature radius
+        // (~1.3406 on the r = 2, R = 5 corner), and folds past it.
+        for d in [-1.3, -1.0, -0.5, 0.5, 1.0, 5.0] {
+            assert_eq!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular,
+                "d={d}"
+            );
+        }
+        let Regularity::Folds { largest } = certify_regular(&k, &s, -1.5, None).unwrap() else {
+            panic!("offset past minimum curvature radius must fold");
+        };
+        assert!(largest > 1.3 && largest < 1.4, "largest={largest}");
+
+        // Certified offset converges to tight tolerance on both sides and keeps the pole
+        // boundary collapsed bit-identically to `P + d * n_apex`.
+        for d in [-0.5, 0.5] {
+            let off = certified_offset(&k, &s, d, 1e-4).unwrap();
+            assert!(off.bound <= 1e-4, "d={d} bound={}", off.bound);
+            // `offset_bound` checks the un-quartered patch hulls, which are slightly looser
+            // than the quartered bound `certified_offset` certifies.
+            let check = offset_bound(&k, &s, &off.surface, d).unwrap();
+            assert!(check.is_finite() && check < 1e-3, "d={d} check={check}");
+            let p0 = off.surface.cpt(0, 0).unwrap();
+            for i in 1..=off.surface.n() {
+                let pi = off.surface.cpt(i, 0).unwrap();
+                assert_eq!((pi.x, pi.y, pi.z), (p0.x, p0.y, p0.z), "d={d} i={i}");
+            }
+        }
+
+        // Rigid 3D rotation + translation far from the origin keeps certification intact.
+        let a = Vec3::new(1.0, 2.0, 3.0);
+        let a_len = a.length();
+        let ax = a * (1.0 / a_len);
+        let (ct, st) = (det::cos(0.9), det::sin(0.9));
+        let shift = Vec3::new(120.0, -85.0, 40.0);
+        let rot_pt = |p: CPoint| {
+            let v = Vec3::new(p.x / p.w, p.y / p.w, p.z / p.w);
+            let r = v * ct + ax.cross(v) * st + ax * (ax.dot(v) * (1.0 - ct)) + shift;
+            CPoint::new(r.x * p.w, r.y * p.w, r.z * p.w, p.w)
+        };
+        let rot_net: Vec<Vec<CPoint>> = net
+            .iter()
+            .map(|row| row.iter().map(|&p| rot_pt(p)).collect())
+            .collect();
+        let s_rot = Nurb::new(rot_net, 2, 2, knots.clone(), knots.clone()).unwrap();
+        assert_eq!(
+            certify_regular(&k, &s_rot, -1.0, None).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &s_rot, 1.0, None).unwrap(),
+            Regularity::Regular
+        );
+
+        // Ruled extensions across u = 1 (including a very narrow 1e-4 span, like a shell
+        // trim-overshoot extension) create a multiplicity-2 C1 joint touching the pole:
+        // `joint_meets` certifies tangent continuity and the offset keeps a bit-exact pole.
+        for ext_len in [1.0, 1e-4] {
+            let ext_nurb = extended_net(&s, Continuity::Ruled, ext_len);
+            let off_ext = certified_offset(&k, &ext_nurb, -0.5, 1e-3).unwrap();
+            assert!(
+                off_ext.bound <= 1e-3,
+                "ext={ext_len} bound={}",
+                off_ext.bound
+            );
+            let p0 = off_ext.surface.cpt(0, 0).unwrap();
+            for i in 1..=off_ext.surface.n() {
+                let pi = off_ext.surface.cpt(i, 0).unwrap();
+                assert_eq!(
+                    (pi.x, pi.y, pi.z),
+                    (p0.x, p0.y, p0.z),
+                    "ext={ext_len} i={i}"
+                );
+            }
+        }
+    }
+
+    /// A sharp conical apex (whose leaving tangents span a 45-degree cone rather than a single
+    /// tangent plane) must NOT be falsely certified regular by pole factoring: inward toward
+    /// the axis it folds (unbounded curvature at the apex), and outward it stays uncertified.
+    #[test]
+    fn sharp_cone_pole_is_not_falsely_certified() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let net = vec![
+            vec![pt(0.0, 0.0, 0.0, 1.0), pt(2.0, 0.0, 2.0, 1.0)],
+            vec![pt(0.0, 0.0, 0.0, c), pt(2.0, 2.0, 2.0, c)],
+            vec![pt(0.0, 0.0, 0.0, 1.0), pt(0.0, 2.0, 2.0, 1.0)],
+        ];
+        let ku = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let kv = vec![0.0, 0.0, 1.0, 1.0];
+        let cone = Nurb::new(net, 2, 1, ku, kv).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &cone, 0.5, None).unwrap(),
+            Regularity::NotCertified
+        );
+        assert!(matches!(
+            certify_regular(&k, &cone, -0.5, None).unwrap(),
+            Regularity::Folds { largest } if largest < 1e-6
+        ));
     }
 }
