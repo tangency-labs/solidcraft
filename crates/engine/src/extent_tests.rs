@@ -2502,3 +2502,30 @@ fn a_pattern_of_a_cut_that_splits_its_to_face_ends_each_copy_on_it() {
     assert!((one - 69.638637155).abs() < 1e-6, "one cut removes {one}");
     assert!((all - 4.0 * one).abs() < 1e-6, "four copies remove {all}, one cut {one}");
 }
+
+/// A square on XZ, radii 2 to 4 and 2 tall, revolved about Z up to YZ. The plane is the stop
+/// even when a box already stands in the swept region: that body is not a second stop.
+#[test]
+fn revolve_to_a_right_angle_stops_at_the_plane_not_at_a_body_in_the_way() {
+    let want = 6.0 * PI;
+    let revolve = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "R"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [2, 0], "p1": [4, 2]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.revolve", revolve_stop_params(json!("YZ")));
+    };
+
+    let mut clear = Session::default();
+    revolve(&mut clear);
+    // A quarter turn: (π/4) * (4² − 2²) * 2 = 6π. The end face lies in YZ (normal +X).
+    check_revolve_stop(&clear, "YZ", solidcore_record::Vec3::X, 0.0, want);
+
+    let mut blocked = Session::default();
+    run(&mut blocked, "solid.box", json!({"corner": [0.5, 0.5, -2.5], "length": 2, "width": 2, "height": 3, "body_name": "Box"}));
+    revolve(&mut blocked);
+    check_revolve_stop(&blocked, "YZ", solidcore_record::Vec3::X, 0.0, want);
+    let state = blocked.model.state();
+    let kept = &state.body("Box").unwrap().body;
+    let box_volume = solidcraft_kernel::measure(kept).unwrap().volume;
+    assert!((box_volume - 12.0).abs() < 12.0 * EXACT, "the box in the sweep: got {box_volume}, expected 12");
+}

@@ -111,6 +111,8 @@ mod loft_rails;
 mod prism_bridge;
 #[path = "../prism_fill.rs"]
 mod prism_fill;
+#[path = "../revolve_plane.rs"]
+mod revolve_plane;
 #[path = "../screw_sweep.rs"]
 mod screw_sweep;
 #[path = "../skin_parallel_sections.rs"]
