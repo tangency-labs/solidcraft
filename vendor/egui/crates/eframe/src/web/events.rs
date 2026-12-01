@@ -193,9 +193,11 @@ pub(crate) fn on_keydown(event: web_sys::KeyboardEvent, runner: &mut AppRunner) 
     let modifiers = modifiers_from_kb_event(&event);
     runner.input.set_modifiers(modifiers);
 
-    let key = event.key();
+    // SolidCraft: the key may be missing (#24020).
+    let key = super::key_field(&event, "key");
     let logical_key = translate_key(&key);
-    let physical_key = translate_key(&event.code());
+    // SolidCraft: the key may be missing (#24020).
+    let physical_key = translate_key(&super::key_field(&event, "code"));
 
     // Fall back to the physical key so that modifier keys (which have no logical
     // `egui::Key`) and non-Latin layouts still produce a `Key` event.
@@ -216,7 +218,8 @@ pub(crate) fn on_keydown(event: web_sys::KeyboardEvent, runner: &mut AppRunner) 
         if false {
             log::debug!(
                 "On keydown {:?} {active_key:?}, has_focus: {has_focus}, egui_wants_keyboard: {}, prevent_default: {prevent_default}",
-                event.key().as_str(),
+                // SolidCraft: the key may be missing (#24020).
+                super::key_field(&event, "key").as_str(),
                 runner.egui_ctx().egui_wants_keyboard_input()
             );
         }
@@ -289,8 +292,10 @@ pub(crate) fn on_keyup(event: web_sys::KeyboardEvent, runner: &mut AppRunner) {
 
     let mut should_stop_propagation = true;
 
-    let logical_key = translate_key(&event.key());
-    let physical_key = translate_key(&event.code());
+    // SolidCraft: the key may be missing (#24020).
+    let logical_key = translate_key(&super::key_field(&event, "key"));
+    // SolidCraft: the key may be missing (#24020).
+    let physical_key = translate_key(&super::key_field(&event, "code"));
 
     if let Some(active_key) = logical_key.or(physical_key) {
         let egui_event = egui::Event::Key {
@@ -304,7 +309,8 @@ pub(crate) fn on_keyup(event: web_sys::KeyboardEvent, runner: &mut AppRunner) {
         runner.input.raw.events.push(egui_event);
     }
 
-    if event.key() == "Meta" || event.key() == "Control" {
+    // SolidCraft: the key may be missing (#24020).
+    if matches!(super::key_field(&event, "key").as_str(), "Meta" | "Control") {
         // When pressing Cmd+A (select all) or Ctrl+C (copy),
         // chromium will not fire a `keyup` for the letter key.
         // This leads to stuck keys, unless we do this hack.

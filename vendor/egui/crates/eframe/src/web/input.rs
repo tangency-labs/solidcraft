@@ -102,7 +102,8 @@ pub fn push_touches(runner: &mut AppRunner, phase: egui::TouchPhase, event: &web
 
 /// The text input from a keyboard event (e.g. `X` when pressing the `X` key).
 pub fn text_from_keyboard_event(event: &web_sys::KeyboardEvent) -> Option<String> {
-    let key = event.key();
+    // SolidCraft: the key may be missing (#24020).
+    let key = super::key_field(event, "key");
 
     let is_function_key = key.starts_with('F') && key.len() > 1;
     if is_function_key {

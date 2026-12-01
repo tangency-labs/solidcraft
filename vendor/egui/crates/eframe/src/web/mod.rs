@@ -75,6 +75,15 @@ pub(crate) fn focused_element(root: &Node) -> Option<web_sys::Element> {
     }
 }
 
+// SolidCraft: a key event's fields are read through this (#24020).
+/// A keyboard event's `key` or `code` (`field`), or an empty string when the browser gives none.
+/// Safari on an iPad sends some key events without them (Apple Pencil's Scribble writing into the
+/// text agent), and web-sys's `KeyboardEvent::key` then throws in the middle of the listener,
+/// while it holds the runner: the lock is never let go, and every later event is dropped.
+pub(crate) fn key_field(event: &web_sys::KeyboardEvent, field: &str) -> String {
+    js_sys::Reflect::get(event, &field.into()).ok().and_then(|value| value.as_string()).unwrap_or_default()
+}
+
 pub(crate) fn has_focus<T: JsCast>(element: &T) -> bool {
     fn try_has_focus<T: JsCast>(element: &T) -> Option<bool> {
         let element = element.dyn_ref::<web_sys::Element>()?;

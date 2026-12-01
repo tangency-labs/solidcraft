@@ -103,6 +103,13 @@ SolidCraft changes to egui and eframe:
   only worked at creation, and changing it by recreating the window loses the native frame). No
   effect on other systems.
 
+- `crates/eframe/src/web/{mod,events,input,text_agent}.rs`: a key event's `key` and `code` are
+  read through `web::key_field`, which gives an empty string when the browser gives none. Safari
+  on an iPad sends key events without them when Apple Pencil's Scribble writes into the text
+  agent, and web-sys's `KeyboardEvent::key` then throws in the middle of eframe's keydown
+  listener while it holds the runner. The lock was never let go, so every later event was dropped
+  and the app froze until a reload (#24020). No test: eframe's web code has none, as it runs only
+  in a browser.
 - `crates/egui/src/data/input/pointer_button.rs`, `crates/egui-winit/src/lib.rs`,
   `crates/eframe/src/web/input.rs`: mice with more than five buttons. `PointerButton` has
   `Extra3` to `Extra13` (buttons 6 to 16; `NUM_POINTER_BUTTONS` is 16), `PointerButton::ALL`,
