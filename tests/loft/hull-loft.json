@@ -1,7 +1,7 @@
 {
  "about": {
   "design": "yacht-hull-10m",
-  "note": "A 10 m hull half lofted through three spline sections along two rails (#17014): the reporter's design, the sketches, planes and the surface loft as saved, without section_rules."
+  "note": "A 10 m hull half lofted through three spline sections along two rails (#17014): the reporter's design, the sketches, planes and the surface loft as saved."
  },
  "commands": [
   {

@@ -1064,9 +1064,9 @@ pub(crate) fn fit_cubics(points: &[Vec2], periodic: bool) -> Vec<Seg2> {
         .collect()
 }
 
-/// Every piece after the first of each section joins the one before, except where `cut` says.
-fn joins_but(sections: &[(Plane, Vec<Seg2>)], cut: &[usize]) -> Vec<Vec<bool>> {
-    sections.iter().map(|(_, segs)| (0..segs.len()).map(|i| i > 0 && !cut.contains(&i)).collect()).collect()
+/// Every piece after the first of each section joins the one before: one drawn curve each.
+fn all_joined(sections: &[(Plane, Vec<Seg2>)]) -> Vec<Vec<bool>> {
+    sections.iter().map(|(_, segs)| (0..segs.len()).map(|i| i > 0).collect()).collect()
 }
 
 /// Sections alike to a millionth (#17014's review: half of a circle of radius 15 and half of
@@ -1080,7 +1080,7 @@ fn sections_alike_within_a_millionth_share_their_knots_and_build() {
     let flatter = [[0.0, 2e-05], [10.0, 2.679509245], [17.320508076, 10.00001], [20.0, 20.0], [17.320508076, 29.99999], [10.0, 37.320490755], [0.0, 39.99998]];
     let pts = |p: &[[f64; 2]]| p.iter().map(|q| Vec2::new(q[0], q[1])).collect::<Vec<_>>();
     let sections = [(at(0.0), fit_cubics(&pts(&round), false)), (at(60.0), fit_cubics(&pts(&flatter), false))];
-    let b = crate::loft_sheet_with_rails_joined(&sections, &joins_but(&sections, &[]), &[], RailFit::Scale).unwrap();
+    let b = crate::loft_sheet_with_rails_joined(&sections, &all_joined(&sections), &[], RailFit::Scale).unwrap();
     assert_eq!(b.face_count(), 1);
     // One knot line at each of the five inner fit points, shared by both sections.
     assert_eq!(knot_lines(&b), 5);

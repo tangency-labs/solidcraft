@@ -490,21 +490,13 @@ fn a_rail_of_pieces_that_do_not_meet_is_refused() {
 }
 
 /// The reporter's 10 m hull half (#17014): three sections, one spline each (the bow a control
-/// point spline, the middle and the stern fit point splines), along two rails. As the design was
-/// saved, without `section_rules`, its surface loft keeps its three faces, each span a curve of
-/// its own. Given the rules a new loft gets, the app tells the kernel which spans come from one
-/// sketch curve, and the loft is one face.
+/// point spline, the middle and the stern fit point splines), along two rails, as the design was
+/// saved. The app tells the kernel which spans come from one sketch curve, and the surface loft
+/// is one face; it was three, meeting at 10.5° and 16.7°.
 #[test]
-fn a_hull_through_one_spline_a_section_is_one_face_and_the_saved_design_keeps_three() {
+fn a_hull_through_one_spline_a_section_is_one_face() {
     let script: Value = serde_json::from_str(include_str!("../../../../tests/loft/hull-loft.json")).unwrap();
-    for (rules, faces) in [(Value::Null, 3), (json!(solidcraft_doc::LOFT_SECTION_RULES), 1)] {
-        let mut commands = script["commands"].as_array().unwrap().clone();
-        if !rules.is_null() {
-            commands.last_mut().unwrap()["params"]["feature"]["section_rules"] = rules.clone();
-        }
-        let mut s = Session::default();
-        s.run_script(&json!({ "commands": commands })).unwrap();
-        let body = s.world_state().unwrap().body("Body1").unwrap().body.clone();
-        assert_eq!(body.face_count(), faces, "section_rules {rules}");
-    }
+    let mut s = Session::default();
+    s.run_script(&script).unwrap();
+    assert_eq!(s.world_state().unwrap().body("Body1").unwrap().body.face_count(), 1);
 }
