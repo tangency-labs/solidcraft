@@ -4066,3 +4066,192 @@ fn own_process_second_neighbour_does_not_grow() {
     let hwm = vm_kib_bytes(&status, "VmHWM:");
     assert!(hwm < 1800 << 20, "the second neighbour raised this process's peak to {} MB", hwm >> 20);
 }
+
+/// Joining a ring that carries four diagonal ribs into a tube with four diagonal ribs of
+/// the same thickness was refused once one tube-rib root (the side face meeting the bore) had
+/// been rounded 0.5 mm. At z = -60 the refusal is MergedVertexReaches; at z = -40, "result is
+/// not a closed solid". The same join builds with no round, with ring ribs 3.5 mm thick, and
+/// with the ring at z = -120, where the ribs do not meet.
+#[test]
+fn a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs() {
+    // These three already build. A volume or validity miss panics here, before the refused joins.
+    for (z, tr, fillet) in [(-60.0, 3.0, false), (-60.0, 3.5, true), (-120.0, 3.0, true)] {
+        ribbed_ring_join(z, tr, fillet).unwrap_or_else(|e| panic!("Z={z} TR={tr} fillet={fillet}: {e}"));
+    }
+    let mut refused = Vec::new();
+    for (z, tr, fillet) in [(-60.0, 3.0, true), (-40.0, 3.0, true)] {
+        if let Err(e) = ribbed_ring_join(z, tr, fillet) {
+            refused.push(format!("Z={z} TR={tr} fillet={fillet}: {e}"));
+        }
+    }
+    assert!(refused.is_empty(), "join must return Ok: {refused:?}");
+}
+
+/// A 0.0001 mm round on the same bore-root edge is valid input. It must leave the tube
+/// valid, and the ring at z = -40 with 3 mm ribs must join. The round's own volume delta is
+/// about 1e-8 mm³, so the 0.05 mm³ tolerance on the unrounded closed form still covers it.
+#[test]
+fn a_tiny_rib_root_round_leaves_a_valid_tube_the_ring_joins() {
+    let z = -40.0;
+    let tr = 3.0;
+    let mut s = Session::default();
+    tube_with_diagonal_ribs(&mut s, None).unwrap_or_else(|e| panic!("{e}"));
+    let fillet = s.execute("solid.fillet", &json!({"body": "Tube", "radius": "0.0001 mm", "edges": [bore_root_point()]}));
+    assert!(fillet.is_ok(), "fillet: {fillet:?}");
+    let tube = s.model.state().body("Tube").expect("Tube").body.clone();
+    assert!(tube.validity().is_empty(), "Tube after fillet: {:?}", tube.validity());
+    ring_with_diagonal_ribs(&mut s, z, tr).unwrap_or_else(|e| panic!("{e}"));
+    let joined = s.execute("solid.combine", &json!({"target": "Tube", "tools": ["Ring"], "operation": "join"}));
+    assert!(joined.is_ok(), "join Ring into Tube: {joined:?}");
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Tube"], "bodies {names:?}");
+    let body = &state.body("Tube").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert_eq!(measured.measured_by, "smlib");
+    let want = ribbed_tube_and_ring_volume(z, tr);
+    let got = measured.volume;
+    assert!((got - want).abs() < 0.05, "volume {got}, closed form {want}");
+}
+
+fn step(s: &mut Session, command: &str, params: Value) -> Result<(), String> {
+    s.execute(command, &params).map(|_| ()).map_err(|e| format!("{command}: {e}"))
+}
+
+/// Rectangle in the sketch of a YZ revolve: sketch x is world +Y (radius), sketch y is world +Z.
+fn annulus_profile(ri: f64, ro: f64, z0: f64, z1: f64) -> Value {
+    json!([[ri, z0], [ro, z0], [ro, z1], [ri, z1]])
+}
+
+/// Corners of one diagonal rib, rotated `angle_deg` from +X. Local x runs along the diagonal
+/// from `r0` to `r1`; local y is across the thickness.
+fn rib_points(angle_deg: f64, r0: f64, r1: f64, thickness: f64) -> Vec<[f64; 2]> {
+    let half = thickness / 2.0;
+    let t = angle_deg.to_radians();
+    let (c, s) = (t.cos(), t.sin());
+    // Six decimals, as the construction that refuses does. Fuller precision builds.
+    let at = |x: f64, y: f64| [((x * c - y * s) * 1.0e6).round() / 1.0e6, ((x * s + y * c) * 1.0e6).round() / 1.0e6];
+    vec![at(r0, -half), at(r1, -half), at(r1, half), at(r0, half)]
+}
+
+fn revolve_annulus(s: &mut Session, name: &str, ri: f64, ro: f64, z0: f64, z1: f64) -> Result<(), String> {
+    let sketch = format!("{name}Profile");
+    step(s, "sketch.create", json!({"plane": "YZ", "name": sketch}))?;
+    step(s, "sketch.line", json!({"points": annulus_profile(ri, ro, z0, z1), "closed": true, "infer": false}))?;
+    step(s, "sketch.finish", json!({}))?;
+    step(s, "solid.revolve", json!({"sketch": sketch, "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": name}))
+}
+
+fn join_diagonal_ribs(s: &mut Session, target: &str, tag: &str, z_plane: f64, depth: f64, r0: f64, r1: f64, thickness: f64) -> Result<(), String> {
+    for k in 0..4 {
+        let sketch = format!("{tag}{k}");
+        let body = format!("{tag}Body{k}");
+        let angle = 45.0 + 90.0 * (k as f64);
+        step(s, "sketch.create", json!({"plane": {"origin": [0, 0, z_plane], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": sketch}))?;
+        step(s, "sketch.line", json!({"points": rib_points(angle, r0, r1, thickness), "closed": true, "infer": false}))?;
+        step(s, "sketch.finish", json!({}))?;
+        step(s, "solid.extrude", json!({"sketch": sketch, "distance": depth, "direction": "negative", "operation": "new", "body_name": body}))?;
+        step(s, "solid.combine", json!({"target": target, "tools": [body], "operation": "join"}))?;
+    }
+    Ok(())
+}
+
+/// Point on the 45° tube rib's positive-thickness side where that side meets the bore, at z = -40.
+/// `w` is the local radial coordinate of the bore on that side; `h` is cos 45° = sin 45°.
+fn bore_root_point() -> [f64; 3] {
+    let w = (22.0_f64 * 22.0 - 1.5 * 1.5).sqrt();
+    let h = 0.5_f64.sqrt();
+    let round4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    [round4(h * (w - 1.5)), round4(h * (w + 1.5)), -40.0]
+}
+
+fn ribbed_ring_join(z: f64, tr: f64, fillet: bool) -> Result<(), String> {
+    let mut s = Session::default();
+    tube_with_diagonal_ribs(&mut s, fillet.then_some("0.5 mm"))?;
+    ring_with_diagonal_ribs(&mut s, z, tr)?;
+    s.execute("solid.combine", &json!({"target": "Tube", "tools": ["Ring"], "operation": "join"}))
+        .map_err(|e| format!("join Ring into Tube: {e}"))?;
+    check_joined_tube(&s, z, tr, fillet);
+    Ok(())
+}
+
+/// Tube (annulus 22..25, from z = 0 to -300) and four 3 mm diagonal ribs. `bore_root_radius`
+/// rounds the bore-root edge; `None` leaves it sharp.
+fn tube_with_diagonal_ribs(s: &mut Session, bore_root_radius: Option<&str>) -> Result<(), String> {
+    revolve_annulus(s, "Tube", 22.0, 25.0, 0.0, -300.0)?;
+    join_diagonal_ribs(s, "Tube", "TubeRib", 0.0, 80.0, 19.5, 22.5, 3.0)?;
+    if let Some(radius) = bore_root_radius {
+        step(s, "solid.fillet", json!({"body": "Tube", "radius": radius, "edges": [bore_root_point()]}))?;
+    }
+    Ok(())
+}
+
+fn ring_with_diagonal_ribs(s: &mut Session, z: f64, tr: f64) -> Result<(), String> {
+    revolve_annulus(s, "Ring", 5.0, 19.5, z, z - 20.0)?;
+    join_diagonal_ribs(s, "Ring", "RingRib", z - 14.0, 6.0, 16.5, 23.5, tr)
+}
+
+fn check_joined_tube(s: &Session, z: f64, tr: f64, fillet: bool) {
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Tube"], "Z={z} TR={tr} fillet={fillet}: bodies {names:?}");
+    let body = &state.body("Tube").unwrap().body;
+    assert!(body.validity().is_empty(), "Z={z} TR={tr} fillet={fillet}: {:?}", body.validity());
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert_eq!(measured.measured_by, "smlib");
+    let want = ribbed_tube_and_ring_volume(z, tr);
+    let got = measured.volume;
+    if fillet {
+        // The rib side is asin(1.5/22) off radial, so the corner at the bore is near a right
+        // angle and internal: the round fills it and adds material. A round of the opposite
+        // sense would remove material. Either change sits inside a radius-0.5 canal along the
+        // 80 mm edge, volume π*(0.5)²*80 = 20π, widened by the 0.05 mm³ integration tolerance.
+        let canal = 20.0 * std::f64::consts::PI;
+        let (lo, hi) = (want - canal - 0.05, want + canal + 0.05);
+        assert!(got >= lo && got <= hi, "Z={z} TR={tr} fillet: volume {got} not in [{lo}, {hi}] (closed form {want})");
+    } else {
+        assert!((got - want).abs() < 0.05, "Z={z} TR={tr}: volume {got}, closed form {want}");
+    }
+}
+
+/// Closed form with no fillet, in mm³. A rib's local x runs along the diagonal and local y
+/// across its thickness. When a cylinder of radius `r` cuts both long sides of the rectangle
+/// `|y| <= half`, `x >= xin` (the inner edge is inside the circle and the outer edge is outside),
+/// the rectangle's area inside the cylinder is
+/// `∫_{-half}^{half} (sqrt(r²-y²) - xin) dy = half*sqrt(r²-half²) + r²*asin(half/r) - xin*(2*half)`.
+///
+/// Tube wall: annulus 22..25, height 300. `V_ann = π*(25²-22²)*300`.
+/// Tube ribs (x from 19.5 to 22.5, half-thickness 1.5, height 80) add only the bore; the rest
+/// is already in the wall, and the outer corner `sqrt(22.5²+1.5²)` is inside r = 25.
+/// `V_tube_ribs = 4*80*area(22, 19.5, 1.5)`.
+/// Ring: annulus 5..19.5, height 20. `V_ring = π*(19.5²-5²)*20`.
+/// Ring ribs: x from 16.5 to 23.5, half-thickness `a = TR/2` (1.5 or 1.75), height 6.
+/// Full prisms `V_rr = 4*6*7*TR`. Both thicknesses still meet the cutting condition
+/// (`sqrt(19.5²-a²) > 16.5`, `sqrt(22²-a²) > 16.5`) and stay inside the tube
+/// (`sqrt(23.5²+a²) < 25`), and the inner edge is outside the ring's bore (`r > 5`).
+/// Subtract the prism parts already counted:
+/// inside the ring, `4*6*area(19.5, 16.5, a)`;
+/// inside the tube wall, the rectangle outside r = 22, written as the strip `|y|<=a` from
+/// x = 0 to x = 23.5 minus the part of that strip inside the circle. x in [0, 16.5] is inside
+/// the circle, so it cancels: `4*6*(23.5*(2a) - (a*sqrt(22²-a²) + 22²*asin(a/22)))`;
+/// overlapping a tube rib in the bore. The ring rib contains the tube rib's rectangle
+/// (`TR >= 3`), so the shared section is `area(22, 19.5, 1.5)`. Ring ribs occupy [Z-20, Z-14]
+/// and tube ribs [-80, 0]; that overlap has length Lz (6 at Z = -60 and Z = -40, 0 at Z = -120).
+/// `V = V_ann + V_tube_ribs + V_ring + V_rr - ring_in_ring - ring_in_wall - 4*Lz*area(22, 19.5, 1.5)`.
+/// Integration tolerance is 0.05 mm³; one missing rib is hundreds of mm³.
+fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
+    let area = |r: f64, xin: f64, half: f64| half * (r * r - half * half).sqrt() + r * r * (half / r).asin() - xin * (2.0 * half);
+    let pi = std::f64::consts::PI;
+    let a = tr / 2.0;
+    let v_ann = pi * (25.0 * 25.0 - 22.0 * 22.0) * 300.0;
+    let v_tube_ribs = 4.0 * 80.0 * area(22.0, 19.5, 1.5);
+    let v_ring = pi * (19.5 * 19.5 - 5.0 * 5.0) * 20.0;
+    let v_rr = 4.0 * 6.0 * (23.5 - 16.5) * tr;
+    let ring_in_ring = 4.0 * 6.0 * area(19.5, 16.5, a);
+    let to_circle = a * (22.0 * 22.0 - a * a).sqrt() + 22.0 * 22.0 * (a / 22.0).asin();
+    let ring_in_wall = 4.0 * 6.0 * (23.5 * (2.0 * a) - to_circle);
+    let lz = ((z - 14.0).min(0.0) - (z - 20.0).max(-80.0)).max(0.0);
+    let bore_overlap = 4.0 * lz * area(22.0, 19.5, 1.5);
+    v_ann + v_tube_ribs + v_ring + v_rr - ring_in_ring - ring_in_wall - bore_overlap
+}
