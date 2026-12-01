@@ -89,7 +89,14 @@ fn plane_of(b: &Brep, f: FaceId) -> Result<Option<Halfspace>> {
     {
         return Ok(None);
     }
-    if !cell::normal_defines_plane(normal, plane.position().x_axis(), plane.position().y_axis()) {
+    // Not upstream (#25011): the stored normal is the plane's own where it lies along the
+    // axes' normal within the angular tolerance and on the same side. A face turned by a
+    // rotation whose cosines round has a normal that is no longer exactly square to its axes;
+    // its plane is still decided as it is unturned, as the crossing is (within the tolerance
+    // of `cell::Cell::separates`), where an exact test left it out of the certificate at some
+    // places and not at others.
+    let axes = plane.position().x_axis().cross(plane.position().y_axis());
+    if !(normal.is_parallel_to(axes, EFF_ZERO_DEG) && normal.dot(axes) > 0.0) {
         return Ok(None);
     }
     let sign = match eu::faceuse_orientation(b, fu)? {
@@ -303,7 +310,7 @@ impl OffsetExecutive {
                 let (Some(sa), Some(sb)) = (sheet(a, pa.outward)?, sheet(b, pb.outward)?) else {
                     continue;
                 };
-                if cell.separates(&sa, &sb) {
+                if cell.separates(&sa, &sb, original.tolerance()) {
                     return Ok(true);
                 }
             }
@@ -399,7 +406,7 @@ impl OffsetExecutive {
                         separated = false;
                         break 'pairs;
                     };
-                    if !hull.separates(&sa, &sb) {
+                    if !hull.separates(&sa, &sb, original.tolerance()) {
                         separated = false;
                         break 'pairs;
                     }

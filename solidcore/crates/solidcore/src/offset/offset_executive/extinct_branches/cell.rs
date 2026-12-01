@@ -98,17 +98,6 @@ fn same(a: &Halfspace, b: &Halfspace) -> bool {
     a.outward == b.outward && a.origin == b.origin
 }
 
-pub(super) fn normal_defines_plane(normal: Vec3, x: Vec3, y: Vec3) -> bool {
-    let proof = || {
-        Some(
-            ex::is_zero(&checked(ex::dot(normal, x)?)?)
-                && ex::is_zero(&checked(ex::dot(normal, y)?)?)
-                && ex::sign(&checked(ex::det3(x, y, normal)?)?) > 0,
-        )
-    };
-    proof() == Some(true)
-}
-
 /// Certify a closed convex polyhedron from a simple source incidence complex.
 /// All analytic vertices are intersections of exactly three incident planes.
 /// Each facet's edges must strictly support all its other vertices; this also
@@ -303,16 +292,35 @@ impl Cell {
     /// constant crossing of the two planes; for normals opposite only up to rounding (a
     /// turned branch) the plane's own tilt is decided exactly instead of being compared
     /// bit for bit.
-    pub(super) fn separates(&self, a: &Sheet, b: &Sheet) -> bool {
+    ///
+    /// Not upstream (#25011): a sum below zero by no more than `tolerance`, in length (each
+    /// excess over its normal's length and the point's denominator), still separates. The
+    /// two faces were found meeting by that same tolerance (`|gap - 2 wall| <= tolerance`,
+    /// the walls-meet check in `p2.rs`), and between sheets that far apart lies a cavity no
+    /// thicker than the body's tolerance, which builds no solid. A turned pad's sheets,
+    /// rounded from the turn, miss each other by a rounding step one way or the other
+    /// according to where the pad stands; an exact zero would release the pad at some places
+    /// and refuse it at others. The sign stays exact wherever it is not negative.
+    pub(super) fn separates(&self, a: &Sheet, b: &Sheet, tolerance: f64) -> bool {
+        let length = |(n, _): &(V, f64)| {
+            let [x, y, z] = [ex::to_f64(&n[0]), ex::to_f64(&n[1]), ex::to_f64(&n[2])];
+            (x * x + y * y + z * z).sqrt()
+        };
         let proof = || {
             let na = a.normal()?;
             let nb = b.normal()?;
-            if self.points.is_empty() {
+            let (la, lb) = (length(&na), length(&nb));
+            if self.points.is_empty() || !(la > 0.0 && lb > 0.0 && tolerance >= 0.0) {
                 return Some(false);
             }
             for p in &self.points {
-                let sum = add(&a.excess(&na, p)?, &b.excess(&nb, p)?)?;
-                if ex::sign(&sum) < 0 {
+                let (fa, fb) = (a.excess(&na, p)?, b.excess(&nb, p)?);
+                if ex::sign(&add(&fa, &fb)?) >= 0 {
+                    continue;
+                }
+                let den = ex::to_f64(&p.denominator);
+                let short = (ex::to_f64(&fa) / la + ex::to_f64(&fb) / lb) / den;
+                if !(den > 0.0 && short >= -tolerance) {
                     return Some(false);
                 }
             }
