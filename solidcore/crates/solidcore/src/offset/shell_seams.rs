@@ -718,7 +718,7 @@ fn covered_in_pieces(
         let Some(points) = curve.piece_hull_points(&interval) else {
             return Ok(Err(Leave::LoopNotEnclosed));
         };
-        let mut angles = Vec::with_capacity(2 * points.len());
+        let mut angles = Vec::new();
         for (p, error) in points {
             let d = p - position.origin();
             let r = det::hypot(d.dot(position.x_axis()), d.dot(position.y_axis()));
