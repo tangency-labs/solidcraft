@@ -1112,7 +1112,9 @@ mod tests {
     }
 
     /// An SVG-traced sketch can have hundreds of spline-bounded holes. The total curve
-    /// budget still bounds the validator, and drawing fills keep their separate limit.
+    /// budget still bounds the validator, and drawing fills keep their separate limit. #18759: an
+    /// extrude of a disc with 129 holes drawn as splines was refused ("invalid whole-source profile
+    /// holes or duplicate identity"); 129 and the report's 707 are accepted.
     #[test]
     fn whole_source_accepts_many_spline_holes_within_curve_budget() {
         let profile = |count: usize, edges: usize| WholeProfileBoundary {

@@ -1199,3 +1199,53 @@ fn paste_new_of_an_imported_assembly_copies_its_rigid_group() {
     run(&mut s, "component.unlock", json!({"component": import}));
     assert!(s.doc.rigid_group_of(copied).is_some() && s.doc.rigid_group_of(import).is_none());
 }
+
+/// #11088: Component2 inside Component1 holds a disc (a Ø20 circle on XY extruded 3 mm) and a
+/// sketch on the disc's top face with a concentric Ø6 circle cut 3 mm back through it. Paste (a
+/// second placement) worked; Paste New of Component2 failed, "copied feature failed: selected
+/// cylinder placement no longer exists". Pasted as a new component, from the second placement
+/// and from the first, the copy builds with no failing feature, its sketch still attached to
+/// its own disc's top, and holds the same holed disc: π (10² - 3²) 3 = 273π mm³.
+#[test]
+fn paste_new_copies_a_component_whose_sketch_sits_on_its_own_extruded_face() {
+    let mut s = Session::default();
+    let outer = component(&mut s, "Component1");
+    let part = component(&mut s, "Component2");
+    let base = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Sketch1"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":base,"distance":3,"body_name":"Body1"}));
+    let top = run(&mut s, "sketch.create", json!({"plane":{"face":[5,0,3]},"name":"Sketch2"}));
+    assert_eq!(top["attachment"], json!("exact_face"), "{top}");
+    let hole = top["sketch"].as_u64().unwrap();
+    let plane = s.model.state().sketch(hole).unwrap().plane;
+    let centre = solidcore_record::Vec3::new(0.0, 0.0, 3.0) - plane.origin;
+    run(&mut s, "sketch.circle.center", json!({"center":[centre.dot(plane.x),centre.dot(plane.y)],"radius":3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":hole,"distance":-3,"operation":"cut"}));
+    let disc = 273.0 * std::f64::consts::PI;
+    near(volume(&mut s, part), disc);
+    let first = s.doc.occurrence_of(part).unwrap().id;
+    let parent = s.doc.occurrence_of(outer).unwrap().id;
+    let second = run(&mut s, "occurrence.copy", json!({"component":part,"translate":[40,0,0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component":outer,"occurrence":parent,"path":[parent]}));
+    for (occurrence, path) in [(second, vec![parent, second]), (first, vec![parent, first])] {
+        let copied = run(&mut s, "component.paste_new", json!({"component":part,"occurrence":occurrence,"path":path,"translate":[0,40,0]}));
+        let new = copied["component"].as_u64().unwrap();
+        assert_ne!(new, part);
+        let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(failing.is_empty(), "{failing:?}");
+        // The copy's second sketch, the one on its disc's top.
+        let sketches: Vec<u64> = s
+            .doc
+            .features
+            .iter()
+            .filter(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. }))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(sketches.len(), 2, "{sketches:?}");
+        let sketch = sketches[1];
+        assert!(matches!(s.placed_document().sketch_face_attachment(sketch, &s.model), solidcraft_doc::FaceAttachmentStatus::Healthy { .. }));
+        near(volume(&mut s, new), disc);
+    }
+}

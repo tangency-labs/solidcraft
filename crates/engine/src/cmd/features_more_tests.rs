@@ -4275,7 +4275,8 @@ fn coil_profile_plane_parallel_to_the_axis_off_it_builds() {
     let vol = volume(&mut s);
     assert!(rel(vol, 2.0 * PI * 3.0 * (PI * 4.0) * 20.0) < 1e-3, "{vol}");
     // A 1 mm radius circle 10 mm along XZ offset 3, 5 turns at pitch 4: 2π·5·π·10 = 100π²
-    // (986.96 mm³), as 0.50 built it and as the same circle on XZ itself builds.
+    // (986.96 mm³), as 0.50 built it and as the same circle on XZ itself builds. This is #23300's
+    // replay, refused by 0.51.1 ("the coil's profile must be on a plane through its axis").
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 3, "name": "Section"}));
     run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 1}));

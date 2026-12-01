@@ -3883,6 +3883,27 @@ fn offset_instances_into_a_circle_run_out_at_the_centre() {
     assert!(got.iter().zip([13.0, 16.0, 19.0]).all(|(a, b)| close(*a, b)), "{got:?}");
 }
 
+/// #10093: a Ø4 mm circle offset 4 mm inward made nothing visible and said nothing. Inward by d
+/// the copy's radius is 2 - d, so at d = 4 (and already at d = 2, the radius itself) there is
+/// no circle to draw: the offset is refused with a message that says so, and the sketch keeps
+/// only the source. Just under the radius still makes a copy, of radius 2 - 1.9 = 0.1.
+#[test]
+fn offset_of_a_circle_inward_by_its_radius_or_more_is_refused_not_silent() {
+    let mut s = new_sketch();
+    let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 4}))["curves"])[0].clone();
+    let before = s.doc.to_json();
+    for distance in [4.0, 2.0] {
+        let error = s.execute("sketch.offset", &json!({"curves": [c.clone()], "distance": distance, "side": [0, 0]})).unwrap_err().to_string();
+        assert!(error.contains("the offset circle would have no size"), "{distance}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{distance}: a refused offset adds nothing");
+    }
+    assert_eq!(sketch(&s).curves.len(), 1);
+    let o = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 1.9, "side": [0, 0]}));
+    let sk = sketch(&s);
+    let copy = sk.curve_index(&ids(&o["curves"])[0]).unwrap();
+    assert!(matches!(sk.curves[copy].kind, CurveKind::Circle { r, .. } if close(r, 0.1)), "{o}");
+}
+
 #[test]
 fn offset_instances_follow_each_side_of_a_symmetric_offset() {
     let mut s = new_sketch();
@@ -6362,7 +6383,9 @@ fn trim_cuts_a_circle_or_arc_with_an_offset_and_keeps_the_gap_driving() {
 /// case: Offset takes the connected outline. The trim now releases the whole copy first, as a
 /// fillet at its corner does: each piece keeps following its source at the offset's distance,
 /// still driven by the offset's parameter, and one undo puts the association back. Trim Along
-/// Path does the same. A copy mixing lines with an arc is released too.
+/// Path does the same. A copy mixing lines with an arc is released too. #8921 asked for exactly
+/// this (Trim on a line of an offset outline breaks the association instead of refusing); the
+/// rounded rectangle at the end is that case.
 #[test]
 fn trim_cuts_a_piece_of_an_offset_copy_made_from_several_curves() {
     let line = |s: &Session, id: &str| {

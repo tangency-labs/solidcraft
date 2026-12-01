@@ -4066,3 +4066,101 @@ fn own_process_second_neighbour_does_not_grow() {
     let hwm = vm_kib_bytes(&status, "VmHWM:");
     assert!(hwm < 1800 << 20, "the second neighbour raised this process's peak to {} MB", hwm >> 20);
 }
+
+/// Runs a command, panicking with its error.
+fn exec(s: &mut Session, command: &str, params: Value) -> Value {
+    s.execute(command, &params).unwrap_or_else(|error| panic!("{command} {params}: {error}"))
+}
+
+/// #11393: two prisms standing on the plane z = 10, one on each side, whose spline edges there
+/// are almost the same curve (the upper profile's middle control point 1e-4 mm higher, so the
+/// edges are at most 5e-5 mm apart). Their join failed (status 1001). It joins into one closed
+/// body, and as the prisms only touch along that plane, the join's volume is the sum of the two.
+#[test]
+fn two_prisms_touching_along_near_coincident_spline_edges_join() {
+    let mut s = Session::default();
+    for (offset, middle, name) in [(0.0, 9.0, "A"), (10.0, 9.0001, "B")] {
+        exec(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset}));
+        exec(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [2, 6], [8, middle], [14, 6], [16, 0]]}));
+        exec(&mut s, "sketch.line", json!({"points": [[16, 0], [0, 0]]}));
+        exec(&mut s, "sketch.finish", json!({}));
+        exec(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new", "body_name": name}));
+    }
+    let (a, b) = (volume(&s, "A"), volume(&s, "B"));
+    exec(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert!(st.body("A").unwrap().body.validity().is_empty(), "{:?}", st.body("A").unwrap().body.validity());
+    let joined = volume(&s, "A");
+    assert!((joined - (a + b)).abs() < 1e-6 * (a + b), "{joined} vs {a} + {b}");
+}
+
+/// The outline of #19258 and #19260 (a stress-corpus part): eight cubic control-point splines
+/// closed round the origin, through (1200, 0), (909, 606), (0, 720), (-909, 606), (-1200, 0),
+/// (-789, -526), (0, -880) and (789, -526), padded 1000 mm.
+fn spline_pad(s: &mut Session) {
+    let spans: [[[f64; 2]; 4]; 8] = [
+        [[1200.0, 0.0], [1189.6918583665367, 309.4500397569905], [1079.083192535555, 504.4243896495235], [909.0, 606.0]],
+        [[909.0, 606.0], [677.2153236904834, 744.4244358013509], [334.97761651681634, 709.3935381528902], [0.0, 720.0]],
+        [[0.0, 720.0], [-334.9776165168165, 730.6064618471098], [-662.6951423767825, 786.8502831897902], [-909.0, 606.0]],
+        [[-909.0, 606.0], [-1089.738076341297, 473.29237659005753], [-1226.638696405886, 212.91908804452765], [-1200.0, 0.0]],
+        [[-1200.0, 0.0], [-1173.54822876461, -211.4250233114752], [-985.8442169600575, -376.0594868948474], [-789.0, -526.0]],
+        [[-789.0, -526.0], [-533.9912952363893, -720.2456660857597], [-263.64275738845066, -889.8307535684761], [0.0, -880.0]],
+        [[0.0, -880.0], [263.64275738845066, -870.1692464315238], [520.5797343174133, -680.9226518118551], [789.0, -526.0]],
+        [[789.0, -526.0], [996.1967584929247, -406.4133838742908], [1210.2358088472424, -307.2786121255424], [1200.0, 0.0]],
+    ];
+    exec(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    for points in spans {
+        exec(s, "sketch.spline.control_point", json!({"points": points}));
+    }
+    exec(s, "sketch.finish", json!({}));
+    exec(s, "solid.extrude", json!({"sketch": "Outline", "distance": "1000 mm", "operation": "new", "body_name": "Body1"}));
+}
+
+/// A circle of radius `r` about (x, y) on the level z, cut `depth` mm down into the body.
+fn blind_cut(s: &mut Session, name: &str, (x, y, z): (f64, f64, f64), r: f64, depth: f64) {
+    exec(s, "sketch.create", json!({"plane": {"origin": [x, y, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    exec(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    exec(s, "sketch.finish", json!({}));
+    exec(s, "solid.extrude", json!({"distance": depth, "direction": "negative", "operation": "cut", "name": name}));
+}
+
+/// The Pocket of #19258 and #19260: a 75 mm radius circle about (1124.99998, 0) cut 500 mm down
+/// from z = 500, its rim passing the outline's vertex at (1200, 0) 2e-5 mm inside it. The tool
+/// is the outline's material but for a sliver beside that vertex, so the cut takes the tool's
+/// cylinder, π 75² 500 mm³, less that sliver: under 0.1 % of it. The body stays one closed body.
+fn assert_pocket_takes_its_cylinder(s: &Session, before: f64, what: &str) {
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "{what}: one body, not pieces of the tool");
+    let body = &st.body("Body1").unwrap().body;
+    assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+    let removed = before - volume(s, "Body1");
+    let cylinder = std::f64::consts::PI * 75.0 * 75.0 * 500.0;
+    assert!(removed <= cylinder * (1.0 + 1e-9) && removed > cylinder * 0.999, "{what}: removed {removed} of {cylinder}");
+}
+
+/// #19258: the blind Pocket into the spline pad was refused, "it would remove all of `Body1`,
+/// which the tools do not cover".
+#[test]
+fn a_blind_cut_whose_rim_grazes_a_spline_outlines_vertex_takes_only_its_cylinder() {
+    let mut s = Session::default();
+    spline_pad(&mut s);
+    let before = volume(&s, "Body1");
+    blind_cut(&mut s, "Pocket", (1124.99998, 0.0, 500.0), 75.0, 500.0);
+    assert_pocket_takes_its_cylinder(&s, before, "#19258");
+}
+
+/// #19260: the same Pocket after a 65 mm radius hole about (-1072, -190) cut 400 mm down from
+/// z = 600 and patterned three times 190 mm along X left two small cylinders in place of the
+/// body, with no error. One body stays, less the Pocket's cylinder.
+#[test]
+fn a_blind_cut_after_a_hole_pattern_keeps_the_spline_body() {
+    let mut s = Session::default();
+    spline_pad(&mut s);
+    blind_cut(&mut s, "Hole1", (-1072.0, -190.0, 600.0), 65.0, 400.0);
+    exec(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 190}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let before = volume(&s, "Body1");
+    blind_cut(&mut s, "Pocket", (1124.99998, 0.0, 500.0), 75.0, 500.0);
+    assert_pocket_takes_its_cylinder(&s, before, "#19260");
+}

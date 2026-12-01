@@ -3721,3 +3721,62 @@ fn editing_a_hole_thread_class_to_a_non_text_value_is_refused() {
         assert_eq!(s.doc.to_json(), before);
     }
 }
+
+/// A sketch on the tube's end at height `z` (pick by point), a circle of radius 2 about the world
+/// point (`x`, `y`, `z`) on it, extruded `distance` along the sketch's normal as `operation`.
+fn circle_on_end(s: &mut Session, x: f64, y: f64, z: f64, distance: f64, operation: &str) {
+    let id = run(s, "sketch.create", json!({"plane": {"face": [x, y, z]}, "project_edges": false}))["sketch"].as_u64().unwrap();
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    let at = Vec3::new(x, y, z) - plane.origin;
+    run(s, "sketch.circle.center", json!({"center": [at.dot(plane.x), at.dot(plane.y)], "radius": 2}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": id, "distance": distance, "operation": operation}));
+}
+
+/// #8219: in a tube with a modeled internal thread, a sketch on the tube's end face could not be
+/// extruded either way ("boolean operation error"; the triage's rebuild had the cut into the end
+/// face of the fully threaded tube running for minutes). A Ø40 tube with a Ø28 bore, 20 mm long,
+/// threaded M30x2 its whole length: a Ø4 circle on each end, centred at r = 17.5 in the wall
+/// (r 15.5 to 19.5, clear of the thread, whose grooves reach r = 15, half its major diameter),
+/// joined 5 mm out of the end and cut 5 mm into it. Each extrude builds and changes the body by
+/// exactly the circle's prism, π 2² 5 = 20π mm³, added or removed.
+#[test]
+fn the_end_face_of_a_tube_with_a_modeled_internal_thread_extrudes_both_ways() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 14, "height": 20, "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.thread", json!({"face": [14, 0, 10], "designation": "M30x2", "modeled": true}));
+    let mut expected = exact_volume(&s, "Tube");
+    let prism = 20.0 * PI;
+    for (x, y, z, operation) in [(17.5, 0.0, 20.0, "join"), (-17.5, 0.0, 20.0, "cut"), (0.0, 17.5, 0.0, "join"), (0.0, -17.5, 0.0, "cut")] {
+        let distance = if operation == "join" { 5.0 } else { -5.0 };
+        circle_on_end(&mut s, x, y, z, distance, operation);
+        expected += if operation == "join" { prism } else { -prism };
+        let got = exact_volume(&s, "Tube");
+        assert!((got - expected).abs() < 1e-6 * expected, "{operation} at ({x}, {y}, {z}): {got} vs {expected}");
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{operation} at ({x}, {y}, {z}): {errors:?}");
+    }
+}
+
+/// #8448: a bushing (Ø20, 15 mm long, Ø8.5 bore) with a modeled M10 internal thread, and a sketch
+/// on its end face with the face's edges projected. The thread came out as 3419 flat facets, and
+/// the end face projected as 443 short lines (an "array of points") instead of a circle. The
+/// thread is exact helical faces now: the body has tens of faces, not thousands, and the
+/// projection is the end's outer circle (radius 10) plus the few curves of the thread's mouth,
+/// not hundreds of lines (the bounds below are a tenth of what the facets gave, and more).
+#[test]
+fn the_end_of_a_bushing_with_a_modeled_internal_thread_projects_as_a_few_curves() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 15, "body_name": "Bushing"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.25, "height": 15, "operation": "cut", "targets": ["Bushing"]}));
+    run(&mut s, "solid.thread", json!({"face": [4.25, 0, 7.5], "designation": "M10", "modeled": true}));
+    let faces = s.model.state().body("Bushing").unwrap().body.face_count();
+    assert!(faces < 100, "the thread is exact faces, not facets: {faces} faces");
+    let id = run(&mut s, "sketch.create", json!({"plane": {"face": [7, 0, 15]}}))["sketch"].as_u64().unwrap();
+    let sk = s.model.state().sketch(id).unwrap().sketch.clone();
+    assert!(sk.curves.len() < 40, "{} projected curves", sk.curves.len());
+    let circle = sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { r, .. } if (r - 10.0).abs() < 1e-6));
+    assert!(circle, "the end's outer edge projects as one circle of radius 10: {:?}", sk.curves.iter().map(|c| &c.kind).collect::<Vec<_>>());
+    assert!(!sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. })), "no facet lines");
+}

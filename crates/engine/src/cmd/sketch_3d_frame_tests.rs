@@ -1251,7 +1251,9 @@ fn plane_3d_sketch() -> (Session, u64) {
 }
 
 /// A line's end on the plane leaves it: both lines through it become drawn 3D lines through the
-/// same places, joined at the moved point; one undo puts the plane lines back.
+/// same places, joined at the moved point; one undo puts the plane lines back. #7186: lines drawn
+/// with the ordinary Line tool in a 3D sketch stayed on its plane, and `sketch.move3d` of a line's
+/// end was refused ("`l1.end` is not an editable drawn 3D curve").
 #[test]
 fn a_plane_point_lifts_the_lines_through_it() {
     let (mut s, sketch) = plane_3d_sketch();
