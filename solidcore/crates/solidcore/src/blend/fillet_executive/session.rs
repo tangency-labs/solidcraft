@@ -5091,7 +5091,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         k: &mut Kernel,
         solver: FilletObject,
         only: Option<FilletObject>,
-    ) -> Result<Option<(f64, crate::blend::fillet_executive::FitKind)>> {
+    ) -> Result<Option<crate::blend::fillet_executive::p3::FaceFit<FilletObject>>> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
         };
@@ -5105,7 +5105,18 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             .get_mut(id.0 as usize)
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid("solver is not live in this session"))?;
-        fit_size::largest_size_on_its_faces(k, self.target, current, only)
+        Ok(
+            fit_size::largest_size_on_its_faces(k, self.target, current, only)?.map(|f| {
+                crate::blend::fillet_executive::p3::FaceFit {
+                    size: f.size,
+                    kind: f.kind,
+                    face: f.face.map(|face| {
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
+                    }),
+                    at: f.at,
+                }
+            }),
+        )
     }
 
     fn creation_corner_leaves_face(
