@@ -46,7 +46,30 @@ enum Msg {
     Pause(bool),
 }
 
+/// A screen's shader and the GPU it draws with. Plugin shaders are desktop only: on the web a
+/// screen never has one.
+#[cfg(not(target_arch = "wasm32"))]
+type Effect = crate::plugin_screen_shader::Effect;
+#[cfg(not(target_arch = "wasm32"))]
+type Gpu = egui_wgpu::RenderState;
+#[cfg(target_arch = "wasm32")]
+pub(crate) enum Effect {}
+#[cfg(target_arch = "wasm32")]
+type Gpu = ();
+
+/// The window's GPU, for screen shaders.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu(app: &SolveApp) -> Option<Gpu> {
+    app.plugin_shaders.render_state().cloned()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn gpu(_: &SolveApp) -> Option<Gpu> {
+    None
+}
+
 /// Versions of frames and pictures: each new one has the next.
+#[cfg(not(target_arch = "wasm32"))]
 static VERSION: AtomicU64 = AtomicU64::new(1);
 
 /// One running screen.
@@ -56,13 +79,16 @@ pub(crate) struct Run {
     aspect: f32,
     /// Its shader, which draws the picture shown from each frame (or alone), and its key
     /// (`plugin/shader`); none: the frames are shown as they are.
-    effect: Option<(String, crate::plugin_screen_shader::Effect)>,
+    effect: Option<(String, Effect)>,
     /// No frames: its shader draws it alone, and it never takes the keys.
     shader_only: bool,
     /// The size of its shader's picture and the rate it is drawn at.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     picture_size: [u32; 2],
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     rate: u32,
     /// The shader's last picture.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     picture: Option<Frame>,
     /// Seconds it has been shown and not paused (the shader's `sc.time`), and when that was last counted.
     run_time: f64,
@@ -550,7 +576,7 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
     let mut images = Vec::new();
     let mut lost = Vec::new();
     let mut failed = Vec::new();
-    let rs = app.plugin_shaders.render_state().cloned();
+    let rs = gpu(app);
     let ctx = app.plugin_screens.ctx.clone();
     let settings =
         if app.plugin_screens.runs.iter().any(|run| run.effect.is_some()) { app.preferences.shader_settings.clone() } else { Default::default() };
@@ -622,12 +648,11 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
 /// screen that has none (`failed`: plugin, message, stop).
 fn shown_frame(
     run: &mut Run,
-    rs: Option<&egui_wgpu::RenderState>,
+    rs: Option<&Gpu>,
     ctx: Option<&egui::Context>,
     settings: &std::collections::BTreeMap<String, f32>,
     failed: &mut Vec<(String, String, bool)>,
 ) -> Option<Frame> {
-    use crate::plugin_screen_shader::Effect;
     let raw = run.shared.frame.lock().ok().and_then(|f| f.clone());
     let now = ctx.map_or(0.0, |ctx| ctx.input(|i| i.time));
     if let Some(at) = run.counted_at
@@ -637,6 +662,25 @@ fn shown_frame(
         run.run_time += (now - at).clamp(0.0, 0.1);
     }
     run.counted_at = Some(now);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (rs, settings, failed);
+        if run.shader_only { None } else { raw }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    shaded(run, raw, rs, ctx, settings, failed)
+}
+
+/// [`shown_frame`] for a screen that may have a shader: it draws, and the picture is shown.
+#[cfg(not(target_arch = "wasm32"))]
+fn shaded(
+    run: &mut Run,
+    raw: Option<Frame>,
+    rs: Option<&Gpu>,
+    ctx: Option<&egui::Context>,
+    settings: &std::collections::BTreeMap<String, f32>,
+    failed: &mut Vec<(String, String, bool)>,
+) -> Option<Frame> {
     let (Some((key, effect)), Some(rs)) = (run.effect.as_mut(), rs) else {
         return if run.shader_only { None } else { raw };
     };
