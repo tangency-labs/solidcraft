@@ -1689,22 +1689,23 @@ mod tests {
         let timeout = Duration::from_secs(10);
         let mut requests = Vec::new();
         for _ in 0..2 {
+            let mut clients = Vec::with_capacity(MAX_CONNECTIONS);
             for _ in 0..MAX_CONNECTIONS {
                 let mut s = TcpStream::connect(agent_addr).unwrap();
                 send(&mut s, &json!({"id": 1, "method": "engine.batch", "token": token})).unwrap();
                 requests.push(kept.recv_timeout(timeout).unwrap());
-                drop(s);
+                clients.push(s);
             }
+            assert_eq!(hub.open.load(Ordering::Relaxed), MAX_CONNECTIONS);
+            drop(clients);
             let deadline = Instant::now() + timeout;
-            let r = loop {
-                let r = ask("test.answer");
-                if r["ok"] == true || Instant::now() > deadline {
-                    break r;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            };
-            assert_eq!(r["result"], "answered", "{r}");
+            while hub.open.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(hub.open.load(Ordering::Relaxed), 0, "the entire wave released its connection slots");
         }
+        let r = ask("test.answer");
+        assert_eq!(r["result"], "answered", "{r}");
 
         // Not cancelled: each still runs, and `control.running` lists it until it is answered.
         assert!(requests.iter().all(|req| !req.ticket.is_cancelled()));
@@ -1718,6 +1719,28 @@ mod tests {
         assert_eq!(ask("control.running")["result"]["running"], json!([]));
         agent_stop.stop();
         user_stop.stop();
+    }
+
+    #[test]
+    fn closing_the_write_side_releases_the_connection_while_a_reply_is_pending() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let stop = hub.listen_stoppable(listener, token.into(), tx, true).unwrap();
+        let timeout = Duration::from_secs(10);
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(timeout)).unwrap();
+        send(&mut client, &json!({"id": 1, "method": "ui.inspect", "token": token})).unwrap();
+
+        let request = rx.recv_timeout(timeout).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reader = BufReader::new(client);
+        assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0, "the connection closes before the app replies");
+        assert!(!request.ticket.is_cancelled());
+        request.reply.send(Value::Null).unwrap();
+        stop.stop();
     }
 
     /// #8315: a closed connection leaves the watch at once. The seat of a subscribed connection
@@ -1790,7 +1813,6 @@ mod tests {
     /// need not be repeated on that connection.
     #[test]
     fn requests_run_only_after_the_token() {
-        use std::io::Read;
         let token = "0123456789abcdef0123456789abcdef";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1813,13 +1835,13 @@ mod tests {
         let session = |lines: &[String]| {
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            for l in lines {
-                let _ = writeln!(s, "{l}");
-            }
-            let _ = s.shutdown(std::net::Shutdown::Write);
-            let mut text = String::new();
-            let _ = s.read_to_string(&mut text);
-            text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>()
+            writeln!(s, "{}", lines.join("\n")).unwrap();
+            BufReader::new(s)
+        };
+        let read_reply = |reader: &mut BufReader<TcpStream>| {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "expected a reply");
+            serde_json::from_str::<Value>(&line).unwrap()
         };
         for first in [
             json!({"id": 1, "method": "app.quit", "params": {"force": true}}).to_string(),
@@ -1828,16 +1850,17 @@ mod tests {
             json!({"id": 1, "method": "app.quit", "token": 7}).to_string(),
             "not json".to_string(),
         ] {
-            let replies = session(&[first.clone(), json!({"id": 2, "method": "app.quit", "token": token}).to_string()]);
-            assert_eq!(replies.len(), 1, "{first}: closed after refusing: {replies:?}");
-            assert!(replies[0]["error"].as_str().is_some_and(|e| e.starts_with("unauthorized")), "{first}: {replies:?}");
+            let mut reader = session(&[first.clone(), json!({"id": 2, "method": "app.quit", "token": token}).to_string()]);
+            let reply = read_reply(&mut reader);
+            assert!(reply["error"].as_str().is_some_and(|e| e.starts_with("unauthorized")), "{first}: {reply}");
+            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0, "{first}: closed after refusing");
         }
         assert!(ran.lock().unwrap().is_empty(), "nothing ran without the token");
-        let replies = session(&[
+        let mut reader = session(&[
             json!({"id": 1, "method": "ui.inspect", "token": token}).to_string(),
             json!({"id": 2, "method": "engine.commands"}).to_string(),
         ]);
-        assert_eq!(replies.len(), 2, "{replies:?}");
+        let replies = [read_reply(&mut reader), read_reply(&mut reader)];
         assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
         assert_eq!(*ran.lock().unwrap(), ["ui.inspect", "engine.commands"]);
     }

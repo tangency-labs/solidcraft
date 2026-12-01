@@ -564,12 +564,12 @@ run, so nothing is queued to apply unseen behind it. `control.pending` belongs t
 connection: a new connection has nothing pending. The bridged MCP server does this itself
 ([mcp.md](mcp.md#long-running-requests)).
 
-A client that hangs up while the app still works on its request gives its connection back at
-once, so the connections it leaves behind never fill the 16 that are served (#24359). Closing
-only the sending side counts as hanging up: keep the connection open until the reply is read.
-Hanging up does not cancel the request: it still runs and a change still applies, as after a
-timeout, and `control.running` lists it until the app answers it. Its reply is lost with the
-connection.
+When SolidCraft detects that a client has hung up, it releases the connection slot (#24359).
+Input that is still waiting to be read can delay detection. Closing only the sending side
+counts as hanging up. Keep both sides of the connection open until you read the reply.
+An ordinary request still runs after the client hangs up, and a change still applies, as after
+a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
+the connection.
 
 `control.pending` answers only for its own connection, but both it and `control.running` add a
 `background` list while the app runs work no connection owns that holds others out: a plugin package
