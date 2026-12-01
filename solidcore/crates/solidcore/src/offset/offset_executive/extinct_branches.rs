@@ -312,7 +312,8 @@ impl OffsetExecutive {
     }
 
     /// Not upstream (#25010): the empty-cell event for a branch that is not convex but is
-    /// made of columns along one direction `n`: every face of the branch, and the support,
+    /// made of columns along one direction `n`, standing on its support (a protrusion, not a
+    /// recess): every face of the branch, and the support,
     /// either faces along `±n` or runs along `n` (its normal square to `n`), within the
     /// angular tolerance. A stepped pad (two pads side by side, one taller) is one: its
     /// tops and step run along its sides' normal. The line along `n` through any point of
@@ -365,6 +366,14 @@ impl OffsetExecutive {
             .into_iter()
             .map(|v| crate::topology::vertex::point(original, v))
             .collect::<Result<Vec<_>>>()?;
+        // a protrusion: the branch stands on the support's outward side (every vertex on or
+        // above its plane within the body's tolerance). A recess cut into the support bounds
+        // void, not material, and its columns are the cavity's own.
+        let tolerance = original.tolerance();
+        let above = |p: &Point3| (*p - base.origin).dot(base.outward) >= -tolerance;
+        if !points.iter().all(above) {
+            return Ok(false);
+        }
         let Some(hull) = cell::Cell::hull_of(&points) else {
             return Ok(false);
         };
