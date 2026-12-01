@@ -218,6 +218,19 @@ Topology and shape optimization splits cleanly along the line this RFC draws.
 
 This follows the rule for every kind: the layer holds what is wanted and where. Making new shape is the job of a feature the person chooses to keep.
 
+### 4.10 One mechanism with welds: records beside the timeline
+
+The weld work (#24180, design discussion on #15130) already follows this pattern, and we want one mechanism, not two. Welds aren't timeline features. They sit beside the timeline in a Welds folder, like joints. Each weld is one saved record (type, sizes, process, symbol, picks as named faces and edges, offsets in each part's own frame). No geometry is saved, and no part is changed. After the last feature, each weld is rebuilt from its record on the final model, with a status. Only an explicit "Convert welds to bodies" is a timeline feature.
+
+Manufacturing intent adopts the same model:
+
+- **Records, rebuilt at the end of the timeline.** An intent item is a record keyed by persistent names, rebuilt after the last feature. A pick made at a rollback point still applies at the end of the timeline.
+- **One status vocabulary for every kind.** **OK**; **Lost** (a named pick no longer resolves; shown with its reason, re-pick to fix); and **No longer fits**, which carries the size that does fit (for example a bridge whose layer no longer fits a hole, or an insert bore that would thin a wall below the profile's minimum). This replaces the separate "detached" and "refused" wording.
+- **Beside the timeline in the Browser**, in a Manufacturing intent folder next to Joints and Welds.
+- **An explicit path into geometry.** "Convert to bodies" for an intent kind (as for welds) is a timeline feature added on purpose. Nothing else turns intent into model geometry.
+
+The difference between the two is when they apply. A weld belongs to the design and is always built. An intent item applies under the active setup's process. We propose that the shared layer is the generalized mechanism: records, end-of-timeline rebuild, status, Browser folder and convert-to-bodies. Welds become a kind on it that applies in every setup, unless a setup turns it off (a print setup that merges the parts, for example). Whether the layer should take over the weld code's record and rebuild, or the weld code should become the layer's first always-on kind, depends on that code. We've asked on #15130.
+
 ## 5. File format
 
 The design gains an optional **intent layer**, an optional list of `setups` with an `active_setup`, and optional per-process settings. A design with none of them saves exactly as it does today, and an existing design loads with no setups and no items. Each intent item is:
