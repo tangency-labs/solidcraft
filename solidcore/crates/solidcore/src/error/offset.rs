@@ -602,7 +602,10 @@ pub enum OffsetFailure {
     /// right body cuts `side` back to a new boundary (a notch passed by a drafted side), a
     /// change of topology the local operation does not make (solidcraft#18252). Proved for a
     /// cone or cylinder beside a cone or cylinder, their axes parallel up to rounding, by their
-    /// sections square to the axes ([`crate::offset::offset_executive::reach::local_extension_reach`]).
+    /// sections square to the axes, and for a plane beside a cone or cylinder at a corner of
+    /// three faces whose two planes' line misses the quadric, by the plane's function over the
+    /// quadric's points near the vertex
+    /// ([`crate::offset::offset_executive::reach::local_extension_reach`]).
     /// Refused before anything changes.
     SideMissesFace {
         /// The moved face, of the operation's input.

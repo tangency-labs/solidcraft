@@ -441,6 +441,20 @@ crosses the meeting inside the other wall, the cut in that wall runs to a vertex
 joint and on from it. Walls tangent to each other through the vertex (a cylinder touching a block's side along a
 line) keep the one vertex: their offsets meet in one point.
 
+**A wall the moved face passes** (solidcraft#18252). A notch through a side's rim, the side
+drafted: leaning in, the drafted side passes inside the notch's wall near the top (a cone or
+cylinder inside its 8.8 from the axis there), leaning out it passes outside it; the vertex where
+the side, the top and the wall met has no image, and the right body drops the notch's edges on the
+top and cuts the wall back to a curve that closes where the wall touches the drafted side (or
+deletes it, or closes it inside the top). That is a change of topology at a vertex that vanishes,
+not a crossing of the moved face's loops, so `cut_passing_walls` does not reach it, and the local
+operation refuses it before anything changes, naming the moved face and the wall
+(`OffsetFailure::SideMissesFace`): from the edge where two parallel cones or cylinders are proved
+apart near its end (`quadric::apart_near`), and from the corner where the line of a moved plane
+and a kept plane misses a kept cone or cylinder that crossed the old plane there, the moved plane
+proved apart from it near the vertex (`quadric::plane_apart_near`, `reach.rs`
+`corner_passes_wall`). Building these bodies is open.
+
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's
 domain; for a full cylinder given to a round that point is across the axis, where the normal
