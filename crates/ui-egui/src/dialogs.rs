@@ -783,6 +783,8 @@ pub struct Dialog {
     reset_scroll: bool,
     /// Transient display preference; never part of a command or a saved feature.
     pub preview_enabled: bool,
+    /// Which Mate workspace group is open for an Assembly dialog.
+    pub(crate) mate_group: Option<crate::dialogs_assembly::MateGroup>,
     /// Preserve Apply intent across asynchronous evaluation; never a command parameter.
     repeat_after_apply: bool,
     /// Parameters the dialog doesn't show but the command needs (kept when editing).
@@ -1139,6 +1141,8 @@ impl Dialog {
     pub(crate) fn new(kind: Kind, inputs: Vec<SelInput>) -> Dialog {
         let chain_applied = matches!(kind, Kind::Fillet { chain: true, .. });
         let preview_enabled = !matches!(kind, Kind::OffsetFaces { .. });
+        let mate_group = matches!(&kind, Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(_)))
+            .then_some(crate::dialogs_assembly::MateGroup::Standard);
         Dialog {
             kind,
             inputs,
@@ -1158,6 +1162,7 @@ impl Dialog {
             collapsed: false,
             reset_scroll: true,
             preview_enabled,
+            mate_group,
             repeat_after_apply: false,
             extra: serde_json::Map::new(),
             refused: None,
@@ -5755,6 +5760,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
             let body = |ui: &mut egui::Ui| {
+                crate::dialogs_assembly::mate_workspace(app, ui, &mut d);
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
                 crate::hole_presets::rows(ui, &mut d, &mut app.preferences.hole_presets, &app.session.doc, reset_scroll);
