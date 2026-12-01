@@ -5,7 +5,6 @@
 
 use std::f64::consts::TAU;
 
-use crate::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::IDENTITY;
 use solidcraft_doc::joints::{JointOrigin, Snap};

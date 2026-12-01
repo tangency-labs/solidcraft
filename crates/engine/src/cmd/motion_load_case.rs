@@ -21,7 +21,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::Vec3;
 use serde_json::Value;
 use solidcraft_doc::joints::{self, JointKind, JointOrigin, Snap};
 use solidcraft_doc::{Document, Mat, ModelState, apply_point, mat_inverse, mat_mul};
