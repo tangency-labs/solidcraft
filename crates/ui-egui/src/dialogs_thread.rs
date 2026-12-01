@@ -436,7 +436,7 @@ pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) 
             // A custom thread is made from its rows, which start at the size chosen before.
             let mut rows = CustomRows::for_face(thread(&evaluated_designation(doc, &opts.thread)).map(|t| t.major_diameter));
             opts.thread = rows.compose(doc).unwrap_or_default();
-            opts.custom_rows = Some(rows);
+            opts.custom_rows = Some(Box::new(rows));
         } else if let Some(first) = sizes(series, true).first() {
             opts.thread.clone_from(first);
         }
@@ -783,8 +783,8 @@ pub struct Options {
     pub chamfer_depth: String,
     pub steep_flank: SteepFlank,
     /// The Custom series' rows, which make a custom thread's designation ([`CustomRows`]); none
-    /// for another series.
-    pub custom: Option<CustomRows>,
+    /// for another series. Boxed as the Hole dialog's are, so that one `custom_rows` edits both.
+    pub custom: Option<Box<CustomRows>>,
 }
 
 impl Default for Options {
@@ -826,7 +826,7 @@ impl Options {
     /// Whether the thread's teeth have a steep flank: a buttress series' (its catalogue entry's
     /// profile), or a custom thread's of a buttress profile.
     fn buttress(&self) -> bool {
-        is_buttress(self.series) || (threads::is_custom(self.series) && self.custom.as_ref().is_some_and(CustomRows::buttress))
+        is_buttress(self.series) || (threads::is_custom(self.series) && self.custom.as_deref().is_some_and(CustomRows::buttress))
     }
 
     /// Why the Custom series' rows make no designation, a row being no length or angle: OK is
@@ -1267,12 +1267,12 @@ fn custom_rows(
     doc: &Document,
     designation: &mut String,
     suggested: &mut Option<String>,
-    rows: &mut Option<CustomRows>,
+    rows: &mut Option<Box<CustomRows>>,
     face: Option<f64>,
 ) -> bool {
     if rows.as_ref().is_none_or(|r| r.source != *designation) {
         if let Some(read) = CustomRows::of(designation) {
-            *rows = Some(read);
+            *rows = Some(Box::new(read));
         } else if rows.is_none() {
             let mut fresh = CustomRows::for_face(face);
             if designation.trim().is_empty() {
@@ -1286,7 +1286,7 @@ fn custom_rows(
                 fresh.source.clone_from(designation);
                 fresh.refusal = threads::read_thread(designation).err();
             }
-            *rows = Some(fresh);
+            *rows = Some(Box::new(fresh));
         }
     }
     let Some(r) = rows.as_mut() else { return false };
@@ -1592,7 +1592,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         chamfer_depth: chamfer_depth.as_ref().map(expr).unwrap_or_default(),
         steep_flank: *steep_flank,
         // A custom thread's rows, read from its designation.
-        custom: designation.as_deref().filter(|_| threads::is_custom(series)).and_then(CustomRows::of),
+        custom: designation.as_deref().filter(|_| threads::is_custom(series)).and_then(CustomRows::of).map(Box::new),
     };
     let refill = |slot: usize, saved| {
         let target = kind.thread_target_body(slot);

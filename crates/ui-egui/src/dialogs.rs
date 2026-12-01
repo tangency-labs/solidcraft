@@ -706,8 +706,9 @@ pub struct HoleOpts {
     /// Custom nominal diameter and pitch being edited, separate from the saved designation.
     pub custom_thread: Option<crate::dialogs_thread::HoleThreadDraft>,
     /// The Custom series' rows of the tapped thread (its profile, diameter, pitch and a V's angle),
-    /// which make its designation; none for another series.
-    pub custom_rows: Option<crate::dialogs_thread::CustomRows>,
+    /// which make its designation; none for another series. Boxed, so that the Hole dialog's
+    /// [`Kind`] variant stays near its other variants' size.
+    pub custom_rows: Option<Box<crate::dialogs_thread::CustomRows>>,
     /// The Single hole's reference edge distances (`hole_refs`, #37).
     pub refs: Box<crate::hole_refs::Refs>,
     /// Use the full useful cylindrical wall, independently of the drill extents.
