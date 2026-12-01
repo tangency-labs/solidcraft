@@ -140,11 +140,16 @@ that triggered the notification. Each invocation uses a fresh guest instance.
 Handler results use the existing 1 MiB JSON reply limit; retained panel data is
 limited to 16 MiB in total. Exceeding either limit reports a typed limit error.
 
-A handler cannot refresh its plugin's docked panel yet. It runs on a scratch copy of the
-session, so a `ui.set-data` call it makes does not reach the open panel; only the handler's JSON
-reply is kept (up to the limits above), and no panel reads it. Until the panel contract lands
-(#19516, phase 3 of RFC 0015), give the panel a Refresh button whose entry reads the design and
-calls `ui.set-data`, as the entries a panel runs do (see Docked panels below).
+A listener can refresh its own plugin's docked panel with `ui.set-data`. The host
+adopts successful panel updates from the handler's scratch session and merges them
+into the open panel once per frame. The handler cannot update another plugin's
+panel, edit the design, write files, or change panel visibility. Listeners run only
+while their plugin's panel or workspace is open. Closing both stops delivery.
+
+If changes finish during a handler call, the host folds them into one more call
+for the latest design; it never queues one call per edit. A failed handler leaves
+the triggering edit successful and shows its error in its own panel. Retained panel
+data stays within the 16 MiB total limit above.
 
 ## Classifying points and reading surface normals
 
@@ -384,7 +389,11 @@ solidcraft-cli --keep-plugin-approvals run import.json                          
 ## Menu and ribbon entries
 
 The **Plugins** group on the Model tab lists every installed plugin entry, including entries without
-slots; its label opens the **Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
+slots, except entries that only serve a docked panel: an entry that a panel in `runtime.ui` names
+(a button, a toolbar item, a form change, a list or table action) is left out of the group and
+the **Plugins** menu unless it also declares a `menu` or `ribbon` slot. Such an entry stays an
+ordinary `<plugin>.<entry>` command for panels, scripts and MCP. The group's label opens the
+**Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
 package folders and 8,192 host slot items. Only enabled plugins contribute host menu and ribbon
 items. The host draws each slot item with the plugin's name,
 a plugin badge and the entry name. Plugins declare placement in their manifests and supply no
@@ -429,9 +438,16 @@ the menu; choosing an entry opens its usual input dialog. Opening the menu runs 
 Menu rows use each entry's usual title and icon. Entries that a user pinned individually to the
 ribbon keep their own button as well as their place in the group menu.
 
-`ribbon_groups` is optional; omitting it or declaring `[]` preserves the existing ribbon
-behaviour. It affects only the Model tab's Plugins buttons: the full Plugins menu, declared
-File/Help items, other ribbon-tab slots and programmatic command ids remain available as before.
+The Plugins menu (the one the ribbon's **Plugins** group label opens) follows the same groups:
+in the plugin's submenu, each group is a nested submenu with the group's label and its entries in
+the group's order, for example **Gears > Spur Gear…, Bevel Gear…, Worm Gear…**. Groups come first, in
+declaration order, and entries in no group stay listed flat after them. There is no separate
+setting: `ribbon_groups` is the one way to declare groups.
+
+`ribbon_groups` is optional; omitting it or declaring `[]` preserves the existing ribbon and
+menu behaviour. It affects only the Model tab's Plugins buttons and the grouping inside each
+plugin's Plugins submenu: every entry stays in the Plugins menu, and declared File/Help items,
+other ribbon-tab slots and programmatic command ids remain available as before.
 Several groups are allowed and appear in declaration order, followed by individual entries.
 Each group has:
 
@@ -1121,7 +1137,7 @@ relative path to an `.svg` file inside the package:
   (the check the built-in icons pass, see `crates/look/icons/design/tools/lint_icons.py`).
   `viewBox="0 0 64 64"`; absolute `M L C Q A Z` paths, circles, groups with a clip or opacity,
   masks and clip paths. Every colour is one of the icon palette's role colours
-  (`crates/look/icons/design/palette.toml`, the `source` values) or `currentColor`, so the image
+  (`crates/color/inputs/palette.toml`, the `source` values) or `currentColor`, so the image
   follows the light and dark themes, the accent and the colour-vision setting as the app's icons do.
   Text, raster images, `<use>`, links, scripts, styles and any other element or colour are refused.
 - The path uses forward slashes and plain names (letters, digits, `.`, `_`, `-`), ends in `.svg`
@@ -1324,6 +1340,20 @@ for `host@0.1` optionally when its component does not import the query. The boun
 at most 32 strings and reports API availability only; it does not approve file access, command
 groups, input folders or increased memory, run commands, or open dialogs.
 
+Plugins can read their effective sandbox budgets through the separate additive import
+`craft:host/limits@0.1.0`, declared in `crates/craft-plugin/wit-host/plugin.wit`.
+Declare required `host@0.1` when importing this interface. Its read-only `get()` returns
+`execution-limits`: `fuel` (total allowed fuel), `memory-bytes` (allowed linear memory),
+`fuel-left` (remaining fuel), and `deadline-ms` (remaining guest execution time in milliseconds).
+The values reflect the effective manifest budgets after host ceilings and installation approval,
+including smaller hook budgets and the fixed deadline for long jobs. Host calls do not consume
+guest execution time. The query uses one host call and does not raise any limit.
+
+This interface is linked alongside both plugin WIT versions; existing imports and worlds stay
+unchanged. Older guests need no rebuild. A guest importing limits requires a host release that
+provides it; use `min_host_version` to declare that minimum. Listing `host@0.1` as optional does
+not make a static limits import optional.
+
 An optional manifest capability cannot make a static WIT import optional. A component that
 unconditionally imports an interface absent from a host cannot load there, even if that
 capability is listed as optional. Keep unavailable interfaces out of such a component's imports,
@@ -1387,6 +1417,9 @@ For example, `runtime.ui` can declare a job table whose row action runs the entr
 
 Every action names an entry in `runtime.entries`. Buttons, toolbar items, list selection,
 table selection or editing, and form changes invoke ordinary `<plugin>.<entry>` commands.
+An entry that a panel names stays out of the **Plugins** menu and the Model tab's **Plugins**
+group, unless it also declares a `menu` or `ribbon` slot
+(see [Menu and ribbon entries](#menu-and-ribbon-entries)).
 Panel clicks put the event in the host command envelope's `ui_event` field and pass the same
 event as the entry's `params`. `ui-provider.on-event` receives the typed event in the same
 transaction. For the table above, the event is
@@ -1395,6 +1428,10 @@ An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an env
 `approval`, `params` and `ui_event`. Ordinary entry parameters, including fields named `panel`
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
 no forms.
+
+A button's event carries in `row` the selection of the table or item list the user picked in last;
+tables with `select: "none"` leave it alone, and with nothing picked there is no `row`. A
+multi-select table sends its picked row ids joined with commas.
 
 The component updates cells with `ui.set-data`, for example `/jobs/0/id` = `text("op1")` and
 `/jobs/0/name` = `text("Pocket")`. Values are typed scalars, with lengths in mm and angles in
@@ -1426,6 +1463,32 @@ that placement. Changing the allowed zones or initial zone opens a new section i
 Limits are eight panels per plugin, 512 widgets per layout, 1 MiB of data per panel and 100,000
 rows. The widget count includes every layout node, toolbar button, form field and table column.
 Lists and tables scroll virtually.
+
+### Panels from the UI kit's own controls (preview)
+
+With `"ui_version": 2`, a layout node may be a `controls` widget: a tree of the app's own UI kit
+controls, drawn by the same functions as the built-in panels. The design is in
+[design/plugin-ui.md](design/plugin-ui.md), and every control with its props is listed in
+[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md), generated from the kit.
+
+```json
+{"widget": {"controls": {"root":
+  {"control": "column", "id": "setup", "children": [
+    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set-coolant"},
+    {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "post"}
+  ]}
+}}}
+```
+
+For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
+`controls` case yet, so a component's `ui-provider.describe` can't return one. Each node has a
+`control` and an `id` that is unique in the panel. A prop is a flag, a number,
+text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
+`runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
+naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
+Rust plugins can build the tree with the generated `panel!` macro in
+[crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
+16 levels.
 
 ## Commands and permissions
 
@@ -1847,3 +1910,16 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   than the data). The data is saved back byte for byte. Nothing is downloaded, installed or run.
   `storage.list` lists every plugin that keeps data in the open design, with its `status`
   (`ready`, `migrate`, `missing`, `disabled` or `older`) and size.
+
+
+## Precompile for repeated CLI imports
+
+Run `solidcraft-cli plugin precompile <plugin>` with an installed plugin's name or id
+before repeated CLI or headless calls. We compile its component with Cranelift into
+the per-user plugin cache and wait until the cache is written, without running plugin
+code. Later calls load that code. The command reports whether it wrote code or found
+it already cached, and refuses if no writable cache folder is configured.
+The desktop app fills this cache in the background by itself; existing call behavior
+does not change. Scripts and control clients can use `plugin.precompile` with
+`{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
+`written`) and elapsed `seconds`.

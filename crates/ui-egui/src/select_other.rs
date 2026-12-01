@@ -731,6 +731,7 @@ fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
         crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
     } else {
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
+        crate::brush_3d::remember_pick(app, &row.hit);
     }
 }
 
@@ -935,6 +936,17 @@ pub(crate) fn hovered_face(app: &SolveApp) -> Option<(&str, usize)> {
         _ => None,
     }
 }
+
+/// The sketch profile to show through the model while the user considers its row (#24280): a
+/// profile behind a body is listed, and lit where the body hides it, as a face row is.
+pub(crate) fn hovered_profile(app: &SolveApp) -> Option<(u64, usize)> {
+    let popup = active_popup(app)?;
+    match &popup.rows.get(popup.hovered?)?.sel {
+        Sel::Profile { sketch, index } => Some((*sketch, *index)),
+        _ => None,
+    }
+}
+
 /// While the list is open, the hovered row is what the viewport lights up.
 pub fn hover_override(app: &mut SolveApp) {
     let Some(popup) = active_popup(app) else { return };
@@ -1280,14 +1292,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         v.push(ChipSpec {
             filter: None,
             handle: "select_other:filter:all".into(),
-            text: format!("{} {}", app.tr("ui.select_other.filter_all"), p.rows.len()),
+            text: format!("{} {}", app.tr_by_id("ui.select_other.filter_all"), p.rows.len()),
             active: p.filter.is_none(),
         });
         for (cat, count) in &counts {
             v.push(ChipSpec {
                 filter: Some(*cat),
                 handle: format!("select_other:filter:{}", cat.key()),
-                text: format!("{} {count}", app.tr(cat.tr_key())),
+                text: format!("{} {count}", app.tr_by_id(cat.tr_key())),
                 active: p.filter == Some(*cat),
             });
         }

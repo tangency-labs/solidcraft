@@ -855,7 +855,7 @@ fn rectangle_switch(ui: &mut egui::Ui, t: &mut Tool) {
     let Some(i) = t.dims.iter().position(|b| b.label == "Width") else { return };
     let Some(width_box) = ui.ctx().memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))) else { return };
     let tokens = Tokens::get();
-    let options = [solidcraft_ui_text::tr("sketch.rectangle.fixed"), solidcraft_ui_text::tr("sketch.rectangle.can_turn")];
+    let options = [tr!("sketch.rectangle.fixed"), tr!("sketch.rectangle.can_turn")];
     let mut selected = usize::from(t.rotatable);
     let frame = crate::ui_kit::Container::popup_frame(ui.style()).inner_margin(egui::Margin::same(1)).fill(tokens.panel);
     crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Canvas)
@@ -1044,7 +1044,11 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
             let mut x = start.x;
             // Letters and grey values centred on the boxes' height.
             let mid = start.y + (crate::ui_kit::placement_field_content_size(ui, "0") + field_frame.total_margin().sum()).y * 0.5;
-            for (k, (axis, label, value)) in roles.into_iter().enumerate() {
+            // Keep editable dimension fields, but hide passive coordinates when disabled.
+            let show_passive = app.preferences.sketch_cursor_coordinates;
+            for (k, (axis, label, value)) in
+                roles.into_iter().filter(|(_, label, _)| show_passive || t.dims.iter().any(|b| b.label == *label)).enumerate()
+            {
                 if k > 0 {
                     x += tk.space_8;
                 }
@@ -1067,8 +1071,10 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                 }
             }
         } else {
-            let shown = ui.painter().text(start, egui::Align2::LEFT_TOP, crate::sketch_cursor_readout::text(app, point), font, grey);
-            crate::scenario::publish_rect("viewport:readout", shown);
+            if app.preferences.sketch_cursor_coordinates {
+                let shown = ui.painter().text(start, egui::Align2::LEFT_TOP, crate::sketch_cursor_readout::text(app, point), font, grey);
+                crate::scenario::publish_rect("viewport:readout", shown);
+            }
             quiet = true;
         }
     }

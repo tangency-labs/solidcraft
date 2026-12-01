@@ -2,8 +2,8 @@
 //! and the solver's settings. Everything is checked by [`Model::validate`] before a run.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Vec3;
 
 use crate::math::{Mat3, Quat};
 use crate::{DynamicsError, Result};
@@ -59,6 +59,12 @@ impl Body {
             velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
         }
+    }
+
+    /// A world point in the body's own coordinates (origin at its centre of mass, its axes), for
+    /// its starting pose: where [`Anchor::point`] and [`Marker::origin`] are given.
+    pub fn local_point(&self, world: Vec3) -> Vec3 {
+        self.orientation.to_mat3().transpose().mul_vec(world - self.position)
     }
 }
 
@@ -155,6 +161,18 @@ impl Coord {
     pub fn new(joint: usize, dof: usize) -> Coord {
         Coord { joint, dof }
     }
+}
+
+/// A joint value's range (`at`'s `dof`, radians or mm): a value beyond it is stopped and held
+/// there, the rate that pushed it out taken away — a hard stop with no bounce. A drive that
+/// asks for a value beyond the range follows it to the stop and no further.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stop {
+    pub at: Coord,
+    /// The least value the joint takes (radians or mm).
+    pub lower: f64,
+    /// The greatest value the joint takes (radians or mm).
+    pub upper: f64,
 }
 
 /// Points a table may hold at most.
@@ -409,6 +427,9 @@ pub struct Model {
     pub drives: Vec<Drive>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
+    /// Joint value ranges that stop and hold a value at its limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stops: Vec<Stop>,
     /// Gravity (mm/s²), e.g. `(0, 0, −9806.65)`.
     #[serde(default)]
     pub gravity: Vec3,
@@ -451,7 +472,10 @@ impl Model {
         if self.drives.len() > MAX_JOINTS || self.links.len() > MAX_JOINTS {
             return Err(DynamicsError::TooLarge(format!("drives and links: at most {MAX_JOINTS} each")));
         }
-        let rows: usize = self.joints.iter().map(|j| j.kind.equations()).sum::<usize>() + self.drives.len() + self.links.len();
+        if self.stops.len() > MAX_JOINTS {
+            return Err(DynamicsError::TooLarge(format!("{} stops (at most {MAX_JOINTS})", self.stops.len())));
+        }
+        let rows: usize = self.joints.iter().map(|j| j.kind.equations()).sum::<usize>() + self.drives.len() + self.links.len() + self.stops.len();
         if rows > MAX_CONSTRAINT_ROWS {
             return Err(DynamicsError::TooLarge(format!("{rows} constraint equations (at most {MAX_CONSTRAINT_ROWS})")));
         }
@@ -534,6 +558,16 @@ impl Model {
             let fin = |x: f64| x.is_finite() && x.abs() < MAX_MAGNITUDE;
             if !fin(l.ratio) || !l.offset.is_none_or(fin) {
                 return Err(bad(format!("link {i}: ratio and offset must be finite")));
+            }
+        }
+        for (i, s) in self.stops.iter().enumerate() {
+            self.check_coord(s.at).map_err(|e| bad(format!("stop {i}: {e}")))?;
+            let fin = |x: f64| x.is_finite() && x.abs() < MAX_MAGNITUDE;
+            if !fin(s.lower) || !fin(s.upper) || s.lower > s.upper {
+                return Err(bad(format!("stop {i}: lower and upper must be finite, with lower ≤ upper")));
+            }
+            if self.stops.iter().take(i).any(|o| o.at == s.at) {
+                return Err(bad(format!("stop {i}: joint {} value {} already has a stop", s.at.joint, s.at.dof)));
             }
         }
         Ok(())

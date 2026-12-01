@@ -176,6 +176,26 @@ impl Mesh {
             *self.positions.get(t[2] as usize)?,
         ])
     }
+
+    /// The triangles as the indexed mesh exchange formats carry: positions and triangles, no
+    /// normals, edges or face ids.
+    #[must_use]
+    pub fn faceted(&self) -> solidcore::faceted_exchange::mesh::Mesh {
+        solidcore::faceted_exchange::mesh::Mesh::new(
+            self.positions.iter().map(|p| [p.x, p.y, p.z]).collect(),
+            self.triangles.clone(),
+        )
+    }
+
+    /// How many B-rep faces have triangles: fewer than the body's faces when one could not
+    /// be meshed.
+    #[must_use]
+    pub fn faces_with_triangles(&self) -> usize {
+        self.tri_face
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
 }
 
 #[cfg(test)]
