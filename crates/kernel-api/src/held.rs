@@ -164,6 +164,32 @@ pub trait HeldCurve: Send + Sync + std::fmt::Debug {
     /// The curve's unit tangent at `t`, along the edge's parameter. `None` where the curve has
     /// none: it stops there (a pole), or a value is not finite.
     fn tangent(&self, t: f64) -> Option<[f64; 3]>;
+
+    /// What kind of curve it is, with the defining numbers of a circle. The default,
+    /// [`HeldCurveKind::Other`], has the router read the curve by its points alone.
+    fn kind(&self) -> HeldCurveKind {
+        HeldCurveKind::Other
+    }
+}
+
+/// What kind of curve an edge of a held body runs on ([`HeldCurve::kind`]): the kernel's own
+/// kind for the curve, not its shape (a straight B-spline is a spline).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HeldCurveKind {
+    /// A straight line.
+    Line,
+    /// Straight pieces end to end.
+    Polyline,
+    /// A circle, or an arc of one: its centre, the unit axis the edge turns counter-clockwise
+    /// about from its start to its end, its radius, and the angle the edge spans (radians, a
+    /// full turn for a closed edge).
+    Circle { center: [f64; 3], axis: [f64; 3], radius: f64, span: f64 },
+    /// An ellipse, or an arc of one.
+    Ellipse,
+    /// A B-spline or NURBS curve that is none of the above.
+    Spline,
+    /// Any other curve (a traced intersection of two surfaces), or one whose kind is not given.
+    Other,
 }
 
 /// A body a kernel holds in its own form, object-safe so the router can keep any kernel's body

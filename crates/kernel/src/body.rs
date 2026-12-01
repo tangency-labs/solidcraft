@@ -1106,9 +1106,10 @@ impl Body {
             Ok(Some(curve)) => return Some(EdgeCurve(EdgeCurveForm::Held(curve))),
             Ok(None) => {}
         }
-        let e = self.record().edges.get(edge)?;
+        let record = self.record.arc();
+        let e = record.edges.get(edge)?;
         let curve = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
-        Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval }))
+        Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval, record: record.clone(), edge }))
     }
 
     /// Edge `edge`'s tolerance (mm, canonical index); `None` past the body's edges. A body
@@ -3548,9 +3549,11 @@ impl Body {
         out
     }
 
-    /// Face shells (a mesh body is one).
+    /// Face shells (a mesh body is one), from its topology ([`Body::topology`]): no record read
+    /// for a body another kernel holds that gives its topology.
+    #[track_caller]
     pub fn shell_count(&self) -> usize {
-        if self.mesh.is_some() { 1 } else { self.record.shells.iter().filter(|s| matches!(s, Shell::Faces { .. })).count() }
+        if self.mesh.is_some() { 1 } else { self.topology().face_shell_count() }
     }
 
     /// The separate pieces of a body: each material region with the voids inside it, read from
@@ -3558,10 +3561,11 @@ impl Body {
     /// several carry their history over `[self]` (their faces and edges are its own), so
     /// whoever names them can follow it.
     pub fn lumps(&self) -> Result<Vec<Body>> {
-        let regions = self.record.material_regions();
-        if self.is_mesh() || regions.len() < 2 {
+        // A body in one piece is itself, with no record read when its topology says so.
+        if self.is_mesh() || self.material_region_count() < 2 {
             return Ok(vec![self.clone()]);
         }
+        let regions = self.record.material_regions();
         self.parts(&(0..regions.len()).map(|k| vec![k]).collect::<Vec<_>>())
     }
 
@@ -3715,8 +3719,8 @@ pub struct EdgeCurve(EdgeCurveForm);
 
 #[derive(Debug)]
 enum EdgeCurveForm {
-    /// The record's curve, evaluated here.
-    Record { curve: solidcraft_geom::brep::eval::CurveEval, interval: [f64; 2] },
+    /// The record's curve, evaluated here: edge `edge` of `record`.
+    Record { curve: solidcraft_geom::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
     /// The curve the holding kernel gives.
     Held(Box<dyn solidcraft_kernel_api::HeldCurve>),
 }
@@ -3747,6 +3751,21 @@ impl EdgeCurve {
         }
     }
 
+    /// What kind of curve it is ([`EdgeCurveKind`]): the record's label for the edge's curve, or
+    /// the kind the holding kernel gives (a panic is logged and gives [`EdgeCurveKind::Other`]).
+    pub fn kind(&self) -> EdgeCurveKind {
+        match &self.0 {
+            EdgeCurveForm::Record { record, edge, .. } => record.edges.get(*edge).map_or(EdgeCurveKind::Other, EdgeCurveKind::of_record),
+            EdgeCurveForm::Held(c) => match guard("edge curve kind", || Ok(c.kind())) {
+                Ok(k) => EdgeCurveKind::of_held(k),
+                Err(e) => {
+                    log::warn!("a held edge curve gives no kind ({e})");
+                    EdgeCurveKind::Other
+                }
+            },
+        }
+    }
+
     /// A held curve's answer, guarded; a panic is logged and gives none.
     fn held(what: &str, ask: impl FnOnce() -> Option<[f64; 3]>) -> Option<Vec3> {
         match guard(what, || Ok(ask())) {
@@ -3755,6 +3774,103 @@ impl EdgeCurve {
                 log::warn!("a held edge curve gives no {what} ({e})");
                 None
             }
+        }
+    }
+}
+
+/// What kind of curve an edge runs on ([`EdgeCurve::kind`]): the kind its kernel holds it as,
+/// not its shape (a straight B-spline is a spline), with the defining numbers of a circle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EdgeCurveKind {
+    /// A straight line.
+    Line,
+    /// Straight pieces end to end.
+    Polyline,
+    /// A circle, or an arc of one: its centre, the axis the edge turns counter-clockwise about
+    /// from its start to its end, its radius, and the angle the edge spans (radians, a full turn
+    /// for a closed edge).
+    Circle { center: Vec3, axis: solidcraft_geom::UnitVec3, radius: f64, span: f64 },
+    /// An ellipse, or an arc of one.
+    Ellipse,
+    /// A B-spline or NURBS curve.
+    Spline,
+    /// Any other curve (a traced intersection of two surfaces), a circle whose numbers do not
+    /// read (an axis with no length, a radius not more than 0, a span not in (0, 2π]), or one
+    /// whose kind is not given.
+    Other,
+}
+
+impl EdgeCurveKind {
+    /// The kind of record edge `e`, by its curve's label.
+    fn of_record(e: &brep::Edge) -> EdgeCurveKind {
+        match &e.curve {
+            Curve::Line { .. } => EdgeCurveKind::Line,
+            Curve::Polyline { .. } => EdgeCurveKind::Polyline,
+            Curve::Circle { .. } => {
+                // The edge runs counter-clockwise about the circle's normal (its frame's z) from
+                // its start to its end, over the angles of its interval on the circle itself (a
+                // NURBS form is parameterised otherwise). The kernel reads the circle.
+                let Ok(circle) = solidcore_ops::datum::curve_circle(&e.curve) else { return EdgeCurveKind::Other };
+                let Some(axis) = solidcraft_geom::UnitVec3::from_unit(Vec3::from(circle.axis)) else { return EdgeCurveKind::Other };
+                let span = if e.vertices[0] == e.vertices[1] {
+                    std::f64::consts::TAU
+                } else {
+                    match solidcore_ops::label::edge_curve_interval(e) {
+                        Some([a0, a1]) => (a1 - a0).min(std::f64::consts::TAU),
+                        None => return EdgeCurveKind::Other,
+                    }
+                };
+                EdgeCurveKind::Circle { center: Vec3::from(circle.centre), axis, radius: circle.radius, span }.checked()
+            }
+            Curve::Ellipse { .. } => EdgeCurveKind::Ellipse,
+            Curve::Spline { .. } | Curve::RationalSpline { .. } => EdgeCurveKind::Spline,
+            Curve::SurfaceIntersection { .. } => EdgeCurveKind::Other,
+        }
+    }
+
+    /// The kind a held body's kernel gives.
+    fn of_held(k: solidcraft_kernel_api::HeldCurveKind) -> EdgeCurveKind {
+        use solidcraft_kernel_api::HeldCurveKind as H;
+        match k {
+            H::Line => EdgeCurveKind::Line,
+            H::Polyline => EdgeCurveKind::Polyline,
+            H::Circle { center, axis, radius, span } => match solidcraft_geom::UnitVec3::from_unit(Vec3::from(axis)) {
+                Some(axis) => EdgeCurveKind::Circle { center: Vec3::from(center), axis, radius, span }.checked(),
+                None => EdgeCurveKind::Other,
+            },
+            H::Ellipse => EdgeCurveKind::Ellipse,
+            H::Spline => EdgeCurveKind::Spline,
+            H::Other => EdgeCurveKind::Other,
+        }
+    }
+
+    /// The kind as a held body's kernel gives it, for the loopback kernel.
+    #[cfg(any(test, feature = "backend-loopback"))]
+    pub(crate) fn to_held(self) -> solidcraft_kernel_api::HeldCurveKind {
+        use solidcraft_kernel_api::HeldCurveKind as H;
+        match self {
+            EdgeCurveKind::Line => H::Line,
+            EdgeCurveKind::Polyline => H::Polyline,
+            EdgeCurveKind::Circle { center, axis, radius, span } => {
+                let axis = axis.vec();
+                H::Circle { center: [center.x, center.y, center.z], axis: [axis.x, axis.y, axis.z], radius, span }
+            }
+            EdgeCurveKind::Ellipse => H::Ellipse,
+            EdgeCurveKind::Spline => H::Spline,
+            EdgeCurveKind::Other => H::Other,
+        }
+    }
+
+    /// A circle whose numbers read (every one finite, a radius more than 0, a span in (0, 2π]);
+    /// [`EdgeCurveKind::Other`] for one that does not.
+    fn checked(self) -> EdgeCurveKind {
+        match self {
+            EdgeCurveKind::Circle { center, radius, span, .. }
+                if !(center.is_finite() && radius.is_finite() && radius > 0.0 && span > 0.0 && span <= std::f64::consts::TAU) =>
+            {
+                EdgeCurveKind::Other
+            }
+            k => k,
         }
     }
 }

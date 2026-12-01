@@ -29,6 +29,10 @@ pub struct Topology {
     /// How many bounded material regions (lumps) the body has: regions past the infinite one
     /// that are not voids.
     pub material_regions: usize,
+    /// How many shells the body has, of every kind, in every region.
+    pub shells: usize,
+    /// How many of them are shells of faces (not a wire or a lone vertex).
+    pub face_shells: usize,
 }
 
 /// A face's loop in canonical indices.
@@ -202,11 +206,26 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
         }
     }
 
+    // Each shell once: one shell bounds the regions on both its sides, so it is listed in each,
+    // and is told by the first face, edge or vertex it holds (a face, an edge or a vertex
+    // belongs to one shell).
+    let shells: std::collections::HashSet<(u8, Option<u64>)> = t
+        .regions
+        .iter()
+        .flat_map(|r| &r.shells)
+        .map(|s| match s {
+            HeldShell::Faces { faces, wires } => (0, faces.first().map(|f| f.0).or_else(|| wires.first().copied())),
+            HeldShell::Wire { edges } => (1, edges.first().copied()),
+            HeldShell::Vertex { vertex } => (2, Some(*vertex)),
+        })
+        .collect();
     let mut topology = Topology {
         faces: Vec::with_capacity(face_order.walked.len()),
         edges: Vec::with_capacity(edge_order.walked.len()),
         vertices: vertex_order.walked.len(),
         material_regions: t.regions.iter().skip(1).filter(|r| !r.void).count(),
+        shells: shells.len(),
+        face_shells: shells.iter().filter(|(kind, _)| *kind == 0).count(),
     };
     for e in &edge_order.walked {
         let held = edges.get(e).ok_or_else(|| bad("an edge lost"))?;
@@ -325,6 +344,22 @@ impl<'a> BodyTopology<'a> {
         match self {
             BodyTopology::Record(r) => r.material_regions().len(),
             BodyTopology::Held(t) => t.material_regions,
+        }
+    }
+
+    /// How many shells, of every kind.
+    pub fn shell_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.shells.len(),
+            BodyTopology::Held(t) => t.shells,
+        }
+    }
+
+    /// How many shells of faces (not a wire or a lone vertex).
+    pub fn face_shell_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.shells.iter().filter(|s| matches!(s, brep::Shell::Faces { .. })).count(),
+            BodyTopology::Held(t) => t.face_shells,
         }
     }
 
@@ -518,6 +553,8 @@ pub fn record_topology(r: &Brep) -> Topology {
             .collect(),
         vertices: r.vertices.len(),
         material_regions: r.material_regions().len(),
+        shells: r.shells.len(),
+        face_shells: r.shells.iter().filter(|s| matches!(s, brep::Shell::Faces { .. })).count(),
     }
 }
 
@@ -690,6 +727,9 @@ mod tests {
         fn tangent(&self, t: f64) -> Option<[f64; 3]> {
             self.0.tangent(t).map(|p| [p.x, p.y, p.z])
         }
+        fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
+            self.0.kind().to_held()
+        }
     }
 
     /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
@@ -721,6 +761,7 @@ mod tests {
                 if let (Some(h), Some(b)) = (h, b) {
                     let [t0, t1] = b.interval();
                     assert_eq!(h.interval(), [t0, t1], "{what}: edge {e}");
+                    assert_eq!(h.kind(), b.kind(), "{what}: edge {e}");
                     for k in 0..=8 {
                         let t = t0 + (t1 - t0) * f64::from(k) / 8.0;
                         assert_eq!(h.point(t), b.point(t), "{what}: edge {e} at {t}");
@@ -737,7 +778,14 @@ mod tests {
             assert_eq!(held.tolerance().to_bits(), body.tolerance().to_bits(), "{what}");
             assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");
             assert_eq!(held.material_region_count(), body.record().material_regions().len(), "{what}");
+            assert_eq!(held.topology().shell_count(), body.record().shells.len(), "{what}");
+            assert_eq!(held.shell_count(), body.shell_count(), "{what}");
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
+            // The circle an edge lies on is the same too (a straight edge's test for one reads
+            // the body's size, which the record gives when its kernel gives no box).
+            for e in 0..=body.edge_count() {
+                assert_eq!(crate::edge_circle(&held, e), crate::edge_circle(&body, e), "{what}: edge {e}");
+            }
         }
     }
 

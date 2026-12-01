@@ -2276,6 +2276,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // provenance records and the signature check.
     let file = read_design(s, path, verify)?;
     let mut doc = file.doc;
+    let checked = OpenChecks {
+        report: if verify { file.report } else { None },
+        chain: file.chain,
+        link_warning: super::design_link::component_link_open_warning(&doc, path),
+    };
     super::component_link::resolve_design_links(&mut doc, Some(path));
     let which = super::component_link::LinkedRead::read(p, "doc.open")?;
     let linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
@@ -2284,13 +2289,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(stale), Some(show)) = (file.stale.as_ref(), s.open_stale.take())
         && let Some(mut provisional) = Session::provisional_from(doc.clone(), stale)
     {
-        provisional = provisional.located_with(Some(path), file.chain.clone());
+        provisional = provisional.located_with(Some(path), checked.chain.clone());
         provisional.disk = disk;
         show(provisional);
     }
     drop(file.stale);
-    let opened = Session::opened_validating(doc, file.model.as_ref(), s.validation()).located_with(Some(path), file.chain.clone());
-    opened_design(s, opened, path, read_only, disk, verify.then_some(file.report), file.chain, linked)
+    let opened = Session::opened_validating(doc, file.model.as_ref(), s.validation()).located_with(Some(path), checked.chain.clone());
+    opened_design(s, opened, path, read_only, disk, checked, linked)
 }
 
 /// Whether running `command` with `params` runs an installed importer plugin's code:
@@ -2383,6 +2388,13 @@ fn read_design(s: &mut Session, path: &str, verify: bool) -> Result<solidcraft_i
     Ok(file)
 }
 
+/// The checks performed on the staged open worker before the design lands in the session.
+struct OpenChecks {
+    report: Option<solidcraft_io::ProvenanceReport>,
+    chain: Option<solidcraft_io::ProvenanceChain>,
+    link_warning: Option<String>,
+}
+
 /// `doc.open` of a design: `opened`, the design read from `path` and evaluated, takes `s`'s
 /// place, and the reply says what it is.
 fn opened_design(
@@ -2391,8 +2403,7 @@ fn opened_design(
     path: &str,
     read_only: bool,
     disk: Option<solidcraft_io::design_lock::FileStamp>,
-    checked: Option<Option<solidcraft_io::ProvenanceReport>>,
-    chain: Option<solidcraft_io::ProvenanceChain>,
+    checked: OpenChecks,
     linked: Vec<String>,
 ) -> Result<Value> {
     s.replace_design(opened);
@@ -2400,8 +2411,8 @@ fn opened_design(
     s.read_only = read_only;
     // Both from the reading the design came from (`read_design`): the signature check, when it
     // was asked for, is the check of these bytes.
-    s.provenance_chain = chain;
-    s.provenance = checked.flatten();
+    s.provenance_chain = checked.chain;
+    s.provenance = checked.report;
     // A design saved with print faces (by an older version, or with them kept) opens without
     // them when they are not kept (#11512). The rest of it opens as saved, and dropping them is
     // neither an unsaved change nor a step to undo.
@@ -2435,25 +2446,23 @@ fn opened_design(
             notice: file.notice(),
         }),
         warnings: opened_warnings(
+            checked.link_warning.as_ref(),
             s.doc.newer_file.as_ref().map(|file| file.warnings()),
             s.doc.load_warnings.iter().cloned().chain(linked).collect(),
             stale_lock,
         ),
+        link_warning: checked.link_warning,
         signature: s.provenance.as_ref().map(signature_report),
         param_warnings: Vec::new(),
     }))
 }
 
-/// `doc.open`'s warnings: a newer file's, then what reading the bodies of linked designs
-/// said (`linked`, of a design saved without them), then what became of a stale lock (`stale`).
-fn opened_warnings(newer: Option<Vec<String>>, linked: Vec<String>, stale: Option<String>) -> Option<Vec<String>> {
-    if linked.is_empty() && stale.is_none() {
-        return newer;
-    }
-    let mut warnings = newer.unwrap_or_default();
-    warnings.extend(linked);
-    warnings.extend(stale);
-    Some(warnings)
+/// `doc.open`'s warnings: what the design's links say, a newer file's, then what reading the
+/// bodies of linked designs said (`linked`, of a design saved without them), then what became
+/// of a stale lock (`stale`).
+fn opened_warnings(link: Option<&String>, newer: Option<Vec<String>>, linked: Vec<String>, stale: Option<String>) -> Option<Vec<String>> {
+    let warnings: Vec<String> = link.cloned().into_iter().chain(newer.into_iter().flatten()).chain(linked).chain(stale).collect();
+    (!warnings.is_empty()).then_some(warnings)
 }
 
 /// What `doc.open` says about a stale lock file beside the design at `path` (the app that wrote it
@@ -2696,6 +2705,10 @@ fn write(
                 "{path}: the file was changed by another program or computer since it was opened or last saved; save to another file with file.save_as, or pass `overwrite: true` to replace it"
             )));
         }
+    }
+    if s.path.as_deref() != Some(path) && !s.doc.links.is_empty() {
+        let paths = s.doc.links.values().map(|link| super::design_link::rebase(&link.path, s.path.as_deref(), path)).collect();
+        super::design_link::check_written_component_cycles(path, paths, None)?;
     }
     // Saving an unnamed or borrowed-named design to a new file names it after that file
     // (not an undoable edit); a name the user chose is kept (#4907).
