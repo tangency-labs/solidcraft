@@ -504,6 +504,13 @@ impl FilletSurfaceGenerator {
                 )?;
                 return Ok((Surface::from(s), kept));
             }
+            if solver_type == FilletSolverType::ConstRadius {
+                if let Some([r, _]) = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d) {
+                    return g
+                        .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
+                        .map(|skin| (Surface::from(skin), None));
+                }
+            }
         }
         // (a chamfer between NURBS faces is its definition, the chord: #2486)
         if let (Self::Linear, Some(ball), Some(center)) = (&*self, ball, center_line.as_deref()) {

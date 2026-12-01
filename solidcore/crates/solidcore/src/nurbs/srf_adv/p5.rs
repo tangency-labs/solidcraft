@@ -15,7 +15,9 @@
 //!   modifies in place (cross sections made 3D, pruned or made rational, rescaled,
 //!   translated, made compatible and degree elevated; derivative surfaces adjusted to
 //!   the boundary they constrain, pruned, made rational and translated; rails made 3D,
-//!   pruned, made rational and translated) are `&mut` and modified the same way.
+//!   pruned, made rational and translated) are `&mut`. Pruning here keeps every
+//!   varying denominator. Sections and rails share their endpoint weights even
+//!   when the difference is small.
 //! - The optional arguments are the fields of [`SkinBoundaryOptions`]: `der` and
 //!   `rail` are `Option<[Option<_>; 2]>` (upstream's `NULL` array and `NULL`
 //!   entries), `ts` and `kns` are `Option<Vec<f64>>` (`kns` holds all knots of the
@@ -51,13 +53,15 @@ use crate::nurbs::crv_fit::p1::{
     DerivEnd, ParamMethod,
 };
 use crate::nurbs::crv_fit::p2::{calc_matrix, cpts_with_matrix, deriv_matrix, MatrixEnds};
-use crate::nurbs::crv_tool::p2::{make_compatible_knot_tol_mapped, KnotMap};
+use crate::nurbs::crv_tool::p2::{
+    make_compatible_knot_tol_mapped, make_compatible_knots_mapped, KnotMap,
+};
 use crate::nurbs::funcs_basic::CurveFunction;
 use crate::nurbs::geom::{cpts_are_colinear, dist_cpolygon, dist_pt_pt, ColinearDim};
 use crate::nurbs::index;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, MODEL_TOL};
-use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
+use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
 
@@ -329,12 +333,12 @@ pub fn create_skin_srf_boundary_continuity(
 pub(crate) fn create_skin_srf_boundary_continuity_mapped(
     cur: &mut [Curve],
     opt: &mut SkinBoundaryOptions,
-    maps: Option<&mut [Option<KnotMap>]>,
+    mut maps: Option<&mut [Option<KnotMap>]>,
 ) -> Result<Surface> {
     use Boundary::{Bottom, Left, Right, Top};
     let k = dec1(cur.len())?;
     let dir = opt.dir;
-    let cmp = opt.cmp;
+    let mut projected_knots = false;
     let cnt = opt.cnt;
     let bnd = opt.bnd;
     let deg = opt.deg;
@@ -384,14 +388,19 @@ pub(crate) fn create_skin_srf_boundary_continuity_mapped(
         }
     }
 
-    // Prune rational input.
     if has_rail && ts.is_none() {
         return Err(bad_input());
     }
+    // Only a constant denominator can be removed without changing the geometry.
     if let Some(der) = opt.der.as_mut() {
         for d in der.iter_mut().flatten() {
-            if d.is_rational() {
-                d.prune_rat();
+            if d.is_rational()
+                && d.rows()
+                    .flatten()
+                    .next()
+                    .is_some_and(|p| d.rows().flatten().all(|q| q.w == p.w))
+            {
+                d.make_non_rat();
             }
         }
     }
@@ -400,8 +409,12 @@ pub(crate) fn create_skin_srf_boundary_continuity_mapped(
             if !r.is_3d() {
                 r.to_3d();
             }
-            if r.is_rational() {
-                r.prune_rat(false);
+            if r.is_rational()
+                && r.cpts()
+                    .first()
+                    .is_some_and(|p| r.cpts().iter().all(|q| q.w == p.w))
+            {
+                r.make_non_rat();
             }
         }
     }
@@ -409,8 +422,12 @@ pub(crate) fn create_skin_srf_boundary_continuity_mapped(
         if !c.is_3d() {
             c.to_3d();
         }
-        if c.is_rational() {
-            c.prune_rat(false);
+        if c.is_rational()
+            && c.cpts()
+                .first()
+                .is_some_and(|p| c.cpts().iter().all(|q| q.w == p.w))
+        {
+            c.make_non_rat();
         }
     }
 
@@ -469,42 +486,50 @@ pub(crate) fn create_skin_srf_boundary_continuity_mapped(
         }
 
         if let Some(rail) = opt.rail.as_mut() {
-            // Check intersections with rails in 4-D.
-            for i in 0..=k {
-                let mut reset = false;
-                let c = crv(cur, i)?;
-                let cw = c.cpts();
-                let nc = c.n();
-                let (ca, mut wa) = at(cw, 0)?.to_euclid_and_w();
-                let (cb, mut wb) = at(cw, nc)?.to_euclid_and_w();
-                if let Some(r0) = rail.first().and_then(Option::as_ref) {
-                    let aw = r0.eval_pt(tsv(i)?, Side::Left)?;
-                    let (a, ra) = aw.to_euclid_and_w();
-                    let dist = dist_pt_pt(ca, a);
-                    if dist > MODEL_TOL {
-                        return Err(bad_input());
-                    }
-                    if (wa - ra).abs() > WEIGHT_TOL {
-                        wa = ra;
-                        reset = true;
+            // The interpolated sections must meet the rails in homogeneous space.
+            // A Euclidean coincidence alone lets the rail column change the section.
+            for (i, section) in cur.iter_mut().enumerate() {
+                let mut weights = [None; 2];
+                let ends = [at(section.cpts(), 0)?, at(section.cpts(), section.n())?];
+                for ((weight, rail), end) in weights.iter_mut().zip(rail.iter()).zip(ends) {
+                    if let Some(rail) = rail {
+                        let (point, w) = rail.eval_pt(tsv(i)?, Side::Left)?.to_euclid_and_w();
+                        if !(dist_pt_pt(end.to_euclid(), point) <= MODEL_TOL
+                            && w > 0.0
+                            && w.is_finite())
+                        {
+                            return Err(bad_input());
+                        }
+                        *weight = Some(w);
                     }
                 }
-                if let Some(r1) = rail.get(1).and_then(Option::as_ref) {
-                    let bw = r1.eval_pt(tsv(i)?, Side::Left)?;
-                    let (b, rb) = bw.to_euclid_and_w();
-                    let dist = dist_pt_pt(cb, b);
-                    if dist > MODEL_TOL {
-                        return Err(bad_input());
+                let [left, right] = weights;
+                let [a, b] = ends;
+                let scale = match (left, right) {
+                    (None, None) => continue,
+                    (Some(w), None) => w / a.w,
+                    (None, Some(w)) => w / b.w,
+                    (Some(wa), Some(wb)) => {
+                        if wa / a.w != wb / b.w {
+                            let before = section.knots().to_vec();
+                            section.reparam_end_weights(wa, wb)?;
+                            if before != section.knots() {
+                                projected_knots = true;
+                                if let Some(map) = maps.as_deref_mut().and_then(|m| m.get_mut(i)) {
+                                    KnotMap::follow(
+                                        map,
+                                        KnotMap::positional(&before, section.knots()),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        wa / a.w
                     }
-                    if (wb - rb).abs() > WEIGHT_TOL {
-                        wb = rb;
-                        reset = true;
-                    }
-                }
-                if reset {
-                    cur.get_mut(i)
-                        .ok_or_else(oob)?
-                        .reparam_end_weights(wa, wb)?;
+                };
+                // A single scale keeps the curve's original parameterisation too.
+                if scale != 1.0 {
+                    section.constant_multiply_4d(scale);
                 }
             }
 
@@ -879,7 +904,7 @@ pub(crate) fn create_skin_srf_boundary_continuity_mapped(
     }
 
     // Make all curves compatible.
-    if !cmp {
+    if !opt.cmp || projected_knots {
         let mut all: Vec<Curve> = cur.to_vec();
         let mut extra = Vec::new();
         if has_der {
@@ -898,7 +923,12 @@ pub(crate) fn create_skin_srf_boundary_continuity_mapped(
                 .map(|c| Some(KnotMap::identity(c.knots())))
                 .collect()
         });
-        let res = make_compatible_knot_tol_mapped(&mut all, 0.0, all_maps.as_deref_mut());
+        // Moving distinct projective knots to their average changes the sections.
+        let res = if projected_knots {
+            make_compatible_knots_mapped(&mut all, all_maps.as_deref_mut())
+        } else {
+            make_compatible_knot_tol_mapped(&mut all, 0.0, all_maps.as_deref_mut())
+        };
         if let (Some(m), Some(made)) = (maps, all_maps) {
             for (map, step) in m.iter_mut().zip(made) {
                 KnotMap::follow(map, step);
@@ -1385,6 +1415,258 @@ mod tests {
             };
             let s = create_skin_srf_boundary_continuity(&mut cs, &mut opt).unwrap();
             assert_eq!(s.n(), 5);
+        }
+    }
+
+    #[test]
+    fn a_skin_keeps_a_shallow_rational_section_exact() {
+        let w = 0.99965;
+        let mut cs: Vec<Curve> = (0..4)
+            .map(|i| {
+                let z = f64::from(i) * 200.0;
+                Curve::new(
+                    vec![
+                        CPoint::new(0.0, 0.0, z, 1.0),
+                        CPoint::new(75.0 * w, 9.0 * w, z * w, w),
+                        CPoint::new(150.0, 15.0, z, 1.0),
+                    ],
+                    2,
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+                .unwrap()
+            })
+            .collect();
+        let expected = cs[0].eval(0.5, Side::Left).unwrap();
+        let mut opt = SkinBoundaryOptions {
+            deg: 3,
+            dir: Direction::U,
+            cmp: true,
+            ..SkinBoundaryOptions::default()
+        };
+        let surface = create_skin_srf_boundary_continuity(&mut cs, &mut opt).unwrap();
+        let actual = surface.eval(0.0, 0.5, Side::Left, Side::Left).unwrap();
+        assert!(
+            cs[0].is_rational(),
+            "the section's unequal weights must be kept"
+        );
+        assert!(
+            (actual - expected).length() < 1e-9,
+            "skin {actual:?}, section {expected:?}"
+        );
+    }
+
+    #[test]
+    fn a_skin_keeps_a_shallow_rational_rail_exact() {
+        let w = 0.99965;
+        let rail = Curve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(w, 0.0, 3.0 * w, w),
+                CPoint::new(0.0, 0.0, 6.0, 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let ts = vec![0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let mut cs: Vec<Curve> = ts
+            .iter()
+            .map(|&t| {
+                let p = rail.eval(t, Side::Left).unwrap();
+                Curve::new(
+                    vec![
+                        CPoint::new(p.x, p.y, p.z, 1.0),
+                        CPoint::new(p.x + 3.0, p.y, p.z, 1.0),
+                    ],
+                    1,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )
+                .unwrap()
+            })
+            .collect();
+        let sections = cs.clone();
+        let expected = rail.eval(0.5, Side::Left).unwrap();
+        let mut opt = SkinBoundaryOptions {
+            rail: Some([Some(rail), None]),
+            ts: Some(ts.clone()),
+            deg: 3,
+            dir: Direction::U,
+            cmp: true,
+            ..SkinBoundaryOptions::default()
+        };
+        let surface = create_skin_srf_boundary_continuity(&mut cs, &mut opt).unwrap();
+        let actual = surface.eval(0.5, 0.0, Side::Left, Side::Left).unwrap();
+        assert!(
+            (actual - expected).length() < 1e-9,
+            "skin {actual:?}, rail {expected:?}"
+        );
+        // The rail and the sections share a homogeneous endpoint. Test the
+        // section inside the sheet as well as the rail along its edge.
+        for (t, section) in ts.into_iter().zip(sections) {
+            for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let point = surface.eval(t, v, Side::Left, Side::Left).unwrap();
+                let expected = section.eval(v, Side::Left).unwrap();
+                assert!(
+                    (point - expected).length() < 1e-9,
+                    "skin {point:?}, section {expected:?} at ({t}, {v})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_skin_keeps_a_shallow_rational_derivative_strip() {
+        let w = 0.99965;
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let mut cs: Vec<Curve> = (0..4)
+            .map(|i| {
+                let z = f64::from(i);
+                Curve::new(
+                    (0..3)
+                        .map(|j| CPoint::new(f64::from(j), 0.0, z, NOW))
+                        .collect(),
+                    2,
+                    knots.clone(),
+                )
+                .unwrap()
+            })
+            .collect();
+        // At the attached boundary u=1 all weights are 1. On u=0 the middle
+        // weight is w, so at v=1/2 the boundary's cross derivative is exactly
+        // (0, 0, (1+w)/2), by the rational quotient rule.
+        let strip = Surface::new(
+            vec![
+                vec![
+                    CPoint::new(0.0, 0.0, -1.0, 1.0),
+                    CPoint::new(w, 0.0, -w, w),
+                    CPoint::new(2.0, 0.0, -1.0, 1.0),
+                ],
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                    CPoint::new(2.0, 0.0, 0.0, 1.0),
+                ],
+            ],
+            1,
+            2,
+            vec![0.0, 0.0, 1.0, 1.0],
+            knots,
+        )
+        .unwrap();
+        let expected = (1.0 + w) / 2.0;
+        let mut opt = SkinBoundaryOptions {
+            der: Some([Some(strip), None]),
+            cnt: [BoundaryContinuity::C1; 2],
+            ts: Some(vec![0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]),
+            deg: 3,
+            dir: Direction::U,
+            cmp: true,
+            ..SkinBoundaryOptions::default()
+        };
+        let surface = create_skin_srf_boundary_continuity(&mut cs, &mut opt).unwrap();
+        let d = surface
+            .derivs(0.0, 0.5, Side::Left, Side::Left, false, 1, 1)
+            .unwrap();
+        assert!(
+            (d[1][0].z - expected).abs() < 1e-9,
+            "skin derivative {:?}, expected z {expected}",
+            d[1][0]
+        );
+    }
+
+    #[test]
+    fn two_rails_with_distinct_weights_keep_multispan_sections() {
+        let w = 0.99965;
+        let rail = Curve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(w, 0.0, 3.0 * w, w),
+                CPoint::new(0.0, 0.0, 6.0, 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let right = Curve::new(
+            vec![
+                CPoint::new(3.0, 0.0, 0.0, 1.0),
+                CPoint::new(3.0, 0.0, 3.0, 1.0),
+                CPoint::new(3.0, 0.0, 6.0, 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        for same_bounds in [true, false] {
+            let ts = vec![0.0, 0.2, 0.65, 1.0];
+            let mut sections: Vec<_> = ts
+                .iter()
+                .enumerate()
+                .map(|(index, &t)| {
+                    let end = if index == 2 && !same_bounds {
+                        1.0 + 5e-13
+                    } else {
+                        1.0
+                    };
+                    let left = rail.eval(t, Side::Left).unwrap();
+                    let right = right.eval(t, Side::Left).unwrap();
+                    Curve::new(
+                        vec![
+                            CPoint::new(left.x, left.y, left.z, NOW),
+                            CPoint::new(1.0, 0.5, right.z, NOW),
+                            CPoint::new(2.0, -0.3, right.z, NOW),
+                            CPoint::new(right.x, right.y, right.z, NOW),
+                        ],
+                        2,
+                        vec![0.0, 0.0, 0.0, 0.5 * end, end, end, end],
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let original = sections.clone();
+            let mut opt = SkinBoundaryOptions {
+                rail: Some([Some(rail.clone()), Some(right.clone())]),
+                ts: Some(ts.clone()),
+                dir: Direction::U,
+                deg: 3,
+                cmp: same_bounds,
+                ..SkinBoundaryOptions::default()
+            };
+            let mut maps: Vec<_> = sections
+                .iter()
+                .map(|c| Some(KnotMap::identity(c.knots())))
+                .collect();
+            let skin = create_skin_srf_boundary_continuity_mapped(
+                &mut sections,
+                &mut opt,
+                Some(&mut maps),
+            )
+            .unwrap();
+            for t in [0.0, 0.35, 0.8, 1.0] {
+                for (v, rail) in [(0.0, &rail), (1.0, &right)] {
+                    let actual = skin.eval(t, v, Side::Left, Side::Left).unwrap();
+                    let expected = rail.eval(t, Side::Left).unwrap();
+                    assert!((actual - expected).length() < 1e-9);
+                }
+            }
+            for (&t, (source, map)) in ts.iter().zip(original.iter().zip(&maps)) {
+                // The positive projective parameter change matches the endpoint
+                // weight of the left rail and leaves the right endpoint at 1.
+                let left_weight = 1.0 + 2.0 * t * (1.0 - t) * (w - 1.0);
+                let end_scale = left_weight.sqrt().recip();
+                let (_, end) = source.param_bounds();
+                for s in [0.25, 0.5, 0.75] {
+                    let v = s / (end_scale + (1.0 - end_scale) * s);
+                    let actual = skin.eval(t, v, Side::Left, Side::Left).unwrap();
+                    let expected = source.eval(s * end, Side::Left).unwrap();
+                    assert!(
+                        (actual - expected).length() < 1e-9,
+                        "({t}, {v}) measured {actual:?}, expected {expected:?}"
+                    );
+                }
+                let mapped = map.as_ref().unwrap().get(0.5 * end).unwrap();
+                assert!((mapped - 1.0 / (1.0 + end_scale)).abs() < 1e-12);
+            }
         }
     }
 

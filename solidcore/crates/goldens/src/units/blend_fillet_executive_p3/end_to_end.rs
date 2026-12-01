@@ -1579,6 +1579,139 @@ pub(super) fn surface_surface_rust(input: &SurfaceSurface) -> Result<Output, Har
 mod tests {
     use super::output;
 
+    #[test]
+    fn round_rail_stays_on_the_support_at_a_collapsed_end() {
+        use solidcore::math::Point3;
+        use solidcore::query::api_queries::edge_trim_gap_bound;
+        use solidcore::topology::brep::{p1, p2::is_manifold_solid};
+        use solidcore::topology::edge;
+        use solidcore::Kernel;
+
+        let case = crate::case::regression_case(
+            &super::super::Runner,
+            "stubs4-degenerate-brepForFillet2-e5-r0.5",
+        );
+        let inputs: super::super::Inputs = case.parse().expect("round inputs");
+        let input = inputs.real_solid.expect("real solid");
+        let mut k = Kernel::default();
+        let mut body = super::build(&mut k, &input).unwrap().unwrap();
+        let (edges, _) = super::select_edges(&k, &body, &input)
+            .ok()
+            .expect("selected edge");
+        super::apply(&mut k, &mut body, &edges, &input).expect("ordinary round");
+        assert!(is_manifold_solid(&body).unwrap());
+
+        let rail = p1::edges(&body, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| {
+                let record = body.edge(e).unwrap();
+                let Some(curve) = &record.curve else {
+                    return false;
+                };
+                let [start, end] = [record.interval.min(), record.interval.max()]
+                    .map(|u| curve.evaluate_point(&k, u).unwrap());
+                let at_corner = |p: Point3| p.distance(Point3::new(-4.0, 2.0, 22.0)) < 1e-5;
+                let at_other_end = |p: Point3| {
+                    (p.x - 12.0).abs() < 1e-5 && p.z.abs() < 1e-5 && (0.3..0.4).contains(&p.y)
+                };
+                (at_corner(start) && at_other_end(end)) || (at_corner(end) && at_other_end(start))
+            })
+            .expect("contact rail ending on the support boundary");
+        let tolerance = 4e-5;
+        let bound = edge_trim_gap_bound(&k, &body, rail, tolerance)
+            .expect("trim evaluation")
+            .expect("both trim curves meet the rail within the target tolerance");
+        assert!(bound <= tolerance, "trim gap {bound:e}");
+        assert!(edge::tolerance(&body, rail).unwrap() <= 2.0 * tolerance);
+    }
+
+    #[test]
+    fn round_holds_its_radius_on_the_extension_used_for_trimming() {
+        use solidcore::blend::fillet_executive::session::{FilletObject, FilletSession};
+        use solidcore::blend::fillet_geom::p1::FilletSurfaceStorage;
+        use solidcore::surface::surface::SurfaceKind;
+        use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+        use solidcore::topology::brep::{p1, p2::is_manifold_solid};
+        use solidcore::Kernel;
+
+        let case = crate::case::regression_case(
+            &super::super::Runner,
+            "stubs4-degenerate-brepForFillet2-e7-r0.5",
+        );
+        let inputs: super::super::Inputs = case.parse().expect("round inputs");
+        let input = inputs.real_solid.expect("real solid");
+        let mut k = Kernel::default();
+        let mut body = super::build(&mut k, &input).unwrap().unwrap();
+        let (edges, _) = super::select_edges(&k, &body, &input)
+            .ok()
+            .expect("selected edge");
+        super::apply(&mut k, &mut body, &edges, &input).expect("ordinary round");
+        assert!(is_manifold_solid(&body).unwrap());
+        let lines = check_brep(&mut k, &mut body, CheckLevel::Level2)
+            .expect("check round")
+            .lines();
+        assert!(lines.is_empty(), "Level 2: {lines:?}");
+        let kept_end = body
+            .face(p1::faces(&body, None).unwrap()[7])
+            .unwrap()
+            .uv_domain
+            .max()
+            .x;
+
+        let mut source = super::build(&mut k, &input).unwrap().unwrap();
+        let (edges, _) = super::select_edges(&k, &source, &input)
+            .ok()
+            .expect("selected edge");
+        let mut session = FilletSession::new(&mut k, &mut source).unwrap();
+        session
+            .prepare_constant_radius_edges(
+                &mut k,
+                &edges,
+                input.radius,
+                input.xsect,
+                input.continuity,
+                input.thumbweight,
+            )
+            .unwrap();
+        session.create_corners(&mut k, None).unwrap();
+        session.process_smooth_edge_sequences(&mut k).unwrap();
+        session.create_corner_vertices(&mut k).unwrap();
+        session.adjust_corner_topology(&mut k).unwrap();
+        session.calculate_solver_geometry(&mut k).unwrap();
+        let Some(FilletObject::Solver(id)) = session.executive().solvers.first().copied() else {
+            panic!("the round uses a solver");
+        };
+        let solver = session.solver(id).unwrap().base();
+        let geom = session.pseudo_brep().geom(solver.fillet_geoms[0]).unwrap();
+        let centre = geom.center_line_curve.as_ref().expect("traced spine");
+        let Some(FilletSurfaceStorage::Owned(skin)) = &geom.fillet_surface else {
+            panic!("the solver holds its untrimmed skin");
+        };
+        let SurfaceKind::BSpline(net) = skin.kind() else {
+            panic!("the round is a skinned spline");
+        };
+        let full = net.natural_uv_domain();
+        let extension = full.max().x - kept_end;
+        assert!(extension > 10.0, "trimmed away a substantial extension");
+        let radius_tolerance = 4e-5;
+        assert!(solver.approx_tol_3d <= radius_tolerance);
+        for i in 0..=96 {
+            let u = kept_end + extension * (f64::from(i) / 96.0);
+            let c = centre.evaluate_point(&k, u).unwrap();
+            for j in 0..=8 {
+                let v = full.evaluate(0.0, f64::from(j) / 8.0).y;
+                let uv = solidcore::math::Point2::new(u, v);
+                let p = skin.evaluate_point(&k, uv).unwrap();
+                let error = (p.distance(c) - input.radius).abs();
+                assert!(
+                    error <= radius_tolerance,
+                    "radius error {error:e} at ({u}, {v}), on the pre-trim extension"
+                );
+            }
+        }
+    }
+
     fn variable_input() -> super::RealSolid {
         serde_json::from_value(serde_json::json!({
             "dimensions": [10,20,30], "radius": 0.5, "radius_end": 2.0,

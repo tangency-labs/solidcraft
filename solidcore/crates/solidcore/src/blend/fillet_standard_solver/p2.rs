@@ -2718,6 +2718,91 @@ impl CircularCrossSectionFsg {
         *center_line = b;
         r
     }
+    /// Refines a circular skin at a collapsed end until its full fitting domain
+    /// meets the radius tolerance about the traced centre line. Knot insertion
+    /// leaves the input rails' geometry unchanged. A trial is installed only
+    /// after it passes the bound, so an unprovable fit keeps the previous result.
+    pub(crate) fn create_radius_checked_skin(
+        &self,
+        k: &Kernel,
+        tolerance: f64,
+        radius: f64,
+        centre: &mut BSplineCurve,
+        rails: [&mut BSplineCurve; 2],
+    ) -> Result<BSplineSurface> {
+        use crate::blend::fillet_intersector::round_within_radius;
+        let [left, right] = rails;
+        let trial = |cl: &mut BSplineCurve, a: &mut BSplineCurve, b: &mut BSplineCurve| {
+            self.create_surface(k, tolerance, FilletSolverType::ConstRadius, cl, a, b)
+        };
+        let span = left.natural_interval();
+        let collapsed = !self.approximate_arcs
+            && !self.mirror
+            && !self.complement
+            && [span.min(), span.max()].into_iter().any(|t| {
+                left.evaluate_point(t)
+                    .ok()
+                    .zip(right.evaluate_point(t).ok())
+                    .is_some_and(|(a, b)| a.distance(b) < tolerance)
+            });
+        if !collapsed {
+            return trial(centre, left, right);
+        }
+        // Start each fit from the same curves, before the skin synchronizes
+        // knots or moves a shared endpoint.
+        let [source, a, b] = [centre.copy(), left.copy(), right.copy()];
+        let original = trial(centre, left, right)?;
+        let radius_check = |skin: &BSplineSurface, cl: &BSplineCurve| match round_within_radius(
+            k, skin, cl, radius, tolerance,
+        ) {
+            Ok(within) => Ok(Some(within)),
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+            Err(_) => Ok(None),
+        };
+        if radius_check(&original, centre)? != Some(false) {
+            return Ok(original);
+        }
+        const FIT: &str = "blend::fillet_standard_solver::p2::create_radius_checked_skin";
+        for parts in [2_u32, 4] {
+            k.check_cancelled(FIT)?;
+            let refit = || -> Result<_> {
+                let mut cl = source.copy();
+                let [mut a, mut b] = [a.copy(), b.copy()];
+                for rail in [&mut a, &mut b] {
+                    let (knots, _) = rail.knots(None)?;
+                    for pair in knots.windows(2) {
+                        let [first, last] = *pair else {
+                            continue;
+                        };
+                        for i in 1..parts {
+                            let t = first + (last - first) * f64::from(i) / f64::from(parts);
+                            if t > first && t < last {
+                                rail.insert_one_knot(t, 1)?;
+                            }
+                        }
+                    }
+                }
+                let skin = trial(&mut cl, &mut a, &mut b)?;
+                Ok((skin, cl, a, b))
+            };
+            match refit() {
+                Ok((skin, cl, a, b)) => {
+                    if radius_check(&skin, &cl)? == Some(true) {
+                        *centre = cl;
+                        *left = a;
+                        *right = b;
+                        return Ok(skin);
+                    }
+                }
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                    return Err(e)
+                }
+                _ => {}
+            }
+        }
+        k.check_cancelled(FIT)?;
+        Ok(original)
+    }
 }
 
 /// What [`CircularCrossSectionFsg::piecewise_surface`] needs to build each piece of a

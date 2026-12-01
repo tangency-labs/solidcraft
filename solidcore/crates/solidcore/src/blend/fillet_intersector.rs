@@ -118,6 +118,7 @@
 //! - **Not ported.** `Dump` and the `SM_DEBUG_CODE` drawing blocks; `SM_ASSERT`s.
 
 mod skin_bound;
+pub(crate) use skin_bound::round_within_radius;
 
 use crate::blend::fillet_custom_solver::{offset_evaluate_1st, ConstantRadiusAssistedFs};
 use crate::blend::fillet_geom::p1::{set_rail_curve, FilletBrep, FilletGeomId};
@@ -545,6 +546,11 @@ pub trait FilletSolverOps {
         None
     }
 
+    /// The unextended contact surface, when the solver owns one.
+    fn rail_base_surface(&self, _rail: usize) -> Option<&Surface> {
+        None
+    }
+
     /// `GetSurface(rail)->Evaluate1stDerivatives(uv, TRUE, TRUE, ..)`: the point and
     /// first partials of the rail's offset surface.
     ///
@@ -903,6 +909,10 @@ impl FilletSolverOps for ConstantRadiusAssistedFs {
         Ok(false)
     }
 
+    fn rail_base_surface(&self, rail: usize) -> Option<&Surface> {
+        self.surface(rail).ok().map(|offset| offset.base_surface())
+    }
+
     fn rail_surface_evaluate_1st_derivatives(
         &mut self,
         k: &Kernel,
@@ -1125,6 +1135,37 @@ pub fn flush_crv(
     // set output
     curves.push(new_bsp);
     Ok(())
+}
+
+/// A rail ending on an open support boundary must approach it from the
+/// retained side if its next station is inside. An outward-facing Hermite
+/// handle at that endpoint gives the cubic an excursion through the boundary,
+/// regardless of the span length. Suppress its normal component in both UV
+/// and the lifted three-dimensional rail. A genuinely extended station, or
+/// a seam across a closed parameter direction, may lie on the other side.
+fn inward_rail_tangent(
+    k: &Kernel,
+    base: &Surface,
+    end: Point2,
+    next: Point2,
+    tangent: Vec2,
+) -> Result<Vec2> {
+    let SurfaceKind::BSpline(net) = base.kind() else {
+        return Ok(tangent);
+    };
+    let dom = net.natural_uv_domain();
+    let clamp = |t: f64, x: f64, other: f64, lo: f64, hi: f64, dir| -> Result<f64> {
+        let crosses = (x == lo && other >= lo && t < 0.0) || (x == hi && other <= hi && t > 0.0);
+        if crosses && !base.is_closed(k, &dom, dir, None, false)?.0 {
+            return Ok(0.0);
+        }
+        Ok(t)
+    };
+    use crate::nurbs::b_spline_surface::SurfParamType::{U, V};
+    Ok(Vec2::new(
+        clamp(tangent.x, end.x, next.x, dom.min().x, dom.max().x, U)?,
+        clamp(tangent.y, end.y, next.y, dom.min().y, dom.max().y, V)?,
+    ))
 }
 
 /// `sm_FindGuessMidTsectPnt`: prorates `curr` and `next` at fraction `f0` into
@@ -2884,8 +2925,16 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             for (rail, s) in SRFS.into_iter().enumerate() {
                 let uv1 = tsp_last.uv_pos(s);
                 let uv4 = tsp_curr.uv_pos(s);
-                let der1 = tsp_last.uv_deriv(s) * scale;
-                let der2 = tsp_end.uv_deriv(s) * scale;
+                let mut der1 = tsp_last.uv_deriv(s) * scale;
+                let mut der2 = tsp_end.uv_deriv(s) * scale;
+                if let Some(base) = solver.rail_base_surface(rail) {
+                    if i == 0 {
+                        der1 = inward_rail_tangent(k, base, uv1, uv4, der1)?;
+                    }
+                    if i + 2 == count {
+                        der2 = -inward_rail_tangent(k, base, uv4, uv1, -der2)?;
+                    }
+                }
 
                 // Convert from Hermite to Bezier.
                 let uv2 = uv1 + der1 / 3.0;
