@@ -214,12 +214,22 @@ fn along(
 ) -> Result<Option<Extended>> {
     let (a, b, swapped) = pb.definition_map();
     let t_of = |q: f64| a[1] + b[1] * q;
-    if swapped || t_of(dom.min().y) != 0.0 || t_of(dom.max().y) != 1.0 {
+    let (q0, q1) = if swapped {
+        (dom.min().x, dom.max().x)
+    } else {
+        (dom.min().y, dom.max().y)
+    };
+    let (t0, t1) = (t_of(q0), t_of(q1));
+    let t_reversed = if t0 == 0.0 && t1 == 1.0 {
+        false
+    } else if t0 == 1.0 && t1 == 0.0 {
+        true
+    } else {
         return Err(SolidError::Unsupported {
             operation: OP,
-            reason: "a blend is extended along its spine only on its whole section, s along u",
+            reason: "a blend is extended along its spine only on its whole section",
         });
-    }
+    };
     let def = pb.definition();
     let [seed, _] = &def.seeds;
     let sigma = seed.knots(None)?.0;
@@ -260,33 +270,49 @@ fn along(
     let rate = b[0].abs();
     // the shortest span the net's knot fixup keeps where two pieces join, as at the side
     let least = source.least_step()?;
+    // average span length in s of the source definition, used to pace multi-span
+    // continuations past the end station so each added cubic span stays well-conditioned
+    let avg_span = if sigma.len() >= 2 {
+        (last - first) / ((sigma.len() - 1) as f64)
+    } else {
+        last - first
+    };
+    let least_s = least * rate;
+    // Cache marched spans past `end` across `solve` probes so bracketing/bisection reuses
+    // previously solved spans instead of re-solving from `end` on every probe.
+    let march_cache: std::cell::RefCell<MarchCache> =
+        std::cell::RefCell::new(MarchCache::new(pb.clone(), end, avg_span.max(least_s)));
+    // Cache existing-span solves too (inside [first, last]).
+    let existing_cache: std::cell::RefCell<
+        std::collections::HashMap<usize, Option<DefinitionSpan>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
     // the definition and its spans from the side to s_new for the ask e (in the net's
     // parameter), outward, each with its part `[x, y]` in s
-    let pieces_of = |e: f64| -> Result<Option<(ProceduralBlend, Vec<Piece>)>> {
+    let pieces_of = |e: f64, finalize: bool| -> Result<Option<(ProceduralBlend, Vec<Piece>)>> {
         let ds = e * rate;
         let s_new = if up { s_side + ds } else { s_side - ds };
-        let next = continued_definition(pb, s_new, up)?;
-        let sig = next
-            .definition()
-            .seeds
-            .first()
-            .ok_or_else(op_err)?
-            .knots(None)?
-            .0;
         let (lo, hi) = if up { (s_side, s_new) } else { (s_new, s_side) };
         let mut pieces = Vec::new();
-        for (idx, (sa, sb)) in sig.iter().zip(sig.iter().skip(1)).enumerate() {
+        // 1. Existing spans of the definition between s_side and end.
+        for (idx, (sa, sb)) in sigma.iter().zip(sigma.iter().skip(1)).enumerate() {
             let (x, y) = (sa.max(lo), sb.min(hi));
             if y <= x {
                 continue;
             }
-            // a station that does not solve, a foot off its support or a span not proved:
-            // an ask that does not work, as a weight not positive
-            let span = match span_of_definition(k, &next, idx, target) {
-                Ok(span) if span.certified.is_finite() && feet_on(k, &next, &span)? => span,
-                Ok(_) | Err(SolidError::InvalidInput { .. }) => return Ok(None),
-                Err(e) if e.upstream_status().is_some() => return Ok(None),
-                Err(e) => return Err(e),
+            let cached = existing_cache.borrow().get(&idx).cloned();
+            let span = match cached {
+                Some(Some(sp)) => sp,
+                Some(None) => return Ok(None),
+                None => {
+                    let sp = span_of_ask(span_of_definition(k, pb, idx, target), |span| {
+                        feet_on(k, pb, span)
+                    })?;
+                    existing_cache.borrow_mut().insert(idx, sp.clone());
+                    let Some(sp) = sp else {
+                        return Ok(None);
+                    };
+                    sp
+                }
             };
             let length = (y - x) / rate;
             // a piece clipped shorter than a span the knot fixup keeps (the side just before a
@@ -304,16 +330,31 @@ fn along(
         if !up {
             pieces.reverse();
         }
+        // 2. Continuation past the end station, marched in adaptive cubic spans so long
+        // extensions do not blow up the single-span Hermite error or fail certification.
+        let past_end = (up && s_new > last) || (!up && s_new < first);
+        let next = if past_end {
+            let Some((grown_def, extra)) = march_cache
+                .borrow_mut()
+                .take_to(k, target, s_new, up, rate, least, least_s, finalize)?
+            else {
+                return Ok(None);
+            };
+            pieces.extend(extra);
+            grown_def
+        } else {
+            pb.clone()
+        };
         if pieces.is_empty() {
             return Ok(None);
         }
         Ok(Some((next, pieces)))
     };
     let made = |e: f64| -> Result<Option<Made>> {
-        let Some((_, pieces)) = pieces_of(e)? else {
+        let Some((_, pieces)) = pieces_of(e, false)? else {
             return Ok(None);
         };
-        let (ext, rows) = pieces_rows(&source, &pieces, up)?;
+        let (ext, rows) = pieces_rows(&source, &pieces, up, t_reversed)?;
         // the pieces' own bounds wait for the met ask: here only that they are finite
         for (piece, scale) in &rows {
             if !piece_distance(piece, *scale)?.is_finite() {
@@ -368,17 +409,8 @@ fn along(
     // stations; each piece's bound against its span
     let grown_end = Local::of(out_net, side)?.end()?;
     let e = grown_end - source.end()?;
-    let (mut next, pieces) = pieces_of(e)?.ok_or_else(op_err)?;
-    let past_end = if up {
-        s_side + e * rate > last
-    } else {
-        s_side - e * rate < first
-    };
-    if past_end {
-        let outer = pieces.last().ok_or_else(op_err)?;
-        hermite_seeds(&mut next, &outer.span.stations, up)?;
-    }
-    let (_, rows) = pieces_rows(&source, &pieces, up)?;
+    let (next, pieces) = pieces_of(e, true)?.ok_or_else(op_err)?;
+    let (_, rows) = pieces_rows(&source, &pieces, up, t_reversed)?;
     let mut piece = 0.0_f64;
     for (p, (r, scale)) in pieces.iter().zip(&rows) {
         piece = piece.max(p.span.certified + piece_distance(r, *scale)?);
@@ -403,10 +435,29 @@ fn along(
 /// One span of a definition an extension along its spine runs: the span, the part of it
 /// it runs (`[x, y]` of its own parameter in `[0, 1]`, in s's direction) and that part's
 /// length in the net's parameter.
+#[derive(Clone)]
 struct Piece {
     span: DefinitionSpan,
     part: [f64; 2],
     length: f64,
+}
+
+/// The span an ask along the spine runs (`span`, [`span_of_definition`]'s), or `None` for an
+/// ask that does not work, as a weight not positive: a station that does not solve, a foot
+/// off its support (`feet`, [`feet_on`]) or a span not proved. Work given up (a
+/// cancellation, or a certificate that spent its work budget:
+/// [`SolidError::is_unported_or_cancelled`]) is passed on, never another ask.
+pub(super) fn span_of_ask(
+    span: Result<DefinitionSpan>,
+    feet: impl FnOnce(&DefinitionSpan) -> Result<bool>,
+) -> Result<Option<DefinitionSpan>> {
+    Ok(Some(match span {
+        Ok(span) if span.certified.is_finite() && feet(&span)? => span,
+        Ok(_) | Err(SolidError::InvalidInput { .. }) => return Ok(None),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(e) if e.upstream_status().is_some() => return Ok(None),
+        Err(e) => return Err(e),
+    }))
 }
 
 /// The knots after the source's joint for `pieces` from `end` by `e` in all: each part's
@@ -458,6 +509,7 @@ fn pieces_rows(
     source: &Local,
     pieces: &[Piece],
     up: bool,
+    t_reversed: bool,
 ) -> Result<(Vec<Vec<H>>, Vec<(Vec<(Vec<H>, Vec<H>)>, f64)>)> {
     let mut ext: Vec<Vec<H>> = vec![Vec::new(); source.rows.len()];
     let mut out = Vec::new();
@@ -477,11 +529,18 @@ fn pieces_rows(
         }
         // the span's part at across index j, outward from the joint
         let part = |j: usize| -> Result<[H; 4]> {
+            let span_j = if t_reversed {
+                ld.checked_sub(1)
+                    .and_then(|last| last.checked_sub(j))
+                    .ok_or_else(op_err)?
+            } else {
+                j
+            };
             let mut c = [[0.0; 4]; 4];
             for (i, ci) in c.iter_mut().enumerate() {
                 let at = i
                     .checked_mul(ld)
-                    .and_then(|x| x.checked_add(j))
+                    .and_then(|x| x.checked_add(span_j))
                     .ok_or_else(op_err)?;
                 let (q, w) = (
                     p.span.homog.get(at).ok_or_else(op_err)?,
@@ -704,4 +763,194 @@ fn feet_on(k: &Kernel, pb: &ProceduralBlend, span: &DefinitionSpan) -> Result<bo
         }
     }
     Ok(true)
+}
+
+/// Maximum number of cubic spans added past a blend's end station in a single spine extension.
+const MAX_EXT_SPANS: usize = 32;
+
+/// One marched span past the definition's end station, with the definition after its
+/// certified Hermite seeds were installed.
+struct MarchedSpan {
+    s_start: f64,
+    s_end: f64,
+    span: DefinitionSpan,
+    def_after: ProceduralBlend,
+}
+
+/// Incremental prefix cache of spans marched outward past a blend's end station.
+struct MarchCache {
+    base: ProceduralBlend,
+    start_s: f64,
+    cur_def: ProceduralBlend,
+    s_cur: f64,
+    h_cur: f64,
+    spans: Vec<MarchedSpan>,
+    /// True once further marching past `s_cur` cannot advance (failed certification or hit cap).
+    blocked: bool,
+}
+
+impl MarchCache {
+    fn new(base: ProceduralBlend, start_s: f64, h_init: f64) -> Self {
+        Self {
+            cur_def: base.clone(),
+            base,
+            start_s,
+            s_cur: start_s,
+            h_cur: h_init,
+            spans: Vec::new(),
+            blocked: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_to(
+        &mut self,
+        k: &Kernel,
+        target: f64,
+        s_new: f64,
+        up: bool,
+        rate: f64,
+        least: f64,
+        least_s: f64,
+        finalize: bool,
+    ) -> Result<Option<(ProceduralBlend, Vec<Piece>)>> {
+        let total = (s_new - self.start_s).abs();
+        if total / rate < least {
+            return Ok(None);
+        }
+        // Extend cached prefix until it reaches or passes `s_new`.
+        while if up {
+            self.s_cur < s_new
+        } else {
+            self.s_cur > s_new
+        } {
+            if self.blocked || self.spans.len() >= MAX_EXT_SPANS {
+                self.blocked = true;
+                return Ok(None);
+            }
+            // Always march at the natural adaptive step `self.h_cur` (never shrink `self.h_cur`
+            // because of a small probe `rem`, since the final span is sliced cleanly via `part`).
+            let mut h = self.h_cur.max(least_s);
+            let mut accepted = None;
+            loop {
+                let s_next = if up { self.s_cur + h } else { self.s_cur - h };
+                let span_len = (s_next - self.s_cur).abs();
+                if span_len / rate < least {
+                    break;
+                }
+                let mut cand = continued_definition(&self.cur_def, s_next, up)?;
+                let sig = cand
+                    .definition()
+                    .seeds
+                    .first()
+                    .ok_or_else(op_err)?
+                    .knots(None)?
+                    .0;
+                let idx = if up {
+                    sig.len().checked_sub(2).ok_or_else(op_err)?
+                } else {
+                    0
+                };
+                let span = span_of_ask(span_of_definition(k, &cand, idx, target), |sp| {
+                    feet_on(k, &cand, sp)
+                })?;
+                let can_halve = h * 0.5 >= least_s && self.spans.len() + 1 < MAX_EXT_SPANS;
+                match span {
+                    Some(sp) if !(sp.certified > 2.0 * target && can_halve) => {
+                        hermite_seeds(&mut cand, &sp.stations, up)?;
+                        accepted = Some((cand, sp, s_next, span_len));
+                        break;
+                    }
+                    _ if can_halve => {
+                        h *= 0.5;
+                    }
+                    _ => break,
+                }
+            }
+            let Some((cand, sp, s_next, span_len)) = accepted else {
+                self.blocked = true;
+                return Ok(None);
+            };
+            if sp.certified <= target {
+                self.h_cur = span_len * 1.5;
+            } else {
+                self.h_cur = span_len;
+            }
+            let s_start = self.s_cur;
+            self.s_cur = s_next;
+            self.cur_def = cand.clone();
+            self.spans.push(MarchedSpan {
+                s_start,
+                s_end: s_next,
+                span: sp,
+                def_after: cand,
+            });
+        }
+
+        // Assemble pieces covering [start_s, s_new] from cached spans.
+        let mut pieces = Vec::new();
+        let mut last_full_def = self.base.clone();
+        for ms in &self.spans {
+            let full_len = (ms.s_end - ms.s_start).abs();
+            let past = if up {
+                ms.s_end <= s_new
+            } else {
+                ms.s_end >= s_new
+            };
+            if past {
+                pieces.push(Piece {
+                    span: ms.span.clone(),
+                    part: [0.0, 1.0],
+                    length: full_len / rate,
+                });
+                last_full_def = ms.def_after.clone();
+                if (ms.s_end - s_new).abs() <= 1e-12 * total.max(1.0) {
+                    return Ok(Some((last_full_def, pieces)));
+                }
+            } else {
+                // Partial final span from ms.s_start to s_new.
+                let partial_len = (s_new - ms.s_start).abs();
+                if partial_len / rate < least {
+                    return Ok(None);
+                }
+                if finalize {
+                    let mut cand = continued_definition(&last_full_def, s_new, up)?;
+                    let sig = cand
+                        .definition()
+                        .seeds
+                        .first()
+                        .ok_or_else(op_err)?
+                        .knots(None)?
+                        .0;
+                    let idx = if up {
+                        sig.len().checked_sub(2).ok_or_else(op_err)?
+                    } else {
+                        0
+                    };
+                    let Some(sp) = span_of_ask(span_of_definition(k, &cand, idx, target), |sp| {
+                        feet_on(k, &cand, sp)
+                    })?
+                    else {
+                        return Ok(None);
+                    };
+                    hermite_seeds(&mut cand, &sp.stations, up)?;
+                    pieces.push(Piece {
+                        span: sp,
+                        part: [0.0, 1.0],
+                        length: partial_len / rate,
+                    });
+                    return Ok(Some((cand, pieces)));
+                }
+                let frac = partial_len / full_len;
+                let part = if up { [0.0, frac] } else { [1.0 - frac, 1.0] };
+                pieces.push(Piece {
+                    span: ms.span.clone(),
+                    part,
+                    length: partial_len / rate,
+                });
+                return Ok(Some((ms.def_after.clone(), pieces)));
+            }
+        }
+        Ok(Some((last_full_def, pieces)))
+    }
 }

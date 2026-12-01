@@ -78,9 +78,10 @@ pub struct RevolutionRecord {
 
 /// The analytic kind of a support, a label beside its NURBS form, which is the support's
 /// one geometric truth: the kernel derives the analytic surface from the form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SupportKindRecord {
     /// No analytic kind: a B-spline surface (or a kind the record keeps as its form only).
+    #[default]
     Free,
     /// A plane.
     Plane,
@@ -92,6 +93,14 @@ pub enum SupportKindRecord {
     Sphere,
     /// A torus.
     Torus,
+}
+
+impl SupportKindRecord {
+    /// Whether it is [`Self::Free`], the kind a foot blend's record without a net kind has.
+    #[must_use]
+    pub fn is_free(&self) -> bool {
+        *self == Self::Free
+    }
 }
 
 /// A surface the ball rolls on: a NURBS form (what the stations are solved on) with its
@@ -123,6 +132,12 @@ pub enum RadiusRecord {
     },
     /// A ball whose radius is the x of a curve over the leader's parameter.
     Law(NurbsCurveRecord),
+    /// No ball: a chamfer whose setbacks hold at every station
+    /// ([`ChamferKindRecord::Setbacks`]). The leader is the edge itself, extended past its
+    /// ends and stored as written; the seeds are the feet's (u, v) on each support.
+    Edge,
+    /// The rolling radius is set by the chamfer's equal setbacks at each pair of feet.
+    EqualSetback,
 }
 
 /// How a chamfer's size was asked for (#2486).
@@ -141,13 +156,85 @@ pub enum ChamferSizeRecord {
     Chord(f64),
 }
 
-/// A chamfer's sizes and the wedge angle they were converted to offsets at (#2486).
+/// How a chamfer's sizes hold along its edge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChamferKindRecord {
+    /// Converted to the constant offsets of a ball's centre at the wedge angle `wedge`: the
+    /// sizes hold where that wedge was measured (every record written before the kind).
+    #[default]
+    Offsets,
+    /// Setbacks held at every station: each foot a straight line of its size from the edge, in
+    /// the plane square to the edge (`blend::fillet_section::setback_station`). Its radius is
+    /// [`RadiusRecord::Edge`] and its `wedge` is 0, which no chamfer of offsets has: a reader
+    /// that does not know the kind refuses the wedge rather than read offsets. Its sizes are
+    /// two distances or a chord; a distance and an angle under it is reserved, not defined
+    /// yet (the angle's reference is undecided), and refused. Nothing builds one yet: the
+    /// kernel refuses it when read.
+    Setbacks,
+}
+
+impl ChamferKindRecord {
+    /// Whether it is [`Self::Offsets`], the kind a record without one has.
+    #[must_use]
+    pub fn is_offsets(&self) -> bool {
+        *self == Self::Offsets
+    }
+}
+
+/// A chamfer's sizes and the wedge angle they were converted to offsets at (#2486), or
+/// setbacks held at every station.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ChamferRecord {
     /// The sizes as asked.
     pub size: ChamferSizeRecord,
-    /// The angle between the supports the sizes were converted at.
+    /// The angle between the supports the sizes were converted at; 0 for
+    /// [`ChamferKindRecord::Setbacks`].
     pub wedge: f64,
+    /// How the sizes hold; absent (and not written) for [`ChamferKindRecord::Offsets`], so a
+    /// record of offsets reads and writes as it did before the kind.
+    #[serde(default, skip_serializing_if = "ChamferKindRecord::is_offsets")]
+    pub kind: ChamferKindRecord,
+}
+
+impl ChamferRecord {
+    /// The structural check of a chamfer's numbers: finite; a chamfer of setbacks of two
+    /// distances or a chord, positive, its wedge 0.
+    ///
+    /// # Errors
+    ///
+    /// The [`RecordError`] for `field`.
+    pub fn validate(&self, field: &'static str) -> Result<(), RecordError> {
+        let sizes = match self.size {
+            ChamferSizeRecord::Distances([a, b]) => [a, b, self.wedge],
+            ChamferSizeRecord::DistanceAngle { distance, angle } => [distance, angle, self.wedge],
+            ChamferSizeRecord::Chord(l) => [l, l, self.wedge],
+        };
+        if !all_finite(&sizes) {
+            return Err(refuse(field, "a definition's numbers are finite"));
+        }
+        if self.kind == ChamferKindRecord::Setbacks {
+            let [a, b, _] = sizes;
+            if !(a > 0.0 && b > 0.0) {
+                return Err(refuse(field, "a chamfer of setbacks has positive sizes"));
+            }
+            if self.wedge != 0.0 {
+                return Err(refuse(field, "a chamfer of setbacks has no wedge: it is 0"));
+            }
+            if matches!(self.size, ChamferSizeRecord::DistanceAngle { .. }) {
+                return Err(refuse(
+                    field,
+                    "a chamfer of setbacks by a distance and an angle is not defined yet",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether its sizes are setbacks held at every station.
+    #[must_use]
+    pub fn is_setbacks(&self) -> bool {
+        self.kind == ChamferKindRecord::Setbacks
+    }
 }
 
 /// The affine map from the net's (u, v) to the definition's (s, t):
@@ -379,17 +466,15 @@ impl ProceduralBlendRecord {
             return Err(refuse("definition", "a definition's numbers are finite"));
         }
         if let Some(c) = &d.chamfer {
-            let sizes = match c.size {
-                ChamferSizeRecord::Distances([a, b]) => [a, b, c.wedge],
-                ChamferSizeRecord::DistanceAngle { distance, angle } => [distance, angle, c.wedge],
-                ChamferSizeRecord::Chord(l) => [l, l, c.wedge],
-            };
-            if !all_finite(&sizes) {
-                return Err(refuse(
-                    "definition.chamfer",
-                    "a definition's numbers are finite",
-                ));
-            }
+            c.validate("definition.chamfer")?;
+        }
+        // a chamfer of setbacks has no ball, and only it has none
+        let setbacks = d.chamfer.is_some_and(|c| c.is_setbacks());
+        if setbacks != matches!(d.radius, RadiusRecord::Edge) || (setbacks && d.order != 0) {
+            return Err(refuse(
+                "definition.radius",
+                "a chamfer of setbacks, of order 0, has the edge for its radius, and only it has",
+            ));
         }
         match &d.radius {
             RadiusRecord::Constant { offsets } => {
@@ -401,6 +486,19 @@ impl ProceduralBlendRecord {
                 }
             }
             RadiusRecord::Law(law) => law.validate("definition.radius")?,
+            RadiusRecord::Edge => {}
+            RadiusRecord::EqualSetback => {
+                if d.order != 0
+                    || !matches!(d.chamfer.as_ref().map(|c| (c.size, c.kind)),
+                    Some((ChamferSizeRecord::Distances([a, b]), ChamferKindRecord::Offsets))
+                        if a == b && a > 0.0)
+                {
+                    return Err(refuse(
+                        "definition.radius",
+                        "a local wedge needs an equal-setback chamfer",
+                    ));
+                }
+            }
         }
         d.leader.validate("definition.leader")?;
         for seed in &d.seeds {
@@ -594,6 +692,12 @@ impl ExactRoundRecord {
             if !all_finite(&sizes) {
                 return Err(refuse("chamfer", "an exact round's numbers are finite"));
             }
+            if c.is_setbacks() {
+                return Err(refuse(
+                    "chamfer",
+                    "an exact round's chamfer is of offsets: one of setbacks has no exact class yet",
+                ));
+            }
         } else {
             if self.radius <= 0.0 {
                 return Err(refuse("radius", "the ball's radius is positive"));
@@ -623,6 +727,87 @@ pub enum FaceDefinition {
     Procedural(Box<BlendDefinitionRecord>),
     /// A round of an exact class's definition.
     ExactRound(Box<ExactRoundDefinition>),
+    /// A certified offset sheet's definition `S + d n` (record version 5).
+    Offset(Box<OffsetDefinitionRecord>),
+    /// An offset of a procedural blend by its definition (record version 5).
+    BlendOffset(Box<BlendOffsetRecord>),
+}
+
+/// The definition a certified offset sheet keeps: its base `S`, the signed distance `d` along
+/// the base's normal, the bound its net is certified within of `S + d n`, and the map from the
+/// net's parameters to the base's. Its record is `solidcore-record`'s
+/// `brep::blend::OffsetDefinitionRecord`, field for field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OffsetDefinitionRecord {
+    /// The base S, as stored.
+    pub base: NurbsSurfaceRecord,
+    /// The signed distance d along the base's normal.
+    pub distance: f64,
+    /// The certified bound of the net from `S + d n` at the same parameters.
+    pub bound: f64,
+    /// The map from the net's (u, v) to the base's.
+    pub map: ParameterMapRecord,
+}
+
+impl OffsetDefinitionRecord {
+    /// The structural check: the base as its own check, and the distance, bound and map finite.
+    ///
+    /// # Errors
+    ///
+    /// The first [`RecordError`] met.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        self.base.validate("offset.base")?;
+        let numbers = [
+            self.distance,
+            self.bound,
+            self.map.a[0],
+            self.map.a[1],
+            self.map.b[0],
+            self.map.b[1],
+        ];
+        if !all_finite(&numbers) {
+            return Err(refuse("offset", "a definition's numbers are finite"));
+        }
+        Ok(())
+    }
+}
+
+/// An offset of a procedural blend by its definition: the blend kept whole, the signed distance
+/// along its definition's normal, and the bound its net is certified within. Its record is
+/// `solidcore-record`'s `brep::blend::BlendOffsetRecord`, field for field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlendOffsetRecord {
+    /// The blend whose definition is offset: its definition S and its net B.
+    pub blend: ProceduralBlendRecord,
+    /// The signed distance d along S's normal.
+    pub distance: f64,
+    /// The bound G is certified within of `B + d n_B`, proved again on read.
+    pub net_bound: f64,
+}
+
+impl BlendOffsetRecord {
+    /// The structural check: the blend, the distance finite and not zero, the bound finite and
+    /// not negative.
+    ///
+    /// # Errors
+    ///
+    /// The first [`RecordError`] met.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        self.blend.validate()?;
+        if !(self.distance.is_finite() && self.distance != 0.0) {
+            return Err(refuse(
+                "blend_offset.distance",
+                "an offset's distance is finite and not zero",
+            ));
+        }
+        if !(self.net_bound.is_finite() && self.net_bound >= 0.0) {
+            return Err(refuse(
+                "blend_offset.net_bound",
+                "a bound is finite and not negative",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// An [`ExactRoundRecord`] without its net's form, which is the face's surface: the definition
@@ -661,6 +846,36 @@ pub enum CornerRecord {
     Setback(SetbackCornerRecord),
     /// A Mixed corner's face.
     Mixed(Box<MixedCornerRecord>),
+    /// A tight-corner bridge patch (#17346 / solidcore#2546).
+    TightCorner(Box<TightCornerRecord>),
+}
+
+/// A tight-corner bridge patch (#17346 / solidcore#2546): a round of radius `round_radius` (`R >= r`)
+/// crossing a same-convexity vertical cylinder of radius `corner_radius` (`r`) between two
+/// planar walls square to the base plane, its net the exact `3 x 3` rational biquadratic patch
+/// derived from the four actual support faces (`base`, `cylinder`, `walls`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TightCornerRecord {
+    /// The base plane face (floor / top plane `F`).
+    pub base: SupportRecord,
+    /// The vertical corner cylinder face `Cr` of radius `r`.
+    pub cylinder: SupportRecord,
+    /// The two flanking planar wall faces `[W1, W2]` in `u = 0, u = 1` order.
+    pub walls: [SupportRecord; 2],
+    /// Point `O_r` on the cylinder's axis, lying in the base plane.
+    pub axis_origin: [f64; 3],
+    /// Unit ball-side normal of the base plane.
+    pub base_normal: [f64; 3],
+    /// Unit ball-side normals `[n_1, n_2]` of the two flanking walls.
+    pub wall_normals: [[f64; 3]; 2],
+    /// Radius `r > 0` of the vertical corner cylinder.
+    pub corner_radius: f64,
+    /// Radius `R >= r` of the crossing round.
+    pub round_radius: f64,
+    /// The construction tolerance.
+    pub tol: f64,
+    /// The net, the exact `3 x 3` rational biquadratic patch.
+    pub net: NurbsSurfaceRecord,
 }
 
 /// A Swept turn (#2488): the end section of its two rounds revolved about the side edge,
@@ -1104,6 +1319,28 @@ impl CornerRecord {
                 }
                 r.net.validate("net")
             }
+            Self::TightCorner(r) => {
+                corner_surface(&r.base, "base")?;
+                corner_surface(&r.cylinder, "cylinder")?;
+                corner_surface(&r.walls[0], "walls")?;
+                corner_surface(&r.walls[1], "walls")?;
+                let [n0, n1] = r.wall_normals;
+                if !points_finite(&[r.axis_origin, r.base_normal, n0, n1])
+                    || !all_finite(&[r.corner_radius, r.round_radius, r.tol])
+                {
+                    return Err(refuse(
+                        "tight_corner",
+                        "a tight corner's numbers are finite",
+                    ));
+                }
+                if !(r.corner_radius > 0.0 && r.round_radius >= r.corner_radius && r.tol > 0.0) {
+                    return Err(refuse(
+                        "radius",
+                        "a tight corner requires 0 < corner_radius <= round_radius and positive tol",
+                    ));
+                }
+                r.net.validate("net")
+            }
         }
     }
 }
@@ -1244,6 +1481,158 @@ impl SectionBlendRecord {
         }
         if !all_finite(&self.crown) {
             return Err(refuse("crown", "a crown is finite"));
+        }
+        let motions_finite = self.motions.iter().all(|m| {
+            points_finite(&[m.origin, m.x_axis, m.y_axis]) && m.scale.is_none_or(|s| all_finite(&s))
+        });
+        if !motions_finite {
+            return Err(refuse("motions", "a motion's numbers are finite"));
+        }
+        Ok(())
+    }
+}
+
+/// How a weld bead's span ends (`blend::weld_bead::BeadEnd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BeadEndRecord {
+    /// Cut off square to the joint, in the station's plane.
+    Square,
+    /// A 45-degree ramp down to the end's point on the joint.
+    Taper,
+    /// Rounded within one bead reach.
+    Round,
+}
+
+/// A shaped end's leg law (`blend::foot_blend::FootRamp`): the face's piece is the end's zone,
+/// from `full` (the whole section) to `tip` (the root alone), the legs and the sagitta the
+/// weld's times the shape's share between.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FootRampRecord {
+    /// Where the whole section stands, the leader's parameter.
+    pub full: f64,
+    /// Where the bead ends in a point on the root, the leader's parameter.
+    pub tip: f64,
+    /// The shape: `Taper` or `Round`.
+    pub end: BeadEndRecord,
+}
+
+/// A foot blend's section face (`blend::foot_blend`, a weld bead's, #15129): its definition
+/// (the supports and the face's side on each, the leader and the face's piece of it, the legs,
+/// the sagitta, the weld's spans and end shapes, the face's leg law at a shaped end, the fit
+/// tolerance and the motions its net took) and its net. A kind of its own, not fields added to an older record, so no reader
+/// that predates it can read a bead as another kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FootBlendRecord {
+    /// The supports S1, S2, by value (faces: NURBS forms with their kinds).
+    pub supports: [SupportRecord; 2],
+    /// Each face's side, `+1` or `-1`: the face leaves the root along `side (n x e')`, `n` the
+    /// support's own normal there and `e'` the leader's tangent.
+    pub sides: [f64; 2],
+    /// The leader: the joint edge's curve as its B-spline form.
+    pub leader: NurbsCurveRecord,
+    /// The face's piece of the leader's parameter, `a < b`.
+    pub interval: [f64; 2],
+    /// The legs on S1 and S2, straight from the root to the toe.
+    pub legs: [f64; 2],
+    /// The arc's height over the chord: `> 0` convex, `< 0` concave, 0 the chord.
+    pub sagitta: f64,
+    /// The weld's spans along the leader, as its parameters, ascending and not overlapping
+    /// ([`crate::surface::procedural_blend::bead::BeadSpan::along`] joins two that touch); the face's
+    /// piece lies in one of them.
+    pub spans: Vec<[f64; 2]>,
+    /// The end shape at each span's start and end.
+    pub ends: [BeadEndRecord; 2],
+    /// The face's leg law, where its piece is a shaped end's zone; absent elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp: Option<FootRampRecord>,
+    /// The fit tolerance the net was made to (checked at samples, not proved).
+    pub tol: f64,
+    /// The motions, in order.
+    pub motions: Vec<MotionRecord>,
+    /// The net: a B-spline surface, or the NURBS form of the plane that carries the face
+    /// (`net_kind`).
+    pub net: NurbsSurfaceRecord,
+    /// The net's kind, a label beside its form: [`SupportKindRecord::Free`], a B-spline
+    /// surface, or [`SupportKindRecord::Plane`], the plane a copy of a flat bead's face is
+    /// (the definition's net is proved to lie in it). Absent (and not written) for a
+    /// B-spline net, so such a record reads and writes as it did before the kind.
+    #[serde(default, skip_serializing_if = "SupportKindRecord::is_free")]
+    pub net_kind: SupportKindRecord,
+}
+
+impl FootBlendRecord {
+    /// The structural check: the supports NURBS forms (a foot blend runs on faces), the leader
+    /// and the net as their own checks, the net's kind free or a plane, the sides `+1` or `-1`, the legs and the tolerance
+    /// finite and positive, the sagitta finite, the piece and the spans finite, each `a < b`,
+    /// the spans ascending and not overlapping (they may touch) and the piece inside one of
+    /// them, a leg law's ends the piece's (its tip one of them) and its shape tapered or
+    /// rounded, and the motions' numbers finite. The rebuild checks what the numbers mean (the piece on the leader, the feet, the
+    /// net against its rebuild).
+    ///
+    /// # Errors
+    ///
+    /// The first [`RecordError`] met.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        for support in &self.supports {
+            match support {
+                SupportRecord::Nurbs {
+                    form, revolution, ..
+                } => validate_support_form(form, revolution.as_ref(), "supports")?,
+                SupportRecord::Blend(_) => {
+                    return Err(refuse("supports", "a foot blend's supports are faces"))
+                }
+            }
+        }
+        self.leader.validate("leader")?;
+        self.net.validate("net")?;
+        if !matches!(
+            self.net_kind,
+            SupportKindRecord::Free | SupportKindRecord::Plane
+        ) {
+            return Err(refuse(
+                "net_kind",
+                "a foot blend's net is a B-spline surface or a plane",
+            ));
+        }
+        if !self.sides.iter().all(|s| *s == 1.0 || *s == -1.0) {
+            return Err(refuse("sides", "a side is +1 or -1"));
+        }
+        if !self.legs.iter().all(|z| z.is_finite() && *z > 0.0) {
+            return Err(refuse("legs", "a leg is finite and positive"));
+        }
+        if !(self.tol.is_finite() && self.tol > 0.0) {
+            return Err(refuse("tol", "the tolerance is finite and positive"));
+        }
+        if !self.sagitta.is_finite() {
+            return Err(refuse("sagitta", "the sagitta is finite"));
+        }
+        let piece = |[a, b]: [f64; 2]| a.is_finite() && b.is_finite() && a < b;
+        if !piece(self.interval) {
+            return Err(refuse("interval", "a piece is finite with a < b"));
+        }
+        if !self.spans.iter().all(|s| piece(*s))
+            || !self
+                .spans
+                .windows(2)
+                .all(|w| matches!(w, [[_, end], [start, _]] if end <= start))
+        {
+            return Err(refuse(
+                "spans",
+                "spans are finite, a < b, ascending and not overlapping (they may touch)",
+            ));
+        }
+        let [a, b] = self.interval;
+        if !self.spans.iter().any(|[s, t]| *s <= a && b <= *t) {
+            return Err(refuse("interval", "the piece lies in one of the spans"));
+        }
+        if let Some(r) = self.ramp {
+            let ends = [r.full.min(r.tip), r.full.max(r.tip)];
+            if ends != [a, b] || r.end == BeadEndRecord::Square {
+                return Err(refuse(
+                    "ramp",
+                    "a leg law runs over its face's piece, tapered or rounded",
+                ));
+            }
         }
         let motions_finite = self.motions.iter().all(|m| {
             points_finite(&[m.origin, m.x_axis, m.y_axis]) && m.scale.is_none_or(|s| all_finite(&s))

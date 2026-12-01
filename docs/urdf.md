@@ -5,7 +5,10 @@ Description Format), the format ROS, Gazebo, Isaac Sim, PyBullet and MuJoCo read
 becomes a link with its mesh, mass and inertia. Each joint becomes a URDF joint, or a short
 chain of them, that moves the parts the way SolidCraft does.
 
-- **Desktop:** **File → Export URDF…**
+- **Desktop:** **File → Export URDF…** goes straight to the save picker and writes the URDF older
+  versions wrote. **Export URDF with Options** (`file.export_urdf_options`, from command search) asks for the
+  options below first. Its dialog remembers **Couple motion links** and **Write meshes where the
+  prefix points** for the next export; both are off by default.
 - **Commands:** `file.export {"path": "robot.urdf"}` (or `"format": "urdf"`)
 - **MCP:** the `export` tool with a `.urdf` path or `format: "urdf"`
 - **CLI:** `solidcraft-cli run script.json --out robot.urdf`
@@ -14,12 +17,17 @@ URDF always exports the whole assembly, so `bodies` is refused.
 
 ## Files
 
-Next to `robot.urdf` the export writes one binary STL per component, in metres:
+The export writes binary STLs in metres, next to `robot.urdf`. `mesh_prefix` goes before each
+name in the URDF; with `place_meshes` the files are also written where it points (see
+[Parameters](#parameters)):
 
-- `robot-<component>.stl` holds all of the component's bodies. The root component's bodies go
-  in `robot-base.stl`.
-- `robot-<component>-collision.stl` appears only when a component mixes closed solids with
-  open surfaces: it holds the closed ones, which are the collision geometry.
+- `robot-<component>.stl` holds all of the component's bodies, as drawn. The root component's
+  bodies go in `robot-base.stl`. When every body collides as drawn (`mesh`), this file is also
+  the collision mesh.
+- `robot-<component>-collision.stl` holds the bodies that collide as their mesh, written
+  separately whenever the component's collision is not the same as its drawing: some bodies
+  are open surfaces, or other bodies have another collision shape (a box, cylinder, sphere or
+  none).
 - With `images: true`, `robot-<component>-<decal>.dae` and `robot-<component>-<decal>.png` (or
   `.jpg`) appear for each shown picture of the component: a COLLADA mesh with texture
   coordinates, and the decal's image beside it. See [Decals](#decals).
@@ -32,13 +40,40 @@ way, the error names the files already written and the one that failed.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `mesh_prefix` | none | Put before each mesh file name. Leave it empty for loaders that resolve against the URDF's folder (Isaac Sim, PyBullet, MuJoCo, yourdfpy). RViz and other ROS tools need `package://<pkg>/meshes/` or an absolute folder. |
-| `effort` | 1000 | Joint effort limit, in N (sliding) or N m (turning). |
-| `velocity` | 10 | Joint velocity limit, in m/s or rad/s. |
+| `mesh_prefix` | none | Put before each mesh file name, and with `place_meshes` where the meshes are written (see below). Leave it empty for loaders that resolve against the URDF's folder (Isaac Sim, PyBullet, MuJoCo, yourdfpy). RViz and other ROS tools need `package://<pkg>/meshes/` or an absolute folder. |
+| `effort` | 1000 | Effort limit for joint values with none saved, in N (sliding) or N m (turning). |
+| `velocity` | 10 | Velocity limit for joint values with none saved, in m/s or rad/s. |
 | `images` | false | Also write each picture shown on the model as a textured visual; see [Decals](#decals). |
+| `mimic` | false | Write `<mimic>` for motion links. `false` leaves each joint free, as older versions did. The desktop dialog's **Couple motion links** (`urdf_mimic`). |
+| `place_meshes` | false | Write the meshes where `mesh_prefix` points, making the folder. `false` writes them next to the URDF whatever the prefix says, as older versions did; copy them where the prefix points yourself. The desktop dialog's **Write meshes where the prefix points** (`urdf_place_meshes`). |
+| `expand_linked` | false | Expand linked sub-assemblies: read each linked child `.sc` document and put its links, joints, motion limits, motion links, joint dynamics and mass overrides in the tree; see [Linked sub-assemblies](#linked-sub-assemblies). `false` keeps a linked component as one block, as older versions did. |
+| `pose` | current | `current` or `reference` (every joint at its zero, moved into its limits, motion links applied). Accepted for all three robot formats; a URDF always puts its joint origins at zero, so it makes no difference here (it matters for [MJCF](mjcf.md) and [SDF](sdf.md)). |
+| `quality` | standard | How closely the link meshes follow curved faces, as for an STL export: a chord tolerance of 2e-4 (`standard`), 5e-5 (`fine`) or 1e-5 (`finest`) of each body's size. |
+| `chord` | none | Instead of `quality`: one chord tolerance for every body, in mm, from 0.001 to 1000. A coarser chord gives fewer triangles: a Ø3 × 14 mm screw with a Ø5.5 mm head gets about 1 000 triangles at `chord: 0.05`, instead of about 15 000 at `standard`. MuJoCo refuses an STL of more than 200 000 triangles. |
 
-URDF requires `effort` and `velocity` on every moving joint. When they are not given, the
-defaults are written and a warning says so. A value that is not a positive number is refused.
+URDF requires `effort` and `velocity` on every moving joint. A joint's own values come first, then
+these parameters, then the defaults, with a warning naming the joints that used them. A value that
+is not a positive number is refused.
+
+With `place_meshes: true` the meshes go where the URDF says they are, and a missing folder is
+created:
+
+| `mesh_prefix` | Written to |
+|---|---|
+| `meshes/` | `meshes/` next to the URDF |
+| `../meshes/` | `meshes/` beside the URDF's folder |
+| `v1_` | Next to the URDF, with names starting `v1_` |
+| `package://robot/meshes/` | `robot/meshes/` when the URDF is in `robot/` or `robot/urdf/`, otherwise `meshes/` next to the URDF |
+| `file:///opt/robot/meshes/` | That folder (`%20` and the like are decoded; `file:///C:/robot/meshes/` is `C:/robot/meshes/` on Windows) |
+| `https://…` | Next to the URDF, with a warning: copy them there yourself |
+
+## Joint dynamics
+
+`joint.dynamics {joint, index?, effort?, velocity?, damping?, friction?}` saves what a simulator
+reads for one joint value, in the design, in SI units: effort in N or N m, velocity in m/s or rad/s,
+damping in N s/m or N m s/rad, friction in N or N m. Editing a joint shows them under **Dynamics**.
+The joint solver does not use them. `damping` and `friction` are written as `<dynamics>` only where
+set. In a chain, each step uses the values of the joint value it follows.
 
 ## Links
 
@@ -52,9 +87,15 @@ defaults are written and a warning says so. A value that is not a positive numbe
   already taken gets `_2`, `_3` and so on. Joint names are taken first, so a joint keeps the
   name you gave it. Mesh file names are compared without case, since Windows and macOS ignore
   it.
-- **Mass and inertia** come from each body's mesh and material density: the mass in kg, the
-  centre of mass and the inertia tensor about it in the link frame, in kg m². Bodies of the
-  same link combine with the parallel-axis theorem.
+- **Mass and inertia** use the measured volume, centroid and material density of each solid.
+  The inertia uses the standard inertia mesh, scaled to the measured mass. Bodies of the same
+  link combine with the parallel-axis theorem (kg, mm and kg m²). Changing `quality` or `chord`
+  only changes the exported meshes, not these physical properties.
+- **Mass override:** `component.physical_override {component, mass?, com?, inertia?}` replaces the
+  values of a component's own bodies, for a bought motor modelled as a solid block. With only `mass`,
+  the centre of mass stays and the inertia is scaled. Nested components are links of their own and keep
+  theirs. The root design can't take one: move those bodies into a component. Properties and the bill
+  of materials keep showing the mass worked out from the bodies.
 - **Open surfaces** are drawn but add no mass or collision, with a warning naming them.
 - **A link with no mass** (only surfaces, no bodies, or a chain's in-between link) gets a token
   mass of 1e-6 kg and inertia of 1e-12 kg m², because Gazebo drops massless links and breaks
@@ -85,6 +126,14 @@ SolidCraft shows it.
   {visible: false}`, or Show/Hide on it) to keep it out. An image whose data is damaged, or
   whose component is placed nowhere, is left out with a warning.
 
+## Frames
+
+A named joint origin marked as a frame (`joint.origin {..., export_frame: true}`, `joint.origin_frame`, or
+**Export as a robot frame** in the Joint Origin dialog) becomes an empty link named after it, on a
+`fixed` joint to its part's link: a tool tip, a camera or a mount point. It has no mass, because a
+`fixed` joint needs none. An origin that no longer resolves is skipped with a warning. On a component
+placed several times, the frame appears on the first placement.
+
 ## Joints
 
 | SolidCraft joint | URDF |
@@ -108,7 +157,11 @@ SolidCraft shows it.
   reversed, so the values still match.
 - **Limits** are written as `lower <= upper` in radians or metres. A sliding step without a
   limit gets ±1000 m, since URDF requires one, with a warning.
-- **Motion links** are not written as `<mimic>`. Each joint's own value is free in the URDF.
+- **Motion links** (gears, racks, screws and plain links) are written, with `mimic: true`, as `<mimic>` on the driven
+  joint, converted to metres and radians. A chain of links is composed down to its first driver,
+  since many tools accept only a mimic of a joint that is not one itself. A warning names a driven
+  joint left free: a cam (not linear), a cycle, or a driver that is not in the URDF. A driver whose
+  range can exceed the driven joint's limit also gets a warning.
 
 The URDF is written at the design's current joint values, with every part where it is shown,
 including moves not captured yet. The exception is a part the joints place: it exports where its
@@ -136,11 +189,78 @@ parent at their current pose, with a warning when the copied part has a joint. (
 the copies move together, which a URDF could only express with `<mimic>`.) The export stops copying past
 64 levels or 100 000 placements, with a warning.
 
+## Collision shapes
+
+`body.collision {body | component, shape}` saves what a body looks like to a simulator, or use
+**Collision Shape** in its menu:
+
+| Shape | Written as |
+|---|---|
+| `auto` | The body's full mesh, as `mesh` (the default) |
+| `mesh` | The body's full mesh. A component whose bodies are all this shares its visual STL |
+| `box` | A `<box>`: the body's bounding box |
+| `cylinder` | A `<cylinder>` in the bounding box, along whichever side gives the smallest one, as wide as the larger of the other two sides |
+| `sphere` | A `<sphere>` at the bounding box's centre, as wide as its largest side |
+| `none` | No `<collision>`: a screw, a cosmetic part |
+
+The bounding box is the kernel's exact one, in the part's frame. An open surface collides only with a
+shape that gives it a volume. It still adds no mass.
+
+## Linked sub-assemblies
+
+A component linked to another document (`component.link`) is one block by default. With
+`expand_linked: true` the export reads the child document through the same linked-document loader
+and folder scope as the rest of the app, and puts the child's links and joints in the tree. The
+child is joined to the placement link by a fixed joint, and every child element is named
+`<occurrence_path>/<name>`. An occurrence's name carries its number, so the path of a component
+`Arm` placed once is `Arm:1`, and its joint `Shoulder` is `Arm:1/Shoulder`, written
+`Arm_1_Shoulder`; one level deeper it is `Arm:1/Tool:1/J0`, written `Arm_1_Tool_1_J0`. The
+placement's own link keeps the component's name (`Arm`). Names are sanitized for the format (every
+character but letters, digits and `_` becomes `_`) and kept unique, so two names that sanitize
+alike get a numbered suffix (`_2`). The child's motion limits, motion links
+(`<mimic>`), `joint.dynamics` and `component.physical_override` mass, centre of mass and inertia
+come with it. The parent component's own override is ignored, with a warning, when it is expanded.
+
+A child that is missing, outside the folder scope, links back to a document already in the chain,
+nests deeper than 8 levels, or comes after the first 64 linked designs (or the first 4096
+placements of them) stays one welded block, with a warning and its reason in the report. A child
+whose design holds a single part has no sub-assembly to expand and stays one block too.
+
+A link that keeps its design's components (a linked subassembly, `structure: true` on
+`component.insert_design`) already has them in the design, with the joints of its flexible
+occurrences: the export takes them as the design holds them and does not read the child again,
+with a warning when `expand_linked` is on. A flexible occurrence's joints are written between its
+own copies of the occurrences inside it, in its pose, as moving joints. The robot has links for
+a subassembly's first placement only: a further placement of it, and a flexible unit inside a
+subassembly that is placed more than once, is held as a fixed copy of the first, and the joints
+on such a copy are skipped, each with the reason "it is on a flexible copy of a further
+placement". A rigid occurrence is written with its parts fixed on its own link, as the design
+moves it as one.
+
+The reply carries a `report`:
+
+| Field | Meaning |
+|---|---|
+| `expanded` | Each joint written: `name`, `joint`, `occurrence_path`, `kind` |
+| `skipped` | Each joint not written, with its `reason` (loop closure, suppressed, ...) |
+| `welded` | Each component fixed to its parent, with the `reason` |
+
+Without `expand_linked` the file is byte for byte what older versions wrote. The reply carries
+`report` only when `expand_linked` or `pose` is given (with `false` or `current` too); a plain
+export replies as it always did. A relation with no joint in a robot file is written fixed and is
+listed as skipped, not as expanded.
+
+## Warnings about implausible values
+
+The export still writes the file, and warns about:
+
+- an inertia that is not physically possible, usually from a mass override;
+- a moving part with no mass;
+- a collision mesh of more than 50 000 triangles.
+
 ## Not covered
 
-- `<mimic>` for motion links.
-- Simplified collision shapes: the collision mesh is the visual mesh.
 - Images wrapped around curved faces: a decal is a flat image on a plane.
-- SDF and MJCF export, and URDF import.
+- Automatic convex decomposition of a concave part.
+- URDF import. (SDF and MJCF have exports of their own: [SDF](sdf.md), [MJCF](mjcf.md).)
 - Joint motion inside the copies of a component placed several times.
-- Drive dynamics: `effort` and `velocity` are limits you choose.

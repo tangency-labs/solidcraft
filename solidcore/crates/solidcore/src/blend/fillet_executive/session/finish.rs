@@ -49,6 +49,7 @@ use crate::blend::fillet_executive::p3::{
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
+use crate::geom::attribute::{ids, Attribute, Behavior, TagData};
 use crate::geom::object::NotifyOperation;
 use crate::geom::tol::approx_tol3d;
 use crate::kernel::Kernel;
@@ -56,6 +57,9 @@ use crate::surface::procedural_blend::NetScope;
 use crate::topology::brep::{p1, p3};
 use crate::topology::{Brep, BrepId, EdgeId};
 use std::collections::BTreeSet;
+
+mod separate_ends;
+pub(crate) use separate_ends::OP as SEPARATE_ENDS_OP;
 
 const OP: &str = "blend::fillet_executive::session::finish";
 
@@ -685,7 +689,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
                 relations.mates.vertices.record(vertex, other)?;
             }
         }
-        if let Some((edges, faces)) = &self.0.cleanup_kept {
+        if let Some(edges) = &self.0.cleanup_kept {
             // An input edge is kept by its id while it is still the whole input edge, with
             // the ends it had. A split one is not: which of its pieces keeps the id follows
             // the edge's direction, so a part and its mirror image would keep different
@@ -698,7 +702,20 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
                     relations.kept_edges.insert(edge);
                 }
             }
-            relations.kept_faces.clone_from(faces);
+            // #17169: a face is the target's while it carries the target's face mark, so
+            // a face the trim left of a split input face is one whichever piece kept the
+            // id (by its id alone, a round and its mirror image kept different faces).
+            for face in p1::faces(self.0.target, None)? {
+                let key = p3::topology_ref(self.0.target_serial, EntityRef::Face(face)).key;
+                if self
+                    .0
+                    .attributes
+                    .find_attribute(key, ids::FILLET_TARGET_FACE)
+                    .is_some()
+                {
+                    relations.kept_faces.insert(face);
+                }
+            }
         }
         let before = p1::edges(self.0.target, None)?;
         let vertices_before = std::mem::take(&mut self.0.vertices_before);
@@ -875,6 +892,8 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
 impl FilletSession<'_> {
     /// `DoFillet`: refuse uninitialized parameters, create the corners, then
     /// [`Self::do_filleting`], as the generic [`FilletExecutive::do_fillet`].
+    /// A complete constant-section blend can classify the independent Ends
+    /// first and build their groups with these same stages.
     ///
     /// # Errors
     /// The first stage error, with the executive's error info recorded as upstream.
@@ -894,6 +913,9 @@ impl FilletSession<'_> {
     /// [`Self::create_corners`] as solidcore-ops does, opens the same scope.
     pub fn do_fillet(&mut self, k: &mut Kernel) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::do_fillet");
+        if self.finish_separate_ends(k)? {
+            return Ok(());
+        }
         let tolerance = self.net_tolerance(k);
         NetScope::within_mut(k, tolerance, |k| self.do_fillet_within(k))
     }
@@ -1020,7 +1042,57 @@ impl FilletSession<'_> {
         // (not upstream) the blend face log is read after the split, whose faces replace
         // the round's
         let logged = self.take_blend_faces(k, status.is_ok() && split.is_ok());
-        (status, split.and(logged))
+        let unmarked = self.remove_target_face_marks();
+        (status, split.and(logged).and(unmarked))
+    }
+
+    /// WR-459 (#17169): marks each face of the target, as filleting starts, with
+    /// [`ids::FILLET_TARGET_FACE`] (`SM_AB_COPY`, so a split's pieces and a merge's
+    /// survivor carry it): the clean-up after filleting leaves the faces that carry it.
+    fn mark_target_faces(&mut self) -> Result<()> {
+        for face in p1::faces(self.objects.target, None)? {
+            let mark = Attribute::tag(ids::FILLET_TARGET_FACE, TagData::default(), Behavior::Copy);
+            let handle = self.objects.attributes.insert(mark)?;
+            // recorded first, so a failed attach is still destroyed at the end
+            self.objects.cleanup_face_marks.push(handle);
+            let key = self.target_identity(EntityRef::Face(face)).key;
+            self.objects.attributes.add_attribute(key, handle)?;
+        }
+        Ok(())
+    }
+
+    /// Removes every target face mark ([`Self::mark_target_faces`]) when filleting ends,
+    /// whether it succeeded or not, so the target's attributes are as they would be without
+    /// them: the marks set, and the copies the splits and merges made of them.
+    fn remove_target_face_marks(&mut self) -> Result<()> {
+        // the recorded marks go first, so a failed face walk below cannot leak them
+        let mut status = Ok(());
+        for handle in std::mem::take(&mut self.objects.cleanup_face_marks) {
+            if self.objects.attributes.get(handle).is_some() {
+                // (destroyed even after an earlier failure; the first error is kept)
+                let destroyed = self.objects.attributes.destroy(handle);
+                status = status.and(destroyed);
+            }
+        }
+        // then the copies the splits and merges made, found on the target's faces
+        let mut found = Vec::new();
+        for face in p1::faces(self.objects.target, None)? {
+            let key = self.target_identity(EntityRef::Face(face)).key;
+            if let Some(handle) = self
+                .objects
+                .attributes
+                .find_attribute(key, ids::FILLET_TARGET_FACE)
+            {
+                found.push(handle);
+            }
+        }
+        for handle in found {
+            if self.objects.attributes.get(handle).is_some() {
+                let destroyed = self.objects.attributes.destroy(handle);
+                status = status.and(destroyed);
+            }
+        }
+        status
     }
 
     /// [`Self::do_filleting`]'s filleting, without the split at the radius law's corners
@@ -1148,19 +1220,13 @@ impl FilletSession<'_> {
             .into_iter()
             .collect();
         // WR-459: the clean-up after filleting leaves the target's own edges and faces.
-        self.objects.cleanup_kept = if k.fixes.fillet_cleanup_keeps_target_faces {
-            let mut edges = std::collections::BTreeMap::new();
-            for edge in p1::edges(self.objects.target, None)? {
-                let ends = crate::topology::edge::vertices(self.objects.target, edge, None)?;
-                edges.insert(edge, ends);
-            }
-            Some((
-                edges,
-                p1::faces(self.objects.target, None)?.into_iter().collect(),
-            ))
-        } else {
-            None
-        };
+        let mut edges = std::collections::BTreeMap::new();
+        for edge in p1::edges(self.objects.target, None)? {
+            let ends = crate::topology::edge::vertices(self.objects.target, edge, None)?;
+            edges.insert(edge, ends);
+        }
+        self.objects.cleanup_kept = Some(edges);
+        self.mark_target_faces()?;
         // WR-661: the boundary an open result must keep to be kept.
         self.objects.open_input = OpenInput::capture(self.objects.target)?;
         self.with_filleting_context(k, |session, k| {
@@ -1629,9 +1695,11 @@ mod pre_edit_tests {
 
 /// A ball that does not fit a face it rolls on (WR-462, tangency-labs/solidcore#1172; since the
 /// retirement of `fillet_refuse_ball_not_fitting`, judged by `BallIsRegular`, WR-696): a
-/// 60 x 40 x 20 box, its top edge at x = 60 rounded r3, then the round's end arc on the face
-/// y = 40 with the two edges tangent to it (the top edge at y = 40, the vertical edge at
-/// x = 60, y = 40): the ball rolls on the r3 round, so one of radius over 3 does not fit it.
+/// 60 x 40 x 20 box, its top edge at x = 60 rounded r3. Rounding the unjoined r3 end arc alone on
+/// face y = 40 at a radius over 3 is refused before the corners (`BallDoesNotFit`, naming <= 3),
+/// while rounding the full 3-edge tangent chain (end arc plus its two perpendicular straight
+/// flanking edges on y = 40) at R = 3.1 or 7.0 now builds an exact `TightCorner` bridge
+/// (#17346 / solidcore#2546) with closed-form removed volume.
 /// (The box's earlier case, an r5 round on the top edge at y = 40 then the r3 round into
 /// it, rounded the seam the old corner made between the two rounds; the blend corner ends
 /// the r3 round at its smooth vertex instead, so that seam is gone, #2400.)
@@ -1673,16 +1741,36 @@ mod ball_fit_tests {
         nearest.1.unwrap()
     }
 
-    /// The executive's error code after the round of `radius` on the r3 round's end, and its
-    /// result.
-    fn end_round(radius: f64) -> (i32, Result<()>) {
-        let mut k = Kernel::default();
+    fn r3_box(k: &mut Kernel) -> Brep {
         let mut body =
-            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 60.0, 40.0, 20.0)
+            crate::primitive::api_primitives::create_box(k, Point3::ZERO, 60.0, 40.0, 20.0)
                 .unwrap();
-        let e = edge_near(&k, &body, [60.0, 20.0, 20.0]);
-        crate::blend::fillet_executive::api::fillet_edges(&mut k, &mut body, &[e], 3.0, 1, 1, 1.0)
+        let e = edge_near(k, &body, [60.0, 20.0, 20.0]);
+        crate::blend::fillet_executive::api::fillet_edges(k, &mut body, &[e], 3.0, 1, 1, 1.0)
             .unwrap();
+        body
+    }
+
+    /// The executive's error code after rounding only the unjoined r3 end arc on y = 40 at
+    /// `radius`, and its result.
+    fn end_round_arc_only(radius: f64) -> (i32, Result<()>) {
+        let mut k = Kernel::default();
+        let mut body = r3_box(&mut k);
+        let h = 3.0 * core::f64::consts::FRAC_1_SQRT_2;
+        let arc = edge_near(&k, &body, [57.0 + h, 40.0, 17.0 + h]);
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[arc], radius, 1, 1, 1.0)
+            .unwrap();
+        let result = session.do_fillet(&mut k);
+        (session.executive.error.code, result)
+    }
+
+    /// The executive's error code after the round of `radius` on the r3 round's end tangent chain
+    /// on y = 40, its result, and the resulting body.
+    fn end_round_body(radius: f64) -> (i32, Result<()>, Kernel, Brep) {
+        let mut k = Kernel::default();
+        let mut body = r3_box(&mut k);
         // the r3 round's end arc on y = 40 (about (57, 40, 17)) and the edges tangent to it
         let h = 3.0 * core::f64::consts::FRAC_1_SQRT_2;
         let edges: Vec<_> = [
@@ -1698,13 +1786,20 @@ mod ball_fit_tests {
             .prepare_constant_radius_edges(&mut k, &edges, radius, 1, 1, 1.0)
             .unwrap();
         let result = session.do_fillet(&mut k);
-        (session.executive.error.code, result)
+        let code = session.executive.error.code;
+        drop(session);
+        (code, result, k, body)
+    }
+
+    fn end_round(radius: f64) -> (i32, Result<()>) {
+        let (code, result, _, _) = end_round_body(radius);
+        (code, result)
     }
 
     #[test]
     fn a_ball_that_does_not_fit_is_no_room_before_the_corners() {
         for radius in [3.1, 7.0] {
-            let (code, result) = end_round(radius);
+            let (code, result) = end_round_arc_only(radius);
             eprintln!("r{radius}: code {code} {result:?}");
             let Err(SolidError::FilletRefused { reason, fit, .. }) = result else {
                 panic!("r{radius}: {result:?}");
@@ -1716,6 +1811,42 @@ mod ball_fit_tests {
             );
             assert!(fit.size > 0.0 && fit.size <= 3.0, "r{radius}: {}", fit.size);
             assert_eq!(code, NO_ROOM, "r{radius}: NoRoom");
+        }
+    }
+
+    #[test]
+    fn end_round_chain_past_r3_builds_exact_tight_corner() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
+        use crate::topology::brep::p2::is_manifold_solid;
+        use crate::topology::brep::validation::{check_brep, CheckLevel};
+        use core::f64::consts::PI;
+
+        let vol_before = 60.0 * 40.0 * 20.0 - 40.0 * (1.0 - 0.25 * PI) * 9.0;
+        let store = AttributeStore::default();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        for radius in [3.1, 7.0] {
+            let (code, result, mut k, mut body) = end_round_body(radius);
+            result.unwrap_or_else(|e| panic!("r{radius}: {e:?}"));
+            assert_ne!(code, NO_ROOM, "r{radius}");
+            assert!(
+                check_brep(&mut k, &mut body, CheckLevel::Level2)
+                    .unwrap()
+                    .lines()
+                    .is_empty(),
+                "r{radius}: check_brep failed"
+            );
+            assert!(is_manifold_solid(&body).unwrap(), "r{radius}: not manifold");
+            let removed = vol_before - brep_volume(&k, &mut body, 1e-10, &attrs).unwrap();
+            let want = (80.0 - 2.0 * radius) * (1.0 - 0.25 * PI) * radius * radius
+                + (radius / 3.0) * (radius * radius - 9.0 * (1.0 - 0.25 * PI));
+            assert!(
+                (removed - want).abs() <= 1e-9 * want,
+                "r{radius}: removed {removed:.12} want {want:.12}"
+            );
         }
     }
 

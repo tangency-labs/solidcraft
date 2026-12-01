@@ -42,7 +42,10 @@ fn joint(id: u64, a: u64, b: u64) -> Joint {
         exprs: Default::default(),
         offset_xy: [3.0, -4.0],
         captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
         constraint: None,
+        dynamics: Vec::new(),
     }
 }
 
@@ -53,6 +56,7 @@ fn occurrence(id: u64) -> Occurrence {
         parent: 0,
         name: format!("Occurrence{id}"),
         transform: IDENTITY,
+        base_transform: None,
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
@@ -73,22 +77,24 @@ fn documents() -> (Document, Document) {
                     x: Some(XRef::Face { face: "F10:side".into(), pick: None }),
                 },
             ),
+            export_frame: false,
         },
         NamedOrigin {
             name: "Foreign geometry".into(),
             origin: JointOrigin::new(1, Snap::CircleCenter { pick: Vec3::ZERO, face: Some("F99:end".into()), end: None, x: None }),
+            export_frame: false,
         },
-        NamedOrigin { name: "Outside".into(), origin: at(9) },
+        NamedOrigin { name: "Outside".into(), origin: at(9), export_frame: false },
     ];
     source.assembly.links = vec![
-        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new() },
-        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new() },
+        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new(), carried_cam: false },
+        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false },
     ];
     source.assembly.contact_sets = vec![
         ContactSet { id: 1, name: "Internal contact".into(), occurrences: vec![1, 2], suppressed: true },
         ContactSet { id: 2, name: "Cross contact".into(), occurrences: vec![1, 9], suppressed: false },
     ];
-    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)] };
+    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)], exprs: Vec::new(), easings: Vec::new(), curves: Vec::new() };
     source.assembly.studies = vec![
         MotionStudy { id: 3, name: "Internal study".into(), steps: 10, keys: vec![key(1), key(2)] },
         MotionStudy { id: 4, name: "Cross study".into(), steps: 10, keys: vec![key(1), key(3)] },
@@ -217,8 +223,28 @@ fn copied_gears_take_their_picked_faces_along() {
     };
     let gear = |ra| Coupling::Gear { ra, rb: Size::Length(5.0), internal: false, reverse: false };
     source.assembly.links = vec![
-        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.0, coupling: Some(gear(circle("F1:side"))), lift: Vec::new() },
-        MotionLink { a: 2, ia: 0, b: 1, ib: 0, ratio: -0.5, offset: 0.0, coupling: Some(gear(circle("F99:side"))), lift: Vec::new() },
+        MotionLink {
+            a: 1,
+            ia: 0,
+            b: 2,
+            ib: 0,
+            ratio: -2.0,
+            offset: 0.0,
+            coupling: Some(gear(circle("F1:side"))),
+            lift: Vec::new(),
+            carried_cam: false,
+        },
+        MotionLink {
+            a: 2,
+            ia: 0,
+            b: 1,
+            ib: 0,
+            ratio: -0.5,
+            offset: 0.0,
+            coupling: Some(gear(circle("F99:side"))),
+            lift: Vec::new(),
+            carried_cam: false,
+        },
     ];
     let mut destination = source.clone();
     destination.occurrences.extend([101, 102].map(occurrence));
@@ -352,6 +378,7 @@ fn an_edge_origin_is_copied_onto_the_copys_edges() {
                 axis: None,
             },
         ),
+        export_frame: false,
     }];
     destination.assembly.origins.clear();
     clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new())

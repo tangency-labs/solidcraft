@@ -14,20 +14,26 @@
 //! 4096; the repeated linear sweep checks that bound before its end cap, which moves
 //! the profile once per repetition. No additional recursion. Unavailable calls retain
 //! their full caller tails.
+//! Deviation (owner report 2026-11-28): the profile is split as upstream splits it except at
+//! a smooth joint (G1 or better) between two polynomial pieces, neither straight
+//! (`joined_free_form`; rational pieces, arcs among them, keep upstream's cuts): a profile of many Hermite pieces sweeps one smooth wall, not a
+//! face per piece, and lines and arcs still sweep into planes and cylinders. Curve sweeps
+//! along a path (`split_profiles` in `geometry`) keep upstream's split.
+//! Not upstream (#22184): the profile's split at its discontinuities also cuts a
+//! B-spline piece exactly where it turns too sharply at an end for the result's check
+//! (`BSplineCurve::split_sharp_ends`), so each edge passes it with the same geometry.
 //! Not upstream (WR-409, tangency-labs/solidcore#1113): a profile that bounds no planar
 //! face becomes wires joined where its curves meet (`join_profile_wire_ends`).
 //! Not upstream (WR-442, tangency-labs/solidcore#478): after a full turn's
 //! stitch, a closed shell inside another becomes that solid's cavity.
-//! Not upstream (WR-448, tangency-labs/solidcore#545, opt-in
-//! `Kernel::fixes.revolve_analytic_profile_faces`; SolidCraft change, tangency-labs/smlib
-//! 0b143f7): upstream makes analytic faces only for a one-curve profile. With the fix
-//! a whole turn gives each other curve its cylinder, cone, sphere or torus
+//! Not upstream (WR-448, tangency-labs/solidcore#545; SolidCraft change,
+//! tangency-labs/smlib 0b143f7): upstream makes analytic faces only for a one-curve
+//! profile. Here a whole turn gives each curve its cylinder, cone, sphere or torus
 //! ([`analytic_revolution`]) before falling back to the `SmSurfOfRevolution`, and a
-//! partial turn sweeps with [`RotationalSweepGeometry::set_analytic_revolutions`] on.
-//! With the fix a whole turn also skips the one-curve special case
-//! (`sm_CreateAnalyticRotationalSweep`), as fork 9853e54 deletes it: a one-curve profile
-//! goes through the same per-curve rule, so a whole circle's torus has its seam at the
-//! profile (#1491).
+//! partial turn's [`RotationalSweepGeometry`] does the same for each edge it sweeps.
+//! There is no one-curve special case (`sm_CreateAnalyticRotationalSweep`), as fork
+//! 9853e54 deletes it: a one-curve profile goes through the same per-curve rule, so a
+//! whole circle's torus has its seam at the profile (#1491).
 //! Not upstream (WR-590; SolidCraft change, tangency-labs/smlib e4f1377): a partial
 //! turn first splits each
 //! curve where it meets the axis inside itself ([`split_curves_on_axis`], the fork's
@@ -51,11 +57,12 @@ use crate::geom::geom_utility::{
 use crate::kernel::Kernel;
 use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
-use crate::primitive::primitive_creation::p1::{analytic_rotational_sweep, PrimitiveCreation};
+use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
+use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::surface::surf_of_revolution::p1::SurfOfRevolution;
 use crate::surface::surface::Surface;
 use crate::sweep::analytic_revolution::analytic_revolution;
-use crate::sweep::rotational_sweep_geometry::RotationalSweepGeometry;
+use crate::sweep::rotational_sweep_geometry::{ends_on_axis, RotationalSweepGeometry};
 use crate::sweep::topology_sweep::{
     engine::{check_sweep_repetitions, SweepTargets},
     geometry::SweepGeometry,
@@ -80,6 +87,24 @@ fn no_wire(e: SolidError) -> SolidError {
     }
 }
 
+/// Not upstream (#21672): a partial turn of `angle_deg` degrees whose size is below the
+/// circle builder's [`CONIC_ANGLE_TOL_DEG`] is refused with
+/// [`PrimitiveFailure::SweepAngleTooSmall`]. The builder makes such an arc a full turn,
+/// so the sweep's rails and side faces would close up while its caps stay together. A
+/// NaN angle passes on, to be refused where it is used.
+fn refuse_vanishing_turn(angle_deg: f64) -> Result<()> {
+    if angle_deg.abs() < CONIC_ANGLE_TOL_DEG {
+        return Err(SolidError::primitive(
+            OP,
+            PrimitiveFailure::SweepAngleTooSmall {
+                angle: angle_deg,
+                minimum: CONIC_ANGLE_TOL_DEG,
+            },
+        ));
+    }
+    Ok(())
+}
+
 /// Flags shared by the repeated linear and partial rotational sweeps.
 #[derive(Debug, Clone, Copy)]
 pub struct RepeatedSweepOptions {
@@ -88,7 +113,8 @@ pub struct RepeatedSweepOptions {
     /// Create end caps on the first and last profiles; capped sweeps require at least
     /// one repetition.
     pub cap_ends: bool,
-    /// Split inputs at C1 discontinuities (default true).
+    /// Split inputs at their C1 discontinuities, except smooth joints between free-form
+    /// pieces (`joined_free_form`; default true).
     pub test_continuity: bool,
 }
 impl Default for RepeatedSweepOptions {
@@ -101,6 +127,71 @@ impl Default for RepeatedSweepOptions {
     }
 }
 
+/// Not upstream (owner report 2026-11-28): `curve` cut where upstream cuts it
+/// (`SubdivideAtDiscontinuity` at `SM_CT_C1`: every joint C1 or worse, also one that is C1 or
+/// G1 without matching curvature), except where two free-form pieces meet smoothly: a joint
+/// that is G1 or better between two polynomial pieces, neither of them straight (to a
+/// thousandth of `tol`, the body's tolerance), is left whole. A rational piece (a circular arc, any conic) and a
+/// straight one keep upstream's cuts. A face swept from a tangent-continuous curve is
+/// smooth across such a joint, and a profile of hundreds of Hermite pieces (a fillet's rail,
+/// read into a sketch) made a wall face per piece: hundreds of faces, a slow join, and rounds
+/// refused along the rim. A joint next to a line or an arc is cut as before, so those pieces
+/// still sweep into planes and cylinders, and a corner (C0 or worse) is always cut.
+///
+/// # Errors
+///
+/// Those of the subdivision, the continuity and line/arc tests and the trims.
+fn joined_free_form(k: &Kernel, curve: &BSplineCurve, tol: f64) -> Result<Vec<BSplineCurve>> {
+    use crate::geom::extent1d::Extent1d;
+    use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+    let pieces = curve.subdivide_at_discontinuity(k, ContinuityType::C1, 0.5)?;
+    if pieces.len() < 2 {
+        return Ok(pieces);
+    }
+    let (knots, _) = curve.knots(None)?;
+    let (_, continuities) = curve.calculate_continuities(k, 0.5)?;
+    let analytic = pieces
+        .iter()
+        .map(|p| {
+            // A circular arc (any conic) is a rational piece, cut as before whatever it is: a
+            // polynomial piece only comes near a circle, and short Hermite pieces of a
+            // free-form curve come within the tolerance of one.
+            // Straight to rounding, as a line held in a spline is: a short Hermite piece near
+            // an inflection lies within the body's tolerance of its chord without being one.
+            Ok(p.is_rational()? || p.is_line(16, tol * 1e-3)?.is_some())
+        })
+        .collect::<Result<Vec<bool>>>()?;
+    let mut cuts = Vec::new();
+    let joints = pieces.len().saturating_sub(1);
+    for (i, piece) in pieces.iter().enumerate().take(joints) {
+        let at = piece.natural_interval().max();
+        let continuity = knots
+            .iter()
+            .position(|u| *u == at)
+            .and_then(|j| continuities.get(j).copied())
+            .unwrap_or(ContinuityType::Discontinuous);
+        let free_form = !analytic.get(i).copied().unwrap_or(true)
+            && !analytic.get(i.saturating_add(1)).copied().unwrap_or(true);
+        if !free_form || (continuity as i32) < (ContinuityType::G1 as i32) {
+            cuts.push(at);
+        }
+    }
+    if cuts.len() == joints {
+        return Ok(pieces);
+    }
+    let whole = curve.natural_interval();
+    let mut out = Vec::new();
+    let mut start = whole.min();
+    for end in cuts.into_iter().chain(std::iter::once(whole.max())) {
+        let mut copy = curve.clone();
+        let mut trim = Extent1d::from_min_max(start, end);
+        copy.trim(k, &mut trim, TrimMode::Notify)?;
+        out.push(copy);
+        start = end;
+    }
+    Ok(out)
+}
+
 fn split(a: &impl PrimitiveAccess, b: BrepId, curves: &mut Vec<Option<Curve>>) -> Result<()> {
     let mut index = 0;
     while let Some(slot) = curves.get(index) {
@@ -111,10 +202,24 @@ fn split(a: &impl PrimitiveAccess, b: BrepId, curves: &mut Vec<Option<Curve>>) -
         // `((SmBSplineCurve *)cr3DCurves[ii])->SubdivideAtDiscontinuity(..)`: the curve with
         // the NURB its own `GetOrCreateGwNurbPointer` makes (a line's lazy NURB), not a copy
         // of its bare base, which has none and refuses (`make_nurb`, 1001).
+        let spline = matches!(curve.kind(), CurveKind::BSpline(_));
         let curve = bspline_with_nurb(k, curve)?
             .ok_or_else(|| SolidError::invalid_input(OP, "non B-spline continuity input"))?;
         // fork c8f6a31 (WR-662): SER(SubdivideAtDiscontinuity(..)).
-        let pieces = curve.subdivide_at_discontinuity(k, ContinuityType::C1, 0.5)?;
+        let mut pieces = joined_free_form(k, &curve, a.brep(b)?.tolerance())?;
+        // Not upstream (#22184): a B-spline piece that turns too sharply at an end for the
+        // result's check (test 14) is cut there exactly, so each edge passes it with the
+        // profile's own geometry.
+        if spline {
+            let mut cut = Vec::new();
+            for piece in pieces {
+                match piece.split_sharp_ends(k)? {
+                    Some(more) => cut.extend(more),
+                    None => cut.push(piece),
+                }
+            }
+            pieces = cut;
+        }
         if pieces.len() > 1 {
             let count = pieces.len();
             curves.splice(
@@ -448,23 +553,10 @@ impl PrimitiveCreation {
         self.init_entity_maps();
         let _ = target(self, brep)?;
         a.set_editing(brep, true)?;
-        // Not upstream (#1491, with `fixes.revolve_analytic_profile_faces`): fork
-        // 9853e54 deletes the one-curve special case (sm_CreateAnalyticRotationalSweep),
-        // whose whole-circle torus puts its seam a quarter turn from the profile; the
-        // per-curve rule below covers a one-curve profile too
-        let one_curve_special_case = !a.kernel(brep)?.fixes.revolve_analytic_profile_faces;
-        if let (true, [Some(curve)]) = (one_curve_special_case, &mut *curves) {
-            if ignored(a.with_primitive_brep(brep, |k, b| {
-                analytic_rotational_sweep(k, b, curve, axis_base, axis)
-            }))?
-            .is_some()
-            {
-                if let Some(slot) = curves.first_mut() {
-                    *slot = None;
-                }
-                return Ok(());
-            }
-        }
+        // Not upstream (#1491): fork 9853e54 deletes the one-curve special case
+        // (sm_CreateAnalyticRotationalSweep), whose whole-circle torus puts its seam a
+        // quarter turn from the profile; the per-curve rule below covers a one-curve
+        // profile too
         for slot in curves.iter_mut() {
             let curve = slot
                 .as_ref()
@@ -525,24 +617,19 @@ impl PrimitiveCreation {
                 if let Some(curve) = slot.as_ref() {
                     // Not upstream (WR-448, #545): the curve's cylinder, cone,
                     // sphere or torus, else the surface of revolution
-                    let analytic = if a.kernel(brep)?.fixes.revolve_analytic_profile_faces {
-                        let tolerance = a.brep(brep)?.tolerance();
-                        analytic_revolution(
-                            a.kernel(brep)?,
-                            curve,
-                            axis_base,
-                            axis,
-                            360.0,
-                            tolerance,
-                            None,
-                        )?
-                    } else {
-                        None
-                    };
-                    // Not upstream (#17204): the frame comes from a point of the curve
-                    // off the axis by more than the B-rep's tolerance, within which a
-                    // profile vertex is on the axis
                     let tolerance = a.brep(brep)?.tolerance();
+                    let analytic = analytic_revolution(
+                        a.kernel(brep)?,
+                        curve,
+                        axis_base,
+                        axis,
+                        360.0,
+                        tolerance,
+                        None,
+                    )?;
+                    // Not upstream (#17204): the frame comes from a point of the curve
+                    // off the axis by more than the B-rep's tolerance (`tolerance`),
+                    // within which a profile vertex is on the axis
                     let rev = if let Some(surface) = analytic {
                         Some(surface)
                     } else {
@@ -552,14 +639,13 @@ impl PrimitiveCreation {
                         // on the axis. A curve the analytic rule above recognised (a
                         // circular arc's sphere) keeps its own ends: its surface puts
                         // its poles on the axis itself
-                        let profile = spline_ends_on_axis(
-                            a.kernel(brep)?,
-                            curve,
-                            axis_base,
-                            axis,
-                            tolerance,
-                        )?
-                        .unwrap_or_else(|| curve.clone());
+                        let moved = match curve.kind() {
+                            CurveKind::BSpline(_) => {
+                                ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
+                            }
+                            _ => None,
+                        };
+                        let profile = moved.unwrap_or_else(|| curve.clone());
                         ignored(SurfOfRevolution::create_canonical_off_axis(
                             a.kernel(brep)?,
                             profile,
@@ -594,6 +680,11 @@ impl PrimitiveCreation {
 
     /// Partial rotation and its full-revolution dispatch, axis-interior rejection,
     /// sweep, ordered face deletion and callback stitching.
+    ///
+    /// # Errors
+    ///
+    /// [`PrimitiveFailure::SweepAngleTooSmall`] for a turn below `CONIC_ANGLE_TOL_DEG`
+    /// in size (not upstream, #21672); those of the profile, the sweep and the stitch.
     pub fn create_partial_rotational_sweep(
         &mut self,
         a: &mut impl PrimitiveAccess,
@@ -604,11 +695,55 @@ impl PrimitiveCreation {
         angle_deg: f64,
         options: RepeatedSweepOptions,
     ) -> Result<()> {
+        self.partial_rotational_sweep(a, brep, curves, axis_base, axis, angle_deg, options, None)
+    }
+
+    /// [`Self::create_partial_rotational_sweep`] with the path arc's radius as the
+    /// omitted-corner scale. Only a closed path of lines and arcs calls this.
+    pub(crate) fn create_partial_rotational_sweep_at_scale(
+        &mut self,
+        a: &mut impl PrimitiveAccess,
+        brep: BrepId,
+        curves: &mut Vec<Option<Curve>>,
+        axis_base: Point3,
+        axis: Vec3,
+        angle_deg: f64,
+        options: RepeatedSweepOptions,
+        feature_scale: f64,
+    ) -> Result<()> {
+        self.partial_rotational_sweep(
+            a,
+            brep,
+            curves,
+            axis_base,
+            axis,
+            angle_deg,
+            options,
+            Some(feature_scale),
+        )
+    }
+
+    fn partial_rotational_sweep(
+        &mut self,
+        a: &mut impl PrimitiveAccess,
+        brep: BrepId,
+        curves: &mut Vec<Option<Curve>>,
+        axis_base: Point3,
+        axis: Vec3,
+        angle_deg: f64,
+        options: RepeatedSweepOptions,
+        corner_scale: Option<f64>,
+    ) -> Result<()> {
         self.init_entity_maps();
         let region = target(self, brep)?;
         let previous = a.kernel(brep)?.context.doing_boolean();
         a.kernel_mut(brep)?.context.set_doing_boolean(true);
         let result = (|| {
+            // Not upstream (#21672): a turn the circle builder cannot draw is refused. Below
+            // `CONIC_ANGLE_TOL_DEG` every rail and side surface comes out a full turn
+            // (`conic_data`) while the end cap is the start cap moved by the exact, near-zero
+            // rotation: a full-turn ring with both caps on its seam, for a request of no volume
+            refuse_vanishing_turn(angle_deg)?;
             if options.test_continuity {
                 split(a, brep, curves)?;
             }
@@ -641,12 +776,16 @@ impl PrimitiveCreation {
                 join_profile_wire_ends(a, brep, &edges)?;
                 faces.clear();
             }
-            let base = faces.first().copied();
             for &face in &faces {
                 edges.extend(a.face_edges((brep, face))?);
             }
             let mut cap = options.cap_ends;
-            if let Some(face) = base {
+            if faces.is_empty() {
+                cap = false;
+            }
+            // Not upstream (#22035 review): every cap face is checked, not only the first;
+            // a profile of several loops in one plane gives several faces, each capped
+            for &face in &faces {
                 let bound = a.primitive_face_box((brep, face))?.sphere_bound();
                 let direction = axis.unitize()?;
                 let param = line_closest_point(axis_base, direction, bound.center);
@@ -655,15 +794,36 @@ impl PrimitiveCreation {
                 let end = point + 2.0 * bound.radius * direction;
                 let axis_curve = Curve::from(BSplineCurve::create_line_segment(3, start, end)?);
                 if a.axis_inside_face((brep, face), &axis_curve)? {
-                    a.delete_primitive_faces(brep, &[face])?;
+                    a.delete_primitive_faces(brep, &faces)?;
                     return Err(SolidError::primitive(OP, PrimitiveFailure::AxisInsideFace));
                 }
-            } else {
-                cap = false;
+                // Not upstream (#21671): the check above sees only an axis lying in the
+                // face. An axis crossing the face's plane at a point inside the face leaves
+                // that point fixed, so both caps contain it, and two caps through a common
+                // inside point cross (or overlap, when the axis is the plane's normal)
+                if cap && axis_crosses_face_inside(a, (brep, face), axis_base, axis)? {
+                    a.delete_primitive_faces(brep, &faces)?;
+                    return Err(SolidError::primitive(OP, PrimitiveFailure::AxisInsideFace));
+                }
+                // Not upstream (#22036): an axis square to the face's plane that meets the
+                // plane outside the face passes both checks above, but the turn keeps the
+                // face in its own plane: both caps lie in that plane and the body built
+                // between them encloses no volume
+                if cap && turn_keeps_face_in_plane(a, (brep, face), axis_base, axis)? {
+                    a.delete_primitive_faces(brep, &faces)?;
+                    return Err(SolidError::primitive(
+                        OP,
+                        PrimitiveFailure::AxisNormalToProfile,
+                    ));
+                }
             }
+            // Not upstream (WR-448, #545): analytic side faces (with `make_analytics`, the default)
             let mut rotation = RotationalSweepGeometry::new(axis_base, axis, angle_deg, tolerance);
-            // Not upstream (WR-448, #545): analytic side faces
-            rotation.set_analytic_revolutions(a.kernel(brep)?.fixes.revolve_analytic_profile_faces);
+            // A closed line-and-arc path: the band is the arc's own zone. Unset, on-axis
+            // tests stay on `tolerance`.
+            if let Some(scale) = corner_scale {
+                rotation.set_omitted_corner_scale(scale);
+            }
             let geometry = SweepGeometry::Rotation(rotation);
             let mut sweep = TopologySweep {
                 repetitions: options.repetitions,
@@ -692,65 +852,133 @@ impl PrimitiveCreation {
     }
 }
 
-/// Not upstream (#17204): `curve`, a B-spline, with each end that lies within `tolerance`
-/// of the axis through `axis_base` along `axis` but off it put exactly on it (the end's
-/// control point, which is the end of a curve clamped there, moved to its foot on the axis,
-/// its weight kept). Within the B-rep's tolerance the end is on the axis for the body; left
-/// a hair off it (a sketch solver's 3e-11 mm), its surface of revolution's last row of
-/// control points is a circle of that radius, no pole, and the face's degenerate edge there
-/// is a gap in its loop. `None` for another curve, or when no end moves.
+/// Not upstream (#21671): whether the axis through `axis_base` along `axis` crosses the
+/// plane of the planar profile `face` at a point strictly inside the face, off its
+/// boundary by more than the face's tolerance.
+///
+/// The rotation fixes every point of its axis, so that point lies on the start cap and on
+/// the end cap of a capped partial revolution. The two caps' planes both pass through it:
+/// they cross along a line through it (or coincide, when the axis is the plane's normal),
+/// and since the point is inside both caps they cross there along a segment that is no
+/// edge of the body, or overlap. The point is where the axis line meets the face's plane,
+/// classified against the face's own loops (`point_3d_classify_at`); an axis parallel to
+/// the plane meets it nowhere, or lies in it, which `axis_inside_face` decides. A face
+/// that is not planar within its tolerance is not decided here (`false`).
 ///
 /// # Errors
 ///
-/// Those of the curve's ends and control points.
-fn spline_ends_on_axis(
-    k: &Kernel,
-    curve: &Curve,
+/// Those of the face's surface and of the point classification.
+fn axis_crosses_face_inside(
+    a: &mut impl PrimitiveAccess,
+    face: crate::sweep::topology_sweep::access::FaceRef,
     axis_base: Point3,
     axis: Vec3,
-    tolerance: f64,
-) -> Result<Option<Curve>> {
-    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
-    let CurveKind::BSpline(spline) = curve.kind() else {
-        return Ok(None);
-    };
-    let ends = curve.ends(k)?;
-    let count = spline.nurb_ref()?.cpts().len();
-    let rational = spline
-        .nurb_ref()?
-        .cpts()
-        .first()
-        .is_some_and(|c| c.w != crate::nurbs::math::NOW);
-    let form = if rational {
-        ControlPointForm::EuclideanRational
-    } else {
-        ControlPointForm::NonRational
-    };
-    let mut moved: Option<BSplineCurve> = None;
-    for (end, index) in [(ends.start, Some(0)), (ends.end, count.checked_sub(1))] {
-        let Some(index) = index else {
-            continue;
+) -> Result<bool> {
+    use crate::intersect::point_class::{PointClassType, PointClassification};
+    use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
+
+    a.with_brep_mut(face.0, |k, b, _, _| {
+        let tolerance = b.face(face.1)?.tolerance;
+        let Some(surface) = crate::topology::face::p2::surface(b, face.1)? else {
+            return Ok(false);
         };
-        let (dist, _) = line_point_distance(axis_base, axis, end);
-        if !(dist > 0.0 && dist <= tolerance) {
-            continue;
+        let plane = surface.is_planar(k, tolerance)?;
+        if !plane.is_planar {
+            return Ok(false);
         }
-        let (point, weight) = spline.control_point(form, index)?;
-        // the end is that control point only where the curve is clamped
-        if point.distance(end) > EFF_ZERO * (1.0 + end.max_dimension()) {
-            continue;
+        let along = plane.normal.dot(axis);
+        if along == 0.0 || !along.is_finite() {
+            return Ok(false);
         }
-        let foot = axis_base + line_closest_point(axis_base, axis, end) * axis;
-        let target = moved.get_or_insert_with(|| spline.clone());
-        target.set_control_point(form, index, foot, weight)?;
-    }
-    Ok(moved.map(Curve::from))
+        let t = plane.normal.dot(plane.point - axis_base) / along;
+        let point = axis_base + t * axis;
+        if ![point.x, point.y, point.z].iter().all(|c| c.is_finite()) {
+            return Ok(false);
+        }
+        let mut pc = PointClassification::new(crate::geom::tol::zone_tol3d(k, tolerance));
+        point_3d_classify_at(
+            k,
+            b,
+            face.1,
+            point,
+            tolerance,
+            true,
+            &mut pc,
+            Point3dClassifyOptions::default(),
+        )?;
+        Ok(pc.point_class() == PointClassType::Face)
+    })
+}
+
+/// Not upstream (#22036): whether every turn about the axis through `axis_base` along
+/// `axis` keeps every point of the planar profile `face` within the face's tolerance of
+/// the face's plane, so that a capped partial revolution of it is flat: both caps lie in
+/// that plane and the body between them encloses no volume.
+///
+/// Take `n` the plane's unit normal, `a` the unit axis and `P` the point where the axis
+/// meets the plane. By Rodrigues' formula a turn by `phi` about the axis moves `P + v`,
+/// for `v` in the plane, by `(cos phi - 1) v + sin phi (a x v) + (1 - cos phi) a (a . v)`,
+/// whose component along `n` is `sin phi v . (n x a) + (1 - cos phi)(a . n)(a . v)`. As
+/// `v` is square to `n`, `a . v = a_t . v` with `a_t = a - (a . n) n`; `n x a` and `a_t`
+/// both lie in the plane, are square to each other and have length `s = |n x a|`, so
+/// `(v . (n x a))^2 + (a_t . v)^2 = s^2 |v|^2`. With `|a . n| <= 1` the lift is at most
+/// `sqrt(sin^2 phi + (1 - cos phi)^2) s |v| = 2 |sin(phi / 2)| s |v| <= 2 s |v|`. The
+/// check uses `(1 + sqrt 2) s R`, with `R` bounding `|v|` over the face (the distance
+/// from `P` to the face's bounding sphere, plus its radius): the bound of the two terms
+/// taken one at a time. It exceeds the exact `2 s R` by the factor `(1 + sqrt 2) / 2`,
+/// about 1.21, and that 21 % margin holds the floating-point rounding of `P`, `R` and the
+/// product, a few units in the last place of numbers no larger than the coordinates.
+/// A point of the face off the plane by up to the planarity deviation `d` moves rigidly
+/// with its foot in the plane, so it stays within `d` of where the foot goes. The face is
+/// flat for the whole turn when `d + (1 + sqrt 2) s R` is within the tolerance. The bound
+/// is an upper one: an axis tilted from the normal far enough to sweep a solid thicker
+/// than the tolerance, however thin, is never decided flat. An axis close
+/// to parallel to the plane meets it far away or nowhere, and is not flat (`false`); a face
+/// that is not planar within its tolerance is not decided here (`false`).
+///
+/// # Errors
+///
+/// Those of the face's box and surface.
+fn turn_keeps_face_in_plane(
+    a: &mut impl PrimitiveAccess,
+    face: crate::sweep::topology_sweep::access::FaceRef,
+    axis_base: Point3,
+    axis: Vec3,
+) -> Result<bool> {
+    let bound = a.primitive_face_box(face)?.sphere_bound();
+    let Ok(direction) = axis.unitize() else {
+        return Ok(false);
+    };
+    a.with_brep_mut(face.0, |k, b, _, _| {
+        let tolerance = b.face(face.1)?.tolerance;
+        let Some(surface) = crate::topology::face::p2::surface(b, face.1)? else {
+            return Ok(false);
+        };
+        let plane = surface.is_planar(k, tolerance)?;
+        if !plane.is_planar {
+            return Ok(false);
+        }
+        let Ok(normal) = plane.normal.unitize() else {
+            return Ok(false);
+        };
+        let along = normal.dot(direction);
+        if along == 0.0 || !along.is_finite() {
+            return Ok(false);
+        }
+        let t = normal.dot(plane.point - axis_base) / along;
+        let pierce = axis_base + t * direction;
+        let reach = pierce.distance(bound.center) + bound.radius;
+        let lift = plane.deviation.abs()
+            + (1.0 + std::f64::consts::SQRT_2) * normal.cross(direction).length() * reach;
+        Ok(lift.is_finite() && lift <= tolerance)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
+    use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_curves;
     use crate::sweep::api_brep::create_rotational_sweep;
@@ -764,12 +992,170 @@ mod tests {
         )
     }
 
+    /// #21671 (goldens `primitive.primitive_creation_p3`
+    /// `capped_rot_square_axis_tilted_through_face_{90,270}`): a capped partial revolve
+    /// whose axis crosses the profile's plane inside the profile is refused with
+    /// `AxisInsideFace`. The square [2,4] x [0,2] at z 0 about the axis (1, 0, 1)
+    /// through its centre (3, 1, 0): the rotation fixes the centre, so both caps contain
+    /// it; after 90 degrees the end cap's normal is (1/2, -1/sqrt 2, 1/2), at 60 degrees
+    /// to the start cap's, and the caps cross along a segment of length sqrt 6 through
+    /// the centre that is no edge. Before, the 90 degree turn returned that body. The
+    /// axis (0, 0, 1) through the centre turns the square in its own plane: the caps
+    /// overlap, refused the same way.
+    /// Controls that still build, by Pappus (an axis in the profile's plane, a quarter
+    /// turn: volume = area 4 * centroid distance * pi / 2): the y axis outside the square
+    /// (centroid 3 from it, 6 pi), and the y axis along the edge x 0 of [0,2]^2
+    /// (centroid 1 from it, 2 pi).
+    #[test]
+    fn issue_21671_an_axis_through_the_capped_profile_is_refused() {
+        use crate::error::primitive::PrimitiveFailure;
+        use crate::mass::integrator::properties::brep_volume_default;
+
+        let square = |x0: f64| {
+            [
+                segment([x0, 0.0, 0.0], [x0 + 2.0, 0.0, 0.0]),
+                segment([x0 + 2.0, 0.0, 0.0], [x0 + 2.0, 2.0, 0.0]),
+                segment([x0 + 2.0, 2.0, 0.0], [x0, 2.0, 0.0]),
+                segment([x0, 2.0, 0.0], [x0, 0.0, 0.0]),
+            ]
+        };
+        let off = square(2.0);
+        let curves: Vec<Option<&Curve>> = off.iter().map(Some).collect();
+        let centre = Point3::new(3.0, 1.0, 0.0);
+        let mut k = Kernel::default();
+        for (axis, angle) in [
+            (Vec3::new(1.0, 0.0, 1.0), 90.0),
+            (Vec3::new(1.0, 0.0, 1.0), 270.0),
+            (Vec3::new(-1.0, 0.0, 1.0), 45.0),
+            (Vec3::new(0.0, 0.0, 1.0), 90.0),
+        ] {
+            let got = create_rotational_sweep(&mut k, &curves, centre, axis, angle, true);
+            assert_eq!(
+                got.as_ref()
+                    .err()
+                    .and_then(|e| e.primitive_failure())
+                    .copied(),
+                Some(PrimitiveFailure::AxisInsideFace),
+                "axis {axis:?} through the centre, {angle} degrees: {:?}",
+                got.map(|_| ())
+            );
+        }
+
+        // #22035 review: a profile of two loops in one plane gives two cap faces; the axis
+        // through the second square's centre (7, 1, 0) is refused as well
+        let two: Vec<Curve> = square(2.0).into_iter().chain(square(6.0)).collect();
+        let two: Vec<Option<&Curve>> = two.iter().map(Some).collect();
+        let got = create_rotational_sweep(
+            &mut k,
+            &two,
+            Point3::new(7.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            90.0,
+            true,
+        );
+        assert_eq!(
+            got.as_ref()
+                .err()
+                .and_then(|e| e.primitive_failure())
+                .copied(),
+            Some(PrimitiveFailure::AxisInsideFace),
+            "the axis through the second square: {:?}",
+            got.map(|_| ())
+        );
+
+        let pi = std::f64::consts::PI;
+        let on_edge = square(0.0);
+        let on_edge: Vec<Option<&Curve>> = on_edge.iter().map(Some).collect();
+        let (o, y) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        for (curves, want, what) in [
+            (&curves, 6.0 * pi, "outside"),
+            (&on_edge, 2.0 * pi, "on edge"),
+        ] {
+            let mut body = create_rotational_sweep(&mut k, curves, o, y, 90.0, true)
+                .unwrap_or_else(|e| panic!("y axis {what}: {e}"));
+            assert!(
+                crate::topology::brep::p2::is_manifold_solid(&body).unwrap(),
+                "{what}"
+            );
+            // signed: an inward-facing solid fails too
+            let volume = brep_volume_default(&k, &mut body, 1e-8).unwrap();
+            assert!(
+                (volume - want).abs() < 1e-6 * want,
+                "y axis {what}: volume {volume}, want {want}"
+            );
+        }
+    }
+
+    /// #22036 (goldens `primitive.primitive_creation_p3`
+    /// `capped_rot_square_axis_z_outside_{90,270}`): a capped partial revolve whose axis is
+    /// square to the profile's plane and meets it outside the profile turns the profile in
+    /// its own plane, and is refused with `AxisNormalToProfile`. The square [2,4] x [0,2]
+    /// at z 0 about the z axis: every point keeps z 0, so both caps lie in z 0 and the body
+    /// between them has no volume. Before, the 90 degree turn returned that body. The same
+    /// is refused about the reversed axis through a base off the plane, (0, 0, 5), and about
+    /// an axis tilted 1e-12 rad from the normal, which lifts no point by more than
+    /// (1 + sqrt 2) * 1e-12 * (sqrt 10 + sqrt 2), about 1.1e-11, far within the tolerance.
+    /// Control that still builds: the axis (sin e, 0, cos e) through the origin, tilted
+    /// e = 0.4 degrees (inside the kernel's 0.5 degree parallel tolerance, so the check is
+    /// not an angle test). A rigid turn by theta about the unit axis a through P sweeps
+    /// the planar region F of unit normal n through the volume theta * area(F) *
+    /// (c - P) . (n x a), c its centroid (the flux of the velocity a x (p - P) through F,
+    /// the same at every instant as the turn moves F and n together; Pappus' theorem when a
+    /// lies in the plane). Here n x a = (0, sin e, 0) and c - P = (3, 1, 0), and the flux
+    /// y sin e is nowhere negative on F, so the swept body is the turned region once over:
+    /// a quarter turn gives pi / 2 * 4 * sin e = 2 pi sin e, about 0.0439.
+    #[test]
+    fn issue_22036_an_axis_square_to_the_capped_profile_outside_it_is_refused() {
+        use crate::error::primitive::PrimitiveFailure;
+        use crate::mass::integrator::properties::brep_volume_default;
+
+        let square = [
+            segment([2.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
+            segment([4.0, 0.0, 0.0], [4.0, 2.0, 0.0]),
+            segment([4.0, 2.0, 0.0], [2.0, 2.0, 0.0]),
+            segment([2.0, 2.0, 0.0], [2.0, 0.0, 0.0]),
+        ];
+        let curves: Vec<Option<&Curve>> = square.iter().map(Some).collect();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let mut k = Kernel::default();
+        for (base, axis, angle) in [
+            (origin, Vec3::new(0.0, 0.0, 1.0), 90.0),
+            (origin, Vec3::new(0.0, 0.0, 1.0), 270.0),
+            (Point3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0), 90.0),
+            (origin, Vec3::new(1e-12, 0.0, 1.0), 90.0),
+        ] {
+            let got = create_rotational_sweep(&mut k, &curves, base, axis, angle, true);
+            assert_eq!(
+                got.as_ref()
+                    .err()
+                    .and_then(|e| e.primitive_failure())
+                    .copied(),
+                Some(PrimitiveFailure::AxisNormalToProfile),
+                "axis {axis:?} through {base:?}, {angle} degrees: {:?}",
+                got.map(|_| ())
+            );
+        }
+
+        let e = 0.4_f64.to_radians();
+        let tilted = Vec3::new(det::sin(e), 0.0, det::cos(e));
+        let mut body = create_rotational_sweep(&mut k, &curves, origin, tilted, 90.0, true)
+            .unwrap_or_else(|e| panic!("axis tilted 0.4 degrees: {e}"));
+        assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+        // signed: an inward-facing solid fails too
+        let want = 2.0 * std::f64::consts::PI * det::sin(e);
+        let volume = brep_volume_default(&k, &mut body, 1e-8).unwrap();
+        assert!(
+            (volume - want).abs() < 1e-6 * want,
+            "axis tilted 0.4 degrees: volume {volume}, want {want}"
+        );
+    }
+
     /// WR-776: a line skew to the axis sweeps a hyperboloid of one sheet. Every point of
     /// the result is as far from the axis as the profile's point at the same axial
     /// coordinate, both measured here from the profile's and the axis's own numbers.
     /// Upstream's one-curve special case made the cone through the end circles, 3.85 mm
-    /// off its hyperboloid half way along this line; with the analytic-faces fix or
-    /// without, the line is its surface of revolution.
+    /// off its hyperboloid half way along this line; the analytic rule leaves the line
+    /// its surface of revolution.
     #[test]
     fn a_line_skew_to_the_axis_revolves_onto_its_hyperboloid() {
         let (p0, p1) = ([600.0, 0.0, 0.0], [700.0, 0.0, 200.0]);
@@ -785,46 +1171,40 @@ mod tests {
         };
         let ((h0, _), (h1, _)) = (polar(p0), polar(p1));
         let profile = segment(p0, p1);
-        for analytic in [false, true] {
-            let mut k = Kernel::default();
-            k.fixes.revolve_analytic_profile_faces = analytic;
-            let sheet = create_rotational_sweep(
-                &mut k,
-                &[Some(&profile)],
-                Point3::new(o[0], o[1], o[2]),
-                Vec3::new(a[0], a[1], a[2]),
-                360.0,
-                false,
-            )
-            .unwrap();
-            let faces = crate::topology::brep::p1::faces(&sheet, None).unwrap();
-            assert!(!faces.is_empty());
-            let mut worst = 0.0_f64;
-            for f in faces {
-                let surface = crate::topology::face::p2::surface(&sheet, f)
-                    .unwrap()
-                    .expect("a surface");
-                let d = surface.natural_uv_domain_with_nurb(&k).unwrap();
-                for i in 0..=24 {
-                    for j in 0..=24 {
-                        let uv = crate::geom::vector2d::Point2::new(
-                            d.u_min() + (d.u_max() - d.u_min()) * f64::from(i) / 24.0,
-                            d.v_min() + (d.v_max() - d.v_min()) * f64::from(j) / 24.0,
-                        );
-                        let x = surface.evaluate_point(&k, uv).unwrap();
-                        let (h, r) = polar([x.x, x.y, x.z]);
-                        let t = (h - h0) / (h1 - h0);
-                        assert!((-1e-9..=1.0 + 1e-9).contains(&t), "past the profile: {x:?}");
-                        let on = [0, 1, 2].map(|c| p0[c] + t * (p1[c] - p0[c]));
-                        worst = worst.max((r - polar(on).1).abs());
-                    }
+        let mut k = Kernel::default();
+        let sheet = create_rotational_sweep(
+            &mut k,
+            &[Some(&profile)],
+            Point3::new(o[0], o[1], o[2]),
+            Vec3::new(a[0], a[1], a[2]),
+            360.0,
+            false,
+        )
+        .unwrap();
+        let faces = crate::topology::brep::p1::faces(&sheet, None).unwrap();
+        assert!(!faces.is_empty());
+        let mut worst = 0.0_f64;
+        for f in faces {
+            let surface = crate::topology::face::p2::surface(&sheet, f)
+                .unwrap()
+                .expect("a surface");
+            let d = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            for i in 0..=24 {
+                for j in 0..=24 {
+                    let uv = crate::geom::vector2d::Point2::new(
+                        d.u_min() + (d.u_max() - d.u_min()) * f64::from(i) / 24.0,
+                        d.v_min() + (d.v_max() - d.v_min()) * f64::from(j) / 24.0,
+                    );
+                    let x = surface.evaluate_point(&k, uv).unwrap();
+                    let (h, r) = polar([x.x, x.y, x.z]);
+                    let t = (h - h0) / (h1 - h0);
+                    assert!((-1e-9..=1.0 + 1e-9).contains(&t), "past the profile: {x:?}");
+                    let on = [0, 1, 2].map(|c| p0[c] + t * (p1[c] - p0[c]));
+                    worst = worst.max((r - polar(on).1).abs());
                 }
             }
-            assert!(
-                worst <= 1e-6,
-                "{worst} mm off the hyperboloid (fix {analytic})"
-            );
         }
+        assert!(worst <= 1e-6, "{worst} mm off the hyperboloid");
     }
 
     /// A full turn of a half annulus about its diameter is a hollow ball; upstream
@@ -854,7 +1234,8 @@ mod tests {
         };
         let volume = brep_volume(&k, &mut ball, 1e-6, &attributes).unwrap();
         // 4/3 pi (40^3 - 18.5^3)
-        let want = 4.0 / 3.0 * std::f64::consts::PI * (40.0_f64.powi(3) - 18.5_f64.powi(3));
+        let want =
+            4.0 / 3.0 * std::f64::consts::PI * (det::powi(40.0_f64, 3) - det::powi(18.5_f64, 3));
         assert!(
             (volume - want).abs() < 1e-3 * want,
             "volume {volume}, want {want}"
@@ -1172,5 +1553,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #21672: a capped revolve by 0 degrees, or by less than the circle builder's
+    /// `CONIC_ANGLE_TOL_DEG`, is refused by name. Before, every rail and side face came
+    /// out a full turn (an arc below 1e-6 degrees is a whole circle) while the end cap was
+    /// the start cap in place: for the unit square [0,1]^2 at z 0 about the x axis through
+    /// (0, -5, 0), a ring of volume 11 pi with both caps on its seam (6 faces, 8 edges,
+    /// 4 vertices), for a request of no volume. A partial sphere of radius 1e6 turned
+    /// 2e-12 degrees was a whole sphere with two half discs through its axis. Turns of
+    /// 90 and 360 degrees still build, with their closed-form volumes: the square is 5 to
+    /// 6 from the axis, so a turn of t radians sweeps t / 2 (6^2 - 5^2) = 5.5 t.
+    #[test]
+    fn issue_21672_a_revolve_by_almost_nothing_is_refused() {
+        use crate::error::primitive::PrimitiveFailure;
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
+        use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
+        use crate::primitive::api_primitives::create_partial_sphere;
+
+        let square = [
+            segment([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            segment([1.0, 0.0, 0.0], [1.0, 1.0, 0.0]),
+            segment([1.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            segment([0.0, 1.0, 0.0], [0.0, 0.0, 0.0]),
+        ];
+        let curves: Vec<Option<&Curve>> = square.iter().map(Some).collect();
+        let (base, axis) = (Point3::new(0.0, -5.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        let too_small = |angle: f64| PrimitiveFailure::SweepAngleTooSmall {
+            angle,
+            minimum: CONIC_ANGLE_TOL_DEG,
+        };
+
+        let mut k = Kernel::default();
+        for angle in [0.0, 1e-7, -1e-7, 2e-12, 0.99e-6] {
+            for cap in [true, false] {
+                let got = create_rotational_sweep(&mut k, &curves, base, axis, angle, cap);
+                let failure = got
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.primitive_failure())
+                    .copied();
+                assert_eq!(
+                    failure,
+                    Some(too_small(angle)),
+                    "a turn of {angle} degrees (caps {cap}): {:?}",
+                    got.map(|_| ())
+                );
+            }
+        }
+        let got = create_partial_sphere(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            1e6,
+            30.0,
+            30.000000000002,
+        );
+        assert!(
+            matches!(
+                got.as_ref().err().and_then(|e| e.primitive_failure()),
+                Some(PrimitiveFailure::SweepAngleTooSmall { angle, minimum })
+                    if *angle < 1e-11 && *minimum == CONIC_ANGLE_TOL_DEG
+            ),
+            "a partial sphere turned 2e-12 degrees: {:?}",
+            got.map(|_| ())
+        );
+
+        let store = AttributeStore::default();
+        let key_of = |_| ObjectKey(0);
+        let attributes = PropertyAttributes {
+            store: &store,
+            key_of: &key_of,
+        };
+        for (angle, cap) in [(90.0, true), (360.0, true)] {
+            let mut ring = create_rotational_sweep(&mut k, &curves, base, axis, angle, cap)
+                .unwrap_or_else(|e| panic!("a turn of {angle} degrees: {e}"));
+            assert!(crate::topology::brep::p2::is_manifold_solid(&ring).unwrap());
+            let volume = brep_volume(&k, &mut ring, 1e-8, &attributes).unwrap();
+            let want = 5.5 * f64::to_radians(angle);
+            assert!(
+                (volume - want).abs() < 1e-6 * want,
+                "a turn of {angle} degrees: volume {volume}, want {want}"
+            );
+        }
+        // a quarter of the unit ball, pi / 3
+        let mut wedge =
+            create_partial_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 1.0, 0.0, 90.0).unwrap();
+        let volume = brep_volume(&k, &mut wedge, 1e-8, &attributes).unwrap();
+        let want = std::f64::consts::PI / 3.0;
+        assert!(
+            (volume - want).abs() < 1e-6 * want,
+            "volume {volume}, want {want}"
+        );
     }
 }

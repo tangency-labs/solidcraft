@@ -206,7 +206,13 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
         })
         .collect();
     let study = match &t.motion {
-        TraceMotion::Study { study } => s.doc.assembly.studies.iter().find(|m| m.id == *study).map(|m| json!([m.steps, m.keys])),
+        TraceMotion::Study { study } => match s.doc.assembly.studies.iter().find(|m| m.id == *study) {
+            Some(m) => {
+                let resolved = super::resolve_study(s, m, CMD)?;
+                Some(json!([resolved.steps, resolved.keys]))
+            }
+            None => None,
+        },
         _ => None,
     };
     let contact = if s.doc.assembly.contact_enabled {
@@ -220,7 +226,7 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     // A plan fills unkeyed coordinates from the current pose. They belong to the retained
     // branch seed instead; normalizing the small value vectors avoids copying the document
     // merely to check whether a cached trace is still valid.
-    let mut ends = [plan(s, 0, n), plan(s, n - 1, n)];
+    let mut ends = [plan(s, 0, n)?, plan(s, n - 1, n)?];
     for end in &mut ends {
         for (id, values) in end {
             if let Some(seed) = seeds.get(id) {
@@ -274,7 +280,7 @@ fn same_points(a: &[Vec3], b: &[Vec3]) -> bool {
 fn sample(s: &Session, t: &MotionTrace) -> Result<Vec<Vec3>> {
     let at = local(s, t)?;
     let mut scratch = seeded(s, t);
-    scratch.pending_moves.clear();
+    scratch.clear_pending_moves();
     let world = placed_world(&scratch, &t.occurrence)?;
     let p = params(t, apply_point(&world, at));
     let (mut points, _) = super::sample_trace(&scratch, &p, CMD)?;
