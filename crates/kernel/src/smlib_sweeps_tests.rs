@@ -1078,3 +1078,91 @@ fn non_coplanar_arc_corner_trims_cleanly_along_corner_axis() {
         }
     }
 }
+
+/// The fit points of #17014's circle of radius 15 about (0, 20) and its ellipse of half-axes 20
+/// and 18, 12 each, starting at the bottom and running counter-clockwise.
+const ROUND: [[f64; 2]; 12] = [
+    [0.0, 5.0],
+    [7.5, 7.009618943],
+    [12.990381057, 12.5],
+    [15.0, 20.0],
+    [12.990381057, 27.5],
+    [7.5, 32.990381057],
+    [0.0, 35.0],
+    [-7.5, 32.990381057],
+    [-12.990381057, 27.5],
+    [-15.0, 20.0],
+    [-12.990381057, 12.5],
+    [-7.5, 7.009618943],
+];
+const OVAL: [[f64; 2]; 12] = [
+    [0.0, 2.0],
+    [10.0, 4.411542732],
+    [17.320508076, 11.0],
+    [20.0, 20.0],
+    [17.320508076, 29.0],
+    [10.0, 35.588457268],
+    [0.0, 38.0],
+    [-10.0, 35.588457268],
+    [-17.320508076, 29.0],
+    [-20.0, 20.0],
+    [-17.320508076, 11.0],
+    [-10.0, 4.411542732],
+];
+
+/// A closed fit point spline through `points` from the one at `start` on, on the plane x = `x`
+/// (y and z its axes), as a region.
+fn spline_section(x: f64, points: &[[f64; 2]], start: usize) -> (Plane, Region2) {
+    let mut pts: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    pts.rotate_left(start);
+    let plane = Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    (plane, region(Loop2 { segs: crate::loft_rails_tests::fit_cubics(&pts, true) }))
+}
+
+/// Every segment of every section joins the one before it in its loop: one drawn curve each.
+fn all_joined(sections: &[(Plane, Region2)]) -> Vec<bool> {
+    sections.iter().flat_map(|(_, r)| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| vec![true; l.segs.len()]).collect()
+}
+
+/// #17014: a loft from a circle to an ellipse, each one closed fit point spline of 12 points, has
+/// one side face without a crease (each section one curve for the loft, its spans joined at the
+/// speed they meet with), and the same volume whichever fit point the ellipse's spline starts at
+/// (the ellipse starts at its point nearest the circle's start). The volume is the one the
+/// design review's independent computation gives, 54 635.92 mm³: the volume of the ruled loft
+/// between the two exact sections, by Simpson's rule (exact for a section area quadratic along
+/// the loft) on each section sampled at 20 000 points (to about 1e-7). A design saved before
+/// keeps today's loft: fit point paired with fit point, 8 side faces meeting in creases and 2
+/// caps, 54 650.98 mm³ (the issue's report).
+#[test]
+fn a_loft_from_a_spline_circle_to_a_spline_ellipse_is_one_smooth_face_from_any_start() {
+    for start in [0, 1, 3, 7] {
+        let sections = [spline_section(-30.0, &ROUND, 0), spline_section(30.0, &OVAL, start)];
+        let b = crate::loft_regions_joined(&sections, &all_joined(&sections)).unwrap();
+        assert_eq!(b.face_count(), 3, "start {start}: one side face and the caps");
+        let crease = crate::loft_rails_tests::knot_crease(&b);
+        assert!(crease < 1e-3, "start {start}: the side creases by {crease}°");
+        close(volume(&b), 54_635.92, 1e-6, &format!("start {start}: volume"));
+    }
+    let sections = [spline_section(-30.0, &ROUND, 0), spline_section(30.0, &OVAL, 0)];
+    let old = crate::loft_regions(&sections).unwrap();
+    assert_eq!(old.face_count(), 10);
+    close(volume(&old), 54_650.981_460, 1e-6, "the old loft's volume");
+    // The surface loft through the same closed sections: one wall.
+    let chains: Vec<(Plane, Vec<Seg2>)> = sections.iter().map(|(p, r)| (*p, r.outer.segs.clone())).collect();
+    let joins: Vec<Vec<bool>> = chains.iter().map(|(_, c)| vec![true; c.len()]).collect();
+    assert_eq!(crate::loft_sheet_with_rails_joined(&chains, &joins, &[], crate::RailFit::Scale).unwrap().face_count(), 1);
+}
+
+/// A square against a closed spline ellipse: the square's corners cut the ellipse's one run where
+/// they land on it (at their share of its length from the paired starts), and the loft has an
+/// edge at each corner and nowhere else: four side faces and the caps.
+#[test]
+fn a_smooth_closed_section_against_a_square_has_edges_at_the_corners_only() {
+    let square = Loop2::polygon(&[Vec2::new(-15.0, 5.0), Vec2::new(15.0, 5.0), Vec2::new(15.0, 35.0), Vec2::new(-15.0, 35.0)]);
+    let plane = Plane { origin: Vec3::new(-30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let sections = [(plane, region(square)), spline_section(30.0, &OVAL, 0)];
+    let joins: Vec<bool> = [vec![false; 4], vec![true; 12]].concat();
+    let b = crate::loft_regions_joined(&sections, &joins).unwrap();
+    assert_eq!(b.face_count(), 6, "four sides and the caps");
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}

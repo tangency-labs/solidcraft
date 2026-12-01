@@ -834,14 +834,35 @@ fn loft_sheet_space_follows_one_two_and_three_rails() {
 /// `b`'s spline faces, and between the normals of two faces where they meet: where a loft's
 /// walls crease. A smooth B-spline surface can turn a corner only on a knot line.
 fn worst_crease(b: &crate::Body) -> f64 {
+    let (inside, evals) = knot_creases(b);
+    edge_creases(b, &evals).max(inside)
+}
+
+/// The largest angle (degrees) between the normals either side of any interior knot line of
+/// `b`'s spline faces (its planar faces skipped), and each face's surface.
+pub(crate) fn knot_crease(b: &crate::Body) -> f64 {
+    knot_creases(b).0
+}
+
+fn surface_normal(e: &solidcraft_geom::brep::eval::SurfaceEval, u: f64, v: f64) -> Option<Vec3> {
+    e.derivs(u, v).and_then(|(_, du, dv)| du.cross(dv).normalized())
+}
+
+fn normal_angle(a: Vec3, b: Vec3) -> f64 {
+    a.dot(b).abs().min(1.0).acos().to_degrees()
+}
+
+fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_geom::brep::eval::SurfaceEval>) {
     use solidcore_record::brep as rb;
     use solidcraft_geom::brep::eval::SurfaceEval;
-    let normal = |e: &SurfaceEval, u: f64, v: f64| e.derivs(u, v).and_then(|(_, du, dv)| du.cross(dv).normalized());
-    let angle = |a: Vec3, b: Vec3| a.dot(b).abs().min(1.0).acos().to_degrees();
+    let (normal, angle) = (surface_normal, normal_angle);
     let mut worst = 0.0f64;
     let mut evals = Vec::new();
     for f in &b.record().faces {
         let s = f.nurbs.as_ref().unwrap_or(&f.surface);
+        if matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }) {
+            continue;
+        }
         let (uk, vk, rows, cols) = match s {
             rb::Surface::Spline { u_knots, v_knots, points } => (u_knots, v_knots, points.len(), points[0].len()),
             rb::Surface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.len(), homogeneous[0].len()),
@@ -867,6 +888,14 @@ fn worst_crease(b: &crate::Body) -> f64 {
         }
         evals.push(e);
     }
+    (worst, evals)
+}
+
+/// The largest angle (degrees) between the normals of two of the surfaces `evals` where an edge
+/// of `b` lies on both.
+fn edge_creases(b: &crate::Body, evals: &[solidcraft_geom::brep::eval::SurfaceEval]) -> f64 {
+    let (normal, angle) = (surface_normal, normal_angle);
+    let mut worst = 0.0f64;
     // Where two faces meet: each edge's points with the normals of the faces they lie on.
     for edge in &b.record().edges {
         let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
@@ -945,4 +974,114 @@ fn a_loft_through_one_spline_a_section_is_one_smooth_face() {
             assert!(worst < 1.0, "a rail is {worst} mm off the loft");
         }
     }
+}
+
+/// The number of distinct interior knots of `b`'s spline faces, in both directions: the knot
+/// lines of a loft's walls.
+fn knot_lines(b: &crate::Body) -> usize {
+    use solidcore_record::brep as rb;
+    let distinct = |k: &[f64]| {
+        let (lo, hi) = (k[0], k[k.len() - 1]);
+        let mut v: Vec<f64> = k.iter().copied().filter(|x| *x > lo && *x < hi).collect();
+        v.dedup();
+        v.len()
+    };
+    b.record()
+        .faces
+        .iter()
+        .map(|f| match f.nurbs.as_ref().unwrap_or(&f.surface) {
+            rb::Surface::Spline { u_knots, v_knots, .. } | rb::Surface::RationalSpline { u_knots, v_knots, .. } => distinct(u_knots) + distinct(v_knots),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Natural (open) or cyclic (`periodic`) chord-length cubic interpolation through `points`, as
+/// the sketch's fit point spline holds it: one cubic Bézier per span.
+pub(crate) fn fit_cubics(points: &[Vec2], periodic: bool) -> Vec<Seg2> {
+    let q: Vec<Vec2> = if periodic { points.iter().chain(points.first()).copied().collect() } else { points.to_vec() };
+    let h: Vec<f64> = q.windows(2).map(|w| w[0].dist(w[1])).collect();
+    let spans = h.len();
+    // The second derivatives at the points: all of them round a closed curve, the inner ones of
+    // an open one (0 at its ends).
+    let unknown: Vec<usize> = if periodic { (0..points.len()).collect() } else { (1..spans).collect() };
+    let k = unknown.len();
+    let mut a = vec![vec![0.0; k + 1]; k];
+    let mut rhs = vec![Vec2::ZERO; k];
+    for (row, &i) in unknown.iter().enumerate() {
+        let im = if periodic { (i + spans - 1) % spans } else { i - 1 };
+        let (hm, hp) = (h[im], h[i]);
+        let col = |j: usize| unknown.iter().position(|u| *u == j);
+        let prev = if periodic { (i + spans - 1) % spans } else { i - 1 };
+        let next = if periodic { (i + 1) % spans } else { i + 1 };
+        if let Some(c) = col(prev) {
+            a[row][c] += hm;
+        }
+        a[row][row] += 2.0 * (hm + hp);
+        if let Some(c) = col(next) {
+            a[row][c] += hp;
+        }
+        let before = if periodic { q[(i + spans - 1) % spans] } else { q[i - 1] };
+        rhs[row] = ((q[i + 1] - q[i]) * (1.0 / hp) - (q[i] - before) * (1.0 / hm)) * 6.0;
+    }
+    // Gaussian elimination, both coordinates at once.
+    let mut r = rhs;
+    for c in 0..k {
+        let p = (c..k).max_by(|x, y| a[*x][c].abs().total_cmp(&a[*y][c].abs())).unwrap();
+        a.swap(c, p);
+        r.swap(c, p);
+        for row in c + 1..k {
+            let f = a[row][c] / a[c][c];
+            for j in c..k {
+                a[row][j] -= f * a[c][j];
+            }
+            r[row] = r[row] - r[c] * f;
+        }
+    }
+    let mut x = vec![Vec2::ZERO; k];
+    for c in (0..k).rev() {
+        let mut v = r[c];
+        for j in c + 1..k {
+            v = v - x[j] * a[c][j];
+        }
+        x[c] = v * (1.0 / a[c][c]);
+    }
+    let mut m = vec![Vec2::ZERO; q.len()];
+    for (row, &i) in unknown.iter().enumerate() {
+        m[i] = x[row];
+    }
+    if periodic {
+        m[spans] = m[0];
+    }
+    (0..spans)
+        .map(|i| {
+            let (a, b, hi) = (q[i], q[i + 1], h[i]);
+            let chord = b - a;
+            let t0 = chord - (m[i] * 2.0 + m[i + 1]) * (hi * hi / 6.0);
+            let t1 = chord + (m[i] + m[i + 1] * 2.0) * (hi * hi / 6.0);
+            Seg2::Cubic { p0: a, p1: a + t0 * (1.0 / 3.0), p2: b - t1 * (1.0 / 3.0), p3: b }
+        })
+        .collect()
+}
+
+/// Every piece after the first of each section joins the one before, except where `cut` says.
+fn joins_but(sections: &[(Plane, Vec<Seg2>)], cut: &[usize]) -> Vec<Vec<bool>> {
+    sections.iter().map(|(_, segs)| (0..segs.len()).map(|i| i > 0 && !cut.contains(&i)).collect()).collect()
+}
+
+/// Sections alike to a millionth (#17014's review: half of a circle of radius 15 and half of
+/// one of radius 20 made a millionth flatter, seven fit points each, the second's chords equal to
+/// about 1e-7 where the first's are equal): their joint knots fall some 1e-8 apart, which would
+/// put control points closer than the kernel holds them apart; they share one knot instead, and
+/// the loft builds as one face.
+#[test]
+fn sections_alike_within_a_millionth_share_their_knots_and_build() {
+    let round = [[0.0, 5.0], [7.5, 7.009618943], [12.990381057, 12.5], [15.0, 20.0], [12.990381057, 27.5], [7.5, 32.990381057], [0.0, 35.0]];
+    let flatter = [[0.0, 2e-05], [10.0, 2.679509245], [17.320508076, 10.00001], [20.0, 20.0], [17.320508076, 29.99999], [10.0, 37.320490755], [0.0, 39.99998]];
+    let pts = |p: &[[f64; 2]]| p.iter().map(|q| Vec2::new(q[0], q[1])).collect::<Vec<_>>();
+    let sections = [(at(0.0), fit_cubics(&pts(&round), false)), (at(60.0), fit_cubics(&pts(&flatter), false))];
+    let b = crate::loft_sheet_with_rails_joined(&sections, &joins_but(&sections, &[]), &[], RailFit::Scale).unwrap();
+    assert_eq!(b.face_count(), 1);
+    // One knot line at each of the five inner fit points, shared by both sections.
+    assert_eq!(knot_lines(&b), 5);
 }
