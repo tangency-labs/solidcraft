@@ -34,6 +34,7 @@ pub use assert_valid::{
     ValidityScope,
 };
 pub(crate) use pointers::validate_geometry;
+pub(crate) use pointers::widest_vertex_tolerance;
 pub(crate) use pointers::GROWTH_PAST_RATIO;
 pub use pointers::{
     edge_tube_reaches, edge_tube_reaches_trimmed, validate_pointers, vertex_ball_reaches,
