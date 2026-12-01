@@ -240,7 +240,7 @@ fn edgeuses_round(b: &Brep, vertex: VertexId) -> Result<Vec<EdgeuseId>> {
 /// (each with the vertex), within `tangency` radians; none for an edge without a blend
 /// edge use. `run_out`: leave out an edge a blend of `e` run on would run out of the part
 /// along, as the End does ([`continuing_edges`]); a tangent chain keeps it.
-fn runs_on_into(
+pub(crate) fn runs_on_into(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
