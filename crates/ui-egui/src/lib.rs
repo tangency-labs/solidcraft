@@ -27,6 +27,7 @@ pub mod ai_connect;
 pub use solidcraft_ui_kit::app_bar;
 pub use solidcraft_ui_kit::blur;
 pub mod bom_panel;
+mod boundary_curves;
 pub mod broken_view_preview;
 pub mod browser;
 pub mod browser_canvas;
@@ -81,6 +82,7 @@ pub mod dialogs_frame_plate;
 pub mod dialogs_gusset;
 mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
+pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_motion;
@@ -427,6 +429,7 @@ mod status_bar;
 mod sweep_dialog_tests;
 pub(crate) mod test_boat;
 pub mod theme;
+pub use solidcraft_ui_kit::theme_accent;
 pub use solidcraft_ui_kit::theme_files;
 #[cfg(test)]
 mod theme_files_tests;
@@ -514,6 +517,14 @@ pub struct UiState {
     /// a tab click opens them, and a command starting or the pointer leaving closes them.
     #[serde(skip)]
     pub ribbon_open: bool,
+    /// The Degree row of the sketch palette while Control Point Spline runs (#12323): the text
+    /// typed there, kept for the next spline. Not saved: each session starts with the cubic.
+    #[serde(skip)]
+    pub spline_degree: String,
+    /// The last degree from 1 to 9 that row held: a new Control Point Spline starts at it, also
+    /// while the row holds text that is no degree (#12323). Not saved.
+    #[serde(skip)]
+    pub spline_degree_last: u8,
     /// Last contextual body/sketch, only used to select on entry.
     #[serde(skip)]
     pub ribbon_context: Option<String>,
@@ -531,6 +542,10 @@ pub struct UiState {
     pub view_angles_lock_pitch: bool,
     pub view_angles_lock_roll: bool,
     pub palette_open: bool,
+    /// Whether sketch and Show Dimensions labels omit the design's length unit (#16315).
+    /// A Sketch Palette display choice, never a saved Preferences row or geometry edit.
+    #[serde(skip)]
+    pub dimension_hide_design_unit: bool,
     /// Show only constraints of selected geometry in the Sketch Palette (view-only).
     #[serde(skip)]
     pub constraint_glyphs_selected_only: bool,
@@ -577,6 +592,8 @@ impl Default for UiState {
             ribbon_context: None,
             sketch_return_tab: None,
             ribbon_open: false,
+            spline_degree: "3".into(),
+            spline_degree_last: 3,
             show_browser: true,
             show_timeline: true,
             show_grid: true,
@@ -587,6 +604,7 @@ impl Default for UiState {
             view_angles_lock_pitch: false,
             view_angles_lock_roll: false,
             palette_open: false,
+            dimension_hide_design_unit: false,
             constraint_glyphs_selected_only: false,
             sketch_open_view: Default::default(),
             dark: true,
@@ -1049,6 +1067,10 @@ pub struct SolveApp {
     /// The status message that came at this time stays until it is dismissed, instead of going
     /// after a few seconds (an export that left bodies out).
     pub status_sticky_at: Option<f64>,
+    /// The clock the status message ages on, in ms ([`SolveApp::status_now_ms`]): `None` is the
+    /// wall clock. The scenario harness sets it to its own frame clock, so a message lasts the
+    /// same number of frames however slowly they run.
+    pub status_clock_ms: Option<f64>,
     pub quit_requested: bool,
     /// How long quitting has waited for queued view memories (`view_memory::quit_may_proceed`).
     quit_wait: std::cell::Cell<view_memory::QuitWait>,
@@ -1083,6 +1105,9 @@ pub struct SolveApp {
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
+    /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
+    /// a paste of a copied occurrence brings its design the same way. Off at start; not saved.
+    pub(crate) insert_design_keeps_components: bool,
     /// The Plugins menu and the open plugin entry dialog (`plugin_menu`).
     pub(crate) plugin_menu: plugin_menu::State,
     /// The view background a plugin draws (`shaders@0.1`), when one is chosen.
@@ -1436,6 +1461,7 @@ impl SolveApp {
             status_undo: false,
             status_save_sc: false,
             status_sticky_at: None,
+            status_clock_ms: None,
             quit_requested: false,
             quit_wait: std::cell::Cell::new(view_memory::QuitWait::default()),
             autosave: None,
@@ -1452,6 +1478,7 @@ impl SolveApp {
             mesh_units: None,
             import_options: None,
             import_options_waiting: Default::default(),
+            insert_design_keeps_components: false,
             plugin_menu: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             plugin_shaders: Default::default(),
@@ -1917,6 +1944,11 @@ impl SolveApp {
             if !prefs::MSAA.contains(&p.msaa) {
                 p.msaa = prefs::Prefs::default().msaa;
             }
+            // Before the selection menu existed, the stock bar was saved as an explicit slot list.
+            // Newer saves record pick_mode even if the user deliberately removed the menu.
+            if v.get("pick_mode").is_none() && flag("pick_bodies").is_some() {
+                navigation_slots::upgrade_legacy_bar(&mut p.navigation_bar);
+            }
             self.ui.layout = p.layout;
             self.preferences = p;
         }
@@ -2062,6 +2094,7 @@ impl SolveApp {
         self.session.set_validation(self.preferences.validation);
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
+        dialogs_library::sync(&mut self.session, &self.preferences);
         if id == "timeline.play" {
             let reply = self.session.execute(id, &params).map_err(|e| e.to_string())?;
             let action = serde_json::from_value(reply["action"].clone()).map_err(|e| e.to_string())?;
@@ -2137,7 +2170,7 @@ impl SolveApp {
             self.status_undo = false;
             self.status = None;
         }
-        let done = self.command_completed(id, r);
+        let done = self.command_completed_with_params(id, Some(params), r);
         if done.is_ok()
             && id == "view.navigate"
             && params.get("action").and_then(Value::as_str) == Some("turn_around")
@@ -2181,6 +2214,10 @@ impl SolveApp {
 
     /// Host effects shared by directly executed and already evaluated commands.
     pub(crate) fn command_completed(&mut self, id: &str, r: Result<Value, String>) -> Result<Value, String> {
+        self.command_completed_with_params(id, None, r)
+    }
+
+    fn command_completed_with_params(&mut self, id: &str, params: Option<&Value>, r: Result<Value, String>) -> Result<Value, String> {
         if self.dialog.as_ref().is_some_and(|dialog| dialog.command() == Some(id)) {
             self.sketch_edit_sequences.insert(self.session.uid, self.session.edit_start_sequence());
         }
@@ -2522,8 +2559,13 @@ impl SolveApp {
                     self.animate_to(to);
                 }
             }
-            // Curves drawn in construction (or centerline) mode take that line type.
-            sketch_palette::apply_mode(self, id, v);
+            // Curves drawn in construction (or centerline) mode take that line type. In
+            // Construction mode a command that says `construction` itself (Project and
+            // Intersect's checkbox) keeps its own choice; Centerline and Infinite still apply (#9945).
+            let explicit = params.and_then(|p| p.get("construction")).and_then(Value::as_bool).is_some();
+            if !(explicit && sketch_palette::mode(self) == 1) {
+                sketch_palette::apply_mode(self, id, v);
+            }
         }
         // Settings profiles live in the app: the engine only checked the parameters.
         let r = match r {
@@ -2593,7 +2635,7 @@ impl SolveApp {
                     && let Some(path) = v.get("path").and_then(Value::as_str)
                 {
                     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.set_status(tr!(language, "drawing.template_saved_as_scdwg", name = &name), false);
+                    self.set_localized_status(tr!(language, "drawing.template_saved_as_scdwg", name = &name), false);
                 }
                 if matches!(id, "joint.create" | "joint.as_built" | "joint.edit" | "assembly.constraint.create" | "assembly.constraint.edit") {
                     joint_conflict_status(self, language, v);
@@ -2605,8 +2647,13 @@ impl SolveApp {
                 if matches!(id, "file.new" | "doc.open" | "doc.recover" | "file.revert_saved") {
                     // Commands can replace the document inside this tab without switching
                     // tabs. Its feature ids must not inherit views from the old design.
-                    self.sketch_last_views = Default::default();
+                    documents::forget_sketch_views(self);
                     documents::reset_chat(self);
+                    // The design in the tab now reads its links by itself within the folders of
+                    // whoever replaced it, when that is a model that reaches files only through the
+                    // app; none for the user, an MCP client or an agent program, and never those
+                    // of who opened the last one.
+                    self.docs.link_scope = solidcraft_engine::io::vfs::current_scope().filter(|_| self.docs.app_only_caller);
                     self.edit_in_place.active = None;
                     render_workspace::reset_document(self);
                     drawing_workspace::reset_document(self);
@@ -2669,7 +2716,7 @@ impl SolveApp {
                             None if earlier => tr!(self, "ui.design_saved_earlier_signature", path = shown),
                             None => tr!(self, "ui.design_saved", path = shown),
                         };
-                        self.set_status(saved, false);
+                        self.set_localized_status(saved, false);
                     }
                 }
             }
@@ -2715,14 +2762,15 @@ impl SolveApp {
         }
     }
 
-    /// Insert Design's file picker: another design becomes a linked component; a STEP or mesh
+    /// Insert Design's file picker: another design becomes a linked component, as its panel
+    /// says (`dialogs_insert_design`); a STEP or mesh
     /// file picked here is inserted the way Insert STEP or Insert Mesh would (#1240), and a KiCad
     /// board asks for its import options and opens as a design of its own (`import_options`).
     pub(crate) fn pick_design_to_insert(&mut self) {
         self.pick_open(|app, path| {
             let Some(path) = path else { return };
             if solidcraft_engine::io::is_design_path(&path) {
-                app.insert_design_async(&path, None);
+                dialogs_insert_design::open(app, &path, None);
             } else {
                 app.insert_path_async(&path);
             }
@@ -2732,11 +2780,15 @@ impl SolveApp {
     /// Insert the saved design at `path` as a linked component, read beside the window as Insert
     /// STEP is: a large design rebuilds for a while, the window keeps drawing and Cancel changes
     /// nothing (#11593). The user chose the file, so its network server is allowed. `note`: the
-    /// status line once it is in.
-    pub(crate) fn insert_design_async(&mut self, path: &str, note: Option<String>) {
+    /// status line once it is in; `options`: how a linked design that has components comes in
+    /// ([`linked_source::insert_design_options`]).
+    pub(crate) fn insert_design_async(&mut self, path: &str, note: Option<String>, options: &[(&str, bool)]) {
         let mut request = file_load::Request::new(path, file_load::Kind::InsertDesign);
         request.allow_hosts = solidcraft_engine::io::vfs::network_host(path).into_iter().collect();
         request.note = note;
+        for (key, on) in options {
+            request.options.insert((*key).into(), json!(on));
+        }
         // A request that could not be queued has said why in the status line.
         let _ = file_load::begin_request(self, request);
     }
@@ -2799,7 +2851,7 @@ impl SolveApp {
             }
             broken.push(name);
         }
-        self.set_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
+        self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
     }
 
     /// Ground (or, when every one is already grounded, unground) the selected placements, the
@@ -2892,6 +2944,12 @@ impl SolveApp {
         }
         if id == "browser.opacity" {
             opacity_menu::ask_for_selection(self);
+            return;
+        }
+        // Started by its key or from command search, it shows the hidden body under the cursor
+        // (#24208): the ray the view casts there.
+        if id == "browser.show_hidden_at" {
+            viewport::show_hidden_under_cursor(self);
             return;
         }
         // Dialog OK runs OK in the open dialog and starts nothing (#17416).
@@ -3694,6 +3752,7 @@ impl SolveApp {
             if self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchModify(_))) {
                 dialogs::cancel(self);
             }
+            t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
             self.set_tool_hint(tools::hint(id));
             return;
@@ -3702,6 +3761,8 @@ impl SolveApp {
             if let Some(sketch) = finished_sketch {
                 d.take_sketch_profile(&self.session, sketch);
             }
+            // Not in `for_command`, which also builds the dialog an edit fills in.
+            hole_presets::recall_last(self, &mut d);
             // The pre-selection now belongs to the dialog's inputs.
             if d.wants_picks() && self.session.has_selection() {
                 let _ = self.session.execute("select.clear", &json!({}));
@@ -4216,6 +4277,10 @@ impl SolveApp {
 
     /// Everything shown as selected, including the Assistant's temporary highlights.
     pub fn highlighted(&self) -> Vec<solidcraft_engine::Sel> {
+        // A colour previewed on the picked objects shows as it is, not under the selection's blue.
+        if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Appearance(k)) if k.live) {
+            return Vec::new();
+        }
         let mut v = self.session.selection.clone();
         if joint_handles::began_on(self).is_some() {
             // While dragging a Move handle on the GPU motion table, sub-body highlights
@@ -4317,10 +4382,30 @@ impl SolveApp {
         self.ui.perspective
     }
 
+    /// Now on the clock the status message ages on: the wall clock ([`now_ms`]), or the frame
+    /// clock of whatever drives the frames ([`SolveApp::status_clock_ms`]).
+    pub fn status_now_ms(&self) -> f64 {
+        #[cfg(test)]
+        let fallback = test_support::harness_status_clock().unwrap_or_else(now_ms);
+        #[cfg(not(test))]
+        let fallback = now_ms();
+        self.status_clock_ms.unwrap_or(fallback)
+    }
+
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {
-        let (text, at) = (i18n::tr_diagnostic(&s.into()), now_ms());
-        self.messages.push(&text, error, at);
-        self.status = Some((text, at, error));
+        self.set_localized_status(i18n::tr_diagnostic(&s.into()), error);
+    }
+
+    /// Show text exactly as built. A status that carries a file path or a name the user chose
+    /// goes through here: [`i18n::tr_diagnostic`] looks for engine sentences anywhere in a text,
+    /// so a file named like one would be rewritten. Translate any engine error that is part of
+    /// the text with [`i18n::tr_diagnostic`] before building it.
+    pub(crate) fn set_localized_status(&mut self, text: String, error: bool) {
+        self.messages.push(&text, error, now_ms());
+        self.status = Some((text, self.status_now_ms(), error));
+        // Stickiness is matched by time; a frame clock gives two messages one time, so a new
+        // message is never sticky until [`Self::set_status_sticky`] says so.
+        self.status_sticky_at = None;
         self.status_is_tool_hint = false;
         self.status_undo = false;
         self.status_save_sc = false;
@@ -4328,7 +4413,13 @@ impl SolveApp {
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
     pub fn set_status_sticky(&mut self, s: impl Into<String>) {
-        self.set_status(s, true);
+        self.set_localized_status_sticky(i18n::tr_diagnostic(&s.into()));
+    }
+
+    /// [`Self::set_status_sticky`] for text that carries a file path or a name the user chose:
+    /// shown exactly as built, as [`Self::set_localized_status`] does.
+    pub(crate) fn set_localized_status_sticky(&mut self, text: String) {
+        self.set_localized_status(text, true);
         self.status_sticky_at = self.status.as_ref().map(|(_, at, _)| *at);
     }
 
@@ -4400,6 +4491,14 @@ impl SolveApp {
             let message = solidcraft_ui_text::format(key, &[("name", text("name")), ("version", text("plugin_version"))]);
             self.messages.push(&message, false, now_ms());
             self.set_status(message, false);
+        }
+    }
+
+    /// Say why an opened design kept its saved linked bodies.
+    pub(crate) fn say_link_open_warning(&mut self, result: &Value) {
+        if let Some(warning) = result.get("link_warning").and_then(Value::as_str) {
+            let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+            self.set_status(language.format("document.link_warning", &[("warning", warning)]), false);
         }
     }
 
@@ -4490,6 +4589,7 @@ impl SolveApp {
         self.say_newer_file();
         self.say_plugin_data();
         self.say_signature(&r);
+        self.say_link_open_warning(&r);
         Ok(())
     }
 
@@ -5966,7 +6066,10 @@ pub fn friendly_error(id: &str, e: &str) -> String {
 
 pub fn now_ms() -> f64 {
     use web_time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+    #[cfg(test)]
+    let ms = ms + test_support::wall_clock_skipped_ms();
+    ms
 }
 
 #[cfg(test)]
@@ -5982,6 +6085,7 @@ mod test_support;
 const STARTED_WITH_VALUES: &[&str] = &[
     "body.print_face",
     "browser.opacity",
+    "browser.show_hidden_at",
     "browser.visibility",
     "component.move_features",
     "component.relink",

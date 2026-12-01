@@ -479,6 +479,89 @@ impl FitGapMemo {
     }
 }
 
+/// Maximum number of drops kept by [`UvDropMemo`]; oldest evicted first.
+const UV_DROP_MEMO_CAPACITY: usize = 8192;
+
+/// Not upstream: content-keyed memo of [`create_uv_trim_curve`]'s plain drops, the UV trim
+/// curve a first `DropCurve` makes in one piece over the edge's whole interval. A body read
+/// back from its record has no trims on its analytic faces (the import rebuilds them), so
+/// every export, tight box, check and blend of a part fitted every plane trim of the part
+/// again, feature after feature: work that grew with the part, not with the edit. Keyed by a
+/// 128-bit [`ContentId`] over everything that drop reads ([`uv_drop_key`]): the kernel's
+/// tolerances, context and fixes, the fit tolerance, the face's surface (its evaluation
+/// geometry and zone tolerance) and range, and the edge's curve and interval. Only that one
+/// path is kept: its only edit of the B-rep is clearing and restoring the face surface's
+/// owner, which a hit still does. Bounded by [`UV_DROP_MEMO_CAPACITY`] with deterministic
+/// FIFO eviction. A hit is what the drop makes again; clearing it changes no result, only
+/// speed.
+#[derive(Debug, Default)]
+pub(crate) struct UvDropMemo {
+    drops: std::collections::BTreeMap<ContentId, CreatedUvTrimCurve>,
+    order: std::collections::VecDeque<ContentId>,
+}
+
+impl UvDropMemo {
+    /// The drop made before for `key`, if kept.
+    fn get(&self, key: ContentId) -> Option<CreatedUvTrimCurve> {
+        self.drops.get(&key).cloned()
+    }
+
+    /// Keeps `drop` for `key`, evicting the oldest entry past [`UV_DROP_MEMO_CAPACITY`].
+    fn insert(&mut self, key: ContentId, drop: CreatedUvTrimCurve) {
+        if let Some(existing) = self.drops.get_mut(&key) {
+            *existing = drop;
+            return;
+        }
+        while self.order.len() >= UV_DROP_MEMO_CAPACITY {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.drops.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(key);
+        self.drops.insert(key, drop);
+    }
+}
+
+/// The [`UvDropMemo`] key of dropping `curve` over `edge_domain` onto `surface` (its owner
+/// cleared, as the drop reads it) within `face_domain` at `fit_tol`. `None` when the memo is
+/// off or the surface or curve has no digest (a curve on a surface, a blend's definition).
+fn uv_drop_key(
+    k: &Kernel,
+    surface: &Surface,
+    face_domain: &crate::geom::extent2d::Extent2d,
+    curve: &Curve,
+    edge_domain: &Extent1d,
+    fit_tol: f64,
+    want_deviation: bool,
+) -> Option<ContentId> {
+    let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
+    let face_zone_tol = surface.face_zone_tol_3d().ok()?;
+    let mut d = Digest::new();
+    d.tag(0x0D_0C_0A_7E);
+    // the kernel inputs are plain numbers and flags; their derived form writes every one
+    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    d.f64(k.blend_net_tolerance.get());
+    d.f64(context_xsect_tol_3d(k, None, SmallTopoType::NormalSize));
+    d.f64(approx_tol_3d(k, SmallTopoType::NormalSize));
+    d.f64(fit_tol);
+    d.bool(want_deviation);
+    surface.eval_content(&mut d)?;
+    match face_zone_tol {
+        Some(tol) => {
+            d.bool(true);
+            d.f64(tol);
+        }
+        None => d.bool(false),
+    }
+    face_domain.content(&mut d)?;
+    curve.content(&mut d)?;
+    edge_domain.content(&mut d)?;
+    Some(d.finish())
+}
+
 /// The edge-side prefix of a [`FitGapMemo`] digest: kernel state, `xsect_tol`, edge
 /// interval, and edge curve. `None` when the memo is off or the curve has no digest.
 fn fit_gap_edge_digest(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Digest>> {
@@ -683,6 +766,8 @@ fn create_uv_trim_curve_fitted(
     fit: Option<f64>,
 ) -> Result<CreatedUvTrimCurve> {
     k.work_counters.add_uv_trim_build();
+    // (a drop kept in the memo leaves no failure record: only a call that keeps none uses it)
+    let memo_ok = opt_drop_curve_fail.is_none();
     // always collect DropCurveData
     let mut local_fail = DropCurveFail::<ObjectHandle>::default();
     let fail: &mut DropCurveFail<ObjectHandle> = match opt_drop_curve_fail {
@@ -857,6 +942,34 @@ fn create_uv_trim_curve_fitted(
         let mut surface = face_surface;
         let _ = surface.set_owner(None::<ObjectRef>);
 
+        // Not upstream: a plain drop made before from the same content ([`UvDropMemo`]).
+        let memo_key = if memo_ok && !uv_trim_at_start {
+            uv_drop_key(
+                k,
+                &surface,
+                &face_domain,
+                &curve,
+                &edge_domain,
+                fit_tol,
+                want_deviation,
+            )
+        } else {
+            None
+        };
+        if let Some(key) = memo_key {
+            let hit = k
+                .caches
+                .uv_drop_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key);
+            if let Some(hit) = hit {
+                return Ok(hit);
+            }
+        }
+        // whether the first `DropCurve` made one curve, the drop the memo keeps
+        let mut one_first_drop = false;
+
         // (not upstream: the fit tolerance, [`fit_tolerance`], for the edge tolerance)
         let mut zone_tol = fit_tol;
 
@@ -909,6 +1022,7 @@ fn create_uv_trim_curve_fitted(
                         max_drop_approx_dev = out.max_approx_dev;
                         uv_curves = out.uv_curves;
                     }
+                    one_first_drop = ii == 0 && l_ok && uv_curves.len() == 1;
                 } else {
                     // (ii==1 || ii==3) - Try DropAndTrimCurve branch
                     drop_curve_called = false;
@@ -1111,7 +1225,8 @@ fn create_uv_trim_curve_fitted(
                 }
 
                 // clean up Surface Cache side-effect of attaching 2nd UVTrimCurve
-                if !uv_trim_at_start && uv_trim_curve(b, eu)?.0.is_some() {
+                let attached = !uv_trim_at_start && uv_trim_curve(b, eu)?.0.is_some();
+                if attached {
                     delete_uv_trim_curve(b, eu)?; // TRUE = delete existing UVTrimCurve
                 }
 
@@ -1126,11 +1241,20 @@ fn create_uv_trim_curve_fitted(
                     &mut max_deviation,
                     max_drop_approx_dev,
                 )?;
-                return Ok(CreatedUvTrimCurve {
+                let created = CreatedUvTrimCurve {
                     curve: new_curve,
                     max_dist_to_surf,
                     max_deviation,
-                });
+                };
+                // the plain drop, which edited nothing but the surface's owner: kept
+                if let Some(key) = memo_key.filter(|_| ii == 0 && one_first_drop && !attached) {
+                    k.caches
+                        .uv_drop_memo
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(key, created.clone());
+                }
+                return Ok(created);
             }
 
             // single UVTrimCurve with shorter param range than edge
@@ -2001,7 +2125,7 @@ pub fn get_or_create_uv_trim_curve(
     // Not upstream (#21105): in a validate-only pass (`Kernel::with_held_trim_raise`, the
     // pass's `bValidateOnly`) the trim raises nothing, as `SetUVTrimCurve` raises nothing on
     // a B-rep marked validate-only; the raise distance is then not wanted, and not proved.
-    let raise_by = if k.caches.hold_trim_raise || b.validate_only() {
+    let raise_by = if k.caches.hold_trim_raise.get() || b.validate_only() {
         0.0
     } else {
         trim_raise_distance(k, b, eu, &created.curve, created.max_dist_to_surf)?
@@ -2042,7 +2166,7 @@ fn refit_raising_trim(
     want_deviation: bool,
     created: CreatedUvTrimCurve,
 ) -> Result<CreatedUvTrimCurve> {
-    if !k.caches.refit_raising_trims.get() || k.caches.hold_trim_raise || b.validate_only() {
+    if !k.caches.refit_raising_trims.get() || k.caches.hold_trim_raise.get() || b.validate_only() {
         return Ok(created);
     }
     let Some(e) = edge(b, eu)? else {
