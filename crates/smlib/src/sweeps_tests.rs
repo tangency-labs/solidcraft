@@ -127,6 +127,103 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
     assert_close(solid_volume(&b, "drafted stadium"), want, 1e-6, "drafted stadium");
 }
 
+/// The area inside the loop of the cubic Bézier `p` and the straight sides from its end through
+/// `rest` back to its start, by Green's theorem, `1/2 ∮ (x dy - y dx)`, positive counter-clockwise:
+/// a straight side from a to b gives `(a × b) / 2`, and the Bézier
+/// `(6 p0×p1 + 3 p0×p2 + p0×p3 + 3 p1×p2 + 3 p1×p3 + 6 p2×p3) / 20` (`×` the 2D cross product).
+fn cubic_profile_area(p: [[f64; 2]; 4], rest: &[[f64; 2]]) -> f64 {
+    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+    let bezier = (6.0 * cross(p[0], p[1])
+        + 3.0 * cross(p[0], p[2])
+        + cross(p[0], p[3])
+        + 3.0 * cross(p[1], p[2])
+        + 3.0 * cross(p[1], p[3])
+        + 6.0 * cross(p[2], p[3]))
+        / 20.0;
+    let corners: Vec<[f64; 2]> = std::iter::once(p[3]).chain(rest.iter().copied()).chain([p[0]]).collect();
+    bezier + corners.windows(2).map(|w| cross(w[0], w[1]) / 2.0).sum::<f64>()
+}
+
+/// #11394: a profile with a cubic 0.89 mm long and 4.3e-7 mm off its chord, extruded 10 mm. The
+/// kernel's sweep took the cubic for an arc of the circle through three of its points (radius
+/// 216 985 mm; 252 423 mm with the profile drawn the other way round) and made its wall that
+/// circle's cylinder, which the kernel did not take back from the cylinder's own NURBS form: the
+/// body read back from its record was refused ("a NURBS form that is not its analytic surface"),
+/// and the extrude with it. A polynomial curve is no arc. Its wall is the spline swept as it is,
+/// on the cubic's own control points, so the body is the prism under the profile whichever way
+/// round it is drawn, reads back, and joins with a box apart from it.
+///
+/// So do the issue's round-number profile and a symmetric one, whose cubics lie within 1e-12 mm
+/// of the circles through their points (radius 135 000 and 137 030 mm): no distance tells those
+/// from arcs.
+///
+/// Each volume is the profile's area ([`cubic_profile_area`]) times the height: in exact
+/// rationals 5581067920105950431/80000000000000000, 89999991/2000000 and 143189991/2000000 mm³.
+#[test]
+fn an_almost_straight_spline_extrudes_as_itself_and_its_body_reads_back() {
+    use solidcore_record::brep::Surface;
+    let height = 10.0;
+    let profiles: [(&str, [[f64; 2]; 4], [[f64; 2]; 2]); 3] = [
+        (
+            "the issue's",
+            [[-69.446366, 2.808157], [-69.743002617, 2.828967043], [-70.039639304, 2.849776091], [-70.336276, 2.870585]],
+            [[-70.336276, -5.0], [-69.446366, -5.0]],
+        ),
+        ("round numbers", [[0.0, 0.0], [0.3, 1e-6], [0.6, 1e-6], [0.9, 0.0]], [[0.9, 5.0], [0.0, 5.0]]),
+        ("symmetric", [[20.0, 3.0], [20.3, 2.969999], [20.6, 2.939999], [20.9, 2.91]], [[20.9, -5.0], [20.0, -5.0]]),
+    ];
+    for (name, cubic, rest) in profiles {
+        let want = height * cubic_profile_area(cubic, &rest).abs();
+        // The loop as drawn, and the same loop the other way round.
+        let corners: Vec<[f64; 2]> = std::iter::once(cubic[3]).chain(rest).chain([cubic[0]]).collect();
+        let at = |q: [f64; 2]| [q[0], q[1], 0.0];
+        let spline = |p: &[[f64; 2]]| Curve::Nurbs {
+            degree: 3,
+            points: p.iter().map(|q| [q[0], q[1], 0.0, 1.0]).collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let forward: Vec<Curve> =
+            std::iter::once(spline(&cubic)).chain(corners.windows(2).map(|w| Curve::Line { start: at(w[0]), end: at(w[1]) })).collect();
+        let reversed: Vec<[f64; 2]> = cubic.iter().rev().copied().collect();
+        let backward: Vec<Curve> =
+            corners.windows(2).rev().map(|w| Curve::Line { start: at(w[1]), end: at(w[0]) }).chain([spline(&reversed)]).collect();
+        for (way, profile) in [("as drawn", forward), ("the other way round", backward)] {
+            let what = format!("{name} profile, {way}");
+            let b = Brep::extrude(&profile, [0.0, 0.0, 1.0], height, 0.0, DraftCorner::default(), true).unwrap();
+            // A wall a curve and two caps; the cubic's wall is the one spline, on the cubic's control
+            // points at the profile's plane and `height` above it, and no face is a cylinder.
+            let record = b.to_native().unwrap();
+            assert_eq!(record.faces.len(), 6, "{what}");
+            let walls: Vec<&Vec<Vec<[f64; 3]>>> = record
+                .faces
+                .iter()
+                .filter_map(|f| match &f.surface {
+                    Surface::Spline { points, .. } => Some(points),
+                    Surface::Plane { .. } => None,
+                    other => panic!("{what}: a face on {other:?}"),
+                })
+                .collect();
+            let [net] = walls.as_slice() else { panic!("{what}: {} spline walls", walls.len()) };
+            let net: Vec<[f64; 3]> = net.iter().flatten().copied().collect();
+            assert_eq!(net.len(), 8, "{what}: {net:?}");
+            for q in cubic {
+                for z in [0.0, height] {
+                    assert!(net.contains(&[q[0], q[1], z]), "{what}: the wall's net lacks ({}, {}, {z}): {net:?}", q[0], q[1]);
+                }
+            }
+            assert_close(solid_volume(&b, &what), want, 1e-7, &what);
+            // As every later operation takes it: read back from its record.
+            let back = Brep::from_record(&record, true).unwrap_or_else(|e| panic!("{what}: read back: {e}"));
+            assert_close(solid_volume(&back, &what), want, 1e-7, &what);
+            // The issue's join: a unit box apart from the body.
+            let cube = Brep::make_box([100.0, 100.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+            let joined = cube.boolean(&back, crate::BooleanOp::Union).unwrap_or_else(|e| panic!("{what}: join: {e}")).unwrap();
+            assert_eq!(joined.counts().unwrap()[0], 12, "{what}: the box's faces and the body's");
+            assert_close(solid_volume(&joined, &what), want + 1.0, 1e-7, &what);
+        }
+    }
+}
+
 #[test]
 fn revolutions_whole_and_partial() {
     // A half disc on the z axis, in the xz plane: a sphere; a quarter turn of a square off it.
