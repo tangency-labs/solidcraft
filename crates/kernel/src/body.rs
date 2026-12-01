@@ -3703,6 +3703,9 @@ impl Body {
     }
     /// B-rep vertices (none for a mesh body).
     pub fn vertex_count(&self) -> usize {
+        if let RecordCell::Held(_) = &self.record {
+            return self.topology().vertex_count();
+        }
         self.record.topology().vertices.len()
     }
 
