@@ -32,6 +32,8 @@ pub struct ConstrainForm {
     pub angle: String,
     /// Turn the moving part over.
     pub flip: bool,
+    /// Keep the current twist when applying a concentric mate.
+    pub lock_rotation: bool,
     /// Why the last Apply, Suppress, Delete or Edit was refused.
     pub error: Option<String>,
     /// The two parts (a's occurrence, b's) the last rule was applied to: their rules stay listed
@@ -274,6 +276,7 @@ fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, activ
     f.offset = j.exprs.offset.clone().unwrap_or_else(|| format!("{} mm", crate::dialogs_coupling::trim(j.offset)));
     f.angle = j.exprs.angle.clone().unwrap_or_else(|| format!("{} deg", crate::dialogs_coupling::trim(j.angle.to_degrees())));
     f.flip = false;
+    f.lock_rotation = j.constraint == Some(Constraint::Concentric) && j.kind == joints::JointKind::Slider;
     f.error = None;
     f.editing = Some((id, sides));
 }
@@ -311,6 +314,9 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
             crate::scenario::publish_handle("dialog:center_pair", r.rect.center());
         } else if !fit.is_empty() {
             crate::ui_kit::checkbox(ui, tr!("constrain.flip"), &mut f.flip);
+            if f.rule == Some(Constraint::Concentric) {
+                crate::ui_kit::checkbox(ui, tr!("constrain.lock_rotation"), &mut f.lock_rotation);
+            }
         }
     });
     if was != (f.center, f.center_pair) {
@@ -333,7 +339,13 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
                         input.from_face.clear();
                     }
                     *active = 0;
-                    *f = ConstrainForm { pair: parts.or(f.pair), center: f.center, center_pair: f.center_pair, ..start_form() };
+                    *f = ConstrainForm {
+                        pair: parts.or(f.pair),
+                        center: f.center,
+                        center_pair: f.center_pair,
+                        lock_rotation: f.lock_rotation,
+                        ..start_form()
+                    };
                     sync_inputs(app, f, inputs, active);
                 }
             }
@@ -433,6 +445,9 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
     };
     if f.flip {
         p["flip"] = json!(true);
+    }
+    if rule == Constraint::Concentric && (f.lock_rotation || editing(f, inputs).is_some()) {
+        p["lock_rotation"] = json!(f.lock_rotation);
     }
     match rule {
         Constraint::Angle => p["angle"] = json!(f.angle.trim()),
