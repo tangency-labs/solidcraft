@@ -484,6 +484,16 @@ fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool)
     Some((a, *o, *r, !*convex))
 }
 
+/// Face `face` of a body another kernel holds as a cylinder, as [`cylinder_of`] reads a record's
+/// (the same axis direction): the cylinder its kernel gives, its extent and side read from
+/// `mesh`. `None` when the face is not a cylinder.
+fn held_cylinder(b: &Body, mesh: &Mesh, face: u32) -> Option<CylinderFace> {
+    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face as usize)? else { return None };
+    let a = axis.vec();
+    let axis = if a.x + a.y * 1e-3 + a.z * 1e-6 < 0.0 { (-a).unit()? } else { axis };
+    Some(cylinder_extent(mesh, face, axis, origin, radius))
+}
+
 /// The cylinder at an indexed face bounded by circular rims normal to its axis.
 pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
     let Surf::Cylinder { o, a, r, convex } = surf_of(b.record(), face)? else { return None };
@@ -514,7 +524,10 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     if nearest > size * 0.05 {
         return None;
     }
-    let faces = Faces::new(b.record(), (size * 1e-4).max(1e-6) * 10.0);
+    // A body another kernel holds: each face's cylinder as its kernel gives it, its side read
+    // from the mesh's normals (`cylinder_extent`), reading no record.
+    let held = b.held_body().is_some();
+    let faces = (!held).then(|| Faces::new(b.record(), (size * 1e-4).max(1e-6) * 10.0));
     // The facets of a curved face lie off it by up to the mesh's tolerance, so the triangle
     // nearest a point on a hole's wall can be one of the face round its rim (they share the
     // rim's points; in a thin plate the wall is a few long facets). Of the faces within that
@@ -526,11 +539,14 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let eps = (size * 1e-12).max(1e-12);
     let mut best: Option<(f64, Option<CylinderFace>)> = None;
     for (face, d) in candidates {
-        let (off, cyl) = match cylinder_of(&faces, face as usize) {
-            Some((axis, o, r, internal)) => {
-                let c = CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) };
-                (d.min(c.off(p)), Some(c))
+        let cylinder = match &faces {
+            Some(faces) => {
+                cylinder_of(faces, face as usize).map(|(axis, o, r, internal)| CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) })
             }
+            None => held_cylinder(b, &mesh, face),
+        };
+        let (off, cyl) = match cylinder {
+            Some(c) => (d.min(c.off(p)), Some(c)),
             None => (d, None),
         };
         if best.as_ref().is_none_or(|(bo, best_cyl)| off < *bo - eps || ((off - *bo).abs() <= eps && best_cyl.is_none() && cyl.is_some())) {

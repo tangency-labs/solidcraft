@@ -159,8 +159,14 @@ mod imp {
         }
         let chord = (body.size() * 2e-3).max(1e-3);
         let mesh = body.mesh(&crate::MeshTolerance::chord(chord))?;
-        let seams = crate::topo::seam_flags(body, &mesh);
-        let (smooth, _) = crate::smooth_edges::flags(body, &mesh);
+        // A B-rep body's mesh comes with its edges flagged for this body ([`Body::flag_mesh_edges`]):
+        // the same seams and smooth joins, which measured every edge of the body again on each of
+        // the five resolves a fillet makes.
+        let (seams, smooth) = if body.mesh_flagged_for_itself() {
+            (mesh.seams.clone(), mesh.smooth_edges.clone())
+        } else {
+            (crate::topo::seam_flags(body, &mesh), crate::smooth_edges::flags(body, &mesh).0)
+        };
         let hidden: Vec<bool> =
             (0..mesh.edges.len()).map(|i| seams.get(i).copied().unwrap_or(false) || smooth.get(i).copied().unwrap_or(false)).collect();
         let reach = pick_tolerance(body);
@@ -204,7 +210,7 @@ mod imp {
     /// curve to sample.
     fn exact_distance(body: &Body, i: usize, p: Vec3) -> Option<f64> {
         const SAMPLES: usize = 512;
-        let record = body.record();
+        let record = body.kernel_record();
         let e = record.edges.get(i)?;
         let eval = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;

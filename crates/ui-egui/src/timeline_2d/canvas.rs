@@ -706,28 +706,13 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             };
                             let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
-                            let mut items = vec![crate::ui_kit::Item::action("edit", solidcraft_ui_text::tr_label("Edit Feature"), "edit")];
-                            if is_adjacent && sel_count >= 2 {
-                                let label = tr!("ui.timeline_2d_group_selection", count = &sel_count.to_string());
-                                items.push(crate::ui_kit::Item::action("group", &label, "folder"));
-                            }
-                            if sel_count <= 1 {
-                                items.push(crate::ui_kit::Item::action("rename", solidcraft_ui_text::tr_label("Rename"), "rename"));
-                            }
-                            let suppress_key = if is_suppressed { "timeline.unsuppress_features" } else { "timeline.suppress_features" };
-                            let suppress_icon = if is_suppressed { "eye" } else { "suppress" };
-                            let delete_label = match targets.len() {
-                                1 => solidcraft_ui_text::tr_label("Delete").to_string(),
-                                n => tr!("timeline.delete_many", count = &n.to_string()),
-                            };
-                            items.extend([
-                                crate::ui_kit::Item::action("suppress", solidcraft_ui_text::tr_by_id(suppress_key), suppress_icon),
-                                crate::ui_kit::Item::action("rollback", solidcraft_ui_text::tr_label("Roll History Marker Here"), "rollback"),
-                                crate::ui_kit::Item::sep(),
-                                crate::ui_kit::Item::action("delete", &delete_label, "delete"),
-                            ]);
+                            let items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
                             if let Some(picked) = Menu::context_items(&resp, &items) {
                                 match picked.id.as_str() {
+                                    // The History menu's command: what the features made, found in the Browser.
+                                    "ui.findBrowser" => {
+                                        crate::context_menu::run_item(app, &picked, chip_rect.left_top());
+                                    }
                                     "edit" => {
                                         action_to_edit = Some(fid);
                                     }
@@ -2144,6 +2129,34 @@ fn paint_dotted_vertical_line(p: &egui::Painter, x: f32, y_start: f32, y_end: f3
     }
 }
 
+/// The right-click menu of a feature chip, acting on `targets` (the selection, or the chip alone).
+/// Find in Browser is the History menu's `ui.findBrowser`, so both find the same rows.
+fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
+    use crate::ui_kit::Item;
+    let mut items = vec![Item::action("edit", solidcraft_ui_text::tr_label("Edit Feature"), "edit")];
+    if is_adjacent && sel_count >= 2 {
+        let label = tr!("ui.timeline_2d_group_selection", count = &sel_count.to_string());
+        items.push(Item::action("group", &label, "folder"));
+    }
+    if sel_count <= 1 {
+        items.push(Item::action("rename", solidcraft_ui_text::tr_label("Rename"), "rename"));
+    }
+    let suppress_key = if is_suppressed { "timeline.unsuppress_features" } else { "timeline.suppress_features" };
+    let suppress_icon = if is_suppressed { "eye" } else { "suppress" };
+    let delete_label = match targets.len() {
+        1 => solidcraft_ui_text::tr_label("Delete").to_string(),
+        n => tr!("timeline.delete_many", count = &n.to_string()),
+    };
+    items.extend([
+        Item::action("suppress", solidcraft_ui_text::tr_by_id(suppress_key), suppress_icon),
+        Item::action("rollback", solidcraft_ui_text::tr_label("Roll History Marker Here"), "rollback"),
+        Item::action("ui.findBrowser", solidcraft_ui_text::tr_label("Find in Browser"), "list").with(serde_json::json!({ "features": targets })),
+        Item::sep(),
+        Item::action("delete", &delete_label, "delete"),
+    ]);
+    items
+}
+
 /// Returns the sorted, deduplicated list of component IDs affected by a feature.
 pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Feature) -> Vec<u64> {
     let before = model.map(|m| m.state_before(f.id));
@@ -2357,6 +2370,22 @@ fn occupied_rows<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #24710: a feature chip's menu has Find in Browser, the History menu's command, and it
+    /// selects what the feature made.
+    #[test]
+    fn a_feature_chips_menu_finds_the_feature_in_the_browser() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let made = h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        assert!(made.is_ok(), "{made:?}");
+        let feature = h.app.session.doc.features.last().map(|f| f.id).unwrap();
+        let items = chip_menu_items(false, true, 1, &[feature]);
+        let find = items.iter().find(|item| item.id == "ui.findBrowser").unwrap();
+        crate::context_menu::run_item(&mut h.app, find, pos2(0.0, 0.0));
+        h.frames(2);
+        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Body { name: "Block".into() }]);
+    }
 
     #[test]
     fn a_folded_column_keeps_dots_clear_until_all_its_tracks_are_known() {
