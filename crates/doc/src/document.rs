@@ -1400,6 +1400,12 @@ pub enum FeatureKind {
         /// on both sides and it stays centred (#14487).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         centred: bool,
+        /// The box turned about its `corner` point (the centre when `centred`) by this rotation
+        /// (a [`Mat`] with no translation); `None` leaves it square to the component's axes.
+        /// Moving or pasting the box into a component placed turned sets it, so the box keeps
+        /// its place in the world.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_box_turn")]
+        turn: Option<crate::Mat>,
     },
     Cylinder {
         #[serde(with = "point_expr")]
@@ -1626,6 +1632,10 @@ pub enum FeatureKind {
         /// Hole keeps it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         old_surface_start: bool,
+        /// Where `depth` and a counterbore's `cb_depth` are measured from: the entry face (the
+        /// default, as before) or the hole's `position` along its axis (#21556).
+        #[serde(default, skip_serializing_if = "HoleMeasure::is_default")]
+        measure_from: HoleMeasure,
         /// Press-in hardware this hole is the mounting hole of (#17752): a self-clinching nut,
         /// stud or standoff in a sheet. The hole is a plain through hole of the hardware's
         /// size; it has no `thread` of its own, the hardware has the thread.
@@ -4408,6 +4418,26 @@ fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
+/// Where a hole's depths (`depth`, a counterbore's `cb_depth`) are measured from (#21556).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleMeasure {
+    /// The face the hole enters, where the position is snapped onto the surface: as holes always
+    /// measured.
+    #[default]
+    EntryFace,
+    /// The hole's own position, along its axis: above the entry face the depths reach that much
+    /// less far into the material, below it (inside the body) that much further.
+    Position,
+}
+
+impl HoleMeasure {
+    /// Whether this is the default, which a hole leaves out of its saved form.
+    pub fn is_default(&self) -> bool {
+        *self == Self::EntryFace
+    }
+}
+
 /// Hole shapes.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -4684,6 +4714,18 @@ pub fn unit_direction(v: Vec3) -> Option<Vec3> {
 
 fn z_axis_expr() -> DirExpr {
     dir_expr(Vec3::Z)
+}
+
+/// Reads a box's `turn`: `null` or nothing is no turn; anything that is not a 4 x 4 matrix of
+/// numbers is refused in words that name `turn`, instead of a bare shape error.
+fn read_box_turn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::Mat>, D::Error> {
+    use serde::Deserialize;
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None => Ok(None),
+        Some(v) => crate::Mat::deserialize(v)
+            .map(Some)
+            .map_err(|e| serde::de::Error::custom(format!("a box's `turn` must be a rotation: a 4 x 4 matrix of numbers ({e})"))),
+    }
 }
 
 /// Stored as `[x, y, z]`: plain numbers as numbers (as points were before they took
@@ -6879,6 +6921,10 @@ impl Document {
         if d.features.len() > MAX_FEATURES || d.params.len() > MAX_PARAMS {
             return Err(DocError::Invalid("document too large".into()));
         }
+        // A box's turn must be a rotation: another one would open as a wrong body.
+        for f in &mut d.features {
+            crate::normalise_box_turn(&mut f.kind)?;
+        }
         // A test build's Coped corner type is Butt with Coped (#17854).
         for f in &mut d.features {
             if let FeatureKind::FrameMember { corner, corners, coped, .. } = &mut f.kind {
@@ -7056,11 +7102,12 @@ impl Document {
     }
 
     /// Insert a feature at the marker (or the end) and return its id.
-    pub fn add_feature(&mut self, kind: FeatureKind, name: Option<&str>) -> Result<u64> {
+    pub fn add_feature(&mut self, mut kind: FeatureKind, name: Option<&str>) -> Result<u64> {
         if self.features.len() >= MAX_FEATURES {
             return Err(DocError::Invalid("too many features".into()));
         }
         self.check_form_pattern_order(&kind)?;
+        crate::normalise_box_turn(&mut kind)?;
         let component = if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &kind {
             crate::validate_body_transfer(self, &crate::plain(bodies), *from, *to, transform)?;
             *to
@@ -7117,6 +7164,7 @@ impl Document {
             return Err(DocError::Invalid("too many features".into()));
         }
         self.check_form_pattern_order(&f.kind)?;
+        crate::normalise_box_turn(&mut f.kind)?;
         if f.id == 0 {
             f.id = self.next_id.max(1);
         } else if f.id > MAX_FEATURE_ID {

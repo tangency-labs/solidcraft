@@ -361,6 +361,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Which way face `face` (its id in [`HeldBody::topology`]) faces: `true` when its normal
+    /// out of the material, as the body uses the face, is the normal of the surface
+    /// [`HeldBody::face_exact`] gives (`FaceExact::surface`, by its own parameters), `false`
+    /// when it is the reverse. `None`: the router reads the record's.
+    fn face_sense(&self, _face: u64) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
     /// Edge `edge`'s tolerance (mm): how far its curve may stand off the faces it bounds and its
     /// vertices, as the record it exports holds it. `None`: the router reads the record's.
     fn edge_tolerance(&self, _edge: u64) -> Option<Result<f64, BackendError>> {
@@ -385,6 +393,33 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The kernel's own full validity check of the body: what the router asks of a body a
     /// feature keeps (the check at the end of a feature). `None`: the router checks the record.
     fn check(&self) -> Option<Result<Validity, BackendError>> {
+        None
+    }
+}
+
+/// A kernel whose bodies the router holds in their own form ([`HeldBody`]), object-safe, so the
+/// composition root can hand the router a kernel whose types the router never names: the way a
+/// kernel built outside this tree makes bodies. Each operation is optional: `None` has the router
+/// run solidcore's, as for a kernel that does not take it.
+pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
+    /// The kernel's name, as the bodies it holds give it ([`HeldBody::backend`]).
+    fn backend(&self) -> BackendId;
+
+    /// A primitive solid, held by the kernel. `None`: the router builds solidcore's.
+    fn primitive(&self, _p: &crate::Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `a` with `b` by `op`, both bodies this kernel holds, held by it; `Ok(None)` when nothing
+    /// is left. The result gives its history over `[a, b]` ([`HeldBody::history`], origins in
+    /// the operands' own ids), which the router renumbers and checks. `None`: the router runs
+    /// solidcore's boolean on the operands' records.
+    fn boolean(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _op: crate::BoolOp,
+    ) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
         None
     }
 }

@@ -38,10 +38,22 @@ fn axes(f: &Frame) -> Option<(Vec3, Vec3)> {
 /// uses its natural side.
 pub(crate) fn surf_of(b: &Brep, face: usize) -> Option<Surf> {
     let f = b.faces.get(face)?;
-    // `forward` is about the face's NURBS form, which may run against its surface.
-    let out = crate::assemble::natural_out(b, face)? != solidcore_ops::label::form_turns(f)?;
+    surf_from(&f.surface, record_face_sense(b, face)?)
+}
+
+/// Whether face `face` of the record `b` faces the way its surface does: its normal out of the
+/// material is the surface's own normal. `forward` in a shell is about the face's NURBS form,
+/// which may run against its surface.
+pub(crate) fn record_face_sense(b: &Brep, face: usize) -> Option<bool> {
+    let f = b.faces.get(face)?;
+    Some(crate::assemble::natural_out(b, face)? != solidcore_ops::label::form_turns(f)?)
+}
+
+/// What surface `surface` is, for a face whose normal out of the material is the surface's own
+/// normal when `out` ([`surf_of`]; `None` for a free-form surface).
+pub(crate) fn surf_from(surface: &Surface, out: bool) -> Option<Surf> {
     let sign = if out { 1.0 } else { -1.0 };
-    Some(match &f.surface {
+    Some(match surface {
         Surface::Plane { origin, u_axis, v_axis } => {
             let n = Vec3::from(*u_axis).cross(Vec3::from(*v_axis)).normalized()? * sign;
             Surf::Plane { n, d: n.dot(Vec3::from(*origin)) }
@@ -115,16 +127,39 @@ pub(crate) fn face_edges(b: &Brep, face: usize) -> Vec<u32> {
 /// The chosen faces and every face on the same surface joined to them (the halves of a hole's
 /// wall), as face indices. Pieces of a face split on purpose (Split Face) stay apart.
 pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
-    let Ok(record) = crate::native::brep_record(b) else { return chosen.to_vec() };
+    if b.is_mesh() {
+        return chosen.to_vec();
+    }
     let tol = (b.size() * 1e-7).max(1e-9) * 100.0;
-    let surfs: Vec<Option<Surf>> = (0..record.faces.len()).map(|i| surf_of(&record, i)).collect();
-    let edges: Vec<Vec<u32>> = (0..record.faces.len()).map(|i| face_edges(&record, i)).collect();
+    let (surfs, edges): (Vec<Option<Surf>>, Vec<Vec<u32>>) = if b.held_body().is_some() {
+        // What its kernel gives: each face's exact surface and side, and its loops.
+        let topology = b.topology();
+        let surf = |i: usize| {
+            let exact = b.face_exact(i)?;
+            surf_from(&exact.surface, true)?;
+            surf_from(&exact.surface, b.face_sense(i)?)
+        };
+        let edges = |i: usize| {
+            let mut out: Vec<u32> = topology.face_edge_loops(i).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+        ((0..topology.face_count()).map(surf).collect(), (0..topology.face_count()).map(edges).collect())
+    } else {
+        let record = b.record();
+        ((0..record.faces.len()).map(|i| surf_of(record, i)).collect(), (0..record.faces.len()).map(|i| face_edges(record, i)).collect())
+    };
     let keep = b.split_keep();
+    let points = |e: u32| match b.held_body() {
+        Some(_) => b.edge_exact(e as usize).map(|c| crate::heal::curve_points(c.parameters(), c.interval)).unwrap_or_default(),
+        None => crate::heal::edge_points(b.record(), e),
+    };
     let mut out: Vec<usize> = chosen.to_vec();
     let mut grew = true;
     while grew {
         grew = false;
-        for i in 0..record.faces.len() {
+        for i in 0..surfs.len() {
             if out.contains(&i) {
                 continue;
             }
@@ -133,10 +168,7 @@ pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
             let joins = out.iter().any(|j| {
                 surfs.get(*j).and_then(|x| x.as_ref()).is_some_and(|sj| si.same(sj, tol))
                     && edges.get(*j).is_some_and(|theirs| {
-                        theirs.iter().any(|e| {
-                            mine.binary_search(e).is_ok()
-                                && (keep.is_empty() || !crate::heal::on_split_line(&crate::heal::edge_points(&record, *e), keep))
-                        })
+                        theirs.iter().any(|e| mine.binary_search(e).is_ok() && (keep.is_empty() || !crate::heal::on_split_line(&points(*e), keep)))
                     })
             });
             if joins {

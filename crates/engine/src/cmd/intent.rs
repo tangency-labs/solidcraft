@@ -607,18 +607,21 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `face` or `point`, one of them")),
     };
     let wants_on = crate::params::str_(p, "state") == Some("on");
+    // `auto` at a circle the person once set (and no rule finds) also reads the pick, so it can say
+    // the thing now follows detection instead of refusing.
+    let wants_auto = crate::params::str_(p, "state") == Some("auto");
     let mut warnings: Vec<String> = Vec::new();
     // Where no rule finds a thing, `on` at a picked point takes what was picked (a kind that can
     // build it from the pick, as print bridges do from a circular edge), and says so.
     let picked = match (target, at) {
-        (None, Some(point)) if wants_on => {
+        (None, Some(point)) if wants_on || wants_auto => {
             let cx = intent::Ctx::of(&s.doc, &world, &setup);
             let faces =
                 intent::kinds().into_iter().filter(|k| kind.as_deref().is_none_or(|id| id == k.id()) && k.modes().contains(&mode)).find_map(|k| {
                     let faces = k.pick_edge(&cx, body, [point.x, point.y, point.z])?;
                     k.restore(&cx, body, &faces).map(|_| (k.id().to_string(), faces))
                 });
-            if faces.is_some() {
+            if faces.is_some() && wants_on {
                 warnings.push("no rule finds anything to bridge at that edge: the floor uses the circle you picked".to_string());
             }
             faces

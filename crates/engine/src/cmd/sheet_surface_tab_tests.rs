@@ -2,7 +2,8 @@
 //! its region to that panel, through the thickness. These are the cases of the flat-first Tab
 //! (#8326), the spec for the rebuild.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
