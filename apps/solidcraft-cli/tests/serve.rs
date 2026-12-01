@@ -384,6 +384,7 @@ fn serve_auth_health_viewer_and_cors_origin_checks() {
         401
     );
     assert_eq!(http_post_json(addr, "/api/v1/execute", None, &json!({"command": "file.new"}), &[]).status, 401);
+    assert_eq!(http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "cancel"}), &[]).status, 401);
     for path in ["/api/v1/files/new", "/api/v1/files/open", "/api/v1/files/save"] {
         assert_eq!(http_post_json(addr, path, None, &json!({}), &[]).status, 401, "{path} without token");
         assert_eq!(
@@ -1441,4 +1442,201 @@ fn serve_default_dir_without_flag_and_files_upload() {
     assert_eq!(http_post_bytes(addr, "/api/v1/files/upload?name=empty.stl", None, b"", &[]).status, 400);
     assert_eq!(http_post_bytes(addr, "/api/v1/files/upload?name=corrupt.step", None, b"not-a-step-file", &[]).status, 400);
     assert_eq!(http_get(addr, "/api/v1/state", None, &[]).json()["revision"], rev_sc);
+}
+
+#[test]
+fn serve_assembly_drag_moves_free_chain_and_joint_reach() {
+    let dir = TempDir::new("assembly-drag");
+    let (_guard, addr, _) = spawn_serve(&dir, &["--listen", "127.0.0.1:0", "--no-token"], &[]);
+    let mut sse = open_sse(addr, None);
+
+    // Wrong method on /api/v1/drag returns 405 with Allow: POST.
+    let wrong_method = http_get(addr, "/api/v1/drag", None, &[]);
+    assert_eq!(wrong_method.status, 405);
+    assert_eq!(wrong_method.header("allow"), Some("POST"));
+
+    let exec = |cmd: &str, params: Value| {
+        let resp = http_post_json(addr, "/api/v1/execute", None, &json!({"command": cmd, "params": params}), &[]);
+        assert_eq!(resp.status, 200, "{cmd}: {}", resp.text());
+        resp.json()
+    };
+
+    // Build grounded Base + jointed Crank -> Coupler, plus a free 2-part rigid chain (FreeA <-> FreeB).
+    for (comp_name, body_name, corner, size) in [
+        ("Base", "BaseBody", [-5.0, -5.0, 0.0], [10.0, 10.0, 5.0]),
+        ("Crank", "CrankBody", [-3.0, -3.0, 5.0], [63.0, 6.0, 5.0]),
+        ("Coupler", "CouplerBody", [52.0, -3.0, 10.0], [40.0, 6.0, 5.0]),
+        ("FreeA", "FreeABody", [100.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+        ("FreeB", "FreeBBody", [120.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+    ] {
+        exec("component.activate", json!({"component": "root"}));
+        exec("component.create", json!({"name": comp_name}));
+        exec(
+            "solid.box",
+            json!({
+                "length": size[0],
+                "width": size[1],
+                "height": size[2],
+                "corner": corner,
+                "body_name": body_name,
+            }),
+        );
+    }
+    exec("component.activate", json!({"component": "root"}));
+
+    // Join Crank to grounded Base, Coupler to Crank, and FreeB rigidly to FreeA.
+    exec(
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "a": {"occurrence": "Base", "point": [0, 0, 5], "z": [0, 0, 1]},
+            "b": {"occurrence": "Crank", "point": [0, 0, 5], "z": [0, 0, 1]},
+            "flip": true,
+            "name": "Hinge1"
+        }),
+    );
+    exec(
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "a": {"occurrence": "Crank", "point": [55, 0, 10], "z": [0, 0, 1]},
+            "b": {"occurrence": "Coupler", "point": [55, 0, 10], "z": [0, 0, 1]},
+            "flip": true,
+            "name": "Hinge2"
+        }),
+    );
+    exec(
+        "joint.create",
+        json!({
+            "type": "rigid",
+            "a": {"occurrence": "FreeA", "point": [110, 5, 5], "z": [0, 0, 1]},
+            "b": {"occurrence": "FreeB", "point": [110, 5, 5], "z": [0, 0, 1]},
+            "flip": true,
+            "name": "FreeWeld"
+        }),
+    );
+
+    let body_bounds = |body_name: &str| -> ([f64; 3], [f64; 3]) {
+        let state = http_get(addr, "/api/v1/state", None, &[]).json();
+        let b = state["bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == body_name)
+            .unwrap_or_else(|| panic!("missing body {body_name} in {state}"));
+        let mn = b["bounds"]["min"].as_array().unwrap();
+        let mx = b["bounds"]["max"].as_array().unwrap();
+        (
+            [mn[0].as_f64().unwrap(), mn[1].as_f64().unwrap(), mn[2].as_f64().unwrap()],
+            [mx[0].as_f64().unwrap(), mx[1].as_f64().unwrap(), mx[2].as_f64().unwrap()],
+        )
+    };
+
+    // Drain SSE events up to current state revision.
+    let baseline_rev = http_get(addr, "/api/v1/state", None, &[]).json()["revision"].as_u64().unwrap();
+    loop {
+        if wait_for_event(&mut sse, "revision")["revision"].as_u64().unwrap() >= baseline_rev {
+            break;
+        }
+    }
+
+    // 1. Grounded part refuses drag with draggable: false and exact reason.
+    let grounded_start = http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "start", "body": "BaseBody", "at": [0, 0, 2]}), &[]);
+    assert_eq!(grounded_start.status, 200, "{}", grounded_start.text());
+    let gj = grounded_start.json();
+    assert_eq!(gj["ok"], false, "{gj}");
+    assert_eq!(gj["draggable"], false, "{gj}");
+    assert!(gj["reason"].as_str().is_some_and(|r| r.contains("grounded")), "{gj}");
+
+    // 2. Free joined chain moves BOTH FreeABody and FreeBBody, and cancel discards without mutating.
+    let fc_start = http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "start", "body": "FreeABody", "at": [105, 5, 5]}), &[]).json();
+    assert_eq!(fc_start["ok"], true, "{fc_start}");
+    assert_eq!(fc_start["draggable"], true, "{fc_start}");
+    assert_eq!(fc_start["mode"], "free_chain", "{fc_start}");
+
+    let fc_move = http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "move", "point": [105, 25, 5]}), &[]).json();
+    assert_eq!(fc_move["ok"], true, "{fc_move}");
+    assert_eq!(fc_move["mode"], "free_chain", "{fc_move}");
+    let fc_tf = fc_move["transforms"].as_object().unwrap();
+    for bname in ["FreeABody", "FreeBBody"] {
+        let mat = fc_tf.get(bname).unwrap_or_else(|| panic!("missing {bname} in {fc_move}")).as_array().unwrap();
+        assert_eq!(mat.len(), 16);
+        assert!((mat[13].as_f64().unwrap() - 20.0).abs() < 1e-4, "{bname}: {mat:?}");
+    }
+
+    let fc_cancel = http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "cancel"}), &[]).json();
+    assert_eq!(fc_cancel, json!({"ok": true, "cancelled": true}));
+    assert!((body_bounds("FreeABody").0[1] - 0.0).abs() < 1e-6);
+    assert!((body_bounds("FreeBBody").0[1] - 0.0).abs() < 1e-6);
+    assert_eq!(http_get(addr, "/api/v1/state", None, &[]).json()["revision"], baseline_rev);
+
+    // Commit free chain drag.
+    assert_eq!(
+        http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "start", "body": "FreeABody", "at": [105, 5, 5]}), &[]).json()["ok"],
+        true
+    );
+    assert_eq!(http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "move", "point": [105, 25, 5]}), &[]).json()["ok"], true);
+    let fc_end = http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "end"}), &[]).json();
+    assert_eq!(fc_end["ok"], true, "{fc_end}");
+    assert_eq!(fc_end["committed"], true, "{fc_end}");
+    let rev_after_fc = fc_end["revision"].as_u64().unwrap();
+    assert!(rev_after_fc > baseline_rev);
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], rev_after_fc);
+    assert!((body_bounds("FreeABody").0[1] - 20.0).abs() < 1e-4);
+    assert!((body_bounds("FreeBBody").0[1] - 20.0).abs() < 1e-4);
+
+    // 3. Joint-constrained part runs joint_reach, rotates/moves coupled bodies, and commits in 1 undo step.
+    let crank_before = body_bounds("CrankBody");
+    let coupler_before = body_bounds("CouplerBody");
+
+    let jr_start = http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "start", "body": "CrankBody", "at": [55, 0, 7.5]}), &[]).json();
+    assert_eq!(jr_start["ok"], true, "{jr_start}");
+    assert_eq!(jr_start["draggable"], true, "{jr_start}");
+    assert_eq!(jr_start["mode"], "joint_reach", "{jr_start}");
+
+    let jr_move = http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "move", "point": [0, 55, 7.5]}), &[]).json();
+    assert_eq!(jr_move["ok"], true, "{jr_move}");
+    assert_eq!(jr_move["mode"], "joint_reach", "{jr_move}");
+    let jr_tf = jr_move["transforms"].as_object().unwrap();
+    for bname in ["CrankBody", "CouplerBody"] {
+        let mat = jr_tf.get(bname).unwrap_or_else(|| panic!("missing coupled {bname} in {jr_move}")).as_array().unwrap();
+        assert_eq!(mat.len(), 16);
+        let ident = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let max_diff = mat.iter().zip(ident).map(|(a, b)| (a.as_f64().unwrap() - b).abs()).fold(0.0, f64::max);
+        assert!(max_diff > 0.1, "{bname} transform should be non-identity: {mat:?}");
+    }
+    // Crank rotated ~90 deg about +Z -> col 0 is ~[0, 1, 0].
+    let crank_mat = jr_tf["CrankBody"].as_array().unwrap();
+    assert!(crank_mat[1].as_f64().unwrap() > 0.9, "expected Crank rotation toward +Y: {crank_mat:?}");
+
+    // Cancel discards preview without changing revision or positions.
+    let jr_cancel = http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "cancel"}), &[]).json();
+    assert_eq!(jr_cancel, json!({"ok": true, "cancelled": true}));
+    assert_eq!(http_get(addr, "/api/v1/state", None, &[]).json()["revision"], rev_after_fc);
+    assert!((body_bounds("CrankBody").1[1] - crank_before.1[1]).abs() < 1e-6);
+
+    // Drag again and commit via end.
+    assert_eq!(
+        http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "start", "body": "CrankBody", "at": [55, 0, 7.5]}), &[]).json()["ok"],
+        true
+    );
+    assert_eq!(http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "move", "point": [0, 55, 7.5]}), &[]).json()["ok"], true);
+    let jr_end = http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "end"}), &[]).json();
+    assert_eq!(jr_end["ok"], true, "{jr_end}");
+    assert_eq!(jr_end["committed"], true, "{jr_end}");
+    let rev_after_jr = jr_end["revision"].as_u64().unwrap();
+    assert!(rev_after_jr > rev_after_fc);
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], rev_after_jr);
+
+    let crank_after = body_bounds("CrankBody");
+    let coupler_after = body_bounds("CouplerBody");
+    assert!(crank_after.1[1] > 50.0, "Crank should now extend along +Y: {crank_after:?}");
+    assert!((coupler_after.0[1] - coupler_before.0[1]).abs() > 20.0, "Coupler should have moved with Crank: {coupler_after:?}");
+
+    // Entire joint drag is ONE undo step.
+    exec("edit.undo", json!({}));
+    let crank_undone = body_bounds("CrankBody");
+    let coupler_undone = body_bounds("CouplerBody");
+    assert!((crank_undone.1[1] - crank_before.1[1]).abs() < 1e-4, "{crank_undone:?} vs {crank_before:?}");
+    assert!((coupler_undone.0[1] - coupler_before.0[1]).abs() < 1e-4, "{coupler_undone:?} vs {coupler_before:?}");
 }

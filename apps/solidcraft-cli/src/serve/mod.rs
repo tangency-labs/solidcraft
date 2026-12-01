@@ -727,6 +727,7 @@ fn dispatch_request(head: &http::RequestHead, body: Vec<u8>, writer: &mut TcpStr
         }
         ("POST", "/api/v1/chat/approve") => handle_chat_approve(&body, writer, shared, meta),
         ("POST", "/api/v1/execute") => handle_execute(&body, writer, shared, meta),
+        ("POST", "/api/v1/drag") => handle_drag(&body, writer, shared, meta),
         ("GET", "/api/v1/commands") => match shared.engine.commands_json() {
             Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
             Err(e) => write_json(writer, 500, "Internal Server Error", &json!({"error": e}), &meta).is_ok(),
@@ -769,6 +770,7 @@ fn is_known_route(path: &str) -> bool {
             | "/api/v1/chat/stop"
             | "/api/v1/chat/approve"
             | "/api/v1/execute"
+            | "/api/v1/drag"
             | "/api/v1/commands"
             | "/api/v1/files"
             | "/api/v1/files/new"
@@ -799,6 +801,7 @@ fn allowed_methods(path: &str) -> &'static str {
         | "/api/v1/chat/stop"
         | "/api/v1/chat/approve"
         | "/api/v1/execute"
+        | "/api/v1/drag"
         | "/api/v1/files/new"
         | "/api/v1/files/open"
         | "/api/v1/files/upload"
@@ -879,6 +882,17 @@ fn handle_execute(body: &[u8], writer: &mut TcpStream, shared: &ServerShared, me
     let params = payload.get("params").cloned().filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
     match shared.engine.execute(command.to_string(), params) {
         Ok((result, revision)) => write_json(writer, 200, "OK", &json!({"result": result, "revision": revision}), &meta).is_ok(),
+        Err(msg) => write_json(writer, 400, "Bad Request", &json!({"error": msg}), &meta).is_ok(),
+    }
+}
+
+fn handle_drag(body: &[u8], writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
+    let payload = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(msg) => return write_json(writer, 400, "Bad Request", &json!({"error": msg}), &meta).is_ok(),
+    };
+    match shared.engine.drag(payload) {
+        Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
         Err(msg) => write_json(writer, 400, "Bad Request", &json!({"error": msg}), &meta).is_ok(),
     }
 }

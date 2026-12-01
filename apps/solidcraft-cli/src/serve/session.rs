@@ -2,6 +2,7 @@
 //! revision tracking, SSE broadcast bus, display mesh extraction, and snapshot rendering.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +13,10 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::{Document, IDENTITY, Mat, apply_point, joints, mat_inverse, mat_mul};
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::vfs::{self, PathScope};
+use solidcraft_engine::kernel::api::Vec3;
 use solidcraft_engine::schema::ParamCheck;
 use solidcraft_engine::view::Guides;
 use solidcraft_mcp::{Backend, DesignState, Headless, Options as McpOptions, Server as McpServer};
@@ -89,6 +93,7 @@ enum EngineJob {
     Scene { if_none_match: Option<String>, reply: Sender<Result<SceneResponse, String>> },
     Snapshot { query: SnapshotQuery, reply: Sender<Result<Vec<u8>, String>> },
     Execute { command: String, params: Value, reply: Sender<Result<(Value, u64), String>> },
+    Drag { request: Value, reply: Sender<Result<Value, String>> },
     Commands { reply: Sender<Value> },
     ListFiles { reply: Sender<Result<Value, String>> },
     OpenFile { rel_path: String, reply: Sender<Result<Value, String>> },
@@ -136,6 +141,12 @@ impl EngineHandle {
     pub fn execute(&self, command: String, params: Value) -> Result<(Value, u64), String> {
         let (reply, rx) = mpsc::channel();
         self.tx.send(EngineJob::Execute { command, params, reply }).map_err(|_| "engine thread stopped".to_string())?;
+        rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
+    }
+
+    pub fn drag(&self, request: Value) -> Result<Value, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(EngineJob::Drag { request, reply }).map_err(|_| "engine thread stopped".to_string())?;
         rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
     }
 
@@ -341,6 +352,7 @@ struct EngineState {
     last_fingerprint: SessionFingerprint,
     cached_scene: Option<(u64, Arc<Vec<u8>>)>,
     sse: Arc<SseBus>,
+    active_drag: Option<ActiveDrag>,
 }
 
 impl EngineState {
@@ -397,6 +409,7 @@ fn run_engine_loop(session: Session, scope: PathScope, data_dir: PathBuf, mcp_op
         last_fingerprint: initial_fp,
         cached_scene: None,
         sse,
+        active_drag: None,
     };
 
     for job in rx {
@@ -442,10 +455,15 @@ fn run_engine_loop(session: Session, scope: PathScope, data_dir: PathBuf, mcp_op
                 let _ = reply.send(res);
             }
             EngineJob::Execute { command, params, reply } => {
+                state.active_drag = None;
                 let scope_now = state.current_scope();
                 let res = vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute(&command, &params).map_err(|e| e.to_string()));
                 let rev = state.sync_revision();
                 let _ = reply.send(res.map(|val| (val, rev)));
+            }
+            EngineJob::Drag { request, reply } => {
+                let res = handle_drag(&mut state, &request);
+                let _ = reply.send(res);
             }
             EngineJob::Commands { reply } => {
                 let val = {
@@ -1903,6 +1921,7 @@ fn open_file(state: &mut EngineState, rel_path: &str) -> Result<Value, String> {
     let abs_str = abs_path.to_string_lossy().into_owned();
     let scope_now = state.current_scope();
     vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("doc.open", &json!({ "path": abs_str })).map_err(|e| e.to_string()))?;
+    state.active_drag = None;
     let rev = state.bump_revision();
     let design_name = state.headless.borrow().session.doc.name.clone();
     Ok(json!({
@@ -1972,6 +1991,7 @@ fn upload_file(state: &mut EngineState, raw_name: &str, bytes: &[u8]) -> Result<
 
     drop(guard);
 
+    state.active_drag = None;
     let rev = state.bump_revision();
     let design_name = state.headless.borrow().session.doc.name.clone();
     Ok(json!({
@@ -2019,6 +2039,7 @@ fn save_file(state: &mut EngineState, rel_path: Option<&str>) -> Result<Value, S
 fn new_design(state: &mut EngineState) -> Result<Value, String> {
     let scope_now = state.current_scope();
     vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("file.new", &json!({})).map_err(|e| e.to_string()))?;
+    state.active_drag = None;
     let rev = state.bump_revision();
     let design_name = state.headless.borrow().session.doc.name.clone();
     Ok(json!({
@@ -2070,4 +2091,386 @@ fn export_bytes(state: &mut EngineState, format: &str) -> Result<(String, &'stat
     let stem = sanitize_download_stem(&state.headless.borrow().session.doc.name);
     let filename = format!("{stem}.{ext}");
     Ok((filename, content_type, bytes))
+}
+
+enum ActiveDrag {
+    JointReach(Box<JointReachDrag>),
+    FreeChain(FreeChainDrag),
+    RootBody(RootBodyDrag),
+}
+
+struct JointReachDrag {
+    design: Arc<Document>,
+    pose: Document,
+    occurrence: u64,
+    reach_path: Vec<u64>,
+    local: Vec3,
+    carry: joints::FrameCarry,
+    initial_inv_frames: HashMap<String, Mat>,
+    last_point: Vec3,
+}
+
+struct FreeChainDrag {
+    design: Arc<Document>,
+    path: Vec<u64>,
+    at: Vec3,
+    last_point: Vec3,
+    body_names: Vec<String>,
+}
+
+struct RootBodyDrag {
+    design: Arc<Document>,
+    body_name: String,
+    at: Vec3,
+    last_point: Vec3,
+}
+
+fn parse_drag_vec3(payload: &Value, key: &str) -> Result<Vec3, String> {
+    let arr = payload.get(key).and_then(Value::as_array).ok_or_else(|| format!("`{key}` must be [x, y, z]"))?;
+    if arr.len() != 3 {
+        return Err(format!("`{key}` must have 3 coordinates"));
+    }
+    let x = arr[0].as_f64().ok_or_else(|| format!("`{key}` coordinates must be numbers"))?;
+    let y = arr[1].as_f64().ok_or_else(|| format!("`{key}` coordinates must be numbers"))?;
+    let z = arr[2].as_f64().ok_or_else(|| format!("`{key}` coordinates must be numbers"))?;
+    let v = Vec3::new(x, y, z);
+    if !v.is_finite() || v.len() >= 1e9 {
+        return Err(format!("`{key}` coordinates must be finite and within range"));
+    }
+    Ok(v)
+}
+
+fn mat_to_f32_col_major(m: &Mat) -> [f32; 16] {
+    [
+        m[0][0] as f32,
+        m[0][1] as f32,
+        m[0][2] as f32,
+        m[0][3] as f32,
+        m[1][0] as f32,
+        m[1][1] as f32,
+        m[1][2] as f32,
+        m[1][3] as f32,
+        m[2][0] as f32,
+        m[2][1] as f32,
+        m[2][2] as f32,
+        m[2][3] as f32,
+        m[3][0] as f32,
+        m[3][1] as f32,
+        m[3][2] as f32,
+        m[3][3] as f32,
+    ]
+}
+
+fn translation_mat_f32(d: Vec3) -> [f32; 16] {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, d.x as f32, d.y as f32, d.z as f32, 1.0]
+}
+
+fn is_identity_tol(m: &Mat, tol: f64) -> bool {
+    m.iter().flatten().zip(IDENTITY.iter().flatten()).all(|(a, b)| (a - b).abs() <= tol)
+}
+
+fn preview_joint_reach_step(jr: &mut JointReachDrag, model_state: &solidcraft_engine::doc::ModelState, point: Vec3) -> HashMap<String, [f32; 16]> {
+    let reach = joints::Reach { occurrence: jr.occurrence, path: jr.reach_path.clone(), point: jr.local, to: point, axis: None, joints: None };
+    let _ = solidcraft_engine::cmd::reach_preview(&mut jr.pose, model_state, &reach, &mut jr.carry);
+    jr.last_point = point;
+
+    let mut transforms = HashMap::new();
+    for (world_name, _comp, _path, m_new) in jr.pose.body_frames(model_state) {
+        let Some(m0_inv) = jr.initial_inv_frames.get(&world_name) else {
+            continue;
+        };
+        let delta = mat_mul(&m_new, m0_inv);
+        if !is_identity_tol(&delta, 1e-7) {
+            transforms.insert(world_name, mat_to_f32_col_major(&delta));
+        }
+    }
+    transforms
+}
+
+fn handle_drag(state: &mut EngineState, payload: &Value) -> Result<Value, String> {
+    let phase = payload.get("phase").and_then(Value::as_str).ok_or_else(|| "`phase` must be start, move, end, or cancel".to_string())?;
+    match phase {
+        "start" => drag_start(state, payload),
+        "move" => drag_move(state, payload),
+        "end" => drag_end(state, payload),
+        "cancel" => {
+            state.active_drag = None;
+            Ok(json!({ "ok": true, "cancelled": true }))
+        }
+        other => Err(format!("unknown drag phase `{other}` (expected start, move, end, or cancel)")),
+    }
+}
+
+fn drag_start(state: &mut EngineState, payload: &Value) -> Result<Value, String> {
+    state.active_drag = None;
+    let body_name = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`body` must be a non-empty string".to_string())?
+        .to_string();
+    let at = parse_drag_vec3(payload, "at")?;
+
+    let active_drag = {
+        let h = state.headless.borrow();
+        let s = &h.session;
+        let world = s.world_state().map_err(|e| e.to_string())?;
+        if world.body(&body_name).is_none() {
+            return Err(format!("unknown body `{body_name}`"));
+        }
+        let model = s.model.state();
+        let placed_doc = s.placed_document();
+        let path =
+            placed_doc.body_frames_with_source(&model).into_iter().find(|(w, ..)| *w == body_name).map(|(_, _, _, p, _)| p).unwrap_or_default();
+
+        if path.is_empty() {
+            (
+                ActiveDrag::RootBody(RootBodyDrag { design: s.doc.clone(), body_name: body_name.clone(), at, last_point: at }),
+                json!({ "ok": true, "draggable": true, "mode": "root_body", "bodies": [body_name] }),
+            )
+        } else {
+            let active = if s.active_component == 0 {
+                Vec::new()
+            } else {
+                s.active_occurrence_path
+                    .clone()
+                    .filter(|p| s.occurrence_placement(p).is_ok_and(|x| x.component == s.active_component))
+                    .unwrap_or_else(|| s.doc.first_path(s.active_component))
+            };
+            let drag_path = if path.len() > active.len() && path.starts_with(&active) { path[..active.len() + 1].to_vec() } else { path.clone() };
+
+            match s.drag_group(&drag_path) {
+                Ok(group_paths) => {
+                    let mut seen = BTreeSet::new();
+                    let mut body_names = Vec::new();
+                    for p in &group_paths {
+                        for b in s.occurrence_bodies(p, true).map_err(|e| e.to_string())? {
+                            if seen.insert(b.clone()) {
+                                body_names.push(b);
+                            }
+                        }
+                    }
+                    if body_names.is_empty() {
+                        body_names.push(body_name);
+                    }
+                    let resp = json!({ "ok": true, "draggable": true, "mode": "free_chain", "bodies": body_names });
+                    (ActiveDrag::FreeChain(FreeChainDrag { design: s.doc.clone(), path: drag_path, at, last_point: at, body_names }), resp)
+                }
+                Err(drag_err) => {
+                    let is_grounded = s.occurrence_placement(&drag_path).is_ok_and(|p| p.grounded);
+                    let mut sol_cache: Option<joints::Solution> = None;
+                    let mut chosen: Option<(u64, Vec<u64>)> = None;
+                    let mut zero_dof_reason: Option<String> = None;
+
+                    for k in (1..=path.len()).rev() {
+                        let occ = path[k - 1];
+                        if s.doc.link_keeping_occurrence(occ).is_some() {
+                            let sub_path = path[..k].to_vec();
+                            if !joints::motion_axes(&s.doc, &model, occ, &sub_path).is_empty() {
+                                chosen = Some((occ, sub_path));
+                                break;
+                            }
+                        } else if s.doc.assembly.joints.iter().any(|j| !j.suppressed && (j.a.occurrence == occ || j.b.occurrence == occ)) {
+                            let sol = sol_cache.get_or_insert_with(|| joints::solve(&s.doc, &model));
+                            if sol.world.contains_key(&occ) && sol.dof.get(&occ).is_some_and(|d| *d > 0) {
+                                chosen = Some((occ, Vec::new()));
+                                break;
+                            }
+                            if zero_dof_reason.is_none() && sol.dof.get(&occ) == Some(&0) {
+                                let probe =
+                                    joints::Reach { occurrence: occ, point: Vec3::ZERO, to: Vec3::ZERO, axis: None, joints: None, path: Vec::new() };
+                                let mut probe_carry = joints::FrameCarry::default();
+                                if let Err(msg) = joints::reach_frame(&s.doc, &model, &probe, &mut probe_carry) {
+                                    zero_dof_reason = Some(msg);
+                                }
+                            }
+                        }
+                    }
+
+                    let Some((reach_occ, reach_path)) = chosen else {
+                        let reason = if is_grounded { drag_err.to_string() } else { zero_dof_reason.unwrap_or_else(|| drag_err.to_string()) };
+                        return Ok(json!({ "ok": false, "draggable": false, "reason": reason }));
+                    };
+
+                    let occ_world = if reach_path.is_empty() {
+                        joints::occurrence_world(&placed_doc, reach_occ)
+                    } else {
+                        placed_doc.path_placement(&reach_path).map_or_else(|| joints::occurrence_world(&placed_doc, reach_occ), |(_, m)| m)
+                    };
+                    let inv = mat_inverse(&occ_world).ok_or_else(|| "occurrence transform is singular".to_string())?;
+                    let local = apply_point(&inv, at);
+                    let pose = placed_doc.into_owned();
+                    let mut initial_inv_frames = HashMap::new();
+                    for (wname, _comp, _p, m0) in pose.body_frames(&model) {
+                        if let Some(m0_inv) = mat_inverse(&m0) {
+                            initial_inv_frames.insert(wname, m0_inv);
+                        }
+                    }
+                    let resp = json!({ "ok": true, "draggable": true, "mode": "joint_reach", "occurrence": reach_occ });
+                    (
+                        ActiveDrag::JointReach(Box::new(JointReachDrag {
+                            design: s.doc.clone(),
+                            pose,
+                            occurrence: reach_occ,
+                            reach_path,
+                            local,
+                            carry: joints::FrameCarry::default(),
+                            initial_inv_frames,
+                            last_point: at,
+                        })),
+                        resp,
+                    )
+                }
+            }
+        }
+    };
+
+    state.active_drag = Some(active_drag.0);
+    Ok(active_drag.1)
+}
+
+fn drag_move(state: &mut EngineState, payload: &Value) -> Result<Value, String> {
+    let point = parse_drag_vec3(payload, "point")?;
+    let h = state.headless.borrow();
+    let current_doc = &h.session.doc;
+    let model = h.session.model.state();
+
+    let Some(active) = state.active_drag.as_mut() else {
+        return Err("no active drag".to_string());
+    };
+
+    match active {
+        ActiveDrag::JointReach(jr) => {
+            if !Arc::ptr_eq(&jr.design, current_doc) {
+                drop(h);
+                state.active_drag = None;
+                return Err("design changed during drag".to_string());
+            }
+            let transforms = preview_joint_reach_step(jr, &model, point);
+            Ok(json!({ "ok": true, "mode": "joint_reach", "transforms": transforms }))
+        }
+        ActiveDrag::FreeChain(fc) => {
+            if !Arc::ptr_eq(&fc.design, current_doc) {
+                drop(h);
+                state.active_drag = None;
+                return Err("design changed during drag".to_string());
+            }
+            fc.last_point = point;
+            let mat = translation_mat_f32(point - fc.at);
+            let mut transforms = HashMap::with_capacity(fc.body_names.len());
+            for name in &fc.body_names {
+                transforms.insert(name.clone(), mat);
+            }
+            Ok(json!({ "ok": true, "mode": "free_chain", "transforms": transforms }))
+        }
+        ActiveDrag::RootBody(rb) => {
+            if !Arc::ptr_eq(&rb.design, current_doc) {
+                drop(h);
+                state.active_drag = None;
+                return Err("design changed during drag".to_string());
+            }
+            rb.last_point = point;
+            let mat = translation_mat_f32(point - rb.at);
+            let mut transforms = HashMap::with_capacity(1);
+            transforms.insert(rb.body_name.clone(), mat);
+            Ok(json!({ "ok": true, "mode": "root_body", "transforms": transforms }))
+        }
+    }
+}
+
+fn drag_end(state: &mut EngineState, payload: &Value) -> Result<Value, String> {
+    let maybe_point = if payload.get("point").is_some_and(|v| !v.is_null()) { Some(parse_drag_vec3(payload, "point")?) } else { None };
+    let Some(active) = state.active_drag.take() else {
+        return Err("no active drag".to_string());
+    };
+
+    let scope_now = state.current_scope();
+    match active {
+        ActiveDrag::JointReach(mut jr) => {
+            let (model, at_world, contact_enabled, joint_count, matches_doc) = {
+                let h = state.headless.borrow();
+                let s = &h.session;
+                let matches = Arc::ptr_eq(&jr.design, &s.doc);
+                let world_at = if jr.reach_path.is_empty() {
+                    joints::occurrence_world(&s.doc, jr.occurrence)
+                } else {
+                    s.doc.path_placement(&jr.reach_path).map_or_else(|| joints::occurrence_world(&s.doc, jr.occurrence), |(_, m)| m)
+                };
+                (s.model.state(), apply_point(&world_at, jr.local), s.doc.assembly.contact_enabled, s.doc.assembly.joints.len(), matches)
+            };
+            if !matches_doc {
+                return Err("design changed during drag".to_string());
+            }
+            if let Some(pt) = maybe_point
+                && pt.dist(jr.last_point) > 1e-9
+            {
+                let _ = preview_joint_reach_step(&mut jr, &model, pt);
+            }
+            let shown_world_mat = if jr.reach_path.is_empty() {
+                joints::occurrence_world(&jr.pose, jr.occurrence)
+            } else {
+                jr.pose.path_placement(&jr.reach_path).map_or_else(|| joints::occurrence_world(&jr.pose, jr.occurrence), |(_, m)| m)
+            };
+            let shown_world = apply_point(&shown_world_mat, jr.local);
+            let pose_values: BTreeMap<u64, Vec<f64>> = jr.pose.assembly.joints.iter().map(|j| (j.id, j.values.clone())).collect();
+            let from = solidcraft_engine::cmd::reach_from(&jr.design, &pose_values);
+            let has_from = from.as_array().is_some_and(|f| !f.is_empty());
+            let use_from = !contact_enabled && joint_count <= solidcraft_engine::cmd::MAX_REACH_JOINTS;
+
+            if has_from || at_world.dist(shown_world) > 1e-9 {
+                let mut params = json!({
+                    "occurrence": jr.occurrence,
+                    "at": [at_world.x, at_world.y, at_world.z],
+                    "point": [shown_world.x, shown_world.y, shown_world.z],
+                    "quiet": true,
+                });
+                if !jr.reach_path.is_empty() {
+                    params["path"] = json!(jr.reach_path);
+                }
+                if use_from && has_from {
+                    params["from"] = from;
+                }
+                vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("joint.reach", &params).map_err(|e| e.to_string()))?;
+            }
+            let rev = state.sync_revision();
+            Ok(json!({ "ok": true, "committed": true, "revision": rev }))
+        }
+        ActiveDrag::FreeChain(mut fc) => {
+            if !Arc::ptr_eq(&fc.design, &state.headless.borrow().session.doc) {
+                return Err("design changed during drag".to_string());
+            }
+            if let Some(pt) = maybe_point {
+                fc.last_point = pt;
+            }
+            if fc.last_point.dist(fc.at) > 1e-9 {
+                let params = json!({
+                    "path": fc.path,
+                    "at": [fc.at.x, fc.at.y, fc.at.z],
+                    "point": [fc.last_point.x, fc.last_point.y, fc.last_point.z],
+                });
+                vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("occurrence.drag", &params).map_err(|e| e.to_string()))?;
+            }
+            let rev = state.sync_revision();
+            Ok(json!({ "ok": true, "committed": true, "revision": rev }))
+        }
+        ActiveDrag::RootBody(mut rb) => {
+            if !Arc::ptr_eq(&rb.design, &state.headless.borrow().session.doc) {
+                return Err("design changed during drag".to_string());
+            }
+            if let Some(pt) = maybe_point {
+                rb.last_point = pt;
+            }
+            let d = rb.last_point - rb.at;
+            if d.len() > 1e-9 {
+                let params = json!({
+                    "bodies": [rb.body_name],
+                    "translate": [d.x, d.y, d.z],
+                });
+                vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("solid.move", &params).map_err(|e| e.to_string()))?;
+            }
+            let rev = state.sync_revision();
+            Ok(json!({ "ok": true, "committed": true, "revision": rev }))
+        }
+    }
 }

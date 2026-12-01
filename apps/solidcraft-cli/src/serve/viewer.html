@@ -3148,6 +3148,7 @@ button.badge:hover:not(:disabled) {
     bodyToOccChain: new Map(),
     nodeById: new Map(),
     bodyDrag: null,
+    bodyTransforms: new Map(),
     cancelActiveViewportDrag: null,
     editingTreeParam: null,
     paramsFooterOpen: true,
@@ -5347,44 +5348,6 @@ button.badge:hover:not(:disabled) {
     return chain[0];
   }
 
-  function resolveBodyDragTarget(bodyName) {
-    const occNode = getImmediateOccurrenceForBody(bodyName);
-    if (occNode) {
-      const occPath = parseOccurrencePath(occNode.vis_key || occNode.id);
-      if (occPath.length > 0) {
-        const bodySet = new Set();
-        collectBodyNamesUnderNode(occNode, bodySet);
-        if (bodySet.size === 0) bodySet.add(bodyName);
-        return {
-          kind: "occurrence",
-          occPath: occPath,
-          label: occNode.label || bodyName,
-          bodyNames: bodySet
-        };
-      }
-    }
-    const bodySet = new Set([bodyName]);
-    if (appState.selectedBodies.has(bodyName) && appState.selectedBodies.size > 1) {
-      let allDirectBodies = true;
-      appState.selectedBodies.forEach(function (name) {
-        if (getImmediateOccurrenceForBody(name)) {
-          allDirectBodies = false;
-        }
-      });
-      if (allDirectBodies) {
-        appState.selectedBodies.forEach(function (name) {
-          bodySet.add(name);
-        });
-      }
-    }
-    return {
-      kind: "bodies",
-      occPath: null,
-      label: bodySet.size > 1 ? (bodySet.size + " bodies") : bodyName,
-      bodyNames: bodySet
-    };
-  }
-
   function pruneSelectionAndFocus() {
     const validBodies = new Set();
     for (let i = 0; i < appState.bodies.length; i++) {
@@ -6958,15 +6921,17 @@ button.badge:hover:not(:disabled) {
       layout(location = 1) in vec3 aNormal;
       uniform mat4 uView;
       uniform mat4 uProj;
-      uniform vec3 uOffset;
+      uniform mat4 uBodyTransform;
       out vec3 vPosView;
       out vec3 vNormalView;
       out vec3 vNormalWorld;
       void main() {
-        vec4 pv = uView * vec4(aPos + uOffset, 1.0);
+        vec4 worldPos = uBodyTransform * vec4(aPos, 1.0);
+        vec3 worldNorm = mat3(uBodyTransform) * aNormal;
+        vec4 pv = uView * worldPos;
         vPosView = pv.xyz;
-        vNormalView = mat3(uView) * aNormal;
-        vNormalWorld = aNormal;
+        vNormalView = mat3(uView) * worldNorm;
+        vNormalWorld = worldNorm;
         gl_Position = uProj * pv;
       }
     `;
@@ -7022,13 +6987,13 @@ button.badge:hover:not(:disabled) {
       layout(location = 1) in vec3 aColor;
       uniform mat4 uView;
       uniform mat4 uProj;
-      uniform vec3 uOffset;
+      uniform mat4 uBodyTransform;
       uniform int uUseAttrColor;
       uniform vec4 uFlatColor;
       out vec4 vColor;
       void main() {
         vColor = uUseAttrColor != 0 ? vec4(aColor, 1.0) : uFlatColor;
-        gl_Position = uProj * uView * vec4(aPos + uOffset, 1.0);
+        gl_Position = uProj * uView * (uBodyTransform * vec4(aPos, 1.0));
       }
     `;
 
@@ -7053,7 +7018,7 @@ button.badge:hover:not(:disabled) {
     glState.meshLocs = {
       uView: gl.getUniformLocation(glState.meshProg, "uView"),
       uProj: gl.getUniformLocation(glState.meshProg, "uProj"),
-      uOffset: gl.getUniformLocation(glState.meshProg, "uOffset"),
+      uBodyTransform: gl.getUniformLocation(glState.meshProg, "uBodyTransform"),
       uColor: gl.getUniformLocation(glState.meshProg, "uColor"),
       uTintColor: gl.getUniformLocation(glState.meshProg, "uTintColor"),
       uTintAmount: gl.getUniformLocation(glState.meshProg, "uTintAmount"),
@@ -7064,7 +7029,7 @@ button.badge:hover:not(:disabled) {
     glState.lineLocs = {
       uView: gl.getUniformLocation(glState.lineProg, "uView"),
       uProj: gl.getUniformLocation(glState.lineProg, "uProj"),
-      uOffset: gl.getUniformLocation(glState.lineProg, "uOffset"),
+      uBodyTransform: gl.getUniformLocation(glState.lineProg, "uBodyTransform"),
       uUseAttrColor: gl.getUniformLocation(glState.lineProg, "uUseAttrColor"),
       uFlatColor: gl.getUniformLocation(glState.lineProg, "uFlatColor")
     };
@@ -7090,8 +7055,14 @@ button.badge:hover:not(:disabled) {
   function uploadSceneToWebGL(scene) {
     const gl = glState.gl;
     if (!gl) return;
-    if (appState.bodyDrag && appState.bodyDrag.committing) {
+    if (
+      appState.bodyDrag &&
+      appState.bodyDrag.committing &&
+      (appState.bodyDrag.committedRevision === null ||
+        (scene && typeof scene.revision === "number" && scene.revision >= appState.bodyDrag.committedRevision))
+    ) {
       appState.bodyDrag = null;
+      appState.bodyTransforms.clear();
     }
     disposeBodyDraws();
 
@@ -7325,11 +7296,34 @@ button.badge:hover:not(:disabled) {
     };
   }
 
-  function getBodyDragOffset(bodyName) {
-    if (appState.bodyDrag && appState.bodyDrag.bodyNames && appState.bodyDrag.bodyNames.has(bodyName)) {
-      return appState.bodyDrag.offset;
+  const IDENTITY_MAT4 = new Float32Array([
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0, 1
+  ]);
+
+  function getBodyTransform(bodyName) {
+    if (appState.bodyTransforms && appState.bodyTransforms.has(bodyName)) {
+      return appState.bodyTransforms.get(bodyName);
     }
-    return [0, 0, 0];
+    return IDENTITY_MAT4;
+  }
+
+  function applyDragTransforms(transformsObj) {
+    const next = new Map();
+    if (transformsObj && typeof transformsObj === "object") {
+      const keys = Object.keys(transformsObj);
+      for (let i = 0; i < keys.length; i++) {
+        const name = keys[i];
+        const arr = transformsObj[name];
+        if (Array.isArray(arr) && arr.length === 16) {
+          next.set(name, new Float32Array(arr));
+        }
+      }
+    }
+    appState.bodyTransforms = next;
+    glState.needsRedraw = true;
   }
 
   function renderWebGL() {
@@ -7370,7 +7364,7 @@ button.badge:hover:not(:disabled) {
       gl.useProgram(glState.lineProg);
       gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
       gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
-      gl.uniform3f(glState.lineLocs.uOffset, 0, 0, 0);
+      gl.uniformMatrix4fv(glState.lineLocs.uBodyTransform, false, IDENTITY_MAT4);
       gl.uniform1i(glState.lineLocs.uUseAttrColor, 1);
       gl.bindVertexArray(glState.gridDraw.vao);
       gl.drawArrays(gl.LINES, 0, glState.gridDraw.vertCount);
@@ -7401,8 +7395,7 @@ button.badge:hover:not(:disabled) {
       const body = glState.bodyDraws[i];
       const vis = visuals[i];
       if (!vis || !body.triVao || vis.opacity < 0.999) continue;
-      const off = getBodyDragOffset(body.name);
-      gl.uniform3f(glState.meshLocs.uOffset, off[0], off[1], off[2]);
+      gl.uniformMatrix4fv(glState.meshLocs.uBodyTransform, false, getBodyTransform(body.name));
       gl.uniform3fv(glState.meshLocs.uColor, body.color);
       gl.uniform3fv(glState.meshLocs.uTintColor, vis.tintColor);
       gl.uniform1f(glState.meshLocs.uTintAmount, vis.tintAmount);
@@ -7423,8 +7416,7 @@ button.badge:hover:not(:disabled) {
       const body = glState.bodyDraws[i];
       const vis = visuals[i];
       if (!vis || !body.edgeVao || vis.opacity < 0.999) continue;
-      const off = getBodyDragOffset(body.name);
-      gl.uniform3f(glState.lineLocs.uOffset, off[0], off[1], off[2]);
+      gl.uniformMatrix4fv(glState.lineLocs.uBodyTransform, false, getBodyTransform(body.name));
       if (vis.isFocused) {
         gl.uniform4f(glState.lineLocs.uFlatColor, 0.56, 0.84, 1.0, 1.0);
       } else if (vis.isSelected) {
@@ -7446,8 +7438,7 @@ button.badge:hover:not(:disabled) {
       const body = glState.bodyDraws[i];
       const vis = visuals[i];
       if (!vis || !body.edgeVao || vis.opacity >= 0.999) continue;
-      const off = getBodyDragOffset(body.name);
-      gl.uniform3f(glState.lineLocs.uOffset, off[0], off[1], off[2]);
+      gl.uniformMatrix4fv(glState.lineLocs.uBodyTransform, false, getBodyTransform(body.name));
       if (vis.isSelected || vis.isHovered) {
         gl.uniform4f(glState.lineLocs.uFlatColor, 0.45, 0.76, 1.0, 0.62);
       } else {
@@ -7465,8 +7456,7 @@ button.badge:hover:not(:disabled) {
       const body = glState.bodyDraws[i];
       const vis = visuals[i];
       if (!vis || !body.triVao || vis.opacity >= 0.999) continue;
-      const off = getBodyDragOffset(body.name);
-      gl.uniform3f(glState.meshLocs.uOffset, off[0], off[1], off[2]);
+      gl.uniformMatrix4fv(glState.meshLocs.uBodyTransform, false, getBodyTransform(body.name));
       gl.uniform3fv(glState.meshLocs.uColor, body.color);
       gl.uniform3fv(glState.meshLocs.uTintColor, vis.tintColor);
       gl.uniform1f(glState.meshLocs.uTintAmount, vis.tintAmount);
@@ -7977,6 +7967,150 @@ button.badge:hover:not(:disabled) {
       el.viewportBoxsel.style.display = "block";
     }
 
+    function projectPointerToDragPlane(clientX, clientY, origin, planeNormal) {
+      const ray = screenRayAt(clientX, clientY);
+      if (!ray) return null;
+      const denom = ray.dir[0] * planeNormal[0] + ray.dir[1] * planeNormal[1] + ray.dir[2] * planeNormal[2];
+      if (Math.abs(denom) <= 1e-6) return null;
+      const t = (
+        (origin[0] - ray.origin[0]) * planeNormal[0] +
+        (origin[1] - ray.origin[1]) * planeNormal[1] +
+        (origin[2] - ray.origin[2]) * planeNormal[2]
+      ) / denom;
+      if (!Number.isFinite(t) || t <= 0) return null;
+      return [
+        ray.origin[0] + ray.dir[0] * t,
+        ray.origin[1] + ray.dir[1] * t,
+        ray.origin[2] + ray.dir[2] * t
+      ];
+    }
+
+    function flushHostDragMove(session) {
+      if (!session || !session.started || session.rejected || session.cancelled || session.ended || session.inFlight) {
+        return;
+      }
+      const pt = session.latestPoint;
+      if (!pt) return;
+      session.latestPoint = null;
+      session.sentPoint = pt;
+      session.inFlight = true;
+      session.inFlightPromise = apiJson("/api/v1/drag", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phase: "move", point: pt })
+      })
+        .then(function (data) {
+          if (session.cancelled || appState.bodyDrag !== session) return;
+          if (data && data.ok && data.transforms) {
+            applyDragTransforms(data.transforms);
+          }
+        })
+        .catch(function (_err) {
+          // Ignore transient move preview errors while dragging
+        })
+        .finally(function () {
+          session.inFlight = false;
+          session.inFlightPromise = null;
+          if (session.cancelled || session.rejected || session.ended) return;
+          if (session.latestPoint && appState.bodyDrag === session) {
+            flushHostDragMove(session);
+          }
+        });
+    }
+
+    function startHostDragSession(meta, initialPoint) {
+      const session = {
+        bodyName: meta.bodyName,
+        origin: meta.origin,
+        planeNormal: meta.planeNormal,
+        started: false,
+        rejected: false,
+        cancelled: false,
+        ended: false,
+        inFlight: false,
+        inFlightPromise: null,
+        latestPoint: initialPoint,
+        sentPoint: null,
+        committing: false,
+        committedRevision: null,
+        startPromise: null
+      };
+      appState.bodyDrag = session;
+      el.viewportStage.style.cursor = "grabbing";
+      if (initialPoint) {
+        showMoveBadge(
+          initialPoint[0] - meta.origin[0],
+          initialPoint[1] - meta.origin[1],
+          initialPoint[2] - meta.origin[2]
+        );
+      }
+
+      session.startPromise = apiJson("/api/v1/drag", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phase: "start", body: meta.bodyName, at: meta.origin })
+      })
+        .then(function (data) {
+          if (session.cancelled) {
+            if (data && data.ok && data.draggable !== false) {
+              apiJson("/api/v1/drag", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ phase: "cancel" })
+              }).catch(function () {});
+            }
+            return;
+          }
+          if (!data || data.ok === false || data.draggable === false) {
+            session.rejected = true;
+            if (appState.bodyDrag === session) {
+              appState.bodyDrag = null;
+            }
+            appState.bodyTransforms.clear();
+            if (dragMode === "move" && pendingMove === meta) {
+              dragMode = null;
+              downButton = -1;
+              dragMoved = false;
+              pendingMove = null;
+              if (activePointerId !== null && el.viewportStage.hasPointerCapture(activePointerId)) {
+                el.viewportStage.releasePointerCapture(activePointerId);
+              }
+              activePointerId = null;
+              el.viewportStage.style.cursor = "";
+              hideMoveBadge();
+            }
+            glState.needsRedraw = true;
+            showToast((data && data.reason) ? data.reason : (meta.bodyName + " cannot be dragged"), "");
+            return;
+          }
+          session.started = true;
+          if (!session.ended && session.latestPoint && appState.bodyDrag === session) {
+            flushHostDragMove(session);
+          }
+        })
+        .catch(function (err) {
+          session.rejected = true;
+          if (appState.bodyDrag === session) {
+            appState.bodyDrag = null;
+          }
+          appState.bodyTransforms.clear();
+          if (dragMode === "move" && pendingMove === meta) {
+            dragMode = null;
+            downButton = -1;
+            dragMoved = false;
+            pendingMove = null;
+            el.viewportStage.style.cursor = "";
+            hideMoveBadge();
+          }
+          glState.needsRedraw = true;
+          if (!session.cancelled) {
+            showToast("Drag failed: " + err.message, "err");
+          }
+        });
+
+      return session;
+    }
+
     function cancelActiveDrag() {
       if (!dragMode || (dragMode !== "move" && dragMode !== "boxsel")) {
         return false;
@@ -7984,12 +8118,25 @@ button.badge:hover:not(:disabled) {
       if (activePointerId !== null && el.viewportStage.hasPointerCapture(activePointerId)) {
         el.viewportStage.releasePointerCapture(activePointerId);
       }
+      const session = appState.bodyDrag;
+      if (session) {
+        session.cancelled = true;
+        session.latestPoint = null;
+        if (session.started && !session.rejected) {
+          apiJson("/api/v1/drag", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ phase: "cancel" })
+          }).catch(function () {});
+        }
+      }
       dragMode = null;
       downButton = -1;
       dragMoved = false;
       activePointerId = null;
       pendingMove = null;
       appState.bodyDrag = null;
+      appState.bodyTransforms.clear();
       hideMoveBadge();
       hideBoxSel();
       el.viewportStage.style.cursor = "";
@@ -8043,10 +8190,10 @@ button.badge:hover:not(:disabled) {
           if (hit) {
             dragMode = "move";
             pendingMove = {
-              target: resolveBodyDragTarget(hit.bodyDraw.name),
               origin: hit.point,
               planeNormal: cameraBasis().back,
-              bodyName: hit.bodyDraw.name
+              bodyName: hit.bodyDraw.name,
+              session: null
             };
           } else {
             dragMode = "boxsel";
@@ -8119,32 +8266,23 @@ button.badge:hover:not(:disabled) {
       } else if (dragMode === "pan") {
         panCamera(dx, dy);
       } else if (dragMode === "move" && pendingMove) {
-        const ray = screenRayAt(ev.clientX, ev.clientY);
-        if (ray) {
-          const n = pendingMove.planeNormal;
-          const o = pendingMove.origin;
-          const denom = ray.dir[0] * n[0] + ray.dir[1] * n[1] + ray.dir[2] * n[2];
-          if (Math.abs(denom) > 1e-6) {
-            const t = (
-              (o[0] - ray.origin[0]) * n[0] +
-              (o[1] - ray.origin[1]) * n[1] +
-              (o[2] - ray.origin[2]) * n[2]
-            ) / denom;
-            if (Number.isFinite(t) && t > 0) {
-              const mx = ray.origin[0] + ray.dir[0] * t - o[0];
-              const my = ray.origin[1] + ray.dir[1] * t - o[1];
-              const mz = ray.origin[2] + ray.dir[2] * t - o[2];
-              appState.bodyDrag = {
-                target: pendingMove.target,
-                origin: o,
-                bodyNames: pendingMove.target.bodyNames,
-                offset: [mx, my, mz],
-                committing: false
-              };
-              el.viewportStage.style.cursor = "grabbing";
-              showMoveBadge(mx, my, mz);
-              glState.needsRedraw = true;
-            }
+        const pt = projectPointerToDragPlane(ev.clientX, ev.clientY, pendingMove.origin, pendingMove.planeNormal);
+        if (!pendingMove.session) {
+          pendingMove.session = startHostDragSession(pendingMove, pt);
+          return;
+        }
+        const session = pendingMove.session;
+        if (session.rejected || session.cancelled) return;
+        if (pt) {
+          session.latestPoint = pt;
+          el.viewportStage.style.cursor = "grabbing";
+          showMoveBadge(
+            pt[0] - session.origin[0],
+            pt[1] - session.origin[1],
+            pt[2] - session.origin[2]
+          );
+          if (session.started && !session.inFlight) {
+            flushHostDragMove(session);
           }
         }
       } else if (dragMode === "boxsel") {
@@ -8208,42 +8346,79 @@ button.badge:hover:not(:disabled) {
         return;
       }
 
-      if (mode === "move" && wasMoved && ev.type === "pointerup" && moveMeta && appState.bodyDrag) {
-        const off = appState.bodyDrag.offset;
-        const dist = Math.hypot(off[0], off[1], off[2]);
-        if (dist > 1e-4) {
-          const dragRef = appState.bodyDrag;
-          dragRef.committing = true;
-          const cmd = moveMeta.target.kind === "occurrence" ? "occurrence.drag" : "solid.move";
-          const params = moveMeta.target.kind === "occurrence"
-            ? {
-                path: moveMeta.target.occPath,
-                at: moveMeta.origin,
-                point: [moveMeta.origin[0] + off[0], moveMeta.origin[1] + off[1], moveMeta.origin[2] + off[2]]
-              }
-            : {
-                bodies: Array.from(moveMeta.target.bodyNames),
-                translate: [off[0], off[1], off[2]]
-              };
-          executeCommand(cmd, params)
-            .catch(function (err) {
-              showToast("Move failed: " + err.message, "err");
-            })
-            .finally(function () {
-              if (appState.bodyDrag === dragRef) {
-                appState.bodyDrag = null;
-                glState.needsRedraw = true;
-              }
-            });
+      if (mode === "move" && wasMoved && moveMeta && moveMeta.session) {
+        const session = moveMeta.session;
+        if (ev.type === "pointercancel") {
+          session.cancelled = true;
+          session.latestPoint = null;
+          if (appState.bodyDrag === session) {
+            appState.bodyDrag = null;
+          }
+          appState.bodyTransforms.clear();
+          glState.needsRedraw = true;
+          if (session.started && !session.rejected) {
+            apiJson("/api/v1/drag", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ phase: "cancel" })
+            }).catch(function () {});
+          }
           return;
         }
-        appState.bodyDrag = null;
-        glState.needsRedraw = true;
-        return;
+        if (ev.type === "pointerup") {
+          const finalPt = projectPointerToDragPlane(ev.clientX, ev.clientY, session.origin, session.planeNormal);
+          if (finalPt) {
+            session.latestPoint = finalPt;
+          }
+          session.ended = true;
+          session.committing = true;
+          (async function () {
+            try {
+              if (session.startPromise) {
+                await session.startPromise;
+              }
+              if (session.cancelled || session.rejected) {
+                return;
+              }
+              if (session.inFlightPromise) {
+                await session.inFlightPromise;
+              }
+              if (session.cancelled || session.rejected) {
+                return;
+              }
+              const endPayload = { phase: "end" };
+              const pt = session.latestPoint || session.sentPoint;
+              if (pt) {
+                endPayload.point = pt;
+              }
+              const data = await apiJson("/api/v1/drag", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(endPayload)
+              });
+              if (data && typeof data.revision === "number") {
+                session.committedRevision = data.revision;
+                appState.revision = data.revision;
+                el.revBadge.textContent = "rev " + data.revision;
+              }
+              await Promise.all([fetchState(), refreshViewportData()]);
+            } catch (err) {
+              showToast("Move failed: " + err.message, "err");
+            } finally {
+              if (appState.bodyDrag === session) {
+                appState.bodyDrag = null;
+              }
+              appState.bodyTransforms.clear();
+              glState.needsRedraw = true;
+            }
+          })();
+          return;
+        }
       }
 
       if (appState.bodyDrag && !appState.bodyDrag.committing) {
         appState.bodyDrag = null;
+        appState.bodyTransforms.clear();
         glState.needsRedraw = true;
       }
 
