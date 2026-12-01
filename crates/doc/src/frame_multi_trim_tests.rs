@@ -35,7 +35,7 @@ fn tube_area() -> f64 {
 
 /// The plane square to the line from `a` towards `b`, centred on `a`, as a member's section is placed.
 fn square_to(a: Vec3, b: Vec3) -> Plane {
-    let (x, y) = frame::member_axes(b - a, 0.0).unwrap();
+    let (x, y) = frame::member_axes(b - a, 0.0, frame::UpAxis::Z).unwrap();
     Plane::new(a, x, y).unwrap()
 }
 
@@ -166,7 +166,7 @@ fn an_x_brace_crossing_does_not_cut_the_brace() {
     let other = fit_tool(&square_to(c, d), &box_tube(), 0.0, c.dist(d), &[], 0.0).unwrap();
     let side = fit_tool(&square_to(d, b), &box_tube(), -20.0, 420.0, &[], 0.0).unwrap();
     let toward = (b - a).normalized().unwrap();
-    let (x, _) = frame::member_axes(toward, 0.0).unwrap();
+    let (x, _) = frame::member_axes(toward, 0.0, frame::UpAxis::Z).unwrap();
     // In the wall at the brace's middle, where the other diagonal crosses it.
     let middle = (a + b) * 0.5 + x * 18.5;
     let fitted = fit_end(&brace, b, toward, middle, &[&other, &side], "brace").unwrap();
@@ -196,13 +196,15 @@ fn auto_groups_sharing_a_point_fit_across() {
     planes.extend([Some((-Vec3::Y, Vec3::X)); 4]);
     let placed = |m: usize, at: Vec3| {
         let (_, a, b) = &segs[m];
-        let (x, y) = frame::member_axes(*b - *a, 0.0).unwrap();
+        let (x, y) = frame::member_axes(*b - *a, 0.0, frame::UpAxis::Z).unwrap();
         Plane::new(at, x, y).unwrap()
     };
     let drawn: Vec<usize> = (0..segs.len()).collect();
     let built = {
         let plan = crate::frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &[]).unwrap();
-        crate::eval::frame_member::auto_members(&segs, &box_tube(), (&placed, &|_, _| None), plan, (Some(Vec3::X), &drawn), false, 0.0).unwrap().0
+        crate::eval::frame_member::auto_members(&segs, &box_tube(), (&placed, &|_, _| None), plan, (Some(Vec3::X), &drawn), (false, false), 0.0)
+            .unwrap()
+            .0
     };
     let bounds = |m: usize| built[m].as_ref().unwrap().body.exact_bounds().unwrap();
     // The rectangle, laid first (its 600 is the longest tube), makes the origin's corner: a butt of r1 (600) and r4
@@ -275,4 +277,27 @@ fn a_grown_tool_stands_off_by_the_gap() {
     // The real shape grows too, its radii kept: its round corners 6 + 2 out.
     let coped = coped_tool(&square_to(a, b), &box_tube(), 0.0, 400.0, &[cut], 2.0).unwrap();
     assert!(rel(volume(&coped), (44.0 * 44.0 - (4.0 - PI) * 64.0) * 302.0) < MEASURED, "{}", volume(&coped));
+}
+
+/// A 150 × 75 channel, its web 6 and flanges 9 thick, its root radius `root`.
+fn channel(root: f64) -> Vec<Region2> {
+    section(serde_json::json!({"kind": "channel", "height": 150, "width": 75, "web": 6, "flange": 9, "root_radius": root}))
+}
+
+#[test]
+fn a_gap_wider_than_a_channels_root_radius_grows_it_as_if_its_inside_corners_were_sharp() {
+    // Grown by 10, a root fillet of radius 5 would turn inside out. Once the gap reaches the radius, the fillet's fill
+    // lies at least the gap from where the grown sides meet, so the grown tool is the sharp-cornered channel's grown.
+    let (a, b) = (Vec3::new(300.0, -200.0, 0.0), Vec3::new(300.0, 200.0, 0.0));
+    let tool = |root: f64, gap: f64| fit_tool(&square_to(a, b), &channel(root), 0.0, 400.0, &[], gap).unwrap();
+    let (plain, rounded, sharp) = (tool(5.0, 0.0), tool(5.0, 10.0), tool(0.0, 10.0));
+    let (p, g) = (plain.body.exact_bounds().unwrap(), rounded.body.exact_bounds().unwrap());
+    for (lo, hi, glo, ghi) in [(p.min.x, p.max.x, g.min.x, g.max.x), (p.min.z, p.max.z, g.min.z, g.max.z)] {
+        assert!((glo - (lo - 10.0)).abs() < 1e-9 && (ghi - (hi + 10.0)).abs() < 1e-9, "{p:?} grown {g:?}");
+    }
+    assert!(rel(volume(&rounded), volume(&sharp)) < MEASURED, "{} against {}", volume(&rounded), volume(&sharp));
+    // Worked out: the sharp channel grown by 10 is a 95 × 170 rectangle (its outside corners mitred) less the slot
+    // between the flanges, 69 deep (75 less the web 6, the open side moved out as far as the web face) and 112 wide
+    // (150 less two flanges of 9, less the gap on each side): 16150 − 7728 = 8422 mm² over 400.
+    assert!(rel(volume(&rounded), 8422.0 * 400.0) < MEASURED, "{}", volume(&rounded));
 }

@@ -2,6 +2,13 @@
   "order": 110,
   "provenance": "Original SolidCraft theme",
   "base": "dark",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "none"
+    }
+  ],
   "colors": {
     "accent": "#ffbc48",
     "accent_soft": "#3c290d",
@@ -77,6 +84,7 @@
     "hover": "#3c290d",
     "hover_edge": "#ffbc48",
     "hover_edge_halo": "#170d03",
+    "hover_edge_lit": "#fff0ca",
     "hover_profile": "#ffbc4826",
     "hover_profile_edge": "#ffbc48",
     "icon": "#f3ca87",

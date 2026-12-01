@@ -11,12 +11,13 @@
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use solidcore_record::Vec3;
-use solidcraft_doc::joints::{self, Joint, JointDynamics, JointKind};
+use solidcraft_doc::joints::{self, Assembly, Joint, JointDynamics, JointKind, JointOrigin};
 use solidcraft_doc::{
-    CollisionShape, Document, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, PhysicalOverride, apply_point, mat_inverse,
-    mat_mul,
+    CollisionShape, DesignLink, Document, FeatureKind, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, PhysicalOverride,
+    apply_point, mat_inverse, mat_mul,
 };
 use solidcraft_geom::Mesh;
 use solidcraft_geom::inertia::principal;
@@ -51,6 +52,129 @@ pub struct UrdfOptions {
     pub mimic: bool,
     /// The design's decals, each written as a textured mesh in a visual of its component's links.
     pub decals: Vec<UrdfDecal>,
+    /// How closely the link meshes follow curved faces. Default: standard.
+    pub quality: crate::MeshQuality,
+    /// What the robot formats share beyond the URDF's own choices: the pose and the expansion of
+    /// linked designs. The default changes nothing.
+    pub robot: RobotOptions,
+}
+
+/// The joint values a robot file starts from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pose {
+    /// The design as it is now (the default): MJCF and SDF write each joint at its current value.
+    #[default]
+    Current,
+    /// Every joint at its zero (moved into its limits when they leave it out), motion links
+    /// applied: the same pose whatever the design's joints are set to now.
+    Reference,
+}
+
+/// A design a link names, read and evaluated: what [`LinkedDesigns::load`] gives.
+#[derive(Clone, Debug)]
+pub struct LinkedDesign {
+    /// The design, its link paths whole.
+    pub doc: Document,
+    /// Its bodies in their components' own frames, painted, as [`urdf`] takes them.
+    pub state: ModelState,
+    /// The file it was read from, whole (`from` of the links it holds, and the cycle guard's key).
+    pub file: String,
+}
+
+/// Where the designs linked components name are read from, so a robot file can hold their own
+/// links, joints and masses. The engine reads them through the folder scope the caller may use;
+/// this crate never opens a file for it.
+pub trait LinkedDesigns: Send + Sync {
+    /// The design `link` names, for a design saved at `from`. `chain` is the files of the designs
+    /// being expanded, outermost first: a link back to one of them is refused (a loop). `Err` says
+    /// why it cannot be read, and the component stays one welded block.
+    fn load(&self, from: Option<&str>, chain: &[String], link: &DesignLink) -> std::result::Result<LinkedDesign, String>;
+}
+
+/// Expansion of linked designs into the robot: how they are read and where the design itself
+/// is saved.
+#[derive(Clone)]
+pub struct LinkedExpansion {
+    pub loader: Arc<dyn LinkedDesigns>,
+    /// The file of the design being exported (`None`: it has none yet).
+    pub file: Option<String>,
+}
+
+impl std::fmt::Debug for LinkedExpansion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkedExpansion").field("file", &self.file).finish_non_exhaustive()
+    }
+}
+
+/// The choices every robot format ([`urdf`], [`crate::mjcf`], SDF with kinematics) reads.
+#[derive(Clone, Debug, Default)]
+pub struct RobotOptions {
+    /// The joint values MJCF and SDF are written at. A URDF file has no starting pose: its joints
+    /// are always at their zero, so both values give the same URDF.
+    pub pose: Pose,
+    /// Read the designs linked components name and put their links, joints, motion links and
+    /// physical overrides into the tree, in place of one welded block. `None`: as before.
+    pub expand: Option<LinkedExpansion>,
+}
+
+/// Linked designs nested deeper than this stay one welded block.
+pub const MAX_EXPANSION_DEPTH: usize = 8;
+/// More designs than this read for one export, and the rest stay welded.
+pub const MAX_EXPANDED_DESIGNS: usize = 64;
+/// More placements of linked designs than this are expanded in one export (each is a tree of its
+/// own), and the rest stay welded. Scope numbers stay far below 2^24.
+pub const MAX_EXPANDED_PLACEMENTS: usize = 4096;
+/// A joint id of an expanded design is its own id under its scope's number in these bits, so ids of
+/// different designs never meet. The design itself is scope 0 and keeps its ids as they are.
+const SCOPE_SHIFT: u32 = 40;
+
+/// The id a joint of scope `scope` goes by in the whole robot.
+pub(crate) fn scoped(scope: usize, id: u64) -> u64 {
+    if scope == 0 { id } else { ((scope as u64) << SCOPE_SHIFT) | (id & ((1u64 << SCOPE_SHIFT) - 1)) }
+}
+
+/// What a robot export did with linked designs and joints, for the command's reply.
+#[derive(Clone, Debug, Default)]
+pub struct RobotReport {
+    /// The joints that came out of expanded linked designs.
+    pub expanded: Vec<ExpandedJoint>,
+    /// The joints the robot file does not hold as joints, and why.
+    pub skipped: Vec<SkippedJoint>,
+    /// What the file holds as one welded block, and why.
+    pub welded: Vec<WeldedComponent>,
+}
+
+/// A joint of an expanded linked design, as the file names it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpandedJoint {
+    /// The element's name in the file.
+    pub name: String,
+    /// The joint's own name in its design.
+    pub joint: String,
+    /// The placement path of the linked design it came from.
+    pub occurrence_path: String,
+    /// The joint's kind in the design (`revolute`, `rigid`...).
+    pub kind: String,
+}
+
+/// A joint a robot file leaves out or holds fixed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkippedJoint {
+    pub joint: String,
+    /// The placement path of the linked design it is in; empty for the design itself.
+    pub occurrence_path: String,
+    pub reason: String,
+    /// The kind of a joint that closes a loop: MJCF holds those it can as constraints.
+    pub(crate) loop_kind: Option<JointKind>,
+}
+
+/// A component the file holds as one welded block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeldedComponent {
+    pub component: String,
+    /// The placement path of the design it is in; empty for the design itself.
+    pub occurrence_path: String,
+    pub reason: String,
 }
 
 /// A decal for [`urdf`]: an image on a quad in its component's frame. It becomes a COLLADA mesh
@@ -75,6 +199,8 @@ pub struct UrdfPackage {
     pub meshes: Vec<(String, Vec<u8>)>,
     pub model: UrdfModel,
     pub warnings: Vec<String>,
+    /// The expanded joints, the joints left out and the welded components.
+    pub report: RobotReport,
 }
 
 /// The robot before serialisation (lengths in mm): tests compose it to check the kinematics.
@@ -180,6 +306,88 @@ pub struct Mimic {
     pub offset: f64,
 }
 
+/// What the tree walk met that each format words, or writes, its own way; in the order met.
+#[derive(Clone, Debug)]
+pub(crate) enum Note {
+    /// The same in every format.
+    Text(String),
+    /// Joint `joint` would close a loop, so the tree leaves it out. `a` and `b` are the links of
+    /// its two sides, `frame` its A side's frame in link `a`'s frame (mm), as the design is now.
+    Loop { joint: String, kind: JointKind, a: usize, b: usize, frame: Mat },
+    /// Joint `joint` is a relation whose turns follow a fixed step: fixed where it is.
+    Relation { joint: String, kind: JointKind },
+    /// Joint `joint` slides without a limit.
+    Unlimited { joint: String },
+    /// Link `link` is a copy of a jointed occurrence: fixed where it is.
+    JointedCopy { link: String },
+}
+
+impl Note {
+    fn urdf(self) -> String {
+        match self {
+            Note::Text(t) => t,
+            Note::Loop { joint, .. } => format!("joint `{joint}` closes a loop: skipped (URDF is a tree)"),
+            Note::Relation { joint, kind } => format!("joint `{joint}` is a {kind:?} relation, which URDF has no joint for: written fixed as it is"),
+            Note::Unlimited { joint } => format!("joint `{joint}` slides without a limit: written as ±1000 m (URDF needs one)"),
+            Note::JointedCopy { link } => format!(
+                "`{link}` is a copy of a jointed occurrence: fixed where it is (the URDF moves only the first placement; copies would need <mimic>)"
+            ),
+        }
+    }
+}
+
+/// The robot as the tree walk builds it, before a format writes it.
+pub(crate) struct Walked {
+    pub model: UrdfModel,
+    pub meshes: Vec<(String, Vec<u8>)>,
+    pub notes: Vec<Note>,
+    /// The design itself and each expanded linked design: the assembly its joints and motion
+    /// links come from, for [`resolve_mimics`].
+    pub scopes: Vec<ScopeInfo>,
+    /// Every joint's values now and at the reference pose, by [`scoped`] id.
+    pub current: BTreeMap<u64, Vec<f64>>,
+    pub reference: BTreeMap<u64, Vec<f64>>,
+    /// The ball joints, and the (joint, value) pairs with a finite limit, by [`scoped`] id.
+    pub balls: BTreeSet<u64>,
+    pub limited: BTreeSet<(u64, usize)>,
+    pub report: RobotReport,
+}
+
+impl Walked {
+    /// Every joint's values at `pose`.
+    pub(crate) fn values(&self, pose: Pose) -> &BTreeMap<u64, Vec<f64>> {
+        match pose {
+            Pose::Current => &self.current,
+            Pose::Reference => &self.reference,
+        }
+    }
+}
+
+/// One design of the walk: the design itself (index 0) or a linked design expanded in it.
+pub(crate) struct ScopeInfo {
+    /// Its placement path in the robot, `A/B` for a design linked in `B` in a design linked in `A`;
+    /// empty for the design itself.
+    pub label: String,
+    pub assembly: Assembly,
+    /// The id each of its joints goes by in the whole robot ([`scoped`]), and the joint's own.
+    pub ids: BTreeMap<u64, u64>,
+}
+
+/// Every joint's value with its motion links and limits at the reference pose: all at zero.
+fn reference_values(assembly: &Assembly) -> BTreeMap<u64, Vec<f64>> {
+    let mut zero = assembly.clone();
+    for j in &mut zero.joints {
+        j.values.clear();
+    }
+    joints::joint_values(&zero)
+}
+
+/// The placement path `ids` names in `doc`, as `A/B`: each occurrence's name.
+fn occurrence_label(doc: &Document, ids: &[u64]) -> String {
+    let names: Vec<&str> = ids.iter().map(|id| doc.occurrences.iter().find(|o| o.id == *id).map_or("part", |o| o.name.as_str())).collect();
+    names.join("/")
+}
+
 impl UrdfModel {
     /// Every link's world frame (mm) for the given value of each step.
     pub fn link_frames(&self, value: impl Fn(&UrdfJoint) -> f64) -> Vec<Mat> {
@@ -206,14 +414,14 @@ impl UrdfModel {
     }
 }
 
-fn translation(v: Vec3) -> Mat {
+pub(crate) fn translation(v: Vec3) -> Mat {
     let mut m = IDENTITY;
     m[3] = [v.x, v.y, v.z, 1.0];
     m
 }
 
 /// Rotation by `a` about the unit axis `u` (Rodrigues), column-major like `Mat`.
-fn rotation(u: Vec3, a: f64) -> Mat {
+pub(crate) fn rotation(u: Vec3, a: f64) -> Mat {
     let (s, c) = a.sin_cos();
     let t = 1.0 - c;
     let r = [
@@ -253,7 +461,7 @@ fn steps(kind: JointKind) -> Option<Vec<(Step, Vec3, usize)>> {
 /// SDFormat and XML. A file name is taken in Unicode NFC and also keeps `-`, any Unicode letter or
 /// digit and combining marks, so parts named in another script keep distinct, readable mesh files
 /// (#20409).
-fn sanitise(raw: &str, file: bool) -> String {
+pub(crate) fn sanitise(raw: &str, file: bool) -> String {
     use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
     let keep = |c: char| c.is_ascii_alphanumeric() || c == '_' || (file && (c == '-' || c.is_alphanumeric() || is_combining_mark(c)));
     let s: String =
@@ -306,13 +514,20 @@ impl Names {
     /// among the files of that extension. Link and joint names hold no `.`, so they never meet.
     pub(crate) fn file_with(&mut self, raw: &str, ext: &str) -> String {
         let base = sanitise(raw, true);
-        let mut name = format!("{base}.{ext}");
-        let mut k = 2;
-        while !self.taken.insert(file_key(&name)) {
-            name = format!("{base}_{k}.{ext}");
-            k += 1;
+        let name = format!("{base}.{ext}");
+        let key = file_key(&name);
+        if self.taken.insert(key.clone()) {
+            return name;
         }
-        name
+        // Include the extension in the key. Earlier suffixes remain taken.
+        let k = self.next.entry(key).or_insert(2);
+        loop {
+            let name = format!("{base}_{k}.{ext}");
+            *k += 1;
+            if self.taken.insert(file_key(&name)) {
+                return name;
+            }
+        }
     }
     fn unique(&mut self, base: String) -> String {
         self.free(base, false)
@@ -338,6 +553,39 @@ impl Names {
 
 /// One body's mass properties in its component's frame: (mass kg, centre mm, inertia kg mm²).
 pub(crate) type BodyMass = (f64, Vec3, [[f64; 3]; 3]);
+
+/// Match the assembly mass measurement: exact volume and centroid, with gyration
+/// from the standard inertia mesh. Export tessellation only affects visual/collision geometry.
+pub(crate) fn measured_body_mass(doc: &Document, state: &ModelState, b: &solidcraft_doc::ModelBody) -> Result<Option<BodyMass>> {
+    if !b.is_closed() {
+        return Ok(None);
+    }
+    let Some(mut moments) = crate::mass_properties(&b.body)? else {
+        return Err(IoError::Invalid("inertia mesh does not close".into()));
+    };
+    let (volume, centroid) =
+        if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty()) {
+            let mut measured = b.measure()?;
+            sheet.correct_perforation_properties(&mut measured, &IDENTITY)?;
+            sheet.correct_perforation_mass_properties(&mut moments, &IDENTITY)?;
+            (measured.volume, measured.centroid)
+        } else {
+            let measured = solidcraft_kernel::measure_mass(&b.body)?;
+            (measured.volume, measured.centroid)
+        };
+    let gyration = moments.gyration().ok_or_else(|| IoError::Invalid("invalid body gyration".into()))?;
+    let at = doc.model_body_offset(b).unwrap_or(&IDENTITY);
+    let l = [0, 1, 2].map(|i| [0, 1, 2].map(|j| at[j][i]));
+    let det = l[0][0] * (l[1][1] * l[2][2] - l[1][2] * l[2][1]) - l[0][1] * (l[1][0] * l[2][2] - l[1][2] * l[2][0])
+        + l[0][2] * (l[1][0] * l[2][1] - l[1][1] * l[2][0]);
+    let mass = volume * det.abs() * doc.density(&b.name) * 1e-6;
+    let center = apply_point(at, centroid);
+    let tensor = solidcraft_geom::inertia::from_gyration(&solidcraft_geom::inertia::transformed(&gyration, &l), mass);
+    if !(mass > 0.0 && mass.is_finite() && center.is_finite() && tensor.iter().flatten().all(|x| x.is_finite())) {
+        return Err(IoError::Invalid("non-finite or non-positive body mass properties".into()));
+    }
+    Ok(Some((mass, center, tensor)))
+}
 
 /// A component's meshes and masses.
 struct Part {
@@ -384,15 +632,48 @@ pub(crate) fn image_kind(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// A linked design read for expansion, with the features of its component that hold its bodies in
+/// the design that links it: those bodies are the design's own parts now, and are not written twice.
+struct Expanded {
+    design: LinkedDesign,
+    imported: BTreeSet<u64>,
+}
+
+/// The features of component `comp` that hold the bodies of the design `link` names: its Import
+/// feature, and the Mesh Import feature of that design's file beside it.
+fn imported_features(doc: &Document, comp: u64, link: &DesignLink) -> BTreeSet<u64> {
+    let mut features = BTreeSet::from([link.feature]);
+    if let Some(name) = std::path::Path::new(&link.path).file_name() {
+        for f in doc.features.iter().filter(|f| f.component == comp && f.id != link.feature) {
+            if matches!(&f.kind, FeatureKind::MeshImport { file, .. }
+                if crate::is_design_path(file) && std::path::Path::new(file).file_name() == Some(name))
+            {
+                features.insert(f.id);
+            }
+        }
+    }
+    features
+}
+
+/// What [`parts`] takes of a scope beside the design: its decals, and the components whose linked
+/// design is expanded (the bodies it imported are left to its own parts, and an override of the
+/// component is not applied over them).
+struct Scoped<'a> {
+    decals: &'a [UrdfDecal],
+    expanded: &'a BTreeMap<u64, Expanded>,
+}
+
 /// Mesh files and masses per component (0: the root's bodies, named `base`).
 fn parts(
     doc: &Document,
     st: &ModelState,
     stem: &str,
     options: &UrdfOptions,
+    scoped_to: &Scoped<'_>,
     names: &mut Names,
     out: &mut UrdfPackage,
 ) -> Result<BTreeMap<u64, Part>> {
+    let (decals, expanded) = (scoped_to.decals, scoped_to.expanded);
     let mut used: BTreeSet<u64> = doc.occurrences.iter().map(|o| o.component).collect();
     used.insert(0);
     let mut parts = BTreeMap::new();
@@ -403,8 +684,9 @@ fn parts(
         // Every body collides as drawn: the collision mesh is the visual one.
         let mut shared = true;
         let mut fitted = Vec::new();
-        for b in st.bodies.iter().filter(|b| doc.model_body_component(b) == c) {
-            let (mut m, notes) = export_mesh_noted(&b.body, crate::MeshQuality::Standard)?;
+        let imported = expanded.get(&c).map(|e| &e.imported);
+        for b in st.bodies.iter().filter(|b| doc.model_body_component(b) == c && !imported.is_some_and(|i| i.contains(&b.feature))) {
+            let (mut m, notes) = export_mesh_noted(&b.body, options.quality)?;
             out.warnings.extend(notes.into_iter().map(|n| format!("body `{}`: {n}", b.name)));
             if let Some(o) = doc.model_body_offset(b) {
                 for p in &mut m.positions {
@@ -416,26 +698,35 @@ fn parts(
             let opacity = b.body.paint().map(|p| p.opacity).filter(|o| o.is_finite()).map_or(1.0, |o| o.clamp(0.0, 1.0));
             color = color.or(b.body.color().map(|[r, g, b]| [r, g, b, opacity]));
             append(&mut visual, &welded);
-            let closed = welded.mass_properties();
-            if let Some(mp) = closed {
-                // g/cm³ to kg/mm³.
-                let rho = doc.density(&b.name) * 1e-6;
-                masses.push((rho * mp.volume, mp.centroid, mp.inertia.map(|r| r.map(|x| x * rho))));
-            }
+            let closed = b.is_closed() && welded.mass_properties().is_some();
+            let massive = match measured_body_mass(doc, st, b) {
+                Ok(Some(mp)) => {
+                    masses.push(mp);
+                    true
+                }
+                Ok(None) => false,
+                Err(e) => {
+                    out.warnings.push(format!("body `{}`: its mass could not be measured: {e}", b.name));
+                    false
+                }
+            };
             let shape = match doc.collision_shape(&b.name) {
                 CollisionShape::Auto => CollisionShape::Mesh,
                 shape => shape,
             };
-            shared &= shape == CollisionShape::Mesh && closed.is_some();
-            if closed.is_none() {
+            shared &= shape == CollisionShape::Mesh && closed;
+            if !b.is_closed() {
                 let adds = if shape == CollisionShape::Mesh { "adds no mass or collision" } else { "adds no mass" };
                 out.warnings.push(format!("body `{}` is not a closed solid: it is drawn but {adds}", b.name));
+            } else if !closed && shape == CollisionShape::Mesh {
+                let adds = if massive { "adds no mesh collision" } else { "adds no mass or collision" };
+                out.warnings.push(format!("body `{}` has no closed solid mesh: it is drawn but {adds}", b.name));
             }
             let fit_failed = |out: &mut UrdfPackage, what: &str| {
                 out.warnings.push(format!("body `{}` has no {what} to collide with: it has no collision", b.name))
             };
             match shape {
-                CollisionShape::Mesh if closed.is_some() => append(&mut collision, &welded),
+                CollisionShape::Mesh if closed => append(&mut collision, &welded),
                 CollisionShape::Auto | CollisionShape::Mesh | CollisionShape::None => {}
                 CollisionShape::Box | CollisionShape::Cylinder | CollisionShape::Sphere => {
                     // The shape is set in the body's exact bounding box (the kernel's), in the
@@ -448,11 +739,17 @@ fn parts(
                 }
             }
         }
-        let decals = decal_files(&options.decals, c, &format!("{stem}-{label}"), names, out);
+        let decals = decal_files(decals, c, &format!("{stem}-{label}"), names, out);
         let saved = doc.components.iter().find(|x| x.id == c).and_then(|x| x.physical_override);
-        let physical_override = saved.filter(PhysicalOverride::is_sane);
+        let mut physical_override = saved.filter(PhysicalOverride::is_sane);
         if saved.is_some() && physical_override.is_none() {
             out.warnings.push(format!("the physical override of `{label}` is not usable numbers: ignored"));
+        }
+        if expanded.contains_key(&c) && physical_override.is_some() {
+            // Its linked design's own parts carry the mass now: the same mass twice would double it.
+            out.warnings
+                .push(format!("the physical override of `{label}` is not applied: its linked design is expanded, and its own parts carry the mass"));
+            physical_override = None;
         }
         if physical_override.is_some_and(|o| o.inertia.is_none()) && masses.is_empty() {
             out.warnings.push(format!("the physical override of `{label}` has no inertia and no closed body to work one out from: ignored"));
@@ -503,11 +800,23 @@ struct Tree<'a> {
     parts: BTreeMap<u64, Part>,
     names: Names,
     model: UrdfModel,
-    warnings: Vec<String>,
-    /// Occurrence to its link and the link's world frame (0: `base_link`).
+    notes: Vec<Note>,
+    report: RobotReport,
+    /// Occurrence to its link and the link's world frame (0: the scope's root link).
     placed: BTreeMap<u64, (usize, Mat)>,
     /// Each usable joint's name, taken before any link's so it keeps the name the user gave.
     joint_names: BTreeMap<u64, String>,
+    /// Which design of the walk this is: 0 for the design itself, else a linked design expanded
+    /// in it.
+    scope: usize,
+    /// The placement path of a linked design (`A/B`), put before every name it gives so they stay
+    /// distinct from the design's own; empty for the design itself.
+    prefix: String,
+    /// The scope's root link: `base_link` (0) for the design itself, a link of the placement the
+    /// linked design hangs on otherwise.
+    root: usize,
+    /// The occurrence ids of the placement the scope hangs on, before those of its own occurrences.
+    base_path: Vec<u64>,
 }
 
 impl<'a> Tree<'a> {
@@ -520,6 +829,22 @@ impl<'a> Tree<'a> {
         doc.occurrences.iter().find(|o| o.id == occ)
     }
 
+    /// A unique name for `raw`, behind the scope's placement path.
+    fn take(&mut self, raw: &str) -> String {
+        if self.prefix.is_empty() { self.names.take(raw) } else { self.names.take(&format!("{}/{raw}", self.prefix)) }
+    }
+
+    /// A joint the file does not hold as one, and why.
+    fn skip(&mut self, joint: &str, reason: String, loop_kind: Option<JointKind>) {
+        self.report.skipped.push(SkippedJoint { joint: joint.to_string(), occurrence_path: self.prefix.clone(), reason, loop_kind });
+    }
+
+    /// A component placement the file holds as one block fixed where it is, and why.
+    fn weld(&mut self, link: usize, reason: &str) {
+        let component = self.model.links.get(link).map(|l| l.name.clone()).unwrap_or_default();
+        self.report.welded.push(WeldedComponent { component, occurrence_path: self.prefix.clone(), reason: reason.to_string() });
+    }
+
     /// A link for placement `path` of `o`: its frame is `frame`, its component's meshes sit at
     /// `at` (both world). Named after the component when it is placed once, else the occurrence.
     fn link(&mut self, o: &Occurrence, path: Vec<u64>, frame: &Mat, at: &Mat) -> Option<usize> {
@@ -530,9 +855,11 @@ impl<'a> Tree<'a> {
             Some(c) if single => c.name.as_str(),
             _ => o.name.as_str(),
         };
+        let path = if self.base_path.is_empty() { path } else { [self.base_path.as_slice(), path.as_slice()].concat() };
+        let name = self.take(raw);
         let part = self.parts.get(&o.component);
         let link = Link {
-            name: self.names.take(raw),
+            name,
             path,
             mesh_origin,
             visual: part.and_then(|p| p.visual.clone()),
@@ -575,10 +902,10 @@ impl<'a> Tree<'a> {
                 Some((parent, mat_mul(&mat_inverse(&at)?, &mat_mul(&self.world(occ), &local))))
             });
             let Some((parent, origin)) = frame else {
-                self.warnings.push(format!("frame `{}` is skipped: its origin doesn't resolve", o.name));
+                self.notes.push(Note::Text(format!("frame `{}` is skipped: its origin doesn't resolve", o.name)));
                 continue;
             };
-            let name = self.names.take(&o.name);
+            let name = self.take(&o.name);
             let child = self.model.links.len();
             self.model.links.push(Link {
                 name,
@@ -594,11 +921,12 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// The link an occurrence fixed in place hangs on, and its frame: `base_link` for the top
-    /// level (or `to_base`), else its parent occurrence's link once that is in the tree.
+    /// The link an occurrence fixed in place hangs on, and its frame: the scope's root link
+    /// (`base_link` for the design itself) for the top level (or `to_base`), else its parent
+    /// occurrence's link once that is in the tree.
     fn parent_link(&self, o: &Occurrence, to_base: bool) -> Option<(usize, Mat)> {
         if to_base || o.parent == 0 {
-            return Some((0, IDENTITY));
+            return Some((self.root, IDENTITY));
         }
         let p = self.doc.occurrence_of(o.parent)?;
         self.placed.get(&p.id).copied()
@@ -627,7 +955,13 @@ impl<'a> Tree<'a> {
                 taken.insert(j.id);
                 let child = if j.a.occurrence == p { j.b.occurrence } else { j.a.occurrence };
                 if self.placed.contains_key(&child) {
-                    self.warnings.push(format!("joint `{}` closes a loop: skipped (URDF is a tree)", j.name));
+                    if let (Some(&(a, af)), Some(&(b, _))) = (self.placed.get(&j.a.occurrence), self.placed.get(&j.b.occurrence))
+                        && let Some(inv) = mat_inverse(&af)
+                    {
+                        let frame = mat_mul(&inv, &mat_mul(&self.world(j.a.occurrence), fa));
+                        self.notes.push(Note::Loop { joint: j.name.clone(), kind: j.kind, a, b, frame });
+                        self.skip(&j.name, "closes a loop, which a robot tree does not hold".to_string(), Some(j.kind));
+                    }
                     continue;
                 }
                 if self.attach(j, fa, p, child, values.get(&j.id).map(Vec::as_slice).unwrap_or(&[])).is_some() {
@@ -643,7 +977,8 @@ impl<'a> Tree<'a> {
         let (chain, m) = match steps(j.kind) {
             Some(chain) => (chain, joints::motion(j.kind, q)),
             None => {
-                self.warnings.push(format!("joint `{}` is a {:?} relation, which URDF has no joint for: written fixed as it is", j.name, j.kind));
+                self.notes.push(Note::Relation { joint: j.name.clone(), kind: j.kind });
+                self.skip(&j.name, format!("a {:?} relation has no joint in a robot file: written fixed where it is", j.kind), None);
                 (Vec::new(), IDENTITY)
             }
         };
@@ -669,6 +1004,10 @@ impl<'a> Tree<'a> {
         let child_index = self.link(o, canonical(self.doc, child), &lf, &self.world(child))?;
         self.placed.insert(child, (child_index, lf));
         let joint_name = self.joint_names.get(&j.id).cloned().unwrap_or_else(|| j.name.clone());
+        // A relation is written fixed and reported as skipped: it is not also an expanded joint.
+        if steps(j.kind).is_some() {
+            self.expanded_joint(j, &joint_name);
+        }
         if chain.is_empty() {
             let name = joint_name;
             self.model.joints.push(UrdfJoint {
@@ -691,7 +1030,7 @@ impl<'a> Tree<'a> {
             let to = if k == last {
                 child_index
             } else {
-                let name = self.names.take(&format!("{}_link{}", j.name, k + 1));
+                let name = self.take(&format!("{}_link{}", j.name, k + 1));
                 self.model.links.push(Link {
                     name,
                     path: Vec::new(),
@@ -709,16 +1048,16 @@ impl<'a> Tree<'a> {
                 j.limits.get(dof).copied().flatten().filter(|(lo, hi)| lo.is_finite() && hi.is_finite()).map(|(lo, hi)| (lo.min(hi), lo.max(hi)));
             let limit = match (step, limit) {
                 (Step::Prismatic, None) => {
-                    self.warnings.push(format!("joint `{}` slides without a limit: written as ±1000 m (URDF needs one)", j.name));
+                    self.notes.push(Note::Unlimited { joint: j.name.clone() });
                     Some((-UNLIMITED_TRAVEL_MM, UNLIMITED_TRAVEL_MM))
                 }
                 (_, l) => l,
             };
-            let name = if k == last { joint_name.clone() } else { self.names.take(&format!("{}_dof{}", j.name, k + 1)) };
+            let name = if k == last { joint_name.clone() } else { self.take(&format!("{}_dof{}", j.name, k + 1)) };
             let saved = j.dynamics.get(dof).copied().flatten().unwrap_or_default();
             let dynamics = saved.sane();
             if dynamics != saved {
-                self.warnings.push(format!("joint `{}`: dynamics that are not usable numbers are ignored", j.name));
+                self.notes.push(Note::Text(format!("joint `{}`: dynamics that are not usable numbers are ignored", j.name)));
             }
             self.model.joints.push(UrdfJoint {
                 name,
@@ -728,7 +1067,7 @@ impl<'a> Tree<'a> {
                 step,
                 axis,
                 limit,
-                source: Some((j.id, dof)),
+                source: Some((scoped(self.scope, j.id), dof)),
                 dynamics,
                 mimic: None,
             });
@@ -737,15 +1076,27 @@ impl<'a> Tree<'a> {
         Some(())
     }
 
+    /// Joint `j` of an expanded linked design came out as the file's `name`.
+    fn expanded_joint(&mut self, j: &Joint, name: &str) {
+        if self.scope != 0 {
+            self.report.expanded.push(ExpandedJoint {
+                name: name.to_string(),
+                joint: j.name.clone(),
+                occurrence_path: self.prefix.clone(),
+                kind: format!("{:?}", j.kind).to_lowercase(),
+            });
+        }
+    }
+
     /// Every other placement of a nested occurrence (its parent component is placed several
     /// times): a copy fixed to its parent placement's link.
     fn copies(&mut self, jointed: &HashSet<u64>) {
         let mut copies: BTreeMap<Vec<u64>, (usize, Mat)> = BTreeMap::new();
         let placements = self.doc.placements();
         if placements.len() > MAX_PLACEMENTS || placements.iter().any(|p| p.1.len() > MAX_PLACEMENT_DEPTH) {
-            self.warnings.push(format!(
+            self.notes.push(Note::Text(format!(
                 "the assembly is deeper than {MAX_PLACEMENT_DEPTH} levels or has more than {MAX_PLACEMENTS} placements: copies past that are left out"
-            ));
+            )));
         }
         for (_, path, w) in placements {
             let Some((&occ, parent_path)) = path.split_last() else { continue };
@@ -753,7 +1104,7 @@ impl<'a> Tree<'a> {
                 continue;
             }
             let parent = match parent_path.last() {
-                None => Some((0, IDENTITY)),
+                None => Some((self.root, IDENTITY)),
                 Some(&p) if parent_path == canonical(self.doc, p).as_slice() => self.placed.get(&p).copied(),
                 Some(_) => copies.get(parent_path).copied(),
             };
@@ -765,10 +1116,10 @@ impl<'a> Tree<'a> {
             if jointed.contains(&occ)
                 && let Some(l) = self.model.links.get(i)
             {
-                self.warnings.push(format!(
-                    "`{}` is a copy of a jointed occurrence: fixed where it is (the URDF moves only the first placement; copies would need <mimic>)",
-                    l.name
-                ));
+                self.notes.push(Note::JointedCopy { link: l.name.clone() });
+                self.weld(i, "a copy of a jointed placement: fixed where it is");
+            } else {
+                self.weld(i, "another placement of a nested component: fixed on its parent's link");
             }
         }
     }
@@ -788,36 +1139,346 @@ pub fn urdf(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOptions) 
     }
     let active = doc.active_assembly();
     let doc = &*active;
-    let mut names = Names::default();
-    let mut out = UrdfPackage { xml: String::new(), meshes: Vec::new(), model: UrdfModel::default(), warnings: Vec::new() };
-    let base = names.take("base_link");
-    let robot = sanitise(stem, false);
-    let parts = parts(doc, st, stem, options, &mut names, &mut out)?;
-    for d in options.decals.iter().filter(|d| !parts.contains_key(&d.component)) {
+    let Walked { mut model, meshes, notes, scopes, report, .. } = walk(doc, st, stem, options)?;
+    let mut warnings: Vec<String> = notes.into_iter().map(Note::urdf).collect();
+    if options.mimic {
+        resolve_mimics(&mut model, &scopes, "URDF", &mut warnings);
+    }
+
+    let on_fallback: Vec<&str> = model
+        .joints
+        .iter()
+        .filter(|j| {
+            j.step != Step::Fixed
+                && ((j.dynamics.effort.is_none() && options.effort.is_none()) || (j.dynamics.velocity.is_none() && options.velocity.is_none()))
+        })
+        .map(|j| j.name.as_str())
+        .collect();
+    if !on_fallback.is_empty() {
+        warnings.push(format!(
+            "joint effort and velocity limits are not given for {}: written as {DEFAULT_EFFORT} and {DEFAULT_VELOCITY} (use joint.dynamics, or pass effort and velocity)",
+            on_fallback.join(", ")
+        ));
+    }
+    let xml = write_xml(&model, &sanitise(stem, false), options);
+    Ok(UrdfPackage { xml, meshes, model, warnings, report })
+}
+
+/// The tree of links and joints, and the mesh files, that every format writes: `doc` is the
+/// active assembly.
+pub(crate) fn walk(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOptions) -> Result<Walked> {
+    let file = options.robot.expand.as_ref().and_then(|e| e.file.clone());
+    let mut run = Run {
+        options,
+        names: Names::default(),
+        model: UrdfModel::default(),
+        notes: Vec::new(),
+        report: RobotReport::default(),
+        meshes: Vec::new(),
+        scopes: Vec::new(),
+        current: BTreeMap::new(),
+        reference: BTreeMap::new(),
+        balls: BTreeSet::new(),
+        limited: BTreeSet::new(),
+        chain: file.iter().cloned().collect(),
+        loaded: 0,
+        made: 0,
+        reserved: 0,
+    };
+    let root_name = run.names.take("base_link");
+    let ctx = ScopeCtx { index: 0, prefix: String::new(), depth: 0, file, root_name, hang: None, path: Vec::new() };
+    walk_scope(&mut run, doc, st, stem, ctx)?;
+    let mut warnings = Vec::new();
+    plausibility(&run.model, &mut warnings);
+    run.notes.extend(warnings.into_iter().map(Note::Text));
+    Ok(Walked {
+        model: run.model,
+        meshes: run.meshes,
+        notes: run.notes,
+        scopes: run.scopes,
+        current: run.current,
+        reference: run.reference,
+        balls: run.balls,
+        limited: run.limited,
+        report: run.report,
+    })
+}
+
+/// What a walk shares between the design and the linked designs it expands.
+struct Run<'o> {
+    options: &'o UrdfOptions,
+    names: Names,
+    model: UrdfModel,
+    notes: Vec<Note>,
+    report: RobotReport,
+    meshes: Vec<(String, Vec<u8>)>,
+    scopes: Vec<ScopeInfo>,
+    current: BTreeMap<u64, Vec<f64>>,
+    reference: BTreeMap<u64, Vec<f64>>,
+    balls: BTreeSet<u64>,
+    limited: BTreeSet<(u64, usize)>,
+    /// The files of the designs being expanded, outermost first: a link back to one is a loop.
+    chain: Vec<String>,
+    /// How many linked designs were asked for, and how many scopes were made (0 is the design).
+    loaded: usize,
+    made: usize,
+    /// How many placements of expanded designs were reserved, grafted or not yet.
+    reserved: usize,
+}
+
+/// One design of a walk, and where it hangs.
+struct ScopeCtx {
+    /// 0 for the design itself, else the scope's number.
+    index: usize,
+    /// Its placement path in the robot (empty for the design itself).
+    prefix: String,
+    /// How many designs it is nested in.
+    depth: usize,
+    /// The file the design is saved in.
+    file: Option<String>,
+    /// The name its root link goes by, already taken.
+    root_name: String,
+    /// The link it is fixed on and the frame of its own world in that link's, unless it is the
+    /// design itself.
+    hang: Option<(usize, Mat)>,
+    /// The occurrence ids of the placement it hangs on.
+    path: Vec<u64>,
+}
+
+/// The linked designs of `doc` to expand, by component: each read once through the loader. A
+/// design that cannot be read, loops back, is nested too deep or holds no assembly stays one
+/// welded block, and the report says why.
+fn load_expansions(run: &mut Run<'_>, doc: &Document, ctx: &ScopeCtx) -> BTreeMap<u64, Expanded> {
+    let options = run.options;
+    let mut out = BTreeMap::new();
+    for (&comp, link) in &doc.links {
+        if !link.is_design() || link.path.is_empty() || !doc.occurrences.iter().any(|o| o.component == comp) {
+            continue;
+        }
+        let name = doc.components.iter().find(|c| c.id == comp).map_or_else(|| comp.to_string(), |c| c.name.clone());
+        // A link that keeps its design's components (a linked subassembly, #5526) has them in this
+        // design already, with the joints of its flexible occurrences (`on_copies`): they are
+        // exported as this design holds them, and its file is not read again.
+        if link.tree.is_some() {
+            if options.robot.expand.is_some() {
+                run.notes.push(Note::Text(format!(
+                    "the linked design of `{name}` keeps its components here as a linked subassembly: they are exported as this design holds them"
+                )));
+            }
+            continue;
+        }
+        let weld = |run: &mut Run<'_>, reason: String| {
+            run.report.welded.push(WeldedComponent { component: name.clone(), occurrence_path: ctx.prefix.clone(), reason });
+        };
+        let Some(expansion) = options.robot.expand.as_ref() else {
+            weld(run, "expand_linked is off: its linked design is one welded block".to_string());
+            continue;
+        };
+        if ctx.depth >= MAX_EXPANSION_DEPTH {
+            let why = format!("linked designs nested deeper than {MAX_EXPANSION_DEPTH} levels are not expanded");
+            run.notes.push(Note::Text(format!("the linked design of `{name}` is not expanded, and stays one welded block: {why}")));
+            weld(run, why);
+            continue;
+        }
+        if run.loaded >= MAX_EXPANDED_DESIGNS {
+            let why = format!("more than {MAX_EXPANDED_DESIGNS} linked designs are not expanded");
+            run.notes.push(Note::Text(format!("the linked design of `{name}` is not expanded, and stays one welded block: {why}")));
+            weld(run, why);
+            continue;
+        }
+        run.loaded += 1;
+        match expansion.loader.load(ctx.file.as_deref(), &run.chain, link) {
+            Ok(design) if design.doc.occurrences.is_empty() => {
+                weld(run, "its linked design holds a single part, with no sub-assembly to expand".to_string());
+            }
+            Ok(design) => {
+                out.insert(comp, Expanded { imported: imported_features(doc, comp, link), design });
+            }
+            Err(why) => {
+                run.notes.push(Note::Text(format!("the linked design of `{name}` is not expanded, and stays one welded block: {why}")));
+                weld(run, why);
+            }
+        }
+    }
+    out
+}
+
+/// Which of `counts` (a component and how many placements it has) fit under `cap` placements
+/// when `used` are taken already, taken in order: a component whose placements would not all fit
+/// is left out whole, and what comes after it may still fit.
+fn within_cap(counts: &[(u64, usize)], used: usize, cap: usize) -> Vec<bool> {
+    let mut used = used;
+    counts
+        .iter()
+        .map(|&(_, n)| {
+            let fits = used.saturating_add(n) <= cap;
+            if fits {
+                used += n;
+            }
+            fits
+        })
+        .collect()
+}
+
+/// Reserve the placements of the components in `expanded` before their bodies are taken: one that
+/// would take the export past `cap` placements is removed from `expanded` now, so its bodies and
+/// mass stay on its welded link, instead of being found missing once it is too late to keep them.
+fn reserve_placements(run: &mut Run<'_>, doc: &Document, ctx: &ScopeCtx, expanded: &mut BTreeMap<u64, Expanded>, cap: usize) {
+    if expanded.is_empty() {
+        return;
+    }
+    let mut placed: BTreeMap<u64, usize> = BTreeMap::new();
+    for (_, path, _) in doc.placements() {
+        if let Some(o) = path.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id))
+            && expanded.contains_key(&o.component)
+        {
+            *placed.entry(o.component).or_default() += 1;
+        }
+    }
+    let counts: Vec<(u64, usize)> = expanded.keys().map(|c| (*c, placed.get(c).copied().unwrap_or(0))).collect();
+    // `reserved` holds every placement taken so far, those already grafted among them.
+    let fits = within_cap(&counts, run.reserved, cap);
+    for ((comp, n), fit) in counts.into_iter().zip(fits) {
+        if fit {
+            run.reserved += n;
+            continue;
+        }
+        expanded.remove(&comp);
+        let name = doc.components.iter().find(|c| c.id == comp).map_or_else(|| comp.to_string(), |c| c.name.clone());
+        let reason = format!("more than {cap} placements of linked designs are not expanded");
+        run.notes.push(Note::Text(format!("the linked design of `{name}` is not expanded, and stays one welded block: {reason}")));
+        run.report.welded.push(WeldedComponent { component: name, occurrence_path: ctx.prefix.clone(), reason });
+    }
+}
+
+/// What [`graft`] needs of the scope it grafts into.
+struct Hang<'a> {
+    prefix: &'a str,
+    depth: usize,
+    /// How many occurrence ids lead to the scope's own placements.
+    base: usize,
+}
+
+/// Expand linked design `e` under the link `at`, the placement `full` of the scope's design: its
+/// own tree hangs on that link, fixed at the frame of its world.
+fn graft(run: &mut Run<'_>, doc: &Document, stem: &str, h: &Hang<'_>, e: &Expanded, at: usize, full: &[u64]) -> Result<()> {
+    let label = occurrence_label(doc, full.get(h.base..).unwrap_or_default());
+    let prefix = if h.prefix.is_empty() { label } else { format!("{}/{label}", h.prefix) };
+    let Some(origin) = run.model.links.get(at).map(|l| l.mesh_origin) else { return Ok(()) };
+    if run.made >= MAX_EXPANDED_PLACEMENTS {
+        // A safety net only: [`reserve_placements`] keeps the placements under the cap before the
+        // bodies are taken, which also keeps the scope numbers inside the bits they have.
+        let reason = format!("more than {MAX_EXPANDED_PLACEMENTS} placements of linked designs are not expanded");
+        run.notes.push(Note::Text(format!("`{prefix}` is not expanded, and stays one welded block: {reason}")));
+        run.report.welded.push(WeldedComponent { component: prefix, occurrence_path: h.prefix.to_string(), reason });
+        return Ok(());
+    }
+    run.made += 1;
+    let index = run.made;
+    let root_name = run.names.take(&format!("{prefix}/base_link"));
+    let active = e.design.doc.active_assembly();
+    run.chain.push(e.design.file.clone());
+    let child_stem = format!("{stem}-{prefix}");
+    let ctx =
+        ScopeCtx { index, prefix, depth: h.depth + 1, file: Some(e.design.file.clone()), root_name, hang: Some((at, origin)), path: full.to_vec() };
+    let walked = walk_scope(run, &active, &e.design.state, &child_stem, ctx);
+    run.chain.pop();
+    walked
+}
+
+/// Whether `occ` is a flexible occurrence of a linked subassembly (#5526): its linked design's
+/// joints are joints of this design too, on its own copies of the occurrences inside it.
+fn flexible(doc: &Document, occ: u64) -> bool {
+    doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.flexible.contains_key(&occ))
+}
+
+/// A joint side on a flexible occurrence's own copy of an occurrence inside it, as a side on
+/// that inner occurrence, when the copy is the one the tree has a link for: the inner
+/// occurrence's first placement ([`canonical`]), which the world shows in the occurrence's pose
+/// (`occurrence_world`). `None` for any other side, and for a copy of another placement of the
+/// subassembly, which the tree only has as a fixed copy.
+fn on_copy(doc: &Document, side: &JointOrigin) -> Option<JointOrigin> {
+    if side.inside.is_empty() || !flexible(doc, side.occurrence) {
+        return None;
+    }
+    let part = side.part();
+    let mut path = canonical(doc, side.occurrence);
+    path.extend(side.inside.iter().copied());
+    (canonical(doc, part) == path).then(|| JointOrigin::new(part, side.snap.clone()))
+}
+
+/// Whether a side is on a flexible occurrence's copy that the tree has no links for: the copy
+/// of a further placement of the subassembly, or of a flexible unit inside a subassembly placed
+/// more than once, which the tree holds as a fixed copy ([`Tree::copies`]).
+fn on_further_copy(doc: &Document, side: &JointOrigin) -> bool {
+    !side.inside.is_empty() && flexible(doc, side.occurrence) && on_copy(doc, side).is_none()
+}
+
+/// Joint `j` with its sides on a flexible occurrence's copies moved onto the inner occurrences
+/// ([`on_copy`]), so that the tree joins the links it has for them; `None` when no side moves.
+/// Its id, name, kind, values, limits and offset stay the joint's.
+fn on_copies(doc: &Document, j: &Joint) -> Option<Joint> {
+    let (a, b) = (on_copy(doc, &j.a), on_copy(doc, &j.b));
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    let mut moved = j.clone();
+    if let Some(a) = a {
+        moved.a = a;
+    }
+    if let Some(b) = b {
+        moved.b = b;
+    }
+    Some(moved)
+}
+
+/// Walk one design: its links and joints are added to `run`'s model, then the linked designs it
+/// expands each hang on their placement's link.
+fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ctx: ScopeCtx) -> Result<()> {
+    let options = run.options;
+    let mut expanded = load_expansions(run, doc, &ctx);
+    reserve_placements(run, doc, &ctx, &mut expanded, MAX_EXPANDED_PLACEMENTS);
+    let decals: &[UrdfDecal] = if ctx.index == 0 { &options.decals } else { &[] };
+    let mut out =
+        UrdfPackage { xml: String::new(), meshes: Vec::new(), model: UrdfModel::default(), warnings: Vec::new(), report: RobotReport::default() };
+    let parts = parts(doc, st, stem, options, &Scoped { decals, expanded: &expanded }, &mut run.names, &mut out)?;
+    for d in decals.iter().filter(|d| !parts.contains_key(&d.component)) {
         out.warnings.push(format!("decal `{}`: its component is placed nowhere in the assembly: left out", d.name));
     }
+    run.meshes.append(&mut out.meshes);
+    let mut notes = std::mem::take(&mut run.notes);
+    notes.extend(std::mem::take(&mut out.warnings).into_iter().map(Note::Text));
+    let root = run.model.links.len();
     let mut tree = Tree {
         doc,
         st,
         parts,
-        names,
-        model: UrdfModel::default(),
-        warnings: std::mem::take(&mut out.warnings),
-        placed: BTreeMap::from([(0, (0, IDENTITY))]),
+        names: std::mem::take(&mut run.names),
+        model: std::mem::take(&mut run.model),
+        notes,
+        report: std::mem::take(&mut run.report),
+        placed: BTreeMap::from([(0, (root, IDENTITY))]),
         joint_names: BTreeMap::new(),
+        scope: ctx.index,
+        prefix: ctx.prefix.clone(),
+        root,
+        base_path: ctx.path.clone(),
     };
-    let root = tree.parts.get(&0);
-    let base_link = Link {
-        name: base,
-        path: Vec::new(),
+    let root_parts = tree.parts.get(&0);
+    let root_link = Link {
+        name: ctx.root_name.clone(),
+        path: ctx.path.clone(),
         mesh_origin: IDENTITY,
-        visual: root.and_then(|p| p.visual.clone()),
-        collision: root.map(|p| p.collision.clone()).unwrap_or_default(),
-        color: root.and_then(|p| p.color),
-        inertial: root.and_then(|p| inertial(&p.masses, &IDENTITY)),
-        decals: root.map(|p| p.decals.clone()).unwrap_or_default(),
+        visual: root_parts.and_then(|p| p.visual.clone()),
+        collision: root_parts.map(|p| p.collision.clone()).unwrap_or_default(),
+        color: root_parts.and_then(|p| p.color),
+        inertial: root_parts.and_then(|p| inertial(&p.masses, &IDENTITY)),
+        decals: root_parts.map(|p| p.decals.clone()).unwrap_or_default(),
     };
-    tree.model.links.push(base_link);
+    tree.model.links.push(root_link);
+    if let Some((parent, origin)) = ctx.hang {
+        tree.fixed(parent, root, origin);
+    }
 
     // Usable joints: unsuppressed (as many as the solver reads), both ends placed and distinct,
     // both origins resolving.
@@ -825,17 +1486,46 @@ pub fn urdf(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOptions) 
     let mut usable: Vec<(&Joint, Mat)> = Vec::new();
     // A rigid group holds its parts as rigid joints would.
     let all = doc.joints_with_rigid_groups();
-    for j in all.iter().filter(|j| !j.suppressed).take(joints::MAX_JOINTS) {
+    for j in all.iter().filter(|j| j.suppressed) {
+        tree.skip(&j.name, "suppressed in the design".to_string(), None);
+    }
+    // A flexible occurrence's own joints join its copies of the occurrences inside it: on the
+    // links the tree has for those, as this design holds them (posed).
+    let on_inner: Vec<Option<Joint>> = all.iter().map(|j| on_copies(doc, j)).collect();
+    for (given, moved) in all.iter().zip(&on_inner).filter(|(j, _)| !j.suppressed).take(joints::MAX_JOINTS) {
+        let j = moved.as_ref().unwrap_or(given);
         let fa =
             joints::resolve_origin(doc, st, &j.a).ok().map(|frame| j.offset_frame_a(frame)).filter(|_| joints::resolve_origin(doc, st, &j.b).is_ok());
         match fa {
+            // A side on a further placement's copy is not usable, however well it resolves: the tree
+            // has no link for it, and the joint would move the first placement's.
+            _ if on_further_copy(doc, &given.a) || on_further_copy(doc, &given.b) => {
+                let why = "it is on a flexible copy of a further placement: the robot has links for the subassembly's first placement only, and holds this one as a fixed copy";
+                tree.notes.push(Note::Text(format!("joint `{}` is skipped: {why}", j.name)));
+                tree.skip(&j.name, why.to_string(), None);
+            }
             Some(fa) if exists(j.a.occurrence) && exists(j.b.occurrence) && j.a.occurrence != j.b.occurrence => usable.push((j, fa)),
-            _ => tree.warnings.push(format!("joint `{}` is skipped: its origins don't resolve or it joins an occurrence to itself", j.name)),
+            _ => {
+                tree.notes.push(Note::Text(format!("joint `{}` is skipped: its origins don't resolve or it joins an occurrence to itself", j.name)));
+                tree.skip(&j.name, "its origins don't resolve or it joins an occurrence to itself".to_string(), None);
+            }
         }
     }
+    // What the formats ask of every joint, by the id the whole robot knows it by.
+    for j in all.iter() {
+        if j.kind == JointKind::Ball {
+            run.balls.insert(scoped(ctx.index, j.id));
+        }
+        let finite = |l: &Option<(f64, f64)>| l.is_some_and(|(lo, hi)| lo.is_finite() && hi.is_finite());
+        run.limited.extend(j.limits.iter().enumerate().filter(|(_, l)| finite(l)).map(|(dof, _)| (scoped(ctx.index, j.id), dof)));
+    }
+    run.current.extend(joints::joint_values(&doc.assembly).into_iter().map(|(id, q)| (scoped(ctx.index, id), q)));
+    run.reference.extend(reference_values(&doc.assembly).into_iter().map(|(id, q)| (scoped(ctx.index, id), q)));
+    let ids = all.iter().map(|j| (scoped(ctx.index, j.id), j.id)).collect();
+    run.scopes.push(ScopeInfo { label: ctx.prefix.clone(), assembly: doc.assembly.clone(), ids });
     let jointed: HashSet<u64> = usable.iter().flat_map(|(j, _)| [j.a.occurrence, j.b.occurrence]).collect();
     for (j, _) in &usable {
-        let name = tree.names.take(&j.name);
+        let name = tree.take(&j.name);
         tree.joint_names.insert(j.id, name);
     }
 
@@ -865,7 +1555,7 @@ pub fn urdf(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOptions) 
             .or_else(|| doc.occurrences.iter().find(|o| !done(&tree, o.id)).map(|o| (o.id, true)));
         let Some((occ, to_base)) = next else { break };
         let Some(i) = tree.fix(occ, to_base) else {
-            tree.warnings.push(format!("occurrence {occ} has a degenerate placement: left out"));
+            tree.notes.push(Note::Text(format!("occurrence {occ} has a degenerate placement: left out")));
             left_out.insert(occ);
             continue;
         };
@@ -873,56 +1563,81 @@ pub fn urdf(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOptions) 
         let nested = tree.occurrence(occ).is_some_and(|o| o.parent != 0);
         let name = tree.model.links.get(i).map(|l| l.name.clone()).unwrap_or_default();
         if jointed.contains(&occ) {
-            tree.warnings.push(format!("`{name}` is not grounded: fixed where it is"));
+            tree.notes.push(Note::Text(format!("`{name}` is not grounded: fixed where it is")));
+            tree.weld(i, "not grounded: fixed where it is");
         } else if !nested || to_base {
-            tree.warnings.push(format!("`{name}` has no joint: fixed where it is"));
+            tree.notes.push(Note::Text(format!("`{name}` has no joint: fixed where it is")));
+            tree.weld(i, "no joint: fixed where it is");
         }
     }
     tree.copies(&jointed);
     tree.frames();
-    plausibility(&tree.model, &mut tree.warnings);
-    if options.mimic {
-        resolve_mimics(&mut tree.model, doc, &mut tree.warnings);
-    }
+    let Tree { names, model, notes, report, .. } = tree;
+    run.names = names;
+    run.model = model;
+    run.notes = notes;
+    run.report = report;
 
-    let on_fallback: Vec<&str> = tree
-        .model
-        .joints
-        .iter()
-        .filter(|j| {
-            j.step != Step::Fixed
-                && ((j.dynamics.effort.is_none() && options.effort.is_none()) || (j.dynamics.velocity.is_none() && options.velocity.is_none()))
-        })
-        .map(|j| j.name.as_str())
-        .collect();
-    if !on_fallback.is_empty() {
-        tree.warnings.push(format!(
-            "joint effort and velocity limits are not given for {}: written as {DEFAULT_EFFORT} and {DEFAULT_VELOCITY} (use joint.dynamics, or pass effort and velocity)",
-            on_fallback.join(", ")
-        ));
+    // Each placement of a component whose linked design is expanded gets that design's own tree.
+    if !expanded.is_empty() {
+        let placements: Vec<(usize, Vec<u64>)> = run
+            .model
+            .links
+            .iter()
+            .enumerate()
+            .skip(root)
+            .filter(|(_, l)| l.path.len() > ctx.path.len())
+            .map(|(at, l)| (at, l.path.clone()))
+            .collect();
+        let hang = Hang { prefix: &ctx.prefix, depth: ctx.depth, base: ctx.path.len() };
+        for (at, full) in placements {
+            let component = full.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.component);
+            if let Some(e) = component.and_then(|c| expanded.get(&c)) {
+                graft(run, doc, stem, &hang, e, at, &full)?;
+            }
+        }
     }
-    out.xml = write_xml(&tree.model, &robot, options);
-    out.model = tree.model;
-    out.warnings = tree.warnings;
-    Ok(out)
+    Ok(())
 }
 
-/// A motion link as `<mimic>`: the follower's URDF joint takes its value from the driver's. Tools
+/// A motion link as `<mimic>` (`format` names the one written in warnings): the follower's URDF joint takes its value from the driver's. Tools
 /// accept a mimic only of a joint that is not one itself, so a chain of links is composed down to
 /// its first driver. Values stay in stored units (mm, rad) until the last step.
-fn resolve_mimics(model: &mut UrdfModel, doc: &Document, warnings: &mut Vec<String>) {
-    let name = |id: u64| doc.assembly.joints.iter().find(|j| j.id == id).map_or_else(|| id.to_string(), |j| j.name.clone());
-    let index: BTreeMap<(u64, usize), usize> = model.joints.iter().enumerate().filter_map(|(i, j)| Some((j.source?, i))).collect();
-    let links = &doc.assembly.links;
+pub(crate) fn resolve_mimics(model: &mut UrdfModel, scopes: &[ScopeInfo], format: &str, warnings: &mut Vec<String>) {
+    for scope in scopes {
+        resolve_scope_mimics(model, scope, format, warnings);
+    }
+}
+
+/// [`resolve_mimics`] for the motion links of one design of the walk, which join the joints of
+/// that design alone.
+fn resolve_scope_mimics(model: &mut UrdfModel, scope: &ScopeInfo, format: &str, warnings: &mut Vec<String>) {
+    let assembly = &scope.assembly;
+    // A follower in an expanded design is named behind its placement path, as the file names it.
+    let name = |id: u64| {
+        let own = assembly.joints.iter().find(|j| j.id == id).map_or_else(|| id.to_string(), |j| j.name.clone());
+        if scope.label.is_empty() { own } else { format!("{}/{own}", scope.label) }
+    };
+    let index: BTreeMap<(u64, usize), usize> = model
+        .joints
+        .iter()
+        .enumerate()
+        .filter_map(|(i, j)| {
+            let (id, dof) = j.source?;
+            // The joint's own id from the map of this design's joints, not from the id's bits.
+            scope.ids.get(&id).map(|own| ((*own, dof), i))
+        })
+        .collect();
+    let links = &assembly.links;
     let linear: BTreeMap<(u64, usize), &joints::MotionLink> = links.iter().filter(|l| l.coupling_is_linear()).map(|l| ((l.b, l.ib), l)).collect();
     for l in links {
         let follower = name(l.b);
         if !l.coupling_is_linear() {
-            warnings.push(format!("the cam driving `{follower}` is not linear: `{follower}` is left free in the URDF"));
+            warnings.push(format!("the cam driving `{follower}` is not linear: `{follower}` is left free in the {format}"));
             continue;
         }
         let Some(&at) = index.get(&(l.b, l.ib)) else {
-            warnings.push(format!("the motion link to `{follower}` is left out: that joint is not in the URDF"));
+            warnings.push(format!("the motion link to `{follower}` is left out: that joint is not in the {format}"));
             continue;
         };
         // value of b = ratio · value of driver + offset, walking back to the first driver.
@@ -944,15 +1659,15 @@ fn resolve_mimics(model: &mut UrdfModel, doc: &Document, warnings: &mut Vec<Stri
             }
         }
         if cycle {
-            warnings.push(format!("motion links form a cycle through `{follower}`: it is left free in the URDF"));
+            warnings.push(format!("motion links form a cycle through `{follower}`: it is left free in the {format}"));
             continue;
         }
         let Some((from, ratio, offset)) = found else {
-            warnings.push(format!("the joint driving `{follower}` is not in the URDF: `{follower}` is left free"));
+            warnings.push(format!("the joint driving `{follower}` is not in the {format}: `{follower}` is left free"));
             continue;
         };
         if !ratio.is_finite() || !offset.is_finite() {
-            warnings.push(format!("the motion link to `{follower}` is not usable numbers: `{follower}` is left free in the URDF"));
+            warnings.push(format!("the motion link to `{follower}` is not usable numbers: `{follower}` is left free in the {format}"));
             continue;
         }
         let (Some(d), Some(f)) = (model.joints.get(from), model.joints.get(at)) else { continue };
@@ -970,6 +1685,20 @@ fn resolve_mimics(model: &mut UrdfModel, doc: &Document, warnings: &mut Vec<Stri
     }
 }
 
+/// Whether link `at` only groups others that carry mass: a link fixed on it has some, or has none
+/// of its own and groups others that do (the root link of an expanded linked design).
+fn groups_mass(model: &UrdfModel, at: usize, depth: usize) -> bool {
+    depth < MAX_EXPANSION_DEPTH * 8
+        && model.joints.iter().any(|j| {
+            j.parent == at
+                && j.step == Step::Fixed
+                && model.links.get(j.child).is_some_and(|c| match c.inertial {
+                    Some(i) => i.mass > TOKEN_MASS,
+                    None => groups_mass(model, j.child, depth + 1),
+                })
+        })
+}
+
 /// Warnings about values a simulator would take but that are unlikely to be meant.
 fn plausibility(model: &UrdfModel, warnings: &mut Vec<String>) {
     for (at, l) in model.links.iter().enumerate() {
@@ -977,9 +1706,7 @@ fn plausibility(model: &UrdfModel, warnings: &mut Vec<String>) {
         let (false, Some(i)) = (l.path.is_empty(), l.inertial) else { continue };
         if i.mass == TOKEN_MASS {
             // A part with none of its own may only group others, which carry the mass.
-            let groups = model.joints.iter().any(|j| {
-                j.parent == at && j.step == Step::Fixed && model.links.get(j.child).is_some_and(|c| c.inertial.is_some_and(|i| i.mass > TOKEN_MASS))
-            });
+            let groups = groups_mass(model, at, 0);
             if !groups && model.joints.iter().any(|j| j.child == at && j.step != Step::Fixed) {
                 warnings.push(format!("`{}` moves but has no mass: give it a closed body or a mass override", l.name));
             }
@@ -1131,7 +1858,7 @@ pub(crate) fn metres(m: &Mesh) -> Mesh {
 /// altogether.
 pub(crate) fn decal_dae(name: &str, corners: &[Vec3; 4], image: &str) -> Option<String> {
     // The quad lifted clear of the face on both sides, from the kernel.
-    let (normal, front, back) = solidcraft_kernel::services::affine::offset_quad(corners.map(|p| [p.x, p.y, p.z]), DECAL_LIFT_MM)?;
+    let (normal, front, back) = solidcraft_kernel::affine::offset_quad(corners.map(|p| [p.x, p.y, p.z]), DECAL_LIFT_MM)?;
     let normal = Vec3::new(normal[0], normal[1], normal[2]);
     let metres = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z) * 1e-3;
     let positions = front.into_iter().chain(back).map(|p| triple(metres(p))).collect::<Vec<_>>().join(" ");
@@ -1227,7 +1954,7 @@ pub(crate) fn decal_dae(name: &str, corners: &[Vec3; 4], image: &str) -> Option<
 }
 
 /// `xyz` (m) and `rpy` (rad, fixed axes: R = Rz(yaw) Ry(pitch) Rx(roll)) of a frame.
-fn xyz_rpy(m: &Mat) -> (Vec3, Vec3) {
+pub(crate) fn xyz_rpy(m: &Mat) -> (Vec3, Vec3) {
     let r = |row: usize, col: usize| m.get(col).and_then(|c| c.get(row)).copied().unwrap_or(0.0);
     // atan2 over hypot keeps pitch precise next to +-90 degrees, where asin would not.
     let cos_pitch = r(0, 0).hypot(r(1, 0));
@@ -1677,6 +2404,26 @@ mod tests {
     }
 
     #[test]
+    fn repeated_file_names_resume_at_the_next_suffix() {
+        let mut n = Names::default();
+        assert_eq!(n.file_with("Logo_3", "PNG"), "Logo_3.PNG");
+        assert_eq!(n.file_with("Logo", "png"), "Logo.png");
+        assert_eq!(n.file_with("logo", "PNG"), "logo_2.PNG");
+        assert_eq!(n.file_with("LOGO", "png"), "LOGO_4.png");
+        assert_eq!(n.next.get("logo.png"), Some(&5));
+        assert_eq!(n.file_with("Logo", "dae"), "Logo.dae");
+        assert_eq!(n.file_with("Logo", "dae"), "Logo_2.dae");
+        assert_eq!(n.next.get("logo.dae"), Some(&3));
+        for k in 5..1005 {
+            assert_eq!(n.file_with("Logo", "png"), format!("Logo_{k}.png"));
+        }
+        assert_eq!(n.next.get("logo.png"), Some(&1005));
+        assert_eq!(n.file_with("logo_1004", "PNG"), "logo_1004_2.PNG");
+        assert_eq!(n.file_with("café", "png"), "café.png");
+        assert_eq!(n.file_with("café", "PNG"), "café_2.PNG");
+    }
+
+    #[test]
     fn many_joints_with_one_name_take_one_step_each() {
         // A rigid group's joints can sanitise to one name (`part-a:1`, `part a:1`); each picks
         // up the next suffix instead of trying every taken one again from `_2`.
@@ -1691,5 +2438,20 @@ mod tests {
         assert_eq!(n.next.get("part_a_1"), Some(&20_001));
         assert_eq!(n.take("part a:1"), "part_a_1_20001");
         assert_eq!(n.take("part_a_1_20001"), "part_a_1_20001_2");
+    }
+
+    /// A component whose placements do not all fit under the cap is left out whole (its bodies
+    /// stay on its welded link), and a smaller one after it may still fit.
+    #[test]
+    fn placements_are_reserved_whole_components_at_a_time() {
+        let counts = [(1, 3), (2, 5), (3, 2), (4, 0)];
+        assert_eq!(within_cap(&counts, 0, 100), [true, true, true, true]);
+        assert_eq!(within_cap(&counts, 0, 5), [true, false, true, true], "3, then 5 more is past 5, then 2 fits");
+        assert_eq!(within_cap(&counts, 4, 5), [false, false, false, true], "one is free, and a component with no placement costs none");
+        assert_eq!(within_cap(&counts, 0, 0), [false, false, false, true]);
+        assert_eq!(within_cap(&[(1, usize::MAX)], 1, usize::MAX - 1), [false], "no overflow");
+        // A joint's id under a scope is that scope's: scope 0 keeps ids as they are.
+        assert_eq!(scoped(0, 7), 7);
+        assert_ne!(scoped(1, 7), scoped(2, 7));
     }
 }

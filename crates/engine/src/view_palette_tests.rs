@@ -193,6 +193,7 @@ fn the_grid_never_draws_two_levels_that_do_not_nest_at_once() {
 /// No colour here is one of [`colors`] or an appearance below, and each field has its own.
 const MARK: Palette = Palette {
     background: (Rgb(1, 2, 3), Rgb(4, 5, 6)),
+    background_middle: None,
     grid: Rgb(7, 8, 9),
     grid_major: Rgb(10, 11, 12),
     edge: Rgb(13, 14, 15),
@@ -361,7 +362,7 @@ fn every_scene_colour_comes_from_its_palette_and_appearances_stay() {
     assert_eq!(mesh(&marked, "Picked").0, MARK.body_selected);
     let (plain, faces) = mesh(&marked, "Plain");
     assert_eq!(plain, MARK.body);
-    assert!(!faces.is_empty() && faces.iter().all(|(_, c)| *c == Rgb(0, 255, 0)), "face colours are the design's: {faces:?}");
+    assert!(!faces.is_empty() && faces.iter().all(|(_, c, _)| *c == Rgb(0, 255, 0)), "face colours are the design's: {faces:?}");
 
     // The default palette is the scene everyone else gets, line for line.
     let default = scene_with_palette(&s, &cam, &s.section, world_curve_parts, &Palette::DEFAULT).unwrap();

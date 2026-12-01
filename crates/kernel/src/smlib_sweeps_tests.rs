@@ -2,7 +2,7 @@
 //! construction sources the builders' vocabulary gives each face.
 
 use solidcraft_geom::prelude::*;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
@@ -77,6 +77,22 @@ fn an_extrusion_names_its_caps_and_walls_and_keeps_their_sources() {
 }
 
 #[test]
+fn a_screw_whose_turns_overlap_names_every_trimmed_wall_by_its_profile_segment() {
+    // The issue's cut: a trapezoid 0.6 mm wide at radius 8 and 1.7 mm wide at radius 6, so its
+    // turns (pitch 1.6, eight of them) overlap in the bore. The walls of the middle turns are
+    // trimmed by their neighbours: each keeps the segment it comes from, and no wall is generated.
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = region(Loop2::polygon(&[Vec2::new(8.0, -0.3), Vec2::new(8.0, 0.3), Vec2::new(6.0, 0.85), Vec2::new(6.0, -0.85)]));
+    let b = smlib_sweeps::screw(&xz, &pieces_of(&section), Vec3::ZERO, Vec3::Z, 1.6, 8.0).unwrap();
+    let mut want = vec![cap(false), cap(true)];
+    want.extend((0..4).map(profile));
+    want.sort();
+    let mut got = origins(&b);
+    got.dedup();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn an_extrusion_of_one_curve_drawn_in_many_pieces_names_every_piece_on_its_wall() {
     // An ellipse in 256 cubic pieces, tangent through each joint, extruded as the one B-spline
     // they are: its one wall comes from every piece, each found on the wall's edge in the sketch
@@ -113,12 +129,12 @@ fn a_revolution_names_its_walls_by_segment_and_skips_the_axis() {
         ],
     };
     let r = region(half);
-    let b = smlib_sweeps::revolve(&Plane::XY, &pieces_of(&r), Vec3::ZERO, Vec3::Y, TAU).unwrap();
+    let b = smlib_sweeps::revolve(&Plane::XY, &pieces_of(&r), Vec3::ZERO, Vec3::Y, TAU, false).unwrap();
     close(volume(&b), 4.0 / 3.0 * PI * 125.0, 1e-3, "sphere (measured on a mesh)");
     assert!(origins(&b).iter().all(|o| *o == profile(1)), "{:?}", origins(&b));
     // A quarter turn of a square off the axis: two caps and four walls.
     let sq = region(Loop2::polygon(&[Vec2::new(6.0, 0.0), Vec2::new(8.0, 0.0), Vec2::new(8.0, 2.0), Vec2::new(6.0, 2.0)]));
-    let b = smlib_sweeps::revolve(&Plane::XY, &pieces_of(&sq), Vec3::ZERO, Vec3::Y, PI / 2.0).unwrap();
+    let b = smlib_sweeps::revolve(&Plane::XY, &pieces_of(&sq), Vec3::ZERO, Vec3::Y, PI / 2.0, false).unwrap();
     close(volume(&b), PI / 2.0 * 7.0 * 4.0, 1e-3, "quarter ring");
     let mut want = vec![cap(false), cap(true), profile(0), profile(1), profile(2), profile(3)];
     want.sort();
@@ -253,6 +269,38 @@ fn a_loft_to_a_point_is_a_pyramid() {
     assert_eq!(origins(&b), want);
 }
 
+/// #12195: a loft to a point with a tangent tip is a dome. Over the square of half side 10 to
+/// the point 15 above its centre, the wall on the edge y = -10 is
+/// (x cos t, -10 cos t, 15 sin t), a quarter ellipse from each point of the edge, so the dome's
+/// volume is 2/3 x 400 x 15 = 4000 and the wall's outward normal runs along
+/// (0, -15 cos t, 10 sin t): square to the base's plane at the base, and along +z at the tip.
+/// Its faces are named as the pyramid's. A circle of radius 10 to the point 10 above its centre
+/// is the hemisphere: volume 2/3 pi 10^3, area 3 pi 10^2 with its base.
+#[test]
+fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
+    let sq = Loop2::polygon(&[Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 10.0), Vec2::new(-10.0, 10.0)]);
+    let b = crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(0.0, 0.0, 15.0)).unwrap();
+    close(volume(&b), 4000.0, 1e-7, "dome");
+    let mut want = vec![cap(false), profile(0), profile(1), profile(2), profile(3)];
+    want.sort();
+    assert_eq!(origins(&b), want);
+    for t in [0.2, FRAC_PI_2 / 2.0, 1.5, FRAC_PI_2 - 1e-3] {
+        let at = Vec3::new(3.0 * t.cos(), -10.0 * t.cos(), 15.0 * t.sin());
+        let got = (0..b.face_count()).find_map(|f| b.face_normal_at(f, at).ok().flatten()).unwrap_or_else(|| panic!("no face at t = {t}"));
+        let len = (15.0 * t.cos()).hypot(10.0 * t.sin());
+        let want = Vec3::new(0.0, -15.0 * t.cos() / len, 10.0 * t.sin() / len);
+        assert!((got - want).len() < 1e-9, "normal at t = {t}: {got:?} vs {want:?}");
+    }
+    // Below the base and off its centre: the same volume, the base's area times 2/3 of the height.
+    let b = crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(4.0, -7.0, -15.0)).unwrap();
+    close(volume(&b), 4000.0, 1e-7, "dome below, off centre");
+    let b = crate::loft_to_point_tangent(&Plane::XY, &Loop2::circle(Vec2::ZERO, 10.0), Vec3::new(0.0, 0.0, 10.0)).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, 2000.0 * PI / 3.0, 1e-7, "hemisphere");
+    close(m.area, 300.0 * PI, 1e-7, "hemisphere and its base");
+    assert!(crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(1.0, 1.0, 0.0)).is_err(), "a point in the base's plane");
+}
+
 #[test]
 fn a_drafted_extrusion_stands_on_a_straight_foot() {
     // A 10 x 10 square, 1 straight, then sloping out 5 degrees (taken from the base) up to 10:
@@ -317,6 +365,55 @@ fn a_twisted_sweep_round_a_closed_path_joins_its_ends() {
     // A twist that does not bring the square back onto itself cannot close.
     let ctl = crate::SweepControl { twist: PI / 3.0, ..Default::default() };
     assert!(smlib_sweeps::sweep_controlled(&xz, &numbered(&square), &round, &ctl).is_err());
+}
+
+/// Turning with the path, a profile keeps its angle to the path all the way, so one whose
+/// plane holds the path's direction where it starts sweeps no volume, round a circle in its own
+/// plane or with a twist: SMLib can only make a flat solid, and the refusal says why. The same
+/// square across the path sweeps A L (an 8 x 8 square round a circle of radius 30).
+#[test]
+fn a_profile_lying_along_the_path_is_refused_when_it_turns_with_it() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let square = region(Loop2::polygon(&[Vec2::new(26.0, -4.0), Vec2::new(34.0, -4.0), Vec2::new(34.0, 4.0), Vec2::new(26.0, 4.0)]));
+    let a = Vec3::new(30.0, 0.0, 0.0);
+    // Round the Y axis: a circle in the XZ plane, the square's own.
+    let flat = [
+        crate::PathSeg::Arc { a, center: Vec3::ZERO, axis: Vec3::Y, angle: PI },
+        crate::PathSeg::Arc { a: -a, center: Vec3::ZERO, axis: Vec3::Y, angle: PI },
+    ];
+    let along = |e: crate::KernelError| assert!(e.to_string().contains("the profile lies along the path"), "{e}");
+    along(smlib_sweeps::sweep(&xz, &pieces_of(&square), &flat, false).unwrap_err());
+    let ctl = crate::SweepControl { twist: PI / 2.0, ..Default::default() };
+    along(smlib_sweeps::sweep_controlled(&xz, &numbered(&square), &flat, &ctl).unwrap_err());
+    // Round the Z axis the path crosses the square's plane square to it.
+    let round = [
+        crate::PathSeg::Arc { a, center: Vec3::ZERO, axis: Vec3::Z, angle: PI },
+        crate::PathSeg::Arc { a: -a, center: Vec3::ZERO, axis: Vec3::Z, angle: PI },
+    ];
+    close(volume(&smlib_sweeps::sweep(&xz, &pieces_of(&square), &round, false).unwrap()), 64.0 * TAU * 30.0, 1e-3, "ring");
+}
+
+/// A profile whose plane holds the path's direction at the start but that sits off the path still
+/// sweeps a volume, and is not refused for it: a 2 x 2 rectangle in the plane x = 30 (spanning
+/// y 10 to 12, z -1 to 1) turned once about the Z axis does not overlap itself (a point's radius
+/// r satisfies r^2 = 900 + y^2, so each (r, z) comes from one point). Its volume is the integral
+/// of 2 pi r dr dz over the region, and r dr = y dy, so V = 2 pi (2) (12^2 - 10^2) / 2 = 88 pi.
+#[test]
+fn a_profile_off_the_path_in_a_plane_holding_its_direction_still_sweeps() {
+    let yz = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let rect = region(Loop2::polygon(&[Vec2::new(10.0, -1.0), Vec2::new(12.0, -1.0), Vec2::new(12.0, 1.0), Vec2::new(10.0, 1.0)]));
+    let a = Vec3::new(30.0, 0.0, 0.0);
+    let round = [
+        crate::PathSeg::Arc { a, center: Vec3::ZERO, axis: Vec3::Z, angle: PI },
+        crate::PathSeg::Arc { a: -a, center: Vec3::ZERO, axis: Vec3::Z, angle: PI },
+    ];
+    let want = 88.0 * PI;
+    close(volume(&smlib_sweeps::sweep(&yz, &pieces_of(&rect), &round, false).unwrap()), want, 1e-3, "ring");
+    // A rectangle a thousandth off the path (its corner at local 0.001, 0.001) is off it too: its
+    // points turn at radius sqrt(30^2 + y^2), so V = 2 pi h (b^2 - a^2) / 2 with h = 2, a = 0.001
+    // and b = 2.001, which is 8.008 pi.
+    let near = region(Loop2::polygon(&[Vec2::new(0.001, 0.001), Vec2::new(2.001, 0.001), Vec2::new(2.001, 2.001), Vec2::new(0.001, 2.001)]));
+    close(volume(&smlib_sweeps::sweep(&yz, &pieces_of(&near), &round, false).unwrap()), 8.008 * PI, 1e-3, "near ring");
 }
 
 #[test]
@@ -663,4 +760,353 @@ fn a_ring_swept_round_a_cylinders_rim_edge_keeps_its_hole_empty() {
     assert!(o.contains(&profile(0)) && o.contains(&profile(1)) && o.iter().all(|x| x.contains("Profile")), "{o:?}");
     let disc = smlib_sweeps::sweep(&plane, &pieces_of(&region(Loop2::circle(Vec2::ZERO, 2.0))), &path, false).unwrap();
     close(volume(&disc), 2.0 * PI * PI * 10.0 * 4.0, 1e-6, "solid ring round the rim");
+}
+
+#[test]
+fn fast_cylinder_matches_extrude_geometry_seam_and_roles() {
+    use solidcore_record::brep::Surface;
+    let cases = [
+        ("positive Z", Vec3::ZERO, Vec3::Z, 5.0, 12.0),
+        ("negative Z", Vec3::new(3.0, -4.0, 7.0), Vec3::Z, 6.0, -15.0),
+        ("tilted positive", Vec3::new(10.0, -20.0, 30.0), Vec3::new(1.0, 2.0, 3.0), 4.5, 18.0),
+        ("tilted negative", Vec3::new(-8.0, 12.0, -5.0), Vec3::new(-2.0, 1.0, 0.5), 3.25, -9.5),
+    ];
+    let face_key = |body: &Body, plane: &Plane, lo: f64, hi: f64, i: usize| -> &'static str {
+        match &body.record().faces[i].surface {
+            Surface::Cylinder { .. } => "wall",
+            Surface::Plane { origin, .. } | Surface::PlaneThrough { origin, .. } => {
+                let h = plane.height(crate::body::v3(*origin));
+                if (h - lo).abs() < (h - hi).abs() { "low" } else { "high" }
+            }
+            other => panic!("unexpected cylinder surface: {other:?}"),
+        }
+    };
+    for (name, base, axis, radius, height) in cases {
+        let plane = Plane::from_normal(base, axis).unwrap();
+        let (lo, hi) = if height >= 0.0 { (0.0, height) } else { (height, 0.0) };
+        let abs_h = hi - lo;
+        let r = region(Loop2::circle_from(Vec2::ZERO, radius, crate::build::SEAM_ANGLE));
+        let cyl = crate::cylinder(base, axis, radius, height).unwrap();
+        let ext = crate::extrude(&plane, &[r], 0.0, height).unwrap().pop().unwrap();
+
+        assert_eq!(cyl.validity(), Vec::<String>::new(), "{name}: validity");
+        assert_eq!(cyl.face_count(), 3, "{name}: 3 faces");
+        assert_eq!(cyl.edge_count(), 3, "{name}: 3 edges");
+        assert_eq!(cyl.record().vertices.len(), 2, "{name}: 2 vertices");
+
+        let cm = crate::measure(&cyl).unwrap();
+        let em = crate::measure(&ext).unwrap();
+        close(cm.volume, PI * radius * radius * abs_h, 1e-8, name);
+        close(cm.area, 2.0 * PI * radius * (radius + abs_h), 1e-8, name);
+        assert!(cm.bbox.min.dist(em.bbox.min) < 1e-6 && cm.bbox.max.dist(em.bbox.max) < 1e-6, "{name}: bbox {:?} vs {:?}", cm.bbox, em.bbox);
+
+        // Seam direction lies at SEAM_ANGLE in `plane` on both the cylindrical surface and its vertices.
+        let seam_dir = plane.x * crate::build::SEAM_ANGLE.cos() + plane.y * crate::build::SEAM_ANGLE.sin();
+        let cyl_faces: Vec<_> = cyl
+            .record()
+            .faces
+            .iter()
+            .filter_map(|f| match &f.surface {
+                Surface::Cylinder { frame, radius: sr } => Some((frame, *sr)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cyl_faces.len(), 1, "{name}: 1 cylindrical face");
+        let (frame, sr) = cyl_faces[0];
+        assert!((sr - radius).abs() < 1e-9, "{name}: surface radius {sr} vs {radius}");
+        assert!(crate::body::v3(frame.x_axis).dot(seam_dir) > 1.0 - 1e-9, "{name}: seam x_axis");
+        let want_v0 = plane.offset(lo).origin + seam_dir * radius;
+        let want_v1 = plane.offset(hi).origin + seam_dir * radius;
+        for want in [want_v0, want_v1] {
+            assert!(
+                cyl.record().vertices.iter().any(|v| crate::body::v3(v.point).dist(want) < 1e-7),
+                "{name}: seam vertex {want:?} missing from {:?}",
+                cyl.record().vertices
+            );
+        }
+
+        // Exact history and FaceSource parity with `extrude`.
+        let ch = cyl.history().expect("cylinder history");
+        let eh = ext.history().expect("extrude history");
+        crate::history::BodyHistory::check(ch, &cyl, &[]).unwrap();
+        assert_eq!(origins(&cyl), origins(&ext), "{name}: sorted origins");
+        let cs = cyl.face_sources().expect("cylinder sources");
+        let es = ext.face_sources().expect("extrude sources");
+        for (ci, c_source) in cs.iter().enumerate() {
+            let key = face_key(&cyl, &plane, lo, hi, ci);
+            let ei = (0..ext.face_count()).find(|&j| face_key(&ext, &plane, lo, hi, j) == key).expect("matching extrude face");
+            assert_eq!(ch.faces[ci], eh.faces[ei], "{name}: face {key} history");
+            assert_eq!(c_source, &es[ei], "{name}: face {key} source");
+        }
+
+        // Certificate upgrade succeeds and certifies both caps with outward normals.
+        let certified = cyl.with_cylinder_certificate(42).unwrap();
+        let cert_sources = certified.face_sources().expect("certified sources");
+        let caps: Vec<(bool, Plane)> = cert_sources
+            .iter()
+            .filter_map(|s| match s {
+                Some(FaceSource::CylinderCap { producer: 42, high, plane }) => Some((*high, *plane)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(caps.len(), 2, "{name}: 2 certified caps");
+        for (high, cap_plane) in caps {
+            let want_normal = if high { plane.normal() } else { -plane.normal() };
+            assert!(cap_plane.normal().dot(want_normal) > 1.0 - 1e-9, "{name}: cap {high} normal");
+        }
+    }
+}
+
+#[test]
+fn fast_cylinder_rejects_invalid_inputs() {
+    assert!(crate::cylinder(Vec3::ZERO, Vec3::ZERO, 5.0, 10.0).is_err());
+    assert!(crate::cylinder(Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0), 5.0, 10.0).is_err());
+    assert!(crate::cylinder(Vec3::new(f64::INFINITY, 0.0, 0.0), Vec3::Z, 5.0, 10.0).is_err());
+    for bad_r in [0.0, -2.0, 1e-6, 1e-5, f64::NAN, f64::INFINITY, 1e7] {
+        assert!(crate::cylinder(Vec3::ZERO, Vec3::Z, bad_r, 10.0).is_err(), "radius {bad_r}");
+    }
+    for bad_h in [0.0, 5e-7, -5e-7, f64::NAN, f64::INFINITY, 1e7, -1e7] {
+        assert!(crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, bad_h).is_err(), "height {bad_h}");
+    }
+}
+
+#[test]
+fn fast_cylinder_supports_booleans_fillet_display_plan_and_validation() {
+    let block = crate::box_solid(Vec3::new(-15.0, -15.0, 0.0), Vec3::new(15.0, 15.0, 10.0)).unwrap();
+    let bore = crate::cylinder(Vec3::new(0.0, 0.0, -2.0), Vec3::Z, 4.0, 14.0).unwrap();
+    let drilled = crate::boolean(&block, &bore, crate::BoolOp::Cut).unwrap().unwrap();
+    close(volume(&drilled), 30.0 * 30.0 * 10.0 - PI * 16.0 * 10.0, 1e-6, "cut bore");
+
+    let boss = crate::cylinder(Vec3::new(8.0, 0.0, 10.0), Vec3::Z, 3.0, 8.0).unwrap();
+    let joined = crate::boolean(&block, &boss, crate::BoolOp::Union).unwrap().unwrap();
+    close(volume(&joined), 30.0 * 30.0 * 10.0 + PI * 9.0 * 8.0, 1e-6, "union boss");
+
+    let (big, h, r) = (10.0, 12.0, 2.0);
+    let puck = crate::cylinder(Vec3::ZERO, Vec3::Z, big, h).unwrap();
+    let rounded = crate::fillet(&puck, &[Vec3::new(0.0, big, h)], r).unwrap();
+    let pappus = PI * big * big * h - 2.0 * PI * (big - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI))) * (1.0 - PI / 4.0) * r * r;
+    close(volume(&rounded), pappus, 1e-6, "fillet rim");
+
+    let plan = puck.mesh_plan(&crate::display_tolerance(puck.size())).unwrap();
+    let mesh = puck.mesh_of(&plan).unwrap();
+    assert!(!mesh.triangles.is_empty(), "display plan produces triangles");
+    close(mesh.measure().volume, PI * big * big * h, 1e-2, "display mesh volume");
+
+    for test_h in [10.0, -10.0] {
+        let (res, deferred) = crate::validating(crate::Validation::EachStep, || crate::cylinder(Vec3::ZERO, Vec3::new(1.0, 1.0, 2.0), 5.0, test_h));
+        assert!(!deferred);
+        assert!(res.is_ok(), "EachStep h={test_h}: {:?}", res.err());
+
+        let (res, deferred) =
+            crate::validating(crate::Validation::EachFeature, || crate::cylinder(Vec3::ZERO, Vec3::new(1.0, 1.0, 2.0), 5.0, test_h));
+        assert!(deferred);
+        let body = res.unwrap();
+        crate::check_kept(&body).unwrap();
+    }
+}
+
+/// A loft through sections whose spline spans are joined into one curve is the body the spans
+/// alone give (#22319): the same faces, volume, area and centre of mass, through two sections
+/// (ruled), three and four. Each section is one arch, a cubic from (20, 0) to (-20, 0) closed by
+/// the line back, 30 mm above the one before, in two pieces: the first quarter of its parameter
+/// and the rest, which meet at speeds of 1 to 3 whatever the arch's shape, so the loft joins
+/// them. In the first family the arch (control points (20, 30) and (-20, 30) between) is at 1,
+/// 0.8, 0.6 and 0.4 of its size: one outline at different sizes. In the second its control
+/// points lean further over from one section to the next: sections of different shapes that
+/// divide their curves alike, which the loft joins as well.
+#[test]
+fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
+    let section = |k: usize, arch: [Vec2; 4]| {
+        let [p0, p1, p2, p3] = arch;
+        let (head, tail) = Seg2::Cubic { p0, p1, p2, p3 }.split_at(0.25);
+        (Plane::XY.offset(30.0 * k as f64), pieces_of(&region(Loop2 { segs: vec![head, tail, Seg2::Line { a: p3, b: p0 }] })))
+    };
+    let scaled = |k: usize| {
+        let p = |x: f64, y: f64| Vec2::new(x, y) * (1.0 - 0.2 * k as f64);
+        section(k, [p(20.0, 0.0), p(20.0, 30.0), p(-20.0, 30.0), p(-20.0, 0.0)])
+    };
+    let leaning = |k: usize| {
+        let lean = 4.0 * k as f64;
+        section(k, [Vec2::new(20.0, 0.0), Vec2::new(20.0 + lean, 30.0 - lean), Vec2::new(-20.0 + lean, 30.0), Vec2::new(-20.0, 0.0)])
+    };
+    let families: [(&str, &dyn Fn(usize) -> (Plane, Vec<Piece>)); 2] = [("one outline at different sizes", &scaled), ("different shapes", &leaning)];
+    for (family, at) in families {
+        for count in 2..=4 {
+            let what = format!("{family}, {count} sections");
+            let sections: Vec<(Plane, Vec<Piece>)> = (0..count).map(at).collect();
+            let joined = smlib_sweeps::loft(&sections, 0).unwrap();
+            let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
+            assert_eq!(joined.face_count(), alone.face_count(), "{what}");
+            let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
+            close(a.volume, b.volume, 1e-9, &format!("volume: {what}"));
+            close(a.area, b.area, 1e-9, &format!("area: {what}"));
+            assert!(a.centroid.dist(b.centroid) < 1e-9 * 30.0, "{what}: {:?} against {:?}", a.centroid, b.centroid);
+        }
+    }
+}
+
+#[test]
+fn fast_torus_matches_revolve_geometry_and_history() {
+    for (name, center, major, minor) in
+        [("origin", Vec3::ZERO, 20.0, 4.0), ("offset", Vec3::new(12.5, -7.25, 3.5), 15.0, 3.0), ("thin", Vec3::new(-4.0, 2.0, 9.0), 30.0, 1.5)]
+    {
+        let fast = crate::torus(center, major, minor).unwrap();
+        let plane = Plane { origin: center, ..Plane::XZ };
+        let r = Region2 { outer: Loop2::circle(Vec2::new(major, 0.0), minor), holes: vec![] };
+        let rev = crate::revolve(&plane, &[r], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+
+        assert_eq!(fast.validity(), Vec::<String>::new(), "{name}: valid");
+        let expected_vol = 2.0 * PI * PI * major * minor * minor;
+        let expected_area = 4.0 * PI * PI * major * minor;
+        let fm = crate::measure(&fast).unwrap();
+        let rm = crate::measure(&rev).unwrap();
+        close(fm.volume, expected_vol, 1e-6, &format!("{name}: analytic volume"));
+        close(fm.volume, rm.volume, 1e-6, &format!("{name}: revolve volume parity"));
+        close(fm.area, expected_area, 1e-5, &format!("{name}: analytic area"));
+        close(fm.area, rm.area, 1e-5, &format!("{name}: revolve area parity"));
+        assert!(fm.centroid.dist(center) < 1e-6, "{name}: centroid {:?}", fm.centroid);
+        let fb = fast.exact_bounds().unwrap();
+        let rb = rev.exact_bounds().unwrap();
+        assert!(fb.min.dist(rb.min) < 1e-6 && fb.max.dist(rb.max) < 1e-6, "{name}: bounds {fb:?} vs {rb:?}");
+
+        let h = fast.history().expect("torus history");
+        crate::history::BodyHistory::check(h, &fast, &[]).unwrap();
+        assert_eq!(fast.face_count(), 1, "{name}: single torus face");
+        assert_eq!(origins(&fast), vec![profile(0)], "{name}: profile origin");
+    }
+}
+
+#[test]
+fn fast_torus_rejects_invalid_inputs() {
+    assert!(crate::torus(Vec3::ZERO, 10.0, 0.0).is_err());
+    assert!(crate::torus(Vec3::ZERO, 10.0, -1.0).is_err());
+    assert!(crate::torus(Vec3::ZERO, 5.0, 5.0).is_err());
+    assert!(crate::torus(Vec3::ZERO, 4.0, 5.0).is_err());
+    assert!(crate::torus(Vec3::ZERO, f64::NAN, 1.0).is_err());
+    assert!(crate::torus(Vec3::ZERO, 10.0, f64::INFINITY).is_err());
+    assert!(crate::torus(Vec3::new(f64::NAN, 0.0, 0.0), 10.0, 2.0).is_err());
+}
+
+#[test]
+fn fast_torus_supports_booleans_and_display_plan() {
+    let ring = crate::torus(Vec3::ZERO, 20.0, 4.0).unwrap();
+    let cutter = crate::box_solid(Vec3::new(-40.0, -40.0, 0.0), Vec3::new(40.0, 40.0, 20.0)).unwrap();
+    let half = crate::boolean(&ring, &cutter, crate::BoolOp::Cut).unwrap().unwrap();
+    assert_eq!(half.validity(), Vec::<String>::new());
+    close(volume(&half), PI * PI * 20.0 * 16.0, 1e-5, "half torus volume");
+
+    let plan = ring.mesh_plan(&crate::display_tolerance(ring.size())).unwrap();
+    let mesh = ring.mesh_of(&plan).unwrap();
+    assert!(!mesh.triangles.is_empty(), "torus display plan produces triangles");
+
+    let (res, deferred) = crate::validating(crate::Validation::EachStep, || crate::torus(Vec3::ZERO, 15.0, 3.0));
+    assert!(!deferred);
+    assert!(res.is_ok());
+
+    let (res, deferred) = crate::validating(crate::Validation::EachFeature, || crate::torus(Vec3::ZERO, 15.0, 3.0));
+    assert!(deferred);
+    let body = res.unwrap();
+    crate::check_kept(&body).unwrap();
+}
+
+#[test]
+fn closed_path_with_arcs_and_corners_and_out_of_plane_profile_keeps_whole_body() {
+    // #23185: a closed planar path in XY with two R4.5 arcs and two sharp 90-degree corners,
+    // swept with an eave profile offset 489 mm out of the path plane along Z. Previously the
+    // corner mitre lead and cutter used the 3D reach from the path (489 mm), turning the cutter
+    // at (-169.5, -141.5) into a 2 m cube that sliced off the +X wall, first arc, and part of
+    // the top straight segment (~15% of the volume, COM x = -30.13 instead of 0).
+    let path = [
+        crate::PathSeg::Line { a: Vec3::new(169.5, 0.0, 0.0), b: Vec3::new(169.5, 165.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(169.5, 165.0, 0.0), center: Vec3::new(165.0, 165.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 },
+        crate::PathSeg::Line { a: Vec3::new(165.0, 169.5, 0.0), b: Vec3::new(-165.0, 169.5, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(-165.0, 169.5, 0.0), center: Vec3::new(-165.0, 165.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 },
+        crate::PathSeg::Line { a: Vec3::new(-169.5, 165.0, 0.0), b: Vec3::new(-169.5, -141.5, 0.0) },
+        crate::PathSeg::Line { a: Vec3::new(-169.5, -141.5, 0.0), b: Vec3::new(169.5, -141.5, 0.0) },
+        crate::PathSeg::Line { a: Vec3::new(169.5, -141.5, 0.0), b: Vec3::new(169.5, 0.0, 0.0) },
+    ];
+    let profile_plane = Plane::XZ;
+    let profile = region(Loop2::polygon(&[Vec2::new(169.5, -488.5), Vec2::new(169.5, -489.0), Vec2::new(176.0, -489.0), Vec2::new(176.0, -482.0)]));
+    // Exact analytic volume by Pappus:
+    // trapezoid h(u) = 0.5 + u over u in [0, 6.5] => A = 24.375, I_1 = integral u*h(u) du = 102.1041666667.
+    let area = 24.375;
+    let first_moment = 0.25 * 6.5_f64.powi(2) + 6.5_f64.powi(3) / 3.0;
+    let straight_len = 165.0 + 330.0 + 306.5 + 339.0 + 141.5;
+    let want_vol = area * straight_len + PI * (4.5 * area + first_moment) + 4.0 * first_moment;
+
+    let plain = smlib_sweeps::sweep(&profile_plane, &pieces_of(&profile), &path, false).unwrap();
+    let ctl = crate::SweepControl::default();
+    let controlled = smlib_sweeps::sweep_controlled(&profile_plane, &numbered(&profile), &path, &ctl).unwrap();
+
+    for (what, body, vol_tol, sym_tol, bb_tol) in [("plain", &plain, 1e-3, 1e-5, 1e-2), ("controlled", &controlled, 5e-2, 5e-2, 0.25)] {
+        assert_eq!(body.validity(), Vec::<String>::new(), "{what}: valid solid");
+        let m = crate::measure(body).unwrap();
+        close(m.volume, want_vol, vol_tol, what);
+        assert!(m.centroid.x.abs() < sym_tol, "{what}: centroid x should be 0 by symmetry, got {}", m.centroid.x);
+        let bb = body.exact_bounds().unwrap();
+        assert!((bb.min.x - -176.0).abs() < bb_tol && (bb.max.x - 176.0).abs() < bb_tol, "{what}: x bounds {bb:?}");
+        assert!((bb.min.y - -148.0).abs() < bb_tol && (bb.max.y - 176.0).abs() < bb_tol, "{what}: y bounds {bb:?}");
+    }
+}
+
+#[test]
+fn closed_path_with_inside_offset_and_out_of_plane_profile_mitres_cleanly() {
+    // Companion to #23185: a profile sitting on the INSIDE of the path (crossing the mitre plane
+    // before the corner point, so the cutter must cover both the forward lead and the inner-side
+    // crossing) and offset 200 mm along Z.
+    let path = [
+        crate::PathSeg::Line { a: Vec3::new(30.0, 0.0, 0.0), b: Vec3::new(30.0, 20.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(30.0, 20.0, 0.0), center: Vec3::new(20.0, 20.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 },
+        crate::PathSeg::Line { a: Vec3::new(20.0, 30.0, 0.0), b: Vec3::new(-20.0, 30.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(-20.0, 30.0, 0.0), center: Vec3::new(-20.0, 20.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 },
+        crate::PathSeg::Line { a: Vec3::new(-30.0, 20.0, 0.0), b: Vec3::new(-30.0, -30.0, 0.0) },
+        crate::PathSeg::Line { a: Vec3::new(-30.0, -30.0, 0.0), b: Vec3::new(30.0, -30.0, 0.0) },
+        crate::PathSeg::Line { a: Vec3::new(30.0, -30.0, 0.0), b: Vec3::new(30.0, 0.0, 0.0) },
+    ];
+    // 4 x 4 square shifted 200 mm in Z and lying strictly inside x in [26, 30] (radius 10 > 4).
+    let profile_plane = Plane::XZ;
+    let profile = region(Loop2::polygon(&[Vec2::new(26.0, 200.0), Vec2::new(30.0, 200.0), Vec2::new(30.0, 204.0), Vec2::new(26.0, 204.0)]));
+    // Centroid sits 2 mm inside the path: straight lengths 20 + 40 + 50 + 60 + 30 = 200,
+    // 2 quarter arcs of centroid radius (10 - 2) = 8, 2 sharp 90-deg inner corners remove 2*2 each.
+    let area = 16.0;
+    let want_vol = area * (200.0 + PI * 8.0 - 8.0);
+
+    let plain = smlib_sweeps::sweep(&profile_plane, &pieces_of(&profile), &path, false).unwrap();
+    assert_eq!(plain.validity(), Vec::<String>::new());
+    let m = crate::measure(&plain).unwrap();
+    close(m.volume, want_vol, 1e-3, "inside-offset closed sweep");
+    assert!(m.centroid.x.abs() < 1e-5, "centroid x should be 0 by symmetry, got {}", m.centroid.x);
+}
+
+#[test]
+fn non_coplanar_arc_corner_trims_cleanly_along_corner_axis() {
+    // An incoming +Y line ending at the origin meets an R10 quarter arc curving down into -Z
+    // (out of the XY corner plane, so the arc bends along the corner axis -Z). The entry mitre
+    // cutter must bound the arc's displacement along the corner axis so no discarded sliver
+    // protrudes past the mitre plane x + y = 0 below z = -0.1.
+    let path = [
+        crate::PathSeg::Line { a: Vec3::new(0.0, -20.0, 0.0), b: Vec3::ZERO },
+        crate::PathSeg::Arc { a: Vec3::ZERO, center: Vec3::new(0.0, 0.0, -10.0), axis: Vec3::Y, angle: FRAC_PI_2 },
+    ];
+    let profile_plane = Plane { origin: Vec3::new(0.0, -20.0, 0.0), x: Vec3::X, y: -Vec3::Z };
+    let profile = region(Loop2::polygon(&[Vec2::new(-4.0, -0.1), Vec2::new(4.0, -0.1), Vec2::new(4.0, 0.1), Vec2::new(-4.0, 0.1)]));
+    // Cross-section area 8 * 0.2 = 1.6 centered on the path; both the mitre cut y = -x on the
+    // straight leg and theta = arcsin(-y/R) on the arc are odd over [-4, 4], so the analytic
+    // volume equals 1.6 * (20 + 10 * PI / 2).
+    let want_vol = 1.6 * (20.0 + 5.0 * PI);
+
+    let body = smlib_sweeps::sweep(&profile_plane, &pieces_of(&profile), &path, false).unwrap();
+    assert_eq!(body.validity(), Vec::<String>::new());
+    let m = crate::measure(&body).unwrap();
+    close(m.volume, want_vol, 1e-3, "non-coplanar arc corner volume");
+
+    // Verify no tessellated vertex on the discarded side of the mitre (x + y < -0.05) dips
+    // below the incoming straight leg's bottom face (z = -0.1).
+    let plan = body.mesh_plan(&crate::display_tolerance(body.size())).unwrap();
+    let mesh = body.mesh_of(&plan).unwrap();
+    for p in &mesh.positions {
+        if p.x + p.y < -0.05 {
+            assert!(p.z >= -0.12, "discarded arc sliver escaped entry mitre cutter at {p:?}");
+        }
+    }
 }
