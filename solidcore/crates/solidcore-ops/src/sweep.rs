@@ -33,7 +33,7 @@ use solidcore::curve::line::Line;
 use solidcore::curve::path::{self, PathDoubt, PathPiece, PathShape, PathTolerances};
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::extent1d::Extent1d;
-use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT};
+use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT, ZONE_TOL_3D};
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
@@ -41,6 +41,7 @@ use solidcore::math::Transform;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
+use solidcore::primitive::primitive_creation::p3::join_collinear_path_lines;
 use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
 use solidcore::surface::surface::p4::NoObject;
@@ -1027,7 +1028,10 @@ fn bspline(c: &KCurve) -> solidcore::Result<Option<BSplineCurve>> {
 }
 
 /// A path of end-to-end curves as one B-spline (the curve sweep takes one curve); `None` for a
-/// curve with no B-spline form. The kernel's error of the join is returned as it is.
+/// curve with no B-spline form. Each run of collinear lines is joined into one line first
+/// ([`join_collinear_path_lines`]), so the walls swept along it have no hidden knot. The run is
+/// that line to `ZONE_TOL_3D`, the brep tolerance the curve sweep joins a profile's collinear
+/// lines to. The kernel's error of the join is returned as it is.
 fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
     let mut parts = Vec::new();
     for c in path {
@@ -1036,6 +1040,7 @@ fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
         };
         parts.push(b);
     }
+    let mut parts = join_collinear_path_lines(&parts, ZONE_TOL_3D)?;
     if parts.len() == 1 {
         return Ok(parts.pop());
     }
