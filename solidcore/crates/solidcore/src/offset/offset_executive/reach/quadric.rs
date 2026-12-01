@@ -263,6 +263,118 @@ fn on_one_line(oa: Vec3, ob: Vec3, a: Vec3) -> bool {
     })
 }
 
+/// (not in the fork, solidcraft#18252) How far from `p` two cones or cylinders whose axes are
+/// parallel up to rounding, `a` and `b`, are proved to have no common point: `None` where that
+/// is not shown, or for any other pair.
+///
+/// The proof works in a frame along an exactly unit direction `u` (`a`'s axis or `b`'s where
+/// one is of unit length exactly, else the coordinate axis nearest `a`'s). Square to `u` at
+/// height `z` (from `a`'s origin), each surface is within its tilt of a circle about its
+/// origin's line along `u`: a point `x` of surface `q` (origin `o`, axis `a_q`, within `δ` of
+/// `±u`, `|x − o| <= L`) has its own height `a_q·(x − o)` within `δ L` of `±u·(x − o)`, and
+/// its distance from the line within `sqrt(δ L (2 + δ) L)` of `|r + t z_q|` (the implicit
+/// surface's both nappes: `|x − o|² − z_q² = (r + t z_q)²`, and `|ρ − ρ'| <= sqrt(|ρ² − ρ'²|)`).
+/// The two lines are `d`, the length of `o_b − o_a` square to `u`, apart; the circles share no
+/// point where `d` exceeds the sum of the radii or is below their difference. Taken over a
+/// whole band of heights in rounded interval arithmetic, that holds for every point of the
+/// band near `p`, and a point within `h` of `p` is within `h` of `p`'s height. The band is
+/// halved from the pair's own size (the lines' distance and the radii at `p`) until it holds,
+/// up to 64 times: the largest such `h` is returned.
+pub(super) fn apart_near(a: &Implicit, b: &Implicit, p: Vec3) -> Option<f64> {
+    let (
+        Implicit::Cone {
+            origin: oa,
+            axis: aa,
+            radius: ra,
+            tan_angle: ta,
+        },
+        Implicit::Cone {
+            origin: ob,
+            axis: ab,
+            radius: rb,
+            tan_angle: tb,
+        },
+    ) = (*a, *b)
+    else {
+        return None;
+    };
+    let unit = |x: Vec3| norm_defect(x).is_some_and(|d| d.lo == 0.0 && d.hi == 0.0);
+    let nearest = if aa.x.abs() >= aa.y.abs() && aa.x.abs() >= aa.z.abs() {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else if aa.y.abs() >= aa.z.abs() {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    };
+    let u = [aa, ab, nearest].into_iter().find(|&x| unit(x))?;
+    let i = Ivl::from;
+    let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
+    let dot = |v: I3, w: I3| v[0] * w[0] + v[1] * w[1] + v[2] * w[2];
+    let less = |v: I3, w: I3| [v[0] - w[0], v[1] - w[1], v[2] - w[2]];
+    let length = |v: I3| dot(v, v).sqrt();
+    let frame = of(u);
+    let across = |v: I3| {
+        let along = dot(v, frame);
+        length(less(v, frame.map(|c| c * along)))
+    };
+    // a surface in the frame: its sense along `u`, its tilt from it, its origin's height and
+    // how far its origin is from `p`
+    let side = |o: Vec3, axis: Vec3| {
+        let along = dot(of(axis), frame);
+        let sense = if along.lo >= 0.0 { 1.0 } else { -1.0 };
+        let tilt = length(less(of(axis), frame.map(|c| c * i(sense)))).hi;
+        let height = dot(less(of(o), of(oa)), frame);
+        let far = length(less(of(p), of(o))).hi;
+        (sense, tilt, height, far)
+    };
+    let (sa, ea, ha, la) = side(oa, aa);
+    let (sb, eb, hb, lb) = side(ob, ab);
+    let d = across(less(of(ob), of(oa)));
+    let zp = dot(less(of(p), of(oa)), frame);
+    if !(d.is_finite() && zp.is_finite()) {
+        return None;
+    }
+    // the distance from its line of surface `(r, t)` over the frame heights `z` within `h` of
+    // `p`, its sense, tilt, origin height and distance from `p` as `side` gives them
+    let radius = |r: f64, t: f64, (s, tilt, at, far): (f64, f64, Ivl, f64), z: Ivl, h: f64| {
+        let reach = i(far) + i(h);
+        let lean = i(tilt) * reach;
+        let own = i(s) * (z - at) + Ivl::new(-lean.hi, lean.hi);
+        let x = i(r) + i(t) * own;
+        let x = if x.lo >= 0.0 {
+            x
+        } else if x.hi <= 0.0 {
+            Ivl::new(-x.hi, -x.lo)
+        } else {
+            Ivl::new(0.0, x.mag())
+        };
+        let off = (lean * (i(2.0) + i(tilt)) * reach).sqrt().hi;
+        Ivl::new((x - i(off)).lo.max(0.0), (x + i(off)).hi)
+    };
+    let radii = |z: Ivl, h: f64| {
+        (
+            radius(ra, ta, (sa, ea, ha, la), z, h),
+            radius(rb, tb, (sb, eb, hb, lb), z, h),
+        )
+    };
+    let apart = |h: f64| {
+        let (x, y) = radii(zp + Ivl::new(-h, h), h);
+        (x + y).hi < d.lo || (x - y).mig() > d.hi
+    };
+    let (x, y) = radii(zp, 0.0);
+    let mut h = d.hi + x.hi + y.hi;
+    for _ in 0..64 {
+        if !(h.is_finite() && h > 0.0) {
+            return None;
+        }
+        if apart(h) {
+            return Some(h);
+        }
+        h *= 0.5;
+    }
+    None
+}
+
 /// A plane through a displacement `d`, `normal.d = height`, based at `point`.
 #[derive(Clone, Copy)]
 pub(super) struct Section {

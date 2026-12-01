@@ -118,5 +118,12 @@
   "prefs.wheel_trackpad": "Hjul och styrplatta",
   "prefs.zoom_stop_at_model": "Stoppa zoomningen vid modellen",
   "prefs.zoom_stop_at_model_tip": "3D-musen och enhetsappen zoomar mot ytan mitt i vyn; dragzoom håller kvar punkten där draget började. Av: zoomningen kan gå igenom modellen. Hjul och nyp använder Zooma mot markören separat",
-  "prefs.zoom_toward_cursor": "Zooma mot markören"
+  "prefs.zoom_toward_cursor": "Zooma mot markören",
+  "ui.colour_vision": "Färgseende",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Läge",
+  "ui.colour_vision_off": "Av",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Tema"
 }

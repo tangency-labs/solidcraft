@@ -3,9 +3,9 @@
 use crate::{EngineError, Result, Session};
 pub use craft_plugin::ui;
 pub use craft_plugin::{
-    API, DesignToken, Effect, Entry, EntryKind, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity, MAX_APPROVED_FUEL,
-    MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot, check_input, conditions,
-    dialog, directory_read_fields, images, shader, swatches, theme, valid_icon_path, valid_id,
+    API, DesignToken, Effect, Entry, EntryKind, ExportOutput, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity,
+    MAX_APPROVED_FUEL, MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot,
+    check_input, conditions, dialog, directory_read_fields, images, shader, swatches, theme, valid_icon_path, valid_id,
 };
 use craft_plugin::{CommandSchema, PluginHost};
 use serde_json::{Value, json};
@@ -78,6 +78,8 @@ pub struct Grants {
 pub struct UserState {
     /// One UI request's consent, never serialised or persisted. Consumed before entering a guest.
     pub dialog_folders: Option<folders::DialogFolders>,
+    /// Trusted interactive open only; never populated from command parameters.
+    pub import_prompt: Option<import_consent::Prompt>,
     /// Settings location supplied by the app or tests; otherwise the user's native settings folder.
     pub user_settings_dir: Option<PathBuf>,
     /// The authenticated command plugin for this run, only when it requests user-storage.
@@ -104,6 +106,10 @@ pub struct AppState {
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
+    /// Window-owned set of plugins with an open panel or workspace.
+    pub listener_open_plugins: Option<BTreeSet<String>>,
+    /// Host fetch service for URL installation; native CLI/MCP use the bounded GitHub client by default.
+    pub http: Option<github::Client>,
     /// Set by the host for a workspace enter or exit hook: grouped commands that reach files are
     /// refused and no folder is writable, whatever the grant store says. Never guest-visible.
     pub(crate) workspace_hook: bool,
@@ -143,9 +149,57 @@ pub struct AppState {
     /// line and headless MCP with `--keep-plugin-approvals`): what this session last read from or wrote to it. `None`: the
     /// grants live only in this session, or the app keeps them itself (the desktop app).
     pub stored: Option<grant_store::Synced>,
+    /// Tests only: see [`AppState::set_time_limit_clock_stopped`]. Scratch sessions copy it, so it
+    /// follows a call onto the worker thread that runs it.
+    #[cfg(any(test, feature = "test-support"))]
+    time_limit_clock_stopped: ClockStopped,
+}
+
+/// Whether a test's plugin calls read a stopped time-limit clock. A session made inside this
+/// crate's own tests starts with it stopped (so how busy the machine is cannot change a test's
+/// result), and a test of the time limit itself sets it running. Every other session, the app's
+/// included, starts running.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), derive(Default))]
+struct ClockStopped(bool);
+
+#[cfg(test)]
+impl Default for ClockStopped {
+    fn default() -> Self {
+        Self(true)
+    }
 }
 
 impl AppState {
+    /// Tests only (feature `test-support`): `true` stops the clock the time limit (`deadline_ms`)
+    /// of each plugin call from this session reads, so how busy the machine is cannot change a
+    /// test's result. Fuel, memory and call counts still stop a plugin. A test of the time limit
+    /// itself leaves it running (`false`, the default), as the app always does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_time_limit_clock_stopped(&mut self, stopped: bool) {
+        self.time_limit_clock_stopped = ClockStopped(stopped);
+    }
+
+    /// Tests only: whether this session's plugin calls read a stopped time-limit clock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn time_limit_clock_stopped(&self) -> bool {
+        self.time_limit_clock_stopped.0
+    }
+
+    /// A fresh host session for one of `caller`'s plugin calls (an importer's, on its own thread)
+    /// reads the caller's time-limit clock. The app's clock always runs, so this does nothing there.
+    /// Built only where the importers that call it are.
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(crate) fn follow_time_limit_clock(&mut self, caller: &AppState) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.time_limit_clock_stopped = caller.time_limit_clock_stopped;
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = caller;
+    }
+
     /// Compute without publishing settings. Dropping the candidate discards its changes.
     pub fn defer_user_settings(&mut self) {
         self.user.defer_user_settings = true;
@@ -254,6 +308,43 @@ impl AppState {
 
 pub fn parse_manifest(text: &[u8], folder: &str) -> Result<Manifest> {
     let manifest = craft_plugin::parse_manifest_for_version(text, folder, "SolidCraft", env!("CARGO_PKG_VERSION"))?;
+    validate_manifest(manifest)
+}
+
+/// Parse a manifest with its package's layout files, through the caller's file scope.
+pub fn parse_package_manifest(text: &[u8], folder: &str, dir: &Path) -> Result<Manifest> {
+    let manifest = craft_plugin::parse_manifest_with_layouts(text, folder, "SolidCraft", env!("CARGO_PKG_VERSION"), |file| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let check = |at: &Path| -> craft_plugin::Result<()> {
+                solidcraft_io::vfs::check(&at.to_string_lossy()).map_err(|e| layout_file_error(file, &e.to_string()))?;
+                let meta = std::fs::symlink_metadata(at).map_err(|e| layout_file_error(file, &e.to_string()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(layout_file_error(file, "links are not allowed"));
+                }
+                Ok(())
+            };
+            check(dir)?;
+            let mut at = dir.to_path_buf();
+            for part in file.split('/') {
+                at.push(part);
+                check(&at)?;
+            }
+        }
+        solidcraft_io::vfs::read(&dir.join(file).to_string_lossy(), craft_plugin::ui::MAX_LAYOUT_FILE_BYTES)
+            .map_err(|e| layout_file_error(file, &e.to_string()))
+    })?;
+    validate_manifest(manifest)
+}
+
+fn layout_file_error(file: &str, reason: &str) -> HostError {
+    HostError::InvalidManifest {
+        field: format!("layout {file}"),
+        reason: messages::say("plugin_error.layout_file", &[("file", file), ("reason", reason)]),
+    }
+}
+
+fn validate_manifest(manifest: Manifest) -> Result<Manifest> {
     let refuse = |field: &str, reason: String| -> EngineError { HostError::InvalidManifest { field: field.into(), reason }.into() };
     if let Some(runtime) = &manifest.runtime {
         for entry in &runtime.entries {
@@ -302,12 +393,14 @@ pub const COMMAND_GROUPS: &[&str] = &["app", "doc", "file", "plugin"];
 
 /// Commands outside the `file.` family that read or write files.
 const FILE_COMMANDS: &[&str] = &[
+    "assembly.propagate",
     "canvas.insert",
     "component.insert_design",
     "component.links",
     "component.relink",
     "component.replace_with_link",
     "component.update_links",
+    "inspect.where_used",
     "motion.export",
     "motion.export_animation",
     "parameters.export",
@@ -323,6 +416,35 @@ const FILE_COMMANDS: &[&str] = &[
     "timeline.export_script",
 ];
 
+/// The linked designs plugins brought in (inserted, relinked, replaced with a link, or in a design
+/// a plugin opened; the app adds those a model that reaches files only through it brings in), by
+/// the file each link names, with the folders that plugin could read then: the app's own later
+/// reads of those links stay within them. Process wide; the newest entry for
+/// a file wins. Never trimmed, since a plugin could otherwise push its own entry out: once it
+/// holds [`MAX_LINK_SCOPES`], plugins' file and design commands are refused instead.
+static LINK_SCOPES: std::sync::Mutex<Vec<(String, solidcraft_io::vfs::PathScope)>> = std::sync::Mutex::new(Vec::new());
+const MAX_LINK_SCOPES: usize = 4096;
+
+/// Remember that a plugin brought in a link to `file` (a link path as the design keeps it in
+/// memory) while it could read only within `scope`.
+pub fn remember_link_scope(file: &str, scope: solidcraft_io::vfs::PathScope) {
+    let Ok(mut scopes) = LINK_SCOPES.lock() else { return };
+    match scopes.iter_mut().find(|(f, _)| f == file) {
+        Some(entry) => entry.1 = scope,
+        None => scopes.push((file.to_string(), scope)),
+    }
+}
+
+/// Whether plugins have brought in as many links as are remembered ([`remember_link_scope`]).
+fn link_scopes_full() -> bool {
+    LINK_SCOPES.lock().map_or(true, |scopes| scopes.len() >= MAX_LINK_SCOPES)
+}
+
+/// The folders a plugin could read when it inserted the link to `file`, if one did.
+pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
+    LINK_SCOPES.lock().ok()?.iter().find(|(f, _)| f == file).map(|(_, s)| s.clone())
+}
+
 /// Only reviewed input readers can access a folder granted for read without write.
 /// A new command defaults to needing both permissions until its file effects are audited.
 fn input_only_command(id: &str) -> bool {
@@ -333,6 +455,7 @@ fn input_only_command(id: &str) -> bool {
             | "component.relink"
             | "component.replace_with_link"
             | "component.update_links"
+            | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"
             | "file.insert_gerber"
@@ -406,6 +529,10 @@ pub fn command_group(id: &str) -> Option<&'static str> {
     if id == "plugin.preview" {
         return None;
     }
+    // Closing a design blanks the host session and drops its path, like `doc.new`.
+    if id == "document.close" {
+        return Some("doc");
+    }
     let family = id.split_once('.').map_or(id, |(family, _)| family);
     match family {
         "plugin" => Some("plugin"),
@@ -423,6 +550,8 @@ fn catalog_command(id: &str) -> Option<&'static crate::CommandSpec> {
 }
 
 pub struct Package {
+    /// Limits explicitly present in the manifest, before defaults are applied.
+    pub requested_limits: Option<Value>,
     pub manifest: Manifest,
     pub approval: String,
     pub component: Vec<u8>,
@@ -434,14 +563,16 @@ pub fn read_package(path: &str) -> Result<Package> {
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
     let bytes = solidcraft_io::vfs::read(&manifest_path.to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
-    let manifest = parse_manifest(&bytes, folder)?;
+    let manifest = parse_package_manifest(&bytes, folder, dir)?;
     let component = if let Some(runtime) = &manifest.runtime {
         let module_path = dir.join(&runtime.module);
         solidcraft_io::vfs::read(&module_path.to_string_lossy(), runtime.max_component_bytes()).map_err(|e| error(e.to_string()))?
     } else {
         Vec::new()
     };
-    Ok(Package { manifest, approval: package_hash(&bytes, &component), component })
+    let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
+    let approval = resolved_package_hash(&bytes, &component, &manifest);
+    Ok(Package { requested_limits, manifest, approval, component })
 }
 
 /// Whether `folder` is an installed package in the app's own plugins folder (`{plugins}/<id>`).
@@ -490,6 +621,26 @@ pub fn revoke(s: &mut Session, id: &str) -> Result<bool> {
 
 /// The most files and folders one plugin folder holds; install and removal both stop there.
 pub(super) const MAX_FILES: usize = 1024;
+
+// Keep inline approvals unchanged. File layouts are part of the reviewed package too.
+pub(super) fn resolved_package_hash(text: &[u8], component: &[u8], manifest: &Manifest) -> String {
+    let external = serde_json::from_slice::<Value>(text).ok().is_some_and(|v| {
+        v.pointer("/runtime/ui/panels")
+            .and_then(Value::as_array)
+            .is_some_and(|panels| panels.iter().any(|panel| panel.pointer("/layout/file").is_some()))
+    });
+    if external {
+        let mut bytes = text.to_vec();
+        if let Some(ui) = manifest.runtime.as_ref().and_then(|r| r.ui.as_ref())
+            && let Ok(layouts) = serde_json::to_vec(ui)
+        {
+            bytes.extend_from_slice(&layouts);
+        }
+        package_hash(&bytes, component)
+    } else {
+        package_hash(text, component)
+    }
+}
 
 pub(super) fn package_hash(manifest: &[u8], component: &[u8]) -> String {
     let mut digest = Sha256::new();
@@ -611,7 +762,8 @@ pub fn run_with_ui_event(
     ui_event: Option<&ui::UiEvent>,
 ) -> Result<crate::schema::plugin::RunResult> {
     let name = package.manifest.name.clone();
-    run_package(session, package, entry, params, ui_event, false).map_err(messages::named(&name, None))
+    let requested_limits = package.requested_limits.clone();
+    run_package(session, package, entry, params, ui_event, false).map_err(messages::named_with_limits(&name, None, false, requested_limits))
 }
 
 /// What a workspace hook changed in its own plugin's panels. Nothing else leaves a hook.
@@ -647,6 +799,7 @@ pub fn run_workspace_hook(
     entering: bool,
 ) -> Result<(crate::schema::plugin::RunResult, PanelUpdates)> {
     let name = package.manifest.name.clone();
+    let requested_limits = package.requested_limits.clone();
     let result = (|| {
         let mut scratch = session.scratch();
         scratch.plugin_state.refresh_stored();
@@ -712,7 +865,7 @@ pub fn run_workspace_hook(
         result.view = None;
         Ok((result, updates))
     })();
-    result.map_err(messages::named(&name, None))
+    result.map_err(messages::named_with_limits(&name, None, false, requested_limits))
 }
 
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
@@ -854,15 +1007,19 @@ pub use events::{LinkChange, design_changed, design_notifications};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
+pub mod github;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod github_http;
 pub mod grant_store;
 pub use form::form_errors;
 mod import;
+pub mod import_consent;
 pub mod install;
 pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod panels;
-pub use panels::{PanelPackage, PanelSnapshot, sync_panels};
+pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1087,6 +1244,11 @@ impl PluginHost for SolidCraftHost {
             }
             _ => (Default::default(), None),
         };
+        // A file or design command may bring in links, and the folders of each are remembered.
+        let brings_links = matches!(group, Some("file" | "doc"));
+        if brings_links && link_scopes_full() {
+            return Err(HostError::PermissionDenied { permission: format!("command {name}: plugins brought in too many linked designs") });
+        }
         let params = granted_params.as_ref().unwrap_or(params);
         let s = self.transaction.as_mut().ok_or_else(|| HostError::CommandFailed { command: name.into(), reason: "no active transaction".into() })?;
         let finish_sequence = s.sketch_finish_sequence;
@@ -1095,11 +1257,22 @@ impl PluginHost for SolidCraftHost {
         let previous: BTreeMap<_, _> = s.model.results.iter().map(|r| (r.id, r.error.clone())).collect();
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
+        let link_scope = scope.clone();
         let reply = solidcraft_io::vfs::scoped(Some(scope), || s.execute(name, params));
         // Replacing the design clears ambient callers. This component still owns its
         // active transaction and may populate its panels for the newly opened design.
         s.plugin_state.ui_caller = ui_caller;
         let reply = reply.map_err(|e| HostError::CommandFailed { command: name.into(), reason: e.to_string() })?;
+        // A linked design the plugin brought in (any link its file or design command added or
+        // pointed elsewhere, those of a design it opened too) is read again later, by the app,
+        // within the folders the plugin could read then (`link_read_scope`).
+        if brings_links {
+            for (c, link) in &s.doc.links {
+                if before.links.get(c).is_none_or(|was| was.path != link.path) {
+                    remember_link_scope(&link.path, link_scope.clone());
+                }
+            }
+        }
         if let Some(failed) = s
             .model
             .results
@@ -1192,13 +1365,25 @@ impl PluginHost for SolidCraftHost {
         panels::set_data(self.transaction.as_mut(), panel, updates)
     }
     fn ui_clear_data(&mut self, panel: &str) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.clear-data from listener".into() });
+        }
         panels::clear_data(self.transaction.as_mut(), panel)
     }
     fn ui_show_panel(&mut self, panel: &str, visible: bool) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.show-panel from listener".into() });
+        }
         panels::show_panel(self.transaction.as_mut(), panel, visible)
     }
     fn granted_command_groups(&self) -> BTreeSet<String> {
         self.groups.clone()
+    }
+    fn request_import_folder(&mut self) -> craft_plugin::Result<bool> {
+        match self.session.plugin_state.user.import_prompt.as_ref() {
+            Some(prompt) => prompt.ask(),
+            None => Ok(false),
+        }
     }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         self.input_folders.clone()
@@ -1253,6 +1438,10 @@ impl PluginHost for SolidCraftHost {
     }
     fn is_cancelled(&self) -> bool {
         solidcraft_doc::progress::cancelled()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn time_limit_clock_stopped(&self) -> bool {
+        self.session.plugin_state.time_limit_clock_stopped.0
     }
 }
 

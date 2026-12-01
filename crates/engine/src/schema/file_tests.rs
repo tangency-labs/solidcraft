@@ -41,6 +41,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "objects",
             "options",
+            "overwrite",
             "path",
             "physics",
             "place_meshes",
@@ -56,6 +57,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<OpenParams>(),
         &[
+            "body_index",
             "color",
             "components",
             "copper",
@@ -70,12 +72,15 @@ fn schemas_and_the_key_check_agree() {
             "new_tab",
             "options",
             "origin",
+            "overwrite",
             "path",
             "read_only",
             "reader",
             "representation",
             "reuse_import",
             "silkscreen",
+            "split_folder",
+            "split_to_files",
             "tab",
             "thickness",
             "units",
@@ -210,6 +215,7 @@ fn replies_match_the_output_schema() {
         open_elsewhere: Some(OpenElsewhere { host: "h".into(), user: "u".into(), app: "1".into(), opened: 7 }),
         newer_file: None,
         warnings: None,
+        link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
     };
@@ -230,6 +236,7 @@ fn replies_match_the_output_schema() {
             notice: "Saved by a newer SolidCraft".into(),
         }),
         warnings: Some(vec!["Saved by a newer SolidCraft".into(), "Not read: feature 3. Saving keeps it.".into()]),
+        link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
     };

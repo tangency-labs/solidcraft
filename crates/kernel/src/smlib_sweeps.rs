@@ -82,8 +82,8 @@ pub(crate) struct Draft {
 pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_many_rails,
-    loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_radial, skin_sections,
-    sphere, sweep, sweep_controlled, torus,
+    loft_to_point, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw,
+    screw_holds_axis, screw_radial, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -743,6 +743,42 @@ mod imp {
                 }
             })
             .collect())
+    }
+
+    /// The pieces each profile curve of [`curves`] is made of: a piece that joins the one before
+    /// it continues that curve.
+    fn curve_pieces(pieces: &[Piece]) -> Vec<BTreeSet<usize>> {
+        let mut out: Vec<BTreeSet<usize>> = Vec::new();
+        for (i, x) in pieces.iter().enumerate() {
+            match out.last_mut() {
+                Some(run) if x.joins_previous => {
+                    run.insert(i);
+                }
+                _ => out.push(BTreeSet::from([i])),
+            }
+        }
+        out
+    }
+
+    /// The roles with each wall named by the pieces of the profile curve it comes from: `faces[i]`
+    /// is that curve's index for face `i` of the body, `None` for a cap (its role stays).
+    fn named_by_curve(roles: Vec<Role>, faces: &[Option<usize>], pieces: &[Piece]) -> Result<Vec<Role>> {
+        if roles.len() != faces.len() {
+            return Err(KernelError::Failed(format!("sweep history: {} faces, {} profile curves", roles.len(), faces.len())));
+        }
+        let curves = curve_pieces(pieces);
+        roles
+            .into_iter()
+            .zip(faces)
+            .map(|(role, face)| match face {
+                None => Ok(role),
+                Some(k) => curves
+                    .get(*k)
+                    .cloned()
+                    .map(Role::Wall)
+                    .ok_or_else(|| KernelError::Failed(format!("sweep history: profile curve {k} is no piece"))),
+            })
+            .collect()
     }
 
     /// The history the roles give: caps, and walls from their pieces' profile segments.
@@ -1840,11 +1876,24 @@ mod imp {
     }
 
     /// The point of `path` (its segments `lens` long) nearest `q`, and the length along the path
-    /// to it: the nearest of points read along each segment, then narrowed between its neighbours.
+    /// to it.
     fn nearest_on_path(path: &[crate::PathSeg], lens: &[f64], q: Vec3) -> Option<(Vec3, f64)> {
-        let mut best: Option<(Vec3, f64, f64)> = None;
+        nearest_piece(path, lens, q).map(|(p, _, _, along)| (p, along))
+    }
+
+    /// Which segment of `path` holds the point nearest `q`, and how far (0…1) along it.
+    pub(crate) fn nearest_on_chain(path: &[crate::PathSeg], q: Vec3) -> Option<(usize, f64)> {
+        let lens: Vec<f64> = path.iter().map(seg_len).collect();
+        nearest_piece(path, &lens, q).map(|(_, i, f, _)| (i, f))
+    }
+
+    /// The point of `path` (its segments `lens` long) nearest `q`, the segment and share of it
+    /// that holds it, and the length along the path to it: the nearest of points read along each
+    /// segment, then narrowed between its neighbours.
+    fn nearest_piece(path: &[crate::PathSeg], lens: &[f64], q: Vec3) -> Option<(Vec3, usize, f64, f64)> {
+        let mut best: Option<(Vec3, usize, f64, f64, f64)> = None;
         let mut before = 0.0;
-        for (s, len) in path.iter().zip(lens) {
+        for (k, (s, len)) in path.iter().zip(lens).enumerate() {
             let dist = |f: f64| seg_at(s, f).map_or(f64::INFINITY, |(p, _)| p.dist(q));
             let n = CROSSING_SAMPLES as f64;
             let Some(i) = (0..=CROSSING_SAMPLES).min_by(|a, b| dist(*a as f64 / n).total_cmp(&dist(*b as f64 / n))) else { continue };
@@ -1859,13 +1908,13 @@ mod imp {
             }
             let f = 0.5 * (lo + hi);
             if let Some((p, _)) = seg_at(s, f)
-                && best.is_none_or(|(_, _, d)| p.dist(q) < d)
+                && best.is_none_or(|(_, _, _, _, d)| p.dist(q) < d)
             {
-                best = Some((p, before + f * len, p.dist(q)));
+                best = Some((p, k, f, before + f * len, p.dist(q)));
             }
             before += len;
         }
-        best.map(|(p, along, _)| (p, along))
+        best.map(|(p, k, f, along, _)| (p, k, f, along))
     }
 
     /// The rigid motion carrying a section from the start of `path` to `along` (clamped to the
@@ -2840,16 +2889,22 @@ mod imp {
         with_history(body, &roles, pieces)
     }
 
+    /// Whether the section's pieces lie in one half-plane through the axis: [`screw`]'s own test.
+    pub(crate) fn screw_holds_axis(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3) -> Result<bool> {
+        let c = curves(plane, pieces)?;
+        Brep::screw_section_holds_axis(&c, p(origin), p(axis)).map_err(|e| failed("screw sweep", e))
+    }
+
     /// The profile `pieces` on `plane` carried by a screw motion about the axis through `origin`
     /// along `axis`: `turns` right-handed turns, rising `pitch` per turn.
     pub(crate) fn screw(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
         let c = curves(plane, pieces)?;
         // Walls within a ten-thousandth of the pitch of the true screw surfaces.
         let tolerance = (pitch.abs() * 1e-4).clamp(1e-6, 1e-2);
-        let brep = Brep::screw_sweep(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
+        let (brep, faces) = Brep::screw_sweep_faces(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
         let body = body_of(brep, "screw sweep")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], true)?;
-        with_history(body, &roles, pieces)
+        with_history(body, &named_by_curve(roles, &faces, pieces)?, pieces)
     }
 
     /// [`screw`] with the profile moved `offset(t)` mm off the axis at turn t (negative: towards

@@ -19,8 +19,7 @@
 #![deny(unsafe_code)]
 
 #[cfg(not(target_os = "macos"))]
-#[path = "../../../assets/icons/app/shared/source/app_icon.rs"]
-mod app_icon;
+use solidcraft_viewport::app_icon;
 #[cfg(test)]
 mod clipboard_tests;
 mod come_forward;
@@ -32,6 +31,8 @@ mod desktop_theme;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod desktop_transparency;
 mod device_lost;
+mod device_recovery;
+mod gpu_probe;
 #[cfg(target_os = "windows")]
 mod native_crash;
 #[cfg(target_os = "macos")]
@@ -53,6 +54,7 @@ mod space_mouse;
 mod startup;
 #[cfg(unix)]
 mod system_quit;
+mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
 
@@ -62,9 +64,9 @@ use solidcraft_ui_egui::{Services, SolveApp};
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
 /// (a gone monitor, another scale, a taskbar edge). Sizes are in points, the work area in pixels.
 #[cfg(target_os = "windows")]
-fn fit_window_to_work_area(ctx: &egui::Context, frame: &eframe::Frame) {
+fn fit_window_to_work_area(ctx: &egui::Context, window: &dyn raw_window_handle::HasWindowHandle) {
     use window_fit::Area;
-    let Some((x, y, w, h)) = native_frame::work_area(frame) else { return };
+    let Some((x, y, w, h)) = native_frame::work_area(window) else { return };
     let (outer, inner, scale, maximized) = ctx.input(|i| {
         let v = i.viewport();
         (v.outer_rect, v.inner_rect, v.native_pixels_per_point, v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false))
@@ -123,8 +125,12 @@ struct App {
     take_focus_unwanted: bool,
     /// Coming forward after a close that asks about unsaved designs.
     come_forward: come_forward::ComeForward,
+    /// The main window when our own runner runs it (`own_runner`); eframe's `Frame` has it otherwise.
+    native_window: Option<std::sync::Arc<winit::window::Window>>,
     /// The graphics device: lost, it can't draw again (`App::watch_device`, #4172).
     gpu: Option<LostWatch>,
+    /// A lost device replaced in this process, on our own runner (`device_recovery`).
+    recovery: device_recovery::Recovery,
     /// The designs whose unsaved changes closing couldn't keep for recovery
     /// (`recovery_ui::close`), for the notice of a restart this app forces (`Drop for App`).
     unkept: Vec<String>,
@@ -147,6 +153,8 @@ struct App {
     window_move: native_frame::WindowMove,
     /// After a lost device: the first frame stores it, since the setup's frames save nothing.
     clear_stored_background: bool,
+    /// A pass since the settings were last written had input that can change one (`write_settings`).
+    settings_input: bool,
     /// Brackets the touchpad's swipes (winit sends pixels only for it, #15353).
     #[cfg(target_os = "windows")]
     wheel_gestures: solidcraft_ui_egui::WebWheelGestures,
@@ -275,7 +283,7 @@ fn settles_settings_later(event: &egui::Event) -> bool {
 impl eframe::App for App {
     /// A frame's logic. The first frames show the starting page while the setup runs behind it, a
     /// step a frame (#1210); then the app's own.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // The system asked the app to stop (shutdown, SIGTERM): close as a forced quit does,
         // keeping unsaved changes for recovery, since nobody is there to answer "save changes?".
         // Before the starting page returns, so a signal during the setup closes the app too.
@@ -292,18 +300,32 @@ impl eframe::App for App {
             self.solve.apply_preferences(ctx);
             // Closed from the starting page: there is nothing to save yet, so the window closes,
             // and a close the user asked for is no failed start. One the app made itself (a lost
-            // device) still is.
+            // device) still is, unless memory ran out (#23651).
             if ctx.input(|i| i.viewport().close_requested())
                 && let Some(dir) = self.starting.take()
             {
-                startup::closed_while_starting(&dir, self.gpu.as_ref().is_none_or(|g| g.lost_at.is_none()));
+                startup::closed_while_starting(
+                    &dir,
+                    self.gpu.as_ref().is_none_or(|g| g.lost_at.is_none() || device_lost::is_out_of_memory(Some(&g.reason))),
+                );
             }
             if self.solve.ready_to_quit() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
         }
+        // `ui.gpu_fixture lose_device`: the window device's loss is reported as its lost callback
+        // reports a driver reset. The device itself is not destroyed: `Device::destroy` on
+        // Direct3D 12 leaves the device's objects waiting on work that never finishes, so dropping
+        // them never returns, which a driver reset (a removed device) doesn't do.
+        if std::mem::take(&mut self.solve.graphics.lose_device)
+            && let Some(gpu) = &self.gpu
+        {
+            log::warn!("graphics: the window's device is reported lost, as ui.gpu_fixture asked");
+            gpu.lost.mark("Lost: ui.gpu_fixture");
+        }
         self.watch_device();
+        self.continue_recovery(ctx);
         self.prove_full_graphics(ctx);
         // The design on screen is the one whose commands a crash report replays.
         self.solve.session.crash_journal = solidcraft_engine::crash::enabled();
@@ -320,7 +342,12 @@ impl eframe::App for App {
                 self.come_forward.start(std::time::Instant::now());
             }
         }
-        self.come_forward.tick(ctx, _frame);
+        // The field, not `window_handle`: `come_forward` is borrowed mutably beside it.
+        let window: &dyn raw_window_handle::HasWindowHandle = match &self.native_window {
+            Some(window) => window.as_ref(),
+            None => &*frame,
+        };
+        self.come_forward.tick(ctx, window);
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
             self.solve.open_chosen_file(&f);
@@ -350,7 +377,7 @@ impl eframe::App for App {
         // The file chooser that opened is not the desktop's own: the user has to be told (#10159).
         #[cfg(target_os = "linux")]
         if let Some(reason) = desktop_chooser::take_reason() {
-            let text = self.solve.tr(reason).to_string();
+            let text = self.solve.tr_by_id(reason).to_string();
             self.solve.set_status(text, false);
         }
         self.dialog_folder.design(self.solve.session.path.as_deref());
@@ -387,10 +414,13 @@ impl eframe::App for App {
         let quiet = matches!(event, winit::event::DeviceEvent::MouseMotion { .. }) && self.solve.viewport.quiet_motion.is_some();
         quiet.then_some(false)
     }
-    /// The frame's input before egui reads it: the release of a press handed to a window move
-    /// or resize, the macOS menu and full-screen fixes, the 3D mouse, then the app's own hook.
+    /// The frame's input before egui reads it: queued pointer motion joined, the release of a
+    /// press handed to a window move or resize, the macOS menu and full-screen fixes, the 3D
+    /// mouse, then the app's own hook.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // First: the release of a press the last frame handed to a window move or resize (#13334).
+        // Before anything adds events: the platform's queued pointer motion, joined.
+        solidcraft_ui_egui::window_chrome::collapse_pointer_motion(ctx, raw);
+        // Then the release of a press the last frame handed to a window move or resize (#13334).
         solidcraft_ui_egui::window_chrome::release_press_taken_by_os(ctx, raw);
         // A native dialog or lost focus may have kept a release (#16460).
         solidcraft_ui_egui::window_chrome::release_stale_input(ctx, raw);
@@ -422,9 +452,10 @@ impl eframe::App for App {
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if std::mem::take(&mut self.clear_stored_background)
+        if self.clear_stored_background
             && let Some(storage) = frame.storage_mut()
         {
+            self.clear_stored_background = false;
             clear_stored_background(storage);
         }
         // Logic-only control updates cannot present a frame or complete startup.
@@ -434,7 +465,12 @@ impl eframe::App for App {
             // Before the window is shown: its title bar must be within reach (window_fit.rs).
             #[cfg(target_os = "windows")]
             if self.window_frames == 1 {
-                fit_window_to_work_area(ctx, frame);
+                // eframe's `Frame`, or our own runner's window, whose `Frame` has none.
+                let window: &dyn raw_window_handle::HasWindowHandle = match &self.native_window {
+                    Some(window) => window.as_ref(),
+                    None => &*frame,
+                };
+                fit_window_to_work_area(ctx, window);
             }
             mark(if self.window_frames == 1 { "first frame begins" } else { "second frame begins (first presented)" });
             ctx.request_repaint();
@@ -526,12 +562,9 @@ impl eframe::App for App {
         if later {
             ui.ctx().request_repaint_after(self.prefs_writer.check_later(now));
         }
-        if self.prefs_writer.due(input, now)
-            && let Some(storage) = frame.storage_mut()
-            && let Ok(prefs) = self.prefs_for_storage(storage)
-            && let Some(wait) = self.prefs_writer.store(storage, prefs, now)
-        {
-            ui.ctx().request_repaint_after(wait);
+        self.settings_input |= input;
+        if let Some(storage) = frame.storage_mut() {
+            self.write_settings(ui.ctx(), storage, now);
         }
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -549,10 +582,15 @@ impl eframe::App for App {
     }
     /// The app is closing: work still running beside the window ends first, then the session.
     fn on_exit(&mut self) {
+        // The quit is under way: a crash from here on (a driver tearing down) starts nothing again.
+        watchdog::leaving();
         // Closed from the start page before the 3D view was ready: as a close from the starting
-        // page, a close the user asked for is no failed start (#1210).
+        // page, a close the user asked for is no failed start (#1210), nor is an OOM loss (#23651).
         if let Some(dir) = self.starting.take() {
-            startup::closed_while_starting(&dir, self.gpu.as_ref().is_none_or(|g| g.lost_at.is_none()));
+            startup::closed_while_starting(
+                &dir,
+                self.gpu.as_ref().is_none_or(|g| g.lost_at.is_none() || device_lost::is_out_of_memory(Some(&g.reason))),
+            );
         }
         // A full-graphics launch closing normally did not fail (a lost device took the record).
         if self.gpu.as_ref().is_none_or(|g| g.lost_at.is_none())
@@ -607,7 +645,8 @@ impl Drop for App {
         if let Some(gpu) = &self.gpu
             && let Some(lost_at) = gpu.lost_at
         {
-            device_lost::restart(gpu.restart_on_software, lost_at, &gpu.reason, &self.unkept);
+            let software = device_lost::restart_on_software(gpu.after_loss, gpu.cpu_renderer, Some(&gpu.reason));
+            device_lost::restart(software, lost_at, &gpu.reason, &self.unkept);
             // The window's GPU surface is still to be dropped, and on a lost device that may
             // never return (#9044).
             device_lost::end();
@@ -699,8 +738,10 @@ fn graphics_restart_args(args: impl IntoIterator<Item = String>) -> Vec<String> 
 /// The window's graphics device, watched for its loss.
 struct LostWatch {
     lost: solidcraft_ui_egui::gpu::DeviceLost,
-    /// Where the next start runs once this device is lost ([`device_lost::restart_on_software`]).
-    restart_on_software: bool,
+    /// Whether this launch already followed a recent non-OOM device loss.
+    after_loss: bool,
+    /// Whether this launch runs on the software renderer.
+    cpu_renderer: bool,
     /// When the loss was seen: the app is closing to start again.
     lost_at: Option<u64>,
     /// Why, as wgpu said it: passed to the next start ([`device_lost::REASON_ENV`]).
@@ -708,6 +749,21 @@ struct LostWatch {
 }
 
 impl App {
+    /// Write a pass's settings changes to the settings file (#8275), as `ui` does with eframe's
+    /// `Frame::storage_mut`; our own window runner calls it with its file after each pass
+    /// (`own_runner`).
+    pub(crate) fn write_settings(&mut self, ctx: &egui::Context, storage: &mut dyn eframe::Storage, now: std::time::Instant) {
+        if std::mem::take(&mut self.clear_stored_background) {
+            clear_stored_background(storage);
+        }
+        let input = std::mem::take(&mut self.settings_input);
+        if self.prefs_writer.due(input, now)
+            && let Ok(prefs) = self.prefs_for_storage(storage)
+            && let Some(wait) = self.prefs_writer.store(storage, prefs, now)
+        {
+            ctx.request_repaint_after(wait);
+        }
+    }
     fn prefs_for_storage(&self, storage: &dyn eframe::Storage) -> Result<String, String> {
         self.solve.try_prefs().or_else(|reason| {
             log::warn!("Panel layout changes were not saved: {reason}");
@@ -722,6 +778,31 @@ impl App {
     fn watch_device(&mut self) {
         let Some(gpu) = self.gpu.as_mut().filter(|g| g.lost_at.is_none() && g.lost.is_lost()) else { return };
         let reason = gpu.lost.reason().unwrap_or_default();
+        let oom = device_lost::is_out_of_memory(Some(&reason));
+        // On our own runner, once the app is up: a new device for the same windows, and the app
+        // keeps everything (`device_recovery`).
+        if self.up && self.recovery.available() {
+            let software = self.recovery.lost();
+            log::error!("graphics: the device was lost ({reason}); making a new one (loss {} this session)", self.recovery.losses);
+            solidcraft_engine::note!("SolidCraft graphics: the device was lost ({reason}); making a new one, software {software}");
+            // No crash: the session goes on and nothing closed. The loss is still kept, as a report
+            // of its own kind (`device_lost_recovered`, with the renderer), so it can be counted.
+            solidcraft_engine::crash::device_lost_recovered(&reason);
+            solidcraft_engine::crash::phase(&format!("graphics device lost, making a new one: {reason}"));
+            // A full-graphics launch that lost its device failed, recovered or not.
+            self.full_graphics_up = None;
+            if let Some(path) = self.safe_graphics_record.take() {
+                let update = if oom { startup::SafeGraphics::closed_normally } else { startup::SafeGraphics::lost_device };
+                if let Err(reason) = startup::update_safe_graphics(&path, update) {
+                    log::warn!("graphics: safe graphics record not saved: {reason}");
+                }
+            }
+            gpu.reason = reason;
+            self.recovery.lost = self.gpu.take();
+            self.recovery.setup = None;
+            self.gpu_job = None;
+            return;
+        }
         log::error!("graphics: the device was lost ({reason}); closing to start again");
         solidcraft_engine::note!("SolidCraft graphics: the device was lost ({reason}); starting again");
         // A report the next start offers, as it does a crash's, with this run's renderer and log
@@ -731,11 +812,64 @@ impl App {
         gpu.lost_at = Some(device_lost::now_secs());
         gpu.reason = reason;
         self.solve.quit_requested = true;
-        // A full-graphics launch that lost its device failed, even after it proved itself.
-        if let Some(path) = self.safe_graphics_record.take()
-            && let Err(reason) = startup::update_safe_graphics(&path, startup::SafeGraphics::lost_device)
-        {
-            log::warn!("graphics: safe graphics record not saved: {reason}");
+        // A full-graphics launch that lost its device to a driver reset failed, even after it
+        // proved itself. An out-of-memory loss is not a driver failure: clear the trial flag
+        // instead of forcing the next launch onto software rendering (#23651).
+        if let Some(path) = self.safe_graphics_record.take() {
+            let update = if oom { startup::SafeGraphics::closed_normally } else { startup::SafeGraphics::lost_device };
+            if let Err(reason) = startup::update_safe_graphics(&path, update) {
+                log::warn!("graphics: safe graphics record not saved: {reason}");
+            }
+        }
+    }
+
+    /// The runner made a new device after a loss (`device_recovery`): watch it and set the 3D view
+    /// up on it as the start did. None could be made: close and start again, as before.
+    pub(crate) fn device_recreated(&mut self, render_state: Option<&eframe::egui_wgpu::RenderState>) {
+        let Some(rs) = render_state else {
+            log::error!("graphics: no new device could be made; closing to start again");
+            solidcraft_engine::note!("SolidCraft graphics: no new device could be made; starting again");
+            if let Some(lost) = self.recovery.lost.take() {
+                lost.lost.mark("no new device could be made");
+                self.gpu = Some(lost);
+            }
+            self.recovery.reset = None;
+            self.watch_device();
+            return;
+        };
+        let software = self.recovery.on_software || rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu;
+        // The fallback (the software renderer) may be what was made.
+        self.recovery.on_software = software;
+        let (after_loss, cpu_renderer) = self.recovery.lost.as_ref().map_or((true, software), |l| (l.after_loss, l.cpu_renderer || software));
+        solidcraft_ui_egui::gpu::log_window_errors(rs);
+        self.gpu = Some(LostWatch {
+            lost: solidcraft_ui_egui::gpu::watch_window(rs, 1).lost,
+            after_loss,
+            cpu_renderer,
+            lost_at: None,
+            reason: String::new(),
+        });
+        self.recovery.lost = None;
+        self.solve.device_replaced();
+        let inputs = self.recovery.inputs;
+        let saved_samples = recovery_msaa(self.solve.services.graphics_path.as_deref(), inputs.safe_mode);
+        let setup = gpu_setup(&mut self.solve, rs, saved_samples, inputs.safe, inputs.cpu_renderer || software);
+        self.recovery.setup = Some(setup);
+        self.solve.graphics.replaced = self.recovery.losses;
+        self.solve.graphics.software = software;
+        let message = self.recovery.message(self.recovery.switched);
+        log::warn!("graphics: {message}");
+        self.solve.set_status(message, false);
+    }
+
+    /// The 3D view's setup on a new device, a step a frame until it is done (`view_step`).
+    fn continue_recovery(&mut self, ctx: &egui::Context) {
+        let Some(setup) = self.recovery.setup.take() else { return };
+        if view_step(self, ctx, &setup) {
+            // Running again: a crash from now on is no startup crash.
+            solidcraft_engine::crash::phase(solidcraft_engine::crash::RUNNING);
+        } else {
+            self.recovery.setup = Some(setup);
         }
     }
 
@@ -1025,7 +1159,7 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
             for (_, exts) in &plugins {
                 everything.extend(exts.iter().map(String::as_str).filter(|e| !io::formats::open_extensions(true).contains(e)));
             }
-            dialog = dialog.add_filter(solidcraft_ui_text::tr("file.open.drawing_filter"), &case_variants(&everything));
+            dialog = dialog.add_filter(solidcraft_ui_egui::tr!("file.open.drawing_filter"), &case_variants(&everything));
             for (label, exts) in io::formats::import_filters(true) {
                 dialog = dialog.add_filter(label, &case_variants(&exts));
             }
@@ -1146,6 +1280,7 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
         easyprint_upload: Some(std::sync::Arc::new(easyprint_upload)),
         browser_files: None,
         agent_http: Some(std::sync::Arc::new(agent_http)),
+        agent_http_stream: Some(std::sync::Arc::new(agent_http_stream)),
         secrets: Some(std::sync::Arc::new(Keychain("SolidCraft agent chat"))),
         tickets_http: Some(std::sync::Arc::new(tickets_http)),
         #[cfg(feature = "usage-stats")]
@@ -1166,7 +1301,9 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x08000000);
             }
-            let _ = command.spawn();
+            if let Ok(mut child) = command.spawn() {
+                std::thread::spawn(move || child.wait());
+            }
         })),
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
@@ -1174,40 +1311,14 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
     }
 }
 
-/// HTTPS GET for the update check (docs/updates.md): certificates from the operating system, a
-/// 15 s limit, at most 1 MB, and no headers beyond what GitHub requires (a User-Agent without
-/// the version or anything about this machine, and the API's media type).
+/// HTTPS GET for the update check, using the engine's shared GitHub client.
 fn http_get(url: &str) -> Result<Vec<u8>, solidcraft_ui_egui::update::FetchError> {
-    use solidcraft_ui_egui::update::FetchError;
-    let mut response = http_call(url, std::time::Duration::from_secs(15))?;
-    response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| FetchError::Failed(e.to_string()))
+    solidcraft_engine::plugin::github_http::get(url)
 }
 
-/// HTTPS download of an update package to `to` (docs/updates.md), reporting progress; stops when
-/// `progress` returns false. The caller verifies the file.
+/// HTTPS download of an update package, using the engine's shared GitHub client.
 fn http_download(url: &str, to: &std::path::Path, progress: &dyn Fn(u64, Option<u64>) -> bool) -> Result<(), solidcraft_ui_egui::update::FetchError> {
-    use solidcraft_ui_egui::update::FetchError;
-    use std::io::{Read, Write};
-    let fail = |e: String| FetchError::Failed(e);
-    let mut response = http_call(url, std::time::Duration::from_secs(30 * 60))?;
-    let total = response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    let mut body = response.body_mut().with_config().limit(solidcraft_ui_egui::update::install::MAX_PACKAGE).reader();
-    let mut file = std::fs::File::create(to).map_err(|e| fail(format!("{}: {e}", to.display())))?;
-    let mut buf = vec![0u8; 1 << 16];
-    let mut done = 0u64;
-    loop {
-        let n = body.read(&mut buf).map_err(|e| fail(e.to_string()))?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(buf.get(..n).unwrap_or_default()).map_err(|e| fail(format!("{}: {e}", to.display())))?;
-        done += n as u64;
-        if !progress(done, total) {
-            return Err(fail("cancelled".into()));
-        }
-    }
-    file.sync_all().map_err(|e| fail(format!("{}: {e}", to.display())))?;
-    Ok(())
+    solidcraft_engine::plugin::github_http::download(url, to, progress)
 }
 
 /// HTTPS GET for Workshop links (docs/workshop-links.md): workshop.solidcraft.io only, no
@@ -1244,10 +1355,10 @@ fn workshop_get(url: &str) -> Result<solidcraft_ui_egui::workshop::Signed, Strin
     Ok(solidcraft_ui_egui::workshop::Signed { body, signature, key_id })
 }
 
-/// HTTP for the agent chat's API agents (OpenAI-compatible endpoints, docs/agent-chat.md): to the
-/// URL the user configured, which may be plain HTTP on this computer (Ollama, LM Studio). No
-/// redirects (a key must not follow one elsewhere), at most 16 MB back.
-fn agent_http(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Result<(u16, Vec<u8>), String> {
+/// Shared `ureq` transport for the agent chat's API agents (OpenAI-compatible and
+/// Anthropic-compatible endpoints): plain HTTP allowed for localhost, no redirects (a key must
+/// not follow one elsewhere).
+fn agent_http_response(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Result<ureq::http::Response<ureq::Body>, String> {
     use std::time::Duration;
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -1262,7 +1373,7 @@ fn agent_http(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Resul
         .max_redirects(0)
         .build()
         .into();
-    let mut response = if r.method == "POST" {
+    if r.method == "POST" {
         let mut req = agent.post(&r.url);
         for (k, v) in &r.headers {
             req = req.header(k, v);
@@ -1275,10 +1386,53 @@ fn agent_http(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Resul
         }
         req.call()
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+/// HTTP for the agent chat's API agents (OpenAI-compatible endpoints, docs/agent-chat.md): to the
+/// URL the user configured, which may be plain HTTP on this computer (Ollama, LM Studio). No
+/// redirects (a key must not follow one elsewhere), at most 16 MB back.
+fn agent_http(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Result<(u16, Vec<u8>), String> {
+    let mut response = agent_http_response(r)?;
     let status = response.status().as_u16();
     let body = response.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())?;
     Ok((status, body))
+}
+
+/// Streaming SSE HTTP for the agent chat's API agents: delivers lines to `on_line` as they arrive
+/// when the server answers `200` with `text/event-stream`, stopping immediately when `on_line`
+/// returns `false` (cancellation). Non-SSE or error responses fall back to reading the full body.
+fn agent_http_stream(
+    r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> Result<solidcraft_ui_egui::agent_chat::backend::HttpStreamResponse, String> {
+    use solidcraft_ui_egui::agent_chat::backend::HttpStreamResponse;
+    use std::io::BufRead;
+    let mut response = agent_http_response(r)?;
+    let status = response.status().as_u16();
+    let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if status == 200 && content_type.to_ascii_lowercase().contains("text/event-stream") {
+        let reader = response.body_mut().with_config().limit(64 << 20).reader();
+        let mut lines = std::io::BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match lines.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if !on_line(trimmed) {
+                        break;
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(HttpStreamResponse { status, content_type, streamed: true, body: Vec::new() })
+    } else {
+        let body = response.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())?;
+        Ok(HttpStreamResponse { status, content_type, streamed: false, body })
+    }
 }
 
 /// Open with EasyPrint: upload the model to Printables' import endpoint on a worker and answer on
@@ -1305,7 +1459,47 @@ struct Keychain(&'static str);
 
 impl Keychain {
     fn entry(&self, id: &str) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(self.0, id).map_err(|e| e.to_string())
+        keyring::Entry::new(self.0, id).map_err(keychain_error)
+    }
+}
+
+/// A missing Linux Secret Service is different from a locked wallet or a rejected key.
+/// Give the user a recovery step without changing the secure storage backend.
+fn keychain_message(detail: String, linux: bool) -> String {
+    if linux
+        && (detail.contains("org.freedesktop.DBus.Error.ServiceUnknown")
+            || detail.contains("org.freedesktop.DBus.Error.NameHasNoOwner")
+            || detail.contains("no secret service provider or dbus session found"))
+    {
+        format!(
+            "The Linux Secret Service is unavailable. Restore your desktop's D-Bus session. Start a Secret Service provider. On KDE Plasma, enable the Secret Service API in KWallet settings, then sign out and back in. Details: {detail}"
+        )
+    } else {
+        detail
+    }
+}
+
+fn keychain_error(error: keyring::Error) -> String {
+    keychain_message(error.to_string(), cfg!(target_os = "linux"))
+}
+
+#[cfg(test)]
+#[test]
+fn unavailable_linux_keyring_names_the_recovery_step() {
+    for error in [
+        "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+        "org.freedesktop.DBus.Error.NameHasNoOwner: no service owns the name",
+        "no secret service provider or dbus session found",
+    ] {
+        let message = keychain_message(error.into(), true);
+        assert!(message.contains("D-Bus session"));
+        assert!(message.contains("Start a Secret Service provider"));
+        assert!(message.contains("KWallet"));
+        assert!(message.ends_with(error));
+        assert_eq!(keychain_message(error.into(), false), error);
+    }
+    for error in ["wallet is locked", "permission denied", "other keyring failure"] {
+        assert_eq!(keychain_message(error.into(), true), error);
     }
 }
 
@@ -1383,55 +1577,18 @@ impl solidcraft_ui_egui::agent_chat::backend::Secrets for Keychain {
         match self.entry(id)?.get_password() {
             Ok(p) => Ok(Some(p)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(keychain_error(e)),
         }
     }
     fn set(&self, id: &str, secret: &str) -> Result<(), String> {
-        self.entry(id)?.set_password(secret).map_err(|e| e.to_string())
+        self.entry(id)?.set_password(secret).map_err(keychain_error)
     }
     fn delete(&self, id: &str) -> Result<(), String> {
         match self.entry(id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(keychain_error(e)),
         }
     }
-}
-
-/// One GET to GitHub: a 200 answer, or why not (rate limits included).
-fn http_call(url: &str, timeout: std::time::Duration) -> Result<ureq::http::Response<ureq::Body>, solidcraft_ui_egui::update::FetchError> {
-    use solidcraft_ui_egui::update::FetchError;
-    use std::time::Duration;
-    let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .https_only(true)
-        .http_status_as_error(false)
-        .timeout_global(Some(timeout))
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .user_agent("SolidCraft-update-check")
-        .max_redirects(3)
-        .build()
-        .into();
-    let response = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .call()
-        .map_err(|e| FetchError::Failed(e.to_string()))?;
-    let status = response.status().as_u16();
-    let header = |k: &str| response.headers().get(k).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
-    if status == 429 || (status == 403 && (header("x-ratelimit-remaining") == Some(0) || header("retry-after").is_some())) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let retry_after_s = header("retry-after").or_else(|| header("x-ratelimit-reset").map(|reset| reset.saturating_sub(now))).unwrap_or(3600);
-        return Err(FetchError::RateLimited { retry_after_s });
-    }
-    if status != 200 {
-        return Err(FetchError::Failed(format!("GitHub answered HTTP {status}")));
-    }
-    Ok(response)
 }
 
 /// The per-user settings folder: eframe's storage (`app.ron`) and the anti-aliasing preference.
@@ -1530,10 +1687,19 @@ fn scene_sample_choices(depth_bits: u8, stencil_bits: u8, query: impl FnOnce(Opt
 
 /// An explicitly saved anti-aliasing choice, absent until Graphics changes it.
 fn msaa() -> Option<u16> {
-    graphics()
-        .and_then(|v| v.get("msaa").and_then(serde_json::Value::as_u64))
-        .and_then(|m| u16::try_from(m).ok())
-        .filter(|m| [1, 2, 4, 8].contains(m))
+    graphics().as_ref().and_then(msaa_in)
+}
+
+/// The anti-aliasing choice in the contents of `graphics.json`.
+fn msaa_in(graphics: &serde_json::Value) -> Option<u16> {
+    graphics.get("msaa").and_then(serde_json::Value::as_u64).and_then(|m| u16::try_from(m).ok()).filter(|m| [1, 2, 4, 8].contains(m))
+}
+
+/// The anti-aliasing a new device is set up with after a lost one: the choice saved now, which
+/// Graphics may have changed since the start. None in safe mode, as at the start.
+fn recovery_msaa(graphics_path: Option<&str>, safe_mode: bool) -> Option<u16> {
+    let text = std::fs::read_to_string(graphics_path.filter(|_| !safe_mode)?).ok()?;
+    serde_json::from_str(&text).ok().as_ref().and_then(msaa_in)
 }
 
 /// Windows and Linux: no OS title bar; the application bar is the title bar
@@ -1594,7 +1760,44 @@ impl Drop for DriverClient {
     }
 }
 
+/// Ends the process with the CLI's status.
+///
+/// `main` returns the window's [`eframe::Result`], which carries no status of its own, and
+/// `process::exit` skips the flush the runtime does when `main` returns.
+#[cfg(unix)]
+fn cli_exit(code: std::process::ExitCode) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(if code == std::process::ExitCode::SUCCESS { 0 } else { 1 })
+}
+
 fn main() -> eframe::Result {
+    // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
+    // before anything else: no window, no crash handler, nothing written.
+    if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
+        let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
+        gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
+    }
+    // One engine binary serves the window and the CLI on macOS, Linux and FreeBSD: each package's
+    // `solidcraft-cli` starts this program with `--cli` (packaging/*/package.*). Windows keeps the
+    // real CLI, which must start on a headless Server Core box. The CLI never enters the watchdog:
+    // it has no window to lose and no design to restore.
+    #[cfg(unix)]
+    if solidcraft_cli::invoked_as_cli() {
+        cli_exit(solidcraft_cli::run());
+    }
+    // macOS: the helper that starts the app again after a crash; it never shows anything.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == watchdog::WATCH_ARG) {
+        watchdog::helper();
+    }
+    // Windows and Linux: a launch that opens the app runs it as a child and starts it again after
+    // a crash (returns only in that child, or when not watching).
+    #[cfg(not(target_os = "macos"))]
+    watchdog::supervise();
+    // A start after a crash: open what the crashed run had open.
+    let restart = watchdog::claim().flatten();
     #[cfg(target_os = "macos")]
     objc2_foundation::NSProcessInfo::processInfo().setProcessName(objc2_foundation::ns_string!("SolidCraft"));
     mark("main");
@@ -1682,6 +1885,15 @@ fn main() -> eframe::Result {
             _ => files.push(a),
         }
     }
+    // A start after a crash comes back to the crashed run's designs, not to the files and link the
+    // first start was given (opening one may be what crashed it); with no record of them it opens
+    // those files again. Safe mode, asked for, recovers nothing by itself.
+    let restore: Option<Vec<solidcraft_engine::recovery::Run>> = restart.as_ref().filter(|r| r.restore && !safe_mode).map(|r| r.crashed.clone());
+    let launch_files = if restart.is_some() { std::mem::take(&mut files) } else { Vec::new() };
+    let launch_read_only: Vec<String> = if read_only { launch_files.iter().map(|f| single_instance::absolute(f)).collect() } else { Vec::new() };
+    if restart.is_some() {
+        links.clear();
+    }
     // Files given while SolidCraft already runs open in that window, and this launch ends (#18055).
     // Not with a control port, the sample or safe mode, which want a window of their own; no answer
     // within a moment starts normally.
@@ -1760,26 +1972,50 @@ fn main() -> eframe::Result {
     let backend_note = backend_launch.note;
     // The launch before this one closed because its graphics device was lost (`App::watch_device`).
     let after_loss = device_lost::recent(std::env::var(device_lost::LOST_ENV).ok().as_deref(), device_lost::now_secs());
+    let loss_reason = after_loss.then(|| std::env::var(device_lost::REASON_ENV).ok()).flatten();
+    let loss_oom_flag = after_loss.then(|| std::env::var(device_lost::OOM_ENV).ok()).flatten();
+    let after_oom_loss = after_loss && device_lost::was_out_of_memory(loss_oom_flag.as_deref(), loss_reason.as_deref());
+    let after_driver_loss = after_loss && !after_oom_loss;
     // The launch before closed itself and couldn't keep every unsaved change (`App::on_exit`).
     let unkept = std::env::var(startup::UNKEPT_ENV).ok();
     if let Some(designs) = unkept.as_deref().filter(|u| !u.trim().is_empty()) {
         log::warn!("recovery: the last launch couldn't keep unsaved changes of {designs}");
     }
     if after_loss {
-        let reason = std::env::var(device_lost::REASON_ENV).ok();
-        if let Some(reason) = device_lost::reason(reason.as_deref()) {
+        if let Some(reason) = device_lost::reason(loss_reason.as_deref()) {
             log::warn!("graphics: the last launch lost its device ({reason})");
         }
-        notes.push(device_lost::note(cpu_renderer, reason.as_deref(), unkept.as_deref()));
+        notes.push(device_lost::note(cpu_renderer, after_oom_loss, loss_reason.as_deref(), unkept.as_deref()));
     }
     // Safe graphics mode: after a launch that failed to come up or lost its device, or when asked
     // for, this one starts on the plain path (`startup::SafeGraphics`). Decided and saved before
-    // any graphics device is created, so a launch that dies in the driver counts.
+    // any graphics device is created, so a launch that dies in the driver counts. An out-of-memory
+    // loss does not force safe graphics / software rendering (#23651).
+    // Failures are counted per app build and graphics drivers: an update of either tries the
+    // graphics driver again (#24655).
     let tracked = control_port.is_none();
-    let previous_failed = failed_starts > 0 || after_loss;
+    let previous_failed = failed_starts > 0 || after_driver_loss;
+    let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT, gpu_probe::drivers_fingerprint());
     let safe_graphics = match backend_path_for_safe.as_ref() {
-        Some(path) => match startup::update_safe_graphics(path, |record| record.begin(previous_failed, tracked, safe_mode)) {
-            Ok(reason) => reason,
+        Some(path) => match startup::update_safe_graphics(path, |record| {
+            if let Some((failures, sticky)) = record.for_build(&safe_build) {
+                log::info!(
+                    "graphics: forgot {failures} failed full-graphics launch(es){} from another build or other graphics drivers; trying the graphics driver again",
+                    if sticky { " that kept safe graphics mode on" } else { "" }
+                );
+            }
+            let reason = record.begin(previous_failed, tracked, safe_mode);
+            (reason, record.failures)
+        }) {
+            Ok((reason, failures)) => {
+                if let Some(reason) = reason {
+                    log::warn!(
+                        "graphics: {}; drawing on the software renderer",
+                        startup::safe_graphics_why(reason, failures, failed_starts, after_driver_loss)
+                    );
+                }
+                reason
+            }
             Err(reason) => {
                 log::warn!("graphics: safe graphics record not saved: {reason}");
                 (safe_mode || (tracked && previous_failed)).then_some(startup::SafeGraphicsReason::Failed)
@@ -1807,7 +2043,89 @@ fn main() -> eframe::Result {
     if safe {
         cpu_renderer = true;
     }
+    // The graphics start-up test (`gpu_probe`): the device the window would get, made and drawn
+    // with in a child process first. A driver that crashes, hangs or draws nothing there starts
+    // this launch on the software renderer instead of taking the app down.
+    // A launch that failed or lost its device: the next one on the graphics driver tests it again.
+    if previous_failed {
+        gpu_probe::forget(settings.as_deref());
+    }
+    let probe = if cpu_renderer {
+        gpu_probe::Choice::default()
+    } else {
+        let build = format!("{} {}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT);
+        let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
+        let choice = gpu_probe::run_for_launch(settings.as_deref(), backend_launch.backend.as_deref(), adapter.as_deref(), &build, previous_failed);
+        mark("graphics start-up test");
+        if !choice.waited.is_zero() {
+            solidcraft_engine::note!("SolidCraft graphics: start-up test took {:.0} ms", choice.waited.as_secs_f64() * 1000.0);
+        }
+        choice
+    };
+    let mut backend_attempt = backend_attempt;
+    if probe.software {
+        let why = probe.why.as_deref().unwrap_or_default();
+        log::warn!("graphics: the start-up test failed ({why}); using the software renderer");
+        solidcraft_engine::note!("SolidCraft graphics: start-up test failed ({why}); using the software renderer");
+        cpu_renderer = true;
+        // A newly chosen API that failed the test goes back to the one before; it is not
+        // confirmed by a launch that ran on the software renderer.
+        if let Some((path, attempt)) = backend_attempt.take()
+            && let Err(reason) = startup::rollback_backend_start(&path, &attempt)
+        {
+            log::warn!("graphics: could not restore the previous graphics API: {reason}");
+        }
+    }
+    let probe_note = probe
+        .why
+        .as_ref()
+        .filter(|_| probe.software)
+        .map(|why| format!("Using software rendering because the graphics driver failed a start-up test ({why})."));
+    let fallback_note = match (fallback_note, probe_note) {
+        (Some(note), Some(probe)) => Some(format!("{note} {probe}")),
+        (note, probe) => note.or(probe),
+    };
+    let probe_failed = probe.software;
+    // The full-graphics trial saved before the test is no attempt when the test picked software:
+    // the next launch must not count it as a failed one (`startup::SafeGraphics`).
+    if probe_failed
+        && tracked
+        && !safe
+        && let Some(path) = backend_path_for_safe.as_ref()
+        && let Err(reason) = startup::update_safe_graphics(path, startup::SafeGraphics::closed_normally)
+    {
+        log::warn!("graphics: safe graphics record not saved: {reason}");
+    }
+    let probe_confirm = probe.confirm.clone();
     let wgpu_options = wgpu_options(cpu_renderer, backend_launch.backend.as_deref());
+    // A start after a crash: the design files to reopen (those that stopped a start while being
+    // reopened left out, #5064), and what to say: what happened and whether anything was lost,
+    // from the crashed runs' records and the last one's journal, read before it becomes a report below.
+    let mut restore_files = Vec::new();
+    if let Some(restart) = &restart {
+        let mut behind = None;
+        if let (Some(runs), Some(dir)) = (&restore, solidcraft_engine::recovery::default_dir()) {
+            let stuck = solidcraft_engine::recovery::stuck_reopen(&dir);
+            if !stuck.is_empty() {
+                solidcraft_engine::recovery::clear_reopen(&dir);
+                notes.push(format!(
+                    "The last session stopped while reopening {}. It was not reopened this time; open it yourself if you need it.",
+                    stuck.join(", ")
+                ));
+            }
+            let reopen = watchdog::files_to_reopen(&dir, runs, &stuck);
+            behind = reopen.behind;
+            restore_files = if reopen.recorded {
+                reopen.files
+            } else {
+                launch_files.iter().map(|f| single_instance::absolute(f)).filter(|f| !stuck.contains(f)).collect()
+            };
+        }
+        let dead = restart.crashed.last().and_then(watchdog::dead_session);
+        let note = watchdog::note(restart, behind, dead.as_ref());
+        log::warn!("{note}");
+        notes.push(note);
+    }
     // Crashes leave a report in the crash folder (solidcraft_engine::crash, docs/crash-reports.md).
     let crashed = solidcraft_engine::crash::default_dir()
         .map(|dir| {
@@ -1827,6 +2145,8 @@ fn main() -> eframe::Result {
     native_crash::install();
     #[cfg(target_os = "macos")]
     native_crash_macos::install();
+    #[cfg(target_os = "macos")]
+    watchdog::start_helper(solidcraft_engine::crash::native_paths().map(|(native, _)| native), restart.as_ref());
     // Windows with only OpenGL to start: the system title bar instead of ours (#2063).
     let started = match &wgpu_options.wgpu_setup {
         eframe::egui_wgpu::WgpuSetup::CreateNew(setup) => setup.instance_descriptor.backends,
@@ -1906,7 +2226,8 @@ fn main() -> eframe::Result {
     let instance_dir = settings.clone();
     let attempt_in_app = backend_attempt.clone();
     // A tracked full-graphics launch reports how it went (`startup::SafeGraphics`).
-    let graphics_path_in_app = backend_path_for_safe.clone().filter(|_| !safe && tracked);
+    // Not a launch the start-up test put on the software renderer: it says nothing of full graphics.
+    let graphics_path_in_app = backend_path_for_safe.clone().filter(|_| !safe && tracked && !probe_failed);
     // A panic on the window's thread ends the app without `on_exit`; this disconnects from the
     // 3D mouse driver then too.
     #[cfg(target_os = "macos")]
@@ -1916,14 +2237,23 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "windows")]
     winit::platform::windows::set_touchpad_wheels(true);
     mark("run_native");
-    // eframe runs the window unless our own runner is asked for (`own_runner::ENV`).
-    let own_runner = own_runner::chosen();
+    // Our own runner runs the window, unless eframe is asked for or safe mode is on (`own_runner::chosen`).
+    let own_runner = own_runner::chosen(safe);
     #[cfg(all(unix, not(target_os = "macos")))]
     let own_x11 = x11;
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let own_x11 = false;
     let own_wake = wake.clone();
-    let creator: eframe::AppCreator<'_> = Box::new(move |cc: &eframe::CreationContext<'_>| {
+    // `native_window`: the main window when our own runner made it, whose `CreationContext` has
+    // none (`own_runner`); eframe's `CreationContext` has it otherwise.
+    let make = move |cc: &eframe::CreationContext<'_>,
+                     native_window: Option<std::sync::Arc<winit::window::Window>>|
+          -> Result<App, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(target_os = "windows")]
+        let creation_window: &dyn raw_window_handle::HasWindowHandle = match &native_window {
+            Some(window) => window.as_ref(),
+            None => cc,
+        };
         created_in_app.store(true, std::sync::atomic::Ordering::SeqCst);
         solidcraft_engine::crash::phase("app setup");
         mark("window and device ready");
@@ -1953,7 +2283,7 @@ fn main() -> eframe::Result {
         {
             // Windows: the taskbar button shows the mark even when slow first frames keep the
             // taskbar waiting for the window's icon.
-            if !native_frame::set_class_icon(cc) {
+            if !native_frame::set_class_icon(creation_window) {
                 solidcraft_engine::note!("SolidCraft window: no class icon; the taskbar may show a generic one");
             }
             // Every window that draws SolidCraft's title bar hands it to Windows: the main
@@ -1961,7 +2291,7 @@ fn main() -> eframe::Result {
             native_frame::register(&cc.egui_ctx);
             // The OS hit test offers the resize border, at the window's DPI, from the first
             // message (#1381).
-            app.native_resize_border = custom_titlebar && native_frame::install(cc);
+            app.native_resize_border = custom_titlebar && native_frame::install(creation_window);
             if custom_titlebar && !app.native_resize_border {
                 solidcraft_engine::note!("SolidCraft window: no native resize border; egui edge zones instead");
             }
@@ -1974,6 +2304,7 @@ fn main() -> eframe::Result {
         app.integrated_titlebar = cfg!(target_os = "macos");
         app.cpu_meshing = safe_mode || safe;
         app.safe_graphics = safe;
+        app.graphics_probe_failed = probe_failed;
         app.graphics_fallback = fallback_note.clone();
         let stored_ui = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(k)));
         restore_preferences(&mut app, stored_ui.as_deref(), graphics().as_ref(), safe_mode);
@@ -2002,53 +2333,22 @@ fn main() -> eframe::Result {
         mark("app state and prefs");
         // The window device's one lost callback, kept where the panels, the blur and the
         // pictures drawn on it look (`gpu::window_device`). egui draws 1x (`multisampling`).
+        // A GPU error before the 3D view's setup is logged, not wgpu's panic.
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            solidcraft_ui_egui::gpu::log_window_errors(rs);
+        }
         let gpu = cc.wgpu_render_state.as_ref().map(|rs| LostWatch {
             lost: solidcraft_ui_egui::gpu::watch_window(rs, 1).lost,
-            restart_on_software: device_lost::restart_on_software(after_loss, cpu_renderer),
+            after_loss: after_driver_loss,
+            cpu_renderer,
             lost_at: None,
             reason: String::new(),
         });
-        let gpu_setup = cc.wgpu_render_state.as_ref().map(|rs| {
-            app.services.graphics_adapters = rs
-                .available_adapters
-                .iter()
-                .map(|adapter| {
-                    let info = adapter.get_info();
-                    (info.name.clone(), format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend))
-                })
-                .collect();
-            let info = rs.adapter.get_info();
-            app.services.graphics_backend = match info.backend {
-                eframe::wgpu::Backend::Vulkan => Some("vulkan"),
-                eframe::wgpu::Backend::Dx12 => Some("dx12"),
-                eframe::wgpu::Backend::Gl => Some("gl"),
-                eframe::wgpu::Backend::Metal => Some("metal"),
-                _ => None,
-            };
-            if !app.preferences.graphics_adapter.is_empty() && !info.name.eq_ignore_ascii_case(app.preferences.graphics_adapter.as_str()) {
-                solidcraft_engine::note!(
-                    "SolidCraft graphics: preferred adapter {:?} was not used; using {:?} instead",
-                    app.preferences.graphics_adapter,
-                    info.name
-                );
-            }
-            let samples = scene_msaa_request(saved_samples);
-            // Read from the device itself: no second instance lists every adapter for it.
-            let float_depth = !safe && rs.device.features().contains(startup::FLOAT_DEPTH_STENCIL);
-            let depth_bits = if float_depth { FLOAT_DEPTH_BITS } else { DEPTH_BITS };
-            let supported = scene_sample_choices(depth_bits, STENCIL_BITS, |depth| {
-                solidcraft_ui_egui::gpu::supported_msaa_samples(&rs.adapter, &rs.device, rs.target_format, depth)
-            });
-            // Safe graphics draws the scene without anti-aliasing; the saved choice is kept. The
-            // software renderer draws 1x unless a level was chosen (#3321).
-            let software = cpu_renderer || info.device_type == eframe::wgpu::DeviceType::Cpu;
-            let scene_samples = if safe {
-                1
-            } else {
-                software_samples(scene_samples(info.backend, u32::from(samples), &supported), software, saved_samples.is_some())
-            };
-            GpuSetup { rs: rs.clone(), depth_bits, samples, supported, scene_samples }
-        });
+        // The window's adapter is the one the start-up test passed on, or the next launch tests again.
+        if let (Some(path), Some(rs)) = (&probe_confirm, cc.wgpu_render_state.as_ref()) {
+            gpu_probe::confirm(path, &rs.adapter.get_info());
+        }
+        let gpu_setup = cc.wgpu_render_state.as_ref().map(|rs| gpu_setup(&mut app, rs, saved_samples, safe, cpu_renderer));
         // `--control`/the environment name a port for this run; otherwise the preference (off
         // by default) opens its port, and turning it off or on later takes effect at once
         // (docs/control-protocol.md).
@@ -2089,10 +2389,15 @@ fn main() -> eframe::Result {
         let cleared_background = after_loss && !app.preferences.background_shader.is_empty();
         if cleared_background {
             let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-            notes.push(language.format("prefs.background_shader_after_loss", &[("name", &app.preferences.background_shader)]));
+            notes.push(solidcraft_ui_egui::tr!(language, "prefs.background_shader_after_loss", name = &app.preferences.background_shader));
             app.preferences.background_shader.clear();
         }
-        let files = if files.is_empty() && !sample && control_port.is_none() {
+        // After a crash: the design files the crashed run had open (its unsaved ones are recovered
+        // below), marked as reopening as the last session's are (#5064).
+        let files = if let (Some(_), Some(dir)) = (&restore, recovery_dir.as_deref()) {
+            solidcraft_engine::recovery::begin_reopen(dir, &restore_files);
+            restore_files
+        } else if files.is_empty() && !sample && control_port.is_none() {
             let (reopen, skipped) = solidcraft_ui_egui::documents::reopen_plan(&app, recovery_dir.as_deref());
             if !skipped.is_empty() {
                 let names: Vec<String> = skipped
@@ -2152,7 +2457,8 @@ fn main() -> eframe::Result {
                 // the files given at launch included.
                 solidcraft_ui_egui::open_elsewhere::start(app);
                 for (i, f) in files.iter().enumerate() {
-                    if i < read_only_count {
+                    // After a crash, the files the first start opened read-only open read-only again.
+                    if i < read_only_count || launch_read_only.contains(f) {
                         app.open_chosen_file_read_only(f);
                     } else {
                         app.open_chosen_file(f);
@@ -2177,13 +2483,26 @@ fn main() -> eframe::Result {
                 if let Some(dir) = recovery_dir.as_ref() {
                     solidcraft_ui_egui::recovery_ui::start(app, dir, std::time::Duration::MAX);
                     solidcraft_ui_egui::prefs::set_autosave(app);
+                    // The copies follow every change, so a start after a crash loses nothing.
+                    if let Some(autosave) = app.autosave.as_mut() {
+                        autosave.keep_current = true;
+                    }
+                    solidcraft_engine::recovery::prune_open_designs(dir);
+                    // After a crash: its unsaved designs come back without asking.
+                    if let Some(runs) = &restore {
+                        solidcraft_ui_egui::recovery_ui::restore_after_crash(app, runs);
+                    }
                     // Safe mode keeps autosaving but offers nothing: the entries wait for a normal start.
                     if safe_mode {
                         app.recoverable.clear();
                     }
                 }
                 // Tell the user about crashes since the last start (after the recovery offer is set up).
-                solidcraft_ui_egui::crash_ui::announce(app, &crashed);
+                // A start that restored the designs after a crash says so in its note instead of
+                // opening the crash report; the report is listed there as any other.
+                if restore.is_none() {
+                    solidcraft_ui_egui::crash_ui::announce(app, &crashed);
+                }
                 if !notes.is_empty() {
                     app.set_status(notes.join(" "), true);
                 }
@@ -2207,13 +2526,20 @@ fn main() -> eframe::Result {
                 mark("app created");
                 solidcraft_engine::crash::phase("first frame");
             });
-        Ok(Box::new(App {
+        Ok(App {
             // Before `app` moves: the settings as read, already on disk.
             prefs_writer: PrefsWriter::read(app.prefs()),
             clear_stored_background: cleared_background,
+            settings_input: false,
             solve: app,
             setup,
             gpu_job: None,
+            recovery: device_recovery::Recovery {
+                software: Some(software_wgpu_options),
+                inputs: device_recovery::Inputs { safe, safe_mode, cpu_renderer },
+                on_software: cpu_renderer,
+                ..Default::default()
+            },
             starting,
             backend_attempt: attempt_in_app,
             safe_graphics_record: graphics_path_in_app,
@@ -2223,6 +2549,7 @@ fn main() -> eframe::Result {
             up: false,
             take_focus_unwanted: control_port.is_some(),
             come_forward: come_forward::ComeForward::default(),
+            native_window,
             gpu,
             unkept: Vec::new(),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -2236,9 +2563,13 @@ fn main() -> eframe::Result {
             window_move,
             #[cfg(target_os = "windows")]
             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
-        }))
-    });
-    let result = if own_runner { own_runner::run(options, creator, own_x11, &own_wake) } else { eframe::run_native("SolidCraft", options, creator) };
+        })
+    };
+    let result = if own_runner {
+        own_runner::run(options, make, own_x11, &own_wake)
+    } else {
+        eframe::run_native("SolidCraft", options, Box::new(move |cc| make(cc, None).map(|app| Box::new(app) as Box<dyn eframe::App>)))
+    };
     control_server::remove_token_file();
     single_instance::stop();
     match result {
@@ -2258,6 +2589,49 @@ struct GpuSetup {
     supported: Vec<u32>,
     /// The scene's sample count, from both.
     scene_samples: u32,
+}
+
+/// The window device's setup for the 3D view (adapters for Preferences, the API, the depth format
+/// and the sample counts), at the start and for a new device after a lost one
+/// (`device_recovery`). `saved_samples`: the anti-aliasing the settings ask for; `safe`: safe
+/// graphics mode; `cpu_renderer`: the launch chose the software renderer.
+fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samples: Option<u16>, safe: bool, cpu_renderer: bool) -> GpuSetup {
+    app.services.graphics_adapters = rs
+        .available_adapters
+        .iter()
+        .map(|adapter| {
+            let info = adapter.get_info();
+            (info.name.clone(), format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend))
+        })
+        .collect();
+    let info = rs.adapter.get_info();
+    app.services.graphics_backend = match info.backend {
+        eframe::wgpu::Backend::Vulkan => Some("vulkan"),
+        eframe::wgpu::Backend::Dx12 => Some("dx12"),
+        eframe::wgpu::Backend::Gl => Some("gl"),
+        eframe::wgpu::Backend::Metal => Some("metal"),
+        _ => None,
+    };
+    if !app.preferences.graphics_adapter.is_empty() && !info.name.eq_ignore_ascii_case(app.preferences.graphics_adapter.as_str()) {
+        solidcraft_engine::note!(
+            "SolidCraft graphics: preferred adapter {:?} was not used; using {:?} instead",
+            app.preferences.graphics_adapter,
+            info.name
+        );
+    }
+    let samples = scene_msaa_request(saved_samples);
+    // Read from the device itself: no second instance lists every adapter for it.
+    let float_depth = !safe && rs.device.features().contains(startup::FLOAT_DEPTH_STENCIL);
+    let depth_bits = if float_depth { FLOAT_DEPTH_BITS } else { DEPTH_BITS };
+    let supported = scene_sample_choices(depth_bits, STENCIL_BITS, |depth| {
+        solidcraft_ui_egui::gpu::supported_msaa_samples(&rs.adapter, &rs.device, rs.target_format, depth)
+    });
+    // Safe graphics draws the scene without anti-aliasing; the saved choice is kept. The
+    // software renderer draws 1x unless a level was chosen (#3321).
+    let software = cpu_renderer || info.device_type == eframe::wgpu::DeviceType::Cpu;
+    let scene_samples =
+        if safe { 1 } else { software_samples(scene_samples(info.backend, u32::from(samples), &supported), software, saved_samples.is_some()) };
+    GpuSetup { rs: rs.clone(), depth_bits, samples, supported, scene_samples }
 }
 
 /// The 3D view's setup (#1210): the shader compile runs on a [`Worker`] beside the window, whose
@@ -2284,7 +2658,10 @@ fn view_step(a: &mut App, ctx: &egui::Context, gpu: &GpuSetup) -> bool {
             info.name,
             info.device_type
         );
-        solidcraft_engine::crash::phase("viewport pipelines (shader compile)");
+        // A new device after a loss is no startup step (`device_recovery`).
+        if !a.up {
+            solidcraft_engine::crash::phase("viewport pipelines (shader compile)");
+        }
         // Home's pictures, drawn off the window thread, wait for the renderer the compile installs.
         solidcraft_engine::capture::coming(true);
         a.solve.viewport.gpu_preparing = true;
@@ -2335,10 +2712,18 @@ fn gpu_ready(a: &mut App, gpu: &GpuSetup, built: solidcraft_ui_egui::WgpuBuilt) 
     ));
 }
 
+/// The software renderer's window setup, for a lost device replaced in this process
+/// (`device_recovery`); made only then.
+fn software_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    wgpu_options(true, None)
+}
+
 /// The window's graphics setup: eframe's own (`WgpuConfiguration::default()`), which lets wgpu
-/// pick the backends (`WGPU_BACKEND`, else every one it was built with) and the adapter (a
-/// high-performance one, `WGPU_POWER_PREF` aside), with wgpu's default limits, flags and
-/// present mode. Only two things are ours, both the user's choice:
+/// pick the adapter (a high-performance one, `WGPU_POWER_PREF` aside), with wgpu's default
+/// limits, flags and present mode. The backends are wgpu's (`WGPU_BACKEND`, else every one it
+/// was built with), except on Windows, where Automatic starts D3D12 alone, as Firefox's WebGPU
+/// does there (`startup::window_backends`). Otherwise only two things are ours, both the user's
+/// choice:
 /// - `preference` (`graphics.json`'s `backend`, Preferences › Graphics › Graphics API: `dx12`,
 ///   `vulkan`, `gl` or a comma list) starts those backends, unless `WGPU_BACKEND` names others;
 ///   Preferences' adapter (or `WGPU_ADAPTER_NAME`) is taken when it is there.
@@ -2357,8 +2742,9 @@ fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuC
         let environment = std::env::var("WGPU_ADAPTER_NAME").ok();
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
         startup::configure_adapter(setup, cpu, environment, adapter);
-        // egui-wgpu's own request, lowered only for an adapter below its limits, and with the
-        // adapter's own sample counts (`window_device_request`).
+        // egui-wgpu's own request, lowered only for an adapter below its limits, with the
+        // adapter's own sample counts and 32-bit float depth with stencil where offered
+        // (`window_device_request`).
         let base = setup.device_descriptor.clone();
         setup.device_descriptor = std::sync::Arc::new(move |adapter| solidcraft_viewport_gpu::window_device_request(adapter, base(adapter)));
     }
@@ -2415,6 +2801,15 @@ fn no_window(
             .env(startup::FALLBACK_NOTE_ENV, note)
             .env(startup::RENDERER_ENV, "cpu")
             .env_remove(startup::RETRY_BACKEND_ENV);
+        // The software try also runs eframe's window runner, unless one was asked for: a start
+        // without a safe graphics record (`--control`, no settings folder) gets no safe graphics
+        // mode to bring eframe's back (`own_runner::chosen`).
+        // Only `own` or `eframe` is a choice; anything else is no choice and gets eframe's too.
+        let named = solidcraft_engine::geom::env::var(own_runner::ENV)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("own") || v.trim().eq_ignore_ascii_case("eframe"));
+        if !named {
+            command.env(format!("{}{}", solidcraft_engine::geom::env::PREFIX, own_runner::ENV), "eframe");
+        }
         match command.status() {
             Ok(status) if status.success() => return Ok(()),
             // The final try showed its own message.
@@ -2757,6 +3152,86 @@ mod prefs_writer_tests {
         assert_ne!(b.0.app.session.document_id, original);
         call(&mut b, "quit_app", json!({}), false);
         assert!(b.0.app.quit_requested);
+    }
+
+    /// #23624: the Assistant tools reach the real per-tab Assistant through the app's own handler:
+    /// they list and read it, a prompt that cannot start an agent is refused and taken back, and the
+    /// person's message box is left alone.
+    #[test]
+    fn assistant_mcp_tools_reach_the_real_ui_and_leave_the_composer_alone() {
+        use serde_json::{Value, json};
+        struct Desktop(solidcraft_ui_egui::scenario::Harness);
+        impl solidcraft_mcp::Backend for Desktop {
+            fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+                let reply = self.0.call(method, params);
+                if reply["ok"] == true {
+                    Ok(reply["result"].clone())
+                } else {
+                    Err(reply["error"].as_str().unwrap_or("unexpected control reply").into())
+                }
+            }
+            fn has_ui(&self) -> bool {
+                true
+            }
+            fn describe(&self) -> String {
+                "in-process desktop UI harness".into()
+            }
+        }
+        let text = |reply: &Value| reply["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        let mut b = Desktop(solidcraft_ui_egui::scenario::Harness::new());
+        b.0.app.preferences.ai_features = true;
+        b.0.app.agent_chat.input = "a half-written message".into();
+
+        let list = solidcraft_mcp::call_tool(&mut b, "assistant_list", &json!({}));
+        assert_ne!(list["isError"], true, "{list}");
+        let listed: Value = serde_json::from_str(&text(&list)).unwrap();
+        assert_eq!(listed["tabs"].as_array().map(Vec::len), Some(1), "{listed}");
+        assert_eq!(listed["tabs"][0]["document"], json!(b.0.app.session.document_id));
+
+        let read = solidcraft_mcp::call_tool(&mut b, "assistant_read", &json!({"include_model_summary": true}));
+        assert_ne!(read["isError"], true, "{read}");
+        let read: Value = serde_json::from_str(&text(&read)).unwrap();
+        assert_eq!((read["items"].clone(), read["failures"].clone()), (json!([]), json!([])), "{read}");
+        assert_eq!((read["model"]["bodies_count"].as_u64(), read["model"]["features_count"].as_u64()), (Some(0), Some(0)), "{read}");
+
+        let wait = solidcraft_mcp::call_tool(&mut b, "assistant_wait", &json!({"timeout_ms": 5_000, "summary_only": true}));
+        assert_ne!(wait["isError"], true, "{wait}");
+        let waited: Value = serde_json::from_str(&text(&wait)).unwrap();
+        assert_eq!(
+            (waited["timed_out"].as_bool(), waited["closed"].as_bool(), waited["items"].clone()),
+            (Some(false), Some(false), json!([])),
+            "{waited}"
+        );
+        assert_eq!(waited["model"]["features_count"], 0, "{waited}");
+
+        // No agent is installed or configured here: the start fails, so nothing was sent.
+        let sent = solidcraft_mcp::call_tool(&mut b, "assistant_send", &json!({"prompt": "Add a 5 mm hole"}));
+        assert_eq!(sent["isError"], true, "{sent}");
+        assert!(text(&sent).contains("nothing was sent"), "{sent}");
+        assert_eq!(b.0.app.agent_chat.input, "a half-written message");
+        assert!(!b.0.app.agent_chat.items.iter().any(|i| matches!(i, solidcraft_ui_egui::agent_chat::Item::User { .. })));
+
+        let stop = solidcraft_mcp::call_tool(&mut b, "assistant_stop", &json!({}));
+        assert_ne!(stop["isError"], true, "{stop}");
+        let reset = solidcraft_mcp::call_tool(&mut b, "assistant_reset", &json!({}));
+        assert_ne!(reset["isError"], true, "{reset}");
+        let reset_val: Value = serde_json::from_str(&text(&reset)).unwrap();
+        assert_eq!(reset_val["reset"], true, "{reset_val}");
+        assert_eq!(b.0.app.agent_chat.input, "a half-written message");
+        // With the Assistant off, all six say so.
+        b.0.app.preferences.ai_features = false;
+        for (tool, args) in [
+            ("assistant_list", json!({})),
+            ("assistant_read", json!({})),
+            ("assistant_send", json!({"prompt": "x"})),
+            ("assistant_stop", json!({})),
+            ("assistant_reset", json!({})),
+            ("assistant_wait", json!({})),
+        ] {
+            let reply = solidcraft_mcp::call_tool(&mut b, tool, &args);
+            assert_eq!(reply["isError"], true, "{tool}: {reply}");
+            assert!(text(&reply).contains("turned off"), "{tool}: {reply}");
+        }
     }
 
     use super::PrefsWriter;
@@ -3152,9 +3627,11 @@ mod viewport_tests {
 
 #[cfg(test)]
 mod msaa_tests {
-    /// The window's setup is eframe's own: wgpu's backends, adapter choice, instance flags and
-    /// present mode. Only the user's choice of API changes the backends. The device request is
-    /// egui-wgpu's with `window_device_request`'s two targeted changes (tested in viewport-gpu).
+    /// The window's setup is eframe's own: wgpu's adapter choice, instance flags and present
+    /// mode, and wgpu's backends except on Windows, where Automatic is D3D12 alone. The user's
+    /// choice of API names the backends. The device request is egui-wgpu's with
+    /// `window_device_request`'s targeted changes (limits clamping, adapter sample counts, and
+    /// 32-bit float depth with stencil where offered; tested in viewport-gpu).
     #[test]
     fn the_window_uses_eframes_own_wgpu_setup() {
         let stock = eframe::egui_wgpu::WgpuConfiguration::default();
@@ -3164,7 +3641,11 @@ mod msaa_tests {
         if std::env::var_os("WGPU_ADAPTER_NAME").is_none() {
             assert!(setup.native_adapter_selector.is_none(), "wgpu picks the adapter");
         }
-        assert_eq!(setup.instance_descriptor.backends, stock_setup.instance_descriptor.backends);
+        if std::env::var_os(crate::startup::WGPU_BACKEND_ENV).is_none() && cfg!(target_os = "windows") {
+            assert_eq!(setup.instance_descriptor.backends, eframe::wgpu::Backends::DX12, "Automatic on Windows: no Vulkan or OpenGL driver");
+        } else {
+            assert_eq!(setup.instance_descriptor.backends, stock_setup.instance_descriptor.backends);
+        }
         assert_eq!(setup.instance_descriptor.flags, stock_setup.instance_descriptor.flags);
         assert_eq!(setup.power_preference, stock_setup.power_preference);
         assert_eq!(ours.surface.present_mode, stock.surface.present_mode);
@@ -3221,6 +3702,27 @@ mod msaa_tests {
             assert_eq!(normal.app.preferences.graphics_adapter, "Selected GPU");
             assert_eq!(normal.app.preferences.display_quality, "fine", "normal startup still restores UI settings");
         }
+    }
+
+    /// A new device after a lost one takes the choice made during the session, not the one the
+    /// app started with.
+    #[test]
+    fn a_recovered_device_takes_the_antialiasing_saved_now() {
+        use serde_json::json;
+        use solidcraft_ui_egui::scenario::Harness;
+
+        let mut h = Harness::new();
+        let path = h.dir.join("graphics.json");
+        std::fs::write(&path, json!({"msaa": 4}).to_string()).unwrap();
+        let file = path.to_string_lossy().into_owned();
+        h.app.services.graphics_path = Some(file.clone());
+        super::restore_graphics_preferences(&mut h.app, Some(&json!({"msaa": 4})));
+        assert_eq!(super::recovery_msaa(Some(&file), false), Some(4));
+
+        assert_eq!(h.call("ui.prefs", json!({"msaa": 1}))["ok"], true);
+        assert_eq!(super::recovery_msaa(Some(&file), false), Some(1));
+        assert_eq!(super::recovery_msaa(Some(&file), true), None, "safe mode ignores the saved choice, as at the start");
+        assert_eq!(super::recovery_msaa(None, false), None);
     }
 
     #[test]
