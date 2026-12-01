@@ -202,6 +202,7 @@ pub mod tab_slot;
 pub mod tab_views;
 pub mod tab_windows;
 pub mod timeline_clipboard;
+pub mod tolerance_stack;
 pub mod ui_prefs;
 pub mod view_navigation;
 pub mod view_pick;
