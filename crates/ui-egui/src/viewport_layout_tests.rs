@@ -1275,6 +1275,65 @@ fn escape_ends_navigation_before_cancelling_a_dialog() {
     assert!(h.app.dialog.is_none(), "Escape without navigation still cancels the dialog");
 }
 
+/// #22918: moving the view from empty space keeps an open Extrude as it was, and its preview
+/// stays shown while the view moves. This holds for every drag a mouse preset binds and for
+/// Ctrl+left orbit, which every preset has, though Ctrl is also the key that hides the preview
+/// to pick what it covers. OpenSCAD's left drag orbits here as it does with no window open.
+#[test]
+fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
+    use crate::prefs::{NAV_PRESETS, NavButton};
+    use egui::{Event, Modifiers, PointerButton};
+    use solidcraft_engine::Sel;
+    for preset in NAV_PRESETS {
+        let mut drags: Vec<(PointerButton, Modifiers)> = preset
+            .bindings
+            .iter()
+            .filter_map(|b| {
+                let button = match b.button {
+                    NavButton::Left => PointerButton::Primary,
+                    NavButton::Middle => PointerButton::Middle,
+                    NavButton::Right => PointerButton::Secondary,
+                    _ => return None,
+                };
+                let ctrl = b.keys.ctrl;
+                Some((button, Modifiers { shift: b.keys.shift, alt: b.keys.alt, ctrl, command: ctrl, mac_cmd: false }))
+            })
+            .collect();
+        drags.push((PointerButton::Primary, Modifiers { ctrl: true, command: true, ..Modifiers::NONE }));
+        for (button, modifiers) in drags {
+            let case = format!("{}: {button:?} drag with {modifiers:?}", preset.id);
+            let mut h = Harness::new();
+            h.app.preferences.nav = preset.id.into();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[0, 0],"p1":[10, 10]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let sketch = h.app.session.model.state().sketches[0].feature;
+            h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+            h.app.start("solid.extrude");
+            h.frames_after_preview(5);
+            let picked = h.app.dialog.as_ref().map(|d| d.items());
+            assert!(picked.as_ref().is_some_and(|p| !p.is_empty()), "{case}: Extrude opens with the profile");
+            assert!(h.app.preview.active && !h.app.preview.rolled_back, "{case}: the preview shows before the drag");
+            let rect = h.app.viewport.layout.as_ref().unwrap().drawable;
+            let from = rect.center() + egui::vec2(-rect.width() * 0.3, rect.height() * 0.25);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            assert!(crate::viewport::pick(&h.app, &proj, from).is_empty() && !crate::shell::covered(&h.app, from), "{case}: empty space");
+            let before = h.app.cam;
+            h.app.synthetic.extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button, pressed: true, modifiers }]);
+            h.app.synthetic.extend((1..=6).map(|k| Event::PointerMoved(from + egui::vec2(6.0, 4.0) * k as f32)));
+            h.frames_after_preview(8);
+            assert!(h.app.dialog.is_some(), "{case}: the drag keeps Extrude open");
+            assert!(h.app.preview.active && !h.app.preview.rolled_back, "{case}: the preview stays shown while the view moves");
+            let to = from + egui::vec2(36.0, 24.0);
+            h.app.synthetic.push(Event::PointerButton { pos: to, button, pressed: false, modifiers });
+            h.frames_after_preview(4);
+            assert_ne!(h.app.cam, before, "{case}: the drag moves the view");
+            assert_eq!(h.app.dialog.as_ref().map(|d| d.items()), picked, "{case}: Extrude keeps its profile");
+            assert!(h.app.preview.active && !h.app.preview.rolled_back, "{case}: the preview shows after the drag");
+        }
+    }
+}
+
 #[test]
 fn escape_ends_navigation_before_sketch_tools_and_does_not_count_as_a_finish_press() {
     let mut h = Harness::new();
