@@ -1126,6 +1126,20 @@ impl Body {
         given.or_else(|| self.record().edges.get(edge).map(edge_exact_of))
     }
 
+    /// Face `face`'s surface exactly (canonical index), in the exchange form
+    /// ([`solidcraft_kernel_api::FaceExact`]): what comparing a free-form face with another
+    /// takes. `None` past the body's faces. A body another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::face_exact`]) and reads its record (counted here) only
+    /// when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn face_exact(&self, face: usize) -> Option<solidcraft_kernel_api::FaceExact> {
+        match self.held_item_answer("face exact", face, crate::topology::Numbering::face_id, |b, id| b.face_exact(id)) {
+            Err(()) => None,
+            Ok(Some(exact)) => Some(exact),
+            Ok(None) => self.record().faces.get(face).map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.clone() }),
+        }
+    }
+
     /// The record to read edge `edge` (canonical index) exactly in a plane from, and the edge's
     /// index in it: the body's own record for a body solidcore holds. For a body another kernel
     /// holds, a record of that edge alone, made from the exact curve, vertices, tolerance and

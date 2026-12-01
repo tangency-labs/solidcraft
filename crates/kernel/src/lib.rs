@@ -608,6 +608,7 @@ pub use solidcore_tess::GuidedMesh;
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;
 pub use solidcraft_kernel_api::EdgeExact;
+pub use solidcraft_kernel_api::FaceExact;
 pub use solidcraft_kernel_api::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten};
 pub use solidcraft_kernel_api::{GussetFailure, MemberRefusal, PathFailure, PathRefusal, TrimRefusal, TrimTarget};
 pub use solidcraft_smlib::hold_a_kernel;
@@ -720,6 +721,7 @@ pub use surface_kind::face_surface_kind;
 pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;
 pub use surface_kind::revolved_face_section;
+pub use surface_kind::same_exact_surface;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;

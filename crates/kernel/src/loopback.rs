@@ -165,6 +165,11 @@ impl HeldBody for Loopback {
         )
     }
 
+    fn face_exact(&self, face: u64) -> Option<Result<solidcraft_kernel_api::FaceExact, BackendError>> {
+        let exact = usize::try_from(face).ok().and_then(|f| self.body.face_exact(f));
+        Some(exact.ok_or_else(|| BackendError::Invalid(format!("no face {face}"))))
+    }
+
     fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
         let t = usize::try_from(edge).ok().and_then(|e| self.body.edge_tolerance(e));
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))))
@@ -302,6 +307,25 @@ mod tests {
             for plane in &planes {
                 let all: Vec<usize> = (0..solid.edge_count()).collect();
                 assert_eq!(held.planar_edges(plane, &all), solid.planar_edges(plane, &all), "{what}");
+            }
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// A face's exact surface comes from its kernel, as solidcore reads it from the record, and
+    /// compares the same: no face reads the record.
+    #[test]
+    fn a_held_face_gives_its_exact_surface_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        for (what, solid) in [("box", boxed()), ("drilled box", drilled)] {
+            let held = hold(solid.clone());
+            for f in 0..=solid.face_count() {
+                assert_eq!(held.face_exact(f), solid.face_exact(f), "{what}: face {f}");
+            }
+            let all = |b: &Body| (0..b.face_count()).filter_map(|f| b.face_exact(f)).collect::<Vec<_>>();
+            for (a, b) in all(&held).iter().zip(&all(&solid)) {
+                assert!(crate::same_exact_surface(a, b, 1e-9), "{what}");
             }
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
