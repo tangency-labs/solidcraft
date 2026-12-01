@@ -816,8 +816,8 @@ fn sampled_span_error(
             3.0 * t * t * (1.0 - t),
             det::powi(t, 3),
         ];
-        let mut hp = Vec::with_capacity(ld);
-        let mut hwv = Vec::with_capacity(ld);
+        let mut hp = Vec::new();
+        let mut hwv = Vec::new();
         for j in 0..ld {
             let mut p = Vec3::new(0.0, 0.0, 0.0);
             let mut w = 0.0;

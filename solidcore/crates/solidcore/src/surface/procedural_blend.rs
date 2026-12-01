@@ -295,7 +295,7 @@ impl DefinitionIdentity {
 /// A blend's definition (the members of `SmProceduralBlend` past its net). A clone
 /// keeps the identity: it is the same definition (the fork's copy constructor renews it,
 /// which only matters once one of the two moves, and every move here renews).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BlendDefinition {
     /// `m_apSupport`: the surfaces S1, S2 the ball rolls on (owned copies).
     pub(crate) supports: [Box<Surface>; 2],
@@ -333,6 +333,32 @@ pub struct BlendDefinition {
     /// proves it on a certifying kernel and never refuses it (docs/definitions-and-certificates.md
     /// §4.7).
     pub(crate) uncertified: bool,
+}
+
+/// As derived, but `uncertified` is written only when set: a certified definition prints as it
+/// did before the mark (its text is what tests and digests of a surface read).
+impl std::fmt::Debug for BlendDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("BlendDefinition");
+        d.field("supports", &self.supports)
+            .field("sides", &self.sides)
+            .field("offsets", &self.offsets)
+            .field("law", &self.law)
+            .field("order", &self.order)
+            .field("thumbweight", &self.thumbweight)
+            .field("leader", &self.leader)
+            .field("seeds", &self.seeds)
+            .field("bound", &self.bound)
+            .field("chamfer", &self.chamfer)
+            .field("map_a", &self.map_a)
+            .field("map_b", &self.map_b)
+            .field("swapped", &self.swapped)
+            .field("identity", &self.identity);
+        if self.uncertified {
+            d.field("uncertified", &self.uncertified);
+        }
+        d.finish()
+    }
 }
 
 /// The inputs of [`ProceduralBlend::create`] (`SmProceduralBlend::Create`'s arguments).
