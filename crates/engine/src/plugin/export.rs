@@ -88,14 +88,13 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
         craft_plugin::prepare_input(&declared.input_schema, options)?
     };
     let options = &prepared;
-    let mut warnings = Vec::new();
-    if exporter.needs_plugin_data {
-        warnings.push(format!("{} asks for this design's plugin data, which exports don't pass yet; it exported without it", package.manifest.name));
-    }
+    let warnings: Vec<String> = Vec::new();
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
+        let mut scratch = session.scratch();
+        scope_plugin_data(&mut scratch, &package.manifest, exporter.needs_plugin_data);
         let host = SolidCraftHost {
-            session: session.scratch(),
+            session: scratch,
             input_folders: Vec::new(),
             transaction: None,
             sketch_exits: Vec::new(),
@@ -158,6 +157,22 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
         let _ = (runtime, warnings, file, options, overwrite);
         Err(error("exporting with a plugin needs the desktop app"))
     }
+}
+
+/// What an export run can read of the design's plugin data, on its throwaway copy: a slot that
+/// asks for it (`needs_plugin_data`) sees only its own plugin's data, through `storage.get`; any
+/// other slot sees none. The rest is dropped from the copy, so no command can reach it, and
+/// `storage.get {}` answers for the running plugin whatever `plugin` a call names.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn scope_plugin_data(scratch: &mut Session, manifest: &craft_plugin::Manifest, asks: bool) {
+    let prefix = format!("{}/", manifest.id);
+    scratch.doc.plugin_data.retain(|key, _| asks && key.starts_with(&prefix));
+    scratch.plugin_state.storage_caller = asks.then(|| storage::StorageCaller {
+        id: manifest.id.clone(),
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        data_format: manifest.runtime.as_ref().and_then(|runtime| runtime.data_format).unwrap_or_default(),
+    });
 }
 
 /// Validate all entries before touching either destination, including a target kept as a zip.

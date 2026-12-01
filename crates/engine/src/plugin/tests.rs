@@ -5735,6 +5735,96 @@ mod exporters {
         assert!(outside.is_err());
         assert_eq!(files(&root), Vec::<String>::new());
     }
+
+    /// The fixture's `stored` and `silent` slots reply with `storage.get` of plugin `smp`, and
+    /// `other` and `outsider` with that of plugin `other`; `stored` and `other` ask for plugin
+    /// data. The design keeps data of both plugins, or only `other`'s.
+    fn with_plugin_data(name: &str, own: bool) -> (Session, Fixture) {
+        let (mut s, root) = installed(name);
+        let mut manifest = exporter_manifest(json!(["storage.get", "storage.list"]));
+        manifest["capabilities"] = json!(["formats@0.1", "storage@0.1"]);
+        manifest["runtime"]["data_format"] = json!(2);
+        let slot = |name: &str, asks: bool| {
+            let mut slot = json!({"name":name,"kind":"exporter","extensions":["dat"]});
+            if asks {
+                slot["needs_plugin_data"] = json!(true);
+            }
+            slot
+        };
+        manifest["runtime"]["entries"] = json!([slot("stored", true), slot("silent", false), slot("other", true), slot("outsider", false)]);
+        std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
+        s.doc_mut().plugin_data.insert("other/data.json".into(), br#"{"secret":true}"#.as_slice().into());
+        if own {
+            s.doc_mut().plugin_data.insert("smp/data.json".into(), br#"{"teeth":24}"#.as_slice().into());
+            s.doc_mut().plugin_data.insert("smp/meta.json".into(), br#"{"plugin":"smp","plugin_version":"1","format":2}"#.as_slice().into());
+        }
+        (s, root)
+    }
+    fn exported(s: &mut Session, root: &Path, slot: &str) -> (Value, Value) {
+        let file = format!("{slot}.dat");
+        let reply = s.execute("file.export", &json!({"path": at(root, &file), "format": format!("smp.{slot}")})).unwrap();
+        (reply, serde_json::from_slice(&std::fs::read(at(root, &file)).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn a_slot_that_asks_for_plugin_data_receives_its_own_plugins_data_and_no_warning() {
+        let (mut s, root) = with_plugin_data("data-flagged", true);
+        let before = s.doc.to_json();
+        let (reply, data) = exported(&mut s, &root, "stored");
+        assert_eq!((data["document"].clone(), data["format"].clone(), data["plugin"].clone()), (json!({"teeth":24}), json!(2), json!("smp")));
+        assert_eq!(reply["warnings"], json!([]), "a slot that is passed its data has nothing to warn of");
+        assert_eq!(s.doc.to_json(), before, "an export never changes the design");
+        assert!(s.doc.plugin_data.contains_key("other/data.json") && s.doc.plugin_data.contains_key("smp/data.json"));
+        assert!(s.plugin_state.storage_caller.is_none(), "the caller is set on the export's copy alone");
+    }
+
+    #[test]
+    fn a_slot_without_the_flag_receives_no_plugin_data() {
+        let (mut s, root) = with_plugin_data("data-unflagged", true);
+        let (reply, data) = exported(&mut s, &root, "silent");
+        assert_eq!((data["document"].clone(), data["format"].clone(), data["blobs"].clone()), (Value::Null, Value::Null, json!([])));
+        assert_eq!(reply["warnings"], json!([]));
+    }
+
+    #[test]
+    fn an_exporter_never_sees_another_plugins_data() {
+        let (mut s, root) = with_plugin_data("data-other", true);
+        // A slot that asks for data, naming another plugin, is refused and writes nothing.
+        let refused = s.execute("file.export", &json!({"path": at(&root, "other.dat"), "format": "smp.other"})).unwrap_err().to_string();
+        assert!(refused.contains("reads only its own data"), "{refused}");
+        assert_eq!(files(&root), Vec::<String>::new());
+        // One that does not ask is told of none at all.
+        let (_, data) = exported(&mut s, &root, "outsider");
+        assert_eq!((data["document"].clone(), data["format"].clone()), (Value::Null, Value::Null));
+        assert!(!String::from_utf8_lossy(&std::fs::read(at(&root, "outsider.dat")).unwrap()).contains("secret"));
+    }
+
+    #[test]
+    fn a_slot_that_asks_for_plugin_data_exports_when_the_design_has_none() {
+        let (mut s, root) = with_plugin_data("data-missing", false);
+        let (reply, data) = exported(&mut s, &root, "stored");
+        assert_eq!((data["document"].clone(), data["format"].clone(), data["blobs"].clone()), (Value::Null, Value::Null, json!([])));
+        assert_eq!(reply["warnings"], json!([]));
+    }
+
+    #[test]
+    fn an_exporter_keeps_plugin_data_only_for_a_slot_that_asks_and_never_writes_it() {
+        let mut manifest = exporter_manifest(json!(["storage.get"]));
+        manifest["capabilities"] = json!(["formats@0.1", "storage@0.1"]);
+        manifest["runtime"]["data_format"] = json!(1);
+        // No slot asks for the data it is allowed to read.
+        assert!(parse_manifest(manifest.to_string().as_bytes(), "smp").is_err());
+        manifest["runtime"]["entries"][0]["needs_plugin_data"] = json!(true);
+        assert!(parse_manifest(manifest.to_string().as_bytes(), "smp").is_ok());
+        // Reading only: the commands that write its data are refused with the others that change it.
+        manifest["runtime"]["commands"] = json!(["storage.get", "storage.set"]);
+        assert!(parse_manifest(manifest.to_string().as_bytes(), "smp").is_err());
+        // Without the capability, `storage.get` is not offered.
+        manifest["runtime"]["commands"] = json!(["storage.get"]);
+        manifest["capabilities"] = json!(["formats@0.1"]);
+        manifest["runtime"].as_object_mut().unwrap().remove("data_format");
+        assert!(parse_manifest(manifest.to_string().as_bytes(), "smp").is_err());
+    }
 }
 
 mod install_zip {

@@ -1764,10 +1764,18 @@ are listed in `runtime.commands`:
   write leaves the destination unchanged and removes staging files. Zip targets use the existing
   atomic file writer and replacement behaviour. The reply's `files` array lists the paths written
   (the zip path for a zip target); `bytes` is the returned zip's size.
-- **Plugin data.** `"needs_plugin_data": true` marks a slot that will also read the design's own
-  data of its plugin (RFC 0015 §5). The flag is accepted, but exporters do not yet receive plugin
-  data. The export runs without it and its reply carries a warning saying so. The `storage@0.1`
-  capability is available to command plugins (below).
+- **Plugin data.** `"needs_plugin_data": true` marks a slot that also reads the design's own
+  data of its plugin (RFC 0015 §5). The plugin asks for `storage@0.1` with a `data_format` and
+  lists `storage.get` (and, if it likes, `storage.list`) in `runtime.commands`; a manifest that
+  asks for the capability without a slot that sets the flag is refused. The export's throwaway
+  copy of the design then holds that plugin's data and no other plugin's, so `storage.get {}`
+  returns the plugin's document (as far as a command result may hold, 1 MiB), its `format` and
+  its file list. An exporter has no `storage` import, so files are not read. A call that
+  names another plugin is refused. A design with no data of the plugin exports normally:
+  `document` is `null`, `format` is absent and `blobs` is empty. A slot without the flag gets no
+  plugin data at all, even when its plugin has the capability. Exporters only read: the commands
+  that write plugin data change the design, so a manifest that lists them is refused. The export
+  never changes the design's data, and the reply carries no warning for this.
 - **Limits.** As an importer: a component of up to 64 MiB, a deadline of up to 10 minutes and a
   `stack_kib` of up to 64 MiB, with fuel and memory within the user's ceilings.
 - **One kind per plugin.** A runtime's entries are all commands, all importers or all exporters, so

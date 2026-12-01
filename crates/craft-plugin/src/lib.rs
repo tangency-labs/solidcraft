@@ -739,7 +739,8 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// Export slots only: the export also reads the design's own data of this plugin (RFC 0015
-    /// §5). Accepted now; the data is passed once per-design plugin data lands.
+    /// §5). The slot's run then reads it with `storage.get` (the plugin has `storage@0.1`), its own
+    /// plugin's data only; any other slot sees none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_plugin_data: bool,
     /// Importers only: File > Open, a drop and the importer's menu entry choose the file first and
@@ -1408,7 +1409,8 @@ fn plain(value: &str, max: usize) -> bool {
 }
 
 /// A plugin that keeps data in designs asks for `storage@0.1` and says its data's format number;
-/// only a command plugin does: an importer makes a new design and an exporter only reads it.
+/// a command plugin keeps and changes it, an exporter only reads it (in a slot that asks), and an
+/// importer makes a new design, so it has none.
 fn check_storage(manifest: &Manifest) -> Result<()> {
     if manifest.granted_capabilities().iter().any(|capability| capability.starts_with("user-storage@")) && manifest.runtime.is_none() {
         return Err(invalid("capabilities", "user-storage requires a command or importer plugin runtime"));
@@ -1426,11 +1428,15 @@ fn check_storage(manifest: &Manifest) -> Result<()> {
         }
         return Ok(());
     }
-    if runtime.is_none_or(|runtime| runtime.is_importer() || runtime.is_exporter()) {
+    if runtime.is_none_or(|runtime| runtime.is_importer()) {
         return Err(invalid(
             "capabilities",
-            "storage keeps a command plugin's data in the open design; an importer, exporter or a plugin without a runtime has none",
+            "storage keeps a command plugin's data in the open design; an importer or a plugin without a runtime has none",
         ));
+    }
+    // An exporter only reads its data, with `storage.get`, and only for a slot that asks for it.
+    if runtime.is_some_and(|runtime| runtime.is_exporter() && !runtime.entries.iter().any(|entry| entry.needs_plugin_data)) {
+        return Err(invalid("capabilities", "an exporter reads its plugin data only in a slot with \"needs_plugin_data\": true"));
     }
     if !format.is_some_and(|format| (1..=MAX_DATA_FORMAT).contains(&format)) {
         return Err(invalid("runtime.data_format", "a plugin with storage says its data's format number, 1 to 1000000, e.g. \"data_format\": 1"));

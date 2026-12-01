@@ -1,7 +1,8 @@
 ;; Original exporter test component, written by hand after the command-world fixture (wasm-tools
 ;; 1.254.0 encoding) for the exporter-plugin world. Its export slots by first letter:
 ;; c (copy) returns the reply of document.inspect as the file; e returns an error; t traps;
-;; l loops forever; w asks for file.export, which an exporter is never granted.
+;; l loops forever; w asks for file.export, which an exporter is never granted; s asks for
+;; storage.get of plugin "smp" and o for that of plugin "other", and each returns the reply as the file.
 (component
   (type $ty-__PACKAGE__/types@__VERSION__ (;0;)
     (instance
@@ -122,6 +123,32 @@
         i32.const 16
         return
       end
+      local.get $c
+      i32.const 115
+      i32.eq
+      if
+        i32.const 2300
+        i32.const 11
+        i32.const 2320
+        i32.const 16
+        i32.const 16
+        call $run
+        i32.const 16
+        return
+      end
+      local.get $c
+      i32.const 111
+      i32.eq
+      if
+        i32.const 2300
+        i32.const 11
+        i32.const 2352
+        i32.const 18
+        i32.const 16
+        call $run
+        i32.const 16
+        return
+      end
       i32.const 2048
       i32.const 16
       i32.const 2080
@@ -135,6 +162,9 @@
     (data (;2;) (i32.const 2112) "the example exporter refused this design")
     (data (;3;) (i32.const 2176) "file.export")
     (data (;4;) (i32.const 2208) "{\22path\22:\22stolen.txt\22}")
+    (data (;5;) (i32.const 2300) "storage.get")
+    (data (;6;) (i32.const 2320) "{\22plugin\22:\22smp\22}")
+    (data (;7;) (i32.const 2352) "{\22plugin\22:\22other\22}")
   )
   (core module $wit-component-shim-module (;1;)
     (type (;0;) (func (param i32 i32 i32 i32 i32)))
