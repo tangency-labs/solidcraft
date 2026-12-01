@@ -79,6 +79,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            let response = setting::low_spec_viewport(app, ui)
+                .backing_on_hover_text(tr!(app, "prefs.graphics_page.low_spec_viewport_help"));
+            crate::scenario::publish_target("prefs:low_spec_viewport", response.rect);
         });
         ui_kit::settings_section(ui, "edges", tr!(app, "prefs.edges"), |ui| {
             ui.horizontal_wrapped(|ui| {
