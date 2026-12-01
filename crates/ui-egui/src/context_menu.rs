@@ -1717,6 +1717,21 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     // a sub-assembly built from parts defined in another component owns none (#22710).
     let has_bodies = !bodies.is_empty();
     let selected_paths = crate::browser::selected_occurrence_paths(app, path);
+    let selected_occurrences: std::collections::BTreeSet<u64> = selected_paths
+        .iter()
+        .filter_map(|selected| app.session.occurrence_placement(selected).ok().map(|p| p.occurrence))
+        .filter(|id| *id != 0)
+        .collect();
+    if selected_occurrences.len() > 1 {
+        let any_free = app.session.doc.active_occurrences().any(|o| selected_occurrences.contains(&o.id) && !o.grounded);
+        let label = if any_free { "Ground Selected" } else { "Unground Selected" };
+        entries.insert(
+            0,
+            cmd(app, "occurrence.ground_selected", label)
+                .with(json!({ "occurrences": selected_occurrences.iter().copied().collect::<Vec<_>>() })),
+        );
+        entries.insert(1, Item::sep());
+    }
     let show_selected = selected_paths.iter().all(|path| app.session.occurrence_hidden(path));
     // The component's menu asks its first placement; this row may be another one.
     let movable = !placement.grounded && app.session.held_by_rigid_group(placement.occurrence).is_none();
@@ -5397,6 +5412,34 @@ mod tests {
         let menu = items(&h.app, &Target::Viewport);
         let unground = menu.iter().find(|i| i.id == "occurrence.ground_selected").cloned()
             .expect("the same selection offers Unground Selected");
+        assert_eq!(unground.label, "Unground Selected");
+        run_item(&mut h.app, &unground, Pos2::ZERO);
+        assert!(!h.app.session.doc.occurrences.iter().find(|o| o.id == occ_a).unwrap().grounded);
+        assert!(!h.app.session.doc.occurrences.iter().find(|o| o.id == occ_b).unwrap().grounded);
+        assert!(!h.app.session.doc.occurrences.iter().find(|o| o.id == occ_c).unwrap().grounded);
+    }
+
+    #[test]
+    fn browser_multi_occurrence_selection_offers_batch_ground_and_unground() {
+        let (mut h, [occ_a, occ_b, occ_c]) = three_component_assembly();
+        h.app.session.selection = vec![
+            Sel::Occurrence { path: vec![occ_a] },
+            Sel::Occurrence { path: vec![occ_b] },
+        ];
+
+        let menu = items(&h.app, &Target::Occurrence { path: vec![occ_a] });
+        let ground = menu.iter().find(|i| i.id == "occurrence.ground_selected").cloned()
+            .expect("a selected browser placement offers batch Ground");
+        assert_eq!(ground.label, "Ground Selected");
+        assert_eq!(ground.params, Some(json!({"occurrences": [occ_a, occ_b]})));
+        run_item(&mut h.app, &ground, Pos2::ZERO);
+        assert!(h.app.session.doc.occurrences.iter().find(|o| o.id == occ_a).unwrap().grounded);
+        assert!(h.app.session.doc.occurrences.iter().find(|o| o.id == occ_b).unwrap().grounded);
+        assert!(!h.app.session.doc.occurrences.iter().find(|o| o.id == occ_c).unwrap().grounded);
+
+        let menu = items(&h.app, &Target::Occurrence { path: vec![occ_a] });
+        let unground = menu.iter().find(|i| i.id == "occurrence.ground_selected").cloned()
+            .expect("the selected browser placements offer batch Unground");
         assert_eq!(unground.label, "Unground Selected");
         run_item(&mut h.app, &unground, Pos2::ZERO);
         assert!(!h.app.session.doc.occurrences.iter().find(|o| o.id == occ_a).unwrap().grounded);
