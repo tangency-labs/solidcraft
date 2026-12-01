@@ -283,11 +283,11 @@ impl FilletSession<'_> {
             } else {
                 None
             };
-            // a lone round main leaves unrolled (its closed form rolls no side, or a straight
+            // a round main leaves unrolled (its closed form rolls no side, or a straight
             // edge it does not decide) goes to its sections only by a sharp far edge
-            let sharp = lone
+            let sharp = !self.executive.classify_only
                 && !inputs.chamfer
-                && !self.executive.classify_only
+                && (lone || apart != Apart::No)
                 && match &closed {
                     Some(r) => r.iter().all(Option::is_none),
                     None => !edge_is_curved(k, &*self.objects.target, inputs.edge)?,
@@ -1027,6 +1027,14 @@ fn sides_wholly_off(
         .each_ref()
         .map(|found| found.iter().any(|r| r.onto_edge));
     let over_smooth = candidates.iter().flatten().any(|r| !r.onto_edge);
+    if k.fixes.fillet_trace_reaches_rails {
+        let on: &mut Brep = if over_smooth {
+            &mut *target
+        } else {
+            copy_of(&mut copy, target)?
+        };
+        super::trace_reach::extend_trace_to_its_rails(k, on, solver)?;
+    }
     // the ball's own sections, solved one at a time while a side with candidates may still
     // have its contact off its face at every one
     let mut wholly_off = candidates.each_ref().map(|found| !found.is_empty());
@@ -1264,14 +1272,14 @@ fn carried_rolled(
         return Ok(false);
     };
     let tolerance = target.tolerance();
-    // How far inside the fan the ball must lie (#24374). For a lone round the closed form
-    // leaves unrolled, one side rolled onto a sharp edge and the other on its own face, that
-    // side's contact lies off its face at every section: the ball rolls on the edge at any
-    // direction of the fan. The tangency tolerance (10 degrees by default) as the margin only
-    // refused a ball a few degrees past the face (the L wall's 6.4 degrees, the lobes' 1.0 at
-    // r 6.1), which nothing else builds; there it is the kernel's angle tolerance
-    // (`SM_ANG_TOL_RAD`, 0.5 degrees), as the solver's angle tests take. A ball rolled onto two
-    // edges at once, and a round of several, keep the tangency tolerance, as before.
+    // How far inside the fan the ball must lie (#24374). For a round the closed form leaves
+    // unrolled, one side rolled onto a sharp edge and the other on its own face, that side's
+    // contact lies off its face at every section: the ball rolls on the edge at any direction
+    // of the fan. The tangency tolerance (10 degrees by default) as the margin only refused a
+    // ball a few degrees past the face (the L wall's 6.4 degrees, the lobes' 1.0 at r 6.1),
+    // which nothing else builds; there it is the kernel's angle tolerance (`SM_ANG_TOL_RAD`,
+    // 0.5 degrees), as the solver's angle tests take. A ball rolled onto two edges at once keeps
+    // the tangency tolerance, as before.
     let fan_margin = if sides.onto_edge_only && rollovers.iter().flatten().count() == 1 {
         inputs.tangency.min(ANG_TOL_RAD)
     } else {
@@ -1291,8 +1299,20 @@ fn carried_rolled(
                     return Ok(false);
                 };
                 // the fan's end directions: the support's normals at the ends of its fan
-                // parameter, at this section's other parameter
-                let (mut at_lo, mut at_hi) = (uv, uv);
+                // parameter, at this section's other parameter. Evaluate the underlying pipe
+                // clamped to its domain so an infinitesimal solver overshoot past an end
+                // (when setup_offset_extension extends along the spine) does not fall onto
+                // OffsetSurface's zero-derivative fallback.
+                let pipe = match fan_surface.kind() {
+                    crate::surface::surface::SurfaceKind::OffsetSurface(o) => o.base_surface(),
+                    _ => fan_surface,
+                };
+                let pipe_dom = pipe.natural_uv_domain_with_nurb(k)?;
+                let clamped = Point2::new(
+                    uv.x.clamp(pipe_dom.min.x, pipe_dom.max.x),
+                    uv.y.clamp(pipe_dom.min.y, pipe_dom.max.y),
+                );
+                let (mut at_lo, mut at_hi) = (clamped, clamped);
                 match axis {
                     FanParameter::U => {
                         at_lo.x = *lo;
@@ -1303,8 +1323,8 @@ fn carried_rolled(
                         at_hi.y = *hi;
                     }
                 }
-                let n0 = fan_surface.evaluate_normal(k, at_lo, KnotSide::Left, KnotSide::Left)?;
-                let n1 = fan_surface.evaluate_normal(k, at_hi, KnotSide::Left, KnotSide::Left)?;
+                let n0 = pipe.evaluate_normal(k, at_lo, KnotSide::Left, KnotSide::Left)?;
+                let n1 = pipe.evaluate_normal(k, at_hi, KnotSide::Left, KnotSide::Left)?;
                 let Some(slot) = solver.base().surface(rail)? else {
                     return Ok(false);
                 };
