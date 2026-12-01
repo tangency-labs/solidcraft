@@ -1561,6 +1561,7 @@ mod tests {
             pictures: Vec::new(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
         }
     }
 
