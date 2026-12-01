@@ -602,8 +602,27 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     s.doc_mut().set_intent_item(&kind_id, &key, &faces, next, change, visible).map_err(|e| bad(cmd, e.to_string()))?;
     let world = s.world_state()?;
     let now = report(s, cmd, &world, Some(&setup), Some(&kind_id))?;
-    let out =
-        now.iter().find(|f| f.body == key && f.target.first().is_some_and(|t| *t == first)).map(item).ok_or_else(|| bad(cmd, "the item is gone"))?;
+    let out = match now.iter().find(|f| f.body == key && f.target.first().is_some_and(|t| *t == first)) {
+        Some(f) => item(f),
+        // Auto on something no rule finds forgets the saved choice and leaves nothing to report:
+        // the reply says the thing now follows detection (and detection finds nothing there).
+        None if next == IntentState::Auto => {
+            warnings.push("the choice is forgotten and no rule finds anything there, so nothing is listed for it now".to_string());
+            ItemOut {
+                kind: kind_id,
+                body: name.to_string(),
+                variant: None,
+                target: faces,
+                state: IntentState::Auto.name().to_string(),
+                visible: true,
+                detected: false,
+                active: false,
+                at: None,
+                radius_mm: None,
+            }
+        }
+        None => return Err(bad(cmd, "the item is gone")),
+    };
     reply(SetResult { item: out, param_warnings: warnings })
 }
 

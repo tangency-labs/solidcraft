@@ -207,6 +207,7 @@ fn setups_are_added_changed_activated_removed_checked_and_undoable() {
 #[test]
 fn a_setup_for_one_body_leaves_the_others_out() {
     let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Spare"}));
     run(&mut s, "intent.setup.add", json!({"name": "Spare only", "process": "fdm", "body": "Spare"}));
     assert_eq!(detect(&mut s).len(), 1, "the active setup is for the whole design");
@@ -550,6 +551,8 @@ fn an_on_override_where_no_rule_finds_anything_uses_the_picked_circle_with_a_war
     // Auto forgets it as it does any choice (its style value too).
     run(&mut s, "intent.set", json!({"body": "Plate", "point": [18.0, 15.0, 6.0], "state": "auto", "value": {"mode": "fdm"}}));
     assert!(s.doc.manufacturing_intent.items.is_empty());
+    let r = run(&mut s, "intent.set", json!({"body": "Plate", "point": [18.0, 15.0, 6.0], "state": "auto"}));
+    assert!(r["item"]["state"] == "auto" && r["item"]["detected"] == false && r["item"]["active"] == false, "{r}");
     // With no active setup the refusal says why.
     run(&mut s, "intent.setup.activate", json!({}));
     let e = s.execute("intent.set", &json!({"body": "Plate", "point": [19.0, 15.0, 4.0]})).unwrap_err().to_string();
@@ -734,7 +737,9 @@ fn an_older_designs_counterbore_bridge_flag_becomes_an_item_in_an_fdm_setup() {
     assert_eq!(s.model.state().body("Plate").map(|b| b.body.face_count()), nominal);
     // An export from the setup adds the floor; File > Export does not. Setting the item binds it to the body.
     let dir = tempfile::tempdir().expect("a temp folder");
-    assert_eq!(setup_objects(&mut s, dir.path(), "migrated.3mf", json!({})), 2);
+    // The old flag was two layers, so the item is a criss-cross: the plate, the first layer's two
+    // pieces (the slot as wide as the hole splits it) and the second layer.
+    assert_eq!(setup_objects(&mut s, dir.path(), "migrated.3mf", json!({})), 4);
     assert_eq!(plain_objects(&mut s, dir.path(), "plain.3mf"), 1);
     run(&mut s, "intent.set", json!({"body": "Plate", "face": found[0]["target"][0], "visible": false}));
     assert_eq!(s.doc.manufacturing_intent.items.len(), 1, "the body-less item is bound, not duplicated");
