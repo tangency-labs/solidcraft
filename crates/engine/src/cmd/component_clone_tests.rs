@@ -1219,7 +1219,7 @@ fn paste_new_copies_a_component_whose_sketch_sits_on_its_own_extruded_face() {
     assert_eq!(top["attachment"], json!("exact_face"), "{top}");
     let hole = top["sketch"].as_u64().unwrap();
     let plane = s.model.state().sketch(hole).unwrap().plane;
-    let centre = solidcore_record::Vec3::new(0.0, 0.0, 3.0) - plane.origin;
+    let centre = solidcraft_kernel::api::Vec3::new(0.0, 0.0, 3.0) - plane.origin;
     run(&mut s, "sketch.circle.center", json!({"center":[centre.dot(plane.x),centre.dot(plane.y)],"radius":3}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch":hole,"distance":-3,"operation":"cut"}));
