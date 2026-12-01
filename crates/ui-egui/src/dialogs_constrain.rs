@@ -159,6 +159,14 @@ fn part_of(s: &SnapPt) -> u64 {
     s.param.get("occurrence").and_then(Value::as_u64).unwrap_or(0)
 }
 
+/// Whether the current viewport selection is a compatible pair of references on different parts.
+pub(crate) fn selection_fits(app: &SolveApp) -> bool {
+    let [a, b] = app.session.selection.as_slice() else { return false };
+    let (Some(a), Some(b)) = (picked_snap(app, a), picked_snap(app, b)) else { return false };
+    (part_of(&a) != part_of(&b) || a.param.get("path") != b.param.get("path"))
+        && !Constraint::fitting(shape(&a), shape(&b)).is_empty()
+}
+
 /// The two parts of `r` with rule `rule`: (the one held, the one that moves). The engine moves b,
 /// which is the second reference unless the rule wants the plane or axis first (`Fit::swap`).
 fn held_and_moving(r: &Refs, rule: Option<Constraint>) -> (u64, u64) {
