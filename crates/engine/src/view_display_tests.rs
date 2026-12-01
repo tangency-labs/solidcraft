@@ -79,6 +79,32 @@ fn sampler_keeps_style_precedence_hidden_references_text_and_disjoint_parts() {
     assert!(sk.link(&projected).is_some() && sk.link(&text).is_some());
 }
 
+/// In an active sketch, a fully constrained construction curve takes the constrained colour
+/// (`SKETCH_FIXED`) while staying dashed (`construction = true`), so constrained and
+/// unconstrained construction lines can be told apart. In a finished sketch it returns to
+/// `SKETCH_CONSTRUCTION`.
+#[test]
+fn constrained_construction_curves_use_fixed_colour_and_stay_dashed() {
+    let mut sk = Sketch::new();
+    let free = line(&mut sk, 0.);
+    sk.curves[free].construction = true;
+    let constrained = line(&mut sk, 1.);
+    sk.curves[constrained].construction = true;
+    let determined = [false, true];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+
+    let active = sketch_lines_with_sampler(&sk, &Plane::XY, true, &determined, sample);
+    assert_eq!(active[free].1, colors::SKETCH_CONSTRUCTION);
+    assert!(active[free].2, "unconstrained construction stays dashed");
+    assert_eq!(active[constrained].1, colors::SKETCH_FIXED);
+    assert!(active[constrained].2, "constrained construction stays dashed");
+
+    let finished = sketch_lines_with_sampler(&sk, &Plane::XY, false, &determined, sample);
+    assert_eq!(finished[free].1, colors::SKETCH_CONSTRUCTION);
+    assert_eq!(finished[constrained].1, colors::SKETCH_CONSTRUCTION);
+    assert!(finished[constrained].2);
+}
+
 /// Construction Geometries hides the `construction` line type and nothing else. Centerlines
 /// are their own line type. A projected curve that carries the construction flag (the trace of
 /// a plane or an axis) is drawn in the projected colour, so Projected Geometries owns it and

@@ -107,6 +107,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // turns a bare direction (including X, Y or Z by name, #21098) as `PrimitiveAxis` does.
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
         "solid.fillet" | "solid.chamfer" => &[("edges", Picks), ("body", Body)],
+        "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         "solid.hole" => &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body)],
         "solid.scale" => &[("origin", Make), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
@@ -1584,6 +1585,44 @@ fn map_local_with_input(
     let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     let mut out: Map<String, Value> = obj.clone();
+    if id == "solid.vertex_chamfer"
+        && obj.get("body").is_none_or(Value::is_null)
+        && let Some(verts) = obj.get("vertices").and_then(Value::as_array)
+        && (1..=1000).contains(&verts.len())
+    {
+        let mut owners: Vec<String> = Vec::new();
+        for item in verts {
+            let pick_body = item.get("body").and_then(Value::as_str);
+            let Some(p) = crate::params::vec3(item).or_else(|| ["point", "vertex"].iter().find_map(|k| item.get(*k).and_then(crate::params::vec3)))
+            else {
+                continue;
+            };
+            let Some((_, names)) = frame_at(s, world, &m.f, p, pick_body, None) else {
+                continue;
+            };
+            if names.len() > 1 {
+                let list = crate::cmd::and_list(&names, 4);
+                refuse(format!("[{}, {}, {}] lies on {} bodies, {list}: name the one to chamfer with `body`", p.x, p.y, p.z, names.len()));
+                return None;
+            }
+            if let [owner] = names.as_slice()
+                && !owners.contains(owner)
+            {
+                owners.push(owner.clone());
+            }
+        }
+        if owners.len() > 1 {
+            let list = crate::cmd::and_list(&owners, 4);
+            refuse(format!("the picks lie on {} bodies, {list}: chamfer each body in a command of its own, naming it with `body`", owners.len()));
+            return None;
+        }
+        if let [owner] = owners.as_slice()
+            && m.f.bodies(s).len() > 1
+        {
+            out.insert("body".into(), Value::String(owner.clone()));
+            m.changed = true;
+        }
+    }
     let box_done = id == "solid.box" && m.world_box(obj, &mut out);
     if id == "solid.move" && obj.get("copy").and_then(Value::as_bool) == Some(true) {
         let copies = match saved_copies {

@@ -161,7 +161,7 @@ pub(crate) fn shared_brep_record(body: &Body) -> Result<std::sync::Arc<solidcore
     if body.mesh.is_some() {
         return Err(invalid("mesh bodies are source blobs, not B-rep"));
     }
-    Ok(body.record.arc().clone())
+    Ok(body.kernel_record().clone())
 }
 
 /// The body in SMLib (see [`Body::smlib`]), as an owned copy.
@@ -225,7 +225,7 @@ fn complete_record_import(record: &solidcore_record::brep::Brep, brep: &solidcra
 /// would visit edges in another order. Exporting just to number it builds missing UV trims.
 pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let brep = smlib_body(body)?;
-    let record = body.record();
+    let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
     }
@@ -254,7 +254,7 @@ fn operand_ordered(
     brep: std::sync::Arc<solidcraft_smlib::Brep>,
 ) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "smlib_body");
-    let record = body.record();
+    let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
     }
@@ -272,9 +272,9 @@ fn operand_ordered(
 /// [`smlib_body_ordered`] is then the operand.
 pub(crate) fn smlib_shared_operand_ordered(body: &Body) -> Result<Option<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)>> {
     body.require_brep("a boolean")?;
-    match solidcraft_smlib::Brep::from_record_touching(body.record(), true) {
+    match solidcraft_smlib::Brep::from_record_touching(body.kernel_record(), true) {
         Ok(Some(brep)) => {
-            let order = numbering(body.record(), &brep);
+            let order = numbering(body.kernel_record(), &brep);
             Ok(Some((brep, order)))
         }
         Ok(None) => Ok(None),

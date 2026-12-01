@@ -951,7 +951,7 @@ impl Body {
     /// This body with the step `what` (and `operands`) it was decoded from, whose check that step
     /// left to the end of its feature ([`crate::validation::check_kept`]).
     pub(crate) fn left_unchecked(self, what: &str, operands: &[&Body]) -> Body {
-        let unchecked = crate::validation::Unchecked::new(self.record.arc(), what, operands);
+        let unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
@@ -1358,6 +1358,34 @@ impl Body {
         }
     }
 
+    /// The body solidcore's own operations and checks work on, when the kernel holding this body
+    /// is solidcore itself (the loopback kernel, [`crate::loopback`]): its own form of the body,
+    /// as any kernel's operations find their own form of a body they hold (no record is read).
+    /// `None` for solidcore's own bodies and for another kernel's.
+    #[cfg(feature = "backend-loopback")]
+    pub(crate) fn own(&self) -> Option<&Body> {
+        crate::loopback::own(self)
+    }
+
+    /// See the `backend-loopback` build's: no build without it holds solidcore's bodies as
+    /// another kernel's.
+    #[cfg(not(feature = "backend-loopback"))]
+    pub(crate) fn own(&self) -> Option<&Body> {
+        None
+    }
+
+    /// The record solidcore's own operations work on: the record of its own form of the body
+    /// ([`Body::own`]), else the body's record (made and counted for a body another kernel
+    /// holds, [`Body::record`]). Only solidcore's operation internals read it; what the
+    /// application asks of a body goes through [`Body::record`] or the held queries.
+    #[track_caller]
+    pub(crate) fn kernel_record(&self) -> &std::sync::Arc<Brep> {
+        match self.own() {
+            Some(own) => own.record.arc(),
+            None => self.record.arc(),
+        }
+    }
+
     /// Share this immutable record with a query that outlives the body handle.
     pub fn shared_record(&self) -> std::sync::Arc<Brep> {
         self.record.arc().clone()
@@ -1367,6 +1395,9 @@ impl Body {
     /// SMLib's own form (`SmBrepData`), imported as given: a record SMLib refuses is an error that
     /// names why, never repaired here.
     pub fn smlib(&self) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+        if let Some(own) = self.own() {
+            return own.smlib();
+        }
         self.require_brep("an SMLib operation")?;
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
@@ -1405,6 +1436,9 @@ impl Body {
     /// it over rather than copy it. Made as [`Body::smlib`] makes it, so it is the same form; a
     /// record SMLib refuses is refused, and kept refused, as there.
     pub(crate) fn smlib_to_consume(&self) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+        if let Some(own) = self.own() {
+            return own.smlib_to_consume();
+        }
         self.require_brep("an SMLib operation")?;
         if self.smlib.refusal().is_some() || self.smlib.get().is_some() {
             return self.smlib();
@@ -1739,6 +1773,9 @@ impl Body {
     /// be converted into `solidcore-ops`, instead of conflating a conversion failure with a mesh
     /// body.
     pub(crate) fn ops_body_result(&self, what: &str, mesh_err: impl FnOnce() -> KernelError) -> Result<OpsForm> {
+        if let Some(own) = self.own() {
+            return own.ops_body_result(what, mesh_err);
+        }
         if self.is_mesh() {
             return Err(mesh_err());
         }
@@ -1869,7 +1906,7 @@ impl Body {
     /// edge the nearest face wins, with record order breaking an exact tie. A point away from
     /// every face (or a mesh body) holds no B-rep face.
     pub fn face_at_point(&self, p: Vec3) -> Result<Option<usize>> {
-        let tolerance = self.record.tolerance;
+        let tolerance = self.tolerance();
         Ok(self.nearest_face_query(p, tolerance)?.filter(|(d, _)| *d <= tolerance).map(|(_, face)| face))
     }
 
@@ -2129,6 +2166,9 @@ impl Body {
     /// Error for operations that need a B-rep.
     #[track_caller]
     pub(crate) fn require_brep(&self, what: &str) -> Result<()> {
+        if let Some(own) = self.own() {
+            return own.require_brep(what);
+        }
         if let RecordCell::Held(h) = &self.record {
             let _ = h.record(std::panic::Location::caller());
             if let Some(why) = h.failure() {
@@ -2230,6 +2270,9 @@ impl Body {
         if self.mesh.is_some() {
             return None;
         }
+        if let Some(moved) = self.held_moved(matrix) {
+            return Some(moved);
+        }
         let movable = *self.placing.movable.get_or_init(|| {
             let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
             let source = self.record.lazy().map_or_else(|| self.record.arc().clone(), |m| m.source().clone());
@@ -2286,6 +2329,52 @@ impl Body {
             face_sources: None,
             regularization_protected: self.regularization_protected,
             // A move keeps every face and edge where it was: one history for every placement.
+            history: Some(self.kept_identity()),
+            display_of,
+            meshes: None,
+            unchecked: None,
+            rounds: None,
+        })
+    }
+
+    /// A body another kernel holds, moved by the rigid motion `matrix` in that kernel
+    /// ([`solidcraft_kernel_api::HeldBody::moved`]), no record read. `None` when no other kernel
+    /// holds it, or its kernel does not move it exactly, or fails (logged): the record moves then.
+    /// The body keeps what a rigid move keeps, as [`Body::moved_lazily`] says.
+    fn held_moved(&self, matrix: [[f64; 4]; 4]) -> Option<Body> {
+        let held = self.held_body()?;
+        let moved = match crate::guard("held body move", || held.moved(matrix).transpose().map_err(KernelError::from)) {
+            Ok(Some(m)) => m,
+            Ok(None) => return None,
+            Err(e) => {
+                log::warn!("a held body did not move in its kernel ({e}); its record moves");
+                return None;
+            }
+        };
+        let display_of = match self.display_of.as_deref() {
+            Some((shared, t)) => Some(std::sync::Arc::new((shared.clone(), solidcore_ops::affine::then(t, &matrix).ok()?))),
+            None => None,
+        };
+        Some(Body {
+            record: RecordCell::Held(std::sync::Arc::new(crate::held::HeldCell::new(moved))),
+            placing: self.placing.clone(),
+            smlib: std::sync::Arc::default(),
+            ops: std::sync::Arc::default(),
+            outline: std::sync::Arc::default(),
+            size: self.size,
+            volume: self.volume.clone(),
+            mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
+            bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            ray_tolerance: std::sync::Arc::default(),
+            ray_faces: std::sync::Arc::default(),
+            face_areas: self.face_areas.clone(),
+            mesh: None,
+            color: self.color,
+            paint: self.paint.clone(),
+            splits: None,
+            face_sources: None,
+            regularization_protected: self.regularization_protected,
             history: Some(self.kept_identity()),
             display_of,
             meshes: None,
@@ -2372,9 +2461,10 @@ impl Body {
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
     }
 
-    /// A box around the body worked out without meshing it: its vertices and its edges' control
-    /// points (a spline lies in the hull of its controls; a face's surface does not count, as an
-    /// imported face is often trimmed from a far larger one). A face curving out beyond all of
+    /// A box around the body worked out without meshing it: its vertices and the control points
+    /// of the piece of curve each edge spans (a spline lies in the hull of its controls; neither
+    /// a face's surface nor the rest of an edge's curve counts, as an imported face or edge is
+    /// often trimmed from a far larger one). A face curving out beyond all of
     /// its edges (a dome on a circle) can reach past it, so it frames a view while the body is
     /// still being meshed; [`Body::exact_bounds`] is the exact one. A mesh body's box is its
     /// triangles'; a body another kernel holds gives that kernel's tight box when it has one.
@@ -2484,6 +2574,9 @@ impl Body {
     /// a faceted solid passes or fails by its volume's sign and size, integrated its mass
     /// properties for it: about 2 s for a mesh of 4,000 triangles (#18458).
     pub(crate) fn validated_volume(&self) -> Result<f64> {
+        if let Some(own) = self.own() {
+            return own.validated_volume();
+        }
         if self.mesh.is_none()
             && let Ok(Some(volume)) = solidcore_ops::faceted_volume(self.record())
         {
@@ -2700,6 +2793,9 @@ impl Body {
     /// The faces [`Body::crossed_face_loops`] counts, each as the mean of its boundary's
     /// points: the same for a face an operation carried over unchanged.
     pub fn crossed_faces(&self) -> Result<Vec<Vec3>> {
+        if let Some(own) = self.own() {
+            return own.crossed_faces();
+        }
         if self.is_mesh() {
             return Ok(Vec::new());
         }
@@ -3160,7 +3256,7 @@ impl Body {
     pub fn point_lies_on_face(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
-        if face_index >= self.record.faces.len() {
+        if face_index >= self.face_count() {
             return Ok(None);
         }
         match body.point_on_face(order, face_index, [point.x, point.y, point.z], tolerance) {
@@ -3328,7 +3424,7 @@ impl Body {
                 .and_then(|t| solidcore_ops::point_along_line(through_a, unit, t))
                 .map(|p| Vec3::new(p[0], p[1], p[2])));
         }
-        if face_index >= self.record.faces.len() {
+        if face_index >= self.face_count() {
             return Ok(None);
         }
         let form = self.ops_body_result("line meets face", || KernelError::Failed("line meets face: exact face form unavailable".into()))?;
@@ -3355,7 +3451,7 @@ impl Body {
     pub fn face_square_level(&self, face_index: usize, direction: Vec3, origin: Vec3) -> Result<Option<solidcraft_kernel_api::SquareFaceLevel>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
-        if face_index >= self.record.faces.len() {
+        if face_index >= self.face_count() {
             return Ok(None);
         }
         match body.face_square_level(order, face_index, [direction.x, direction.y, direction.z], [origin.x, origin.y, origin.z]) {
@@ -3798,6 +3894,9 @@ impl Body {
     /// What is wrong with the body as a solid: face shells that aren't closed, faces that don't
     /// mesh, a volume that isn't positive. Empty when it is sound.
     pub fn validity(&self) -> Vec<String> {
+        if let Some(own) = self.own() {
+            return own.validity();
+        }
         if let Some(m) = &self.mesh {
             return if m.closed { Vec::new() } else { vec!["the mesh is not closed".into()] };
         }
@@ -4200,10 +4299,11 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     ts.into_iter().map(at).collect()
 }
 
-/// Grow `b` by a curve's hull over `interval`: its control points for splines, its points for
-/// lines, circles and ellipses (their exact extreme points), the leader's hull for an
-/// intersection curve.
+/// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
+/// and polylines (an edge is often a short piece of a far larger curve), its points for lines,
+/// circles and ellipses (their exact extreme points), the leader's hull for an intersection curve.
 fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
+    use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {
             if let Ok(e) = solidcraft_geom::brep::eval::CurveEval::new(c) {
@@ -4215,16 +4315,44 @@ fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
                 }
             }
         }
-        Curve::Polyline { points } | Curve::Spline { points, .. } => points.iter().for_each(|p| b.add(v3(*p))),
-        Curve::RationalSpline { homogeneous, .. } => {
-            for h in homogeneous {
-                if h[3] > 0.0 {
-                    b.add(Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
-                }
-            }
+        Curve::Polyline { points } => polyline_hull(points, interval, b),
+        Curve::Spline { knots, points } => spline_hull(knots, &points.iter().map(|p| HPoint::weighted(v3(*p), 1.0)).collect::<Vec<_>>(), interval, b),
+        Curve::RationalSpline { knots, homogeneous } => {
+            spline_hull(knots, &homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect::<Vec<_>>(), interval, b);
         }
         Curve::SurfaceIntersection { leader, .. } => curve_hull(leader, interval, b),
     }
+}
+
+/// Grow `b` by the control points of a spline's piece on `interval`, which hold that piece. The
+/// piece's points lie in the hull of all of them, so it is cut out only when all of them would
+/// grow `b`; all of them when it cannot be. Points of weight 0 or less are left out.
+fn spline_hull(knots: &[f64], ctrl: &[solidcraft_geom::bspline::HPoint], [t0, t1]: [f64; 2], b: &mut Aabb3) {
+    use solidcraft_geom::bspline::{HPoint, MAX_SPLINE_DEGREE, segment};
+    let add = |b: &mut Aabb3, points: &[HPoint]| points.iter().filter(|h| h.w > 0.0).filter_map(|h| h.project()).for_each(|p| b.add(p));
+    let mut all = *b;
+    add(&mut all, ctrl);
+    if all == *b {
+        return;
+    }
+    let n = ctrl.len();
+    let piece = knots.len().checked_sub(n + 1).filter(|&p| p <= MAX_SPLINE_DEGREE).and_then(|p| {
+        let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
+        let (a, z) = (t0.max(lo), t1.min(hi));
+        if a > lo || z < hi { segment(p, knots, ctrl, a, z).ok() } else { None }
+    });
+    match piece {
+        Some((_, points)) => add(b, &points),
+        None => *b = all,
+    }
+}
+
+/// Grow `b` by the points of a polyline's segments that meet `interval` (segment i spans
+/// [i, i + 1]); all of them when none does.
+fn polyline_hull(points: &[[f64; 3]], [t0, t1]: [f64; 2], b: &mut Aabb3) {
+    let near = |i: usize| (t0 - 1.0..=t1 + 1.0).contains(&(i as f64));
+    let all = !(0..points.len()).any(near);
+    points.iter().enumerate().filter(|&(i, _)| all || near(i)).for_each(|(_, p)| b.add(v3(*p)));
 }
 
 #[cfg(test)]

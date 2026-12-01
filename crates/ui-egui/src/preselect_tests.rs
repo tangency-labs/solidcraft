@@ -6346,6 +6346,46 @@ fn move_features_to_component_takes_the_selected_features() {
     assert_ne!(component_of(&app, cylinder), part, "an unselected one stays");
 }
 
+/// Vertex Chamfer started from the ribbon cuts the selected corners; with no vertex selected it
+/// says what to select instead of the command's "`vertices` must be a list of 1...1000 points"
+/// (#24590).
+#[test]
+fn vertex_chamfer_takes_the_selected_vertices() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"V"}}
+    ]));
+    let count = |app: &crate::SolveApp| app.session.doc.features.len();
+    let features = count(&app);
+
+    app.session.selection.clear();
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("Select one or more corner vertices"), "{status}");
+    assert!(!status.contains("must be a list"), "{status}");
+    assert_eq!(count(&app), features, "nothing is added");
+
+    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
+    app.start("solid.vertex_chamfer");
+    assert_eq!(count(&app), features + 1, "the selected corner is cut: {:?}", app.status);
+
+    // Cross-body vertex picks and >1000 selected vertices are refused upfront rather than
+    // silently filtering or truncating.
+    app.session.selection = vec![
+        Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) },
+        Sel::Vertex { body: "Other".into(), point: Vec3::new(20.0, 0.0, 0.0) },
+    ];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("one body"), "{status}");
+    assert_eq!(count(&app), features + 1, "cross-body selection adds nothing");
+
+    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) }; 1001];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("1000"), "{status}");
+    assert_eq!(count(&app), features + 1, ">1000 selection adds nothing");
+}
+
 /// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not
 /// picked there: the face in front is. Drawn through the bodies (Preferences) or while the sketch
 /// is edited (drawn over everything), it is picked as it shows.

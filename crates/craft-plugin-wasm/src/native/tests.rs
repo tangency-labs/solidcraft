@@ -3219,3 +3219,58 @@ fn precompile_writes_marker_and_fresh_compile_uses_cached_cranelift() {
     assert!(precompile(&manifest, &component, RuntimeOptions::default()).unwrap());
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }
+
+use craft_plugin::screen::Input;
+
+fn screen_manifest(fuel: u64) -> Manifest {
+    craft_plugin::parse_manifest(
+        json!({"id":"screen","name":"Screen","version":"1","capabilities":["screen@0.1"],"runtime":{
+            "module":"screen.wasm","entries":[],"commands":[],
+            "screen":{"title":"Play","width":4,"height":4,"aspect":[4,3],"rate_hz":30},
+            "limits":{"fuel":fuel,"memory_mib":4,"deadline_ms":5000}
+        }})
+        .to_string()
+        .as_bytes(),
+        "screen",
+    )
+    .unwrap()
+}
+
+fn screen_component(tick: &str) -> Vec<u8> {
+    wat::parse_str(include_str!("../screen_fixture.wat").replace("__TICK__", tick)).unwrap()
+}
+
+#[test]
+fn a_screen_keeps_its_instance_between_ticks_and_gets_its_input_in_order() {
+    let manifest = screen_manifest(1_000_000);
+    let component = screen_component("");
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default()).unwrap();
+    let input = [Input::KeyDown("KeyW".into()), Input::Focus(true), Input::KeyUp("KeyW".into())];
+    let first = screen.tick(40, &input).unwrap().unwrap();
+    assert_eq!((first.width, first.height), (2, 2));
+    assert_eq!(&first.rgba[..4], &[3, 40, 1, 255], "three inputs, at 40 ms, the first tick");
+    let second = screen.tick(300, &[]).unwrap().unwrap();
+    assert_eq!(&second.rgba[..4], &[0, 44, 2, 255], "the same instance counts its second tick (300 = 0x12c)");
+}
+
+#[test]
+fn a_screen_tick_that_never_returns_is_stopped_at_its_deadline_and_not_called_again() {
+    let manifest = screen_manifest(u64::MAX / 2);
+    let component = screen_component("(loop $spin br $spin)");
+    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default()).unwrap();
+    let started = std::time::Instant::now();
+    let error = screen.tick(0, &[]).unwrap_err();
+    assert!(matches!(&error, HostError::Exhausted { limit, .. } if limit == "deadline_ms"), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "a tick ends at its own short deadline");
+    assert!(matches!(screen.tick(0, &[]), Err(HostError::Trap { .. })), "a stopped instance stays stopped");
+}
+
+#[test]
+fn a_screen_component_imports_nothing_but_log_and_source() {
+    let manifest = screen_manifest(1_000_000);
+    // The command fixture imports app commands: as a screen it is refused before it runs.
+    let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
+    assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
+    assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
+}
