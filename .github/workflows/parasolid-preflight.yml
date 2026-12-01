@@ -9,6 +9,9 @@ on:
       - "Cargo.lock"
       - "deny.toml"
       - "crates/io/**"
+      - "crates/doc/**"
+      - "crates/ui-egui/src/**"
+      - "assets/locales/**"
       - ".github/workflows/parasolid-preflight.yml"
   workflow_dispatch:
 
@@ -21,7 +24,7 @@ concurrency:
 
 jobs:
   io-check:
-    name: Compile SolidCraft IO and run parser adapter test
+    name: Compile affected crates and run parser adapter tests
     runs-on: ubuntu-24.04
     steps:
       - name: Check out migration branch
@@ -30,8 +33,8 @@ jobs:
       - name: Install the repository Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
 
-      - name: Check the IO crate
-        run: cargo check -p solidcraft-io --locked
+      - name: Check the IO, document and UI crates
+        run: cargo check -p solidcraft-io -p solidcraft-doc -p solidcraft-ui-egui --locked
 
-      - name: Run Parasolid extension recognition test
+      - name: Run Parasolid parser adapter unit tests
         run: cargo test -p solidcraft-io --lib parasolid::tests --locked
