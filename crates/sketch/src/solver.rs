@@ -23,6 +23,7 @@ use crate::model::{ConstraintKind, CurveKind, Sketch, TwoCircles};
 #[cfg(feature = "solver-profiling")]
 use crate::profiling::{self, Decision, Phase, StopReason};
 use crate::sparse::{Normal, Pattern};
+use crate::symmetry_seed::{line_on_support, mirror_target};
 use crate::union_find::{find, union};
 
 #[path = "cursor.rs"]
@@ -170,7 +171,7 @@ struct Layout {
     /// a solve slides along it before moving the curve (see [`SLIDE_WEIGHT`]).
     slide: Vec<bool>,
     /// Per variable: a coordinate of a point that is an end of a line used as a mirror axis
-    /// (a `Symmetric` constraint's line). Such a line is a reference for the mirrored geometry
+    /// (a symmetry constraint's axis). Such a line is a reference for the mirrored geometry
     /// and must not drift to satisfy an edit made to that geometry: it is made expensive to move.
     heavy: Vec<bool>,
 }
@@ -250,11 +251,9 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
         }
     }
     let mut heavy = vec![false; n];
-    // Mirror axes: every point that is an end of a line used as the `l` of a Symmetric
-    // constraint is made expensive to move, so the axis stays put when the mirrored geometry
-    // is edited.
+    // Mirror axes are expensive to move, so they stay put when the mirrored geometry is edited.
     for c in &sk.constraints {
-        if let ConstraintKind::Symmetric { l, .. } = c.kind
+        if let ConstraintKind::Symmetric { l, .. } | ConstraintKind::SymmetricLines { l, .. } = c.kind
             && let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|cc| &cc.kind)
         {
             for pt in [*a, *b] {
@@ -310,6 +309,13 @@ impl State<'_> {
     }
     fn is_line(&self, c: usize) -> bool {
         matches!(self.sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }))
+    }
+    /// An ellipse's major and minor half-axes with trial values (#24228).
+    fn ellipse_axes(&self, c: usize) -> Option<(f64, f64)> {
+        match self.sk.curves.get(c).map(|x| &x.kind) {
+            Some(CurveKind::Ellipse { c: ci, m, .. }) => Some((self.p(*ci).dist(self.p(*m)), self.radius_of(c))),
+            _ => None,
+        }
     }
     fn is_freeform(&self, c: usize) -> bool {
         self.sk.curves.get(c).is_some_and(|c| c.kind.is_freeform())
@@ -374,7 +380,7 @@ impl State<'_> {
                 // A general weighted spline has no Seg2 form. Its display chords pull an
                 // on-curve point off the spline, including points used as Break/Trim boundaries.
                 if let Some(record) = nurbs.as_ref().and_then(|n| n.rational_record(&p, *degree)) {
-                    let Some(hit) = solidcraft_kernel::services::curve::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten() else {
+                    let Some(hit) = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten() else {
                         return f64::INFINITY;
                     };
                     let Some((_, tangent)) = solidcraft_geom::brep::eval::CurveEval::new(&record).ok().and_then(|c| c.derivs(hit.parameter)) else {
@@ -779,6 +785,9 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                 let (a0, a1) = s.line(a);
                 let (b0, b1) = s.line(b);
                 out.push(a0.dist(a1) - b0.dist(b1));
+            } else if let (Some((major_a, minor_a)), Some((major_b, minor_b))) = (s.ellipse_axes(a), s.ellipse_axes(b)) {
+                // Two ellipses of one size: both half-axes alike (#24228).
+                out.extend([major_a - major_b, minor_a - minor_b]);
             } else {
                 out.push(s.round(a).1 - s.round(b).1);
             }
@@ -806,6 +815,26 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             let len = dir.len().max(1e-12);
             out.push(line_dist((pp + qq) * 0.5, a, b));
             out.push((qq - pp).dot(dir) / len);
+        }
+        SymmetricLines { a, b, l } => {
+            let (o, e) = s.line(l);
+            let (a0, a1) = s.line(a);
+            let (b0, b1) = s.line(b);
+            if let (Some(axis), Some(dir), Some(_)) = ((e - o).normalized(), (a1 - a0).normalized(), (b1 - b0).normalized())
+                && s.is_line(a)
+                && s.is_line(b)
+                && s.is_line(l)
+            {
+                let reflect = |v: Vec2| axis * (2.0 * v.dot(axis)) - v;
+                let anchor = reflect(a0 - o);
+                let direction = reflect(dir);
+                // Each end of b lies on the reflected infinite line. Neither row sets an
+                // endpoint's position along that line or depends on the ordering of b's ends.
+                out.extend([direction.cross(b0 - o - anchor), direction.cross(b1 - o - anchor)]);
+            } else {
+                // A line without a direction cannot satisfy line symmetry.
+                out.extend([1.0, 1.0]);
+            }
         }
         Fix { .. } => {}
         // A pierce holds its point where the other sketch's curve crosses this sketch's
@@ -1162,6 +1191,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
     let is = |c: usize, f: fn(&CurveKind) -> bool| sk.curves.get(c).is_some_and(|x| f(&x.kind));
     let line = |c: usize| is(c, |k| matches!(k, CurveKind::Line { .. }));
     let arc = |c: usize| is(c, |k| matches!(k, CurveKind::Arc { .. }));
+    let ellipse = |c: usize| is(c, |k| matches!(k, CurveKind::Ellipse { .. }));
     let freeform = |c: usize| is(c, CurveKind::is_freeform);
     // A tangency reads a free-form curve as such, else a line and a round, or two rounds.
     let tangent = |a: usize, b: usize| {
@@ -1201,10 +1231,13 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             ArcSweep { c, .. } | Radius { c, .. } | Diameter { c, .. } | ArcLength { c, .. } => vec![C(c)],
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => vec![L(a), L(b)],
             Equal { a, b } if line(a) => vec![L(a), L(b)],
+            // Two ellipses compare their centres, major-axis ends and minor radii.
+            Equal { a, b } if ellipse(a) => vec![C(a), C(b)],
             Equal { a, b } | Concentric { a, b } | SlotOverallLength { a, b, .. } => vec![R(a), R(b)],
             Tangent { a, b } => tangent(a, b).to_vec(),
             Smooth { a, b } => vec![C(a), C(b)],
             Symmetric { p, q, l } => vec![P(p), P(q), L(l)],
+            SymmetricLines { a, b, l } => vec![L(a), L(b), L(l)],
             Fix { .. } | OffsetDistance { .. } | Pierce { .. } => vec![],
         },
         Block::TangentAt(_, k, p) => match **k {
@@ -1538,9 +1571,11 @@ fn lm_in(
     if !budget.counts_numeric() {
         return lm_run(sk, lay, blocks, vars, x, col, MAX_ITERS, None, give_up).unwrap_or((0, f64::INFINITY));
     }
-    let mut meter = Budget::new(usize::MAX);
-    let out = lm_capped_with_budget(sk, lay, blocks, vars, x, col, MAX_ITERS, Some(&mut meter)).unwrap_or((0, f64::INFINITY));
-    budget.charge_numeric(meter.spent());
+    let mut meter = Budget::new(if budget.numeric_stops() { budget.numeric_left().unwrap_or(0) } else { usize::MAX });
+    // A value edit's run is taken again like an unbudgeted one: a remembered run costs no work.
+    let memo = budget.numeric_stops();
+    let out = lm_run_with(sk, lay, blocks, vars, x, col, MAX_ITERS, Some(&mut meter), false, memo).unwrap_or((0, f64::INFINITY));
+    budget.charge_numeric(if meter.exhausted() { usize::MAX } else { meter.spent() });
     out
 }
 
@@ -1586,9 +1621,26 @@ fn lm_run(
     budget: Option<&mut Budget>,
     give_up: bool,
 ) -> Option<(usize, f64)> {
-    // A run with a work budget charges its work to it: always made.
-    let key =
-        (budget.is_none() && lm_memo::remembers(vars.len()) && lm_memo::active()).then(|| run_key(sk, lay, blocks, vars, x, col, max_iters, give_up));
+    lm_run_with(sk, lay, blocks, vars, x, col, max_iters, budget, give_up, false)
+}
+
+/// [`lm_run`]; with `memo_budgeted`, a run with a work budget is also taken again and remembered
+/// unless its budget cut it short (a value edit's, #17905). Other budgeted runs (a live drag
+/// frame's) charge their work to it: always made.
+fn lm_run_with(
+    sk: &Sketch,
+    lay: &Layout,
+    blocks: &[(Block, Vec<usize>)],
+    vars: &[usize],
+    x: &mut Vec<f64>,
+    col: &[usize],
+    max_iters: usize,
+    mut budget: Option<&mut Budget>,
+    give_up: bool,
+    memo_budgeted: bool,
+) -> Option<(usize, f64)> {
+    let key = ((budget.is_none() || memo_budgeted) && lm_memo::remembers(vars.len()) && lm_memo::active())
+        .then(|| run_key(sk, lay, blocks, vars, x, col, max_iters, give_up));
     if let Some(key) = &key
         && let Some((values, out)) = lm_memo::get(key)
     {
@@ -1601,10 +1653,11 @@ fn lm_run(
         }
         return out;
     }
-    let out = lm_compute(sk, lay, blocks, vars, x, col, max_iters, budget, give_up);
-    // A cancelled run stopped part way: not its result.
+    let out = lm_compute(sk, lay, blocks, vars, x, col, max_iters, budget.as_deref_mut(), give_up);
+    // A cancelled run, or one its budget cut, stopped part way: not its result.
     if let Some(key) = key
         && !cancelled()
+        && !budget.is_some_and(|b| b.exhausted())
     {
         lm_memo::put(key, lm_memo::Entry { values: vars.iter().map(|v| x.get(*v).copied().unwrap_or(f64::NAN)).collect(), out });
     }
@@ -1719,6 +1772,8 @@ fn lm_compute(
         }
         #[cfg(feature = "solver-profiling")]
         profiling::count(|c| c.outer_iterations = c.outer_iterations.saturating_add(1));
+        #[cfg(test)]
+        lm_work::add(n);
         #[cfg(feature = "solver-profiling")]
         let (_, j, _) = local_system(sk, lay, blocks, x, col, n);
         // Normal equations of this component.
@@ -1897,6 +1952,44 @@ pub(crate) mod lm_vars {
     /// The LM runs since the last call.
     pub(crate) fn runs() -> usize {
         RUNS.with(|c| c.replace(0))
+    }
+}
+
+/// The variables LM worked on, summed over its outer iterations on this thread, for tests that
+/// measure the work one solve spends.
+#[cfg(test)]
+pub(crate) mod lm_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WORK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn add(n: usize) {
+        WORK.with(|c| c.set(c.get() + n));
+    }
+
+    /// The work since the last call.
+    pub(crate) fn take() -> usize {
+        WORK.with(|c| c.replace(0))
+    }
+}
+
+/// A test's override of the value edit's dense LM work allowance (#17905).
+#[cfg(test)]
+pub(crate) mod edit_work_override {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(work: Option<usize>) {
+        OVERRIDE.with(|c| c.set(work));
+    }
+
+    pub(super) fn get() -> Option<usize> {
+        OVERRIDE.with(|c| c.get())
     }
 }
 
@@ -2327,11 +2420,12 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
     }
     let old_values: Vec<Option<f64>> = sk.constraints.iter().map(|c| old.get(&c.id).copied()).collect();
     let before = stored.is_none().then(|| sk.clone());
-    let report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut Budget::full());
+    let mut budget = Budget::full().for_edit(edit_work());
+    let report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut budget);
     let report = if report.keeps_orientation() {
         report
     } else {
-        match before.and_then(|before| solve_in_steps(&before, &old, analysis)) {
+        match before.and_then(|before| solve_in_steps(&before, &old, analysis, &mut budget)) {
             Some((stepped, stepped_report)) => {
                 *sk = stepped;
                 stepped_report
@@ -2415,7 +2509,7 @@ pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
 /// values a step before still reaches them keeping every turn (the linkage family in
 /// `continuation_tests`). `None` when no try reaches the new values keeping every orientation,
 /// when nothing that can be stepped changed, or when the sketch is not solved for the old values.
-fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis) -> Option<(Sketch, SolveReport)> {
+fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budget: &mut Budget) -> Option<(Sketch, SolveReport)> {
     let changed: Vec<(usize, f64, f64)> = start
         .constraints
         .iter()
@@ -2431,10 +2525,16 @@ fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis) -> Op
         return None;
     }
     'tries: for steps in EDIT_STEPS {
+        if budget.numeric_exhausted() {
+            return None;
+        }
         let mut at = start.clone();
         let mut values = old.clone();
         let mut last = None;
         for k in 1..=steps {
+            if budget.numeric_exhausted() {
+                return None;
+            }
             let t = k as f64 / steps as f64;
             for &(i, was, new) in &changed {
                 if let Some(c) = at.constraints.get_mut(i) {
@@ -2443,7 +2543,10 @@ fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis) -> Op
             }
             let from: Vec<Option<f64>> = at.constraints.iter().map(|c| values.get(&c.id).copied()).collect();
             let step_analysis = if k == steps { analysis } else { Analysis::StatusOnly };
-            let report = solve_from(&mut at, &Hold::default(), None, step_analysis, Some(&from), &mut Budget::full());
+            let left_before = budget.numeric_left().unwrap_or(0);
+            let mut step = Budget::full().for_edit(left_before);
+            let report = solve_from(&mut at, &Hold::default(), None, step_analysis, Some(&from), &mut step);
+            budget.charge_numeric(left_before - step.numeric_left().unwrap_or(0));
             if !report.keeps_orientation() {
                 continue 'tries;
             }
@@ -2886,8 +2989,271 @@ fn nudge_line_angles(sk: &Sketch, lay: &Layout, x: &mut [f64]) {
     }
 }
 
+/// How close to its chord an arc's centre must lie for the arc to count as an exact half circle:
+/// the radius of such an arc is at a turning point, where it does not change, to first order,
+/// when the centre moves off the chord.
+const CHORD_TOL: f64 = 1e-9;
+/// The fraction of its radius an arc's centre is moved off its chord to lift that turning point:
+/// big enough for the row a radius dimension adds to be clear of the rank analysis' tolerance,
+/// small enough that the pose it reads is the sketch's own.
+const ARC_LIFT: f64 = 1e-3;
+
+/// An arc whose centre lies on the chord of its ends: an exact half circle.
+struct ChordArc {
+    /// The arc's index.
+    arc: usize,
+    /// The centre's point.
+    centre: usize,
+    /// The centre's position.
+    at: Vec2,
+    /// The arc's radius.
+    radius: f64,
+    /// The unit vector off the chord, towards the side the arc's material is not on.
+    off: Vec2,
+}
+
+impl ChordArc {
+    /// Whether a driving radius or diameter dimension asks the arc for a radius other than the
+    /// one it measures now: the solver has to move the centre off the chord to reach it, and it
+    /// has no direction to do it where the centre lies on the chord.
+    fn wants_another_radius(&self, sk: &Sketch) -> bool {
+        sk.constraints.iter().filter(|k| !k.driven).any(|k| {
+            let want = match k.kind {
+                ConstraintKind::Radius { c, value } if c == self.arc => value,
+                ConstraintKind::Diameter { c, value } if c == self.arc => value / 2.0,
+                _ => return false,
+            };
+            // A dimension's value is rounded to six decimals: a difference under a millionth of
+            // the radius is the same radius, not another one.
+            (want - self.radius).abs() > 1e-6 * self.radius.max(1.0)
+        })
+    }
+}
+
+/// The arcs whose centre lies on the chord of their ends and that a driving radius or diameter
+/// sizes.
+///
+/// The radius of such an arc is at a turning point: it does not change, to first order, when the
+/// centre moves off the chord. A radius dimension on it adds no rank there, and the solver has
+/// no direction to move the centre in.
+///
+/// The way off the chord is towards the side the arc's material is not on, so that the arc
+/// stays a cap over its chord when its radius grows.
+fn chord_arcs(sk: &Sketch, lay: &Layout, x: &[f64]) -> Vec<ChordArc> {
+    let state = State { sk, lay, x };
+    // The arcs a driving radius or diameter sizes, in one pass over the constraints: the scan
+    // runs on every solve, and a sketch may hold tens of thousands of curves and constraints.
+    let mut sized: Vec<usize> = Vec::new();
+    for k in sk.constraints.iter().filter(|k| !k.driven) {
+        match k.kind {
+            ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => sized.push(c),
+            _ => {}
+        }
+    }
+    sized.sort_unstable();
+    sized.dedup();
+    let mut out = Vec::new();
+    for (arc, curve) in sk.curves.iter().enumerate() {
+        if sized.binary_search(&arc).is_err() {
+            continue;
+        }
+        let CurveKind::Arc { c, a, b } = curve.kind else { continue };
+        let (centre, radius) = state.round(arc);
+        let (pa, pb) = (state.p(a), state.p(b));
+        let Some(chord) = (pb - pa).normalized() else { continue };
+        // The centre on the chord: between its ends, and no distance from its line.
+        let along = (centre - pa).dot(chord);
+        if !(along > 0.0 && along < (pb - pa).len()) || (centre - pa).cross(chord).abs() > radius * CHORD_TOL {
+            continue;
+        }
+        // The arc's material: the middle of its sweep.
+        let sweep = ((pb - centre).angle() - (pa - centre).angle()).rem_euclid(std::f64::consts::TAU);
+        let middle = centre + Vec2::from_angle((pa - centre).angle() + sweep / 2.0) * radius;
+        let side = if chord.cross(middle - pa) >= 0.0 { -chord.perp() } else { chord.perp() };
+        out.push(ChordArc { arc, centre: c, at: centre, radius, off: side });
+    }
+    out
+}
+
+/// The fraction of an arc's own lift that a moved centre has to leave on every chord it lies on.
+///
+/// The row a radius dimension adds is the chord's direction while the centre is on the chord, and
+/// the arc's own row and the chord's length row span that direction: the dimension is then called
+/// redundant. Off the chord the row has across the chord a component of this size, and the
+/// analysis' tolerance (a millionth of the row) is clear of it.
+const LIFT_MIN: f64 = 1e-2;
+
+/// A centre that several arcs use: their lifts add up, and the centre has to leave every chord
+/// they lie on.
+///
+/// The sum of the lifts can be parallel to one of the chords: the lifts of two arcs whose
+/// normals are opposite cancel along their chords, and the centre would stay on one of them,
+/// where the radius of the arc over it is at a turning point again.
+struct SharedCentre {
+    /// The centre's variable.
+    v: usize,
+    /// Where the centre is now.
+    at: Vec2,
+    /// The arcs that use it, in the order they were found: the unit normal of their chord and the
+    /// size of their lift.
+    arcs: Vec<(Vec2, f64)>,
+}
+
+impl SharedCentre {
+    /// The lift of the centre: the sum of the lifts of the arcs that use it, when that sum leaves
+    /// every chord they lie on; the lift that leaves them all best otherwise.
+    fn lift(&self) -> Vec2 {
+        // The sum of the lifts, in the order the arcs were found.
+        let mut sum = Vec2::ZERO;
+        for (off, m) in &self.arcs {
+            sum += *off * *m;
+        }
+        if self.arcs.len() == 1 || leaves_all(&self.arcs, sum) {
+            return sum;
+        }
+        // The lift of one of the arcs, the first one winning a tie: the lifts of two arcs whose
+        // chords are the same line cancel each other, and the first one is kept then, so that the
+        // centre still leaves that line.
+        let mut best = Vec2::ZERO;
+        let mut best_dist = -1.0_f64;
+        for (off, m) in &self.arcs {
+            let d = *off * *m;
+            let dist = leaves(&self.arcs, d);
+            if dist > best_dist {
+                best = d;
+                best_dist = dist;
+            }
+        }
+        if best_dist >= LIFT_MIN {
+            return best;
+        }
+        // No single lift leaves every chord: the direction that leaves them all best, at the size
+        // of the largest lift.
+        let u = best_direction(&self.arcs);
+        u * self.arcs.iter().map(|(_, m)| *m).fold(0.0_f64, f64::max)
+    }
+}
+
+/// How far a candidate leaves every chord of a centre, relative to the lift the arc over that
+/// chord makes on its own: the smallest of the distances. Zero when the centre stays on one of
+/// the chords.
+fn leaves(arcs: &[(Vec2, f64)], d: Vec2) -> f64 {
+    arcs.iter().map(|(off, m)| d.dot(*off).abs() / m.max(f64::MIN_POSITIVE)).fold(f64::INFINITY, f64::min)
+}
+
+/// Whether the candidate leaves every chord of the centre by at least [`LIFT_MIN`] of the lift the
+/// arc over that chord makes on its own.
+fn leaves_all(arcs: &[(Vec2, f64)], d: Vec2) -> bool {
+    leaves(arcs, d) >= LIFT_MIN
+}
+
+/// The direction that leaves every chord of a centre as far as possible: the unit vector that
+/// maximises the smallest of its distances to the chords, relative to the lift each of them
+/// would make on its own.
+///
+/// That maximum is where two of those distances are equal (the direction is perpendicular to the
+/// sum or to the difference of their normals) or where one of them is at its largest (the
+/// direction is that normal).
+fn best_direction(arcs: &[(Vec2, f64)]) -> Vec2 {
+    let mut best = Vec2::ZERO;
+    let mut best_dist = -1.0_f64;
+    let mut consider = |u: Vec2| {
+        let Some(u) = u.normalized() else { return };
+        let dist = leaves(arcs, u);
+        if dist > best_dist {
+            best = u;
+            best_dist = dist;
+        }
+    };
+    // The normal of a chord, where its own distance is at its largest.
+    for (off, _) in arcs {
+        consider(*off);
+    }
+    // Where two of the distances are equal.
+    for (i, (off, m)) in arcs.iter().enumerate() {
+        let a = *off / *m;
+        for (other, other_m) in &arcs[i + 1..] {
+            let b = *other / *other_m;
+            consider((a - b).perp());
+            consider((a + b).perp());
+        }
+    }
+    // The side of the first arc's material that the centre stays away from.
+    if let Some((off, _)) = arcs.first()
+        && best.dot(*off) < 0.0
+    {
+        best = -best;
+    }
+    best
+}
+
+/// Move the centres of the arcs a little off their chord: their radius is at a turning point
+/// there, and a radius dimension on them has no direction to work with.
+///
+/// The arcs that share a centre lift it together: the lift of a centre is the sum of the lifts
+/// of the arcs that use it, so that it leaves every chord it lies on. The sum can be parallel to
+/// one of the chords, and the centre would stay on it, where the radius of the arc over it is at
+/// a turning point again; the lift that leaves every chord best is used then.
+fn lift_arc_centres(lay: &Layout, x: &mut [f64], arcs: &[ChordArc]) {
+    // The centres that share a lift, in the order they were found, and the index of each of them
+    // in that vector: the lookup is a map, so the scan stays linear in the number of arcs.
+    let mut lifts: Vec<SharedCentre> = Vec::new();
+    let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for a in arcs {
+        let Some(v) = lay.pvar.get(a.centre).copied().flatten() else { continue };
+        let m = a.radius * ARC_LIFT;
+        match index.get(&v) {
+            Some(&i) => lifts[i].arcs.push((a.off, m)),
+            None => {
+                index.insert(v, lifts.len());
+                lifts.push(SharedCentre { v, at: a.at, arcs: vec![(a.off, m)] });
+            }
+        }
+    }
+    for c in lifts {
+        set_point(x, c.v, c.at + c.lift());
+    }
+}
+
+/// The pose a little off the sketch's own, where the arcs that lie on their chord have their
+/// centres off them: `None` when the sketch has no such arc.
+///
+/// The radius of an arc that lies on its chord is at a turning point, so a dimension on it adds
+/// no rank there. The pose is the one the analysis reads; the geometry the sketch keeps is the
+/// one the solve left.
+fn lifted_pose(sk: &Sketch, lay: &Layout, x: &[f64]) -> Option<Vec<f64>> {
+    let arcs = chord_arcs(sk, lay, x);
+    if arcs.is_empty() {
+        return None;
+    }
+    let mut y = x.to_vec();
+    lift_arc_centres(lay, &mut y, &arcs);
+    Some(y)
+}
+
+/// The pose the solver starts from for the arcs a dimension asks for another radius: the centre
+/// of an arc that lies on its chord has no direction to move off it (the radius is at a turning
+/// point there), so it is moved a little off the chord before the iteration.
+fn nudge_arc_centres(sk: &Sketch, lay: &Layout, x: &mut [f64]) {
+    let arcs: Vec<ChordArc> = chord_arcs(sk, lay, x).into_iter().filter(|a| a.wants_another_radius(sk)).collect();
+    if arcs.is_empty() {
+        return;
+    }
+    lift_arc_centres(lay, x, &arcs);
+}
+
 /// Continuation steps an edit in sixty-fourths of it: the smallest sub-step is one of them.
 const SUBSTEPS: usize = 64;
+/// The dense LM work one value edit may spend over all its solves (#17905).
+const EDIT_WORK: usize = if 256_000_000_000u64 > usize::MAX as u64 { usize::MAX } else { 256_000_000_000u64 as usize };
+/// [`EDIT_WORK`], or a test's override of it.
+fn edit_work() -> usize {
+    #[cfg(test)]
+    if let Some(w) = edit_work_override::get() {
+        return w;
+    }
+    EDIT_WORK
+}
 /// LM iterations one continuation may spend over all its sub-steps (taken and halved).
 const CONTINUATION_ITERS: usize = 4 * MAX_ITERS;
 /// Triangles of distance dimensions whose turn one component's fold check reads.
@@ -3333,6 +3699,7 @@ fn continue_values(
     col: &[usize],
     x: &mut [f64],
     edit: &ValueEdit,
+    budget: &mut Budget,
 ) -> (usize, bool) {
     #[cfg(feature = "solver-profiling")]
     profiling::count(|c| c.continuation_runs = c.continuation_runs.saturating_add(1));
@@ -3341,13 +3708,22 @@ fn continue_values(
     let mut blocks: Vec<(Block, Vec<usize>)> = sub.iter().map(|(b, v)| (copy_block(b), v.clone())).collect();
     let (mut t, mut h, mut spent) = (0, SUBSTEPS / 2, 0);
     let mut trial = x.to_vec();
-    while t < SUBSTEPS && spent < CONTINUATION_ITERS {
+    let stops = budget.numeric_stops();
+    while t < SUBSTEPS && spent < CONTINUATION_ITERS && !(stops && budget.numeric_exhausted()) {
         let next = (t + h).min(SUBSTEPS);
         if let Some(kinds) = arena.get(next) {
             edit.point_at(&mut blocks, kinds);
         }
         trial.copy_from_slice(x);
-        let (its, residual) = lm_capped(sk, lay, &blocks, vars, &mut trial, col, MAX_ITERS.min(CONTINUATION_ITERS - spent));
+        let cap = MAX_ITERS.min(CONTINUATION_ITERS - spent);
+        let (its, residual) = if stops {
+            let mut meter = Budget::new(budget.numeric_left().unwrap_or(0));
+            let out = lm_run_with(sk, lay, &blocks, vars, &mut trial, col, cap, Some(&mut meter), false, true).unwrap_or((0, f64::INFINITY));
+            budget.charge_numeric(if meter.exhausted() { usize::MAX } else { meter.spent() });
+            out
+        } else {
+            lm_capped(sk, lay, &blocks, vars, &mut trial, col, cap)
+        };
         spent += its.max(1);
         if edit.holds(residual, &State { sk, lay, x: &trial }) {
             x.copy_from_slice(&trial);
@@ -3642,6 +4018,107 @@ fn solve_sensed(
     report
 }
 
+/// A line symmetry sets only where each of its lines lies: the infinite line through it. Its
+/// rows hold the ends of one line on the mirror of the other's support, so the smallest step of
+/// a solve slides those ends across by projection, and a line whose support turns comes out
+/// shortened to its length times the cosine of the turn. Each line's length is its own: after a
+/// component is solved, every line of a symmetry whose support turned and whose length changed
+/// is put on its new support with the length it had (its old midpoint projected onto the
+/// support, or about an end that cannot move), and the component is solved again from there
+/// with those lengths held. That solution replaces the first when it solves and turns over no
+/// orientation of `edit` that the first kept; where another constraint sets the length the
+/// lengths cannot be held and the first stands. Returns the iterations, and the residual of the
+/// solution that replaced the component's variables in `x`.
+fn keep_symmetry_lengths(
+    sk: &Sketch,
+    lay: &Layout,
+    sub: &[(Block, Vec<usize>)],
+    vars: &[usize],
+    x: &mut Vec<f64>,
+    x0: &[f64],
+    col: &[usize],
+    edit: Option<&ValueEdit>,
+    budget: &mut Budget,
+    give_up: bool,
+) -> (usize, Option<f64>) {
+    // Each line of the component's symmetries, with the line it mirrors and the axis.
+    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+    for (block, _) in sub {
+        if let Block::User(_, ConstraintKind::SymmetricLines { a, b, l }) = block {
+            lines.extend([(*a, *b, *l), (*b, *a, *l)]);
+        }
+    }
+    if lines.is_empty() {
+        return (0, None);
+    }
+    lines.sort_by_key(|(line, ..)| *line);
+    lines.dedup_by_key(|(line, ..)| *line);
+    let is_line = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+    // A point's variables when they are this component's.
+    let free = |p: usize| lay.pvar.get(p).copied().flatten().filter(|v| col.get(*v).is_some_and(|c| *c != usize::MAX));
+    let mut moves: Vec<(usize, Vec2)> = Vec::new();
+    let mut held: Vec<ConstraintKind> = Vec::new();
+    {
+        let (before, now) = (State { sk, lay, x: x0 }, State { sk, lay, x });
+        for (line, other, axis) in lines {
+            let Some(&CurveKind::Line { a: p, b: q }) = sk.curves.get(line).map(|c| &c.kind) else { continue };
+            if !(is_line(other) && is_line(axis)) {
+                continue;
+            }
+            let (s0, s1) = before.line(line);
+            let (n0, n1) = now.line(line);
+            let len = s0.dist(s1);
+            if !(len.is_finite() && len > 0.0) {
+                continue;
+            }
+            if (n0.dist(n1) - len).abs() <= 1e-12 * len {
+                continue;
+            }
+            // The support: the mirror of the other line, or the line's own where that has no
+            // direction. A line shortened to almost nothing keeps no direction of its support.
+            let ((m0, m1), (o, e)) = (now.line(other), now.line(axis));
+            let support = mirror_target(m0, m1, o, e).map(|t| (t.anchor, t.direction)).or_else(|| (n1 - n0).normalized().map(|d| (n0, d)));
+            let Some((anchor, direction)) = support else { continue };
+            // A support that only moved across keeps the line's length by itself.
+            if direction.cross((s1 - s0) * (1.0 / len)).abs() <= 1e-12 {
+                continue;
+            }
+            let (vp, vq) = (free(p), free(q));
+            let Some((np, nq)) = line_on_support(s0, s1, (vp.is_some(), vq.is_some()), anchor, direction) else { continue };
+            moves.extend(vp.zip(np));
+            moves.extend(vq.zip(nq));
+            held.push(ConstraintKind::Length { l: line, value: len });
+        }
+    }
+    if held.is_empty() {
+        return (0, None);
+    }
+    let first: Vec<f64> = vars.iter().map(|v| x.get(*v).copied().unwrap_or(f64::NAN)).collect();
+    let kept_flips: Vec<usize> = edit.map(|e| e.flipped(&State { sk, lay, x }).copied().collect()).unwrap_or_default();
+    for (v, at) in moves {
+        set_point(x, v, at);
+    }
+    // The held lengths read only this component's points: their blocks are not constraints of
+    // the sketch, so they take an index past its constraints.
+    let mut blocks: Vec<(Block, Vec<usize>)> = sub.iter().map(|(b, v)| (copy_block(b), v.clone())).collect();
+    for kind in &held {
+        let block = Block::User(sk.constraints.len(), kind);
+        let (bv, _) = block_vars(sk, lay, &block);
+        blocks.push((block, bv));
+    }
+    let (its, r) = lm_in(sk, lay, &blocks, vars, x, col, budget, give_up);
+    let keeps = |e: &ValueEdit| e.flipped(&State { sk, lay, x }).all(|ci| kept_flips.contains(ci));
+    if r < ACCEPT && edit.is_none_or(keeps) {
+        return (its, Some(r));
+    }
+    for (v, s) in vars.iter().zip(first) {
+        if let Some(slot) = x.get_mut(*v) {
+            *slot = s;
+        }
+    }
+    (its, None)
+}
+
 fn solve_inner(
     sk: &mut Sketch,
     hold: &Hold,
@@ -3741,10 +4218,12 @@ fn solve_inner(
         if x != x0 {
             let mut plain = x0.clone();
             nudge_line_angles(sk, &lay, &mut plain);
+            nudge_arc_centres(sk, &lay, &mut plain);
             unseeded = Some(plain);
         }
     }
     nudge_line_angles(sk, &lay, &mut x);
+    nudge_arc_centres(sk, &lay, &mut x);
 
     // The blocks, and per block whether it reads a constant point.
     let (blocks, reads_constant) = build_blocks(sk, &lay, &on_curve);
@@ -3881,8 +4360,9 @@ fn solve_inner(
         // left unsolved, or turned over (an orientation of that state flipped), is solved by
         // continuation from there. Its result replaces the one-jump result only when it solves
         // and keeps every orientation; a solved result that still flips one is refused.
-        if let Some(old) = old_values
-            && let Some(edit) = ValueEdit::of(&State { sk, lay: &lay, x: &x0 }, &sub, old)
+        let edit = old_values.and_then(|old| ValueEdit::of(&State { sk, lay: &lay, x: &x0 }, &sub, old));
+        let mut report_flips = false;
+        if let Some(edit) = &edit
             && !edit.holds(residual, &State { sk, lay: &lay, x: &x })
             && edit.starts_solved(&State { sk, lay: &lay, x: &x0 }, &sub)
         {
@@ -3896,7 +4376,7 @@ fn solve_inner(
                         *s = *s0;
                     }
                 }
-                let (its, mut done) = continue_values(sk, &lay, &sub, vars, &col, &mut from, &edit);
+                let (its, mut done) = continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, budget);
                 iterations += its;
                 if !done {
                     // The last sub-step's solution, solved for the new values in one jump.
@@ -3909,14 +4389,23 @@ fn solve_inner(
                     residual = 0.0;
                 }
             }
-            if residual < ACCEPT {
-                let now = State { sk, lay: &lay, x: &x };
-                for ci in edit.flipped(&now) {
-                    if let Some(c) = sk.constraints.get(*ci)
-                        && !folded.contains(&c.id)
-                    {
-                        folded.push(c.id.clone());
-                    }
+            report_flips = true;
+        }
+        let (its, kept) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut x, &x0, &col, edit.as_ref(), budget, give_up);
+        iterations += its;
+        if let Some(r) = kept {
+            residual = r;
+        }
+        if report_flips
+            && residual < ACCEPT
+            && let Some(edit) = &edit
+        {
+            let now = State { sk, lay: &lay, x: &x };
+            for ci in edit.flipped(&now) {
+                if let Some(c) = sk.constraints.get(*ci)
+                    && !folded.contains(&c.id)
+                {
+                    folded.push(c.id.clone());
                 }
             }
         }
@@ -3955,6 +4444,11 @@ fn solve_inner(
             }
         }
     };
+    // The pose the analysis reads: the sketch's own, with the centres of the arcs that lie on
+    // their chord a little off them. The radius of such an arc is at a turning point, where it
+    // does not change, to first order, when the centre moves off the chord: a dimension on it
+    // adds no rank there.
+    let mut lifted = lifted_pose(sk, &lay, &x);
     for (_, vars, bis) in &comps {
         if oversized(vars) {
             continue;
@@ -4020,18 +4514,23 @@ fn solve_inner(
             Some(anchor) if floating => Pin::Floating(anchor),
             _ => Pin::Anchored,
         };
-        let pin_flags = pinned(sk, &lay, &sub, vars, &mut x, &|_| true, pin);
+        let pose: &mut [f64] = match lifted.as_mut() {
+            Some(v) => v,
+            None => &mut x,
+        };
+        let pin_flags = pinned(sk, &lay, &sub, vars, &mut *pose, &|_| true, pin);
         let rest = unpinned(vars, &pin_flags, pin.anchor());
         columns(&mut col, &rest, vars);
         let reading = blocks_reading(&sub, &rest);
-        let (_, j, _) = local_system(sk, &lay, &reading, &mut x, &col, rest.len());
+        let (_, j, _) = local_system(sk, &lay, &reading, &mut *pose, &col, rest.len());
         let (rest_det, rest_rank) = if j.rows > 0 { determined_vars(&j, 1e-7) } else { (vec![false; rest.len()], 0) };
-        let nearby = Nearby { blocks: &reading, rest: &rest, col: &col }.determined(sk, &lay, &x, &j, &rest_det, rest_rank);
+        let nearby =
+            Nearby { blocks: &reading, rest: &rest, col: &col }.determined(sk, &lay, lifted.as_deref().unwrap_or(&x), &j, &rest_det, rest_rank);
         let comp_rank = pin_flags.iter().filter(|p| **p).count() + rest_rank;
         rank += comp_rank;
         // More rows than rank: some constraint may be implied by the others.
         if analysis == Analysis::Full && r.len() > comp_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
-            let (dependent, _) = redundancy::dependent_blocks(sk, &lay, &sub, vars, &mut x, None);
+            let (dependent, _) = redundancy::dependent_blocks(sk, &lay, &sub, vars, &mut x, lifted.as_deref_mut(), None);
             for ((b, _), d) in sub.iter().zip(dependent) {
                 if d && let Some(c) = redundancy::block_constraint(b).and_then(|ci| sk.constraints.get(ci))
                     && !redundant.contains(&c.id)
@@ -4319,6 +4818,7 @@ mod typed_dimension_tests {
             kind: ConstraintKind::Midpoint { p, l: circle },
             param: None,
             driven: false,
+            driven_param: None,
             text: None,
         });
         let rep = solve(&mut sk);
@@ -4452,5 +4952,78 @@ mod touch_gap_tests {
     fn a_crossing_is_not_a_touch() {
         let gaps: Vec<f64> = (0..=100).map(|i| (f64::from(i) / 100.0 - 0.5) * 4.0 + 0.2 * (f64::from(i) / 8.0).sin()).collect();
         assert!(touch_gap(&gaps, false).abs() > 0.5);
+    }
+}
+
+#[cfg(test)]
+mod lift_unit_tests {
+    use super::*;
+
+    /// The fraction of an arc's own lift that the moved centre has to leave on every chord it
+    /// lies on. The test states it here, and not with the solver's own constant, so that a
+    /// change of that constant shows up here.
+    const LEAVES: f64 = 1e-2;
+
+    /// #21119: the lift of a centre that several arcs share has to leave every chord the centre
+    /// lies on. The sum of the lifts can be parallel to one of the chords: the lifts of two arcs
+    /// whose normals are opposite cancel along their chords, and the centre would stay on one of
+    /// them, where the radius of the arc over it is at a turning point again.
+    #[test]
+    fn the_lift_of_a_shared_centre_leaves_every_chord() {
+        // The centre at the origin: the first chord along the x axis (the radius 8), the second
+        // from (-8, 6) to (8, -6) (the radius 10). The two chords are not perpendicular.
+        let mut sk = Sketch::new();
+        let centre = sk.add_point(Vec2::ZERO, None).unwrap();
+        let a1 = sk.add_point(Vec2::new(8.0, 0.0), None).unwrap();
+        let b1 = sk.add_point(Vec2::new(-8.0, 0.0), None).unwrap();
+        let arc1 = sk.add_arc(Vec2::ZERO, Vec2::new(8.0, 0.0), Vec2::new(-8.0, 0.0), [Some(centre), Some(a1), Some(b1)], None).unwrap();
+        let a2 = sk.add_point(Vec2::new(-8.0, 6.0), None).unwrap();
+        let b2 = sk.add_point(Vec2::new(8.0, -6.0), None).unwrap();
+        let arc2 = sk.add_arc(Vec2::ZERO, Vec2::new(-8.0, 6.0), Vec2::new(8.0, -6.0), [Some(centre), Some(a2), Some(b2)], None).unwrap();
+        // Both arcs are sized, so both of them are lifted.
+        sk.add_constraint(ConstraintKind::Radius { c: arc1, value: 8.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c: arc2, value: 10.0 }, None).unwrap();
+        let lay = layout(&sk, &Hold::default());
+        let x = initial_x(&sk, &lay);
+        let arcs = chord_arcs(&sk, &lay, &x);
+        assert_eq!(arcs.len(), 2, "both arcs lie on their chord");
+        let mut y = x.clone();
+        lift_arc_centres(&lay, &mut y, &arcs);
+        // The centre is off every chord it lies on.
+        for a in &arcs {
+            let v = lay.pvar.get(a.centre).copied().flatten().expect("the centre is a variable");
+            let moved = Vec2::new(y[v], y[v + 1]);
+            let distance = (moved - a.at).dot(a.off).abs();
+            let want = LEAVES * a.radius * ARC_LIFT;
+            assert!(distance >= want, "the centre is {distance} off the chord of the arc {}, not {want}", a.arc);
+        }
+    }
+
+    /// Two arcs of one circle: the same chord line, on both sides of it. Their lifts cancel, and
+    /// the first one is kept, so that the centre still leaves that line.
+    #[test]
+    fn the_lift_of_two_arcs_of_one_circle_keeps_the_first_one() {
+        let mut sk = Sketch::new();
+        let centre = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let a = sk.add_point(Vec2::new(20.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let arc1 = sk.add_arc(Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(0.0, 0.0), [Some(centre), Some(a), Some(b)], None).unwrap();
+        // The other half of the same circle: the same two ends, the other way round.
+        let arc2 = sk.add_arc(Vec2::new(10.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), [Some(centre), Some(b), Some(a)], None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c: arc1, value: 10.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c: arc2, value: 10.0 }, None).unwrap();
+        let lay = layout(&sk, &Hold::default());
+        let x = initial_x(&sk, &lay);
+        let arcs = chord_arcs(&sk, &lay, &x);
+        assert_eq!(arcs.len(), 2, "both arcs lie on their chord");
+        let mut y = x.clone();
+        lift_arc_centres(&lay, &mut y, &arcs);
+        let v = lay.pvar.get(centre).copied().flatten().expect("the centre is a variable");
+        let moved = Vec2::new(y[v], y[v + 1]);
+        // The centre moved the way the first arc's lift moves it: off the chord, to the side the
+        // first arc's material is not on.
+        let first = &arcs[0];
+        let want = first.at + first.off * (first.radius * ARC_LIFT);
+        assert!((moved - want).len() < 1e-12, "the centre is at {moved:?}, not at {want:?}");
     }
 }

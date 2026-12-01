@@ -426,9 +426,15 @@ fn designs_from_before_bend_edges_open_as_recognize_of_the_plate() {
     assert!(!older.to_string().contains("\"bends\""), "{older}");
     older["format"] = json!("solidcraft/16");
     let doc = solidcraft_doc::Document::from_json(&older.to_string()).unwrap();
-    // An older design keeps the numbering of the pieces it was saved with (#3902).
+    // An older design keeps the numbering of the pieces it was saved with (#3902), and the order
+    // of the pieces it splits bodies into (#21552).
     let mut same = solidcraft_doc::Document::clone(&s.doc);
-    same.features.iter_mut().for_each(|f| f.kernel_piece_order = true);
+    // Its features with saved face names resolve a bare name by the piece its point lies on
+    // (format pending plain-face-names).
+    same.features.iter_mut().for_each(|f| {
+        (f.kernel_piece_order, f.least_face_piece_order) = (true, true);
+        f.plain_face_names = !f.face_names.is_empty();
+    });
     // Its rules' hem gaps were inner radii: doubled, they are the same hems (format pending
     // sheet-hem-gap).
     same.sheet.rules.iter_mut().for_each(|r| r.hem_gap = format!("2 * ({})", r.hem_gap));
@@ -2163,5 +2169,196 @@ fn a_bend_split_by_slots_across_it_converts_as_one_bend() {
             );
             assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), cutouts, "{what}");
         }
+    }
+}
+
+#[test]
+fn converted_plate_side_accepts_an_exact_face_sketch_attachment() {
+    // Keep the reported picks as inputs; face indices are not geometry oracles.
+    for (convert, pick) in [
+        (false, json!({"face": [100, 0, 1.75], "body": "Body1", "index": 3})),
+        (true, json!({"face": [100, 50, 3], "body": "Body1", "index": 1})),
+        (true, json!({"face": [100, 0, 1.75], "body": "Body1", "index": 4})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 200, "width": 100, "height": 3, "body_name": "Body1"}));
+        if convert {
+            // The default sheet rule is part of the reproduction.
+            run(&mut s, "sheet.convert", json!({"body": "Body1", "face": [100, 50, 3]}));
+        }
+        let made = run(&mut s, "sketch.create", json!({"plane": pick}));
+        assert_eq!(made["attachment"], json!("exact_face"), "{made}");
+    }
+}
+
+/// A positive side moves when its source dimension changes; y=0 alone cannot detect a fixed plane.
+fn converted_plate_side_fixture(axis: usize) -> (Session, u64, u64, f64) {
+    let (field, initial, point) = if axis == 0 { ("length", 200.0, [200.0, 50.0, 1.75]) } else { ("width", 100.0, [100.0, 100.0, 1.75]) };
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"Span","expression":format!("{initial} mm")}));
+    let mut stock = json!({"length":200,"width":100,"height":3,"body_name":"Body1"});
+    stock[field] = json!("Span");
+    run(&mut s, "solid.box", stock);
+    run(&mut s, "sheet.convert", json!({"body":"Body1","face":[100,50,3]}));
+    let attached = run(&mut s, "sketch.create", json!({"name":"Attached","plane":{"face":point},"project_edges":false}));
+    assert_eq!(attached["attachment"], json!("exact_face"), "{attached}");
+    let attached = attached["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[1,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let fixed =
+        run(&mut s, "sketch.create", json!({"name":"Fixed","plane":{"face":point,"fixed":true},"project_edges":false}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[1,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    (s, attached, fixed, initial)
+}
+
+fn converted_plate_attachment_ref(s: &Session, sketch: u64) -> &solidcraft_doc::PlaneRef {
+    let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(sketch).unwrap().kind else { panic!("not a sketch") };
+    plane
+}
+
+fn check_converted_plate_side(s: &Session, attached: u64, fixed: u64, axis: usize, expected: f64, initial: f64) {
+    use solidcraft_doc::FaceAttachmentStatus;
+    let on_axis = |p: solidcore_record::Vec3| if axis == 0 { p.x } else { p.y };
+    let plane = s.model.state().sketch(attached).unwrap().plane;
+    assert!((on_axis(plane.origin) - expected).abs() < 1e-6, "attached: {plane:?}; expected axis {axis} at {expected}");
+    assert!(on_axis(plane.normal()) > 1.0 - 1e-9, "{plane:?}");
+    let control = s.model.state().sketch(fixed).unwrap().plane;
+    assert!((on_axis(control.origin) - initial).abs() < 1e-6, "fixed control: {control:?}");
+    assert!(matches!(s.placed_document().sketch_face_attachment(attached, &s.model), FaceAttachmentStatus::Healthy { .. }));
+    assert!(matches!(s.placed_document().sketch_face_attachment(fixed, &s.model), FaceAttachmentStatus::Fixed { .. }));
+    assert!(matches!(converted_plate_attachment_ref(s, attached), solidcraft_doc::PlaneRef::Face { anchor: Some(_), .. }));
+    assert!(matches!(converted_plate_attachment_ref(s, fixed), solidcraft_doc::PlaneRef::Custom { .. }));
+    assert!(
+        s.model.results.iter().all(|result| result.error.is_none()),
+        "{:?}",
+        s.model.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn converted_plate_side_attachment_follows_source_dimensions_and_undo() {
+    for axis in [0, 1] {
+        let (mut s, attached, fixed, initial) = converted_plate_side_fixture(axis);
+        let reference = converted_plate_attachment_ref(&s, attached).clone();
+        let changed = initial + if axis == 0 { 40.0 } else { 20.0 };
+        check_converted_plate_side(&s, attached, fixed, axis, initial, initial);
+        run(&mut s, "parameters.change", json!({"name":"Span","expression":format!("{changed} mm")}));
+        check_converted_plate_side(&s, attached, fixed, axis, changed, initial);
+        assert_eq!(converted_plate_attachment_ref(&s, attached), &reference);
+        run(&mut s, "edit.undo", json!({}));
+        check_converted_plate_side(&s, attached, fixed, axis, initial, initial);
+        run(&mut s, "edit.redo", json!({}));
+        check_converted_plate_side(&s, attached, fixed, axis, changed, initial);
+        assert_eq!(converted_plate_attachment_ref(&s, attached), &reference);
+    }
+}
+
+#[test]
+fn converted_plate_side_attachment_reopens_and_follows_another_source_edit() {
+    for axis in [0, 1] {
+        let (s, attached, fixed, initial) = converted_plate_side_fixture(axis);
+        let reference = converted_plate_attachment_ref(&s, attached).clone();
+        let step = if axis == 0 { 40.0 } else { 20.0 };
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check_converted_plate_side(&reopened, attached, fixed, axis, initial, initial);
+        assert_eq!(converted_plate_attachment_ref(&reopened, attached), &reference);
+        run(&mut reopened, "parameters.change", json!({"name":"Span","expression":format!("{} mm",initial + step)}));
+        check_converted_plate_side(&reopened, attached, fixed, axis, initial + step, initial);
+        let mut reopened_again = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+        check_converted_plate_side(&reopened_again, attached, fixed, axis, initial + step, initial);
+        run(&mut reopened_again, "parameters.change", json!({"name":"Span","expression":format!("{} mm",initial + 2.0 * step)}));
+        check_converted_plate_side(&reopened_again, attached, fixed, axis, initial + 2.0 * step, initial);
+        assert_eq!(converted_plate_attachment_ref(&reopened_again, attached), &reference);
+    }
+}
+
+/// SavedModel adoption, unlike cold evaluation, must deserialize the retained sheet origins.
+#[test]
+fn converted_plate_side_attachment_survives_saved_model_adoption_and_source_edit() {
+    for axis in [0, 1] {
+        let (s, attached, fixed, initial) = converted_plate_side_fixture(axis);
+        let reference = converted_plate_attachment_ref(&s, attached).clone();
+        let fixed_reference = converted_plate_attachment_ref(&s, fixed).clone();
+        let mut saved = s.model.saved(&s.doc).expect("the evaluated sheet model saves");
+        assert!(
+            saved.records["surface_sheets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|sheet| sheet.get("converted_boundaries").and_then(Value::as_object).is_some_and(|origins| !origins.is_empty())),
+            "the saved model must contain the new sheet boundary metadata"
+        );
+        saved.records = serde_json::from_slice(&serde_json::to_vec(&saved.records).unwrap()).unwrap();
+        let reloaded_doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let adopted = solidcraft_doc::Model::adopt(&reloaded_doc, &saved).expect("the cache must be adopted without reevaluation fallback");
+        assert!(adopted.state().surface_sheets.iter().any(|sheet| !sheet.converted_boundaries.is_empty()));
+        let mut reopened = Session::opened(reloaded_doc, Some(&saved));
+        check_converted_plate_side(&reopened, attached, fixed, axis, initial, initial);
+        assert_eq!(converted_plate_attachment_ref(&reopened, attached), &reference);
+        assert_eq!(converted_plate_attachment_ref(&reopened, fixed), &fixed_reference);
+        let changed = initial + if axis == 0 { 40.0 } else { 20.0 };
+        run(&mut reopened, "parameters.change", json!({"name":"Span","expression":format!("{changed} mm")}));
+        check_converted_plate_side(&reopened, attached, fixed, axis, changed, initial);
+        assert_eq!(converted_plate_attachment_ref(&reopened, attached), &reference);
+        assert_eq!(converted_plate_attachment_ref(&reopened, fixed), &fixed_reference);
+    }
+}
+
+/// A 200 x 150 plate 0.8 thick (GI_0.8T: R 0.5, K 0.44, gap 0.5, torn corners) with a 100 x 80
+/// opening, and walls 0.8 thick and 20 high standing on its top face along the opening's edges
+/// `walls` names (S, N, W, E), each its own box, so the corners between them stay open; or,
+/// `closed`, one ring of walls round the opening, #11903's B_SOLID. Returns the bends to give
+/// Convert: each wall's foot on the top face.
+fn collar_solid(s: &mut Session, walls: &[&str], closed: bool) -> Vec<[f64; 3]> {
+    let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "corner_relief_shape": "tear", "active": true});
+    run(s, "sheet.manage_rules", rule);
+    run(s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Collar"}));
+    if closed {
+        run(s, "solid.box", json!({"corner": [-50.8, -40.8, 0.8], "length": 101.6, "width": 81.6, "height": 20, "operation": "join"}));
+    }
+    run(s, "solid.box", json!({"corner": [-50, -40, -1], "length": 100, "width": 80, "height": 30, "operation": "cut"}));
+    let mut bends = Vec::new();
+    for w in walls {
+        let (corner, length, width, bend) = match *w {
+            "S" => ([-50.0, -40.8, 0.8], 100.0, 0.8, [0.0, -40.8, 0.8]),
+            "N" => ([-50.0, 40.0, 0.8], 100.0, 0.8, [0.0, 40.8, 0.8]),
+            "W" => ([-50.8, -40.0, 0.8], 0.8, 80.0, [-50.8, 0.0, 0.8]),
+            _ => ([50.0, -40.0, 0.8], 0.8, 80.0, [50.8, 0.0, 0.8]),
+        };
+        if !closed {
+            run(s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 20, "operation": "join"}));
+        }
+        bends.push(bend);
+    }
+    bends
+}
+
+/// #11903's Convert route: walls standing on the edges of an opening convert as flanges laid flat
+/// in it, a wall on one edge or on two opposite ones, the sheet in one piece. Two walls at a
+/// corner of the opening, apart there or a closed ring (B_SOLID), would run into each other in
+/// the opening's corner when laid flat: Convert refuses them, as Unfold of such a sheet did,
+/// saying so (a ring's corners would have to be cut on the diagonal), and makes no sheet. Before,
+/// the ring converted into a body of 8 shells, its corners' reliefs parting the plate.
+#[test]
+fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_corner_are_refused() {
+    for walls in [&["S"][..], &["S", "N"][..]] {
+        let mut s = Session::default();
+        let bends = collar_solid(&mut s, walls, false);
+        run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{walls:?}: {m}");
+        assert_eq!(flat(&mut s)["bends"].as_array().map_or(0, Vec::len), walls.len(), "{walls:?}");
+        run(&mut s, "sheet.unfold", json!({}));
+    }
+    for (walls, closed, says) in [
+        (&["S", "W"][..], false, "two flanges at a corner of a hole run into each other when laid flat"),
+        (&["S", "N", "W", "E"][..], true, "would have to be cut on the diagonal"),
+    ] {
+        let mut s = Session::default();
+        let bends = collar_solid(&mut s, walls, closed);
+        let e = s.execute("sheet.convert", &json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends})).unwrap_err().to_string();
+        assert!(e.contains(says), "{walls:?}: {e}");
+        assert!(s.model.state().surface_sheets.is_empty(), "{walls:?}: no sheet");
     }
 }

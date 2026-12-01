@@ -66,6 +66,7 @@ use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::Vec3;
 use crate::math::{EFF_ZERO, EFF_ZERO_DEG};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
@@ -156,6 +157,26 @@ fn with_face_env<T>(
 
 fn create_face(k: &mut Kernel, b: &mut Brep, surface: Surface, domain: Extent2d) -> Result<()> {
     create_face_id(k, b, surface, domain).map(|_| ())
+}
+
+fn create_face_strict(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Surface,
+    domain: Extent2d,
+) -> Result<()> {
+    with_face_env(k, b, |k, b, fenv| {
+        crate::topology::brep::p8::create_face_in_region_from_surface_strict(
+            k,
+            b,
+            None,
+            Some(surface),
+            &domain,
+            fenv,
+        )
+        .map(|made| made.face)
+    })
+    .map(|_| ())
 }
 
 fn stitch(k: &mut Kernel, b: &mut Brep) -> Result<()> {
@@ -334,6 +355,22 @@ fn stitch_faces_of(
         Some(outside) => stitch_and_orient_one_solid(k, b, &options, identity, outside),
         None => stitch_and_orient_with_identity(k, b, &options, identity),
     }
+}
+
+/// Stitches a capped linear sweep whose walls and caps share identical profile curves strictly
+/// within `b.tolerance()`, without squeezing short profile edges or splitting edges at nearby
+/// vertices.
+fn stitch_exact_sweep(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    use crate::query::brep::BrepIdentity;
+    use crate::topology::brep::p5::stitch_and_orient_exact_sweep;
+    let keys = |object| {
+        crate::topology::brep::p2::caller_cache_key(&crate::topology::loopuse::notify_ref, object)
+    };
+    let identity = Some(BrepIdentity {
+        keys: &keys,
+        ..BrepIdentity::default()
+    });
+    stitch_and_orient_exact_sweep(k, b, identity)
 }
 
 /// Stitches the walls of an uncapped sweep, whose lamina edges are the profile's two
@@ -742,12 +779,12 @@ impl PrimitiveCreation {
         brep.set_editing_enabled(true);
         let radians = core::f64::consts::PI / 180.0;
         let start_vec =
-            frame.x_axis() * (start * radians).cos() + frame.y_axis() * (start * radians).sin();
+            frame.x_axis() * det::cos(start * radians) + frame.y_axis() * det::sin(start * radians);
         let mid = (start + end) / 2.0;
         let mid_vec =
-            frame.x_axis() * (mid * radians).cos() + frame.y_axis() * (mid * radians).sin();
+            frame.x_axis() * det::cos(mid * radians) + frame.y_axis() * det::sin(mid * radians);
         let end_vec =
-            frame.x_axis() * (end * radians).cos() + frame.y_axis() * (end * radians).sin();
+            frame.x_axis() * det::cos(end * radians) + frame.y_axis() * det::sin(end * radians);
         let delta = frame.z_axis() * length;
         let inner_points = [
             frame.origin() + start_vec * inner,
@@ -1452,6 +1489,10 @@ impl PrimitiveCreation {
                 distance = -distance;
             }
             let mut analytic_domain = Extent2d::from_bounds(0.0, 0.0, 1.0, distance);
+            // A single full-circle sweep into an empty B-rep makes the same convex right cylinder
+            // as `create_cylinder`, so `stitch_solid` can orient its shell without a closing ray.
+            let was_empty = cap_ends && curves.len() == 1 && is_empty(brep);
+            let mut single_cylinder: Option<FaceId> = None;
             for curve in &curves {
                 let interval = match curve.kind() {
                     crate::curve::curve::CurveKind::Line(c) => c.step_interval(),
@@ -1465,13 +1506,27 @@ impl PrimitiveCreation {
                     let ends = curve.ends(k)?;
                     let tangent = (ends.end - ends.start).unitize_or_z();
                     if tangent.dot(sweep_dir).abs() < EFF_ZERO {
-                        Some(Surface::from(Plane::new(
-                            ends.start,
-                            tangent,
-                            sweep_dir,
-                            Vec2::new((ends.end - ends.start).length(), distance),
-                            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
-                        )))
+                        let len = (ends.end - ends.start).length();
+                        let tol = brep.tolerance();
+                        // Keep the underlying plane's natural UV patch wider than 2 * tol so
+                        // `assert_valid` does not reject a narrow wall in `(tol, 2 * tol]` as
+                        // having coincident opposite iso-boundaries; trim the face to `[0, u_max]`.
+                        let (scale_x, u_max) = if tol > 0.0 && len > 0.0 && len <= 2.0 * tol {
+                            let sx = 10.0 * tol;
+                            (sx, len / sx)
+                        } else {
+                            (len, 1.0)
+                        };
+                        Some((
+                            Surface::from(Plane::new(
+                                ends.start,
+                                tangent,
+                                sweep_dir,
+                                Vec2::new(scale_x, distance),
+                                &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+                            )),
+                            Extent2d::from_bounds(0.0, 0.0, u_max, 1.0),
+                        ))
                     } else {
                         None
                     }
@@ -1505,7 +1560,12 @@ impl PrimitiveCreation {
                                 &Extent2d::from_bounds(0.0, 0.0, 360.0, distance),
                             )?;
                             let domain = cylinder.rev.base().natural_uv_domain();
-                            cone_face(k, brep, &cylinder, domain)?;
+                            let alone = was_empty
+                                && one_solid_as_built(brep, &frame, &[radius, radius, distance]);
+                            let side = cone_face(k, brep, &cylinder, domain)?;
+                            if alone {
+                                single_cylinder = Some(side);
+                            }
                             continue;
                         }
                     }
@@ -1529,7 +1589,7 @@ impl PrimitiveCreation {
                 } else {
                     None
                 };
-                let Some(surface) = surface else {
+                let Some((surface, domain)) = surface else {
                     let copy = curve.copy(k)?;
                     let mut extrusion = SurfOfExtrusion::create_canonical(k, copy, sweep_dir)?;
                     extrusion.adjust_step_uv_domain(k, &analytic_domain)?;
@@ -1537,8 +1597,7 @@ impl PrimitiveCreation {
                     extrusion_face(k, brep, &extrusion, domain)?;
                     continue;
                 };
-                let domain = surface.natural_uv_domain_with_nurb(k)?;
-                create_face(k, brep, surface, domain)?;
+                create_face_strict(k, brep, surface, domain)?;
             }
             if cap_ends {
                 planar_faces(k, brep, self.region(), &curves, brep.tolerance())?;
@@ -1551,7 +1610,18 @@ impl PrimitiveCreation {
                     end_curves.push(copy);
                 }
                 planar_faces(k, brep, self.region(), &end_curves, brep.tolerance())?;
-                stitch(k, brep)?;
+                let outside = if brep.face_list().len() == 3 {
+                    single_cylinder.and_then(|side| {
+                        side_away_from(k, brep, (side, [0.25, 0.5]), (side, [0.75, 0.5]))
+                    })
+                } else {
+                    None
+                };
+                if outside.is_some() {
+                    stitch_solid(k, brep, outside)?;
+                } else {
+                    stitch_exact_sweep(k, brep)?;
+                }
             } else {
                 // the profile's two copies stay open: the walls are a sheet
                 stitch_open(k, brep)?;
@@ -1582,7 +1652,7 @@ impl PrimitiveCreation {
         use crate::topology::face::p2::FaceCurves;
         let op = "primitive::primitive_creation::p1::create_sphere_no_pole";
         // fork c8f6a31 (WR-662): DropCurve, MakeFaceWithCurves and Transform are SER.
-        let start = -((0.8_f64 / 0.6).atan() * (180.0 / core::f64::consts::PI));
+        let start = -(det::atan(0.8_f64 / 0.6) * (180.0 / core::f64::consts::PI));
         let mut arc = circ_arc(
             &Arc {
                 center: Vec3::ZERO,
@@ -2036,7 +2106,7 @@ mod tests {
         let frame = Axis2Placement::new(
             Vec3::ZERO,
             Vec3::X,
-            Vec3::new(0.0, angle.cos(), angle.sin()),
+            Vec3::new(0.0, det::cos(angle), det::sin(angle)),
         );
         let mut b = Brep::new();
         let mut face = Face::new(ShellId::from_index(0));

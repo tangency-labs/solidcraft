@@ -44,7 +44,7 @@ use solidcore_record::{Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{self as kernel, PointClass};
 
-use super::super::{ModelState, mirror_matrix, pattern_transforms, point, val};
+use super::super::{ModelState, mirror_matrix, path_pattern_seed, pattern_transforms, point, val};
 use super::{
     Axes, CutEnd, Layout, Reach, copes, frame_ends, frame_member_id, gap_value, layout, member_line_ids, member_lines_of, member_tool, members_at,
     overlap_overrides, overlap_parent, overrides, pieced, placer, plans, section_axes, section_reach, turned_at,
@@ -128,7 +128,8 @@ pub fn earlier_tools(
             }
             FeatureKind::Move { bodies, .. } => (bodies.as_slice(), &[], move_matrix(vals, &g.kind).into_iter().collect()),
             FeatureKind::Pattern { features, pattern, bodies, .. } => {
-                (bodies.as_slice(), features.as_slice(), pattern_transforms(doc, vals, st, g.component, pattern).unwrap_or_default())
+                let seed = path_pattern_seed(doc, st, g);
+                (bodies.as_slice(), features.as_slice(), pattern_transforms(doc, vals, st, g.component, pattern, seed).unwrap_or_default())
             }
             FeatureKind::Mirror { features, plane, bodies, combine: false, .. } => {
                 let mirror = doc.resolve_plane_in(vals, plane, 0, g.component, Some(st)).map(|pl| mirror_matrix(&pl));
@@ -344,7 +345,7 @@ impl Members {
         let FeatureKind::FrameMember { corner, corners, gap: own_gap, .. } = &g.kind else {
             return Err(DocError::Invalid("not a frame member feature".into()));
         };
-        let Layout { segments, regions, at, turn, sketch_x, drawn, planes, turns, centre, .. } = layout(doc, vals, g, st)?;
+        let Layout { segments, regions, at, turn, sketch_x, drawn, planes, turns, centre, up, .. } = layout(doc, vals, g, st)?;
         let own_gap = gap_value(vals, own_gap.as_ref(), "`gap`")?;
         let corners = &overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, Some((vals, own_gap)))?;
         // ponytail: an earlier frame's corner or chain corner that its own Fit Ends left Free is cut here as jointed
@@ -358,7 +359,7 @@ impl Members {
             member_lines_of(&segments, plan.as_ref().or(crossing.as_ref())).iter().map(|l| turns.get(l).copied().unwrap_or(0.0)).collect();
         let ats: Vec<Vec2> = own.iter().map(|t| turned_at(at, centre, *t)).collect();
         let (segments, planes, drawn) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
-        let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), turn, &own)?;
+        let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), turn, &own, up)?;
         let inside = regions.first().map(|r| r.interior_point()).ok_or_else(|| DocError::Invalid("the member profile has no area".into()))?;
         let (ends, points) = {
             let placed = placer(&axes, &ats);
