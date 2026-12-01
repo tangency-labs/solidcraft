@@ -146,7 +146,9 @@ fn check_held_metadata(saved: &solidcore_record::brep::envelope::Metadata, faces
 }
 
 /// The schema 4 record of a solid body, in canonical order with its pcurves: the body itself.
-/// Mesh bodies have none.
+/// Mesh bodies have none. A body another kernel holds makes its record (counted where this is
+/// asked from).
+#[track_caller]
 pub fn brep_record(body: &Body) -> Result<solidcore_record::brep::Brep> {
     let _span = solidcraft_profile::span("kernel", "brep_record");
     if body.mesh.is_some() {

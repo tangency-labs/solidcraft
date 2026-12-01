@@ -1062,6 +1062,7 @@ impl PrimitiveCreation {
         notifications: &mut NotifyEnv<'_>,
         other_key_of: Option<&dyn Fn(crate::error::EntityRef) -> crate::geom::object::ObjectRef>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "primitive::boolean_2d");
         // fork c8f6a31 (WR-662): Boolean2D's smgu_PlanePointDistance is SER.
         let previous = k.context.doing_boolean();
         let edit_a = a.editing_enabled();

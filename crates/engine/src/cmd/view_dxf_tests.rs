@@ -1,6 +1,6 @@
 use super::*;
-use serde_json::json;
 use solidcore_record::{Vec2, Vec3};
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::StandardView;
 
