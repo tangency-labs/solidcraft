@@ -8,7 +8,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use solidcraft_geom::fill::{MAX_CROWN, MIN_CROWN};
-use solidcraft_kernel::{Continuity, MAX_CHAIN_CURVES, MAX_EDGE_PICKS};
+use solidcraft_kernel::{Continuity, MAX_CHAIN_CURVES, MAX_EDGE_PICKS, MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
 
 use super::check::whole;
 use super::types::{FeatureCommon, IdOrName, OperationParam, Point3, feature_common, present};
@@ -20,7 +20,7 @@ pub const MIN_SAMPLES: usize = 8;
 /// The most stations a boundary may carry (the kernel's own cap).
 pub const MAX_SAMPLES: usize = 512;
 /// The most curves one direction of a network may list (the kernel's own cap).
-pub const MAX_NETWORK_CURVES: usize = solidcraft_geom::network::MAX_NETWORK_CURVES;
+pub const MAX_NETWORK_CURVES: usize = solidcraft_kernel::MAX_NETWORK_CURVES;
 
 const CMD: &str = "surface.boundary";
 
@@ -65,7 +65,7 @@ pub struct BoundaryParams {
 }
 
 /// The message of a handler's parameter error, for a reader the contract shares.
-fn message(e: crate::EngineError) -> String {
+pub(super) fn message(e: crate::EngineError) -> String {
     match e {
         crate::EngineError::BadParams { msg, .. } => msg,
         other => other.to_string(),
@@ -156,7 +156,9 @@ impl JsonSchema for BoundaryContinuity {
 /// One direction of a network (`key` is `u` or `v`), checked where the handler checks it without
 /// the design, with its messages: each item a curve id, `{sketch?, curves}` (planar or 3D sketch
 /// curves meeting end to end), `{body, edges}` (points on a chain of a body's edges) or `{point}`
-/// (a side collapsed to a point), and a `continuity` (g0, g1 or g2) only on a body's edges.
+/// (a side collapsed to a point), a `continuity` (g0, g1 or g2) only on a body's edges, and a
+/// `strength` only with g1 or g2 there: a number in the kernel's range, or an expression (which
+/// the handler evaluates against the design).
 fn network(key: &str, v: Value) -> Result<(), String> {
     let list = match v {
         Value::Array(a) => a,
@@ -190,10 +192,22 @@ fn network(key: &str, v: Value) -> Result<(), String> {
             } else {
                 curves = params::string_list(CMD, item, "curves").map_err(message)?.len();
             }
-            if let Some(g) = o.get("continuity").filter(|v| !v.is_null()) {
-                let g = params::continuity(CMD, Some(g), &format!("{name}.continuity"), solidcraft_kernel::Construction::Network).map_err(message)?;
+            let mut g = Continuity::G0;
+            if let Some(given) = o.get("continuity").filter(|v| !v.is_null()) {
+                g = params::continuity(CMD, Some(given), &format!("{name}.continuity"), solidcraft_kernel::Construction::Network).map_err(message)?;
                 if g != Continuity::G0 && !on_body {
                     return Err(format!("{name}: g1 and g2 apply to a curve on a body's edges (a surface's open edges)"));
+                }
+            }
+            if let Some(strength) = o.get("strength").filter(|v| !v.is_null()) {
+                if !on_body || g == Continuity::G0 {
+                    return Err(format!("{name}: `strength` applies to a curve on a body's edges with g1 or g2"));
+                }
+                if params::expr(item, "strength").is_none() {
+                    return Err(format!("{name}.strength {}", params::expr_problem(Some(strength))));
+                }
+                if let Some(v) = strength.as_f64().filter(|v| !(MIN_TANGENT_STRENGTH..=MAX_TANGENT_STRENGTH).contains(v)) {
+                    return Err(format!("{name}.strength must be from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH}, not {v}"));
                 }
             }
         } else if !item.is_string() {
@@ -251,6 +265,14 @@ network_direction!(
 fn network_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = generator.subschema_for::<Point3>();
     let continuity = json!({"description": "g0 (the default), or on a body's edges g1 (tangent to the face beside a surface's open edge) or g2 (its curvature too).", "type": "string", "pattern": "^[gG][0-2]$"});
+    let strength = json!({"description": format!("With g1 or g2: the tangent strength, a factor on the length of the surface's tangent across the curve (default 1, the step to the next curve; less turns sooner after the edge, more follows the face further). A number from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH} or an expression."), "anyOf": [{"type": "number", "minimum": MIN_TANGENT_STRENGTH, "maximum": MAX_TANGENT_STRENGTH}, {"type": "string"}, {"type": "null"}]});
+    // The handler takes a strength only on a body's edges with g1 or g2 (`network`): null or
+    // absent elsewhere, and on the edges with a continuity of g1 or g2 beside it.
+    let no_strength = json!({"description": "`strength` applies only to a body's edges with g1 or g2.", "type": "null"});
+    let with_strength = json!([
+        {"properties": {"strength": {"type": "null"}}},
+        {"properties": {"continuity": {"enum": ["g1", "g2", "G1", "G2"]}}, "required": ["continuity"]}
+    ]);
     json_schema!({
         "type": "array",
         "maxItems": MAX_NETWORK_CURVES,
@@ -258,12 +280,12 @@ fn network_schema(generator: &mut SchemaGenerator) -> Schema {
             "anyOf": [
                 {"description": "A curve of `sketch`, by id.", "type": "string"},
                 {"description": "Sketch curves meeting end to end (planar or 3D).", "type": "object",
-                 "properties": {"sketch": {"type": ["number", "string"]}, "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_CHAIN_CURVES}]}, "continuity": continuity.clone()},
+                 "properties": {"sketch": {"type": ["number", "string"]}, "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_CHAIN_CURVES}]}, "continuity": continuity.clone(), "strength": no_strength.clone()},
                  "required": ["curves"]},
                 {"description": "Points on a chain of a body's edges.", "type": "object",
-                 "properties": {"body": {"type": "string"}, "edges": {"type": "array", "items": point.clone(), "minItems": 1, "maxItems": MAX_EDGE_PICKS}, "continuity": continuity},
-                 "required": ["body", "edges"]},
-                {"description": "A side collapsed to a point: a three-sided patch.", "type": "object", "properties": {"point": point}, "required": ["point"]}
+                 "properties": {"body": {"type": "string"}, "edges": {"type": "array", "items": point.clone(), "minItems": 1, "maxItems": MAX_EDGE_PICKS}, "continuity": continuity, "strength": strength},
+                 "required": ["body", "edges"], "anyOf": with_strength},
+                {"description": "A side collapsed to a point: a three-sided patch.", "type": "object", "properties": {"point": point, "strength": no_strength}, "required": ["point"]}
             ]
         }
     })

@@ -38,6 +38,10 @@ pub struct FindLimitsParams {
     /// Check the pairs of the design's contact sets instead (not with `occurrences`).
     #[serde(default)]
     pub contact_sets: Option<bool>,
+    /// Pairs left out: `[a, b]`, each an occurrence's id or name; a pair of bodies is left out
+    /// when one is under `a` and the other under `b`. Default: none.
+    #[serde(default)]
+    pub exclude_pairs: Option<Vec<[PartRef; 2]>>,
 }
 
 /// A joint by its id (a number) or its name.
@@ -94,10 +98,15 @@ pub enum Stop {
         b: String,
         /// Where they touch (world, mm).
         at: [f64; 3],
+        /// Where `a`'s touching body sits in the assembly.
+        a_part: Box<PartPlace>,
+        /// Where `b`'s touching body sits in the assembly.
+        b_part: Box<PartPlace>,
     },
     /// `loop`: a closed loop can no longer close; `limit`: the limit of another of the joint's
     /// values, or of another joint through a motion link; `turn`: no contact within one turn, so the side is a turn from the other;
-    /// `range`: no contact within the parts' reach (a distance), so the side has no limit.
+    /// `range`: no contact within the parts' reach (a distance), so the side has no limit;
+    /// `budget`: a time or work budget ran out first, so the side is the last value checked clear.
     Other(Why),
 }
 
@@ -109,6 +118,18 @@ pub enum Why {
     Limit,
     Turn,
     Range,
+    Budget,
+}
+
+/// Where a body of a reported pair sits in the assembly: in an assembly of copies, which copy.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
+pub struct PartPlace {
+    /// The component the body is in ("" at the top level).
+    pub component: String,
+    /// The occurrences it is placed through, from the top: their names.
+    pub path: Vec<String>,
+    /// The same occurrences' ids.
+    pub path_ids: Vec<u64>,
 }
 
 /// One value's limits.
@@ -548,6 +569,17 @@ fn study_key_problem(key: &Value) -> Option<String> {
             return Some(format!("a joint value {}", crate::params::expr_problem(Some(value))));
         }
     }
+    if let Some(exprs) = key.get("expressions") {
+        let Some(arr) = exprs.as_array() else {
+            return Some("a key's `expressions` must be a list".into());
+        };
+        if arr.len() != points.len() {
+            return Some("a key's `expressions` must match `points` in length".into());
+        }
+        if !arr.iter().all(|e| matches!(e, Value::Null | Value::String(_))) {
+            return Some("each entry in `expressions` must be a string or null".into());
+        }
+    }
     None
 }
 
@@ -572,7 +604,7 @@ fn study_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Value>>, D::
 fn study_keys_schema(_: &mut SchemaGenerator) -> Schema {
     let number = json!({"type": "number", "exclusiveMinimum": -MAX_POINT_MAGNITUDE, "exclusiveMaximum": MAX_POINT_MAGNITUDE});
     json_schema!({
-        "description": "The study's keys, replacing any it has (at most 1000). Each drives one value of one joint: `joint` by id or name, `index` the value (0 for a revolute's angle; default 0), and `points` as [step, value] pairs (1 to 10 000), a value being degrees for an angle and mm for a distance, or an expression.",
+        "description": "The study's keys, replacing any it has (at most 1000). Each drives one value of one joint: `joint` by id or name, `index` the value (0 for a revolute's angle; default 0), `points` as [step, value] pairs (1 to 10 000), a value being degrees for an angle and mm for a distance, or an expression (parameter expressions are stored and re-evaluated on parameter and configuration changes), and optional parallel `expressions` (`null` for plain numbers) so `motion.list` keys round-trip unchanged.",
         "type": "array",
         "maxItems": MAX_STUDY_KEYS,
         "items": {
@@ -593,6 +625,13 @@ fn study_keys_schema(_: &mut SchemaGenerator) -> Schema {
                             {"anyOf": [number, {"type": "string"}]}
                         ]
                     }
+                },
+                "expressions": {
+                    "description": "Optional expressions parallel to `points` (`null` for a plain number), matching `motion.list` so listed keys round-trip unchanged.",
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_KEY_POINTS,
+                    "items": {"type": ["string", "null"]}
                 }
             }
         }
@@ -627,13 +666,17 @@ pub struct MotionStudies {
     pub param_warnings: Vec<String>,
 }
 
-/// A motion study, in the form `motion.study` takes it back unchanged.
+/// A motion study, in the form `motion.study` takes its keys back unchanged.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MotionStudyInfo {
     pub id: u64,
     pub name: String,
     pub steps: u32,
     pub keys: Vec<MotionStudyKeyInfo>,
+    /// Expressions in this study that could not currently be evaluated. Left out when every
+    /// expression evaluates cleanly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }
 
 /// One key of a study.
@@ -647,8 +690,12 @@ pub struct MotionStudyKeyInfo {
     pub index: usize,
     /// `deg` for an angle, `mm` for a distance: the unit of the points' values.
     pub unit: String,
-    /// [step, value] pairs.
+    /// [step, value] pairs, evaluated against the current parameters.
     pub points: Vec<[f64; 2]>,
+    /// Expressions each point's value follows, parallel to `points` (`null` for a plain number).
+    /// Left out when no point of this key follows an expression.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expressions: Vec<Option<String>>,
 }
 
 /// What `motion.delete` returns.
@@ -668,16 +715,17 @@ pub struct MotionStudyDeleted {
 // the handler's to check.
 
 /// Make an exploded view: occurrences moved apart, shown with `explode.show`. The design keeps
-/// its placements. One undo step. With `moves`, each occurrence moves as given; without, every
-/// top-level occurrence is pushed away from the assembly's centre by `scale` times its offset.
+/// its placements. One undo step. With `moves`, each occurrence moves as given; otherwise,
+/// occupied groups immediately below the common enclosing occurrence move away from their
+/// mean centre by `scale` times their offset.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExplodeCreateKeys {
     /// The view's name. Default: "Exploded View" and the first number no view's name has.
     #[serde(default)]
     pub name: Option<String>,
-    /// For the automatic view: how far each occurrence is pushed away from the assembly's
-    /// centre, as a multiple of its offset from it (a number from -100 to 100). Default: 1.
+    /// For the automatic view: how far each occupied sibling group moves away from their
+    /// mean centre, as a multiple of its offset (a number from -100 to 100). Default: 1.
     /// Not read, and so not checked, when `moves` is given.
     #[serde(default, deserialize_with = "explode_scale", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "explode_scale_schema")]
@@ -730,7 +778,7 @@ fn explode_scale<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Erro
 
 fn explode_scale_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "For the automatic view: how far each occurrence is pushed away from the assembly's centre, as a multiple of its offset from it (a number from -100 to 100). Default: 1. Not read, and so not checked, when `moves` is given.",
+        "description": "For the automatic view: how far each occupied sibling group moves away from their mean centre, as a multiple of its offset (a number from -100 to 100). Default: 1. Not read, and so not checked, when `moves` is given.",
         "type": "number",
         "minimum": -100,
         "maximum": 100

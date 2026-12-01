@@ -27,6 +27,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use solidcore::error::nurbs::nlib_number;
 use solidcore::math::Vec3;
 use solidcore::nurbs::crv_fit::p1::{interp_knot_vector, DataDir, ParamMethod};
 use solidcore::nurbs::funcs_basic::SurfaceFunction;
@@ -39,6 +40,7 @@ use solidcore::{Result as SolidResult, SolidError};
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 1500;
@@ -323,7 +325,7 @@ fn finish(out: Output, flat: &[f64], at: usize) -> Result<Output, HarnessError> 
 fn status<T>(r: &SolidResult<T>) -> f64 {
     match r {
         Ok(_) => 0.0,
-        Err(SolidError::Nlib { code, .. }) => f64::from(code.code()),
+        Err(e) if nlib_number(e).is_some() => f64::from(nlib_number(e).unwrap_or_default()),
         Err(_) => -1.0,
     }
 }
@@ -499,7 +501,7 @@ fn gen_grid(rng: &mut Rng, ptp: i32, rows: usize, cols: usize) -> GridIn {
             let mut p: Vec<f64> = (0..3)
                 .map(|k| origin[k] + fi * du[k] + fj * dv[k] + rng.uniform(-noise, noise))
                 .collect();
-            p[2] += amp * (0.7 * fi).sin() * (0.5 * fj).cos();
+            p[2] += amp * det::sin(0.7 * fi) * det::cos(0.5 * fj);
             if flat {
                 p[2] = 0.0;
             }

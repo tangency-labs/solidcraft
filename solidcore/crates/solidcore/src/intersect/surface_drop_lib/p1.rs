@@ -35,9 +35,26 @@
 //!   (`sm_FixBoundaryCurves` only ever sets its flag, so the caller ORs the result
 //!   into its own). On an error the partial outputs upstream may have written
 //!   (`rbSuccessfulIsoDrop` before a failed `CreateLineSegment`) are not returned.
-//! - **Statuses.** `CheckSeamJump`'s `SM_ERR_OUTSIDE_OF_DOMAIN` is
-//!   [`SolidError::Upstream`] with code [`SM_ERR_OUTSIDE_OF_DOMAIN`];
-//!   `sm_PopStack` / `sm_StackLook` on a short stack are `SM_ERR`.
+//! - **Boundary tangents.** Within the tolerance band, a point whose tangent runs
+//!   mostly across the boundary keeps it (`FixBoundaryTangents`,
+//!   `sm_FixBoundaryCurves`); flattening it would fold the trace into a cusp.
+//!   Exact boundary contacts flatten as upstream.
+//!   Not upstream: on a surface whose traced UV jets are kept (#17016) upstream's
+//!   fix-up is not made; [`DropPt::keep_boundary_tangents_inside`] instead zeroes only
+//!   the across component of a tangent at an end on the boundary (within the rounding of
+//!   the domain's coordinates) that would put the span's inner control point outside the
+//!   domain, shortens it at an end within the UV tolerance of the boundary whose control
+//!   point is outside by no more than that tolerance, so that the point lies on the
+//!   boundary, and puts an end outside it by rounding on it (#22816).
+//! - **Seam continuation.** A projected point across the seam keeps the same
+//!   seam side when the starting tangent runs along it. A crossing keeps the
+//!   existing 3D approximation bound; along the seam the two sides must be the
+//!   same 3D point (within `1e-6` of the step), so a wide tolerance cannot move an
+//!   end that is not on the seam.
+//! - **Statuses.** `CheckSeamJump`'s `SM_ERR_OUTSIDE_OF_DOMAIN` is an
+//!   [`IntersectFailure::SeamJumpNotSnapped`] (status [`SM_ERR_OUTSIDE_OF_DOMAIN`]);
+//!   `sm_PopStack` / `sm_StackLook` on a short stack are an
+//!   [`IntersectFailure::EmptyStack`] (`SM_ERR`).
 //! - **Ignored statuses.** `IsMovingAlongBoundary` ignores the statuses of its
 //!   surface evaluations and `TestSpanAccuracy` those of the two `EvaluatePoint`s of
 //!   its domain clamp check; upstream then goes on with whatever the failed
@@ -60,12 +77,23 @@
 //!   The surface cache `DoTrace` checks out is the caller's when it passes one
 //!   ([`Surface::drop_and_trim_curve_in`]), else built fresh
 //!   ([`tracer_surface_cache`]).
+//! - **Exact iso-line ends (#18325).** `DropIsoCurve` extrapolates its end from the
+//!   Newton start by the measured speed ratio and builds the segment as
+//!   `start + (end - start)`, so an edge cut at a side of the face's domain dropped to
+//!   ends a few ulps off it (`0.8999999999999999` for `v = 0.9`). A curve that is, by
+//!   construction, the surface's iso curve at a side `f` of the domain (equal to
+//!   `CreateIsoParametricCurve`'s, trimmed to the domain, as a face's natural edges are)
+//!   is `t -> S(f, t)`, so its exact UV ends are `(f, t0)` and `(f, t1)`; the segment now
+//!   ends exactly there (`exact_iso_ends`), and the drop quality (`max_approx_dev`,
+//!   `max_drop_to_surf`) is measured at stations on that exact line, `(f, t)`, rather than
+//!   on the extrapolated one. Other curves are unchanged.
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks, `Dump`, `Draw`,
 //!   `my_AssertAndDrawDropCurve` (graphics) and the `SM_ASSERT`s.
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::hermite_curve::HermiteCurve;
-use crate::error::{Result, SolidError};
+use crate::error::intersect::IntersectFailure;
+use crate::error::{native_failure, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_point_distance;
@@ -79,14 +107,15 @@ use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::intersect::surface_tracer::tracer_surface_cache;
 use crate::kernel::Kernel;
 use crate::math::{max2, rad_to_deg, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
-use crate::nurbs::b_spline_curve::BSplineCurve;
-use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_curve::{BSplineCurve, ControlPointForm};
+use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::NOZ;
 use crate::surface::surface::p2::{
     CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, UNSURE,
 };
 use crate::surface::surface::p4::is_point_on_normal as is_point_on_normal_p4;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::p1::SurfaceCache;
 
 /// `SM_BIG_ULONG` (`SmMath.h`): the unset `m_eDropDerivRtn`.
@@ -170,6 +199,10 @@ pub struct DropPt {
     pub entering_domain: Option<bool>,
     /// `m_eDropDerivRtn`: the status of the derivative drop ([`BIG_ULONG`] unset).
     pub drop_deriv_rtn: i32,
+    /// Not upstream: whether the drop point is on a `u = knot` line and on a `v = knot`
+    /// line across which the surface is smooth and only `C0` in its parameters
+    /// (`surface_drop_lib::knot_lines`), set by [`DropPt::set_properties`].
+    pub on_knot_line: [bool; 2],
 }
 
 /// What [`DropPt::test_span_accuracy`] measured (`TestSpanAccuracy`'s outputs).
@@ -261,6 +294,7 @@ impl DropPt {
             leaving_domain: None,
             entering_domain: None,
             drop_deriv_rtn: BIG_ULONG,
+            on_knot_line: [false; 2],
         };
         s.set_uninitialized();
         s.t = t;
@@ -299,6 +333,7 @@ impl DropPt {
         self.leaving_domain = None;
         self.entering_domain = None;
         self.drop_deriv_rtn = BIG_ULONG;
+        self.on_knot_line = [false; 2];
     }
 
     /// True when the curve tangent drops to the surface within 3 degrees and without
@@ -510,8 +545,13 @@ impl DropPt {
             let (crv_pnt, crv_tan) = match (crv.first(), crv.get(1)) {
                 (Some(p), Some(d)) => (*p, *d),
                 _ => {
-                    return Err(SolidError::sm_err(
+                    return Err(SolidError::intersect(
                         "intersect::surface_drop_lib::DropPt::test_span_accuracy",
+                        IntersectFailure::Defect {
+                            why: "the curve's evaluation to the first derivative returned fewer \
+                                  than two vectors, though it returns the point and each \
+                                  derivative asked for",
+                        },
                     ))
                 }
             };
@@ -555,7 +595,7 @@ impl DropPt {
     ///
     /// # Errors
     ///
-    /// [`SolidError::Upstream`] with [`SM_ERR_OUTSIDE_OF_DOMAIN`] for a seam jump that
+    /// [`IntersectFailure::SeamJumpNotSnapped`] ([`SM_ERR_OUTSIDE_OF_DOMAIN`]) for a seam jump that
     /// cannot be snapped within tolerance (`end` unchanged); those of the surface
     /// evaluations.
     pub fn check_seam_jump(
@@ -572,12 +612,21 @@ impl DropPt {
         }
 
         let start = self;
-        let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
-        let outside = || SolidError::Upstream {
-            operation: OP_SEAM,
-            code: SM_ERR_OUTSIDE_OF_DOMAIN,
-            entity: None,
+        let along_seam = start.on_seam == Some(true)
+            && start.entering_domain == Some(false)
+            && start.leaving_domain == Some(false);
+        // A crossing keeps the approximation bound. Along a seam the two parameter
+        // sides must be the same 3D point, not merely a point within the tolerance,
+        // else a wide tolerance would move an end that is not on the seam.
+        let seam_bound = |crosses: bool, step: f64| {
+            if crosses {
+                approx_tol_3d
+            } else {
+                approx_tol_3d.min(EFF_ZERO_SQRT * (1.0 + step))
+            }
         };
+        let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+        let outside = || SolidError::intersect(OP_SEAM, IntersectFailure::SeamJumpNotSnapped);
 
         // Check u-direction when srf is closed in U and span length > 1/2 DomainLength
         let u_domain = uv_domain.u_interval();
@@ -600,8 +649,11 @@ impl DropPt {
             let numer = across_step_3d.dot(across_expected_step_3d);
             let denom = across_step_3d.dot(across_step_3d);
 
-            // when span jumps seam - snap back to domain
-            if numer < denom * -2.0 {
+            // Along the seam the perpendicular step vanishes, so the signed
+            // motion test cannot distinguish the two representations. Keep the
+            // starting side only when the existing 3D bound permits the move.
+            let crosses_seam = numer < denom * -2.0;
+            if along_seam || crosses_seam {
                 let mut snapped_uv = end.uv_pd[0];
                 snapped_uv.x = if end.uv_pd[0].x > u_domain.mid() {
                     u_domain.min()
@@ -609,9 +661,9 @@ impl DropPt {
                     u_domain.max()
                 };
                 let snapped_point = surface.evaluate_point(k, snapped_uv)?;
-                if snapped_point.distance(end_3d) <= approx_tol_3d {
+                if snapped_point.distance(end_3d) <= seam_bound(crosses_seam, step_3d.length()) {
                     end.uv_pd[0] = snapped_uv;
-                } else {
+                } else if crosses_seam {
                     return Err(outside());
                 }
             }
@@ -638,7 +690,8 @@ impl DropPt {
             let numer = across_step_3d.dot(across_expected_step_3d);
             let denom = across_step_3d.dot(across_step_3d);
 
-            if numer < denom * -2.0 {
+            let crosses_seam = numer < denom * -2.0;
+            if along_seam || crosses_seam {
                 let mut snapped_uv = end.uv_pd[0];
                 snapped_uv.y = if end.uv_pd[0].y > v_domain.mid() {
                     v_domain.min()
@@ -646,9 +699,9 @@ impl DropPt {
                     v_domain.max()
                 };
                 let snapped_point = surface.evaluate_point(k, snapped_uv)?;
-                if snapped_point.distance(end_3d) <= approx_tol_3d {
+                if snapped_point.distance(end_3d) <= seam_bound(crosses_seam, step_3d.length()) {
                     end.uv_pd[0] = snapped_uv;
-                } else {
+                } else if crosses_seam {
                     return Err(outside());
                 }
             }
@@ -660,8 +713,10 @@ impl DropPt {
     /// When this drop point and `end` both lie on the same domain boundary (within
     /// `uv_tol_x` / `uv_tol_y`) and the step runs mostly along it, zeroes the UV
     /// tangent component across that boundary in both (`FixBoundaryTangents`).
-    /// Returns whether anything changed (`rbFixBTChange`). `approx_tol_3d` is not
-    /// used.
+    /// Within the tolerance band but off the boundary, a point whose tangent runs
+    /// mostly across it keeps that tangent: zeroing it would fold the span into a
+    /// cusp. Returns whether anything changed (`rbFixBTChange`). `approx_tol_3d`
+    /// is not used.
     pub fn fix_boundary_tangents(
         &mut self,
         uv_domain: &Extent2d,
@@ -677,41 +732,48 @@ impl DropPt {
         let min = uv_domain.min();
         let max = uv_domain.max();
 
+        // The tangent across a boundary may be dropped when both points touch it, or
+        // are within tolerance and their tangents run mostly along it.
+        let across_u = |s: &Self, e: &Self, edge: f64, tol: f64| {
+            let on = |d: &Self| d.uv_pd[0].x == edge;
+            let near = |d: &Self| {
+                are_same_to_tol(d.uv_pd[0].x, edge, tol)
+                    && d.uv_pd[1].x.abs() <= RUNS_ALONG * d.uv_pd[1].y.abs()
+            };
+            (on(s) || near(s)) && (on(e) || near(e))
+        };
+        let across_v = |s: &Self, e: &Self, edge: f64, tol: f64| {
+            let on = |d: &Self| d.uv_pd[0].y == edge;
+            let near = |d: &Self| {
+                are_same_to_tol(d.uv_pd[0].y, edge, tol)
+                    && d.uv_pd[1].y.abs() <= RUNS_ALONG * d.uv_pd[1].x.abs()
+            };
+            (on(s) || near(s)) && (on(e) || near(e))
+        };
+
         // SpanStart and SpanEnd DropUVPts on UMin bdry - moving in V dir
-        if are_same_to_tol(start.uv_pd[0].x, min.x, uv_tol_x)
-            && are_same_to_tol(end.uv_pd[0].x, min.x, uv_tol_x)
-            && v_step > u_step
-        {
+        if across_u(start, end, min.x, uv_tol_x) && v_step > u_step {
             start.uv_pd[1].x = 0.0;
             end.uv_pd[1].x = 0.0;
             changed = true;
         }
 
         // SpanStart and SpanEnd DropUVPts on UMax bdry - moving in V dir
-        if are_same_to_tol(start.uv_pd[0].x, max.x, uv_tol_x)
-            && are_same_to_tol(end.uv_pd[0].x, max.x, uv_tol_x)
-            && v_step > u_step
-        {
+        if across_u(start, end, max.x, uv_tol_x) && v_step > u_step {
             start.uv_pd[1].x = 0.0;
             end.uv_pd[1].x = 0.0;
             changed = true;
         }
 
         // SpanStart and SpanEnd DropUVPts on VMin bdry - moving in U dir
-        if are_same_to_tol(start.uv_pd[0].y, min.y, uv_tol_y)
-            && are_same_to_tol(end.uv_pd[0].y, min.y, uv_tol_y)
-            && u_step > v_step
-        {
+        if across_v(start, end, min.y, uv_tol_y) && u_step > v_step {
             start.uv_pd[1].y = 0.0;
             end.uv_pd[1].y = 0.0;
             changed = true;
         }
 
         // SpanStart and SpanEnd DropUVPts on VMax bdry - moving in U dir
-        if are_same_to_tol(start.uv_pd[0].y, max.y, uv_tol_y)
-            && are_same_to_tol(end.uv_pd[0].y, max.y, uv_tol_y)
-            && u_step > v_step
-        {
+        if across_v(start, end, max.y, uv_tol_y) && u_step > v_step {
             start.uv_pd[1].y = 0.0;
             end.uv_pd[1].y = 0.0;
             changed = true;
@@ -719,6 +781,137 @@ impl DropPt {
 
         changed
     }
+
+    /// Not upstream (#22816): the tangent fix-up of a span on a surface whose traced UV
+    /// jets are kept (`p2::BoundaryPolicy::Preserve`, #17016), made before the span is
+    /// tested so that the span stored is the span tested.
+    ///
+    /// A span end on a boundary line of `uv_domain` (a drop clamped onto the boundary, the
+    /// foot of a curve running along the face's edge) whose UV tangent runs along that line
+    /// but puts the span's inner control point on its side (`p1 + d1 h / 3` or
+    /// `p4 - d2 h / 3`, `h = end.t - start.t`) outside the domain has that tangent's
+    /// component across the line zeroed. On a cubic that starts on the line the inner
+    /// control point is outside exactly when the span leaves the domain there, so a kept
+    /// tangent cannot be proved inside; zeroed, the span starts along the line. A tangent
+    /// whose control point stays inside and an oblique crossing (more across the line than
+    /// along it, see `RUNS_ALONG`) are left as traced.
+    ///
+    /// An end off the line but within the drop's UV tolerance of it (`uv_tol_x` across a
+    /// line of constant u, `uv_tol_y` across one of constant v: the trace of a curve along
+    /// the face's edge comes out up to about 1e-11 off it, by an amount that depends on the
+    /// platform's arithmetic) whose tangent runs along it and puts the inner control point
+    /// outside by no more than that tolerance has the tangent's component across the line
+    /// shortened until the control point is on it. That moves the control point onto the
+    /// line, by at most the tolerance, and the span by at most 4/9 of that; the span is
+    /// then tested as stored. An end farther from the line, or a control point farther
+    /// outside, is left as traced.
+    ///
+    /// An end is on the line when it lies within the rounding of the domain's coordinates,
+    /// [`BOUNDARY_ROUNDING_ULPS`] units in the last place of the axis' largest bound: the
+    /// point solves that find the ends clamp them onto the bound, or converge there within
+    /// that rounding, by an amount that depends on the platform's arithmetic (one ulp inside
+    /// on one, a few outside on another). An end outside the line by that much is put on it,
+    /// the clamp the drop applies to a span's ends where it does not keep them
+    /// ([`super::p2::add_to_curve`]); the domain proof itself stays exact. Returns whether
+    /// an end or a tangent changed.
+    pub fn keep_boundary_tangents_inside(
+        &mut self,
+        uv_domain: &Extent2d,
+        end: &mut Self,
+        uv_tol_x: f64,
+        uv_tol_y: f64,
+    ) -> bool {
+        let h = end.t - self.t;
+        if h.is_nan() || h <= 0.0 {
+            return false;
+        }
+        let min = uv_domain.min();
+        let max = uv_domain.max();
+        // `sign` 1 for the start (`p1 + d h / 3`), -1 for the end (`p4 - d h / 3`)
+        let fix = |p: &mut Self, sign: f64| {
+            let [uv, d] = p.uv_pd;
+            let along_v = d.x.abs() <= RUNS_ALONG * d.y.abs();
+            let along_u = d.y.abs() <= RUNS_ALONG * d.x.abs();
+            let step = sign * h;
+            let (u, du, cu) = settle_on_bound(uv.x, d.x, [min.x, max.x], step, along_v, uv_tol_x);
+            let (v, dv, cv) = settle_on_bound(uv.y, d.y, [min.y, max.y], step, along_u, uv_tol_y);
+            p.uv_pd = [Point2::new(u, v), Vec2::new(du, dv)];
+            cu || cv
+        };
+        let changed = fix(self, 1.0);
+        fix(end, -1.0) || changed
+    }
+}
+
+/// How many units in the last place of a domain's largest bound (per axis) a span end may lie
+/// from a bound and still be on it ([`DropPt::keep_boundary_tangents_inside`]): the rounding of
+/// a point solve's last step onto, or clamp to, the bound.
+pub const BOUNDARY_ROUNDING_ULPS: f64 = 4.0;
+
+/// One coordinate `c` of a span end, with its tangent's coordinate `dc`, against the bounds
+/// `lo..hi` of its axis, where the tangent runs `along` that axis' bounds and the span's inner
+/// control point is `c + dc * step / 3`: the end put on a bound it lies outside by rounding;
+/// the tangent's coordinate zeroed where the end is on a bound and the control point outside
+/// it, and shortened until the control point is on the bound where the end is inside within
+/// `tol` of it and the control point outside it by no more than `tol`. Returns the coordinate,
+/// the tangent's coordinate and whether either changed.
+fn settle_on_bound(
+    c: f64,
+    dc: f64,
+    [lo, hi]: [f64; 2],
+    step: f64,
+    along: bool,
+    tol: f64,
+) -> (f64, f64, bool) {
+    let rounding = BOUNDARY_ROUNDING_ULPS * f64::EPSILON * lo.abs().max(hi.abs());
+    let on_lo = (c - lo).abs() <= rounding;
+    let on_hi = (c - hi).abs() <= rounding;
+    let c2 = if on_lo && c < lo {
+        lo
+    } else if on_hi && c > hi {
+        hi
+    } else {
+        c
+    };
+    let inside = |x: f64| lo <= x && x <= hi;
+    let out = c2 + dc * step / 3.0;
+    let dc2 = if !along || inside(out) {
+        dc
+    } else if (on_lo && out < lo) || (on_hi && out > hi) {
+        0.0
+    } else {
+        let bound = if out < lo { lo } else { hi };
+        if inside(c2) && (c2 - bound).abs() <= tol && (out - bound).abs() <= tol {
+            shortened_onto(c2, step, bound, inside).unwrap_or(dc)
+        } else {
+            dc
+        }
+    };
+    (
+        c2,
+        dc2,
+        c2.to_bits() != c.to_bits() || dc2.to_bits() != dc.to_bits(),
+    )
+}
+
+/// The tangent coordinate that puts the inner control point `c + d * step / 3` of a span
+/// end at `c` on `bound`, as the span's polygon rounds it, stepped towards zero by the units
+/// in the last place that rounding needs to keep the point `inside`; `None` if a few steps
+/// do not.
+fn shortened_onto(c: f64, step: f64, bound: f64, inside: impl Fn(f64) -> bool) -> Option<f64> {
+    let mut d = (bound - c) * 3.0 / step;
+    for _ in 0..8 {
+        if !d.is_finite() {
+            return None;
+        }
+        if inside(c + d * step / 3.0) {
+            return Some(d);
+        }
+        // one unit in the last place towards zero (a smaller magnitude has smaller bits);
+        // zero puts the point on `c`, which is inside, so it is never stepped from
+        d = f64::from_bits(d.to_bits().checked_sub(1)?);
+    }
+    None
 }
 
 // ---- span stack ---------------------------------------------------------------------------
@@ -738,7 +931,8 @@ pub fn push_point(t: f64, uv: [Point2; 2], stack: &mut Vec<f64>) {
 fn top_of(stack: &[f64], op: &'static str) -> Result<(f64, [Point2; 2])> {
     match stack.len().checked_sub(5).and_then(|i| stack.get(i..)) {
         Some([t, u, v, du, dv]) => Ok((*t, [Point2::new(*u, *v), Vec2::new(*du, *dv)])),
-        _ => Err(SolidError::sm_err(op)),
+        // the caller's stack (rule 9)
+        _ => Err(SolidError::intersect(op, IntersectFailure::EmptyStack)),
     }
 }
 
@@ -764,10 +958,16 @@ pub fn stack_look(stack: &[f64]) -> Result<(f64, [Point2; 2])> {
 
 // ---- control polygon --------------------------------------------------------------------
 
+/// How small the across-boundary offset of a tangent or control point must be,
+/// against its offset along the boundary, for the curve to count as running along
+/// it. At 1 only a curve that passes mostly across the boundary (the cusp case) is
+/// kept; an oblique approach to the boundary is flattened as upstream does.
+const RUNS_ALONG: f64 = 1.0;
+
 /// Keeps the piecewise cubic Bezier UV curve of `ctrl_poly` (knot points at every
 /// third point) inside `uv_domain` (`sm_FixBoundaryCurves`): knot points outside are
-/// snapped to the boundary; the neighbours of an interior knot point on a boundary
-/// (within `uv_tol_x` / `uv_tol_y`) move onto it; the inner neighbour of an end
+/// snapped to the boundary; the neighbours of an interior knot point exactly on a
+/// boundary move onto it; the inner neighbour of an end
 /// point on a boundary is clamped into the domain. Returns whether a boundary
 /// adjustment was made (`rbFixBCChange` is only ever set); fewer than four points
 /// change nothing.
@@ -828,15 +1028,32 @@ pub fn fix_boundary_curves(
         }
         *ctrl_poly.get_mut(this_pt).ok_or_else(bad)? = knot;
 
-        // when interior KnotPoint is on boundary - move adjacent points to the bdry
+        // when interior KnotPoint is on (or within tolerance of) a boundary and the
+        // curve runs along it - move adjacent points to the bdry. A curve that
+        // passes mostly across the boundary keeps its tangent there: flattening
+        // it would turn the curve back on itself in a cusp.
         if ii > 0 && ii < num_spans {
             let (prev, next) = (this_pt - 1, this_pt + 1);
-            if knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x {
+            let (p, n) = (
+                *ctrl_poly.get(prev).ok_or_else(bad)?,
+                *ctrl_poly.get(next).ok_or_else(bad)?,
+            );
+            // How far a neighbour lies across the boundary compared with along it.
+            let slope = |across: f64, along: f64| across.abs() <= RUNS_ALONG * along.abs();
+            let along_u = slope(p.x - knot.x, p.y - knot.y) && slope(n.x - knot.x, n.y - knot.y);
+            let along_v = slope(p.y - knot.y, p.x - knot.x) && slope(n.y - knot.y, n.x - knot.x);
+            // Only a knot inside the tolerance band is considered, as upstream: with a
+            // zero or negative tolerance nothing is moved.
+            if (knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x)
+                && ((knot.x == u0 || knot.x == u1) || along_u)
+            {
                 ctrl_poly.get_mut(prev).ok_or_else(bad)?.x = knot.x;
                 ctrl_poly.get_mut(next).ok_or_else(bad)?.x = knot.x;
                 changed = true;
             }
-            if knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y {
+            if (knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y)
+                && ((knot.y == v0 || knot.y == v1) || along_v)
+            {
                 ctrl_poly.get_mut(prev).ok_or_else(bad)?.y = knot.y;
                 ctrl_poly.get_mut(next).ok_or_else(bad)?.y = knot.y;
                 changed = true;
@@ -1166,8 +1383,11 @@ impl Surface {
                 continue;
             }
             // SM_CAST_PTR(SmBSplineCurve, sUVCurves[ii]): a null cast is not usable
+            // a curve kind the trim cannot take (rule 8), keeping the null cast's status
             if !is_bspline_kind(&uv) {
-                return Err(SolidError::null_pointer(OP_TRIM));
+                return Err(Failure::new(OP_TRIM, IntersectFailure::CurveNotBSpline)
+                    .with_status(SM_ERR_NULL_POINTER)
+                    .into_error());
             }
             out.uv_curves.push(uv);
             out.max_drop_to_surf = max2(out.max_drop_to_surf, max_drop);
@@ -1213,7 +1433,9 @@ impl Surface {
     /// starting at `start_uv` with the same parameterisation, the UV line segment
     /// (`DropIsoCurve`): the start tangent must be parallel (within a degree) to a
     /// first derivative, and the curve points at evenly spaced parameters must lie
-    /// within `approx_tol_3d` of the surface normal lines along that line.
+    /// within `approx_tol_3d` of the surface normal lines along that line. A curve that is
+    /// the surface's iso curve at a side of `uv_domain` drops to its exact line, and its
+    /// stations are taken on that line (not upstream, #18325: see `exact_iso_ends`).
     ///
     /// # Errors
     ///
@@ -1340,6 +1562,12 @@ impl Surface {
             knots.push(interval.max());
         }
 
+        // not upstream (#18325): a curve that is this surface's iso curve at a side of the
+        // domain drops to its exact parameters. Decided before the stations, so the drop
+        // quality below is measured on the line that is returned.
+        let exact =
+            self.exact_iso_ends(k, uv_domain, curve, interval, dir_vec.x == 0.0, start_uv)?;
+
         // for every Curve span between knots
         let ivl_size = interval.max() - interval.min();
         let mut max_deviation = 0.0;
@@ -1352,11 +1580,14 @@ impl Surface {
             } else {
                 ivl_size
             };
-            let uv_test = start_uv + dir_vec * step / scale;
-            let uv_test = uv_domain.clamp_point(uv_test);
-
             // Clamp dParam to CurveInterval to account for tolerances
             let param = interval.clamp_value(interval.min() + step);
+
+            let uv_test = match exact {
+                // not upstream (#18325): the exact line's point at `param` is `(f, param)`
+                Some(iso) => iso.at(param),
+                None => uv_domain.clamp_point(start_uv + dir_vec * step / scale),
+            };
 
             // get curve/surfaceNormal gap for parameter points
             let c_pnt = curve.evaluate_point(k, param)?;
@@ -1382,8 +1613,11 @@ impl Surface {
         }
 
         // get the surface parameter start/end points
-        let uv_start = Point3::from(start_uv);
-        let uv_end = Point3::from(uv_domain.clamp_point(start_uv + dir_vec * ivl_size / scale));
+        let uv_end = uv_domain.clamp_point(start_uv + dir_vec * ivl_size / scale);
+        let (uv_start, uv_end) = match exact {
+            Some(iso) => (Point3::from(iso.at(iso.t0)), Point3::from(iso.at(iso.t1))),
+            None => (Point3::from(start_uv), Point3::from(uv_end)),
+        };
 
         // skip degenerate parameter space curves
         let uv_size = uv_start.distance(uv_end);
@@ -1395,6 +1629,15 @@ impl Surface {
 
         // Passed all tests - make and output a parameter space line.
         let mut line = BSplineCurve::create_line_segment(2, uv_start, uv_end)?;
+        if exact.is_some() {
+            // not upstream (#18325): the segment's end is `start + (end - start)`, which
+            // rounds (`0.2 + 0.7 = 0.8999999999999999`); exact ends are written as they
+            // are (`z` stays absent, as `create_line_segment`'s `to_2d`)
+            for (i, p) in [(0, uv_start), (1, uv_end)] {
+                let p = Point3::new(p.x, p.y, NOZ);
+                line.set_control_point(ControlPointForm::NonRational, i, p, 1.0)?;
+            }
+        }
         line.edit_parameterization(interval)?;
         Ok(IsoDrop {
             successful: true,
@@ -1402,6 +1645,119 @@ impl Surface {
             iso_uv_curve: Some(line),
             max_approx_dev: max_deviation,
         })
+    }
+
+    /// Not upstream (#18325): the exact ends of [`Surface::drop_iso_curve`]'s UV line
+    /// when `curve` is, by construction, this surface's iso curve at a side of
+    /// `uv_domain`; `None` otherwise (the computed ends stay).
+    ///
+    /// The line's computed ends are not inversions of the curve's end points: the start is
+    /// the Newton point solve's and the end extrapolates it by the measured speed ratio
+    /// `|S_w| / |C'|`, so both carry a few ulps of error (`0.8999999999999999` for an edge
+    /// cut at `v = 0.9`).
+    ///
+    /// The premise that makes the answer exact is checked, not inferred from distances:
+    /// the surface is a B-spline and `curve` is a B-spline equal, control point for control
+    /// point and knot for knot, to the iso curve
+    /// [`BSplineSurface::create_iso_parametric_curve`](crate::nurbs::b_spline_surface::BSplineSurface::create_iso_parametric_curve)
+    /// makes at the side `f` nearest the computed start (the fixed coordinate: `u` when
+    /// `iso_u`), trimmed to `uv_domain`, as `CreateNaturalUVTrimCurves` makes a face's
+    /// natural edges. That curve is defined as `t -> S(f, t)` (extraction and trimming keep
+    /// the surface's parameter along it), so the curve point at `t` is the surface point at
+    /// `(f, t)` by construction and the exact UV ends are `(f, t0)` and `(f, t1)` for the
+    /// interval `[t0, t1]`, both doubles. Both must lie in `uv_domain` (the computed ends
+    /// are clamped to it). A curve made any other way (another surface or side, a split or
+    /// reparameterised edge, a different domain) is not equal and keeps the computed ends.
+    fn exact_iso_ends(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        iso_u: bool,
+        start: Point2,
+    ) -> Result<Option<ExactIsoLine>> {
+        let SurfaceKind::BSpline(surface) = self.kind() else {
+            return Ok(None);
+        };
+        let CurveKind::BSpline(b) = curve.kind() else {
+            return Ok(None);
+        };
+        let Some(nurb) = b.gw_nurb() else {
+            return Ok(None);
+        };
+        let (fixed, lo, hi, moving, param) = if iso_u {
+            (
+                start.x,
+                uv_domain.u_min(),
+                uv_domain.u_max(),
+                uv_domain.v_interval(),
+                SurfParamType::U,
+            )
+        } else {
+            (
+                start.y,
+                uv_domain.v_min(),
+                uv_domain.v_max(),
+                uv_domain.u_interval(),
+                SurfParamType::V,
+            )
+        };
+        let side = if (fixed - lo).abs() <= (hi - fixed).abs() {
+            lo
+        } else {
+            hi
+        };
+        let (t0, t1) = (interval.min(), interval.max());
+        let inside = |t: f64| moving.min() <= t && t <= moving.max();
+        if !inside(t0) || !inside(t1) {
+            return Ok(None);
+        }
+        let options = IsoCurveOptions {
+            domain: Some(*uv_domain),
+            uv_iso_curve: false,
+        };
+        // an iso curve the surface cannot make is not this curve: the computed ends stay
+        // (a cancel or a port defect still propagates)
+        let Some(iso) =
+            native_failure(surface.create_iso_parametric_curve(k, param, side, options))?
+        else {
+            return Ok(None);
+        };
+        let Some(made) = iso.curve.gw_nurb() else {
+            return Ok(None);
+        };
+        let same = made.degree() == nurb.degree()
+            && made.cpts() == nurb.cpts()
+            && made.knots() == nurb.knots();
+        Ok(same.then_some(ExactIsoLine {
+            iso_u,
+            side,
+            t0,
+            t1,
+        }))
+    }
+}
+
+/// Not upstream (#18325): the exact UV line of an iso-curve drop,
+/// `t -> (side, t)` (`iso_u`) or `t -> (t, side)`, over `[t0, t1]`.
+#[derive(Debug, Clone, Copy)]
+struct ExactIsoLine {
+    iso_u: bool,
+    side: f64,
+    t0: f64,
+    t1: f64,
+}
+
+impl ExactIsoLine {
+    /// The line's UV point at curve parameter `t`: the surface point there is the curve
+    /// point at `t` by construction.
+    fn at(&self, t: f64) -> Point2 {
+        if self.iso_u {
+            Point2::new(self.side, t)
+        } else {
+            Point2::new(t, self.side)
+        }
     }
 }
 
@@ -1475,6 +1831,182 @@ mod tests {
         assert!(fix_boundary_curves(&mut bad, &d, 1e-9, 1e-9).is_err());
         let mut short = vec![Point3::ZERO; 3];
         assert!(!fix_boundary_curves(&mut short, &d, 1e-9, 1e-9).expect("short"));
+    }
+
+    #[test]
+    fn near_a_boundary_only_a_curve_running_along_it_is_flattened() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+
+        // Within tolerance of the V minimum, tangents running along it are flattened
+        // as upstream does.
+        let mut start = DropPt::new(0.0, None);
+        let mut end = DropPt::new(1.0, None);
+        start.uv_pd = [Point2::new(0.2, 0.004), Vec2::new(1.0, -0.002)];
+        end.uv_pd = [Point2::new(0.8, 0.002), Vec2::new(1.0, -0.002)];
+        assert!(start.fix_boundary_tangents(&domain, &mut end, 0.01, 0.01, 1e-3));
+        assert_eq!(start.uv_pd[1].y, 0.0);
+        assert_eq!(end.uv_pd[1].y, 0.0);
+
+        // An oblique tangent (across less than along) still flattens, as upstream.
+        start.uv_pd = [Point2::new(0.2, 0.004), Vec2::new(1.0, -0.5)];
+        end.uv_pd = [Point2::new(0.8, 0.002), Vec2::new(1.0, -0.5)];
+        assert!(start.fix_boundary_tangents(&domain, &mut end, 0.01, 0.01, 1e-3));
+        assert_eq!(start.uv_pd[1].y, 0.0);
+        assert_eq!(end.uv_pd[1].y, 0.0);
+
+        // A tangent running mostly across the boundary is kept: zeroing it would
+        // fold the span into a cusp where the curve only passes near the boundary.
+        start.uv_pd = [Point2::new(0.2, 0.004), Vec2::new(0.5, -1.0)];
+        end.uv_pd = [Point2::new(0.8, 0.002), Vec2::new(0.5, -1.0)];
+        assert!(!start.fix_boundary_tangents(&domain, &mut end, 0.01, 0.01, 1e-3));
+        assert_eq!(start.uv_pd[1].y, -1.0);
+        assert_eq!(end.uv_pd[1].y, -1.0);
+
+        // Likewise a two-span polygon whose interior knot is within tolerance of
+        // the boundary but whose neighbours lie mostly across it stays as it is.
+        let mut polygon: Vec<_> = (0..=6)
+            .map(|i| {
+                let d = f64::from(i) - 3.0;
+                Point3::new(0.5 + 0.0001 * d, 0.004 - 0.0005 * d, 0.0)
+            })
+            .collect();
+        let before = polygon.clone();
+        let _ = fix_boundary_curves(&mut polygon, &domain, 0.01, 0.01).unwrap();
+        assert_eq!(polygon, before);
+
+        // The same knot with neighbours running along the boundary is flattened.
+        let mut along: Vec<_> = (0..=6)
+            .map(|i| {
+                let d = f64::from(i) - 3.0;
+                Point3::new(0.5 + 0.1 * d, 0.004 - 0.0005 * d, 0.0)
+            })
+            .collect();
+        assert!(fix_boundary_curves(&mut along, &domain, 0.01, 0.01).unwrap());
+        assert_eq!(along[2].y, 0.004);
+        assert_eq!(along[4].y, 0.004);
+    }
+
+    /// #22816: the spans of a variable round's drop, both ends clamped onto v = 0 (the
+    /// round's tangent edge), whose kept tangents put an inner control point 7e-7 and 2e-16
+    /// outside; zeroed across v = 0 they lie on it. The same holds for an end one ulp inside
+    /// the bound (the seam span's, as Windows computes it) and for one outside it by
+    /// rounding, which is put on it. An end within the UV tolerance above v = 0 whose control
+    /// point is outside by less than it (GNU's trace) has its tangent shortened onto v = 0. A
+    /// tangent whose control point stays inside, an oblique crossing, a control point farther
+    /// outside than the tolerance, an end farther from the boundary than the tolerance and a
+    /// span not in increasing parameter are left as traced.
+    #[test]
+    fn a_kept_tangent_that_takes_a_span_out_of_the_domain_at_a_boundary_end_is_zeroed() {
+        let d = Extent2d::from_bounds(0.5, 0.0, 1.0, 1.0);
+        let span = |s: [f64; 4], e: [f64; 4], t: [f64; 2]| {
+            let mut a = DropPt::new(t[0], None);
+            let mut b = DropPt::new(t[1], None);
+            a.uv_pd = [Point2::new(s[0], s[1]), Vec2::new(s[2], s[3])];
+            b.uv_pd = [Point2::new(e[0], e[1]), Vec2::new(e[2], e[3])];
+            let changed = a.keep_boundary_tangents_inside(&d, &mut b, 1e-6, 1e-6);
+            (changed, a.uv_pd[1], b.uv_pd[1])
+        };
+        let t = [0.518_016_868_798_480_3, 0.532_832_611_179_682_4];
+        // the hole at (-0.8, 0.3): the start's tangent leaves across v = 0, the end's
+        // (6e-15) arrives from outside it
+        let (changed, a, b) = span(
+            [
+                0.518_016_878_431_237_4,
+                0.0,
+                1.000_013_664_067_842_5,
+                -1.369_515_977_017_373_7e-4,
+            ],
+            [
+                0.532_832_611_179_682_4,
+                0.0,
+                0.999_999_999_999_999_4,
+                6.365_276_386_181_530_4e-15,
+            ],
+            t,
+        );
+        assert!(changed);
+        assert_eq!((a.y, b.y), (0.0, 0.0));
+        assert_eq!(
+            (a.x, b.x),
+            (1.000_013_664_067_842_5, 0.999_999_999_999_999_4)
+        );
+        // a start tangent into the domain and an end tangent arriving from inside are kept
+        let (changed, a, b) = span([0.6, 0.0, 1.0, 1e-4], [0.7, 0.0, 1.0, -1e-4], [0.0, 0.1]);
+        assert!(!changed);
+        assert_eq!((a.y, b.y), (1e-4, -1e-4));
+        // an oblique crossing (more across than along) keeps its tangent, though its
+        // control point is outside: the end of a span arriving across v = 0, the start of
+        // one leaving across it
+        let (changed, _, b) = span([0.6, 0.2, 1.0, 0.0], [0.7, 0.0, 0.5, 1.0], [0.0, 0.1]);
+        assert!(!changed);
+        assert_eq!(b.y, 1.0);
+        let (changed, a, _) = span([0.6, 0.0, 0.5, -1.0], [0.7, 0.2, 1.0, 0.0], [0.0, 0.1]);
+        assert!(!changed);
+        assert_eq!(a.y, -1.0);
+        // an end near the boundary whose control point is farther outside than the tolerance
+        // (3.3e-6) is not this fix-up's
+        let (changed, ..) = span([0.6, 1e-12, 1.0, -1e-4], [0.7, 0.1, 1.0, 0.0], [0.0, 0.1]);
+        assert!(!changed);
+        // the drop's span along v = 0 as GNU's arithmetic traces it: the start 1.7e-15 above
+        // v = 0 (eight ulps of 1), its inner control point 1.9e-16 below; the tangent is
+        // shortened until the point is on v = 0, the end's (on v = 0) zeroed
+        let t = [0.253_214_321_856_804_15, 0.268_922_181_002_524];
+        let (v0, dv0) = (1.735_596_012_556_707_6e-15, -3.670_976_706_021_079_7e-13);
+        let (changed, a, b) = span(
+            [0.253_214_321_856_804_04, v0, 1.000_000_000_000_000_9, dv0],
+            [
+                0.268_922_181_002_524_1,
+                0.0,
+                0.999_999_999_999_998_4,
+                6.348_862_810_947_376e-14,
+            ],
+            t,
+        );
+        assert!(changed);
+        let inner = v0 + a.y * (t[1] - t[0]) / 3.0;
+        assert!((0.0..=1e-30).contains(&inner), "{inner}");
+        assert!(dv0 < a.y && a.y < 0.0, "{}", a.y);
+        assert_eq!((a.x, b.y), (1.000_000_000_000_000_9, 0.0));
+        // with a tolerance below the end's offset the span is left as traced
+        let mut a = DropPt::new(t[0], None);
+        let mut b = DropPt::new(t[1], None);
+        a.uv_pd = [Point2::new(0.6, v0), Vec2::new(1.0, dv0)];
+        b.uv_pd = [Point2::new(0.7, 0.5), Vec2::new(1.0, 0.0)];
+        assert!(!a.keep_boundary_tangents_inside(&d, &mut b, 1e-6, 1e-15));
+        // the drop's span along the round's seam: its end, the corner (1, 0), came out one
+        // ulp inside u = 1 and its tangent took the inner control point to u = 1.0001
+        let one_ulp_in = 1.0 - f64::EPSILON / 2.0;
+        let (changed, a, b) = span(
+            [1.0, 0.124_730_763_878_196_57, 0.0, -0.998_203_770_030_139_6],
+            [
+                one_ulp_in,
+                0.0,
+                -0.002_548_544_537_326_095_8,
+                -0.996_855_994_290_722_5,
+            ],
+            [0.875, 1.0],
+        );
+        assert!(changed);
+        assert_eq!((a.x, b.x), (0.0, 0.0));
+        assert_eq!(b.y, -0.996_855_994_290_722_5);
+        // an end outside v = 0 by rounding is put on it, and its tangent kept inside
+        let mut a = DropPt::new(0.0, None);
+        let mut b = DropPt::new(0.1, None);
+        a.uv_pd = [Point2::new(0.6, -1e-17), Vec2::new(1.0, -1e-4)];
+        b.uv_pd = [Point2::new(0.7, 0.0), Vec2::new(1.0, 0.0)];
+        assert!(a.keep_boundary_tangents_inside(&d, &mut b, 1e-6, 1e-6));
+        assert_eq!(a.uv_pd, [Point2::new(0.6, 0.0), Vec2::new(1.0, 0.0)]);
+        // an end farther outside than rounding is not this fix-up's (the proof refuses it)
+        a.uv_pd = [Point2::new(0.6, -1e-12), Vec2::new(1.0, -1e-4)];
+        assert!(!a.keep_boundary_tangents_inside(&d, &mut b, 1e-6, 1e-6));
+        assert_eq!(a.uv_pd[0].y, -1e-12);
+        // the u maximum: the start's tangent leaves across u = 1, the end's stays inside
+        let (changed, a, b) = span([1.0, 1.0, 2e-3, -1.0], [1.0, 0.9, 2e-3, -1.0], [0.0, 0.1]);
+        assert!(changed);
+        assert_eq!((a.x, b.x), (0.0, 2e-3));
+        // no span to keep inside
+        let (changed, ..) = span([0.6, 0.0, 1.0, -1e-4], [0.7, 0.0, 1.0, 0.0], [0.1, 0.1]);
+        assert!(!changed);
     }
 
     #[test]
@@ -1582,5 +2114,160 @@ mod tests {
             (b.x - 1.0).abs() < 1e-9 && (b.y - 0.3).abs() < 1e-9,
             "{b:?}"
         );
+    }
+
+    #[test]
+    fn motion_along_a_seam_keeps_one_parameter_side_in_both_directions() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        // A triangular tube: S(u, 0) == S(u, 3) == (1, 0, u).
+        // Its seam is straight, so motion along it has zero perpendicular step.
+        let ring = [(1.0, 0.0), (-0.5, 1.0), (-0.5, -1.0), (1.0, 0.0)];
+        let net: Vec<Vec<_>> = [0.0, 1.0]
+            .into_iter()
+            .map(|z| {
+                ring.iter()
+                    .map(|&(x, y)| CPoint::new(x, y, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let open = vec![0.0, 0.0, 1.0, 1.0];
+        let closed = vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+        for transpose in [false, true] {
+            let (points, u_knots, v_knots) = if transpose {
+                let transposed = (0..4)
+                    .map(|v| (0..2).map(|u| net[u][v]).collect())
+                    .collect();
+                (transposed, closed.clone(), open.clone())
+            } else {
+                (net.clone(), open.clone(), closed.clone())
+            };
+            let nurb =
+                crate::nurbs::srf_basic::Surface::new(points, 1, 1, u_knots, v_knots).unwrap();
+            let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+            for (low, high) in [(0.0, 3.0), (3.0, 0.0)] {
+                let uv = |along, side| {
+                    if transpose {
+                        Point2::new(side, along)
+                    } else {
+                        Point2::new(along, side)
+                    }
+                };
+                let mut start = DropPt::new(0.0, None);
+                let mut end = DropPt::new(1.0, None);
+                start.uv_pd[0] = uv(0.2, low);
+                start.on_seam = Some(true);
+                start.entering_domain = Some(false);
+                start.leaving_domain = Some(false);
+                end.uv_pd[0] = uv(0.8, high);
+                let before = surface.evaluate_point(&k, end.uv_pd[0]).unwrap();
+                let direction = if transpose {
+                    SurfParamType::U
+                } else {
+                    SurfParamType::V
+                };
+                start
+                    .check_seam_jump(&k, &surface, direction, 1e-9, &mut end)
+                    .unwrap();
+                assert_eq!(end.uv_pd[0], uv(0.8, low));
+                let after = surface.evaluate_point(&k, end.uv_pd[0]).unwrap();
+                assert!(before.distance(after) < 1e-12);
+
+                // An approximated seam can project slightly inside the opposite
+                // boundary. The same 3D correction bound still governs its side.
+                let near_high = if high == 3.0 {
+                    high - 1e-8
+                } else {
+                    high + 1e-8
+                };
+                end.uv_pd[0] = uv(0.8, near_high);
+                start
+                    .check_seam_jump(&k, &surface, direction, 1e-6, &mut end)
+                    .unwrap();
+                assert_eq!(end.uv_pd[0], uv(0.8, low));
+
+                // A curve can leave tangentially and then enter the interior.
+                // An unbounded along-seam correction must leave this candidate
+                // available for the existing span-accuracy refinement.
+                let interior = if low == 0.0 { 2.0 } else { 1.0 };
+                end.uv_pd[0] = uv(0.8, interior);
+                start
+                    .check_seam_jump(&k, &surface, direction, 1e-9, &mut end)
+                    .unwrap();
+                assert_eq!(end.uv_pd[0], uv(0.8, interior));
+
+                // A full winding may have tangential ends on the seam. Snapping
+                // its ambiguous endpoint cannot make the flattened span pass:
+                // the source curve's interior still forces subdivision.
+                let tangent = if transpose {
+                    Vec2::new(0.0, 0.6)
+                } else {
+                    Vec2::new(0.6, 0.0)
+                };
+                let winding_uv = Curve::from(HermiteCurve::from_2d(
+                    uv(0.2, low),
+                    tangent,
+                    uv(0.8, high),
+                    tangent,
+                    2,
+                ));
+                let winding = Curve::from(
+                    crate::curve::crv_on_surf::CrvOnSurf::new(
+                        &k,
+                        winding_uv,
+                        surface.clone(),
+                        None,
+                        0,
+                    )
+                    .unwrap(),
+                );
+                start.uv_pd[1] = tangent;
+                end.uv_pd[0] = uv(0.8, high);
+                end.uv_pd[1] = tangent;
+                start
+                    .check_seam_jump(&k, &surface, direction, 1e-9, &mut end)
+                    .unwrap();
+                let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+                assert!(
+                    !start
+                        .test_span_accuracy(
+                            &k, &surface, &domain, &winding, &end, 1e-6, 1e-6, 1e-6, true,
+                        )
+                        .unwrap()
+                        .passes
+                );
+
+                // A transverse crossing can make a full turn between equal 3D
+                // endpoints. Retain its parameter winding.
+                start.entering_domain = Some(true);
+                end.uv_pd[0] = uv(0.2, high);
+                start
+                    .check_seam_jump(&k, &surface, direction, 1e-9, &mut end)
+                    .unwrap();
+                assert_eq!(end.uv_pd[0], uv(0.2, high));
+            }
+        }
+    }
+
+    #[test]
+    fn an_along_seam_hint_cannot_move_a_point_beyond_the_3d_bound() {
+        let k = Kernel::default();
+        let surface = plane();
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut start = DropPt::new(0.0, None);
+        let mut end = DropPt::new(1.0, None);
+        start.uv_pd[0] = Point2::new(domain.mid().x, domain.min().y);
+        start.on_seam = Some(true);
+        start.entering_domain = Some(false);
+        start.leaving_domain = Some(false);
+        end.uv_pd[0] = Point2::new(domain.mid().x, domain.max().y);
+        let before = end.uv_pd[0];
+        // Even an incorrect closure hint cannot snap distinct 3D boundaries.
+        start
+            .check_seam_jump(&k, &surface, SurfParamType::V, 1e-9, &mut end)
+            .unwrap();
+        assert_eq!(end.uv_pd[0], before);
     }
 }

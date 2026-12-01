@@ -1,5 +1,6 @@
 use crate::scenario::Harness;
 use serde_json::json;
+use solidcore_record::Vec3;
 use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
 
@@ -93,4 +94,237 @@ fn create_sketch_still_picks_a_face_beside_the_origin_planes() {
     h.settle();
     let plane = sketch_plane(&h);
     assert!(matches!(plane, PlaneRef::Face { .. }), "sketched on the top face, not {plane:?}");
+}
+
+/// A construction plane through a part is drawn past the part's edges at any zoom, so the body
+/// cannot hide all of it; one clear of the part keeps the small square round its origin (#13318).
+#[test]
+fn a_midplane_shows_round_the_part_when_zoomed_in() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":20,"body_name":"Box"})).unwrap();
+    h.app.run("construct.plane.midplane", json!({"a":{"face":[30,0,10]},"b":{"face":[30,40,10]},"name":"Mid"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":50,"name":"Above"})).unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    for distance in [h.app.cam.distance, 25.0, 5.0] {
+        h.app.cam.distance = distance;
+        h.settle();
+        let quads = crate::viewport::construction_quads(&h.app);
+        let quad = |name: &str| quads.iter().find(|q| q.0 == name).map(|q| q.2).unwrap_or_else(|| panic!("{name} is drawn: {quads:?}"));
+        let mid = quad("Mid");
+        let lo = mid.iter().fold(Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), |a, p| Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)));
+        let hi = mid
+            .iter()
+            .fold(Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |a, p| Vec3::new(a.x.max(p.x), a.y.max(p.y), a.z.max(p.z)));
+        assert!(lo.x < 0.0 && hi.x > 60.0 && lo.z < 0.0 && hi.z > 20.0, "distance {distance}: the midplane reaches past the box: {mid:?}");
+        let h_side = crate::selection::origin_size(h.app.cam.half_height()) * 1.2;
+        let above = quad("Above");
+        let side = above[0].dist(above[1]);
+        assert!((side - 2.0 * h_side).abs() < 1e-6 * h_side.max(1.0), "distance {distance}: a plane clear of the box keeps its square: {above:?}");
+    }
+}
+
+/// A plane offset from a face is drawn over that face, not round its origin, the plane's point
+/// nearest the world origin, which is far from this box (#4345). So is a plane offset from that
+/// plane, and both follow the face when the box grows. A plane clear of the box keeps its square.
+#[test]
+fn a_plane_offset_from_a_face_is_drawn_over_the_face() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"len","expression":"20 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length":"len","width":20,"height":10,"corner":[40,30,0],"body_name":"Box"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":{"face":[50,40,10]},"offset":5,"name":"Above"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"Above","offset":5,"name":"Higher"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":50,"name":"Clear"})).unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    let bounds = |q: [Vec3; 4]| {
+        let lo = q.iter().fold(Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), |a, p| Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)));
+        let hi = q
+            .iter()
+            .fold(Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |a, p| Vec3::new(a.x.max(p.x), a.y.max(p.y), a.z.max(p.z)));
+        (lo, hi)
+    };
+    let fitted = h.app.cam.distance;
+    for (len, x1) in [(None, 60.0), (Some("40 mm"), 80.0)] {
+        if let Some(len) = len {
+            h.app.run("parameters.change", json!({"name":"len","expression":len})).unwrap();
+            h.settle();
+        }
+        for distance in [fitted, 25.0] {
+            h.app.cam.distance = distance;
+            h.settle();
+            let quads = crate::viewport::construction_quads(&h.app);
+            let quad = |name: &str| quads.iter().find(|q| q.0 == name).map(|q| q.2).unwrap_or_else(|| panic!("{name} is drawn: {quads:?}"));
+            for (name, z) in [("Above", 15.0), ("Higher", 20.0)] {
+                let (lo, hi) = bounds(quad(name));
+                let at = format!("{name}, box to x {x1}, distance {distance}: {lo:?} {hi:?}");
+                assert!((lo.z - z).abs() < 1e-9 && (hi.z - z).abs() < 1e-9, "{at}");
+                assert!(lo.x <= 40.0 && hi.x >= x1 && lo.y <= 30.0 && hi.y >= 50.0, "covers the top face: {at}");
+                let (cx, cy) = (0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
+                assert!((cx - 0.5 * (40.0 + x1)).abs() < 1e-6 && (cy - 40.0).abs() < 1e-6, "centred on the top face: {at}");
+            }
+            let h_side = crate::selection::origin_size(h.app.cam.half_height()) * 1.2;
+            let clear = quad("Clear");
+            assert!((clear[0].dist(clear[1]) - 2.0 * h_side).abs() < 1e-6 * h_side.max(1.0), "distance {distance}: {clear:?}");
+            let (lo, hi) = bounds(clear);
+            assert!((0.5 * (lo.x + hi.x)).abs() < 1e-9 && (0.5 * (lo.y + hi.y)).abs() < 1e-9, "distance {distance}: round its origin: {clear:?}");
+        }
+    }
+}
+
+/// #24137: the origin planes and axes are sized at their own depth. A perspective view of an empty
+/// design, so nothing but the origin is in the way.
+fn perspective_harness() -> Harness {
+    let mut h = Harness::new();
+    h.call("ui.set", json!({"perspective": true}));
+    h.frames(3);
+    assert!(h.app.view_fov() > 0.0, "the view is drawn in perspective");
+    h
+}
+
+/// The camera as `zoom_at` toward a far cursor point leaves it: the target 9900 mm behind the origin,
+/// the eye 100 mm in front of it.
+fn put_target_behind_the_origin(h: &mut Harness) {
+    h.app.cam.distance = 10_000.0;
+    h.app.cam.target = Vec3::ZERO - h.app.cam.back() * 9_900.0;
+    h.settle();
+}
+
+/// How far `p` lies in front of the eye along the view axis.
+fn depth_of(app: &crate::SolveApp, p: Vec3) -> f64 {
+    (app.cam.eye() - p).dot(app.cam.back())
+}
+
+#[test]
+fn origin_planes_keep_their_share_of_a_perspective_view_when_the_target_is_far_behind_them() {
+    let mut h = perspective_harness();
+    put_target_behind_the_origin(&mut h);
+    assert!((depth_of(&h.app, Vec3::ZERO) - 100.0).abs() < 1e-6);
+    let size = crate::viewport::origin_plane_size(&h.app);
+    assert!(size.is_finite() && size > 0.0 && size < 100.0, "the squares stay a small part of their depth, not {size} of 100");
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("the viewport is laid out"));
+    let height = proj.rect.height();
+    let planes = crate::viewport::origin_planes(&h.app);
+    assert_eq!(planes.len(), 3);
+    for (name, _, q) in planes {
+        let on_screen: Vec<_> = q.iter().map(|c| proj.to_screen(*c).unwrap_or_else(|| panic!("{name}: a corner is in front of the eye"))).collect();
+        for (a, b) in on_screen.iter().zip(on_screen.iter().cycle().skip(1)) {
+            assert!(a.distance(*b) < 0.5 * height, "{name}: a side takes {} of a {height} high view", a.distance(*b));
+        }
+    }
+}
+
+/// With the target at the origin, or in a parallel view wherever it is, the size is the one the
+/// target's half height always gave.
+#[test]
+fn origin_size_is_unchanged_with_the_target_at_the_origin_and_in_parallel_views() {
+    let mut h = perspective_harness();
+    h.app.cam.target = Vec3::ZERO;
+    h.settle();
+    let was = crate::selection::origin_size(h.app.cam.half_height());
+    assert_eq!(crate::viewport::origin_axis_size_at(&h.app, Vec3::ZERO), was);
+    assert_eq!(crate::viewport::origin_plane_size(&h.app), was * crate::prefs::origin_plane_scale(&h.app.preferences));
+    h.call("ui.set", json!({"perspective": false}));
+    h.frames(3);
+    assert_eq!(h.app.view_fov(), 0.0);
+    h.app.cam.target = Vec3::new(500.0, -300.0, 200.0);
+    h.settle();
+    let was = crate::selection::origin_size(h.app.cam.half_height());
+    for at in [Vec3::ZERO, Vec3::new(20.0, 30.0, 40.0), h.app.cam.eye()] {
+        assert_eq!(crate::viewport::origin_axis_size_at(&h.app, at), was, "{at:?}: a parallel view has one size");
+    }
+}
+
+/// An origin away from the world origin takes the size of its own depth.
+#[test]
+fn origin_size_follows_the_depth_of_the_origin_it_is_for() {
+    let mut h = perspective_harness();
+    put_target_behind_the_origin(&mut h);
+    let cam = h.app.cam;
+    for depth in [50.0, 100.0, 4_000.0, 10_000.0] {
+        let at = cam.eye() - cam.back() * depth;
+        let expected = crate::selection::origin_size(cam.half_height() * depth / cam.distance);
+        let got = crate::viewport::origin_axis_size_at(&h.app, at);
+        assert!((got - expected).abs() < 1e-9 * expected, "depth {depth}: {got} against {expected}");
+    }
+    assert!(
+        crate::viewport::origin_axis_size_at(&h.app, cam.eye() - cam.back() * 50.0) < crate::viewport::origin_axis_size_at(&h.app, cam.target),
+        "a nearer origin is smaller, as it looks"
+    );
+}
+
+/// A component's origin planes and axes are sized where the component stands, not where the design
+/// Origin is.
+#[test]
+fn a_component_origin_is_sized_at_its_own_position_in_perspective() {
+    let mut h = perspective_harness();
+    let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    let occurrence = created["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[20,30,40],"axis":[1,0,0],"angle":"90 deg"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":format!("fold:occurrence:{occurrence}")}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("fold:o:{occurrence}/origin")}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("eye:o:{occurrence}/origin")}})).unwrap();
+    put_target_behind_the_origin(&mut h);
+    let at = Vec3::new(20.0, 30.0, 40.0);
+    let (own, design) = (crate::viewport::origin_axis_size_at(&h.app, at), crate::viewport::origin_axis_size_at(&h.app, Vec3::ZERO));
+    assert!((own - design).abs() > 1e-6 * design, "the two origins are at different depths: {own} and {design}");
+    let quads = crate::viewport::construction_quads(&h.app);
+    assert_eq!(quads.len(), 3);
+    for (name, _, q) in quads {
+        assert!(
+            (q[1].dist(q[0]) - own * crate::prefs::origin_plane_scale(&h.app.preferences)).abs() < 1e-8,
+            "{name} takes the size at its own origin"
+        );
+    }
+    for (name, a, b) in crate::viewport::construction_axis_segments(&h.app) {
+        assert!((b.dist(a) - own * crate::viewport::AXIS_LEN).abs() < 1e-8, "{name} takes the arm at its own origin");
+    }
+}
+
+/// Picking an origin axis uses the size it is drawn at: a point on the drawn arm picks it, one past
+/// the tip does not, however far the target sits behind the origin.
+#[test]
+fn origin_axes_are_picked_at_the_size_they_are_drawn() {
+    use crate::viewport::Hit;
+    let mut h = perspective_harness();
+    put_target_behind_the_origin(&mut h);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("the viewport is laid out"));
+    let arm = crate::viewport::origin_axis_size_at(&h.app, Vec3::ZERO) * crate::viewport::AXIS_LEN;
+    let hits_at = |along: f64| {
+        let p = proj.to_screen(Vec3::X * along).expect("in front of the eye");
+        crate::viewport::pick(&h.app, &proj, p)
+    };
+    assert!(hits_at(arm * 0.9).iter().any(|x| matches!(x, Hit::Axis { name } if name == "X")), "the drawn arm is picked");
+    assert!(!hits_at(arm * 4.0).iter().any(|x| matches!(x, Hit::Axis { .. })), "past the tip nothing is picked");
+}
+
+/// The origin at or behind the eye has a finite, positive size: nothing vanishes, nothing explodes.
+#[test]
+fn origin_size_stays_finite_when_the_origin_is_at_or_behind_the_eye() {
+    let mut h = perspective_harness();
+    for behind in [0.0, 1e-9, 5.0, 1_000.0] {
+        h.app.cam.distance = 50.0;
+        // The eye `behind` past the origin, looking away from it.
+        h.app.cam.target = Vec3::ZERO - h.app.cam.back() * (50.0 + behind);
+        h.settle();
+        let size = crate::viewport::origin_plane_size(&h.app);
+        assert!(size.is_finite() && size > 0.0, "{behind}: {size}");
+        assert!(
+            crate::viewport::origin_planes(&h.app).iter().all(|(_, _, q)| q.iter().all(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite()))
+        );
+    }
+}
+
+/// The highlight block draws the origin planes at their size: moving the target along the view
+/// changes it with the distance fixed, so the cache key has to follow.
+#[test]
+fn the_highlight_key_follows_the_origin_size_in_perspective() {
+    let mut h = perspective_harness();
+    let before = crate::viewport::highlight_key(&h.app);
+    let (distance, back) = (h.app.cam.distance, h.app.cam.back());
+    h.app.cam.target -= back * (distance * 0.5);
+    assert_ne!(crate::viewport::highlight_key(&h.app), before, "the origin is deeper: the squares change");
 }

@@ -10,7 +10,9 @@
 //! * line 1: `{"unit": <id>, "format": 1}`;
 //! * then one line per case: `{"case", "error", "deferred", "rejected", "values", "ints",
 //!   "topology"}`. A non-rejected case omits `"rejected"`; a rejection stores its exact
-//!   reason, including an empty string, and is compared exactly.
+//!   reason, including an empty string, and is compared exactly. New or re-blessed
+//!   rows also record `input_hash`, a fingerprint of their case inputs. Legacy rows without
+//!   that field can still be checked; blessing a unit records the inputs for future comparisons.
 //!
 //! A float array of at most [`FULL`] entries is stored in full. A longer one is stored as
 //! `{"n": N, "blocks": [[sum, abs_sum, weighted_sum], ...]}`, one triple per [`BLOCK`] entries
@@ -320,6 +322,20 @@ fn block_agrees(golden: &Value, now: &Value, floor: Option<f64>) -> bool {
 
 /// How `now` differs from `golden`; `None` when they agree.
 pub fn diff(golden: &Value, now: &Value, floors: &[AbsFloor]) -> Option<Change> {
+    // A changed input is not an output regression on the same case. Do not compare
+    // the outputs of two different operands as though they were interchangeable.
+    if let Some(hash) = golden.get("input_hash").filter(|hash| {
+        now.get("input_hash")
+            .is_some_and(|current| current != *hash)
+    }) {
+        return Some(Change {
+            count: 1,
+            details: vec![format!(
+                "inputs changed (output not comparable): {hash} -> {}",
+                now["input_hash"]
+            )],
+        });
+    }
     let mut d = Differ {
         floors,
         change: Change::default(),
@@ -386,7 +402,19 @@ pub fn check_unit(
     let floors = unit.abs_floors();
     let walked = each_rust_output(unit, ctx, opts, reverse, |case, rust| {
         let line = match rust {
-            Ok(out) => encode(&case.name, &out),
+            Ok(out) => {
+                let mut line = encode(&case.name, &out);
+                if let Some(fields) = line.as_object_mut() {
+                    fields.insert(
+                        "input_hash".to_string(),
+                        json!(format!(
+                            "{:016x}",
+                            crate::rng::fnv1a64(&crate::json::to_canonical_string(&case.inputs))
+                        )),
+                    );
+                }
+                line
+            }
             Err(e) => {
                 res.broken.push((case.name.clone(), e));
                 return;
@@ -433,11 +461,28 @@ pub fn check_unit(
     res
 }
 
-/// The golden a bless writes: `old` with every case this run produced replaced or added, and,
-/// for an unfiltered run, the cases it no longer produces dropped.
+/// The golden a bless writes: `old` with every case [`check_unit`] reported as changed
+/// replaced, every added case added, and, for an unfiltered run, the cases the run no longer
+/// produces dropped. A case the check found unchanged (its output agrees with its golden line
+/// under [`diff`]) keeps its old output fields byte for byte, so a blessed diff has no
+/// rounding noise. A legacy line also acquires its first input fingerprint.
 pub fn blessed(old: &Golden, res: &GoldenResult, filtered: bool) -> Golden {
     let mut out = if filtered { old.clone() } else { Golden::new() };
-    out.extend(res.now.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let changed: std::collections::BTreeSet<&str> =
+        res.changed.iter().map(|(name, _)| name.as_str()).collect();
+    for (name, line) in &res.now {
+        let kept = old
+            .get(name)
+            .filter(|_| !changed.contains(name.as_str()))
+            .unwrap_or(line);
+        let mut kept = kept.clone();
+        // Preserve the previous output (including its rounding) when only the
+        // fingerprint is new. No old fingerprint is silently overwritten.
+        if let (Some(hash), Some(fields)) = (line.get("input_hash"), kept.as_object_mut()) {
+            fields.insert("input_hash".to_string(), hash.clone());
+        }
+        out.insert(name.clone(), kept);
+    }
     out
 }
 
@@ -564,6 +609,32 @@ mod tests {
         fn run_rust(&self, _case: &crate::Case) -> Result<Output, HarnessError> {
             Ok(out(&[1.0]))
         }
+    }
+
+    #[test]
+    fn a_changed_input_is_reported_even_when_the_output_is_identical() {
+        let ctx = CaseContext {
+            root: std::env::temp_dir(),
+            seeds: 0,
+        };
+        let opts = RunOptions::default();
+        let unit = Named(vec!["a"]);
+        let known = KnownFailing::new();
+        let legacy = Golden::from([("a".into(), encode("a", &out(&[1.0])))]);
+        let first = check_unit(&unit, &ctx, &opts, &legacy, &known, false);
+        assert!(first.passed(), "{first:?}");
+        let recorded = blessed(&legacy, &first, false);
+        assert!(recorded["a"]["input_hash"].is_string());
+        let same = check_unit(&unit, &ctx, &opts, &recorded, &known, true);
+        assert!(same.passed(), "{same:?}");
+        let mut previous = recorded.clone();
+        previous.get_mut("a").unwrap()["input_hash"] =
+            json!(format!("{:016x}", crate::rng::fnv1a64(r#"{"other":1}"#)));
+        let changed = check_unit(&unit, &ctx, &opts, &previous, &known, false);
+        assert!(!changed.passed());
+        assert_eq!(changed.changed.len(), 1);
+        assert!(changed.changed[0].1.details[0].contains("inputs changed (output not comparable)"));
+        assert_eq!(blessed(&previous, &changed, false), recorded);
     }
 
     #[test]
@@ -783,6 +854,90 @@ mod tests {
         assert!(same.passed(), "{same:?}");
         assert_eq!(same.cases(), 2);
         assert!(same.changed.is_empty() && same.added.is_empty() && same.removed.is_empty());
+    }
+
+    /// A unit whose case `a` produces `values` and whose cases `b` and `c` produce `[2.0]`.
+    struct Values(Vec<f64>);
+
+    impl UnitDiff for Values {
+        fn id(&self) -> &'static str {
+            "golden.values"
+        }
+        fn cases(&self, _ctx: &CaseContext) -> Result<Vec<crate::Case>, HarnessError> {
+            Ok(["a", "b", "c"]
+                .iter()
+                .map(|n| crate::Case {
+                    unit: self.id().into(),
+                    name: (*n).into(),
+                    source: crate::case::CaseSource::Inline,
+                    inputs: json!({}),
+                })
+                .collect())
+        }
+        fn run_rust(&self, case: &crate::Case) -> Result<Output, HarnessError> {
+            Ok(match case.name.as_str() {
+                "a" => out(&self.0),
+                _ => out(&[2.0]),
+            })
+        }
+    }
+
+    /// Blessing keeps the old output of a case the check calls unchanged, and
+    /// rewrites only the cases it reports as changed (plus the added ones).
+    #[test]
+    fn bless_rewrites_only_the_cases_the_check_reports_changed() {
+        let ctx = CaseContext {
+            root: std::env::temp_dir(),
+            seeds: 0,
+        };
+        let opts = RunOptions::default();
+        let none = KnownFailing::new();
+        let mut g = Golden::new();
+        g.insert("a".into(), encode("a", &out(&[1.0])));
+        g.insert("b".into(), encode("b", &out(&[2.0 * (1.0 + 1e-13)])));
+        g.insert("gone".into(), encode("gone", &out(&[3.0])));
+        let old_b = g["b"].clone();
+
+        let res = check_unit(&Values(vec![1.0 + 1e-6]), &ctx, &opts, &g, &none, false);
+        let changed: Vec<&str> = res.changed.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(changed, ["a"]);
+        assert_eq!(res.added, ["c"]);
+        assert_eq!(res.removed, ["gone"]);
+
+        let new = blessed(&g, &res, false);
+        let mut actual_b = new["b"].clone();
+        assert!(actual_b
+            .as_object_mut()
+            .unwrap()
+            .remove("input_hash")
+            .is_some());
+        assert_eq!(actual_b, old_b, "within tolerance: old output kept");
+        assert_ne!(
+            new["b"], res.now["b"],
+            "the run's own value differed in its last bits"
+        );
+        assert_eq!(new["a"], res.now["a"], "outside tolerance: rewritten");
+        assert_eq!(new["c"], res.now["c"], "an added case is added");
+        assert!(
+            !new.contains_key("gone"),
+            "an unfiltered bless drops a removed case"
+        );
+
+        let dir = std::env::temp_dir().join(format!("goldens-bless-{}", std::process::id()));
+        write(&dir, "unit.x", &g).unwrap();
+        let before = std::fs::read_to_string(path_of(&dir, "unit.x")).unwrap();
+        write(&dir, "unit.x", &new).unwrap();
+        let after = std::fs::read_to_string(path_of(&dir, "unit.x")).unwrap();
+        let line_of = |text: &str| -> String {
+            text.lines()
+                .find(|l| l.starts_with(r#"{"case":"b""#))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut after_b: Value = serde_json::from_str(&line_of(&after)).unwrap();
+        after_b.as_object_mut().unwrap().remove("input_hash");
+        assert_eq!(after_b.to_string(), line_of(&before));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2,6 +2,7 @@ use super::*;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::Vec3;
+use crate::math::det;
 use crate::math::EFF_ZERO_PARAM;
 use crate::nurbs::knots::Side;
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
@@ -85,7 +86,7 @@ fn past(e: &Extended, side: BoxSide) -> Vec<Vec3> {
 
 /// The parabola's arc length from `x = 0` to `x`.
 fn arc(x: f64) -> f64 {
-    0.5 * x * (1.0 + 4.0 * x * x).sqrt() + 0.25 * (2.0 * x).asinh()
+    0.5 * x * (1.0 + 4.0 * x * x).sqrt() + 0.25 * det::asinh(2.0 * x)
 }
 
 /// The enclosure holds `d` within the stop: `max(1e-9 d, its truncation and rounding parts)`,
@@ -209,12 +210,12 @@ fn a_circle_continues_on_itself_and_mirrors_tangent_and_curvature_continuous() {
     assert!(is_spline(&e.surface));
     meets(&e, 1.0);
     for p in past(&e, BoxSide::UMax) {
-        assert!((p.x.hypot(p.y) - r).abs() < 1e-12, "{p:?}");
+        assert!((det::hypot(p.x, p.y) - r).abs() < 1e-12, "{p:?}");
     }
     let end = *past(&e, BoxSide::UMax).last().unwrap();
     // from angle 90 by an arc of 1 on radius 2
     let want = FRAC_PI_2 + 0.5;
-    assert!((end.y.atan2(end.x) - want).abs() < 1e-7, "{end:?}");
+    assert!((det::atan2(end.y, end.x) - want).abs() < 1e-7, "{end:?}");
     // curvature within the boundary span: the homogeneous quadratic matched to second order is
     // the circle's own
     let e = s
@@ -223,7 +224,7 @@ fn a_circle_continues_on_itself_and_mirrors_tangent_and_curvature_continuous() {
         .expect("extended");
     meets(&e, 1.0);
     for p in past(&e, BoxSide::UMax) {
-        assert!((p.x.hypot(p.y) - r).abs() < 1e-11, "{p:?}");
+        assert!((det::hypot(p.x, p.y) - r).abs() < 1e-11, "{p:?}");
     }
     // tangent: a different conic, tangent continuous at the joint
     let e = s
@@ -549,7 +550,7 @@ fn natural_carries_a_bound_that_holds_the_closed_form() {
         meets(&e, d);
         let mut off = 0.0_f64;
         for q in past(&e, BoxSide::UMax) {
-            off = off.max((q.y - q.x.powi(3)).abs());
+            off = off.max((q.y - det::powi(q.x, 3)).abs());
         }
         assert!(e.extension > 0.0, "{d}");
         assert!(
@@ -716,7 +717,10 @@ fn mirrors_on_a_rational_row_past_every_side() {
                         Vec2::new(0.5, a + (b - a) * t)
                     };
                     let p = e.surface.evaluate_point(&k(), uv).unwrap();
-                    assert!((p.x.hypot(p.y) - 2.0).abs() < 1e-11, "{side:?}: {p:?}");
+                    assert!(
+                        (det::hypot(p.x, p.y) - 2.0).abs() < 1e-11,
+                        "{side:?}: {p:?}"
+                    );
                 }
             }
         }
@@ -735,7 +739,7 @@ fn an_offset_surface_is_the_offset_of_its_base_extended() {
     let h = 0.5;
     let s = offset_quarter(h);
     // the offset's radius, off the source's box
-    let radius = |p: Vec3| p.x.hypot(p.y);
+    let radius = |p: Vec3| det::hypot(p.x, p.y);
     let r = radius(s.evaluate_point(&kk, Vec2::new(0.5, 0.5)).unwrap());
     assert!((r - 2.0).abs() > 0.4, "{r}");
     for (how, side) in [
@@ -990,7 +994,7 @@ fn a_cone_extends_its_own_net_along_up_to_its_apex_and_round_its_axis_a_quarter_
             let p = s.evaluate_point(Point2::new(u, vm)).unwrap() - origin;
             p - axis * axis.dot(p)
         };
-        let deg = |a: Vec3, b: Vec3| a.cross(b).length().atan2(a.dot(b)).to_degrees();
+        let deg = |a: Vec3, b: Vec3| det::atan2(a.cross(b).length(), a.dot(b)).to_degrees();
         assert!((deg(flat(grown, u0), flat(&src, s0)) - 67.5).abs() <= 1e-6);
         assert!((deg(flat(grown, u1), flat(&src, s1)) - 67.5).abs() <= 1e-6);
         // along: one side runs the whole 5, the other stops at the apex
@@ -1072,6 +1076,84 @@ fn ruled_on_a_polynomial_row_is_the_elevated_tangent_line() {
     }
     let end = *past(&e, BoxSide::UMax).last().unwrap();
     assert!(((end.x - 1.0) * n - d).abs() < 1e-8, "{end:?}");
+}
+
+/// #13714's sheet (goldens `offset.offset_executive_p1` / `extend_bilinear_huge`), about 1
+/// across, stored rational with every weight 1 as the goldens harness builds it and stored
+/// polynomial, extended Ruled by the case's `5e8` on every side as the offset executive
+/// extends a face's surface (keeping its parameters). Every side extends, the result is the
+/// bilinear closed form over the new domain, and each side's reach at the face's middle is
+/// the distance asked (its isos are straight); neither check uses the extension's own
+/// measure. The points' rounding is bounded coordinate by coordinate, and a leg coordinate
+/// computed exactly (`x` along a v row, equal weights) is no larger than it is. Bounded at
+/// the largest coordinate's size instead, the sides extended after the first two were
+/// bounded by the grown net's size (`3e16` at its corners) times `p e / h`: the polynomial
+/// sheet was refused `NotExact` naming `2.5e8`, the rational one naming `61035`.
+#[test]
+fn a_huge_sheet_extends_ruled_on_every_side_rational_or_not() {
+    let p = [
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0625],
+        [1.0, 1.0, 0.1875],
+    ];
+    let closed = |u: f64, v: f64| {
+        let w = [(1.0 - u) * (1.0 - v), (1.0 - u) * v, u * (1.0 - v), u * v];
+        let c = |i: usize| w.iter().zip(&p).map(|(w, q)| w * q[i]).sum::<f64>();
+        Vec3::new(c(0), c(1), c(2))
+    };
+    let d = 5e8;
+    for rational in [false, true] {
+        let s = spline(
+            &[
+                vec![
+                    [p[0][0], p[0][1], p[0][2], 1.0],
+                    [p[1][0], p[1][1], p[1][2], 1.0],
+                ],
+                vec![
+                    [p[2][0], p[2][1], p[2][2], 1.0],
+                    [p[3][0], p[3][1], p[3][2], 1.0],
+                ],
+            ],
+            1,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.0, 0.0, 1.0, 1.0],
+            rational,
+        );
+        let e = s
+            .extended_sides_keeping_parameters(&k(), &BoxSide::ALL, Continuity::Ruled, d)
+            .unwrap_or_else(|e| panic!("rational {rational}: {e:?}"));
+        assert!(
+            e.sides
+                .iter()
+                .all(|s| matches!(s, SideExtension::Extended(_))),
+            "rational {rational}: {:?}",
+            e.sides
+        );
+        let nd = dom(&e.surface);
+        for (a, b) in [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.5, 0.5), (0.03, 0.97)] {
+            let uv = nd.evaluate(a, b);
+            let got = e.surface.evaluate_point(&k(), uv).unwrap();
+            let want = closed(uv.x, uv.y);
+            assert!(
+                got.distance(want) <= 1e-12 * want.length().max(1.0),
+                "rational {rational} {uv:?}: {got:?} vs {want:?}"
+            );
+        }
+        let across = [
+            closed(nd.min().x, 0.5).distance(closed(0.0, 0.5)),
+            closed(nd.max().x, 0.5).distance(closed(1.0, 0.5)),
+            closed(0.5, nd.min().y).distance(closed(0.5, 0.0)),
+            closed(0.5, nd.max().y).distance(closed(0.5, 1.0)),
+        ];
+        for l in across {
+            assert!(
+                (l - d).abs() <= 1e-9 * d,
+                "rational {rational}: across {l} vs {d}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1343,7 +1425,7 @@ fn the_ruled_product_form_past_the_largest_degree_keeps_the_rows_refusal() {
 /// leader (0, 2, 2) -> (10, 2, 2), of order `order`, on a toy net (a unit square, bound
 /// 1e-3); with `certified`, on its own net and bound ([`net_of_definition`]). The planes
 /// run to x = 20, so the feet have room along.
-fn round_blend(order: u32, certified: bool) -> (Kernel, ProceduralBlend) {
+pub(crate) fn round_blend(order: u32, certified: bool) -> (Kernel, ProceduralBlend) {
     round_blend_with(order, certified, 0.5)
 }
 
@@ -1354,9 +1436,7 @@ fn round_blend_with(order: u32, certified: bool, thumbweight: f64) -> (Kernel, P
     use crate::geom::vector3d::Point3;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::surface::procedural_blend::BlendDefinitionInput;
-    let mut kk = k();
-    kk.fixes.fillet_gn_section_generator = true;
-    kk.fixes.fillet_round_as_definition = true;
+    let kk = k();
     let (l, r) = (10.0, 2.0);
     let bilinear =
         |p: [Point3; 4]| BSplineSurface::create_bilinear_surface(p[0], p[1], p[2], p[3]).unwrap();
@@ -1425,7 +1505,7 @@ fn a_round_continues_on_its_ball_past_a_foot_with_its_bound_grown_in_closed_form
     // the growth, in closed form: T_4(2 te - 1) times the net's weight ratio (W is at least
     // 1 past the foot, at most 1 on the source)
     let x = 2.0 * te - 1.0;
-    let t4 = 8.0 * x.powi(4) - 8.0 * x * x + 1.0;
+    let t4 = 8.0 * det::powi(x, 4) - 8.0 * x * x + 1.0;
     let ws = |n: &crate::nurbs::srf_basic::Surface| {
         let w: Vec<f64> = n.cpts().iter().flatten().map(|c| c.w).collect();
         (
@@ -1451,12 +1531,12 @@ fn a_round_continues_on_its_ball_past_a_foot_with_its_bound_grown_in_closed_form
             let st = out.definition_parameters(Point2::new(u, v));
             let def = out.evaluate_definition(&kk, st.x, st.y, 0, 0).unwrap()[0][0];
             assert!(p.distance(def) <= out.bound(), "{u} {v}: {p:?} {def:?}");
-            let rad = (p.y - 2.0).hypot(p.z - 2.0);
+            let rad = det::hypot(p.y - 2.0, p.z - 2.0);
             assert!((rad - 2.0).abs() <= out.bound() + 1e-12, "{p:?}");
         }
     }
     let end = e.surface.evaluate_point(&kk, Vec2::new(0.5, te)).unwrap();
-    let phi = (end.z - 2.0).atan2(end.y - 2.0);
+    let phi = det::atan2(end.z - 2.0, end.y - 2.0);
     assert!((phi - (-FRAC_PI_2 + 0.5)).abs() < 1e-8, "{end:?} {phi}");
     // the source part is the source's net, bit for bit
     let src = pb.net.gw_nurb().unwrap();
@@ -1494,7 +1574,7 @@ fn a_round_continues_along_its_spine_by_a_span_of_its_definition() {
             let st = out.definition_parameters(Point2::new(u, v));
             let def = out.evaluate_definition(&kk, st.x, st.y, 0, 0).unwrap()[0][0];
             assert!(p.distance(def) <= out.bound(), "{u} {v}: {p:?} {def:?}");
-            let rad = (p.y - 2.0).hypot(p.z - 2.0);
+            let rad = det::hypot(p.y - 2.0, p.z - 2.0);
             assert!((rad - 2.0).abs() <= out.bound() + 1e-12, "{p:?}");
             assert!((p.x - 10.0 * u).abs() <= out.bound() + 1e-9, "{p:?}");
         }
@@ -1539,7 +1619,7 @@ fn a_side_inside_the_spine_runs_the_definitions_spans_then_past_its_end() {
                 let st = out.definition_parameters(Point2::new(u, v));
                 let def = out.evaluate_definition(&kk, st.x, st.y, 0, 0).unwrap()[0][0];
                 assert!(p.distance(def) <= out.bound(), "{u} {v}: {p:?} {def:?}");
-                let rad = (p.y - 2.0).hypot(p.z - 2.0);
+                let rad = det::hypot(p.y - 2.0, p.z - 2.0);
                 assert!((rad - 2.0).abs() <= out.bound() + 1e-12, "{p:?}");
             }
         }
@@ -1650,6 +1730,62 @@ fn an_equal_area_gn_section_continues_over_its_thumbweights_proved_enclosure() {
     // a constant thumbweight is its own
     let (kk, pb) = round_blend(2, true);
     assert!(recertify_with_thumbweight(&kk, &pb).unwrap().1.is_none());
+}
+
+/// An ask along a blend's spine whose span's certificate spent its work budget is passed on
+/// as an error, as a cancellation is (work given up is never another ask's result); a span
+/// that failed with a plain status, or is not proved, is an ask that does not work (`None`).
+/// The certificate's budget is not reachable through `span_of_definition` today, so the
+/// ask's decision is tested on the span's result.
+#[test]
+fn a_span_past_its_work_budget_is_passed_on_not_an_ask_that_does_not_work() {
+    use super::blend::span_of_ask;
+    use crate::blend::fillet_section::recertify::DefinitionSpan;
+    use crate::error::blend::BlendFailure;
+    let span = |certified: f64| DefinitionSpan {
+        homog: Vec::new(),
+        weights: Vec::new(),
+        certified,
+        ld: 0,
+        stations: Vec::new(),
+    };
+    let feet = |_: &DefinitionSpan| Ok(true);
+    let budget = SolidError::blend(
+        "t",
+        BlendFailure::NotCertified {
+            halvings: 1,
+            stations: 2,
+        },
+    );
+    assert!(budget.upstream_status().is_some());
+    assert_eq!(
+        span_of_ask(Err(budget.clone()), feet).err(),
+        Some(budget),
+        "a certificate past its budget is passed on"
+    );
+    let cancelled = SolidError::cancelled("t");
+    assert_eq!(
+        span_of_ask(Err(cancelled.clone()), feet).err(),
+        Some(cancelled)
+    );
+    // a plain status failure, an invalid input and an unproved span: no ask
+    let failed = SolidError::blend("t", BlendFailure::Failed("x"));
+    assert!(failed.upstream_status().is_some() && !failed.is_unported_or_cancelled());
+    assert!(matches!(span_of_ask(Err(failed), feet), Ok(None)));
+    let invalid = SolidError::invalid_input("t", "x");
+    assert!(matches!(span_of_ask(Err(invalid), feet), Ok(None)));
+    assert!(matches!(
+        span_of_ask(Ok(span(f64::INFINITY)), feet),
+        Ok(None)
+    ));
+    assert!(matches!(
+        span_of_ask(Ok(span(1e-9)), |_| Ok(false)),
+        Ok(None)
+    ));
+    let ran = span_of_ask(Ok(span(1e-9)), feet)
+        .unwrap()
+        .expect("the span");
+    assert_eq!(ran.certified, 1e-9);
 }
 
 #[test]
@@ -2021,7 +2157,7 @@ fn a_small_torus_patch_far_from_the_origin_extends_on_its_torus() {
         let d = x - centre;
         let h = axis.dot(d);
         let r = (d - axis * h).length() - major;
-        r.hypot(h) - minor
+        det::hypot(r, h) - minor
     };
     on_its_analytic(grown, &on, tube, 1e-11);
     for s in e.sides {
@@ -2083,6 +2219,216 @@ fn a_label_its_form_does_not_prove_extends_as_the_form() {
         grown.evaluate_point(&k, uv).unwrap(),
     );
     assert!((a - b).length() < 1e-12, "{a:?} {b:?}");
+}
+
+/// The quarter circle r 6 about `(4, y, 4)` in the plane `y` from `(10, y, 4)` up to
+/// `(4, y, 10)`, revolved `turn` degrees about z: at `y = 0` a torus about `(0, 0, 4)`
+/// (major 4, minor 6) without its label, the round on a post's top edge that the shell of #14370 offsets. In
+/// the plane `y = 1` the circle's plane misses the axis, and the revolution is no torus.
+fn revolved_quarter_circle(kk: &Kernel, y: f64, turn: f64) -> Surface {
+    use crate::curve::curve::Curve;
+    use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+    let arc = BSplineCurve::create_arc_from_points(
+        Vec3::new(4.0, y, 4.0),
+        Vec3::new(10.0, y, 4.0),
+        Vec3::new(4.0, y, 10.0),
+        NurbCircleParam::Quadratic,
+    )
+    .unwrap();
+    revolved(kk, Curve::from(arc), turn)
+}
+
+/// `generator` revolved `turn` degrees about z.
+fn revolved(kk: &Kernel, generator: crate::curve::curve::Curve, turn: f64) -> Surface {
+    use crate::surface::surf_of_revolution::SurfOfRevolution;
+    let mut rev =
+        SurfOfRevolution::create_canonical(kk, generator, Vec3::ZERO, Vec3::Z, false).unwrap();
+    let d = rev.step_uv_domain();
+    rev.adjust_step_uv_domain(
+        kk,
+        &Extent2d::from_bounds(d.min().x, d.min().y, turn, d.max().y),
+    )
+    .unwrap();
+    Surface::from(rev)
+}
+
+/// `s` on the torus about `(0, 0, 4)` with axis z, major 4 and minor 6 ([`on_its_analytic`]).
+fn on_the_posts_torus(s: &BSplineSurface) {
+    use crate::surface::implicit::Implicit;
+    let on = Implicit::Torus {
+        centre: Vec3::new(0.0, 0.0, 4.0),
+        axis: Vec3::Z,
+        major: 4.0,
+        minor: 6.0,
+    };
+    let tube = |x: Vec3| det::hypot(det::hypot(x.x, x.y) - 4.0, x.z - 4.0) - 6.0;
+    on_its_analytic(s, &on, tube, 1e-11);
+}
+
+/// The sides of `s`'s box round its axis.
+fn round_sides(s: &Surface) -> Vec<BoxSide> {
+    BoxSide::ALL
+        .into_iter()
+        .filter(|&b| round_the_axis(s, b) == Some(true))
+        .collect()
+}
+
+/// A revolved quarter circle (a torus without its label, a quarter turn of it) extended 1.5
+/// past its two sides round the axis: as a torus's, its net continued Natural on the torus
+/// (about (0, 0, 4), major 4, minor 6) and 1.5 across each side, where a revolution's are
+/// left. Asked on every side, its sides along the generator are extended too, as any
+/// revolution's. The same arc made as a circle (not a B-spline) turns on the same way.
+#[test]
+fn a_revolved_circle_turns_on_round_its_axis_as_a_torus() {
+    use crate::curve::curve::Curve;
+    use crate::curve::ellipse::Ellipse;
+    let kk = k();
+    let s = revolved_quarter_circle(&kk, 0.0, 90.0);
+    let round = round_sides(&s);
+    assert_eq!(round.len(), 2);
+    let circle = Ellipse::circle_from_3_points(
+        &kk,
+        Vec3::new(10.0, 0.0, 4.0),
+        Vec3::new(4.0 + 6.0 * FRAC_1_SQRT_2, 0.0, 4.0 + 6.0 * FRAC_1_SQRT_2),
+        Vec3::new(4.0, 0.0, 10.0),
+        3,
+        false,
+    )
+    .unwrap();
+    for made in [
+        s.copy(&kk).unwrap(),
+        revolved(&kk, Curve::from(circle), 90.0),
+    ] {
+        assert_eq!(round_sides(&made), round);
+        let e = made
+            .extended_sides(&kk, &round, Continuity::Natural, 1.5)
+            .unwrap();
+        let SurfaceKind::BSpline(grown) = e.surface.kind() else {
+            panic!("not a B-spline: {:?}", e.surface.kind());
+        };
+        on_the_posts_torus(grown);
+        for (side, done) in BoxSide::ALL.into_iter().zip(e.sides) {
+            if round.contains(&side) {
+                let SideExtension::Extended(a) = done else {
+                    panic!("{side:?}: {:?}", e.sides);
+                };
+                assert!((a.enclosure.mid() - 1.5).abs() <= 1e-9 * 1.5, "{a:?}");
+            } else {
+                assert_eq!(done, SideExtension::NotAsked);
+            }
+        }
+    }
+    let all = s
+        .extended_sides(&kk, &BoxSide::ALL, Continuity::Natural, 1.5)
+        .unwrap();
+    for done in all.sides {
+        let SideExtension::Extended(a) = done else {
+            panic!("{:?}", all.sides);
+        };
+        assert!((a.enclosure.mid() - 1.5).abs() <= 1e-6 * 1.5, "{a:?}");
+    }
+}
+
+/// Asked past the cap, a revolved quarter circle's sides round the axis turn on a quarter of
+/// the turn it leaves open (270 degrees), as a torus's: across each, at the side's middle (the
+/// arc's middle, 4 + 6 cos 45 from the axis), `3 pi / 8 (4 + 3 sqrt 2)`, said so.
+#[test]
+fn a_revolved_circle_turns_on_no_farther_than_a_quarter_of_its_open_turn() {
+    let kk = k();
+    let s = revolved_quarter_circle(&kk, 0.0, 90.0);
+    let round = round_sides(&s);
+    let e = s
+        .extended_sides(&kk, &round, Continuity::Natural, 100.0)
+        .unwrap();
+    let cap = 3.0 * PI / 8.0 * (4.0 + 6.0 * FRAC_1_SQRT_2);
+    for &side in &round {
+        let done = BoxSide::ALL
+            .into_iter()
+            .zip(e.sides)
+            .find(|&(b, _)| b == side)
+            .map(|(_, d)| d);
+        let Some(SideExtension::UpToLimit(a)) = done else {
+            panic!("{side:?}: {:?}", e.sides);
+        };
+        assert!(
+            (a.enclosure.mid() - cap).abs() <= 1e-9 * cap,
+            "{a:?} vs {cap}"
+        );
+    }
+}
+
+/// An offset surface of a revolved quarter circle (the shell's offset of the round) turns on
+/// round the axis as its base does: the offset, by the same distance, of its base turned on
+/// the torus.
+#[test]
+fn an_offset_revolved_circle_turns_on_round_its_axis() {
+    use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+    let kk = k();
+    let base = revolved_quarter_circle(&kk, 0.0, 90.0);
+    let round = round_sides(&base);
+    let s = Surface::from(OffsetSurface::new(&kk, -1.0, base, true, SS_UNKNOWN).unwrap());
+    let e = s
+        .extended_sides(&kk, &round, Continuity::Natural, 1.5)
+        .unwrap();
+    let SurfaceKind::OffsetSurface(o) = e.surface.kind() else {
+        panic!("not an offset surface: {:?}", e.surface.kind());
+    };
+    assert_eq!(o.offset_distance(), -1.0);
+    let SurfaceKind::BSpline(base) = o.base_surface().kind() else {
+        panic!("not a B-spline: {:?}", o.base_surface().kind());
+    };
+    on_the_posts_torus(base);
+    // 1.5 across each side round the axis, measured on the base as the extension was
+    for (side, done) in BoxSide::ALL.into_iter().zip(e.sides) {
+        if round.contains(&side) {
+            let SideExtension::Extended(a) = done else {
+                panic!("{side:?}: {:?}", e.sides);
+            };
+            assert!((a.enclosure.mid() - 1.5).abs() <= 1e-9 * 1.5, "{a:?}");
+        } else {
+            assert_eq!(done, SideExtension::NotAsked);
+        }
+    }
+}
+
+/// A revolution that is no torus keeps its sides round the axis as they are: a revolved
+/// quarter circle whose plane misses the axis (its torus read off the arc is off its form),
+/// and a revolved parabola.
+#[test]
+fn other_revolutions_leave_their_sides_round_the_axis() {
+    use crate::curve::curve::Curve;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::{CPoint, NOW};
+    let kk = k();
+    let off_plane = revolved_quarter_circle(&kk, 1.0, 90.0);
+    let parabola = {
+        let pw = [[10.0, 0.0, 4.0], [10.0, 0.0, 10.0], [4.0, 0.0, 10.0]]
+            .iter()
+            .map(|&[x, y, z]| CPoint::new(x, y, z, NOW))
+            .collect();
+        let cur = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        revolved(
+            &kk,
+            Curve::from(BSplineCurve::from_nurb(cur, 2, false)),
+            90.0,
+        )
+    };
+    for s in [off_plane, parabola] {
+        let round = round_sides(&s);
+        assert_eq!(round.len(), 2);
+        let e = s
+            .extended_sides(&kk, &round, Continuity::Natural, 1.5)
+            .unwrap();
+        for (side, done) in BoxSide::ALL.into_iter().zip(e.sides) {
+            let want = if round.contains(&side) {
+                SideExtension::AroundAxis
+            } else {
+                SideExtension::NotAsked
+            };
+            assert_eq!(done, want, "{side:?}: {:?}", e.sides);
+        }
+    }
 }
 
 /// No knot of `s` repeated past its degree plus one, in either direction (the knot fixup
@@ -2178,6 +2524,73 @@ fn a_rounding_sized_distance_leaves_a_widened_cylinder_unchanged() {
         .extended_by_distance(&kk, &dom(&c), BoxSide::VMax, Continuity::Natural, 1e-5)
         .unwrap();
     assert!(e.is_some());
+}
+
+/// A straight analytic iso has a distance-sized rounding budget even when the widening is
+/// much shorter than the cylinder's radius. The axial parameter runs to 3, where one ulp
+/// (4.4e-16) is already `STOP` of a distance of 4.4e-7: below that no stored parameter
+/// meets the distance, and the answer is none or a refusal, never a claim that it does.
+#[test]
+fn a_cylinder_widens_by_small_distances_along_its_axis() {
+    let kk = k();
+    let s = unit_cylinder(&kk);
+    for d in [1e-6, 2e-6, 5e-6] {
+        let e = s
+            .extended_by_distance(&kk, &dom(&s), BoxSide::VMax, Continuity::Natural, d)
+            .unwrap_or_else(|err| panic!("by {d:e}: {err:?}"))
+            .unwrap_or_else(|| panic!("by {d:e}: not extended"));
+        meets(&e, d);
+    }
+    for d in [5e-9, 1e-8, 1e-7] {
+        match s.extended_by_distance(&kk, &dom(&s), BoxSide::VMax, Continuity::Natural, d) {
+            Ok(None) | Err(SolidError::ExtendRefused { .. }) => {}
+            other => panic!("by {d:e}: {:?}", other.map(|e| e.map(|e| e.across))),
+        }
+    }
+}
+
+/// A ball patch far from the origin keeps the same small-distance certificate as at the
+/// origin; the sphere centre is the local frame for its iso.
+#[test]
+fn a_far_ball_patch_extends_by_the_same_small_distance_as_at_the_origin() {
+    use crate::surface::implicit::{lies_on, Implicit};
+    let kk = k();
+    for o in [0.0, 1e3, 1e5] {
+        let c = Vec3::new(o, o, 0.0);
+        let r = 2.0;
+        let (net, _, _) = crate::blend::blend_corner::ball::ball_triangle_patch(
+            c,
+            r,
+            &[Vec3::X, Vec3::Y, Vec3::Z],
+            0,
+            false,
+        )
+        .unwrap();
+        let s = Surface::from(crate::surface::ball_patch::BallPatch::create(&net, c, r).unwrap());
+        let d = 1e-3;
+        let e = s
+            .extended_sides(&kk, &[BoxSide::UMin], Continuity::Natural, d)
+            .unwrap_or_else(|err| panic!("at {o:e} by {d:e}: {err:?}"));
+        let SideExtension::Extended(a) = e.sides[0] else {
+            panic!("at {o:e}: {:?}", e.sides);
+        };
+        assert!(exact(&a, e.extension, d), "at {o:e}: {a:?}");
+        assert!(
+            (a.enclosure.mid() - d).abs() <= 1e-12 * d,
+            "at {o:e}: {a:?}"
+        );
+        let SurfaceKind::BallPatch(out) = e.surface.kind() else {
+            panic!("not a ball patch");
+        };
+        assert!(lies_on(
+            out.net(),
+            &Implicit::Sphere {
+                centre: c,
+                radius: r
+            }
+        )
+        .unwrap());
+    }
 }
 
 /// A finite plane kept on its parameters at a rounding-sized reach (the local operation's
@@ -2478,7 +2891,7 @@ fn reference_length(e: &Extended, side: BoxSide) -> f64 {
                 let w2 = c[2] * c[2];
                 let sx = (dc[0] * c[2] - c[0] * dc[2]) / w2;
                 let sy = (dc[1] * c[2] - c[1] * dc[2]) / w2;
-                total += 0.5 * (u1 - u0) * wt * sx.hypot(sy);
+                total += 0.5 * (u1 - u0) * wt * det::hypot(sx, sy);
             }
         }
     }
@@ -2632,12 +3045,10 @@ fn a_pyramid_side_extends_by_its_tolerance_past_its_base_after_its_ends() {
     assert!(e.extension <= 1e-6 * d, "{}", e.extension);
 }
 
-/// tangency-labs/solidcore#2980 (open): the cone of the test above, a quarter turn, moved
-/// off the origin and extended round its axis by a tolerance-sized distance. At the origin and at 1e3 it is certified (rounding about 2e-12
-/// and 5e-12); at 1e5 the closed form's rounding is sized on the part's position
-/// (`gamma(64) (length + size)`, 2.8e-10) and 1e-5 and 1e-4 are refused `NotExact`.
+/// The cone of the test above, a quarter turn, moved off the origin and extended round its
+/// axis by a tolerance-sized distance. The widened path measures the analytic's chord in
+/// the part's own frame, so the rounding is the same at the origin and at 1e5.
 #[test]
-#[ignore = "tangency-labs/solidcore#2980: the analytic closed forms' rounding is position-sized"]
 fn a_far_cone_extends_round_its_axis_by_a_tolerance_as_at_the_origin() {
     let kk = k();
     for o in [0.0, 1e3, 1e5] {
@@ -2649,6 +3060,69 @@ fn a_far_cone_extends_round_its_axis_by_a_tolerance_as_at_the_origin() {
         for d in [1e-5, 1e-4, 1e-3] {
             let e = c
                 .extended_by_distance(&kk, &dom(&c), BoxSide::UMin, Continuity::Natural, d)
+                .unwrap_or_else(|err| panic!("at {o:e} by {d:e}: {err:?}"))
+                .unwrap_or_else(|| panic!("at {o:e} by {d:e}: not extended"));
+            meets(&e, d);
+        }
+    }
+}
+
+/// A sphere patch far from the origin, over longitudes far from zero, extended round its
+/// axis by a tolerance-sized distance as at the origin. The angle comes through the polar
+/// converter, so its own rounding is in the bound and an inexact conversion is refused.
+#[test]
+fn a_far_sphere_patch_extends_round_its_axis_by_a_tolerance_as_at_the_origin() {
+    use crate::surface::sphere::{Sphere, SphereOptions};
+    let kk = k();
+    for o in [0.0, 1e3, 1e5] {
+        let pl = Axis2Placement::new(Vec3::new(o, o, 0.0), Vec3::Z, Vec3::X);
+        let s = Surface::from(
+            Sphere::new(
+                &kk,
+                pl.origin(),
+                pl.x_axis(),
+                pl.y_axis(),
+                Extent2d::from_bounds(300.0, 40.0, 340.0, 60.0),
+                2.0,
+                SphereOptions::default(),
+            )
+            .unwrap(),
+        );
+        for d in [1e-4, 1e-3] {
+            let e = s
+                .extended_by_distance(&kk, &dom(&s), BoxSide::UMin, Continuity::Natural, d)
+                .unwrap_or_else(|err| panic!("at {o:e} by {d:e}: {err:?}"))
+                .unwrap_or_else(|| panic!("at {o:e} by {d:e}: not extended"));
+            meets(&e, d);
+        }
+    }
+}
+
+/// A torus patch far from the origin, over major angles far from zero, extended round its
+/// axis by a tolerance-sized distance as at the origin. Its sweep and tube conversions are
+/// both closed forms here; an inexact one is refused.
+#[test]
+fn a_far_torus_patch_extends_round_its_axis_by_a_tolerance_as_at_the_origin() {
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    for o in [0.0, 1e3, 1e5] {
+        let pl = Axis2Placement::new(Vec3::new(o, o, 0.0), Vec3::Z, Vec3::X);
+        let s = Surface::from(
+            Torus::new(
+                &kk,
+                pl.origin(),
+                pl.x_axis(),
+                pl.y_axis(),
+                Extent2d::from_bounds(300.0, 20.0, 340.0, 40.0),
+                6.0,
+                2.0,
+                TorusOptions::default(),
+            )
+            .unwrap(),
+        );
+        for d in [1e-3, 1e-2] {
+            let e = s
+                .extended_by_distance(&kk, &dom(&s), BoxSide::UMin, Continuity::Natural, d)
                 .unwrap_or_else(|err| panic!("at {o:e} by {d:e}: {err:?}"))
                 .unwrap_or_else(|| panic!("at {o:e} by {d:e}: not extended"));
             meets(&e, d);
@@ -3198,7 +3672,7 @@ fn a_distance_the_stored_net_cannot_resolve_is_refused_naming_the_reachable_leng
         false,
     );
     // the strip runs along v, the side extended is VMax
-    let step = 2f64.powi(-36);
+    let step = det::powi(2f64, -36);
     let d = ((1e-3 / step).round() + 0.5) * step;
     let ask = |d: f64| s.extended_by_distance(&kk, &dom(&s), BoxSide::VMax, Continuity::Tangent, d);
     let Err(SolidError::ExtendRefused {
@@ -3215,4 +3689,162 @@ fn a_distance_the_stored_net_cannot_resolve_is_refused_naming_the_reachable_leng
         .unwrap_or_else(|err| panic!("the named {named:e}: {err:?}"))
         .expect("extended");
     meets(&e, named);
+}
+
+/// The second patch of the generated offset executive case gen0522, a polynomial
+/// surface about 1e-6 across. Its first ruled side would end near -1e14 for a reach
+/// of 5e7. Normalising that knot vector would merge the patch's own u knots.
+#[test]
+fn a_ruled_extension_that_would_merge_source_knots_names_a_distance_that_works() {
+    let kk = k();
+    let [x, y, z] = [
+        2.009227715334107e-7,
+        8.538757715081911e-7,
+        -7.006783908209526e-7,
+    ];
+    let row = |u: f64| {
+        [0.0, 1.0]
+            .into_iter()
+            .map(|v| {
+                [
+                    x + 1e-6 * u,
+                    y + 1e-6 * v,
+                    z + 1e-6 * (0.125 * u * v + 0.0625 * u * u),
+                    1.0,
+                ]
+            })
+            .collect()
+    };
+    let s = spline(
+        &[row(0.0), row(0.5), row(1.0)],
+        2,
+        1,
+        &[-4.0, -4.0, -4.0, -2.0, -2.0, -2.0],
+        &[-2.0, -2.0, -0.5, -0.5],
+        false,
+    );
+    let SurfaceKind::BSpline(form) = s.kind() else {
+        panic!("the source must be a B-spline");
+    };
+    let source = form.gw_nurb().unwrap();
+    let d = 5e7;
+
+    // The single-side call names a reach on that side.
+    let one =
+        |reach| s.extended_by_distance(&kk, &dom(&s), BoxSide::UMin, Continuity::Ruled, reach);
+    let err = one(d).expect_err("the extension would merge source knots");
+    let SolidError::ExtendRefused {
+        refusal: ExtendRefusal::NotExact,
+        distance: Some(named),
+        ..
+    } = err
+    else {
+        panic!("expected a typed refusal with a usable distance: {err:?}");
+    };
+    assert!(named > 0.0 && named < d, "{named:e}");
+    let grown = one(named)
+        .unwrap()
+        .expect("the named distance extends the side");
+    meets(&grown, named);
+    let SurfaceKind::BSpline(form) = grown.surface.kind() else {
+        panic!("the extension must be a B-spline");
+    };
+    assert!(keeps(source, form.gw_nurb().unwrap(), BoxSide::UMin).unwrap());
+
+    // A distance from the first side is not necessarily usable on every requested side.
+    let all =
+        |reach| s.extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, reach);
+    let err = all(d).expect_err("the requested distance cannot extend all sides");
+    let SolidError::ExtendRefused {
+        refusal: ExtendRefusal::NotExact,
+        distance: Some(named),
+        ..
+    } = err
+    else {
+        panic!("expected a typed refusal with a distance for all sides: {err:?}");
+    };
+    assert!(named > 0.0 && named < d, "{named:e}");
+    let grown = all(named).unwrap_or_else(|err| panic!("the named {named:e}: {err:?}"));
+    assert_eq!(grown.source, 0.0);
+    assert!(
+        grown
+            .sides
+            .iter()
+            .all(|side| matches!(side, SideExtension::Extended(_))),
+        "{:?}",
+        grown.sides
+    );
+    let SurfaceKind::BSpline(form) = grown.surface.kind() else {
+        panic!("the extension must be a B-spline");
+    };
+    let out = form.gw_nurb().unwrap();
+    assert_eq!(&out.u_knots()[3..7], &[-4.0, -4.0, -2.0, -2.0]);
+    assert_eq!(&out.v_knots()[2..4], &[-2.0, -0.5]);
+    let bits = |p: &CPoint| [p.x, p.y, p.z, p.w].map(f64::to_bits);
+    for (i, row) in source.cpts().iter().enumerate() {
+        for (j, p) in row.iter().enumerate() {
+            assert_eq!(bits(p), bits(&out.cpt(i + 2, j + 1).unwrap()));
+        }
+    }
+}
+
+/// (#3093, jyviko's review of #3177) A degree 1 piece over `[0, 10]` (the issue's extrusion,
+/// `z = v` along its rows) extended Tangent by `e = 20 + ulp(20)`, under #3176's rule:
+///
+/// - step 1 mirrors the whole piece: the reflection at `a = 0`, the new end `20`;
+/// - step 2 asks for the rest, `left = e - 10 = 10 + ulp`; its reflection `20 - left` is an
+///   ulp off the knot 10 and snaps onto it, which would leave `ulp` behind, a sliver below
+///   `least` (the piece's least step after step 1). The ask is split: the reflection is
+///   `r2 = 20 - (left - 2 least)` (no knot within the merge scale of it), the step
+///   `first = 20 - r2`, the new end `k4 = 2 * 20 - r2`;
+/// - step 3 takes the remainder `left - first`, about `2 least` ("the remainder two least
+///   steps"): the reflection `r3 = k4 - (left - first)`, the end `2 k4 - r3`.
+///
+/// So the knots are `[0, 0, 10, 20, k4, end, end]` with a last span of about `2 least` (2.4e-8
+/// here) and the end within `2 least` of 30 (two ulps past it, where one was asked). Each
+/// mirror point is `2 Pn - X`, `X` the point knot insertion makes at the reflection (`alpha`
+/// of the span's two ends). The property jyviko's review allows: no span shorter than the
+/// merge scale and the end within two least steps of 30; and the exact knots and net that
+/// rule derives.
+#[test]
+fn a_degree_one_piece_extended_tangent_by_twenty_and_an_ulp_has_exact_knots_and_net() {
+    let s = tall_extrusion();
+    let SurfaceKind::BSpline(b) = s.kind() else {
+        panic!()
+    };
+    let net = b.gw_nurb().unwrap().clone();
+    let source = Local::of(&net, BoxSide::VMax).unwrap();
+    let e = f64::from_bits(20.0_f64.to_bits() + 1);
+    let g = source.extended(Continuity::Tangent, e).unwrap().unwrap();
+    // the least step after step 1 (the piece mirrored once, over [0, 20])
+    let once = source.extended(Continuity::Tangent, 10.0).unwrap().unwrap();
+    assert_eq!(once.knots, vec![0.0, 0.0, 10.0, 20.0, 20.0]);
+    let least = once.least_step().unwrap();
+    // (a) the property
+    assert_clamped_and_no_sliver(&g);
+    let end = g.end().unwrap();
+    assert!((end - 30.0).abs() <= 2.0 * least, "{:?}", g.knots);
+    // (b) the knots #3176's rule derives
+    let left = e - 10.0;
+    let r2 = 20.0 - (left - 2.0 * least);
+    let first = 20.0 - r2;
+    let k4 = 2.0 * 20.0 - r2;
+    let rest = left - first;
+    let r3 = k4 - rest;
+    let k5 = 2.0 * k4 - r3;
+    assert_eq!(g.knots, vec![0.0, 0.0, 10.0, 20.0, k4, k5, k5]);
+    // and the net: z by knot insertion at each reflection and the point mirror `2 Pn - X`
+    let at = |t: f64, (c, zc): (f64, f64), (d, zd): (f64, f64)| {
+        let alpha = (t - c) / (d - c);
+        alpha * zd + (1.0 - alpha) * zc
+    };
+    let z4 = 2.0 * 20.0 - at(r2, (10.0, 10.0), (20.0, 20.0));
+    let z5 = 2.0 * z4 - at(r3, (20.0, 20.0), (k4, z4));
+    let points = [(0.0, 0.0), (0.5, 0.0), (1.0, 1.0)];
+    assert_eq!(g.rows.len(), points.len());
+    for (row, &(x, y)) in g.rows.iter().zip(&points) {
+        let z: Vec<f64> = row.iter().map(|p| p[2]).collect();
+        assert_eq!(z, vec![0.0, 10.0, 20.0, z4, z5], "{:?}", g.rows);
+        assert!(row.iter().all(|p| p[0] == x && p[1] == y), "{:?}", g.rows);
+    }
 }

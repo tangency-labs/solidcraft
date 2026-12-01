@@ -27,12 +27,12 @@
 //!   ([`crate::blend::blend_setback::fill_hole`] at its order and tolerance). The net is the
 //!   rule's patch (bound 0); its certificate is the rule's own: G1 (or G2) to the rounds
 //!   and to the other patches exactly in homogeneous coordinates, a G1 fill certified convex,
-//!   and the fill within the corner's half-spaces ([`crate::blend::blend_setback::containment`],
+//!   and the fill within the corner's half-spaces ([`crate::blend::blend_setback::containment_kept`],
 //!   certified by the convex hull). Re-certified by running the rule again from the
 //!   definition: the fill and its certificates are made anew and the net must be its patch,
 //!   number for number.
 //! - [`MixedDefinition`]: one of a Mixed corner's two faces, by its rule: the bicubically
-//!   blended Coons patch in R^4 (bilinear for chamfers) of its four sides and their ribbons
+//!   blended Coons patch in R^4 (the chamfer's for chamfers) of its four sides and their ribbons
 //!   ([`crate::blend::blend_corner::mixed::algebra::coons`]), the sides made from the two
 //!   trimmed blends (the trimline and the blend's cross partial along it) and the conic
 //!   inflection X-V in T. Its supports are the two blends and T. Re-certified by running
@@ -53,7 +53,10 @@
 use std::sync::Arc;
 
 use crate::blend::blend_corner::mixed::algebra::{self, Crv, Side, V4};
-use crate::blend::blend_setback::{containment, fill_hole, Face, Fill, Round};
+use crate::blend::blend_corner::tight_corner::TightCornerSpec;
+use crate::blend::blend_setback::{
+    containment_kept, fill_hole_counted, Face, Fill, FillStats, Round,
+};
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::tol::are_same;
@@ -83,6 +86,8 @@ pub enum CornerKind {
     Setback,
     /// A Mixed corner's face.
     Mixed,
+    /// A tight-corner bridge patch (#17346 / solidcore#2546).
+    TightCorner,
 }
 
 impl CornerKind {
@@ -95,6 +100,7 @@ impl CornerKind {
             Self::End => "end",
             Self::Setback => "setback",
             Self::Mixed => "mixed",
+            Self::TightCorner => "tight-corner",
         }
     }
 }
@@ -174,6 +180,10 @@ pub struct SetbackFill {
     pub(crate) convex: bool,
     /// The certified containment: the most the fill stands past a face (at most `tol`).
     pub(crate) containment: f64,
+    /// Whether the fill was built with the convexity certificate (the growth's, #13775):
+    /// the refill re-runs the rule at the same certification, so the degree it picks
+    /// matches the fill's own.
+    pub(crate) certified: bool,
 }
 
 /// One of a Setback's fill patches: the fill's definition (shared by its patches) and the
@@ -187,7 +197,7 @@ pub struct SetbackDefinition {
 }
 
 /// One of a Mixed corner's faces by its rule: the Coons patch of its four sides (`c0`, `c1`,
-/// `d0`, `d1`), bicubically blended (or bilinear, for chamfers), turned (`u`, `v` swapped)
+/// `d0`, `d1`), bicubically blended (or the chamfer's, G0), turned (`u`, `v` swapped)
 /// where its normal must leave the material; the two trimmed blends and T, its supports; the
 /// trimline's side, the blend it lies on and its uv on it; the conic X-V's side in T.
 #[derive(Debug, Clone)]
@@ -198,7 +208,7 @@ pub struct MixedDefinition {
     pub(crate) common: Box<Surface>,
     /// The four sides and their ribbons.
     pub(crate) sides: Box<[Side; 4]>,
-    /// Whether the rule is the bilinear Coons patch (chamfers, G0).
+    /// Whether the rule is the chamfer's Coons patch ([`algebra::coons_chamfer`], G0).
     pub(crate) bilinear: bool,
     /// Whether the patch is turned.
     pub(crate) transposed: bool,
@@ -214,6 +224,96 @@ pub struct MixedDefinition {
     pub(crate) tol: f64,
 }
 
+/// A tight-corner bridge patch's definition (#17346 / solidcore#2546): a round of radius `R >= r`
+/// crossing a same-convexity vertical cylinder of radius `r` (concave pocket corner or convex
+/// outer corner) between two planar walls square to the base plane, derived in closed form from
+/// its four actual support surfaces (`base`, `cylinder`, `walls`) and represented by the exact
+/// `3 x 3` rational biquadratic Bézier patch (bound 0).
+#[derive(Debug, Clone)]
+pub struct TightCornerDefinition {
+    /// The base plane face (floor / top plane `F`).
+    pub(crate) base: Box<Surface>,
+    /// The vertical corner cylinder face `Cr` of radius `r`.
+    pub(crate) cylinder: Box<Surface>,
+    /// The two flanking planar wall faces `[W1, W2]` in `u = 0, u = 1` order.
+    pub(crate) walls: [Box<Surface>; 2],
+    /// The exact geometric specification derived from the supports.
+    pub(crate) spec: TightCornerSpec,
+    /// The tolerance the construction checked the supports and net within.
+    pub(crate) tol: f64,
+}
+
+impl TightCornerDefinition {
+    /// The base plane support surface.
+    #[must_use]
+    pub fn base(&self) -> &Surface {
+        &self.base
+    }
+
+    /// The vertical corner cylinder support surface.
+    #[must_use]
+    pub fn cylinder(&self) -> &Surface {
+        &self.cylinder
+    }
+
+    /// The two flanking planar wall support surfaces `[W1, W2]` in `u = 0, u = 1` order.
+    #[must_use]
+    pub fn walls(&self) -> [&Surface; 2] {
+        [&self.walls[0], &self.walls[1]]
+    }
+
+    /// The exact geometric specification.
+    #[must_use]
+    pub const fn spec(&self) -> TightCornerSpec {
+        self.spec
+    }
+
+    /// The construction tolerance.
+    #[must_use]
+    pub const fn tol(&self) -> f64 {
+        self.tol
+    }
+
+    /// Re-certifies `net` against the four actual support surfaces (`base`, `cylinder`, `walls`):
+    /// re-derives the corner centre (intersection of `base` and both walls offset by `R`), virtual
+    /// sharp corner, and exact `3 x 3` rational biquadratic patch directly from the supports,
+    /// verifies agreement with the stored specification, and proves `net` matches the derived
+    /// patch within `self.tol`. As an exact corner kind, returns `Ok(0.0)`.
+    fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
+        let (derived, v_sharp, p_apex) = TightCornerSpec::derive_from_supports(
+            k,
+            &self.base,
+            &self.cylinder,
+            [&self.walls[0], &self.walls[1]],
+            self.spec.round_radius,
+            self.spec.base_normal,
+            self.spec.wall_normals,
+            self.tol,
+        )
+        .map_err(|e| {
+            if e.is_unported_or_cancelled() {
+                e
+            } else {
+                refuse("a tight corner's supports do not match its exact corner geometry")
+            }
+        })?;
+        if derived.axis_origin.distance(self.spec.axis_origin) > self.tol
+            || (derived.corner_radius - self.spec.corner_radius).abs() > self.tol
+        {
+            return Err(refuse(
+                "a tight corner's stored spec disagrees with its support faces",
+            ));
+        }
+        let patch = derived.patch_from_points(false, v_sharp, p_apex)?;
+        match net_distance(&patch, &form_of(k, net)?) {
+            Some(d) if d <= self.tol => Ok(0.0),
+            _ => Err(refuse(
+                "a tight corner's net is not its exact biquadratic patch",
+            )),
+        }
+    }
+}
+
 /// A blend corner's face's definition.
 #[derive(Debug, Clone)]
 pub enum CornerDefinition {
@@ -227,6 +327,8 @@ pub enum CornerDefinition {
     Setback(SetbackDefinition),
     /// A Mixed corner's face.
     Mixed(MixedDefinition),
+    /// A tight-corner bridge patch (#17346 / solidcore#2546).
+    TightCorner(TightCornerDefinition),
 }
 
 /// A support kept as its surface, any definition of its own dropped (definitions never
@@ -271,7 +373,7 @@ fn same_form(a: &BSplineSurface, b: &BSplineSurface) -> bool {
 /// weights positive), so no point of one is farther from the other's at the same
 /// parameters. `None` where no orientation matches but for the control points and weights
 /// (another parametrization, a piece).
-fn net_distance(a: &BSplineSurface, b: &BSplineSurface) -> Option<f64> {
+pub(crate) fn net_distance(a: &BSplineSurface, b: &BSplineSurface) -> Option<f64> {
     let (a, b) = (a.gw_nurb()?, b.gw_nurb()?);
     let grid = |s: &crate::nurbs::srf_basic::Surface| -> Vec<Vec<crate::nurbs::math::CPoint>> {
         s.rows().map(<[_]>::to_vec).collect()
@@ -537,6 +639,7 @@ impl SetbackFill {
         tol: f64,
         convex: bool,
         containment: f64,
+        certified: bool,
     ) -> Result<Self> {
         if !(order == 1 || order == 2)
             || !(tol.is_finite() && tol > 0.0)
@@ -567,17 +670,18 @@ impl SetbackFill {
             tol,
             convex,
             containment,
+            certified,
         })
     }
 
     /// The fill the definition gives: the rule run on it ([`fill_hole`]), and its
-    /// containment certified within the tolerance ([`containment`]).
+    /// containment certified within the tolerance ([`containment_kept`]).
     ///
     /// # Errors
     ///
     /// The rule's refusal; `InvalidInput` for a fill that stands past a face farther than
     /// the tolerance; those of the rule's evaluations.
-    pub fn refill(&self, k: &Kernel) -> Result<Fill> {
+    pub fn refill(&self, k: &Kernel, certify: bool) -> Result<Fill> {
         let rounds: Vec<Round<'_>> = self
             .rounds
             .iter()
@@ -588,8 +692,20 @@ impl SetbackFill {
                 corner_above: r.corner_above,
             })
             .collect();
-        let fill = fill_hole(k, &self.faces, &rounds, self.order, self.tol).map_err(|r| r.error)?;
-        if containment(k, &fill, &self.faces, self.convex, self.tol)? > self.tol {
+        // the refill verifies the definition's geometry (it rebuilds the same patches):
+        // a fill built with the certificate must refill with it (the degree it picked),
+        // and a fill built without it (the growth's fallback, #13775) without
+        let fill = fill_hole_counted(
+            k,
+            &self.faces,
+            &rounds,
+            self.order,
+            self.tol,
+            certify,
+            &mut FillStats::default(),
+        )
+        .map_err(|r| r.error)?;
+        if containment_kept(k, &fill, &self.faces, self.tol)? > self.tol {
             return Err(refuse("a setback's fill stands past a face it meets"));
         }
         Ok(fill)
@@ -611,7 +727,7 @@ impl SetbackDefinition {
     /// The rule run again from the definition, and the net's certified distance from its
     /// patch ([`net_distance`]: 0 where it is the patch), held to the fill's tolerance.
     fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
-        let fill = self.fill.refill(k)?;
+        let fill = self.fill.refill(k, self.fill.certified)?;
         let patch = fill
             .patches
             .get(self.patch)
@@ -632,7 +748,7 @@ impl MixedDefinition {
     pub fn patch(&self) -> Result<BSplineSurface> {
         let [c0, c1, d0, d1] = &*self.sides;
         let mut srf = if self.bilinear {
-            algebra::coons_bilinear(c0, c1, d0, d1)?
+            algebra::coons_chamfer(c0, c1, d0, d1, self.tol)?
         } else {
             algebra::coons(c0, c1, d0, d1)?
         };
@@ -698,7 +814,7 @@ impl MixedDefinition {
                 seg.iter_mut().for_each(map);
             }
         };
-        for s in self.sides.iter_mut() {
+        for s in &mut *self.sides {
             crv(&mut s.c);
             crv(&mut s.dir);
             crv(&mut s.t);
@@ -836,6 +952,38 @@ impl CornerDefinition {
         Ok(Self::Setback(SetbackDefinition { fill, patch }))
     }
 
+    /// A tight-corner bridge patch's definition on copies of its four support faces (`base`,
+    /// `cylinder`, `walls`) (#17346 / solidcore#2546).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an invalid spec or a tolerance not finite and positive; those of copying
+    /// the support surfaces.
+    pub fn tight_corner(
+        k: &Kernel,
+        base: &Surface,
+        cylinder: &Surface,
+        walls: [&Surface; 2],
+        spec: TightCornerSpec,
+        tol: f64,
+    ) -> Result<Self> {
+        if !(tol.is_finite() && tol > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight corner's tolerance must be finite and positive",
+            ));
+        }
+        let spec = spec.from_stored()?;
+        let [w0, w1] = walls;
+        Ok(Self::TightCorner(TightCornerDefinition {
+            base: bare(k, base)?,
+            cylinder: bare(k, cylinder)?,
+            walls: [bare(k, w0)?, bare(k, w1)?],
+            spec,
+            tol,
+        }))
+    }
+
     /// The kind.
     #[must_use]
     pub const fn kind(&self) -> CornerKind {
@@ -845,6 +993,7 @@ impl CornerDefinition {
             Self::End(_) => CornerKind::End,
             Self::Setback(_) => CornerKind::Setback,
             Self::Mixed(_) => CornerKind::Mixed,
+            Self::TightCorner(_) => CornerKind::TightCorner,
         }
     }
 
@@ -852,7 +1001,10 @@ impl CornerDefinition {
     /// Setback's patch is the B-spline its rule makes.
     #[must_use]
     pub const fn is_exact(&self) -> bool {
-        matches!(self, Self::Ball(_) | Self::Swept(_) | Self::End(_))
+        matches!(
+            self,
+            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::TightCorner(_)
+        )
     }
 
     /// The net's certified distance from the definition: 0 for an exact kind (the net is
@@ -862,7 +1014,7 @@ impl CornerDefinition {
     #[must_use]
     pub fn bound(&self) -> f64 {
         match self {
-            Self::Ball(_) | Self::Swept(_) | Self::End(_) => 0.0,
+            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::TightCorner(_) => 0.0,
             Self::Setback(d) => d.fill.tol,
             Self::Mixed(d) => d.tol,
         }
@@ -872,14 +1024,15 @@ impl CornerDefinition {
     #[must_use]
     pub fn order(&self) -> u32 {
         match self {
-            Self::Ball(_) | Self::Swept(_) | Self::End(_) => 1,
+            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::TightCorner(_) => 1,
             Self::Setback(d) => u32::try_from(d.fill.order).unwrap_or(u32::MAX),
             Self::Mixed(d) => u32::from(!d.bilinear),
         }
     }
 
     /// The `i`-th surface the face is built on: a Swept turn's common face, an End's
-    /// support face (a Ball's patch keeps none: its sphere is its definition).
+    /// support face, a `TightCorner`'s base, cylinder and two flanking walls (a Ball's patch
+    /// keeps none: its sphere is its definition).
     #[must_use]
     pub fn support(&self, i: usize) -> Option<&Surface> {
         match (self, i) {
@@ -888,6 +1041,10 @@ impl CornerDefinition {
             (Self::Setback(d), i) => d.fill.rounds.get(i).map(|r| &*r.surface),
             (Self::Mixed(d), 2) => Some(&d.common),
             (Self::Mixed(d), i) => d.blends.get(i).map(|b| &**b),
+            (Self::TightCorner(d), 0) => Some(&d.base),
+            (Self::TightCorner(d), 1) => Some(&d.cylinder),
+            (Self::TightCorner(d), 2) => Some(&d.walls[0]),
+            (Self::TightCorner(d), 3) => Some(&d.walls[1]),
             _ => None,
         }
     }
@@ -897,7 +1054,11 @@ impl CornerDefinition {
     pub const fn as_swept(&self) -> Option<&SweptDefinition> {
         match self {
             Self::Swept(d) => Some(d),
-            Self::Ball(_) | Self::End(_) | Self::Setback(_) | Self::Mixed(_) => None,
+            Self::Ball(_)
+            | Self::End(_)
+            | Self::Setback(_)
+            | Self::Mixed(_)
+            | Self::TightCorner(_) => None,
         }
     }
 
@@ -906,7 +1067,11 @@ impl CornerDefinition {
     pub const fn as_ball(&self) -> Option<&BallDefinition> {
         match self {
             Self::Ball(d) => Some(d),
-            Self::Swept(_) | Self::End(_) | Self::Setback(_) | Self::Mixed(_) => None,
+            Self::Swept(_)
+            | Self::End(_)
+            | Self::Setback(_)
+            | Self::Mixed(_)
+            | Self::TightCorner(_) => None,
         }
     }
 
@@ -915,7 +1080,11 @@ impl CornerDefinition {
     pub const fn as_end(&self) -> Option<&EndDefinition> {
         match self {
             Self::End(d) => Some(d),
-            Self::Ball(_) | Self::Swept(_) | Self::Setback(_) | Self::Mixed(_) => None,
+            Self::Ball(_)
+            | Self::Swept(_)
+            | Self::Setback(_)
+            | Self::Mixed(_)
+            | Self::TightCorner(_) => None,
         }
     }
 
@@ -924,7 +1093,11 @@ impl CornerDefinition {
     pub const fn as_setback(&self) -> Option<&SetbackDefinition> {
         match self {
             Self::Setback(d) => Some(d),
-            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::Mixed(_) => None,
+            Self::Ball(_)
+            | Self::Swept(_)
+            | Self::End(_)
+            | Self::Mixed(_)
+            | Self::TightCorner(_) => None,
         }
     }
 
@@ -933,7 +1106,22 @@ impl CornerDefinition {
     pub const fn as_mixed(&self) -> Option<&MixedDefinition> {
         match self {
             Self::Mixed(d) => Some(d),
-            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::Setback(_) => None,
+            Self::Ball(_)
+            | Self::Swept(_)
+            | Self::End(_)
+            | Self::Setback(_)
+            | Self::TightCorner(_) => None,
+        }
+    }
+
+    /// A tight-corner bridge patch's definition.
+    #[must_use]
+    pub const fn as_tight_corner(&self) -> Option<&TightCornerDefinition> {
+        match self {
+            Self::TightCorner(d) => Some(d),
+            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::Setback(_) | Self::Mixed(_) => {
+                None
+            }
         }
     }
 
@@ -950,6 +1138,7 @@ impl CornerDefinition {
             Self::End(d) => d.recertify(k, net),
             Self::Setback(d) => d.recertify(k, net),
             Self::Mixed(d) => d.recertify(k, net),
+            Self::TightCorner(d) => d.recertify(k, net),
         }
     }
 
@@ -1039,6 +1228,25 @@ impl CornerDefinition {
                 d.common
                     .transform_at_depth(k, rotate_n_move, scale, depth + 1)?;
                 d.transform(rotate_n_move);
+            }
+            Self::TightCorner(d) => {
+                d.base
+                    .transform_at_depth(k, rotate_n_move, scale, depth + 1)?;
+                d.cylinder
+                    .transform_at_depth(k, rotate_n_move, scale, depth + 1)?;
+                for w in &mut d.walls {
+                    w.transform_at_depth(k, rotate_n_move, scale, depth + 1)?;
+                }
+                d.spec.axis_origin = point(d.spec.axis_origin);
+                d.spec.base_normal = rotate_n_move
+                    .transform_vector(d.spec.base_normal)
+                    .unitize()?;
+                for n in &mut d.spec.wall_normals {
+                    *n = rotate_n_move.transform_vector(*n).unitize()?;
+                }
+                d.spec.corner_radius *= factor;
+                d.spec.round_radius *= factor;
+                d.tol *= factor;
             }
         }
         Ok(())

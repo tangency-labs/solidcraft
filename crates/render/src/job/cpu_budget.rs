@@ -8,13 +8,13 @@ use crate::RenderLimits;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 /// Native CPU reservations, including retained frames, share this finite ceiling.
-pub const NATIVE_CPU_POOL_BYTES: u64 = 16 * GIB;
+pub const NATIVE_CPU_POOL_BYTES: u64 = 256 * GIB;
 /// Hard implementation ceilings; individual requests retain their selected envelope.
-pub const MAX_CPU_WORK: u64 = 16_000_000_000_000;
+pub const MAX_CPU_WORK: u64 = 1 << 60;
 pub const MAX_CPU_TRIANGLES: usize = 8_000_000;
 pub const MAX_CPU_BODIES: usize = 262_144;
 /// Maximum admitted primary-film samples, shared with the display resolver.
-pub const MAX_CPU_SAMPLES_PER_PIXEL: u32 = 4096;
+pub const MAX_CPU_SAMPLES_PER_PIXEL: u32 = super::MAX_SAMPLES_PER_PIXEL;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,14 +74,14 @@ impl CpuBudget {
             },
             Self::Workstation => CpuBudgetLimits {
                 max_dimension: 16_384,
-                max_pixels: 67_108_864,
-                max_progressive_pixels: 67_108_864,
+                max_pixels: 134_217_728,
+                max_progressive_pixels: 134_217_728,
                 max_samples_per_pixel: MAX_CPU_SAMPLES_PER_PIXEL,
-                max_camera_samples: 68_719_476_736,
+                max_camera_samples: super::MAX_TRACE_PIXELS * MAX_CPU_SAMPLES_PER_PIXEL as u64,
                 max_triangles: MAX_CPU_TRIANGLES as u64,
                 max_bodies: MAX_CPU_BODIES,
                 max_geometry_bytes: 4 * GIB,
-                max_job_bytes: 12 * GIB,
+                max_job_bytes: 128 * GIB,
                 max_work_units: MAX_CPU_WORK,
             },
         }
@@ -125,6 +125,69 @@ impl CpuBudget {
                 (1..=self.limits().max_samples_per_pixel).contains(&samples)
                     && pixels.checked_mul(u64::from(samples)).is_some_and(|n| n <= self.limits().max_camera_samples)
             })
+    }
+
+    /// The camera visits one fixed-sampling request asks for: every pixel of the internal
+    /// grid, once per primary sample. A progressive request states its own total, which
+    /// `validate_image` already admits against `max_camera_samples`.
+    fn fixed_camera_samples(width: u32, height: u32, primary_samples: u8) -> Option<u64> {
+        u64::from(width).checked_mul(u64::from(height))?.checked_mul(u64::from(primary_samples))
+    }
+
+    /// What `validate_camera_sample_total` accepts, without building its message.
+    fn admits_camera_samples(self, width: u32, height: u32, primary_samples: u8) -> bool {
+        Self::fixed_camera_samples(width, height, primary_samples).is_some_and(|n| n <= self.limits().max_camera_samples)
+    }
+
+    /// The smallest profile whose camera-sample envelope admits `width x height` pixels at
+    /// `primary_samples` visits each, to name in a hint. It is never selected: the profile
+    /// changes only when the person chooses it, as `smallest_admitting` does for a size.
+    pub fn smallest_admitting_camera_samples(width: u32, height: u32, primary_samples: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|budget| Self::admits_camera_samples(*budget, width, height, primary_samples))
+    }
+
+    /// The way out of a camera-sample refusal, in English, as `size_advice` puts it for size.
+    pub fn camera_sample_advice(width: u32, height: u32, primary_samples: u8) -> String {
+        match Self::smallest_admitting_camera_samples(width, height, primary_samples) {
+            Some(budget) => format!("choose the {budget:?} CPU resource profile, fewer samples or a smaller image"),
+            None => "no CPU resource profile admits this many camera samples; use fewer samples or a smaller image".into(),
+        }
+    }
+
+    /// The published envelope on a job's camera visits, checked on the fixed-sampling path too.
+    /// It is the envelope that pairs with the profile's cumulative work budget: Compact publishes
+    /// 1,000,000,000 work units over 16,777,216 visits, 60 units each, and a request over it is
+    /// where that budget stops the job part way through the image. Refused before a film is
+    /// allocated, naming the profile that admits it.
+    ///
+    /// The count on its own, which a size list checks before marking a preset it cannot render
+    /// at the samples chosen.
+    pub fn validate_camera_sample_total(self, width: u32, height: u32, primary_samples: u8) -> Result<()> {
+        let limits = self.limits();
+        let Some(total) = Self::fixed_camera_samples(width, height, primary_samples) else {
+            return Err(JobError::new(ErrorCode::LimitExceeded, "CPU camera sample count overflow"));
+        };
+        if total <= limits.max_camera_samples {
+            return Ok(());
+        }
+        Err(JobError::new(
+            ErrorCode::LimitExceeded,
+            format!(
+                "CPU {self:?} admits at most {} camera samples: width x height x primary samples is {total}; {}",
+                limits.max_camera_samples,
+                Self::camera_sample_advice(width, height, primary_samples)
+            ),
+        ))
+    }
+
+    /// The same envelope over a whole ray tracing request: fixed sampling is admitted here,
+    /// while a progressive or adaptive request states its own total, which `validate_image`
+    /// already admits, so the same request is never refused twice in other words.
+    pub fn validate_camera_samples(self, width: u32, height: u32, options: &super::RaytraceOptions) -> Result<()> {
+        if options.camera_sampling()?.is_some() {
+            return Ok(());
+        }
+        self.validate_camera_sample_total(width, height, options.primary_samples)
     }
 
     /// The way out of a size refusal, for English messages: the profile that can render
@@ -193,6 +256,39 @@ mod tests {
         assert!(serde_json::from_str::<CpuBudget>("\"unlimited\"").is_err());
     }
 
+    /// #23754: the published camera-sample envelope admits fixed sampling too. The size check
+    /// alone let a request asking for more visits than the profile pays for through to a job
+    /// that its work budget then stops part way through the image.
+    #[test]
+    fn a_fixed_sampling_request_over_the_camera_envelope_names_the_profile_that_admits_it() {
+        let fixed = |samples: u8| super::super::RaytraceOptions { primary_samples: samples, ..Default::default() };
+        // The reported request: 2400 x 1600 at 16 primary samples, 61,440,000 visits.
+        let message = CpuBudget::Compact.validate_camera_samples(2400, 1600, &fixed(16)).unwrap_err().to_string();
+        assert!(message.contains("CPU Compact admits at most 16777216 camera samples: width x height x primary samples is 61440000"), "{message}");
+        assert!(message.contains("choose the Studio CPU resource profile, fewer samples or a smaller image"), "{message}");
+        assert!(CpuBudget::Studio.validate_camera_samples(2400, 1600, &fixed(16)).is_ok());
+        assert!(CpuBudget::Compact.validate_camera_samples(2400, 1600, &fixed(4)).is_ok());
+        // The envelope exactly: 1024 x 1024 at 16 visits fills Compact's 16,777,216.
+        assert!(CpuBudget::Compact.validate_camera_samples(1024, 1024, &fixed(16)).is_ok());
+        assert!(CpuBudget::Compact.validate_camera_samples(1024, 1024, &fixed(17)).is_err());
+        assert!(CpuBudget::Workstation.validate_camera_samples(1024, 1024, &fixed(255)).is_ok());
+        // A progressive request states its own total, which `validate_image` admits; this check
+        // stays out of its way rather than refusing the same request twice in other words.
+        let progressive = CpuProgressiveOptions { samples_per_pixel: 128, seed: 0 };
+        let progressive_request = super::super::RaytraceOptions { primary_samples: 4, progressive: Some(progressive), ..Default::default() };
+        assert!(CpuBudget::Compact.validate_camera_samples(3840, 2160, &progressive_request).is_ok());
+        assert!(CpuBudget::Studio.validate_image(3840, 2160, Some(progressive)).is_ok());
+        // The count on its own is what marks a size preset the chosen samples cannot render.
+        assert!(CpuBudget::Compact.validate_camera_sample_total(1920, 1080, 8).is_ok());
+        assert!(CpuBudget::Compact.validate_camera_sample_total(1920, 1080, 16).is_err());
+        assert_eq!(CpuBudget::smallest_admitting_camera_samples(1920, 1080, 16), Some(CpuBudget::Studio));
+        assert_eq!(CpuBudget::smallest_admitting_camera_samples(2400, 1600, 16), Some(CpuBudget::Studio));
+        assert_eq!(CpuBudget::smallest_admitting_camera_samples(1_000_000, 1_000_000, 255), None);
+        // The advice names nothing when no profile admits the request.
+        let advice = CpuBudget::camera_sample_advice(1_000_000, 1_000_000, 255);
+        assert!(advice.contains("no CPU resource profile admits this many camera samples"), "{advice}");
+    }
+
     #[test]
     fn all_envelopes_have_checked_finite_bounds_and_no_automatic_resize() {
         for budget in CpuBudget::ALL {
@@ -206,8 +302,10 @@ mod tests {
             assert!(budget.validate_samples(limits.max_samples_per_pixel + 1).is_err());
             assert!(budget.validate_samples(limits.max_samples_per_pixel).is_ok());
         }
-        let p = Some(CpuProgressiveOptions { samples_per_pixel: 4096, seed: 0 });
-        assert!(CpuBudget::Workstation.validate_image(8192, 8192, p).is_err());
+        let p = Some(CpuProgressiveOptions { samples_per_pixel: MAX_CPU_SAMPLES_PER_PIXEL, seed: 0 });
+        assert!(CpuBudget::Workstation.validate_image(8192, 8192, p).is_ok());
+        assert!(CpuBudget::Workstation.validate_image(16_384, 8192, p).is_ok());
+        assert_eq!(CpuBudget::Workstation.limits().max_camera_samples, 1 << 43);
         assert!(CpuBudget::Workstation.validate_image(3840, 2160, p).is_ok());
     }
 

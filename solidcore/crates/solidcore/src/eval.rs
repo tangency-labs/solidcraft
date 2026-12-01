@@ -15,21 +15,42 @@
 //! rational quadratic arcs of [`form`]); do Carmo, *Differential Geometry of Curves and
 //! Surfaces*, §3.2 (normal sections, Meusnier).
 
+pub mod agreement;
+mod boundary_reparam;
+pub mod check;
 pub mod collapse;
+pub mod constraint;
 pub mod curve;
+pub mod folded;
 pub mod form;
+pub mod form_guide_curves;
+pub mod form_transform;
+pub mod forms_view_queries;
 pub mod geometry;
+pub mod hole_stacks;
+pub mod label;
 pub mod normal_section;
+pub mod outline;
+pub mod pcurve;
+#[rustfmt::skip]
+pub mod plan;
+pub mod planar_tensor;
 pub mod pole;
+pub mod query;
+pub mod ray_spline;
+pub mod ray_tensor;
+pub mod ruling;
 pub mod sphere;
 pub mod spline;
 pub mod surface;
+pub mod surface_plan;
+pub mod sweep_along;
 pub mod uv;
-mod vec;
+pub mod vec;
 
-pub use collapse::Collapse;
+pub use collapse::{Collapse, OntoKnots};
 pub use curve::{CurveEval, CurveJet};
-pub use geometry::{Curve, Curve2, Frame, Surface};
+pub use geometry::{Curve, Curve2, Curve2Eval, Frame, Surface};
 pub use spline::{
     EvalCurve, EvalSurface, Partials, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_PARTIAL_ORDER,
     MAX_SPLINE_DEGREE,
@@ -56,6 +77,13 @@ pub enum EvalError {
     /// limit from the second derivatives vanishes too).
     #[error("degenerate: {0}")]
     Degenerate(String),
+    /// A pole query at parameters off a spline's knot range that the query's reach does not
+    /// cover: moving them onto the range shifts the surface by as much as the reach, or more
+    /// (the reason's own name in tests and logs: `OffRangeBeyondReach`), or the patch there is
+    /// rational, whose extension past the range is not bounded
+    /// ([`collapse::collapse_near`]).
+    #[error("off the surface's range: {0}")]
+    OffRange(String),
 }
 
 #[cfg(test)]

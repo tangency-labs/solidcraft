@@ -47,11 +47,43 @@ fn opaque() -> f64 {
     1.0
 }
 
+/// The name a colour picked or typed in gets: no library entry's, no file's.
+pub const CUSTOM: &str = "Custom";
+
+/// The name of a colour a file gave without a name: `Custom(R,G,B)` when it is opaque, else
+/// `Custom(R,G,B,opacity)`, the opacity to two decimals with at least one shown
+/// (`Custom(196,199,204)`, `Custom(210,226,240,0.35)`), so the same colour always reads the same.
+pub fn unnamed_colour(color: [u8; 3], opacity: f64) -> String {
+    let hundredths = (if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 } * 100.0).round() as u32;
+    let [r, g, b] = color;
+    if hundredths == 100 {
+        return format!("{CUSTOM}({r},{g},{b})");
+    }
+    let mut fraction = format!("{:02}", hundredths % 100);
+    if fraction.ends_with('0') {
+        fraction.pop();
+    }
+    format!("{CUSTOM}({r},{g},{b},{}.{fraction})", hundredths / 100)
+}
+
 impl Look {
     pub fn custom(color: [u8; 3], opacity: f64) -> Look {
-        Look { name: "Custom".into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None }
+        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None }
     }
-    pub fn opaque_surface(&self) -> crate::Result<Option<solidcraft_render::surface::OpaqueSurface>> {
+
+    /// A colour read from a file: called what the file calls it, else [`unnamed_colour`].
+    pub fn imported(color: [u8; 3], opacity: f64, name: Option<&str>) -> Look {
+        let opacity = opacity.clamp(0.0, 1.0);
+        let name = name.map_or_else(|| unnamed_colour(color, opacity), str::to_string);
+        Look { name, color, opacity, pbr: None }
+    }
+
+    /// The name to write with this look's colour in a file (a STEP `COLOUR_RGB` name): its own,
+    /// unless it is the plain [`CUSTOM`], which says nothing.
+    pub fn file_name(&self) -> Option<String> {
+        (self.name != CUSTOM).then(|| self.name.clone()).and_then(|n| solidcraft_kernel::colour_name(&n))
+    }
+    pub fn opaque_surface(&self) -> crate::Result<Option<solidcraft_viewport::surface::OpaqueSurface>> {
         if self.pbr.is_some() && self.opacity != 1.0 {
             return Err(crate::DocError::Invalid("opaque PBR requires opacity 1".into()));
         }
@@ -62,7 +94,7 @@ impl Look {
         self.color.map(|x| x as f32 / 255.0)
     }
     pub fn hex(&self) -> String {
-        format!("#{:02x}{:02x}{:02x}", self.color[0], self.color[1], self.color[2])
+        solidcraft_color::hex::format(self.color)
     }
 }
 
@@ -93,6 +125,10 @@ pub struct ImportedLook {
     pub color: Option<[f32; 3]>,
     pub opacity: Option<f32>,
     pub faces: BTreeMap<String, ([f32; 3], f32)>,
+    /// The body colour's name in the file, if it had one.
+    pub name: Option<String>,
+    /// The names the file gives the faces' colours, by the same face names as `faces`.
+    pub face_names: BTreeMap<String, String>,
 }
 
 impl ImportedLook {
@@ -102,14 +138,17 @@ impl ImportedLook {
             return b.imported.clone();
         }
         let names = crate::naming::face_names(b);
-        let faces = b
-            .body
-            .paint()
-            .map(|p| {
-                p.faces.iter().filter_map(|f| names.get(f.face).map(|n| (crate::naming::strip_piece(n).to_string(), (f.color, f.opacity)))).collect()
-            })
-            .unwrap_or_default();
-        Some(std::sync::Arc::new(ImportedLook { color: b.body.color(), opacity: b.body.paint().map(|p| p.opacity), faces }))
+        let named = |f: &solidcraft_kernel::FacePaint| names.get(f.face).map(|n| crate::naming::strip_piece(n).to_string());
+        let painted = b.body.paint().map_or(&[][..], |p| p.faces.as_slice());
+        let faces = painted.iter().filter_map(|f| named(f).map(|n| (n, (f.color, f.opacity)))).collect();
+        let face_names = painted.iter().filter_map(|f| Some((named(f)?, f.name.clone()?))).collect();
+        Some(std::sync::Arc::new(ImportedLook {
+            color: b.body.color(),
+            opacity: b.body.paint().map(|p| p.opacity),
+            faces,
+            name: b.body.paint().and_then(|p| p.name.clone()),
+            face_names,
+        }))
     }
 }
 
@@ -222,10 +261,10 @@ impl AppearanceChain {
 }
 
 /// The built-in appearance library: (name, colour, opacity).
-#[path = "../../../assets/appearances/library.rs"]
+#[path = "../embedded/assets/appearances/library.rs"]
 mod defaults;
 pub use defaults::LIBRARY;
-#[path = "../../../assets/appearances/opaque_finishes.rs"]
+#[path = "../embedded/assets/appearances/opaque_finishes.rs"]
 mod finishes;
 pub use finishes::OPAQUE_FINISHES;
 
@@ -292,7 +331,7 @@ impl Document {
                     .bodies
                     .iter()
                     .filter(|b| owner(b) == id)
-                    .map(|b| self.materials.get(b.definition_name()).and_then(|m| self.material_look(m)));
+                    .map(|b| self.resolved_body_material(b.definition_name()).and_then(|m| self.material_look(m)));
                 let material = materials.next().flatten().filter(|first| materials.all(|look| look.as_ref() == Some(first)));
                 Ok(AppearanceChain { face: None, body: None, component: self.appearances.components.get(&id).cloned(), material })
             }
@@ -304,7 +343,7 @@ impl Document {
             face: None,
             body: self.appearances.bodies.get(name).cloned(),
             component: (component != 0).then(|| self.appearances.components.get(&component).cloned()).flatten(),
-            material: self.materials.get(name).and_then(|material| self.material_look(material)),
+            material: self.resolved_body_material(name).and_then(|material| self.material_look(material)),
         }
     }
 
@@ -313,12 +352,21 @@ impl Document {
         self.face_colors(body).into_iter().find(|(index, _)| *index == face).map(|(_, look)| look).or_else(|| self.model_display_look(body))
     }
 
+    /// Body appearance including the imported fallback, given an already-resolved [`Self::model_body_look`].
+    pub(crate) fn display_look_with_look(body: &crate::ModelBody, look: Option<Look>) -> Option<Look> {
+        look.or_else(|| {
+            let color = body.body.color().or_else(|| body.imported.as_ref().and_then(|p| p.color))?;
+            let name = match body.body.color() {
+                Some(_) => body.body.paint().and_then(|p| p.name.as_deref()),
+                None => body.imported.as_ref().and_then(|p| p.name.as_deref()),
+            };
+            Some(Look::imported(color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8), Self::body_opacity_with_look(body, None), name))
+        })
+    }
+
     /// Body appearance including the imported fallback used by `body_color`.
     pub fn model_display_look(&self, body: &crate::ModelBody) -> Option<Look> {
-        self.model_body_look(body).or_else(|| {
-            let color = body.body.color().or_else(|| body.imported.as_ref().and_then(|p| p.color))?;
-            Some(Look::custom(color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8), self.model_body_opacity(body)))
-        })
+        Self::display_look_with_look(body, self.model_body_look(body))
     }
 
     /// Distinct appearances used by an object, including its face overrides. `None` is
@@ -338,17 +386,27 @@ impl Document {
         looks
     }
 
+    /// Shared definition appearance for a computed occurrence body whose owning component is already known.
+    pub(crate) fn model_body_look_in(&self, body: &crate::ModelBody, component: u64) -> Option<Look> {
+        self.body_appearance_chain(body.definition_name(), component).resolved().cloned()
+    }
+
     /// Shared definition appearance for a computed occurrence body.
     pub fn model_body_look(&self, body: &crate::ModelBody) -> Option<Look> {
-        self.body_appearance_chain(body.definition_name(), self.model_body_component(body)).resolved().cloned()
+        self.model_body_look_in(body, self.model_body_component(body))
     }
-    /// Effective body opacity, including paint carried from an imported body.
-    pub fn model_body_opacity(&self, body: &crate::ModelBody) -> f64 {
-        self.model_body_look(body)
-            .map(|look| look.opacity)
+
+    /// Effective body opacity given an already-resolved [`Self::model_body_look`].
+    pub(crate) fn body_opacity_with_look(body: &crate::ModelBody, look: Option<&Look>) -> f64 {
+        look.map(|look| look.opacity)
             .or_else(|| body.body.paint().map(|paint| paint.opacity as f64))
             .or_else(|| body.imported.as_ref().and_then(|paint| paint.opacity.map(f64::from)))
             .unwrap_or(1.0)
+    }
+
+    /// Effective body opacity, including paint carried from an imported body.
+    pub fn model_body_opacity(&self, body: &crate::ModelBody) -> f64 {
+        Self::body_opacity_with_look(body, self.model_body_look(body).as_ref())
     }
     /// A body's look (without face appearances): its own, else its component's, else its
     /// material's.
@@ -380,14 +438,17 @@ impl Document {
             Vec::new()
         } else {
             match b.body.paint() {
-                Some(p) => p.faces.iter().map(|f| (f.face, Look::custom(f.color.map(to8), f.opacity as f64))).collect(),
+                Some(p) => p.faces.iter().map(|f| (f.face, Look::imported(f.color.map(to8), f.opacity as f64, f.name.as_deref()))).collect(),
                 // Carried from an earlier version of the body: by face name (worked out only here:
                 // the viewport asks every body for its face colours on every change).
                 None => match &b.imported {
                     Some(imp) => crate::naming::face_names(b)
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, n)| imp.faces.get(crate::naming::strip_piece(n)).map(|(c, o)| (i, Look::custom(c.map(to8), *o as f64))))
+                        .filter_map(|(i, n)| {
+                            let n = crate::naming::strip_piece(n);
+                            imp.faces.get(n).map(|(c, o)| (i, Look::imported(c.map(to8), *o as f64, imp.face_names.get(n).map(String::as_str))))
+                        })
                         .collect(),
                     None => Vec::new(),
                 },
@@ -403,8 +464,30 @@ impl Document {
         out
     }
 
+    /// Group design-authored face overrides by definition body name once, for `O(B + F)` lookups.
+    pub(crate) fn face_overrides_by_body(&self) -> std::collections::HashMap<&str, Vec<&FaceLook>> {
+        let mut by_body: std::collections::HashMap<&str, Vec<&FaceLook>> = std::collections::HashMap::new();
+        for f in &self.appearances.faces {
+            by_body.entry(f.body.as_str()).or_default().push(f);
+        }
+        by_body
+    }
+
+    /// [`Self::face_colors`] using a pre-grouped slice of authored overrides for `b.definition_name()`.
+    pub(crate) fn face_colors_with_overrides(&self, b: &crate::ModelBody, overrides: &[&FaceLook]) -> Vec<(usize, Look)> {
+        let mut out = self.imported_face_colors(b);
+        if !overrides.is_empty() {
+            self.apply_face_overrides_from(b, overrides.iter().copied(), &mut out);
+        }
+        out
+    }
+
     fn apply_face_overrides(&self, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
-        for f in self.appearances.faces.iter().filter(|f| f.body == b.definition_name()) {
+        self.apply_face_overrides_from(b, self.appearances.faces.iter().filter(|f| f.body == b.definition_name()), out);
+    }
+
+    fn apply_face_overrides_from<'a>(&self, b: &crate::ModelBody, overrides: impl IntoIterator<Item = &'a FaceLook>, out: &mut Vec<(usize, Look)>) {
+        for f in overrides {
             let (p, look) = (crate::apply_point(&b.source_transform, f.point), f.look.clone());
             if f.strict_name {
                 let Some(name) = f.name.as_ref() else { continue };
@@ -414,7 +497,8 @@ impl Document {
                 let target = crate::config::ConfigFaceTarget {
                     body: f.body.clone(),
                     origin_feature,
-                    name: crate::naming::strip_piece(name).into(),
+                    // A Split Face piece by its own name is that piece; any other name, the face.
+                    name: if crate::history_names::names_split_piece(name) { name.clone() } else { crate::naming::strip_piece(name).into() },
                     point: f.point,
                     certificate: f.certificate.clone(),
                 };
@@ -425,14 +509,25 @@ impl Document {
                 }
                 continue;
             }
-            // By name (every piece of a split face), else by the point.
+            // By name (every piece of a split face; a Split Face piece by its own name, that piece
+            // alone), else by the point.
             if let Some(n) = &f.name {
-                let hits = crate::naming::faces_with_stem(b, n);
+                let hits = if crate::history_names::names_split_piece(n) {
+                    (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect()
+                } else {
+                    crate::naming::faces_with_stem(b, n)
+                };
                 if !hits.is_empty() {
                     for i in hits {
                         out.retain(|(j, _)| *j != i);
                         out.push((i, look.clone()));
                     }
+                    continue;
+                }
+                // The feature that made the face is deleted, suppressed or rolled back: the face is
+                // gone, so the look waits unattached instead of moving to whatever face is near its
+                // point (#23861).
+                if self.face_maker_out_of_effect(n) {
                     continue;
                 }
             }
@@ -444,12 +539,30 @@ impl Document {
             }
         }
     }
+
+    /// Whether the feature named by a face name's `F<n>:` is deleted, suppressed or after the
+    /// rollback marker, so none of its faces can be on a body now.
+    fn face_maker_out_of_effect(&self, face_name: &str) -> bool {
+        let Some(id) = crate::persistent_name::made_by(face_name) else { return false };
+        let limit = self.marker.unwrap_or(self.features.len()).min(self.features.len());
+        match self.features.iter().position(|f| f.id == id) {
+            None => true,
+            Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
+        }
+    }
 }
 
 /// The B-rep face of a body nearest a point (within 5% of the body's size).
 pub fn face_index_at(b: &crate::ModelBody, p: Vec3) -> Option<usize> {
     let (d, f) = nearest_face(b, p)?;
     (d <= pick_tolerance(b)).then_some(f)
+}
+
+/// The faces of `b` that hold `p` within `tolerance`, in ascending order: one when `p` lies on a
+/// face, several when it lies on an edge or a vertex they share, none when it floats. Each face is
+/// decided exactly on its surface and trim, not on the display mesh.
+pub fn faces_within(b: &crate::ModelBody, p: Vec3, tolerance: f64) -> Vec<usize> {
+    (0..b.body.face_count()).filter(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some()).collect()
 }
 
 /// The face of `b` nearest `p` and how far it is, however far.
@@ -532,9 +645,9 @@ mod tests {
             .faces(0.01)
             .unwrap()
             .iter()
-            .map(|face| solidcraft_kernel::FacePaint { face: face.index, color: [1., 0., 0.], opacity: 0.5 })
+            .map(|face| solidcraft_kernel::FacePaint { face: face.index, color: [1., 0., 0.], opacity: 0.5, name: None })
             .collect();
-        crate::ModelBody::new("Imported".into(), body.with_paint(Some(solidcraft_kernel::Paint { opacity: 1., faces })), 1)
+        crate::ModelBody::new("Imported".into(), body.with_paint(Some(solidcraft_kernel::Paint { opacity: 1., faces, name: None, layer: None })), 1)
     }
 
     fn check_imported_appearance_precedence(body: &crate::ModelBody) {
@@ -542,7 +655,7 @@ mod tests {
         let face_count = body.body.faces(0.01).unwrap().len();
         let imported = doc.face_colors(body);
         assert_eq!(imported.len(), face_count);
-        assert!(imported.iter().all(|(_, look)| *look == Look::custom([255, 0, 0], 0.5)));
+        assert!(imported.iter().all(|(_, look)| *look == Look::imported([255, 0, 0], 0.5, None)));
 
         let body_look = Look::custom([0, 0, 255], 0.8);
         doc.appearances.bodies.insert(body.definition_name().into(), body_look.clone());
@@ -565,7 +678,7 @@ mod tests {
         doc.appearances.bodies.clear();
         let restored = doc.face_colors(body);
         assert_eq!(restored.len(), face_count);
-        assert!(restored.iter().all(|(face, look)| *look == if *face == 0 { face_look.clone() } else { Look::custom([255, 0, 0], 0.5) }));
+        assert!(restored.iter().all(|(face, look)| *look == if *face == 0 { face_look.clone() } else { Look::imported([255, 0, 0], 0.5, None) }));
     }
 
     #[test]
@@ -588,6 +701,64 @@ mod tests {
         let faces = &linked.bodies[0].body.paint().unwrap().faces;
         assert_eq!(faces.len(), body.body.faces(0.01).unwrap().len());
         assert!(faces.iter().all(|face| face.color == [1., 0., 0.] && face.opacity == 0.5));
+    }
+
+    /// A colour a file names is called by that name; one it leaves unnamed by its values, the
+    /// opacity to two decimals with at least one shown. A picked colour's plain name is not written
+    /// to a file.
+    #[test]
+    fn imported_colours_are_called_by_their_file_name_or_their_values() {
+        assert_eq!(unnamed_colour([196, 199, 204], 1.0), "Custom(196,199,204)");
+        assert_eq!(unnamed_colour([210, 226, 240], 0.35), "Custom(210,226,240,0.35)");
+        assert_eq!(unnamed_colour([90, 96, 104], 0.5), "Custom(90,96,104,0.5)");
+        assert_eq!(unnamed_colour([0, 0, 0], 0.0), "Custom(0,0,0,0.0)");
+        // A 32-bit file opacity reads as the number it was written as.
+        assert_eq!(unnamed_colour([1, 2, 3], f64::from(0.35_f32)), "Custom(1,2,3,0.35)");
+        assert_eq!(unnamed_colour([1, 2, 3], 0.995), "Custom(1,2,3)", "rounds to opaque");
+        assert_eq!(unnamed_colour([1, 2, 3], 0.004), "Custom(1,2,3,0.0)");
+        for hostile in [f64::NAN, f64::INFINITY, 7.0] {
+            assert_eq!(unnamed_colour([1, 2, 3], hostile), "Custom(1,2,3)", "{hostile}");
+        }
+        assert_eq!(unnamed_colour([1, 2, 3], -3.0), "Custom(1,2,3,0.0)");
+        let named = Look::imported([160, 160, 160], 1.0, Some("Steel - Satin"));
+        assert_eq!((named.name.as_str(), named.color, named.opacity), ("Steel - Satin", [160, 160, 160], 1.0));
+        assert_eq!(Look::imported([1, 2, 3], 2.0, None).opacity, 1.0);
+        assert_eq!(named.file_name().as_deref(), Some("Steel - Satin"));
+        assert_eq!(Look::imported([1, 2, 3], 1.0, None).file_name().as_deref(), Some("Custom(1,2,3)"));
+        assert_eq!(Look::custom([1, 2, 3], 1.0).file_name(), None, "a picked colour's plain name says nothing");
+    }
+
+    /// The names a file gives a body's colour and its faces' colours name the looks the body
+    /// shows, still after a later feature rebuilds the body without its paint, and they are
+    /// exported with the colours.
+    #[test]
+    fn imported_colour_names_name_the_looks_and_outlive_later_features() {
+        let mut body = imported_box();
+        let mut paint = body.body.paint().unwrap().clone();
+        paint.name = Some("Body grey".into());
+        paint.faces[0].name = Some("Accent".into());
+        body.body = body.body.clone().with_color(Some([0.5, 0.5, 0.5])).with_paint(Some(paint));
+        let doc = Document::default();
+        let check = |body: &crate::ModelBody| {
+            assert_eq!(doc.model_display_look(body).map(|l| l.name), Some("Body grey".into()));
+            let faces = doc.face_colors(body);
+            assert_eq!(faces.iter().find(|(face, _)| *face == 0).map(|(_, l)| l.name.as_str()), Some("Accent"));
+            assert!(faces.iter().filter(|(face, _)| *face != 0).all(|(_, l)| l.name == "Custom(255,0,0,0.5)"), "{faces:?}");
+        };
+        check(&body);
+        // A later feature's body carries the look by face name.
+        let mut later = body.clone();
+        later.imported = ImportedLook::of(&body);
+        later.body = later.body.clone().with_color(None).with_paint(None);
+        assert_eq!(later.imported.as_ref().and_then(|l| l.name.as_deref()), Some("Body grey"));
+        check(&later);
+        // Exported, the colours carry their names.
+        let mut state = crate::ModelState::default();
+        state.bodies.push(body);
+        let painted = doc.painted(&state);
+        let paint = painted.bodies[0].body.paint().unwrap();
+        assert_eq!(paint.name.as_deref(), Some("Body grey"));
+        assert_eq!(paint.faces.iter().find(|f| f.face == 0).and_then(|f| f.name.as_deref()), Some("Accent"));
     }
 
     #[test]
@@ -756,7 +927,7 @@ mod tests {
                 assert_eq!(preset.revision, 1);
                 assert_eq!(preset.provenance.license, "MIT OR Apache-2.0");
                 assert!(!preset.provenance.author.is_empty());
-                assert_eq!(preset.provenance.source, "assets/appearances/starter_pack.rs");
+                assert_eq!(preset.provenance.source, "crates/doc/embedded/assets/appearances/starter_pack.rs");
                 assert_eq!(find(preset.id), Some(preset));
                 assert_eq!(find(preset.name), Some(preset));
             }

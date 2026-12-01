@@ -23,6 +23,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use solidcore::error::nurbs::nlib_number;
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve;
@@ -34,6 +35,7 @@ use solidcore::SolidError;
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 900;
@@ -97,7 +99,7 @@ fn dump(o: &mut Vec<f64>, c: &Curve) {
 /// The NLib status of a Rust error (`NL_ERROR.eno`).
 fn nl_status(e: &SolidError) -> f64 {
     match e {
-        SolidError::Nlib { code, .. } => f64::from(code.code()),
+        e if nlib_number(e).is_some() => f64::from(nlib_number(e).unwrap_or_default()),
         _ => -1.0,
     }
 }
@@ -105,7 +107,9 @@ fn nl_status(e: &SolidError) -> f64 {
 /// The `SmStatus` of a Rust error.
 fn sm_status(e: &SolidError) -> f64 {
     match e {
-        SolidError::Upstream { code, .. } => f64::from(*code),
+        e if solidcore::error::nurbs::upstream_status(e).is_some() => {
+            f64::from(solidcore::error::nurbs::upstream_status(e).unwrap_or(-1))
+        }
         _ => -1.0,
     }
 }
@@ -222,13 +226,13 @@ fn shape(rng: &mut Rng, count: usize, s: f64) -> Vec<[f64; 3]> {
         let p = match kind {
             0 => {
                 let a = 2.5 * t;
-                [a.cos(), a.sin(), 0.0]
+                [det::cos(a), det::sin(a), 0.0]
             }
             1 => {
                 let a = 6.0 * t;
-                [a.cos(), a.sin(), 0.3 * a]
+                [det::cos(a), det::sin(a), 0.3 * a]
             }
-            2 => [4.0 * t, (6.0 * t).sin(), 0.0],
+            2 => [4.0 * t, det::sin(6.0 * t), 0.0],
             3 => [3.0 * t, 1e-3 * rng.uniform(-1.0, 1.0), 1e-3 * rng.uniform(-1.0, 1.0)],
             4 => [t, if i % 2 == 0 { 0.0 } else { 0.4 }, 0.0],
             5 => [t, if i % 2 == 0 { 0.0 } else { 0.4 }, 0.2 * (i % 3) as f64],
@@ -246,8 +250,8 @@ fn shape(rng: &mut Rng, count: usize, s: f64) -> Vec<[f64; 3]> {
 
 fn scale(rng: &mut Rng) -> f64 {
     match rng.below(8) {
-        0 => 10f64.powi(rng.range_i64(-6, -2) as i32),
-        1 => 10f64.powi(rng.range_i64(2, 6) as i32),
+        0 => det::powi(10f64, rng.range_i64(-6, -2) as i32),
+        1 => det::powi(10f64, rng.range_i64(2, 6) as i32),
         _ => rng.uniform(0.5, 4.0),
     }
 }

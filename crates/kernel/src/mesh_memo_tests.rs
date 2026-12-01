@@ -1,5 +1,6 @@
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, measure};
+use solidcraft_geom::tess::EvaluateMesh as _;
 
 /// A plate with a row of holes and a rounded rim along one edge (so that it is no prism the 2D
 /// route would take), as a large body many small regions are cut from.
@@ -78,7 +79,7 @@ fn a_placed_copy_is_planned_as_its_original_moved() {
     let copies: Vec<Body> =
         (0..2).map(|_| crate::transform(&part, shift, Vec3::ZERO, Vec3::Z, angle).unwrap().with_display_share(&share, t)).collect();
     let tol = crate::MeshTolerance::display_of(part.size());
-    let original = part.mesh_plan(&tol).unwrap().evaluate();
+    let original = part.mesh_plan(&tol).unwrap().evaluate_mesh();
     for copy in &copies {
         let m = copy.mesh_of(&copy.mesh_plan(&tol).unwrap()).unwrap();
         assert_eq!(m.triangles, original.triangles);
@@ -88,4 +89,54 @@ fn a_placed_copy_is_planned_as_its_original_moved() {
         assert!(far < 1e-9, "{far}");
     }
     assert_eq!(share.0.plans.lock().unwrap().len(), 1, "planned once for both copies");
+}
+
+/// The mesh path is strict about its spec (an angle past the shaping's bound is refused, never
+/// clamped), and a mesh body gives its own triangles with nothing to report.
+#[test]
+fn export_mesh_refuses_a_spec_out_of_range_and_gives_a_mesh_bodys_own_triangles() {
+    let part = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+    let e = part.export_mesh(&MeshSpec { min_angle: 31.0, ..MeshSpec::chord(0.01) }).unwrap_err().to_string();
+    assert!(e.contains("smallest angle"), "{e}");
+    let tri = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+    let (mesh, stats) = tri.export_mesh(&MeshSpec::chord(0.01)).unwrap();
+    assert_eq!(mesh.triangles.len(), 4);
+    assert_eq!(stats, PlanStats::default());
+}
+
+/// Two meshes the same to the bit: points, triangles, edges and every edge flag.
+fn same_mesh(a: &Mesh, b: &Mesh) -> bool {
+    let bits = |p: &[Vec3]| p.iter().flat_map(|q| [q.x.to_bits(), q.y.to_bits(), q.z.to_bits()]).collect::<Vec<u64>>();
+    bits(&a.positions) == bits(&b.positions)
+        && bits(&a.normals) == bits(&b.normals)
+        && a.triangles == b.triangles
+        && a.tri_face == b.tri_face
+        && a.edges.len() == b.edges.len()
+        && a.edges.iter().zip(&b.edges).all(|(x, y)| bits(x) == bits(y))
+        && a.seams == b.seams
+        && a.smooth_edges == b.smooth_edges
+        && a.sharp_edges == b.sharp_edges
+        && a.edge_faces == b.edge_faces
+}
+
+/// The mesh a body's record gave lately (`mesh_cache`) is the mesh made afresh, to the bit, for
+/// the body and every copy sharing its record; a copy with split lines of its own, or another
+/// record, is never given it.
+#[test]
+fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
+    let body = plate();
+    let t = crate::MeshTolerance::chord((body.size() * 2e-3).max(1e-3));
+    let fresh = body.mesh_of(&body.mesh_plan(&t).unwrap()).unwrap();
+    let first = body.mesh(&t).unwrap();
+    let again = body.clone().mesh(&t).unwrap();
+    assert!(same_mesh(&first, &fresh) && same_mesh(&again, &fresh));
+    // Split along one of its edges on purpose: that edge is kept sharp, so its flags differ.
+    let line = fresh.edges.iter().position(|e| e.len() > 1).unwrap();
+    let split = body.clone().with_split_lines(Some(std::sync::Arc::new(vec![fresh.edges[line].clone()])));
+    let split_fresh = split.mesh_of(&split.mesh_plan(&t).unwrap()).unwrap();
+    assert!(same_mesh(&split.mesh(&t).unwrap(), &split_fresh));
+    assert!(same_mesh(&body.mesh(&t).unwrap(), &fresh), "the split copy's mesh is its own");
+    let other = box_solid(Vec3::ZERO, Vec3::new(300.0, 200.0, 3.0)).unwrap();
+    let ot = crate::MeshTolerance::chord((other.size() * 2e-3).max(1e-3));
+    assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
 }

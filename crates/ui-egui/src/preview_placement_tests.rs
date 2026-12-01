@@ -57,12 +57,12 @@ fn two_circle_cut_on_face(s: &mut Session, component: u64, occurrence: u64, face
     (commands, sketch)
 }
 
-/// The vertices the cut preview draws as the see-through red tool (`GpuScene::xray`: 28-byte
-/// records of position, normal and palette index), as their world bounds.
+/// The vertices the cut preview draws as the see-through red tool (`GpuScene::xray`: records of
+/// `TRI_SIZE` bytes, position first), as their world bounds.
 fn tool_bounds(xray: &[u8]) -> (Vec3, Vec3) {
-    assert!(!xray.is_empty() && xray.len().is_multiple_of(28), "the cut preview must draw its tool");
+    assert!(!xray.is_empty() && xray.len().is_multiple_of(crate::gpu::TRI_SIZE), "the cut preview must draw its tool");
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-    for record in xray.as_chunks::<28>().0 {
+    for record in xray.as_chunks::<{ crate::gpu::TRI_SIZE }>().0 {
         for k in 0..3 {
             let v = f32::from_le_bytes(record[k * 4..k * 4 + 4].try_into().unwrap()) as f64;
             lo[k] = lo[k].min(v);
@@ -105,6 +105,23 @@ fn extrude_cut_preview_on_a_face_sketch_in_a_translated_component_sits_at_the_sk
     assert_tool_at(&built, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
     // The sketch is anchored to the face of the placed body, as in the issue.
     let FeatureKind::Sketch { plane: PlaneRef::Face { .. }, .. } = s.doc.feature(sketch).unwrap().kind else { panic!("a sketch on a face") };
+}
+
+#[test]
+fn transform_face_preview_and_redefine_draw_the_placed_support() {
+    let (mut s, _, _) = ear(false);
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let params = |rise| json!({"body":"EarBlock","face":[30,30,10],"translate":[0,0,rise]});
+    let command = "solid.transform_face";
+    let check = |s: &Session, id: &str, p: Value, height: f64| {
+        let built = crate::preview::compute(s, &[(id.into(), p)], colors).unwrap();
+        assert!(built.layer.is_none(), "a face edit must not move the whole body as a GPU layer");
+        assert!(built.bounds.min.dist(Vec3::new(10.0, 20.0, 0.0)) < 1e-6, "{:?}", built.bounds);
+        assert!(built.bounds.max.dist(Vec3::new(50.0, 40.0, height)) < 1e-6, "{:?}", built.bounds);
+    };
+    check(&s, command, params(2), 12.0);
+    let feature = run(&mut s, command, params(2))["feature"].as_u64().unwrap();
+    check(&s, "timeline.redefine", json!({"feature":feature,"command":command,"params":params(4)}), 14.0);
 }
 
 /// #2103: the shape of the STEP repro — a component whose body was mirrored, placed as a copy

@@ -1,11 +1,14 @@
-//! Booleans of planar regions (lines, circular arcs and free-form curves) and the extrusion of
-//! planar material from them, both on SMLib's 2D boolean: each operand a sheet of planar faces
-//! built from its loops' own curves, combined as regions of the plane, its faces read back. The
-//! result's boundaries are the operands' curves, cut at their crossings and never refitted.
-//! Also the test of whether a record surface is a wall swept along a direction.
+//! Booleans of planar regions (lines, circular arcs and free-form curves), solidcore's
+//! ([`solidcore_ops::prism`]), and the extrusion of planar material from them on SMLib's 2D
+//! boolean: each operand a sheet of planar faces built from its loops' own curves, combined as
+//! regions of the plane, its faces read back. The result's boundaries are the operands' curves,
+//! cut at their crossings and never refitted. Also the test of whether a record surface is a wall
+//! swept along a direction.
 
 use solidcore_record::{Plane, Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
+
+pub use solidcore_record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 
 use crate::body::Body;
 use crate::{BoolOp, KernelError, Result};
@@ -18,28 +21,99 @@ pub const PLANAR_FIT_TOL: f64 = 1e-3;
 
 /// Boolean of planar regions bounded by straight lines, circular arcs and free-form segments,
 /// exact: every boundary of the result is a piece of a boundary of `a` or `b`, cut where it
-/// crosses the other (SMLib's 2D boolean). Disjoint results and retained islands are returned as
-/// separate regions. `tolerance` (mm, 1e-9 to 1) is how far apart a loop's segments may end and
-/// still close it.
+/// crosses the other. Disjoint results and retained islands are returned as separate regions, in
+/// a canonical order. `tolerance` (mm, 1e-9 to 1) is how far apart a loop's segments may end and
+/// still close it. solidcore's ([`solidcore_ops::prism::planar_regions_boolean`]).
 pub fn planar_regions_boolean(a: &[Region2], b: &[Region2], op: BoolOp, tolerance: f64) -> Result<Vec<Region2>> {
     crate::guard("planar region boolean", || {
-        if !tolerance.is_finite() || !(1e-9..=1.0).contains(&tolerance) {
-            return Err(KernelError::Invalid("planar boolean tolerance must be finite and between 1e-9 and 1 mm".into()));
-        }
-        check_regions(a.iter().chain(b), tolerance)?;
-        match (a.is_empty(), b.is_empty(), op) {
-            (true, _, BoolOp::Union) => return Ok(b.to_vec()),
-            (true, _, _) | (false, true, BoolOp::Intersect) => return Ok(Vec::new()),
-            (false, true, _) => return Ok(a.to_vec()),
-            _ => {}
-        }
-        let r = sheets::combine(&sheets::sheet(a, tolerance)?, &sheets::sheet(b, tolerance)?, op)?;
-        Ok(match r {
-            Some(sheet) => sheets::regions(&sheet, tolerance)?.regions,
-            None => Vec::new(),
+        solidcore_ops::prism::planar_regions_boolean(a, b, planar_operation(op), tolerance).map_err(planar_error)
+    })
+}
+
+/// The same planar boolean, with each result boundary's exact input sources alongside its
+/// segments. Unknown sources remain unknown; callers must not use them as certified names.
+pub fn planar_regions_boolean_with_history(a: &[Region2], b: &[Region2], op: BoolOp, tolerance: f64) -> Result<Vec<RegionWithHistory>> {
+    crate::guard("planar region boolean", || {
+        solidcore_ops::prism::planar_regions_boolean_with_history(a, b, planar_operation(op), tolerance).map_err(planar_error)
+    })
+}
+
+fn planar_operation(op: BoolOp) -> solidcore_ops::BooleanOp {
+    match op {
+        BoolOp::Union => solidcore_ops::BooleanOp::Union,
+        BoolOp::Cut => solidcore_ops::BooleanOp::Subtract,
+        BoolOp::Intersect => solidcore_ops::BooleanOp::Intersect,
+    }
+}
+
+fn planar_error(e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Argument => KernelError::Invalid("planar boolean tolerance must be finite and between 1e-9 and 1 mm".into()),
+        solidcore_ops::Error::Profile(_) => KernelError::Invalid(format!("planar boolean: {e}")),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("planar regions: {m}")),
+        e => KernelError::Failed(format!("planar regions: {e}")),
+    }
+}
+
+/// The channel between two walls filled as `options` asks, solidcore's
+/// ([`solidcore_ops::prism::fill_channel`]): each wall a chain of lines and arcs in a plane's
+/// coordinates from its toe, the depth measured along `depth_normal` (or from the chord between
+/// the toes). The inner `Err` is a fill the channel cannot take, with the size that builds.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for walls, a normal, contours or a depth the kernel refuses as input;
+/// [`KernelError::Failed`] for the kernel's other failures.
+pub fn fill_channel(
+    left: &[Seg2],
+    right: &[Seg2],
+    depth_normal: Option<Vec2>,
+    options: &FillOptions,
+) -> Result<std::result::Result<ChannelFill, FillRefusal>> {
+    crate::guard("channel fill", || {
+        solidcore_ops::prism::fill_channel(left, right, depth_normal, options).map_err(|e| match e {
+            solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument => KernelError::Invalid(format!("channel fill: {e}")),
+            solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("channel fill: {message}")),
+            e => KernelError::Failed(format!("channel fill: {e}")),
         })
     })
 }
+
+/// The depth margin the fill of the channel between `left` and `right` keeps from what a face
+/// touches, solidcore's ([`solidcore_ops::prism::fill_margin`]): for a caller that compares walls
+/// against the fill's own margin rather than computing it again.
+///
+/// # Errors
+/// [`KernelError::Internal`] for a kernel defect, [`KernelError::Failed`] for its other failures.
+pub fn fill_margin(left: &[Seg2], right: &[Seg2]) -> Result<f64> {
+    crate::guard("fill margin", || {
+        solidcore_ops::prism::fill_margin(left, right).map_err(|e| match e {
+            solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("fill margin: {message}")),
+            e => KernelError::Failed(format!("fill margin: {e}")),
+        })
+    })
+}
+
+/// `left` and `right` (each one line or one arc, in a plane's coordinates) cut back to the line
+/// touching both from `up`'s side, the face `below` that line, solidcore's
+/// ([`solidcore_ops::prism::bridge_walls`]): each wall from where the line touches it (its toe)
+/// down to where the walls meet or come nearest, ready for [`fill_channel`]. The inner `Err` is
+/// a pair the kernel refuses with a reason ([`FillFailure::NoTouchingLine`],
+/// [`FillFailure::FaceBelowRoot`] with the depth that builds).
+///
+/// # Errors
+/// [`KernelError::Invalid`] for walls, a side or a depth the kernel refuses as input;
+/// [`KernelError::Failed`] for the kernel's other failures.
+pub fn bridge_walls(left: &Seg2, right: &Seg2, up: Vec2, below: f64) -> Result<std::result::Result<BridgedWalls, FillRefusal>> {
+    crate::guard("bridge walls", || {
+        solidcore_ops::prism::bridge_walls(left, right, up, below).map_err(|e| match e {
+            solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument => KernelError::Invalid(format!("bridge walls: {e}")),
+            solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("bridge walls: {message}")),
+            e => KernelError::Failed(format!("bridge walls: {e}")),
+        })
+    })
+}
+
+pub use solidcore_ops::prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 
 /// Each loop closed within ten times `tol` and within the segment budget, each segment finite
 /// and of some length (a line's ends apart, an arc of a positive radius turning at most once).
@@ -200,7 +274,7 @@ mod sheets {
     }
 
     /// `a` and `b` combined by `op`; `None` when nothing is left.
-    pub(super) fn combine(a: &Brep, b: &Brep, op: BoolOp) -> Result<Option<Brep>> {
+    fn combine(a: &Brep, b: &Brep, op: BoolOp) -> Result<Option<Brep>> {
         let op = match op {
             BoolOp::Union => BooleanOp::Union,
             BoolOp::Cut => BooleanOp::Subtract,

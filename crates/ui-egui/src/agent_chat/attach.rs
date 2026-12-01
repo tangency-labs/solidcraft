@@ -1,8 +1,10 @@
-//! Files a person adds to a message (the + button, a drop on the chat, a paste): pictures go to the
-//! agent with it, text files go in as text, PDFs go as documents to agents that take them, CAD
-//! files are imported into the design, and any other file is named by reference (its type, size
-//! and place on this machine) for the agent to read with its own tools. The agent is told what
-//! arrived. Each file is checked and bounded before it is kept; a refused one says why.
+//! Files a person adds to a message (the + button, a drop on the chat, a paste). To an endpoint,
+//! which has no tool that opens a file: pictures and PDFs go with the message, text files go in
+//! as text, CAD files are imported into the design, and any other file is refused ([`read`]). A
+//! coding agent reads with tools of its own, so to one every file and folder goes by its path
+//! (its type, size and place on this machine; [`reference`], [`folder`]), however many there are.
+//! The agent is told what arrived. Each file is checked and bounded before it is kept; a refused
+//! one says why.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,13 +24,15 @@ fn failed(name: &str, e: impl std::fmt::Display) -> String {
     refused("ui.agent_chat_file_error", name, &[("error", &e.to_string())])
 }
 
-/// Most files on one message.
+/// Most files whose contents go with one message.
 pub const MAX_FILES: usize = 8;
+/// Most files and folders on one message to a coding agent, where they go by their path.
+pub const MAX_ON_MESSAGE: usize = 200;
 /// Largest picture file read, before it is scaled down.
 const MAX_PICTURE_BYTES: u64 = 40 * 1024 * 1024;
 /// Largest text file sent in full.
 const MAX_TEXT_BYTES: u64 = 256 * 1024;
-/// Largest PDF sent as a document; a bigger one goes by reference.
+/// Largest PDF sent as a document; a bigger one is refused.
 const MAX_PDF_BYTES: u64 = 12 * 1024 * 1024;
 /// A picture's longer side is scaled down to this before it is sent.
 pub const MAX_SIDE: u32 = 2048;
@@ -48,7 +52,7 @@ const PICTURE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif
 const TEXT_EXTS: &[&str] = &["svg", "txt", "md", "markdown", "json", "csv", "tsv", "yaml", "yml", "toml", "xml", "log", "ini", "cfg"];
 /// CAD files and meshes, imported into the design (the file picker's list; [`kind`] asks the
 /// importers themselves).
-const CAD_EXTS: &[&str] = &["step", "stp", "igs", "iges", "FCStd", "3dm", "stl", "3mf", "obj", "glb", "gltf"];
+const CAD_EXTS: &[&str] = &["step", "stp", "igs", "iges", "FCStd", "3dm", "stl", "3mf", "obj", "glb", "gltf", "usd", "usda", "usdc", "usdz"];
 
 /// Every extension the file picker lists first, pictures first (any other file can be chosen too).
 pub fn extensions() -> Vec<&'static str> {
@@ -62,7 +66,7 @@ pub enum Kind {
     Text,
     Cad,
     Pdf,
-    /// Anything else, attached by reference.
+    /// Anything else: to a coding agent by its path, to an endpoint not at all.
     Other,
 }
 
@@ -99,6 +103,11 @@ pub enum Content {
         size: u64,
         mime: &'static str,
     },
+    /// A folder a coding agent is pointed to: where it is, nothing of what it holds (it lists it
+    /// itself; counting a large folder on a network share would keep the message waiting).
+    Folder {
+        path: PathBuf,
+    },
     /// A CAD file imported into the design as its own component.
     Imported,
 }
@@ -121,8 +130,15 @@ impl Attachment {
     pub fn is_picture(&self) -> bool {
         matches!(self.content, Content::Picture { .. })
     }
+    /// The agent is told where it is, not given it: it costs the message no more than its line.
+    pub fn by_place(&self) -> bool {
+        matches!(self.content, Content::Reference { .. } | Content::Folder { .. })
+    }
     /// The chip's mark for a file with no thumbnail: its extension, in capitals, cut to fit.
     pub fn mark(&self) -> String {
+        if matches!(self.content, Content::Folder { .. }) {
+            return String::new();
+        }
         let ext = Path::new(&self.name).extension().and_then(|e| e.to_str()).unwrap_or("");
         ext.chars().take(4).collect::<String>().to_uppercase()
     }
@@ -132,6 +148,22 @@ impl Attachment {
 fn mime_of(path: &Path) -> &'static str {
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "heic" | "heif" => "image/heic",
+        "svg" => "image/svg+xml",
+        "txt" | "log" | "ini" | "cfg" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "json" => "application/json",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "xml" => "application/xml",
         "pdf" => "application/pdf",
         "zip" => "application/zip",
         "7z" => "application/x-7z-compressed",
@@ -145,6 +177,7 @@ fn mime_of(path: &Path) -> &'static str {
         "3mf" => "model/3mf",
         "gltf" => "model/gltf+json",
         "glb" => "model/gltf-binary",
+        "usdz" => "model/vnd.usdz+zip",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -191,7 +224,9 @@ pub(crate) fn name_of(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string_lossy().to_string())
 }
 
-/// Read a picture or text file for a message. CAD files are imported by the caller, not read here.
+/// Read a picture, text file or PDF for a message to an endpoint, which has no tool that opens a
+/// file: any other file, and a PDF too big to send, is refused. CAD files are imported by the
+/// caller, not read here.
 pub fn read(path: &Path) -> Result<Attachment, String> {
     let name = name_of(path);
     let meta = std::fs::metadata(path).map_err(|e| failed(&name, e))?;
@@ -217,20 +252,50 @@ pub fn read(path: &Path) -> Result<Attachment, String> {
         Kind::Cad => Err(refused("ui.agent_chat_file_cad_not_read", &name, &[])),
         Kind::Pdf => {
             let path = absolute(path);
-            // Too big to send: the agent is pointed to it instead.
             if meta.len() > MAX_PDF_BYTES {
-                return Ok(Attachment { id: 0, name, content: Content::Reference { path, size: meta.len(), mime: "application/pdf" }, thumb: None });
+                return Err(refused("ui.agent_chat_file_pdf_too_big", &name, &[("max", &(MAX_PDF_BYTES / 1024 / 1024).to_string())]));
             }
-            let bytes = std::fs::read(&path).map_err(|e| failed(&name, e))?;
+            // The limit holds for what is read, too: a file that grew since `meta` is refused.
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path).and_then(|f| f.take(MAX_PDF_BYTES + 1).read_to_end(&mut bytes)).map_err(|e| failed(&name, e))?;
+            if bytes.len() as u64 > MAX_PDF_BYTES {
+                return Err(refused("ui.agent_chat_file_pdf_too_big", &name, &[("max", &(MAX_PDF_BYTES / 1024 / 1024).to_string())]));
+            }
             Ok(Attachment { id: 0, name, content: Content::Pdf { bytes: Arc::new(bytes), path }, thumb: None })
         }
         Kind::Other if matches!(path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("heic" | "heif")) => {
             Err(refused("ui.agent_chat_file_heic", &name, &[]))
         }
-        Kind::Other => {
-            Ok(Attachment { id: 0, name, content: Content::Reference { path: absolute(path), size: meta.len(), mime: mime_of(path) }, thumb: None })
-        }
+        Kind::Other => Err(refused("ui.agent_chat_file_kinds_endpoint", &name, &[])),
     }
+}
+
+/// A file for a coding agent, whatever its kind: its type, size and path. Nothing of it is read,
+/// so the agent gets it whole, at full size, with its own tools.
+pub fn reference(path: &Path) -> Result<Attachment, String> {
+    let name = name_of(path);
+    let meta = std::fs::metadata(path).map_err(|e| failed(&name, e))?;
+    if !meta.is_file() {
+        return Err(refused("ui.agent_chat_file_not_a_file", &name, &[]));
+    }
+    Ok(Attachment { id: 0, name, content: Content::Reference { path: absolute(path), size: meta.len(), mime: mime_of(path) }, thumb: None })
+}
+
+/// A folder's name on its chip and in the message: its own name, marked as a folder.
+pub(crate) fn folder_name(path: &Path) -> String {
+    format!("{}/", name_of(path).trim_end_matches(['/', '\\']))
+}
+
+/// A folder for a coding agent: it is told where the folder is and lists it with its own tools.
+/// Nothing in it is read here.
+pub fn folder(path: &Path) -> Result<Attachment, String> {
+    let name = folder_name(path);
+    let meta = std::fs::metadata(path).map_err(|e| failed(&name, e))?;
+    if !meta.is_dir() {
+        return Err(failed(&name, "not a folder"));
+    }
+    Ok(Attachment { id: 0, name, content: Content::Folder { path: absolute(path) }, thumb: None })
 }
 
 /// The path as an absolute one, so the agent (working in another folder) finds the file.
@@ -261,11 +326,14 @@ fn picture_within(name: String, bytes: &[u8], limit: usize) -> Result<Attachment
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(1024 * 1024 * 1024);
     reader.limits(limits);
-    let img = reader.decode().map_err(|e| failed(&name, e))?;
+    let (img, turned) = solidcraft_engine::upright_image::decode_upright(reader).map_err(|e| failed(&name, e))?;
     if img.width() == 0 || img.height() == 0 {
         return Err(refused("ui.agent_chat_file_empty_picture", &name, &[]));
     }
+    // A picture the EXIF orientation turned is sent as the upright pixels: its own bytes would show
+    // it on its side to a reader that ignores the tag, with the size of the turned picture (#19138).
     if let Some(mime) = mime
+        && !turned
         && img.width().max(img.height()) <= MAX_SIDE
         && bytes.len() <= limit
     {
@@ -334,6 +402,24 @@ fn thumbnail(img: &image::DynamicImage) -> Option<Arc<egui::ColorImage>> {
     Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied(size, t.as_raw())))
 }
 
+/// Add a file's text to the message under `head`, within the `left` characters shared by the
+/// files: whole when it fits; cut, saying how much is missing, when it doesn't; named only when
+/// nothing is left.
+fn fit(out: &mut String, left: &mut usize, head: &str, text: &str) {
+    let t = text.trim_end();
+    let len = t.chars().count();
+    if *left == 0 {
+        *out += &format!("\n\n{head}: left out, the message is at its size limit.");
+    } else if len <= *left {
+        *out += &format!("\n\n{head}:\n```\n{t}\n```");
+        *left -= len;
+    } else {
+        let kept: String = t.chars().take(*left).collect();
+        *out += &format!("\n\n{head} (cut: {} more characters left out):\n```\n{kept}\n```", len - *left);
+        *left = 0;
+    }
+}
+
 /// What the message says about its files, after the person's words: the text files' text, and the
 /// pictures and imported parts by name (the agent sees the pictures themselves as images).
 /// `pictures_sent` and `documents_sent`: whether this agent takes pictures and PDFs. The text files share `budget` characters
@@ -353,21 +439,8 @@ pub fn note(files: &[Attachment], pictures_sent: bool, documents_sent: bool, bud
     let mut left = budget;
     for f in files {
         match &f.content {
-            Content::Text(t) => {
-                let t = t.trim_end();
-                let len = t.chars().count();
-                if left == 0 {
-                    out += &format!("\n\nAttached file `{}`: left out, the message is at its size limit.", f.name);
-                } else if len <= left {
-                    out += &format!("\n\nAttached file `{}`:\n```\n{t}\n```", f.name);
-                    left -= len;
-                } else {
-                    let kept: String = t.chars().take(left).collect();
-                    out += &format!("\n\nAttached file `{}` (cut: {} more characters left out):\n```\n{kept}\n```", f.name, len - left);
-                    left = 0;
-                }
-            }
-            Content::Pdf { path, bytes } if documents_sent => {
+            Content::Text(t) => fit(&mut out, &mut left, &format!("Attached file `{}`", f.name), t),
+            Content::Pdf { path, bytes, .. } if documents_sent => {
                 out += &format!(
                     "\n\nAttached PDF `{}` ({}, at {}): sent with this message as a document.",
                     f.name,
@@ -375,7 +448,7 @@ pub fn note(files: &[Attachment], pictures_sent: bool, documents_sent: bool, bud
                     path.display()
                 );
             }
-            // An agent that takes no documents is pointed to the file, as for any other file.
+            // An agent that takes no documents is pointed to the file.
             Content::Pdf { path, bytes } => {
                 out += &format!(
                     "\n\nAttached file `{}` (PDF, {}, at {}): read it with your own tools; it is not in this message.",
@@ -392,6 +465,13 @@ pub fn note(files: &[Attachment], pictures_sent: bool, documents_sent: bool, bud
                     path.display()
                 );
             }
+            Content::Folder { path } => {
+                out += &format!(
+                    "\n\nAttached folder `{}` (at {}): read it with your own tools; its files are not in this message.",
+                    f.name,
+                    path.display()
+                );
+            }
             Content::Imported => out += &format!("\n\n(I added `{}` to the design as a component of its own.)", f.name),
             Content::Picture { .. } => {}
         }
@@ -405,7 +485,7 @@ pub fn parts(files: &[Attachment], pictures: bool, documents: bool) -> Vec<Promp
         .iter()
         .filter_map(|f| match &f.content {
             Content::Picture { mime, bytes, .. } if pictures => Some(PromptPart::Image { mime: (*mime).to_string(), base64: backend::base64(bytes) }),
-            Content::Pdf { bytes, path } if documents => Some(PromptPart::Document {
+            Content::Pdf { bytes, path, .. } if documents => Some(PromptPart::Document {
                 name: f.name.clone(),
                 uri: file_uri(path),
                 mime: "application/pdf".to_string(),
@@ -429,6 +509,26 @@ mod tests {
 
     fn png(path: &Path, w: u32, h: u32) {
         image::RgbaImage::from_pixel(w, h, image::Rgba([200, 30, 30, 255])).save(path).unwrap();
+    }
+
+    /// #19138: a photo stored turned (EXIF orientation 6) is attached upright: its size and its chip
+    /// are the turned picture's, and it is sent as upright pixels, not as its own bytes that carry the tag.
+    #[test]
+    fn a_photo_with_an_exif_orientation_is_attached_upright() {
+        let plain = picture_within("plain.jpg".into(), &crate::test_pictures::jpeg(40, 60, None), MAX_SENT_BYTES).unwrap();
+        let tagged = picture_within("exif6.jpg".into(), &crate::test_pictures::jpeg(60, 40, Some(6)), MAX_SENT_BYTES).unwrap();
+        let (Content::Picture { size: plain_size, bytes: plain_bytes, .. }, Content::Picture { size: tagged_size, bytes: tagged_bytes, .. }) =
+            (&plain.content, &tagged.content)
+        else {
+            panic!("pictures")
+        };
+        assert_eq!((*plain_size, *tagged_size), ([40, 60], [40, 60]));
+        assert_eq!(plain_bytes.as_slice(), &crate::test_pictures::jpeg(40, 60, None)[..], "an untagged photo goes as its own bytes");
+        assert_ne!(tagged_bytes.as_slice(), &crate::test_pictures::jpeg(60, 40, Some(6))[..], "a tagged one is sent as upright pixels");
+        let sent = image::load_from_memory(tagged_bytes).unwrap();
+        assert_eq!((sent.width(), sent.height()), (40, 60));
+        let thumb = tagged.thumb.as_ref().expect("a chip");
+        assert!(thumb.size[1] > thumb.size[0], "the chip is portrait: {:?}", thumb.size);
     }
 
     #[test]
@@ -616,39 +716,96 @@ mod tests {
         assert!(matches!(&p[0], PromptPart::Image { mime, base64 } if mime == "image/png" && base64.starts_with("iVBORw0KGgo")));
     }
 
-    /// Any file that is neither a picture, text, CAD nor a PDF is named by reference (what it is,
-    /// its size and its place) instead of refused; the agent reads it with its own tools.
+    /// An endpoint has no tool that opens a file: any file that is neither a picture, text, CAD
+    /// nor a PDF is refused, saying what can go (a coding agent gets it by its path, see
+    /// `a_file_by_its_path_is_left_whole`).
     #[test]
-    fn other_files_go_by_reference() {
+    fn other_files_are_refused_for_an_endpoint() {
         crate::i18n::install();
         let d = dir("reference");
         let zip = d.join("fixtures.zip");
         std::fs::write(&zip, vec![0u8; 3000]).unwrap();
         let dxf = d.join("outline.DXF");
         std::fs::write(&dxf, b"0\nSECTION\n").unwrap();
-        let a = read(&zip).unwrap();
-        let Content::Reference { path, size, mime } = &a.content else { panic!("a reference") };
-        assert_eq!((*size, *mime), (3000, "application/zip"));
-        assert!(path.is_absolute() && path.ends_with("fixtures.zip"));
-        assert!(a.thumb.is_none() && a.mark() == "ZIP");
-        assert!(matches!(read(&dxf).unwrap().content, Content::Reference { mime: "image/vnd.dxf", .. }), "by extension, in any case");
         let bare = d.join("LICENSE_BLOB");
         std::fs::write(&bare, b"x").unwrap();
-        assert!(matches!(read(&bare).unwrap().content, Content::Reference { mime: "application/octet-stream", .. }), "no extension");
-        let files = vec![a];
-        let n = note(&files, true, true, usize::MAX);
-        assert!(n.contains("Attached file `fixtures.zip` (application/zip, 3 KB, at "), "{n}");
-        assert!(n.contains("fixtures.zip): read it with your own tools"), "{n}");
-        assert!(parts(&files, true, true).is_empty(), "a reference sends nothing but the note");
+        for file in [&zip, &dxf, &bare] {
+            let e = read(file).unwrap_err();
+            assert!(e.contains("PDFs") && e.contains("CAD files"), "says what can go: {e}");
+        }
+        assert!(read(&zip).unwrap_err().starts_with("fixtures.zip: "));
         assert!(read(&d).unwrap_err().contains("not a file"), "a folder is refused");
         assert!(read(&d.join("missing.bin")).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A PDF goes whole as a document to an agent that takes them (and is named with its place);
-    /// to one that doesn't, and when it is too big to send, the agent is pointed to the file.
+    /// For a coding agent, a file of any kind goes by its path: nothing of it is read, and the
+    /// message points the agent to it.
     #[test]
-    fn pdfs_go_as_documents_or_by_reference() {
+    fn a_file_by_its_path_is_left_whole() {
+        crate::i18n::install();
+        let d = dir("place");
+        let photo = d.join("IMG_0001.JPG");
+        image::RgbImage::from_pixel(64, 48, image::Rgb([90, 90, 90])).save_with_format(&photo, image::ImageFormat::Jpeg).unwrap();
+        let size = std::fs::metadata(&photo).unwrap().len();
+        let a = reference(&photo).unwrap();
+        let Content::Reference { path, size: s, mime } = &a.content else { panic!("a reference: {:?}", a.content) };
+        assert_eq!((*s, *mime), (size, "image/jpeg"), "its own size");
+        assert!(path.is_absolute() && a.thumb.is_none() && a.by_place());
+        let n = note(std::slice::from_ref(&a), true, true, usize::MAX);
+        assert!(n.contains("Attached file `IMG_0001.JPG` (image/jpeg, "), "{n}");
+        assert!(n.contains("IMG_0001.JPG): read it with your own tools; it is not in this message."), "{n}");
+        assert!(parts(&[a], true, true).is_empty(), "nothing but the note");
+        let notes = d.join("brief.md");
+        std::fs::write(&notes, "wall 2 mm").unwrap();
+        assert!(matches!(reference(&notes).unwrap().content, Content::Reference { mime: "text/markdown", .. }), "text goes by its path too");
+        let heic = d.join("photo.heic");
+        std::fs::write(&heic, b"....ftypheic").unwrap();
+        assert!(matches!(reference(&heic).unwrap().content, Content::Reference { mime: "image/heic", .. }), "the agent's tools may read it");
+        let zip = d.join("fixtures.zip");
+        std::fs::write(&zip, vec![0u8; 3000]).unwrap();
+        let z = reference(&zip).unwrap();
+        assert!(matches!(z.content, Content::Reference { size: 3000, mime: "application/zip", .. }) && z.mark() == "ZIP");
+        let dxf = d.join("outline.DXF");
+        std::fs::write(&dxf, b"0\nSECTION\n").unwrap();
+        assert!(matches!(reference(&dxf).unwrap().content, Content::Reference { mime: "image/vnd.dxf", .. }), "by extension, in any case");
+        let bare = d.join("LICENSE_BLOB");
+        std::fs::write(&bare, b"x").unwrap();
+        assert!(matches!(reference(&bare).unwrap().content, Content::Reference { mime: "application/octet-stream", .. }), "no extension");
+        assert!(reference(&d).unwrap_err().contains("not a file"));
+        assert!(reference(&d.join("missing.jpg")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder goes by its path alone: nothing in it is listed, counted or read (a large folder on
+    /// a network share would keep the message waiting), and the agent lists it itself.
+    #[test]
+    fn a_folder_goes_by_its_path() {
+        crate::i18n::install();
+        let d = dir("folder");
+        let photos = d.join("site photos");
+        std::fs::create_dir_all(photos.join("raw")).unwrap();
+        std::fs::write(photos.join("A.jpg"), vec![0u8; 1024]).unwrap();
+        let a = folder(&photos).unwrap();
+        assert_eq!(a.name, "site photos/");
+        assert!(a.by_place() && a.mark().is_empty());
+        let Content::Folder { path } = &a.content else { panic!("a folder: {:?}", a.content) };
+        assert!(path.is_absolute() && path.ends_with("site photos"));
+        let n = note(std::slice::from_ref(&a), true, true, usize::MAX);
+        assert!(n.contains("Attached folder `site photos/` (at "), "{n}");
+        assert!(n.contains("site photos): read it with your own tools; its files are not in this message."), "{n}");
+        assert!(!n.contains("A.jpg") && !n.contains("raw"), "nothing in it is listed: {n}");
+        assert!(parts(&[a], true, true).is_empty());
+        assert!(folder(&photos.join("A.jpg")).is_err(), "a file is not a folder");
+        assert!(folder(&d.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A PDF goes whole as a document (and is named with its place), whatever is in it: a scan or a
+    /// drawing too. One too big to send is refused.
+    #[test]
+    fn pdfs_go_as_documents() {
+        crate::i18n::install();
         let d = dir("pdf");
         let pdf = d.join("brief 1.pdf");
         std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
@@ -667,9 +824,10 @@ mod tests {
         assert!(n.contains("(PDF, 15 bytes, at ") && n.contains("read it with your own tools"), "{n}");
         let big = d.join("drawing set.pdf");
         std::fs::write(&big, vec![b'x'; usize::try_from(MAX_PDF_BYTES).unwrap() + 1]).unwrap();
-        let b = read(&big).unwrap();
-        assert!(matches!(b.content, Content::Reference { mime: "application/pdf", .. }), "too big to send: by reference");
-        assert!(parts(&[b], true, true).is_empty());
+        assert!(read(&big).unwrap_err().contains("at most 12 MB"), "too big to send");
+        let full = d.join("full.pdf");
+        std::fs::write(&full, vec![b'x'; usize::try_from(MAX_PDF_BYTES).unwrap()]).unwrap();
+        assert!(matches!(read(&full).map(|a| a.content), Ok(Content::Pdf { bytes, .. }) if bytes.len() as u64 == MAX_PDF_BYTES), "at the limit");
         let _ = std::fs::remove_dir_all(&d);
     }
 

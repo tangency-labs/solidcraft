@@ -20,6 +20,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use solidcore::error::nurbs::nlib_number;
 use solidcore::nurbs::crv_adv::p1::BARE_FLAG_REASON;
 use solidcore::nurbs::crv_basic::{ConicType, Curve};
 use solidcore::nurbs::crv_common::{circ_arc, Arc};
@@ -31,6 +32,7 @@ use solidcore::{SolidError, Vec3};
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 1500;
@@ -167,7 +169,7 @@ fn to_output(flat: &[f64]) -> Result<Output, HarnessError> {
 /// `-1` for anything else.
 fn status(e: &SolidError) -> f64 {
     match e {
-        SolidError::Nlib { code, .. } => f64::from(code.code()),
+        e if nlib_number(e).is_some() => f64::from(nlib_number(e).unwrap_or_default()),
         SolidError::NotConverged { operation, .. } if operation.starts_with("nurbs::bezier") => {
             1000.0
         }
@@ -219,9 +221,9 @@ fn gen_frame(rng: &mut Rng) -> [[f64; 3]; 3] {
         rng.uniform(0.0, std::f64::consts::TAU),
         rng.uniform(0.0, std::f64::consts::TAU),
     );
-    let (sa, ca) = a.sin_cos();
-    let (sb, cb) = b.sin_cos();
-    let (sc, cc) = c.sin_cos();
+    let (sa, ca) = det::sin_cos(a);
+    let (sb, cb) = det::sin_cos(b);
+    let (sc, cc) = det::sin_cos(c);
     [
         [ca * cb, ca * sb * sc - sa * cc, ca * sb * cc + sa * sc],
         [sa * cb, sa * sb * sc + ca * cc, sa * sb * cc - ca * sc],
@@ -333,8 +335,8 @@ fn gen_freeform(rng: &mut Rng, pl: &Plane) -> InlineCrv {
             let w = rational.then(|| rng.uniform(0.5, 2.0));
             let c = pl.cpt(x, y, w);
             let step = scale * rng.uniform(0.5, 1.5);
-            x += step * ang.cos();
-            y += step * ang.sin();
+            x += step * det::cos(ang);
+            y += step * det::sin(ang);
             ang += rng.uniform(-turn, turn);
             c
         })
@@ -362,7 +364,7 @@ fn gen_line(rng: &mut Rng, pl: &Plane) -> InlineCrv {
     }
     let cpts = ts
         .iter()
-        .map(|&t| pl.cpt(t * len * ang.cos(), t * len * ang.sin(), None))
+        .map(|&t| pl.cpt(t * len * det::cos(ang), t * len * det::sin(ang), None))
         .collect();
     InlineCrv {
         cpts,
