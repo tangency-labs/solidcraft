@@ -1597,6 +1597,26 @@ fn a_turned_views_label_reads_its_angle() {
     assert_eq!(d.label_text(front).as_deref(), Some("VIEW B 90°"));
 }
 
+/// A flat pattern view's label never gives its turn (#23254): a blank has no natural orientation, so
+/// a flat pattern view turned 14.63° reads as an unturned one, and the turn alone doesn't make it need
+/// a letter. A base view turned as far still reads its angle.
+#[test]
+fn a_flat_pattern_views_label_never_reads_its_turn() {
+    let (mut d, _, flat_view) = flat(QuarterTurn::None);
+    let base = d.views.iter().find(|view| matches!(view.kind, ViewKind::Base { .. })).unwrap().id;
+    let unturned = (d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view));
+    view_mut(&mut d, flat_view).rotation = 14.63;
+    view_mut(&mut d, base).rotation = 14.63;
+    assert!(!d.view(flat_view).unwrap().shows_turn());
+    assert_eq!((d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view)), unturned);
+    d.give_letter(flat_view).unwrap();
+    assert!(d.label_text(flat_view).is_none_or(|label| !label.contains('°')), "{:?}", d.label_text(flat_view));
+    assert!(d.view(base).unwrap().shows_turn());
+    d.give_letter(base).unwrap();
+    assert_eq!(d.label_text(base).as_deref(), Some("VIEW A 14.63°"));
+    d.validate().unwrap();
+}
+
 /// A view's hidden bodies (#22107) save in its settings as `{path, body}`, a left-out `path` reading
 /// as `[]`, follow down its chain until a view sets its own (`[]` hides none), and read back as the
 /// same bytes. A drawing saved before them reads unchanged and saves no `hide_bodies`. Their limits

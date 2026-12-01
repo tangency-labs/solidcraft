@@ -609,13 +609,20 @@ impl View {
     /// needs one (ISO 128-30). A pictorial view needs none either: no arrow or cutting line points at
     /// it, so nothing names it by its letter. An auxiliary view needs one: it is placed at a point,
     /// apart from any of the four projection places. Each later kind of view placed apart (detail)
-    /// adds its arm here. A turned view needs one, of any kind: its label is where its angle is read.
+    /// adds its arm here. A turned view needs one ([`Self::shows_turn`]): its label is where its angle is read.
     pub fn needs_letter(&self) -> bool {
-        self.rotation != 0.0
+        self.shows_turn()
             || matches!(
                 (&self.kind, self.place),
                 (ViewKind::Projected { .. }, ViewPlace::At(_)) | (ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Detail { .. }, _)
             )
+    }
+
+    /// Whether its label gives its turn: when it is turned, unless it is a flat pattern view. A blank
+    /// has no natural orientation, so its angle on the sheet says nothing, and a turned flat pattern
+    /// view reads as an unturned one (#23254).
+    pub fn shows_turn(&self) -> bool {
+        self.rotation != 0.0 && !matches!(self.kind, ViewKind::Flat { .. })
     }
 }
 
@@ -1066,7 +1073,7 @@ impl Drawing {
     }
 
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
-    /// its turn when it is turned (`VIEW B 30°`, to two decimals at most), its name, then its scale
+    /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name, then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
     /// it (`SCALE 2:1`). None when it draws no label: it has none, doesn't need one, is hidden, or
     /// shows no part.
@@ -1075,7 +1082,7 @@ impl Drawing {
         let label = view.label.as_ref().filter(|label| label.shown)?;
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
-        let turn = (view.rotation != 0.0).then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
+        let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
         let letter = label.show_letter.then(|| after(&label.words, label.letter.clone()));
         let lines: Vec<String> = [
             match (letter, turn) {
