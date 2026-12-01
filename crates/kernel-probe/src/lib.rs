@@ -431,7 +431,7 @@ impl HeldKernel for ProbeKernel {
         if stored.version != VERSION {
             return Some(Err(BackendError::Invalid(format!("a body of {}, not {VERSION}", stored.version))));
         }
-        let values: Vec<f64> = stored.bytes.chunks_exact(8).filter_map(|c| c.try_into().ok().map(f64::from_le_bytes)).collect();
+        let values: Vec<f64> = stored.bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
         let body = match values[..] {
             [a, b, c, d, e, f] if stored.bytes.len() == 48 => ProbeBox::new([a, b, c], [d, e, f]),
             _ => None,
