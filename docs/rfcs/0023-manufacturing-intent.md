@@ -98,6 +98,8 @@ The print bed is the body's lowest point along the print direction, and layer bo
 
 Each kind of intent is a module in the engine. A kind names the modes it applies to, detects suggestions from the model, draws its overlay shapes, and applies itself to an export copy, returning warnings. Kinds are listed in one registry. Adding a kind is one new module plus one registry line, with no change to the core, the file format, the commands or the export hook.
 
+The registry is keyed by a kind's string id, and a kind's values are typed but serializable data, so core code never matches on a closed list of kinds. That shape leaves room for a plugin to register a kind later, through a reviewed plugin API of its own. This RFC adds no plugin API: the intent layer is process-neutral core, and the first kinds ship in the engine.
+
 ### 4.4 One part, several processes
 
 An item can hold a value for each mode, and the active mode picks which one applies. Items that only make sense under one mode (a print bridge) hold a single value and are inactive under the others.
@@ -124,6 +126,15 @@ Detection reads the exact B-rep, never a mesh. For the current print direction i
 Each finding is a **suggested bridge**: the plane, the outline to cover, and the face names involved. Detection is deterministic and runs on demand and while intent is shown; it does not run on every edit.
 
 A bridge's floor always fills one whole layer. It starts at the step plane, and its top snaps up to the next layer boundary at or above the step plus one layer height. Layer boundaries are multiples of the layer height from the print bed, which is the body's lowest point along the print direction. So an off-grid step can never yield a floor the slicer drops. The floor is therefore between one and two layer heights thick. It covers the bridge's outline.
+
+A bridge has a **style**, under FDM:
+
+| Style | What gets printed | When it is the default |
+|---|---|---|
+| Criss-cross (no drilling, 2 layers) | Sequential bridging. Layer 1 bridges across the larger opening in one direction and leaves a slot as wide as the hole. Layer 2 bridges at 90 degrees and leaves a square the size of the hole. The round hole carries on above it, so nothing needs drilling out. | The hole is at least two extrusion widths across. |
+| Floor (drill out) | One whole layer that covers the hole, drilled or pushed out after printing. | Smaller holes, where a slot that narrow wouldn't bridge cleanly. |
+
+Both styles use the same layer snapping. Both draw as the same translucent green solid (criss-cross as two stacked slabs), and both are applied only to the export copy. The style is a per-item value, so a person can change it for any hole.
 
 Each bridge has one of three states.
 
