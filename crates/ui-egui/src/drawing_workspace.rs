@@ -1520,6 +1520,35 @@ mod tests {
         h.app.session.open_drawing
     }
 
+    /// A placed dimension that reads the view's foreshortened length can be switched to the
+    /// model's true length, and back, from its options (#23014).
+    #[test]
+    fn a_placed_dimension_switches_between_projected_and_true_readings() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","orientation":"iso","scale":"1:1","position_mm":[300,150]})).unwrap();
+        let view = h.app.session.drawing("test").unwrap().views[1].id;
+        h.app
+            .run("drawing.dimension.add", json!({"view":solidcraft_engine::doc::ids::encode(view),"kind":{"length":{"edge":[20,0,3]}}}))
+            .unwrap();
+        let id = h.app.session.drawing("test").unwrap().dimensions[0].id;
+        let value = |h: &mut Harness| {
+            let read = h.app.run("drawing.inspect", json!({})).unwrap();
+            read["dimensions"][0]["value"].as_f64().unwrap()
+        };
+        let projected = value(&mut h);
+        assert!(projected < 39.0, "the isometric view foreshortens the 40 mm edge: {projected}");
+        options(&mut h.app, id);
+        h.frames(4);
+        for (option, expected) in [("True model", 40.0), ("Projected", projected)] {
+            crate::test_support::click(&mut h, "drawing:dimension:reading");
+            crate::test_support::click(&mut h, &format!("dialog:Value:{option}"));
+            crate::test_support::click(&mut h, "button:Apply");
+            assert!((value(&mut h) - expected).abs() < 1e-6, "{option}: {}", value(&mut h));
+        }
+    }
+
     /// A design saved with a drawing and opened again shows that drawing when Drawing is entered,
     /// on its first sheet, not the page that starts a new drawing.
     #[test]
