@@ -329,7 +329,11 @@ before its faces are operands. A kernel remembers each re-certification it finis
 (`Kernel::recertify_memo`, on with `memoize_curve_caches`), keyed on every bit of the blend's
 record and on the kernel's tolerances and fixes: a record read again on that kernel, its blend
 unchanged, gets the answer the proof gave, which is the answer running it again gives. Only a
-finished proof is kept, never a refusal or a cancel.
+finished proof is kept, never a refusal or a cancel. Writing a body to its record keeps its faces'
+certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
+its record rebuilds bit for bit (inv. 9), so a record a kernel wrote is read back without proving
+its blends again. An exact round and an offset sheet's net are kept the same way, the offset's bound
+proved once for its writer and its reader.
 
 ### 4.6 Worked example: a patch on a sphere
 

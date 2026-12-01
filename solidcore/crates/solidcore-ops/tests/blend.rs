@@ -3186,6 +3186,68 @@ fn a_records_procedural_blend_is_certified_once_on_a_kernel() {
     );
 }
 
+/// A kernel that writes a body to its record reads that record back without certifying its blends
+/// again: every blend face of a body is certified within its bound (docs/definitions-and-certificates.md
+/// §7 inv. 1) and its record rebuilds bit for bit (inv. 9), so the write keeps the certificate a
+/// reader would prove. Each fillet in SolidCraft gave its result back as a record that the next
+/// step (its own check, its bounds) read again, proving the round's net a second and a third time
+/// (T-1613: 1.5 s of a 2 s fillet). The body read back is the one written; a kernel with the memo
+/// off, or one that did not write the record, still certifies each blend.
+#[test]
+fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let blends = record
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }))
+        .count() as u64;
+    assert!(blends > 0, "the variable round kept no definition");
+    let kernel = |memo: bool| Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        memoize_curve_caches: memo,
+        ..Kernel::default()
+    };
+    let read = |k: &mut Kernel, r: &solidcore_record::brep::Brep| {
+        let before = k.work_counters.blends_recertified();
+        let (made, _) = solidcore_convert::brep::to_kernel(k, r, true).unwrap();
+        (k.work_counters.blends_recertified() - before, made)
+    };
+    for memo in [true, false] {
+        let mut k = kernel(memo);
+        let (first, mut made) = read(&mut k, &record);
+        assert_eq!(
+            first, blends,
+            "memo {memo}: the first read certifies each blend"
+        );
+        // what the read kept is let go: only the write below can keep a certificate
+        *k.recertify_memo.lock().unwrap() =
+            solidcore::surface::procedural_blend::convert::RecertifyMemo::default();
+        let (written, _) = solidcore_convert::brep::to_record(&mut k, &mut made).unwrap();
+        let (certified, mut again) = read(&mut k, &written);
+        assert_eq!(
+            certified,
+            if memo { 0 } else { blends },
+            "memo {memo}: reading back the record the kernel wrote"
+        );
+        let (rewritten, _) = solidcore_convert::brep::to_record(&mut k, &mut again).unwrap();
+        assert_eq!(
+            written, rewritten,
+            "memo {memo}: the body read back is another one"
+        );
+        // an unrelated kernel proves the record afresh
+        let (fresh, _) = read(&mut kernel(true), &written);
+        assert_eq!(
+            fresh, blends,
+            "memo {memo}: an unrelated kernel took the blends as certified"
+        );
+    }
+}
+
 /// A law with a corner rounds its edge as the union of its balls (`docs/generic-blend.md` §3.2,
 /// "Corners in a radius law"): at a peak the two sides' rounds cross and end on their crossing,
 /// at a dip the corner ball's zone lies between them. Each removes its balls' union, integrated
