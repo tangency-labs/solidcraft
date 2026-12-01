@@ -20,10 +20,11 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigin, FaceProv, Side};
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldLoop, HeldPlane, HeldRegion,
-    HeldShell, HeldSurface, HeldTopology, StoredBody, Validity,
+    BackendError, BackendId, BoolOp, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel,
+    HeldLoop, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody, Validity,
 };
 
 /// The probe kernel's name.
@@ -41,6 +42,8 @@ pub struct ProbeBox {
     min: [f64; 3],
     max: [f64; 3],
     exports: AtomicUsize,
+    /// The history of the operation that made it, when one did ([`HeldBody::history`]).
+    history: Option<HeldHistory>,
 }
 
 impl ProbeBox {
@@ -48,7 +51,7 @@ impl ProbeBox {
     /// `max` on each axis.
     pub fn new(min: [f64; 3], max: [f64; 3]) -> Option<ProbeBox> {
         let ok = (0..3).all(|k| min[k].is_finite() && max[k].is_finite() && min[k] < max[k]);
-        ok.then(|| ProbeBox { min, max, exports: AtomicUsize::new(0) })
+        ok.then(|| ProbeBox { min, max, exports: AtomicUsize::new(0), history: None })
     }
 
     /// How many times the router asked this body for its record ([`HeldBody::export`]).
@@ -282,6 +285,84 @@ impl HeldBody for ProbeBox {
 
     fn check(&self) -> Option<Result<Validity, BackendError>> {
         Some(Ok(Validity::Valid))
+    }
+
+    fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
+        self.history.clone().map(Ok)
+    }
+}
+
+/// The two faces edge `e` bounds.
+fn edge_faces(e: usize) -> Vec<usize> {
+    let Some(&[p, q]) = edges().get(e) else { return Vec::new() };
+    (0..6).filter(|&f| face_corners(f).contains(&p) && face_corners(f).contains(&q)).collect()
+}
+
+/// `a` and `b`'s common box, with its history over `[a, b]`: each face from the operand (or
+/// both) whose face bounds the result there; each edge an edge of the operand both its faces
+/// come from, else where faces of the two operands meet. `None` when they share no volume.
+fn intersect(a: &ProbeBox, b: &ProbeBox) -> Option<ProbeBox> {
+    let min = [0, 1, 2].map(|k| a.min[k].max(b.min[k]));
+    let max = [0, 1, 2].map(|k| a.max[k].min(b.max[k]));
+    let mut out = ProbeBox::new(min, max)?;
+    let bound = |x: &ProbeBox, f: usize| {
+        let (k, s) = axis_side(f);
+        if s == 1 { x.max[k] } else { x.min[k] }
+    };
+    // The operands each face of the result comes from.
+    let from: Vec<Vec<usize>> =
+        (0..6).map(|f| [a, b].iter().enumerate().filter(|(_, x)| bound(x, f) == bound(&out, f)).map(|(i, _)| i).collect()).collect();
+    let origins =
+        |f: usize| from.get(f).into_iter().flatten().map(|&operand| FaceOrigin::Face { operand, face: face_id(f) as usize }).collect::<Vec<_>>();
+    let faces = (0..6)
+        .map(|f| {
+            let change = if from.get(f).is_some_and(|o| o.len() > 1) { Change::Merged } else { Change::Modified };
+            (face_id(f), FaceProv { origins: origins(f), change })
+        })
+        .collect();
+    let edges = (0..12)
+        .map(|e| {
+            let [f, g] = edge_faces(e)[..] else { return (edge_id(e), Vec::new()) };
+            let (of, og) = (from.get(f).cloned().unwrap_or_default(), from.get(g).cloned().unwrap_or_default());
+            let common: Vec<EdgeOrigin> =
+                of.iter().filter(|o| og.contains(o)).map(|&operand| EdgeOrigin::Edge { operand, edge: edge_id(e) as usize }).collect();
+            if !common.is_empty() {
+                return (edge_id(e), common);
+            }
+            let meet = Side::new(origins(f)).zip(Side::new(origins(g))).map(|(x, y)| EdgeOrigin::meet(x, y));
+            (edge_id(e), meet.into_iter().collect())
+        })
+        .collect();
+    out.history = Some(HeldHistory { operands: 2, faces, edges });
+    Some(out)
+}
+
+/// The probe kernel itself, as the composition root hands it to the router
+/// ([`HeldKernel`]): it makes boxes, and takes no other operation.
+#[derive(Debug, Default)]
+pub struct ProbeKernel;
+
+impl HeldKernel for ProbeKernel {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        let Primitive::Box { a, b } = p else { return None };
+        let (min, max) = ([a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)], [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)]);
+        Some(
+            ProbeBox::new(min, max)
+                .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>)
+                .ok_or_else(|| BackendError::Invalid("a box needs finite corners apart on every axis".into())),
+        )
+    }
+
+    fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: BoolOp) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        // Two boxes meet in a box; the probe takes no other boolean.
+        let (BoolOp::Intersect, Some(a), Some(b)) = (op, a.as_any().downcast_ref::<ProbeBox>(), b.as_any().downcast_ref::<ProbeBox>()) else {
+            return None;
+        };
+        Some(Ok(intersect(a, b).map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn HeldBody>)))
     }
 }
 
