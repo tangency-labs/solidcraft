@@ -862,7 +862,10 @@ pub fn layout_preferences_view(app: &crate::SolveApp) -> PanelResult<LayoutPrefe
         restore_quarantine(&mut envelope, registry)?;
         envelope.layout.workspace = current_layout.workspace.clone();
         let exact = arrangements_equal(&envelope.layout, &current_layout)
-            && !(!user && name == default.default_preset && current_layout.workspace.0 == "solidcraft.classic" && app.preferences.history_in_browser);
+            && !(!user
+                && name == default.default_preset
+                && super::production::shows_history_workspace(&current_layout.workspace.0)
+                && app.preferences.history_in_browser);
         if !user && name == default.default_preset {
             default_matches = exact;
         }

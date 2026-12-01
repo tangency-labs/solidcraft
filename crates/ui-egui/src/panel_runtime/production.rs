@@ -751,13 +751,17 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
     Ok(())
 }
 
+pub(super) fn shows_history_workspace(workspace: &str) -> bool {
+    WORKSPACES.iter().any(|(id, _, _)| *id == workspace && *id != "solidcraft.render")
+}
+
 pub(crate) fn after_layout_replace(app: &mut crate::SolveApp, reset: bool) -> PanelResult<()> {
     let Some(integration) = app.panel_runtime.as_ref() else { return Ok(()) };
     if integration.production.is_none() {
         return Ok(());
     }
     let layout = integration.runtime().layout().layout();
-    if reset && layout.workspace.0 == WORKSPACES[0].0 {
+    if reset && shows_history_workspace(&layout.workspace.0) {
         app.preferences.history_in_browser = false;
     }
     let browser_open = layout.instances.iter().find(|panel| panel.id.0 == Product::Browser.id()).map(|panel| panel.requested_open);
@@ -772,16 +776,58 @@ pub(crate) fn after_layout_replace(app: &mut crate::SolveApp, reset: bool) -> Pa
 }
 
 pub(crate) fn reopen_history_panel(app: &mut crate::SolveApp) -> PanelResult<()> {
+    let was_combined = app.preferences.history_in_browser;
+    let was_shown = app.ui.show_timeline;
     app.preferences.history_in_browser = false;
     app.ui.show_timeline = true;
-    if app.panel_runtime.is_some() {
+    let result: PanelResult<()> = (|| {
+        if app.panel_runtime.is_none() {
+            return Ok(());
+        }
         refresh_production(app)?;
         if let Some(integration) = app.panel_runtime.as_mut() {
             integration.tick(&app.session)?;
         }
-        crate::browser::reveal_shared_panel(app, Product::History.id());
+        let Some((id, kind, requested_open)) = app.panel_runtime().and_then(|runtime| {
+            runtime
+                .layout()
+                .layout()
+                .instances
+                .iter()
+                .find(|panel| panel.id.0 == Product::History.id())
+                .map(|panel| (panel.id.clone(), panel.kind.clone(), panel.requested_open))
+        }) else {
+            return Err(error(Rule::Availability, "History timeline panel is unavailable"));
+        };
+        if !requested_open {
+            app.dispatch_panel_layout(LayoutAction::Apply {
+                expected_revision: None,
+                mutations: vec![Mutation::Open { kind, instance: id.clone(), destination: None }],
+            })?;
+        }
+        if let Some(section) = app.panel_runtime().and_then(|runtime| runtime.layout().layout().containing(&id).ok()) {
+            let mut mutations = Vec::new();
+            if section.collapsed {
+                mutations.push(Mutation::Collapse { section: section.id.clone(), collapsed: false });
+            }
+            if section.active != id {
+                mutations.push(Mutation::Activate { instance: id });
+            }
+            if !mutations.is_empty() {
+                app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations })?;
+            }
+        }
+        if !crate::timeline::panel_open(app) {
+            return Err(error(Rule::Availability, "History timeline panel could not be opened"));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        app.preferences.history_in_browser = was_combined;
+        app.ui.show_timeline = was_shown;
+        let _ = refresh_production(app);
     }
-    Ok(())
+    result
 }
 
 pub(crate) fn apply_placement_command(app: &mut crate::SolveApp, command: &str, params: &serde_json::Value) -> PanelResult<()> {

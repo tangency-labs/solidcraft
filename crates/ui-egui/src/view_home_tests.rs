@@ -617,14 +617,30 @@ fn timeline_toggle_history_layout_and_reset_layout_restore_a_closed_timeline() {
     h.settle();
     assert!(crate::timeline::panel_open(&h.app) && h.app.ui.show_timeline, "layout.reset restores a closed timeline");
 
-    // Switching History into the Browser enables Reset Layout, and layout.reset restores the bar.
-    h.app.run("view.history_layout", json!({"dock": "browser"})).unwrap();
+    // Switching History into the Browser enables Reset Layout, and layout.reset restores the bar
+    // across built-in modelling workspaces (not only Classic).
+    for workspace in ["solidcraft.classic", "solidcraft.modelling"] {
+        h.app.run("layout.workspace.select", json!({"workspace": workspace})).unwrap();
+        h.settle();
+        h.app.run("view.history_layout", json!({"dock": "browser"})).unwrap();
+        h.settle();
+        assert!(h.app.preferences.history_in_browser && !crate::timeline::panel_open(&h.app), "{workspace}");
+        assert!(!crate::panel_runtime::layout_preferences_view(&h.app).unwrap().default_matches, "{workspace}");
+        h.app.run("layout.reset", json!({})).unwrap();
+        h.settle();
+        assert!(!h.app.preferences.history_in_browser && crate::timeline::panel_open(&h.app) && h.app.ui.show_timeline, "{workspace}");
+    }
+
+    // If the layout refuses to reopen History (for instance, in Render where History is
+    // unavailable), `view.timeline` reports the failure and does not leave `show_timeline` true.
+    h.app.run("panel.close", json!({"target": {"type": "instance", "id": "history"}})).unwrap();
     h.settle();
-    assert!(h.app.preferences.history_in_browser && !crate::timeline::panel_open(&h.app));
-    assert!(!crate::panel_runtime::layout_preferences_view(&h.app).unwrap().default_matches);
-    h.app.run("layout.reset", json!({})).unwrap();
+    h.call("ui.workspace", json!({"workspace": "render"}));
     h.settle();
-    assert!(!h.app.preferences.history_in_browser && crate::timeline::panel_open(&h.app) && h.app.ui.show_timeline);
+    assert!(crate::render_workspace::active(&h.app) && !h.app.ui.show_timeline);
+    let err = h.app.run("view.timeline", json!({"visible": true})).unwrap_err();
+    assert!(!err.is_empty());
+    assert!(!h.app.ui.show_timeline && !crate::timeline::panel_open(&h.app));
 }
 
 #[test]
