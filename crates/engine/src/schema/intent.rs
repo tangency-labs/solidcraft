@@ -113,6 +113,9 @@ pub struct MoveFromHoleResult {
     pub setup: SetupOut,
     /// The print bridges now on, one for each hole of the feature.
     pub items: Vec<ItemOut>,
+    /// The window's view now shows manufacturing intent (as `intent.show` with `visible: true`
+    /// does), so what moved is drawn; the design itself has no such setting.
+    pub shows_intent: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

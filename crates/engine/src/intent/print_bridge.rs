@@ -167,6 +167,34 @@ fn outer_radius(b: &ModelBody, floor: &Floor) -> Option<f64> {
     best
 }
 
+/// How many layer counts the search for the layer height that fits tries.
+const MAX_LAYERS_TO_TRY: usize = 400;
+
+/// The height (along the unit normal `n` of the floor's plane) of the far end of the narrow hole
+/// a step's floor sits in: the nearest circular edge above the step that is coaxial with the
+/// hole and as wide as it, which is the hole's rim on the body's top for a through hole. `None`
+/// where there is none (a roof, a mesh, a hole that does not end in a circle).
+fn far_end(b: &ModelBody, floor: &Floor, n: [f64; 3]) -> Option<f64> {
+    if floor.finding.kind != Kind::Step || b.body.is_mesh() {
+        return None;
+    }
+    let (o, r) = (arr(floor.finding.plane.origin), floor.finding.radius);
+    let step = dot(o, n);
+    let tol = 1e-4 * (1.0 + r);
+    let mut best: Option<f64> = None;
+    for i in 0..b.body.edge_count() {
+        let Some((c, axis, radius)) = whole_circle(b, i) else { continue };
+        let off = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
+        let along = dot(off, n);
+        let across = (dot(off, off) - along * along).max(0.0).sqrt();
+        if dot(axis, n).abs() > 1.0 - 1e-6 && across <= tol && (radius - r).abs() <= tol && along > tol {
+            let h = step + along;
+            best = Some(best.map_or(h, |x: f64| x.min(h)));
+        }
+    }
+    best
+}
+
 /// The style an item takes: what the design saved for it in the FDM mode, else criss-cross for a
 /// step whose hole is at least [`CRISS_CROSS_MIN_LINE_WIDTHS`] line widths (the profile's
 /// `line_width`) across, else the floor.
@@ -374,14 +402,55 @@ impl IntentKind for PrintBridge {
     fn no_longer_fits(&self, cx: &Ctx, entry: &Entry) -> Option<(String, Option<f64>)> {
         let floor = entry.data::<Floor>()?;
         let layer = cx.profile.layer_height;
-        let room = floor.finding.room.filter(|room| layer >= *room)?;
         let wall = entry.target.first().map_or("", String::as_str);
+        if let Some(room) = floor.finding.room {
+            if layer < room {
+                return None;
+            }
+            return Some((
+                format!(
+                    "no print bridge in the horizontal hole at `{wall}`: the layer height {layer} mm does not fit inside it ({} mm of room)",
+                    round(room)
+                ),
+                Some(round(room)),
+            ));
+        }
+        let body = cx.state.bodies.iter().find(|b| b.name == entry.instance)?;
+        let n = unit(cross(arr(floor.finding.plane.x), arr(floor.finding.plane.y)))?;
+        // The grid runs along the print direction: a floor on a tilted plane is not checked.
+        if unit(cx.profile.direction).is_none_or(|d| dot(d, n) < 1.0 - 1e-6) {
+            return None;
+        }
+        let step = dot(arr(floor.finding.plane.origin), n);
+        let far = far_end(body, floor, n)?;
+        let layers =
+            if style_of(cx.doc, entry, floor, cx.profile.line_width) == Style::CrissCross && outer_radius(body, floor).is_some() { 2.0 } else { 1.0 };
+        let stack = |h: f64| floor_span(step, h, floor.bed).1 + (layers - 1.0) * h;
+        let fits = |h: f64| stack(h) <= far + ON_THE_GRID;
+        if fits(layer) {
+            return None;
+        }
+        // The largest layer height that does fit: the candidates are the heights that put a
+        // layer boundary on the far end (counted from the bed) or fill the room exactly.
+        let room = far - step;
+        let bed = floor.bed.unwrap_or(step);
+        let mut best = 0.0_f64;
+        let mut candidates = vec![room / layers];
+        candidates.extend((1..=MAX_LAYERS_TO_TRY).map(|k| (far - bed) / k as f64));
+        for h in candidates {
+            // Down to a nanometre, never up: the value must itself fit.
+            let h = (h * 1e6).floor() / 1e6;
+            if h.is_finite() && h > best && h < layer && fits(h) {
+                best = h;
+            }
+        }
+        let wall_note = if layers > 1.0 { "a two-layer floor with layers" } else { "a one-layer floor with a layer" };
         Some((
             format!(
-                "no print bridge in the horizontal hole at `{wall}`: the layer height {layer} mm does not fit inside it ({} mm of room)",
+                "no print bridge at `{wall}`: {wall_note} of {layer} mm does not fit between the step and the end of the hole ({} mm of room)",
                 round(room)
             ),
-            Some(round(room)),
+            (best > 0.0).then_some(best),
         ))
     }
 
@@ -394,7 +463,8 @@ impl IntentKind for PrintBridge {
         let Some(floor) = entry.data::<Floor>() else { return Vec::new() };
         let fdm = cx.profile;
         let layer = fdm.layer_height;
-        if floor.finding.room.is_some_and(|room| layer >= room) {
+        // A floor that does not fit is not drawn (and an export leaves it out).
+        if self.no_longer_fits(cx, entry).is_some() {
             return Vec::new();
         }
         let body = cx.state.bodies.iter().find(|b| b.name == entry.instance);

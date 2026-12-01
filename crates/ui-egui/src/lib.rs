@@ -2400,6 +2400,8 @@ impl SolveApp {
                 // The view's Show manufacturing intent: one setting for the ribbon, the View menu and
                 // the Browser's eye (`intent_shown`).
                 "intent.show" => self.intent_shown.set(v.get("visible").and_then(Value::as_bool).unwrap_or(!self.intent_shown.get())),
+                // Moving a hole's bridge to intent shows the intent, so the person sees what moved.
+                "intent.move_from_hole" if v.get("shows_intent").and_then(Value::as_bool) == Some(true) => self.intent_shown.set(true),
                 "view.grid" => self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid),
                 "view.ground_shadow" if v.get("mode").is_none() => {
                     self.ui.ground_shadow = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.ground_shadow);

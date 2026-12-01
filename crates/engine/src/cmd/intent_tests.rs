@@ -472,6 +472,27 @@ fn a_lost_item_stops_the_setup_export_unless_export_anyway() {
     assert_eq!(ok["lost"], json!([]), "{ok}");
 }
 
+/// A counterbore's floor must fit between the step (z = 4) and the far end of the narrow hole (the
+/// plate's top, z = 10): the criss-cross default is two layers, so 5 mm layers (the grid puts the
+/// first at 4 to 10) leave no room for the second, and the status names a layer height that does fit.
+#[test]
+fn a_counterbore_floor_that_does_not_fit_before_the_far_end_of_the_hole_no_longer_fits() {
+    let mut s = plate(true);
+    run(&mut s, "intent.setup.set", json!({"layer_height": 5.0}));
+    let found = detect(&mut s);
+    assert_eq!(found[0]["status"], "no_longer_fits", "{found:?}");
+    let fits = found[0]["fits_mm"].as_f64().unwrap_or(0.0);
+    assert!(fits > 0.0 && fits < 5.0, "{found:?}");
+    assert!(found[0]["reason"].as_str().is_some_and(|r| r.contains("does not fit")), "{found:?}");
+    // The layer height it names does fit.
+    run(&mut s, "intent.setup.set", json!({"layer_height": fits}));
+    assert_eq!(detect(&mut s)[0]["status"], "ok");
+    // Fine layers fit with room to spare.
+    run(&mut s, "intent.setup.set", json!({"layer_height": 0.2}));
+    let found = detect(&mut s);
+    assert!(found[0]["status"] == "ok" && found[0].get("fits_mm").is_none(), "{found:?}");
+}
+
 #[test]
 fn a_roof_strip_too_thick_for_its_hole_is_left_out_with_a_warning() {
     let mut s = Session::default();
@@ -818,6 +839,7 @@ fn move_from_hole_turns_the_flag_into_an_on_criss_cross_item_and_undoes_in_one_s
     assert_eq!(r["items"][0]["style"], "criss_cross", "{r}");
     assert_eq!((r["items"][0]["state"].as_str(), r["items"][0]["active"].as_bool()), (Some("on"), Some(true)), "{r}");
     assert!(near(r["layer_mm"].as_f64().unwrap_or_default(), 0.2), "{r}");
+    assert_eq!(r["shows_intent"], true, "the window is told to show what moved: {r}");
     // Nothing is left to move.
     assert!(s.execute("intent.move_from_hole", &json!({"feature": id})).is_err());
     // One undo restores the flag, the volume and the intent.

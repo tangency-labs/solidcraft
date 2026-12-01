@@ -621,6 +621,21 @@ fn an_intent_item_has_its_own_menu_style_and_pick() {
     assert!(h.app.tree.picked_intent.is_some());
 }
 
+/// The item panel is a floating card: a modal dialog opening closes it, so it never draws under one.
+#[test]
+fn the_intent_item_panel_closes_when_a_dialog_opens() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    let entry = crate::dialogs_intent::computed(&h.app).entries[0].clone();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.tree.picked_intent = Some(crate::browser::IntentPick::of(&entry));
+    h.frames(2);
+    assert!(h.app.tree.picked_intent.is_some(), "the panel stays while nothing else opens");
+    h.app.start("file.save_mesh");
+    h.frames(3);
+    assert!(h.app.tree.picked_intent.is_none(), "the panel closed under the dialog");
+}
+
 /// Save As Mesh says what the file includes in a line that wraps (no form row clips it to one line),
 /// and the plain-design box sits under it: both are drawn, and the line is as wide as the dialog's body.
 #[test]

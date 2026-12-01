@@ -70,7 +70,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("print_face")
         .contract(&MOVE_FROM_HOLE_CONTRACT)
         .output(crate::schema::output_schema_for::<MoveFromHoleResult>)
-        .params("feature: id or name of a counterbore hole that has a printing bridge (only an older design's hole does; a new hole cannot set one) → {feature, layer_mm, setup, items}: clears the hole's bridge flag, which stops cutting its two criss-cross layers into the model (the model's volume grows by them), and turns on a print bridge, in the criss_cross style, for each hole of the feature, in an FDM setup: the active one when it is FDM, else the first FDM setup, else a new one named Print with the flag's layer height. That setup becomes the active one. An export from the setup adds the layers back on its own copy. One undo step; opens no dialog"),
+        .params("feature: id or name of a counterbore hole that has a printing bridge (only an older design's hole does; a new hole cannot set one) → {feature, layer_mm, setup, items, shows_intent}: clears the hole's bridge flag, which stops cutting its two criss-cross layers into the model (the model's volume grows by them), and turns on a print bridge, in the criss_cross style, for each hole of the feature, in an FDM setup: the active one when it is FDM, else the first FDM setup, else a new one named Print with the flag's layer height. That setup becomes the active one, and the window's view turns Show manufacturing intent on (as intent.show with visible: true; `shows_intent` says so) so the moved layers are drawn. An export from the setup adds the layers back on its own copy. One undo step; opens no dialog"),
     CommandSpec::new("intent.set", "Manufacturing Intent", crate::checked!("intent.set", set))
         .icon("print_face")
         .at("MODEL", "MANUFACTURING")
@@ -788,7 +788,7 @@ fn move_from_hole(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let setup = s.doc.manufacturing_intent.setup(&setup_id).map(|x| setup_out(&s.doc, x)).ok_or_else(|| bad(cmd, "the setup is gone"))?;
-    reply(MoveFromHoleResult { feature: id, layer_mm, setup, items: items.iter().map(item).collect(), param_warnings: warnings })
+    reply(MoveFromHoleResult { feature: id, layer_mm, setup, items: items.iter().map(item).collect(), shows_intent: true, param_warnings: warnings })
 }
 
 #[cfg(test)]

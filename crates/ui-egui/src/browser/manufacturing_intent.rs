@@ -92,13 +92,23 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, _acts:
     if !open {
         return;
     }
-    for e in entries {
+    for (n, e) in entries.into_iter().enumerate() {
         let pick = Pick::of(&e);
         let first = pick.face.clone();
         let item_key = format!("intent_item:{}:{}:{first}", e.kind, e.body);
         let selected = app.tree.picked_intent.as_ref() == Some(&pick);
         let style = e.style.as_deref().map(|style| style_label(app, style)).map(|style| format!("{style} · ")).unwrap_or_default();
-        let text = format!("{} · {} · {style}{}", kind_label(app, &e.kind), e.instance, status_text(app, &e.status));
+        // The row is short ("Print bridge 1"): where it is, its style and its status are in the
+        // tooltip, and a status that is not OK is marked on the row like a failed feature.
+        let text = format!("{} {}", kind_label(app, &e.kind), n + 1);
+        let hole = if first.is_empty() { e.instance.clone() } else { format!("{} · {first}", e.instance) };
+        let said = format!("{style}{}", status_text(app, &e.status));
+        let tip = format!("{hole} · {said}");
+        let marked = match &e.status {
+            Status::Ok => None,
+            Status::Lost { .. } => Some(ui_kit::StatusTip { head: hole.clone(), error: Some(said.clone()), ..Default::default() }),
+            Status::NoLongerFits { .. } => Some(ui_kit::StatusTip { head: hole.clone(), warning: Some(said.clone()), ..Default::default() }),
+        };
         let r = node_row(
             rows,
             Spec { key: &item_key, ..Default::default() },
@@ -109,6 +119,9 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, _acts:
                 label: &text,
                 selected,
                 dim: !e.visible || !shown || !e.active || e.status != Status::Ok,
+                tip: Some(&tip),
+                status: marked.as_ref().map(|t| if t.error.is_some() { super::Status::Error } else { super::Status::Warning }),
+                status_tip: marked.as_ref(),
                 ..Default::default()
             },
         );
@@ -214,6 +227,12 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         app.tree.picked_intent = None;
         return;
     };
+    // The card goes when a modal dialog opens (it would draw under it), when something in the model
+    // is selected (a face clicked in the view) and on Esc, like the other floating cards.
+    if app.dialog.is_some() || !app.session.selection.is_empty() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        app.tree.picked_intent = None;
+        return;
+    }
     let title = format!("{} · {}", kind_label(app, &e.kind), e.instance);
     let status = status_text(app, &e.status);
     let (state_names, style_names) =
