@@ -38,6 +38,9 @@ neg_cmp_op_on_partial_ord = "allow"
 print_stderr = "deny"
 
 [dependencies]
+# The CLI, linked in so every desktop package ships one copy of the engine: `solidcraft-cli`
+# starts this same executable with `--cli` (src/main.rs, packaging/*/package.*).
+solidcraft-cli = { path = "../solidcraft-cli" }
 solidcraft-viewport-gpu = { workspace = true }
 # Our own window runner, when asked for (`own_runner`).
 solidcraft-window-gpu = { workspace = true }
@@ -98,6 +101,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Kernel",

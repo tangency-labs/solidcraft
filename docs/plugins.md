@@ -389,7 +389,11 @@ solidcraft-cli --keep-plugin-approvals run import.json                          
 ## Menu and ribbon entries
 
 The **Plugins** group on the Model tab lists every installed plugin entry, including entries without
-slots; its label opens the **Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
+slots, except entries that only serve a docked panel: an entry that a panel in `runtime.ui` names
+(a button, a toolbar item, a form change, a list or table action) is left out of the group and
+the **Plugins** menu unless it also declares a `menu` or `ribbon` slot. Such an entry stays an
+ordinary `<plugin>.<entry>` command for panels, scripts and MCP. The group's label opens the
+**Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
 package folders and 8,192 host slot items. Only enabled plugins contribute host menu and ribbon
 items. The host draws each slot item with the plugin's name,
 a plugin badge and the entry name. Plugins declare placement in their manifests and supply no
@@ -434,9 +438,16 @@ the menu; choosing an entry opens its usual input dialog. Opening the menu runs 
 Menu rows use each entry's usual title and icon. Entries that a user pinned individually to the
 ribbon keep their own button as well as their place in the group menu.
 
-`ribbon_groups` is optional; omitting it or declaring `[]` preserves the existing ribbon
-behaviour. It affects only the Model tab's Plugins buttons: the full Plugins menu, declared
-File/Help items, other ribbon-tab slots and programmatic command ids remain available as before.
+The Plugins menu (the one the ribbon's **Plugins** group label opens) follows the same groups:
+in the plugin's submenu, each group is a nested submenu with the group's label and its entries in
+the group's order, for example **Gears > Spur Gear…, Bevel Gear…, Worm Gear…**. Groups come first, in
+declaration order, and entries in no group stay listed flat after them. There is no separate
+setting: `ribbon_groups` is the one way to declare groups.
+
+`ribbon_groups` is optional; omitting it or declaring `[]` preserves the existing ribbon and
+menu behaviour. It affects only the Model tab's Plugins buttons and the grouping inside each
+plugin's Plugins submenu: every entry stays in the Plugins menu, and declared File/Help items,
+other ribbon-tab slots and programmatic command ids remain available as before.
 Several groups are allowed and appear in declaration order, followed by individual entries.
 Each group has:
 
@@ -483,7 +494,7 @@ capability:
 ```
 
 The fact names are `name` (filename, no folders, at most 255 UTF-8 bytes), `extension`
-(lowercase, no dot, at most 32 bytes), `size` (bytes, at most the import limit of 1 GiB), and
+(lowercase, no dot, at most 32 bytes), `size` (bytes; an import has no size limit), and
 `format` (the host-matched namespaced importer entry, such as `reader.convert`, at most 161
 bytes). File conditions accept `eq`, `in`, `all`, `any` and `not`, with the existing depth and
 node budgets. They work on visibility, enabled state, choices and conditional defaults,
@@ -855,8 +866,8 @@ root, such as `"parts/bracket.bin"`, never the absolute path from the options. N
 These grants do not widen `source`, `files`, host commands, other entries or another invocation.
 Absolute paths, parent traversal, hidden descendants, symbolic links and Windows device paths are
 refused. The approved root itself may have hidden ancestors. There are at most 32 annotated fields;
-reads share the import's 1 GiB total byte and 4,096-file budgets with `source`, as well as its
-cancellation, call and runtime limits. Command entries use the same folder byte/file limits and
+reads share the import's 4,096-file budget with `source`, as well as its cancellation and runtime
+limits; like `source`, they have no byte limit. Command entries use the same folder file limit and
 retain their command call limits.
 
 The annotation is supported only on top-level string properties with `"format": "directory"`.
@@ -1126,7 +1137,7 @@ relative path to an `.svg` file inside the package:
   (the check the built-in icons pass, see `crates/look/icons/design/tools/lint_icons.py`).
   `viewBox="0 0 64 64"`; absolute `M L C Q A Z` paths, circles, groups with a clip or opacity,
   masks and clip paths. Every colour is one of the icon palette's role colours
-  (`crates/look/icons/design/palette.toml`, the `source` values) or `currentColor`, so the image
+  (`crates/color/inputs/palette.toml`, the `source` values) or `currentColor`, so the image
   follows the light and dark themes, the accent and the colour-vision setting as the app's icons do.
   Text, raster images, `<use>`, links, scripts, styles and any other element or colour are refused.
 - The path uses forward slashes and plain names (letters, digits, `.`, `_`, `-`), ends in `.svg`
@@ -1244,8 +1255,8 @@ A command entry that takes a while, such as computing a toolpath, declares `"job
   history as they were. A run whose design changed while it computed is not kept either.
   Cancelling does not undo files the run already wrote, such as an export.
 - A job's dialog has no **Preview** box: a preview would run the whole job on every change.
-- An importer already runs this way (its deadline is up to ten minutes), so only a command is
-  declared a job.
+- An importer already runs this way (with no time limit at all: see Importers), so only a command
+  is declared a job.
 
 ## Versions
 
@@ -1335,8 +1346,11 @@ Declare required `host@0.1` when importing this interface. Its read-only `get()`
 `execution-limits`: `fuel` (total allowed fuel), `memory-bytes` (allowed linear memory),
 `fuel-left` (remaining fuel), and `deadline-ms` (remaining guest execution time in milliseconds).
 The values reflect the effective manifest budgets after host ceilings and installation approval,
-including smaller hook budgets and the fixed deadline for long jobs. Host calls do not consume
-guest execution time. The query uses one host call and does not raise any limit.
+including smaller hook budgets and the fixed deadline for long jobs. An import the user started
+has no fuel or time limit, so it reads `fuel` and `deadline-ms` as the largest `u64` (and
+`fuel-left` as nearly that) and `memory-bytes` as 4 GiB: an importer that checks a file's size against its budget
+should read it here rather than assume its manifest's. Host calls do not consume guest execution
+time. The query uses one host call and does not raise any limit.
 
 This interface is linked alongside both plugin WIT versions; existing imports and worlds stay
 unchanged. Older guests need no rebuild. A guest importing limits requires a host release that
@@ -1406,6 +1420,9 @@ For example, `runtime.ui` can declare a job table whose row action runs the entr
 
 Every action names an entry in `runtime.entries`. Buttons, toolbar items, list selection,
 table selection or editing, and form changes invoke ordinary `<plugin>.<entry>` commands.
+An entry that a panel names stays out of the **Plugins** menu and the Model tab's **Plugins**
+group, unless it also declares a `menu` or `ribbon` slot
+(see [Menu and ribbon entries](#menu-and-ribbon-entries)).
 Panel clicks put the event in the host command envelope's `ui_event` field and pass the same
 event as the entry's `params`. `ui-provider.on-event` receives the typed event in the same
 transaction. For the table above, the event is
@@ -1414,6 +1431,10 @@ An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an env
 `approval`, `params` and `ui_event`. Ordinary entry parameters, including fields named `panel`
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
 no forms.
+
+A button's event carries in `row` the selection of the table or item list the user picked in last;
+tables with `select: "none"` leave it alone, and with nothing picked there is no `row`. A
+multi-select table sends its picked row ids joined with commas.
 
 The component updates cells with `ui.set-data`, for example `/jobs/0/id` = `text("op1")` and
 `/jobs/0/name` = `text("Pocket")`. Values are typed scalars, with lengths in mm and angles in
@@ -1471,6 +1492,60 @@ naming a control or prop the app doesn't have draws the "needs a newer SolidCraf
 Rust plugins can build the tree with the generated `panel!` macro in
 [crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
 16 levels.
+
+## Live screens on a face
+
+A plugin with the `screen@0.1` capability draws pictures frame by frame, and SolidCraft shows them
+on a face of the model: a game on the screen of a modelled arcade cabinet, a gauge on a panel. The
+component targets the WIT world `screen-plugin`. It exports `screen-provider` (`start` once, then
+`tick` with what the user did since the last tick, returning a frame) and imports only `log` and
+`source`. It runs no app commands and reads no files except the one the user picks for it.
+
+```json
+{
+  "id": "arcade",
+  "name": "Arcade",
+  "version": "0.1.0",
+  "capabilities": ["screen@0.1"],
+  "runtime": {
+    "module": "arcade.wasm",
+    "entries": [],
+    "commands": [],
+    "screen": {"title": "Play Arcade", "width": 320, "height": 200, "aspect": [4, 3], "rate_hz": 35,
+               "file": {"label": "Level file", "extensions": ["lvl"]}},
+    "limits": {"fuel": 4000000000, "memory_mib": 256, "deadline_ms": 30000}
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `title` | The menu text, in the plugin's words: Plugins › *name* › *title* on Face. |
+| `width`, `height` | The largest frame, 1 to 1024 pixels a side. A frame is RGBA, 4 bytes a pixel, rows top to bottom, passed as bytes. |
+| `aspect` | The shape it is shown at, when its pixels are not square. Default: the frame's shape. |
+| `rate_hz` | Ticks a second, 1 to 60. |
+| `file` | Optional: a file the user may pick (*title* on Face with *label*…). The plugin reads it with `source.read("", offset, len)`; without one, `start` gets none and the plugin uses its own data. |
+
+- **Where it shows.** Select one face and choose *title* on Face (the plugin's button in the Model
+  tab's Plugins group, or the Plugins menu). The face is kept with the design by
+  its persistent name (`plugin.screen`, an undoable edit), so it is found again after edits and when
+  the design opens; `plugin.screens` lists each screen and whether its face is still there. The
+  picture is upright (its top towards +Z, or +Y on a face that looks up or down), in its own shape on
+  the face's bounds, and shows in the 3D view and the Render workspace. On a curved face the picture
+  is laid out square to the face's normal at its middle and carried onto the face, so it follows
+  the curve (a slightly curved tube screen, a drum).
+- **Keys.** While the screen runs it has the keys: every key goes to it (named like the web's
+  `KeyboardEvent.code`), so app shortcuts wait. Escape, or a click in the view, gives them back and
+  pauses it; *title* on Face goes on. Stop *title* stops it and forgets its face.
+- **Agents.** `plugin.screen` marks the face, and `plugin.screen_run` with `play`, `pause` or
+  `stop` does what the menu does, so an agent can start a screen without a click.
+- **Never in the way.** The plugin runs on a worker thread of its own, never on the window's; the
+  view shows the last frame it finished. It is paused while its face isn't drawn (another
+  workspace, the window minimised) and while it doesn't have the keys.
+- **Budgets.** Each `start` and `tick` gets the manifest's fuel. `start` has the manifest's
+  deadline; a tick has at most 250 ms. Memory is the manifest's for the whole run. A screen that
+  traps or runs out stops, and the status bar says why. Its component may be up to 64 MiB, so it
+  can carry its own data.
 
 ## Commands and permissions
 
@@ -1654,10 +1729,11 @@ values always take precedence. Automated imports therefore do not depend on earl
   the `input_folder` permission. The install review shows it and Install approves it, stored with
   the plugin's other grants for that exact package; a plugin copied in by hand, or one whose grant
   is for another package, reads only the file itself. Hidden names, links and paths
-  outside the folder are refused; an import reads at most 1 GiB and writes a design of at most 256 MiB.
+  outside the folder are refused. An import reads and writes without a byte limit: a design as large
+  as the file the user chose needs.
 - **Checking the result** (capability `evaluate@0.2`, beside `formats@0.2`). A converter that
   rebuilds a design's history can check it the way it would with the app's command line: it stages
-  a design file it made with `evaluate.stage` (1 MiB per call, 256 MiB in all), and `evaluate.run`
+  a design file it made with `evaluate.stage` (1 MiB per call, no limit in all), and `evaluate.run`
   opens that design in a private session, apart from every open design and every file, and runs one
   of `document.inspect`, `inspect.measure`, `model.edges`, `model.faces` or `timeline.roll_to` on
   it, returning the command's JSON reply (or `{"error": "..."}` when the command fails). Staging
@@ -1691,10 +1767,15 @@ values always take precedence. Automated imports therefore do not depend on earl
   compiles it again on one background thread; later files use its faster code, and it is what goes
   into the cache, so the next session loads it at once. Nothing waits for it. Fuel, memory, the
   deadline and Cancel hold the same under both compilers.
-- **Limits.** An importer's component may be up to 64 MiB, its guest compute deadline up to
-  10 minutes under default host policy (or more with a raised `max_deadline_ms`), and its
-  `stack_kib` up to 64 MiB (a command may ask for at most 1 MiB). Its fuel and memory must fit the user's default limits in Preferences › Plugins
-  unless the user approved more for this exact package at install. Build it for `wasm32-unknown-unknown` and wrap it with
+- **Limits.** Opening a file the user chose is never stopped by an arbitrary limit. The import
+  runs with no fuel, time or host-call limit (Cancel on its progress card stops it) and with all
+  the memory a 32-bit plugin can address, 4 GiB, whatever `runtime.limits` asks for; a design that
+  needs more than that fails with an error that says so. It reads the file, and writes the design,
+  without a byte limit. `runtime.limits` still applies to the importer's dialog hook and must fit
+  the user's limits in Preferences › Plugins unless the user approved more for this exact package
+  at install, with a deadline of up to 10 minutes under default host policy (or more with a raised
+  `max_deadline_ms`). The component may be up to 64 MiB and `stack_kib` up to 64 MiB (a command
+  may ask for at most 1 MiB). Build it for `wasm32-unknown-unknown` and wrap it with
   `wasm-tools component new`: the host links no WASI, so a component that imports any is refused.
 
 ## Exporters
@@ -1892,3 +1973,16 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   than the data). The data is saved back byte for byte. Nothing is downloaded, installed or run.
   `storage.list` lists every plugin that keeps data in the open design, with its `status`
   (`ready`, `migrate`, `missing`, `disabled` or `older`) and size.
+
+
+## Precompile for repeated CLI imports
+
+Run `solidcraft-cli plugin precompile <plugin>` with an installed plugin's name or id
+before repeated CLI or headless calls. We compile its component with Cranelift into
+the per-user plugin cache and wait until the cache is written, without running plugin
+code. Later calls load that code. The command reports whether it wrote code or found
+it already cached, and refuses if no writable cache folder is configured.
+The desktop app fills this cache in the background by itself; existing call behavior
+does not change. Scripts and control clients can use `plugin.precompile` with
+`{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
+`written`) and elapsed `seconds`.

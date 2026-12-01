@@ -12,7 +12,7 @@ use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, Shape, Sketch, TwoCirc
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, solve_current};
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, expr, num, req_expr, req_vec2, str_, string_list, vec2, vec2_list};
+use crate::params::{bad, bool_, expr, num, req_expr, req_move2, req_vec2, str_, string_list, vec2, vec2_list};
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
     ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams,
@@ -183,7 +183,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "PATTERN")
         .icon("sketch_rect_pattern")
         .enabled(in_sketch)
-        .params(concat!("entities: [ids], count, spacing; count2?, spacing2?; counts: positive integer numbers or expressions, at most 500 instances total; spacings: length numbers or expressions; direction?, direction2?: sketch line ids (live references); dir?, dir2?: [x,y] vectors (defaults: sketch x, perpendicular to direction 1); alignment?, alignment2?: left|center|right (default right). Signed spacings reverse each direction. reversed?, reversed2?: bool (default false); reverses placement and the extra side of even centered totals. Quantities include the original. Adds associative pattern constraints. Returns pattern id. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained)", created_doc!())),
+        .params(concat!("entities: [ids], count, spacing; count2?, spacing2?; counts: positive integer numbers or expressions, at most 500 instances total; spacings: length numbers or expressions; direction?, direction2?: sketch line ids (live references); dir?, dir2?: [x,y] vectors (defaults: sketch x, perpendicular to direction 1); alignment?, alignment2?: left|center|right (default right). Signed spacings reverse each direction. reversed?, reversed2?: bool (default false); reverses placement and the extra side of even centered totals. distance1?, distance2?: count_spacing (default) | count_extent | spacing_extent | count_list, what sets each direction, as in solid.pattern.rectangular; extent1?, extent2?: original to last copy, a length number or expression above zero (count_extent spreads the count over it, spacing_extent fits as many spacings as it holds); spacing_list1?, spacing_list2?: [lengths] the gaps of count_list, used in turn; copy_at_end1?, copy_at_end2?: bool, with spacing_extent a last copy at the extent's end. A count or spacing the type works out is not read. Quantities include the original. Adds associative pattern constraints. Returns pattern id. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained)", created_doc!())),
 ];
 
 /// A reply built from its typed value, which is what the command's output schema describes.
@@ -1169,6 +1169,9 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let points = if p.get("points").is_some() { Some(vec2_list(cmd, p, "points", MAX_BREAK_POINTS)?) } else { None };
     let model_edit = !s.sheet_sketching();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        if let Some(id) = str_(p, "curve").filter(|id| sk.wire_index(id).is_some()) {
+            return Err(bad(cmd, format!("Break supports curves in the sketch plane; `{id}` is a 3D curve")));
+        }
         let ci = curve_arg(sk, p, cmd)?;
         if points.is_none()
             && let Some(end) = break_shared_end(sk, ci, req_vec2(cmd, p, "at")?)
@@ -2695,16 +2698,19 @@ fn twin_sides(sk: &Sketch, corner: usize, twin: usize, la: usize, lb: usize, axi
 /// worked on its own still works.
 fn symmetric_corners(sk: &Sketch, corners: &[Value], cmd: &str) -> Vec<Value> {
     let mut out = corners.to_vec();
-    let mut named: Vec<usize> = corners.iter().filter_map(|q| corner_point(sk, q)).collect();
-    for q in corners {
-        let Some(c) = corner_point(sk, q) else { continue };
-        let Ok((la, lb, _, _, _)) = corner(sk, q, cmd) else { continue };
+    let mut named: std::collections::BTreeSet<usize> = corners.iter().filter_map(|q| corner_point(sk, q)).collect();
+    // Newly found corners may themselves have mirrored copies.
+    let mut next = 0;
+    while let Some(q) = out.get(next).cloned() {
+        next += 1;
+        let Some(c) = corner_point(sk, &q) else { continue };
+        let Ok((la, lb, _, _, _)) = corner(sk, &q, cmd) else { continue };
         for (twin, axis) in symmetric_twins(sk, c) {
             if named.contains(&twin) {
                 continue;
             }
             let Some((a, b)) = twin_sides(sk, c, twin, la, lb, axis) else { continue };
-            named.push(twin);
+            named.insert(twin);
             out.push(json!({ "a": a, "b": b }));
         }
     }
@@ -4645,7 +4651,10 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
             foot * 2.0 - q
         };
         let on_line = move |q: Vec2| u.cross(q - a).abs() < TOL * 10.0;
-        let cs: Vec<usize> = cs.into_iter().filter(|c| *c != l).collect();
+        // Each curve once: the copies come one per curve, in this order, and each is tied to its
+        // source by position below (#24228).
+        let mut listed = std::collections::BTreeSet::new();
+        let cs: Vec<usize> = cs.into_iter().filter(|c| *c != l && listed.insert(*c)).collect();
         let (made, map) = copy_through(sk, &cs, &ps, &refl, true, &on_line, 1.0)?;
         let mut cons = Vec::new();
         for (o, n) in &map {
@@ -4656,8 +4665,9 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
                 cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: *o, c: l })?);
             }
         }
+        // A circle's radius and an ellipse's minor radius are not points: Equal ties them (#24228).
         for (o, n) in cs.iter().zip(&made) {
-            if matches!(sk.curves.get(*o).map(|c| &c.kind), Some(CurveKind::Circle { .. })) {
+            if matches!(sk.curves.get(*o).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. })) {
                 cons.push(add_c(sk, ConstraintKind::Equal { a: *o, b: *n })?);
             }
         }
@@ -4879,7 +4889,7 @@ fn drawn_copy_selection(s: &Session, p: &Value, ids: Vec<String>) -> Result<(Vec
 
 fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.move";
-    let t = if p.get("translate").is_some() { req_vec2(cmd, p, "translate")? } else { Vec2::ZERO };
+    let t = if p.get("translate").is_some() { req_move2(cmd, p, "translate")? } else { Vec2::ZERO };
     let ang = if p.get("angle").is_some() { num(p, "angle").ok_or_else(|| bad(cmd, "`angle` must be finite"))? } else { 0.0 }.to_radians();
     let copy = bool_(p, "copy").unwrap_or(false);
     let z = match p.get("z") {
@@ -4973,14 +4983,19 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
             let mut drawn_ids = Vec::new();
             for (wire, plane) in &drawn {
                 let fit: Vec<_> = wire.fit.iter().map(|&q| plane.to_world(f(plane.to_local(q))) + plane.normal() * (plane.height(q) + z)).collect();
-                drawn_ids.push(match (wire.arc, wire.control) {
+                let id = match (wire.arc, wire.control) {
                     (Some(_), _) => sk.add_drawn_arc_in(&fit, wire.space)?,
                     (None, Some(control)) => sk.add_drawn_control_in(&fit, control.degree, wire.space)?,
                     (None, None) => sk.add_drawn_wire_in(&fit, wire.space)?,
-                });
+                };
+                if let Some(copy) = sk.wires.last_mut() {
+                    copy.ink_diameter = wire.ink_diameter;
+                    copy.ink_color = wire.ink_color;
+                }
+                drawn_ids.push(id);
             }
             // Copied 3D curves are joined where they meet, as drawn ones are (#10608).
-            if let Some(target) = target.filter(|_| !drawn_ids.is_empty()) {
+            if let Some(target) = target.filter(|_| drawn.iter().any(|(wire, _)| wire.ink_diameter.is_none())) {
                 super::sketch_3d::join_in(sk, doc, target, &drawn_ids)?;
             }
             return Ok((ids, point_ids(sk, &copies), drawn_ids));
@@ -5026,7 +5041,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?.to_radians(),
         None => 0.0,
     };
-    let t = if p.get("translate").is_some() { req_vec2(cmd, p, "translate")? } else { Vec2::ZERO };
+    let t = if p.get("translate").is_some() { req_move2(cmd, p, "translate")? } else { Vec2::ZERO };
     let mut released = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, mut ps) = entities(sk, p, cmd)?;

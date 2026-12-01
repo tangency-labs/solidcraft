@@ -178,12 +178,17 @@ pub(super) struct Checks {
     cancel: Arc<CheckCancel>,
 }
 
+/// Most feature checks running beside the evaluation at once. Leaving one slot of SMLib's
+/// 8-kernel pool for the evaluation thread prevents high-core machines from multiplying peak live
+/// B-rep memory and thrashing the kernel pool by dropping warm `CheckMemo` instances.
+const MAX_OVERLAP_CHECKS: usize = 7;
+
 impl Checks {
     pub fn new(validation: kernel::Validation) -> Checks {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         Checks {
             on: validation == kernel::Validation::EachFeature && cores > 1,
-            most: cores.saturating_sub(1).max(1),
+            most: cores.saturating_sub(1).clamp(1, MAX_OVERLAP_CHECKS),
             running: VecDeque::new(),
             held: Vec::new(),
             refused: HashMap::new(),
@@ -713,8 +718,9 @@ mod tests {
     /// edge off its face (the block already fails the check).
     fn refused_join() -> crate::Document {
         let mut doc = crate::Document::new("refused join");
-        let step: Arc<str> = include_str!("../../../tests/step-regressions/block_edge_off_its_face.step").into();
-        let kind = crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None };
+        let step: Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+        let kind =
+            crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
         doc.add_feature(kind, Some("Block")).unwrap();
         doc
     }
@@ -814,5 +820,11 @@ mod tests {
         c.store(2, entry(12), &cache, &kept);
         assert!(c.settle(true, &cache, &kept).is_none());
         assert_eq!(cache.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn overlap_checks_are_capped_to_pool_size() {
+        let c = Checks::new(kernel::Validation::EachFeature);
+        assert!(c.most >= 1 && c.most <= MAX_OVERLAP_CHECKS, "most={} exceeds cap {}", c.most, MAX_OVERLAP_CHECKS);
     }
 }

@@ -14,7 +14,12 @@
 //! 4096; the repeated linear sweep checks that bound before its end cap, which moves
 //! the profile once per repetition. No additional recursion. Unavailable calls retain
 //! their full caller tails.
-//! Not upstream (#22184): the profile's split at its C1 discontinuities also cuts a
+//! Deviation (owner report 2026-11-28): the profile is split as upstream splits it except at
+//! a smooth joint (G1 or better) between two polynomial pieces, neither straight
+//! (`joined_free_form`; rational pieces, arcs among them, keep upstream's cuts): a profile of many Hermite pieces sweeps one smooth wall, not a
+//! face per piece, and lines and arcs still sweep into planes and cylinders. Curve sweeps
+//! along a path (`split_profiles` in `geometry`) keep upstream's split.
+//! Not upstream (#22184): the profile's split at its discontinuities also cuts a
 //! B-spline piece exactly where it turns too sharply at an end for the result's check
 //! (`BSplineCurve::split_sharp_ends`), so each edge passes it with the same geometry.
 //! Not upstream (WR-409, tangency-labs/solidcore#1113): a profile that bounds no planar
@@ -57,7 +62,7 @@ use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::surface::surf_of_revolution::p1::SurfOfRevolution;
 use crate::surface::surface::Surface;
 use crate::sweep::analytic_revolution::analytic_revolution;
-use crate::sweep::rotational_sweep_geometry::RotationalSweepGeometry;
+use crate::sweep::rotational_sweep_geometry::{ends_on_axis, RotationalSweepGeometry};
 use crate::sweep::topology_sweep::{
     engine::{check_sweep_repetitions, SweepTargets},
     geometry::SweepGeometry,
@@ -108,7 +113,8 @@ pub struct RepeatedSweepOptions {
     /// Create end caps on the first and last profiles; capped sweeps require at least
     /// one repetition.
     pub cap_ends: bool,
-    /// Split inputs at C1 discontinuities (default true).
+    /// Split inputs at their C1 discontinuities, except smooth joints between free-form
+    /// pieces (`joined_free_form`; default true).
     pub test_continuity: bool,
 }
 impl Default for RepeatedSweepOptions {
@@ -119,6 +125,71 @@ impl Default for RepeatedSweepOptions {
             test_continuity: true,
         }
     }
+}
+
+/// Not upstream (owner report 2026-11-28): `curve` cut where upstream cuts it
+/// (`SubdivideAtDiscontinuity` at `SM_CT_C1`: every joint C1 or worse, also one that is C1 or
+/// G1 without matching curvature), except where two free-form pieces meet smoothly: a joint
+/// that is G1 or better between two polynomial pieces, neither of them straight (to a
+/// thousandth of `tol`, the body's tolerance), is left whole. A rational piece (a circular arc, any conic) and a
+/// straight one keep upstream's cuts. A face swept from a tangent-continuous curve is
+/// smooth across such a joint, and a profile of hundreds of Hermite pieces (a fillet's rail,
+/// read into a sketch) made a wall face per piece: hundreds of faces, a slow join, and rounds
+/// refused along the rim. A joint next to a line or an arc is cut as before, so those pieces
+/// still sweep into planes and cylinders, and a corner (C0 or worse) is always cut.
+///
+/// # Errors
+///
+/// Those of the subdivision, the continuity and line/arc tests and the trims.
+fn joined_free_form(k: &Kernel, curve: &BSplineCurve, tol: f64) -> Result<Vec<BSplineCurve>> {
+    use crate::geom::extent1d::Extent1d;
+    use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+    let pieces = curve.subdivide_at_discontinuity(k, ContinuityType::C1, 0.5)?;
+    if pieces.len() < 2 {
+        return Ok(pieces);
+    }
+    let (knots, _) = curve.knots(None)?;
+    let (_, continuities) = curve.calculate_continuities(k, 0.5)?;
+    let analytic = pieces
+        .iter()
+        .map(|p| {
+            // A circular arc (any conic) is a rational piece, cut as before whatever it is: a
+            // polynomial piece only comes near a circle, and short Hermite pieces of a
+            // free-form curve come within the tolerance of one.
+            // Straight to rounding, as a line held in a spline is: a short Hermite piece near
+            // an inflection lies within the body's tolerance of its chord without being one.
+            Ok(p.is_rational()? || p.is_line(16, tol * 1e-3)?.is_some())
+        })
+        .collect::<Result<Vec<bool>>>()?;
+    let mut cuts = Vec::new();
+    let joints = pieces.len().saturating_sub(1);
+    for (i, piece) in pieces.iter().enumerate().take(joints) {
+        let at = piece.natural_interval().max();
+        let continuity = knots
+            .iter()
+            .position(|u| *u == at)
+            .and_then(|j| continuities.get(j).copied())
+            .unwrap_or(ContinuityType::Discontinuous);
+        let free_form = !analytic.get(i).copied().unwrap_or(true)
+            && !analytic.get(i.saturating_add(1)).copied().unwrap_or(true);
+        if !free_form || (continuity as i32) < (ContinuityType::G1 as i32) {
+            cuts.push(at);
+        }
+    }
+    if cuts.len() == joints {
+        return Ok(pieces);
+    }
+    let whole = curve.natural_interval();
+    let mut out = Vec::new();
+    let mut start = whole.min();
+    for end in cuts.into_iter().chain(std::iter::once(whole.max())) {
+        let mut copy = curve.clone();
+        let mut trim = Extent1d::from_min_max(start, end);
+        copy.trim(k, &mut trim, TrimMode::Notify)?;
+        out.push(copy);
+        start = end;
+    }
+    Ok(out)
 }
 
 fn split(a: &impl PrimitiveAccess, b: BrepId, curves: &mut Vec<Option<Curve>>) -> Result<()> {
@@ -135,7 +206,7 @@ fn split(a: &impl PrimitiveAccess, b: BrepId, curves: &mut Vec<Option<Curve>>) -
         let curve = bspline_with_nurb(k, curve)?
             .ok_or_else(|| SolidError::invalid_input(OP, "non B-spline continuity input"))?;
         // fork c8f6a31 (WR-662): SER(SubdivideAtDiscontinuity(..)).
-        let mut pieces = curve.subdivide_at_discontinuity(k, ContinuityType::C1, 0.5)?;
+        let mut pieces = joined_free_form(k, &curve, a.brep(b)?.tolerance())?;
         // Not upstream (#22184): a B-spline piece that turns too sharply at an end for the
         // result's check (test 14) is cut there exactly, so each edge passes it with the
         // profile's own geometry.
@@ -568,14 +639,13 @@ impl PrimitiveCreation {
                         // on the axis. A curve the analytic rule above recognised (a
                         // circular arc's sphere) keeps its own ends: its surface puts
                         // its poles on the axis itself
-                        let profile = spline_ends_on_axis(
-                            a.kernel(brep)?,
-                            curve,
-                            axis_base,
-                            axis,
-                            tolerance,
-                        )?
-                        .unwrap_or_else(|| curve.clone());
+                        let moved = match curve.kind() {
+                            CurveKind::BSpline(_) => {
+                                ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
+                            }
+                            _ => None,
+                        };
+                        let profile = moved.unwrap_or_else(|| curve.clone());
                         ignored(SurfOfRevolution::create_canonical_off_axis(
                             a.kernel(brep)?,
                             profile,
@@ -902,61 +972,6 @@ fn turn_keeps_face_in_plane(
             + (1.0 + std::f64::consts::SQRT_2) * normal.cross(direction).length() * reach;
         Ok(lift.is_finite() && lift <= tolerance)
     })
-}
-
-/// Not upstream (#17204): `curve`, a B-spline, with each end that lies within `tolerance`
-/// of the axis through `axis_base` along `axis` but off it put exactly on it (the end's
-/// control point, which is the end of a curve clamped there, moved to its foot on the axis,
-/// its weight kept). Within the B-rep's tolerance the end is on the axis for the body; left
-/// a hair off it (a sketch solver's 3e-11 mm), its surface of revolution's last row of
-/// control points is a circle of that radius, no pole, and the face's degenerate edge there
-/// is a gap in its loop. `None` for another curve, or when no end moves.
-///
-/// # Errors
-///
-/// Those of the curve's ends and control points.
-fn spline_ends_on_axis(
-    k: &Kernel,
-    curve: &Curve,
-    axis_base: Point3,
-    axis: Vec3,
-    tolerance: f64,
-) -> Result<Option<Curve>> {
-    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
-    let CurveKind::BSpline(spline) = curve.kind() else {
-        return Ok(None);
-    };
-    let ends = curve.ends(k)?;
-    let count = spline.nurb_ref()?.cpts().len();
-    let rational = spline
-        .nurb_ref()?
-        .cpts()
-        .first()
-        .is_some_and(|c| c.w != crate::nurbs::math::NOW);
-    let form = if rational {
-        ControlPointForm::EuclideanRational
-    } else {
-        ControlPointForm::NonRational
-    };
-    let mut moved: Option<BSplineCurve> = None;
-    for (end, index) in [(ends.start, Some(0)), (ends.end, count.checked_sub(1))] {
-        let Some(index) = index else {
-            continue;
-        };
-        let (dist, _) = line_point_distance(axis_base, axis, end);
-        if !(dist > 0.0 && dist <= tolerance) {
-            continue;
-        }
-        let (point, weight) = spline.control_point(form, index)?;
-        // the end is that control point only where the curve is clamped
-        if point.distance(end) > EFF_ZERO * (1.0 + end.max_dimension()) {
-            continue;
-        }
-        let foot = axis_base + line_closest_point(axis_base, axis, end) * axis;
-        let target = moved.get_or_insert_with(|| spline.clone());
-        target.set_control_point(form, index, foot, weight)?;
-    }
-    Ok(moved.map(Curve::from))
 }
 
 #[cfg(test)]

@@ -510,6 +510,34 @@ fn version_uses_the_backend_found_during_automatic_discovery() {
     assert_eq!(seen.lock().unwrap().1, ["ui.help"]);
 }
 
+/// #24255: a bridged auto-mode server whose app stopped listening asks again where the app is
+/// (`current.port`) and calls it there, instead of failing until the server restarts; while the
+/// app reports no other port, the call fails as before.
+#[test]
+fn an_auto_bridge_follows_the_app_to_its_new_port() {
+    use crate::Backend;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
+    let port = Rc::new(Cell::new(Some(gone)));
+    let discover = port.clone();
+    let token = Some("0123456789abcdef0123456789abcdef");
+    let mut auto = crate::Auto::new(Headless::default(), Box::new(move || discover.get()), token);
+    let error = auto.call("ui.help", json!({})).unwrap_err();
+    assert!(error.starts_with(crate::backend::NOT_RUNNING) && error.contains(&gone.to_string()), "{error}");
+    assert!(auto.has_ui(), "bridged to the app's first port");
+    // The app restarts on another port and says so in current.port: the same call reaches it.
+    port.set(Some(moved));
+    assert_eq!(auto.call("ui.help", json!({})).unwrap()["version"], "0.52.0");
+    assert_eq!(seen.lock().unwrap().1, ["ui.help"], "sent once, to the new port");
+    assert!(auto.describe().contains(&moved.to_string()), "{}", auto.describe());
+}
+
 #[test]
 fn version_is_refused_in_batches_including_execute_wrappers() {
     for step in [json!({"command": "version"}), json!({"command": "execute", "params": {"command": "version"}})] {
@@ -560,6 +588,12 @@ fn handshake_and_tools_list() {
         "quit_app",
         "preferences",
         "agent_cursor",
+        "assistant_list",
+        "assistant_read",
+        "assistant_reset",
+        "assistant_send",
+        "assistant_stop",
+        "assistant_wait",
     ] {
         assert!(names.contains(&want), "{want} missing from {names:?}");
     }
@@ -586,17 +620,29 @@ fn handshake_and_tools_list() {
 fn skill_reference_returns_bundled_text_without_backend_calls() {
     let mut b = Recorder { calls: Vec::new(), batch: Err("unused".into()) };
     let docs = [
-        ("solidcraft-modeling", "reference.md", include_str!("../../../skills/solidcraft-modeling/reference.md")),
-        ("solidcraft-mechanisms", "reference.md", include_str!("../../../skills/solidcraft-mechanisms/reference.md")),
-        ("solidcraft-checking", "reference/porting.md", include_str!("../../../skills/solidcraft-checking/reference/porting.md")),
-        ("solidcraft-modeling", "SKILL.md", include_str!("../../../skills/solidcraft-modeling/SKILL.md")),
-        ("solidcraft-mechanisms", "SKILL.md", include_str!("../../../skills/solidcraft-mechanisms/SKILL.md")),
-        ("solidcraft-checking", "SKILL.md", include_str!("../../../skills/solidcraft-checking/SKILL.md")),
-        ("solidcraft-editing", "SKILL.md", include_str!("../../../skills/solidcraft-editing/SKILL.md")),
-        ("solidcraft-reporting", "SKILL.md", include_str!("../../../skills/solidcraft-reporting/SKILL.md")),
-        ("solidcraft-reporting", "reference/report-template.md", include_str!("../../../skills/solidcraft-reporting/reference/report-template.md")),
-        ("solidcraft-sheetmetal", "SKILL.md", include_str!("../../../skills/solidcraft-sheetmetal/SKILL.md")),
-        ("solidcraft-sheetmetal", "reference.md", include_str!("../../../skills/solidcraft-sheetmetal/reference.md")),
+        ("solidcraft-modeling", "reference.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md"))),
+        (
+            "solidcraft-mechanisms",
+            "reference.md",
+            include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md")),
+        ),
+        (
+            "solidcraft-checking",
+            "reference/porting.md",
+            include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
+        ),
+        ("solidcraft-modeling", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md"))),
+        ("solidcraft-mechanisms", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/SKILL.md"))),
+        ("solidcraft-checking", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md"))),
+        ("solidcraft-editing", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md"))),
+        ("solidcraft-reporting", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md"))),
+        (
+            "solidcraft-reporting",
+            "reference/report-template.md",
+            include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md")),
+        ),
+        ("solidcraft-sheetmetal", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/SKILL.md"))),
+        ("solidcraft-sheetmetal", "reference.md", solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE),
     ];
     for (skill, file, expected) in docs {
         let args = json!({"skill": skill, "file": file});
@@ -614,9 +660,9 @@ fn skill_reference_returns_bundled_text_without_backend_calls() {
 fn skill_reference_falls_back_to_skill_md_when_reference_md_is_absent() {
     let mut s = server();
     for (skill, expected) in [
-        ("solidcraft-editing", include_str!("../../../skills/solidcraft-editing/SKILL.md")),
-        ("solidcraft-checking", include_str!("../../../skills/solidcraft-checking/SKILL.md")),
-        ("solidcraft-reporting", include_str!("../../../skills/solidcraft-reporting/SKILL.md")),
+        ("solidcraft-editing", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md"))),
+        ("solidcraft-checking", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md"))),
+        ("solidcraft-reporting", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md"))),
     ] {
         let r = raw_tool(&mut s, "skill_reference", json!({"skill": skill}));
         assert!(r.get("error").is_none(), "{skill}: {r}");
@@ -627,12 +673,18 @@ fn skill_reference_falls_back_to_skill_md_when_reference_md_is_absent() {
     let modeling = raw_tool(&mut s, "skill_reference", json!({"skill": "solidcraft-modeling"}));
     assert!(modeling.get("error").is_none(), "{modeling}");
     assert_ne!(modeling["result"]["isError"], json!(true), "{modeling}");
-    assert_eq!(modeling["result"]["content"][0]["text"], include_str!("../../../skills/solidcraft-modeling/reference.md"));
+    assert_eq!(
+        modeling["result"]["content"][0]["text"],
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md"))
+    );
     // Explicit lookup for `solidcraft-reporting`'s template works as well.
     let template = raw_tool(&mut s, "skill_reference", json!({"skill": "solidcraft-reporting", "file": "reference/report-template.md"}));
     assert!(template.get("error").is_none(), "{template}");
     assert_ne!(template["result"]["isError"], json!(true), "{template}");
-    assert_eq!(template["result"]["content"][0]["text"], include_str!("../../../skills/solidcraft-reporting/reference/report-template.md"));
+    assert_eq!(
+        template["result"]["content"][0]["text"],
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md"))
+    );
 }
 
 #[test]
@@ -932,6 +984,24 @@ fn body_topology_lists_merged_cylinders_with_their_extent() {
     let r = raw_tool(&mut s, "body_topology", json!({"body": "Body1", "faces": "planes"}));
     assert_eq!(r["error"]["code"], -32602, "{r}");
     assert!(r["error"]["message"].as_str().unwrap().contains("cylinders"), "{r}");
+}
+
+#[test]
+fn body_topology_filters_planar_normals_and_edge_lengths() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let full = tool(&mut s, "body_topology", json!({"body": "Body1"}));
+    let top = tool(&mut s, "body_topology", json!({"body": "Body1", "face_normal": [0,0,2]}));
+    assert!(top.get("edges").is_none(), "{top}");
+    assert_eq!(top["faces"].as_array().map(Vec::len), Some(1), "{top}");
+    assert_eq!(top["faces"][0]["plane_normal"], json!([0.0, 0.0, 1.0]));
+    let edges = tool(&mut s, "body_topology", json!({"body": "Body1", "edges": {"min_length": 19.9, "max_length": 20.1}}));
+    assert!(edges.get("faces").is_none(), "{edges}");
+    assert_eq!(edges["edges"].as_array().map(Vec::len), Some(4), "{edges}");
+    let both = tool(&mut s, "body_topology", json!({"body": "Body1", "face_normal": [0,0,1], "edges": {"min_length": 19.9, "max_length": 20.1}}));
+    assert_eq!(both["faces"], top["faces"]);
+    assert_eq!(both["edges"], edges["edges"]);
+    assert_eq!(tool(&mut s, "body_topology", json!({"body": "Body1"})), full);
 }
 
 /// `measure {summary: true}` keeps what a stage check needs, as a tool and as a batch step (#3380).
@@ -1587,6 +1657,149 @@ fn batch_stops_at_first_error_and_rolls_back() {
     assert_eq!(tool(&mut s, "measure", json!({"names_only": true, "summary": true})), n, "summary has nothing to narrow in a names list");
     let r = tool(&mut s, "batch", json!({"commands": [{"command": "measure", "params": {"names_only": true, "summary": true}}]}));
     assert!(r.to_string().contains("\"definition\""), "{r}");
+}
+
+/// #24349: every step of a batch can go through and still leave a feature failing. A parameter
+/// change makes the shell's wall thicker than the box, and `parameters.change` only lists the
+/// shell in its own `errors`. The batch is an error that names the shell first, as an unmet
+/// `expect` is, and the design stays as built. A feature that failed before the batch is not
+/// reported again.
+#[test]
+fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
+    let mut s = server();
+    tool(
+        &mut s,
+        "batch",
+        json!({"commands": [
+            {"command": "parameters.add", "params": {"name": "wall", "expression": "1 mm"}},
+            {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]}},
+            {"command": "solid.shell", "params": {"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"}},
+        ]}),
+    );
+    // 20 x 10 x 6 less the 18 x 8 x 5 cavity.
+    assert!(rel(volume(&mut s), 1200.0 - 720.0) < 1e-9);
+    let thick = json!([{"command": "parameters.change", "params": {"name": "wall", "expression": "30 mm"}}]);
+    let failing = |r: &Value| {
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let content = r["result"]["content"].as_array().unwrap();
+        let first = content[0]["text"].as_str().unwrap().to_string();
+        assert!(
+            first.starts_with("features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall is too thick"),
+            "{first}"
+        );
+        let body: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true, "every step went through: {body}");
+        assert_eq!(body["completed"], 1, "{body}");
+        let listed = body["failing"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{body}");
+        assert_eq!(
+            (&listed[0]["name"], &listed[0]["type"], &listed[0]["new_feature"]),
+            (&json!("Hollow"), &json!("ShellFeature"), &json!(false)),
+            "{body}"
+        );
+        first
+    };
+    // A dry run says so too, and puts the design back.
+    let first = failing(&raw_tool(&mut s, "batch", json!({"commands": thick.clone(), "dry_run": true})));
+    assert!(first.ends_with("The dry run was rolled back, so the design is unchanged."), "{first}");
+    assert!(rel(volume(&mut s), 480.0) < 1e-9);
+    let first = failing(&raw_tool(&mut s, "batch", json!({"commands": thick})));
+    assert!(first.contains("kept as built"), "{first}");
+    // Kept as built: the shell fails and the box is whole.
+    assert!(rel(volume(&mut s), 1200.0) < 1e-9);
+    let d = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false, "timeline": "summary"}));
+    assert!(d["timeline"][1]["error"].as_str().is_some_and(|e| e.contains("too thick")), "{d}");
+    // The shell failed before the next batch, which changes nothing it needs: no error.
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.sphere", "params": {"radius": 2, "center": [50, 0, 0]}}]}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    assert!(!r.to_string().contains("failing"), "{r}");
+    // Bridged, the app's one `engine.batch` names them itself, and the server reads nothing more.
+    let hollow = json!({"id": 2, "name": "Hollow", "type": "ShellFeature", "error": "too thick", "new_feature": false});
+    let mut b = Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"x": 1}], "undone": 0, "failing": [hollow.clone()]})) };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}]}));
+    assert_eq!(methods(&b), ["engine.batch"]);
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(
+        r["content"][0]["text"].as_str().unwrap().starts_with("features fail after this batch that did not fail before it: Hollow (too thick)."),
+        "{r}"
+    );
+    let body: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["failing"], json!([hollow]), "{body}");
+    // A failed step is the error: nothing is added for features the steps before it broke.
+    let failed = json!({"index": 1, "command": "a.two", "error": "boom"});
+    let mut b = Recorder {
+        calls: Vec::new(),
+        batch: Ok(
+            json!({"completed": 1, "results": [{"x": 1}], "failed": failed, "undone": 1, "failing": [{"id": 2, "name": "Hollow", "error": "too thick"}]}),
+        ),
+    };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}, {"command": "a.two"}]}));
+    let body: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(r["isError"] == true && body["failed"]["index"] == 1 && body.get("failing").is_none(), "{r}");
+}
+
+/// #24349: a batch that opens another design names nothing that fails there. The saved design's
+/// shell already fails, and the feature ids of the design the batch started on say nothing about it.
+#[test]
+fn a_batch_that_opens_a_design_with_a_failing_feature_names_nothing() {
+    let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-batch-opened-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("thick-wall.sc");
+    let mut saved = solidcraft_engine::Session::default();
+    for (command, params) in [
+        ("parameters.add", json!({"name": "wall", "expression": "1 mm"})),
+        ("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]})),
+        ("solid.shell", json!({"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"})),
+        ("parameters.change", json!({"name": "wall", "expression": "30 mm"})),
+        ("file.save_as", json!({"path": path, "overwrite": true})),
+    ] {
+        saved.execute(command, &params).unwrap();
+    }
+    let mut s = server();
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "open", "params": {"path": path}}]}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body["ok"] == true && body.get("failing").is_none(), "{body}");
+    let d = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false, "timeline": "summary"}));
+    assert!(d["timeline"][1]["error"].as_str().is_some_and(|e| e.contains("too thick")), "the opened shell fails: {d}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// #24349: a step this server does not know may switch the app to another design (a newer app,
+/// step by step with `rollback: false`), so feature ids before and after say nothing about each
+/// other. Feature 1 of the design it switches to fails; the batch names nothing.
+#[test]
+fn a_batch_with_a_command_this_server_does_not_know_names_nothing_failing() {
+    struct OtherDesign {
+        switched: bool,
+    }
+    impl crate::backend::Backend for OtherDesign {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            match (method, params["command"].as_str()) {
+                ("engine.batch", _) => Err("unknown method `engine.batch`".into()),
+                ("engine.execute", Some("newer.open_other_design")) => {
+                    self.switched = true;
+                    Ok(json!({}))
+                }
+                ("document.inspect", _) if self.switched => {
+                    Ok(json!({"timeline": [{"id": 1, "name": "Pad", "type": "ExtrudeFeature", "error": "no profile"}]}))
+                }
+                ("document.inspect", _) => Ok(json!({"timeline": [{"id": 1, "name": "Box", "type": "BoxFeature"}]})),
+                (other, _) => Err(format!("unknown method `{other}`")),
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "a newer app".into()
+        }
+    }
+    let mut b = OtherDesign { switched: false };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"rollback": false, "commands": [{"command": "newer.open_other_design"}]}));
+    assert!(b.switched, "{r}");
+    assert_ne!(r["isError"], true, "{r}");
+    assert!(!r.to_string().contains("failing"), "{r}");
 }
 
 /// Regression (#15865): a batch that went through forgot its own rollback checkpoint and every
@@ -3373,7 +3586,7 @@ fn compact_execute_uses_one_backend_call_and_keeps_removed_bodies() {
 /// to keep building with the volume the file documents, and follow a parameter change.
 #[test]
 fn skill_reference_example_builds_as_documented() {
-    let doc = include_str!("../../../skills/solidcraft-modeling/reference.md");
+    let doc = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md"));
     let start = doc.find("{\"commands\":[").expect("the reference has a worked example");
     let end = start + doc[start..].find("```").expect("the example's code block ends");
     let example: Value = serde_json::from_str(&doc[start..end]).expect("the example is JSON");
@@ -3511,7 +3724,7 @@ fn instructions_recipe_builds_a_parametric_shelled_box() {
 /// request in words, one flange feature with segments, and the numbers the file states.
 #[test]
 fn sheetmetal_skill_example_builds_as_documented() {
-    let doc = include_str!("../../../skills/solidcraft-sheetmetal/reference.md");
+    let doc = solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE;
     let start = doc.find("{\"commands\":[").expect("the reference has a worked example");
     let end = start + doc[start..].find("```").expect("the example's code block ends");
     let example: Value = serde_json::from_str(&doc[start..end]).expect("the example is JSON");
@@ -3604,7 +3817,7 @@ fn sketch_plane_axes_match_the_skill_reference() {
 /// and the drive has to stop where the rod reaches its limit.
 #[test]
 fn mechanisms_skill_example_moves_as_documented() {
-    let doc = include_str!("../../../skills/solidcraft-mechanisms/reference.md");
+    let doc = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md"));
     let start = doc.find("{\"commands\":[").expect("the reference has a worked example");
     let end = start + doc[start..].find("```").expect("the example's code block ends");
     let example: Value = serde_json::from_str(&doc[start..end]).expect("the example is JSON");
@@ -3651,6 +3864,74 @@ fn mechanisms_skill_example_moves_as_documented() {
     assert!(value(&list, "Stroke") <= 10.0 + 1e-6 && (value(&list, "Stroke") - stroke(hinge)).abs() < 1e-6, "{list}");
 }
 
+/// The second worked example in `skills/solidcraft-mechanisms/reference.md`: a hinge design
+/// placed twice in a machine comes in as two rigid occurrences whose components the bill of
+/// materials counts; each made flexible, it has the hinge's joint for itself and its own pose.
+#[test]
+fn mechanisms_skill_linked_subassembly_example_moves_as_documented() {
+    let doc = include_str!("../../../skills/solidcraft-mechanisms/reference.md");
+    let section = doc.find("## Worked example: a hinge as a linked subassembly").expect("the reference has the linked subassembly example");
+    let start = section + doc[section..].find("{\"commands\":[").expect("the example's commands");
+    let end = start + doc[start..].find("```").expect("the example's code block ends");
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-linked-example-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let example: Value = serde_json::from_str(&doc[start..end].replace("DIR", &folder)).expect("the example is JSON");
+    let mut s = server();
+    tool(&mut s, "batch", example);
+    let exec = |s: &mut Server, command: &str, params: Value| tool(s, "execute", json!({"command": command, "params": params}));
+    let centre = |p: &Value| -> Vec<f64> { p["total"]["center_of_mass"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+    let hinge = |s: &mut Server, occurrence: &str| centre(&exec(s, "occurrence.properties", json!({"occurrence": occurrence})));
+    // What the reference states, to its three decimals.
+    let stated = |got: &[f64], want: [f64; 3]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 5e-4);
+    let volume = |s: &mut Server| exec(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let names = |s: &mut Server| -> Vec<String> {
+        exec(s, "joint.list", json!({}))["joints"].as_array().unwrap().iter().map(|j| j["name"].as_str().unwrap().to_string()).collect()
+    };
+    const SAVED: [f64; 3] = [19.464, 10.0, 52.982];
+
+    // The machine's two hinges, counted through; both rigid, as the design was saved.
+    let bom = exec(&mut s, "assembly.bom", json!({}));
+    let rows: Vec<(&str, u64)> =
+        bom["rows"].as_array().unwrap().iter().map(|r| (r["part_number"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
+    assert_eq!(rows, [("AR-1", 2), ("BS-1", 2)], "{bom}");
+    assert!((volume(&mut s) - 8960.0).abs() < 1e-6);
+    assert!(names(&mut s).is_empty());
+    let saved = hinge(&mut s, "hinge:1");
+    assert!(stated(&saved, SAVED), "{saved:?}");
+    let refused = raw_tool(&mut s, "execute", json!({"command": "occurrence.properties", "params": {"occurrence": "arm:1"}}));
+    assert!(refused["result"]["content"][0]["text"].as_str().is_some_and(|t| t.contains("`path`")), "the arm is in both hinges: {refused}");
+
+    // The first flexible: the hinge's own joint, for that occurrence, and nothing else.
+    let mode = exec(&mut s, "component.link_mode", json!({"component": "hinge", "occurrence": "hinge:1", "flexible": true}));
+    assert_eq!((mode["joints"].clone(), mode["flexible"].as_array().map(Vec::len)), (json!(1), Some(1)), "{mode}");
+    assert_eq!(names(&mut s), ["Hinge"]);
+    let driven = exec(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    assert_eq!(driven["moved"], true, "{driven}");
+    let (one, two) = (hinge(&mut s, "hinge:1"), hinge(&mut s, "hinge:2"));
+    assert!(stated(&one, [17.857, 11.607, 52.982]), "{one:?}");
+    assert!(stated(&two, [19.464, 110.0, 52.982]), "the rigid one stays as saved: {two:?}");
+
+    // The second flexible too, in a pose of its own.
+    exec(&mut s, "component.link_mode", json!({"component": "hinge", "occurrence": "hinge:2", "flexible": true}));
+    assert_eq!(names(&mut s), ["Hinge", "hinge:2: Hinge"]);
+    exec(&mut s, "occurrence.ground", json!({"occurrence": "hinge:2", "grounded": true}));
+    let driven = exec(&mut s, "joint.drive", json!({"joint": "hinge:2: Hinge", "value": -90}));
+    assert_eq!(driven["moved"], true, "{driven}");
+    let (one, two) = (hinge(&mut s, "hinge:1"), hinge(&mut s, "hinge:2"));
+    assert!(stated(&one, [17.857, 11.607, 52.982]), "{one:?}");
+    assert!(stated(&two, [17.857, 108.393, 52.982]), "{two:?}");
+    assert!((volume(&mut s) - 8960.0).abs() < 1e-6);
+
+    // Rigid again: both as the hinge design was saved, and its joints are gone from here.
+    exec(&mut s, "component.link_mode", json!({"component": "hinge", "flexible": false}));
+    assert!(names(&mut s).is_empty());
+    let (one, two) = (hinge(&mut s, "hinge:1"), hinge(&mut s, "hinge:2"));
+    assert!(stated(&one, SAVED) && stated(&two, [19.464, 110.0, 52.982]), "{one:?} {two:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every tool the server offers has a name for the person watching an agent use it (the UI shows
 /// that name, never the tool's id).
 #[test]
@@ -3667,17 +3948,17 @@ fn every_tool_has_a_name_for_the_person_watching() {
 #[test]
 fn skills_name_only_real_tools_and_commands() {
     let docs = [
-        include_str!("../../../skills/solidcraft-modeling/SKILL.md"),
-        include_str!("../../../skills/solidcraft-modeling/reference.md"),
-        include_str!("../../../skills/solidcraft-editing/SKILL.md"),
-        include_str!("../../../skills/solidcraft-checking/SKILL.md"),
-        include_str!("../../../skills/solidcraft-checking/reference/porting.md"),
-        include_str!("../../../skills/solidcraft-mechanisms/SKILL.md"),
-        include_str!("../../../skills/solidcraft-mechanisms/reference.md"),
-        include_str!("../../../skills/solidcraft-reporting/SKILL.md"),
-        include_str!("../../../skills/solidcraft-reporting/reference/report-template.md"),
-        include_str!("../../../skills/solidcraft-sheetmetal/SKILL.md"),
-        include_str!("../../../skills/solidcraft-sheetmetal/reference.md"),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/SKILL.md")),
+        solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE,
     ];
     let mut s = server();
     let tools: Vec<String> = tool_definitions().iter().filter_map(|t| t["name"].as_str()).map(str::to_owned).collect();
@@ -5338,6 +5619,12 @@ impl crate::backend::Backend for AppTools {
             "app.quit" => Ok(json!({"quitting": true})),
             "ui.prefs" => Ok(json!({"default_units": "mm", "theme": "dark", "plugin_grants": {"gears": ["/data"]}, "graphics_backend": "gl"})),
             "ui.agent_cursor" => Ok(json!({"show": true, "speed": 2.0, "follow_camera": false})),
+            "assistant.list" => Ok(json!({"tabs": [], "shared_session": false})),
+            "assistant.read" => Ok(json!({"items": []})),
+            "assistant.send" => Ok(json!({"status": "started"})),
+            "assistant.stop" => Ok(json!({"stopped": false})),
+            "assistant.reset" => Ok(json!({"reset": true, "agent": null})),
+            "assistant.wait" => Ok(json!({"timed_out": false, "closed": false, "items": []})),
             other => Err(format!("unknown method `{other}`")),
         }
     }
@@ -5500,6 +5787,215 @@ fn app_tools_are_not_batch_steps_and_check_arguments() {
     let r = raw_tool(&mut s, "preferences", json!({"any_preference": 1}));
     assert_eq!(r["result"]["isError"], json!(true), "{r}");
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("needs the desktop app"), "{r}");
+}
+
+/// #23624: the Assistant tools are the desktop app's own, so headless says so at once, naming the
+/// tool.
+#[test]
+fn assistant_tools_need_the_desktop_app() {
+    let mut s = server();
+    for (name, args) in [
+        ("assistant_list", json!({})),
+        ("assistant_read", json!({})),
+        ("assistant_send", json!({"prompt": "Add a 5 mm hole"})),
+        ("assistant_stop", json!({})),
+        ("assistant_reset", json!({})),
+        ("assistant_wait", json!({})),
+    ] {
+        let r = raw_tool(&mut s, name, args);
+        assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(name) && text.contains("needs the desktop app"), "{name}: {text}");
+    }
+}
+
+/// #23624: each tool asks its control method, with only the arguments it names; a prompt that is
+/// empty is refused before the app is asked.
+#[test]
+fn assistant_tools_bridge_to_the_assistant_methods() {
+    let (b, r, is_err) = app_tool("assistant_list", json!({}));
+    assert!(!is_err, "{r}");
+    assert_eq!((app_methods(&b), &b.calls[0].1), (["assistant.list"].to_vec(), &json!({})));
+
+    let (b, r, is_err) =
+        app_tool("assistant_read", json!({"document": "Bracket", "since": 4, "limit": 20, "summary_only": true, "include_model_summary": true}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.read"]);
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "since": 4, "limit": 20, "summary_only": true, "include_model_summary": true}));
+    let (b, _r, is_err) = app_tool("assistant_read", json!({}));
+    assert!(!is_err);
+    assert_eq!(b.calls[0].1, json!({}));
+    // A tab by its number too.
+    let (b, _r, is_err) = app_tool("assistant_read", json!({"document": 3}));
+    assert!(!is_err);
+    assert_eq!(b.calls[0].1, json!({"document": 3}));
+
+    let (b, r, is_err) = app_tool("assistant_send", json!({"prompt": "Fillet the top edges by 2 mm", "document": "Bracket"}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.send"]);
+    assert_eq!(b.calls[0].1, json!({"prompt": "Fillet the top edges by 2 mm", "document": "Bracket"}));
+    let (b, _r, is_err) = app_tool("assistant_send", json!({"prompt": "go"}));
+    assert!(!is_err);
+    assert_eq!(b.calls[0].1, json!({"prompt": "go"}));
+    for prompt in ["", "  \n "] {
+        let (b, r, is_err) = app_tool("assistant_send", json!({"prompt": prompt}));
+        assert!(is_err && b.calls.is_empty(), "an empty prompt is not sent: {r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("non-empty"), "{r}");
+    }
+
+    let (b, r, is_err) = app_tool("assistant_stop", json!({"document": "Bracket"}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.stop"]);
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket"}));
+
+    let (b, r, is_err) = app_tool("assistant_reset", json!({"document": "Bracket", "agent": "agent-a"}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.reset"]);
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "agent": "agent-a"}));
+    let (b, r, is_err) = app_tool("assistant_reset", json!({"agent": "   "}));
+    assert!(is_err && b.calls.is_empty(), "blank agent is not sent: {r}");
+
+    let (b, r, is_err) = app_tool(
+        "assistant_wait",
+        json!({"document": "Bracket", "since": 2, "timeout_ms": 5_000, "limit": 50, "summary_only": true, "include_model_summary": true}),
+    );
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.wait"]);
+    assert_eq!(
+        b.calls[0].1,
+        json!({"document": "Bracket", "since": 2, "timeout_ms": 5_000, "limit": 50, "summary_only": true, "include_model_summary": true})
+    );
+    let (b, r, is_err) = app_tool("assistant_wait", json!({"documents": ["Bracket", 2], "timeout_ms": 1_000, "include_model_summary": true}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.wait"]);
+    assert_eq!(b.calls[0].1, json!({"documents": ["Bracket", 2], "timeout_ms": 1_000, "include_model_summary": true}));
+    for bad in [json!({"document": "A", "documents": ["A"]}), json!({"documents": ["A"], "since": 0}), json!({"timeout_ms": 120_001})] {
+        let (b, r, is_err) = app_tool("assistant_wait", bad.clone());
+        assert!(is_err && b.calls.is_empty(), "invalid assistant_wait must not be sent: {bad} -> {r}");
+    }
+}
+
+/// #23624: the schemas say what each tool does to the design and what it takes, and there is no
+/// tool that answers a question the Assistant asked the person.
+#[test]
+fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
+    let tools = crate::tools::tool_definitions();
+    let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} is a tool"));
+    for (name, read_only) in [
+        ("assistant_list", true),
+        ("assistant_read", true),
+        ("assistant_send", false),
+        ("assistant_stop", false),
+        ("assistant_reset", false),
+        ("assistant_wait", true),
+    ] {
+        let t = find(name);
+        let a = &t["annotations"];
+        assert_eq!(
+            (&a["readOnlyHint"], &a["destructiveHint"], &a["openWorldHint"]),
+            (&json!(read_only), &json!(false), &json!(false)),
+            "{name}: {a}"
+        );
+        assert_eq!(t["inputSchema"]["additionalProperties"], false, "{name}");
+        assert!(t["description"].as_str().unwrap().contains("not available in the in-app Assistant"), "{name}");
+    }
+    assert_eq!(find("assistant_send")["inputSchema"]["required"], json!(["prompt"]));
+    assert_eq!(find("assistant_list")["inputSchema"]["properties"], json!({}));
+    for name in ["assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"] {
+        assert!(find(name)["inputSchema"]["properties"]["document"]["anyOf"].is_array(), "{name}");
+    }
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(
+        names.iter().all(|n| !n.starts_with("assistant_")
+            || ["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"].contains(n)),
+        "{names:?}"
+    );
+    let mut s = server();
+    // Unknown arguments, a missing prompt and a wrong type are schema errors.
+    for (name, args) in [
+        ("assistant_list", json!({"bogus": 1})),
+        ("assistant_read", json!({"limit": "ten"})),
+        ("assistant_send", json!({})),
+        ("assistant_send", json!({"prompt": "x", "approve": true})),
+        ("assistant_stop", json!({"all": true})),
+        ("assistant_reset", json!({"bogus": 1})),
+        ("assistant_reset", json!({"agent": 123})),
+        ("assistant_wait", json!({"bogus": 1})),
+        ("assistant_wait", json!({"timeout_ms": "forever"})),
+        ("assistant_wait", json!({"documents": "not-an-array"})),
+    ] {
+        assert_eq!(raw_tool(&mut s, name, args.clone())["error"]["code"], -32602, "{name} {args}");
+    }
+}
+
+/// #23624: the Assistant tools are not engine commands, so a batch step or `execute` naming one
+/// says it is a tool.
+#[test]
+fn assistant_tools_are_not_batch_steps() {
+    for name in ["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"] {
+        let mut s = server();
+        let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": name}]}));
+        assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains(&format!("`{name}` is a tool")), "{name}: {r}");
+        let r = raw_tool(&mut s, "execute", json!({"command": name}));
+        assert_eq!(r["result"]["isError"], json!(true), "execute {name}: {r}");
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains(&format!("`{name}` is an MCP tool, not an engine command id")), "{r}");
+    }
+}
+
+/// #23624 / #24085: a reply to `assistant.send`, `assistant.stop` or `assistant.reset` lost on
+/// the way never makes the server send the call again (the Assistant would run a prompt twice, a
+/// stale stop could cancel a later turn, or a stale reset could wipe a later session); a
+/// read-only call like `assistant.list` is still retried once.
+#[test]
+fn a_lost_assistant_send_is_not_sent_twice() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::backend::Backend;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let app = {
+        let (seen, done) = (seen.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream);
+                        if reader.read_line(&mut line).is_ok_and(|n| n > 0)
+                            && let Ok(req) = serde_json::from_str::<Value>(&line)
+                        {
+                            seen.lock().unwrap().push(req["method"].as_str().unwrap_or_default().to_string());
+                        }
+                        // Closed without a reply only once the request is counted: the client
+                        // sees the lost answer after `seen` has it, so its count is never behind.
+                        drop(reader);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        })
+    };
+    let count = |method: &str| seen.lock().unwrap().iter().filter(|m| m.as_str() == method).count();
+    let mut remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    assert!(remote.call("assistant.send", json!({"prompt": "Fillet the top edges"})).is_err());
+    assert_eq!(count("assistant.send"), 1, "{:?}", seen.lock().unwrap());
+    assert!(remote.call("assistant.stop", json!({})).is_err());
+    assert_eq!(count("assistant.stop"), 1, "{:?}", seen.lock().unwrap());
+    assert!(remote.call("assistant.reset", json!({})).is_err());
+    assert_eq!(count("assistant.reset"), 1, "{:?}", seen.lock().unwrap());
+    assert!(remote.call("assistant.list", json!({})).is_err());
+    assert_eq!(count("assistant.list"), 2, "{:?}", seen.lock().unwrap());
+    done.store(true, Ordering::SeqCst);
+    app.join().unwrap();
 }
 
 /// A screw's counterbore through MCP alone (#12321): `describe_command` lists `head` and
@@ -6063,12 +6559,12 @@ fn resource_templates_list_and_read_body_sketch_feature_command_and_skill() {
     let skill_reply = call(&mut s, 8, "resources/read", json!({"uri": "solidcraft://skill/solidcraft-modeling/SKILL.md"}));
     let skill_block = &skill_reply["result"]["contents"][0];
     assert_eq!(skill_block["mimeType"], "text/markdown");
-    assert_eq!(skill_block["text"], include_str!("../../../skills/solidcraft-modeling/SKILL.md"));
+    assert_eq!(skill_block["text"], include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md")));
 
     let nested_reply = call(&mut s, 9, "resources/read", json!({"uri": "solidcraft://skill/solidcraft-checking/reference/porting.md"}));
     let nested_block = &nested_reply["result"]["contents"][0];
     assert_eq!(nested_block["mimeType"], "text/markdown");
-    assert_eq!(nested_block["text"], include_str!("../../../skills/solidcraft-checking/reference/porting.md"));
+    assert_eq!(nested_block["text"], include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")));
 
     // Existing static resources remain intact.
     let static_design = read_json(&mut s, 10, "solidcraft://design");
@@ -6388,6 +6884,177 @@ fn batch_dry_run_default_and_false_preserve_normal_behavior() {
     assert!(saved.exists(), "save should write when dry_run is false");
     assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 2);
     assert_eq!(tool(&mut s, "inspect_design", json!({"measure": false}))["undo"], 2);
+}
+
+#[test]
+fn batch_report_lists_an_added_body_and_a_volume_change_and_a_dry_run_still_restores_the_design() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0]}}));
+    let before = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
+    let steps = json!([
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "cut"}},
+        {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Probe"}},
+    ]);
+    let r = tool(&mut s, "batch", json!({"dry_run": true, "report": true, "commands": steps}));
+    assert_eq!((&r["ok"], &r["dry_run"], &r["rolled_back"]), (&json!(true), &json!(true), &json!(true)), "{r}");
+    let bodies = &r["report"]["bodies"];
+    assert_eq!((&bodies["before"], &bodies["after"], &r["report"]["changed"]), (&json!(1), &json!(2), &json!(true)), "{r}");
+    assert_eq!(bodies["added"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(rel(bodies["added"][0]["volume_mm3"].as_f64().unwrap(), 125.0) < 1e-6, "{r}");
+    assert_eq!((&bodies["removed"], &bodies["renamed"]), (&json!([]), &json!([])), "{r}");
+    let changed = bodies["changed"].as_array().unwrap();
+    assert_eq!(changed.len(), 1, "{r}");
+    assert!(rel(changed[0]["volume_mm3"]["before"].as_f64().unwrap(), 2000.0) < 1e-6, "{r}");
+    assert!(rel(changed[0]["volume_mm3"]["after"].as_f64().unwrap(), 1000.0) < 1e-6, "{r}");
+    assert!((changed[0]["volume_mm3"]["delta"].as_f64().unwrap() + 1000.0).abs() < 1e-3, "{r}");
+    assert!(changed[0]["mass_g"]["delta"].as_f64().unwrap() < 0.0, "{r}");
+    assert!(changed[0].get("turned_or_mirrored").is_none(), "a cut is not a flip: {r}");
+    assert_eq!((&r["report"]["features"]["newly_in_error"], &r["report"]["joints"]["newly_in_error"]), (&json!([]), &json!([])), "{r}");
+
+    // The report was built before the rollback, and the design is back exactly as it was.
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1);
+    assert!(rel(volume(&mut s), 2000.0) < 1e-9);
+    let after = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
+    assert_eq!((&after["undo"], &after["redo"], &after["params"]), (&before["undo"], &before["redo"], &before["params"]), "{after}");
+    assert_eq!(after["timeline"].as_array().map(Vec::len), before["timeline"].as_array().map(Vec::len), "{after}");
+
+    // Without `dry_run` the same steps stay in the design, and the report says the same.
+    let kept = tool(&mut s, "batch", json!({"report": true, "commands": steps}));
+    assert!(kept.get("dry_run").is_none(), "{kept}");
+    assert_eq!(kept["report"]["bodies"]["added"].as_array().map(Vec::len), Some(1), "{kept}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 2);
+}
+
+#[test]
+fn batch_report_false_or_absent_leaves_the_reply_as_it_was() {
+    let def = tool_definitions().into_iter().find(|d| d["name"] == "batch").unwrap();
+    assert_eq!(def["inputSchema"]["properties"]["report"]["type"], "boolean", "{def}");
+    let steps = json!([{"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Probe"}}]);
+    let run = |report: Option<Value>, dry_run: bool| {
+        let mut s = server();
+        tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0]}}));
+        let mut args = json!({"commands": steps, "dry_run": dry_run});
+        if let Some(report) = report {
+            args["report"] = report;
+        }
+        let mut reply = tool(&mut s, "batch", args);
+        // Independent runs have different timings: the feature's wall-clock `ms` is left out.
+        for result in reply["results"].as_array_mut().into_iter().flatten() {
+            if let Some(o) = result.as_object_mut() {
+                o.remove("ms");
+            }
+        }
+        reply
+    };
+    for dry_run in [false, true] {
+        let plain = run(None, dry_run);
+        assert!(plain.get("report").is_none(), "{plain}");
+        assert_eq!(run(Some(json!(false)), dry_run), plain);
+        let mut with = run(Some(json!(true)), dry_run);
+        let report = with.as_object_mut().unwrap().remove("report");
+        assert!(report.is_some_and(|r| r["bodies"]["added"].as_array().is_some_and(|a| a.len() == 1)), "{with}");
+        assert_eq!(with, plain, "report only adds its key");
+    }
+    let mut s = server();
+    let bad = raw_tool(&mut s, "batch", json!({"report": "yes", "commands": []}));
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+}
+
+#[test]
+fn batch_report_names_a_renamed_body_and_a_removed_one() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0]}}));
+    tool(
+        &mut s,
+        "execute",
+        json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Probe"}}),
+    );
+    let r = tool(
+        &mut s,
+        "batch",
+        json!({"report": true, "commands": [
+            {"command": "body.rename", "params": {"body": "Body1", "name": "Base"}},
+            {"command": "selection.delete", "params": {"items": [{"type": "body", "name": "Probe"}]}},
+        ]}),
+    );
+    let bodies = &r["report"]["bodies"];
+    assert_eq!((&bodies["renamed"][0]["from"], &bodies["renamed"][0]["to"]), (&json!("Body1"), &json!("Base")), "{r}");
+    assert_eq!(bodies["removed"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(bodies["removed"][0]["name"], "Probe", "{r}");
+    assert_eq!((&bodies["added"], &bodies["changed"]), (&json!([]), &json!([])), "{r}");
+}
+
+#[test]
+fn batch_report_gives_the_volume_a_parameter_moved_and_the_feature_it_broke() {
+    let mut s = server();
+    parametric_box_with_cylinder(&mut s);
+    let wider = tool(
+        &mut s,
+        "batch",
+        json!({"dry_run": true, "report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 60}}]}),
+    );
+    let changed = &wider["report"]["bodies"]["changed"][0];
+    assert!((changed["volume_mm3"]["delta"].as_f64().unwrap() - 20.0 * 30.0 * 20.0).abs() < 1.0, "{wider}");
+    assert!((changed["center_of_mass"]["delta"][0].as_f64().unwrap() - 10.0).abs() < 1.0, "{wider}");
+    assert_eq!(wider["report"]["features"]["newly_in_error"], json!([]), "{wider}");
+    assert!(rel(volume(&mut s), box_with_cylinder_volume(40.0)) < 5e-4, "the dry run was rolled back");
+
+    // The batch that breaks a feature is an error that names it first (#24349); the reply follows.
+    let r = raw_tool(&mut s, "batch", json!({"report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 0}}]}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let broken: Value = serde_json::from_str(r["result"]["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(broken["failing"], broken["report"]["features"]["newly_in_error"], "{broken}");
+    let failing = broken["report"]["features"]["newly_in_error"].as_array().unwrap();
+    assert!(!failing.is_empty(), "{broken}");
+    assert!(failing.iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty()) && f["id"].is_u64() && f["type"].is_string()), "{broken}");
+    assert_eq!(broken["report"]["changed"], true, "{broken}");
+}
+
+#[test]
+fn batch_report_on_a_bridged_app_reads_the_design_around_the_one_engine_batch_call() {
+    let reply = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0});
+    let steps = json!([{"command": "solid.box"}, {"command": "inspect.measure"}]);
+    let reads = ["document.inspect", "engine.execute", "engine.execute", "engine.execute"];
+    let read_commands = ["inspect.measure", "joint.list", "component.properties"];
+    let commands = |b: &Recorder| -> Vec<String> {
+        b.calls.iter().filter(|(m, _)| m == "engine.execute").map(|(_, p)| p["command"].as_str().unwrap_or_default().to_string()).collect()
+    };
+
+    // `report: true` with `dry_run`: checkpoint, the reads, the one batch, the same reads, and only then the restore.
+    let (b, body, is_error) = recorded_batch(Ok(reply.clone()), json!({"dry_run": true, "report": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    let mut expected = vec!["engine.execute"];
+    expected.extend(reads);
+    expected.push("engine.batch");
+    expected.extend(reads);
+    expected.push("engine.execute");
+    assert_eq!(methods(&b), expected);
+    let mut expected_commands = vec!["edit.checkpoint"];
+    expected_commands.extend(read_commands);
+    expected_commands.extend(read_commands);
+    expected_commands.push("edit.restore_checkpoint");
+    assert_eq!(commands(&b), expected_commands);
+    assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(true)), "{body}");
+    assert!(body["report"]["bodies"].is_object() && body["report"]["changed"] == json!(false), "{body}");
+
+    // Without `dry_run`: the reads, the batch, the reads.
+    let (b, body, is_error) = recorded_batch(Ok(reply.clone()), json!({"report": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    let mut expected = reads.to_vec();
+    expected.push("engine.batch");
+    expected.extend(reads);
+    assert_eq!(methods(&b), expected);
+    assert!(body["report"].is_object(), "{body}");
+
+    // `report` absent or false: no read at all.
+    for args in [json!({"commands": steps}), json!({"report": false, "commands": steps})] {
+        let (b, body, _) = recorded_batch(Ok(reply.clone()), args);
+        assert_eq!(methods(&b), ["engine.batch"]);
+        assert!(body.get("report").is_none(), "{body}");
+    }
+    let (b, body, _) = recorded_batch(Ok(reply), json!({"dry_run": true, "commands": steps}));
+    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
+    assert!(body.get("report").is_none(), "{body}");
 }
 
 #[test]

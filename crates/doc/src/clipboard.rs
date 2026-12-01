@@ -326,6 +326,18 @@ fn remap_plane(
     Ok(())
 }
 
+/// A plane attached to a face of body `old`, with the body's name `new` in it. `None` for any
+/// other plane.
+pub(crate) fn renamed_face_plane(plane: &PlaneRef, old: &str, new: &str) -> Option<PlaneRef> {
+    let anchor = crate::face_anchor::plane_face_anchor(plane).filter(|anchor| anchor.target.body == old)?;
+    // An attachment is remapped with its producer, which a rename keeps.
+    let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+    let bodies = BTreeMap::from([(old.to_string(), new.to_string())]);
+    let mut plane = plane.clone();
+    remap_plane(&mut plane, &ids, &bodies, 0, PlacementRemap::InPlace).ok()?;
+    Some(plane)
+}
+
 /// Map the selected occurrences inside the copied subtree through the destination's ancestors.
 /// A reference may keep a valid external placement in the same document.
 fn remap_occurrence_path(path: &mut Vec<u64>, placements: Option<&ClonePlacements<'_>>, keep_external: bool) -> crate::Result<()> {
@@ -388,6 +400,10 @@ pub(crate) fn remap_link(
             remap_link(a, ids, names, bodies, depth + 1);
             remap_link(b, ids, names, bodies, depth + 1);
         }
+        LinkSource::FaceOffset { body, from, .. } => {
+            mapped_name(body, bodies);
+            remap_link(from, ids, names, bodies, depth + 1);
+        }
         LinkSource::Plane { name } | LinkSource::ConstructionPoint { name } => mapped_name(name, names),
         // A construction axis, by name (#9324); the origin axes are no feature's.
         LinkSource::Axis { name } if !matches!(name.as_str(), "X" | "Y" | "Z") => mapped_name(name, names),
@@ -442,8 +458,12 @@ impl crate::Feature {
             }
             K::FrameTrim { to, .. } => {
                 for target in to {
-                    if let crate::frame::TrimTarget::Plane { plane } = target {
-                        checked_plane(plane, 0)?;
+                    match target {
+                        crate::frame::TrimTarget::Plane { plane } => checked_plane(plane, 0)?,
+                        crate::frame::TrimTarget::Point { point: r }
+                        | crate::frame::TrimTarget::Line { line: r }
+                        | crate::frame::TrimTarget::Surface { surface: r } => checked_geo(&r.0, 0)?,
+                        crate::frame::TrimTarget::Member { .. } | crate::frame::TrimTarget::Body { .. } => {}
                     }
                 }
             }
@@ -556,8 +576,12 @@ impl crate::Feature {
             }
             K::FrameTrim { to, .. } => {
                 for target in to {
-                    if let crate::frame::TrimTarget::Plane { plane } = target {
-                        remap_plane(plane, ids, bodies, 0, placements)?;
+                    match target {
+                        crate::frame::TrimTarget::Plane { plane } => remap_plane(plane, ids, bodies, 0, placements)?,
+                        crate::frame::TrimTarget::Point { point: r }
+                        | crate::frame::TrimTarget::Line { line: r }
+                        | crate::frame::TrimTarget::Surface { surface: r } => remap_geo(&mut r.0, ids, bodies, 0, placements)?,
+                        crate::frame::TrimTarget::Member { .. } | crate::frame::TrimTarget::Body { .. } => {}
                     }
                 }
             }
@@ -693,9 +717,13 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
     if depth > 64 {
         return Err(crate::DocError::Invalid("copy link nesting exceeds 64".into()));
     }
-    if let solidcraft_sketch::LinkSource::Intersection { a, b } = source {
-        checked_link(a, depth + 1)?;
-        checked_link(b, depth + 1)?;
+    match source {
+        solidcraft_sketch::LinkSource::Intersection { a, b } => {
+            checked_link(a, depth + 1)?;
+            checked_link(b, depth + 1)?;
+        }
+        solidcraft_sketch::LinkSource::FaceOffset { from, .. } => checked_link(from, depth + 1)?,
+        _ => {}
     }
     Ok(())
 }
