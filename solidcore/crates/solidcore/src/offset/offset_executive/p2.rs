@@ -988,8 +988,9 @@ fn is_tube_refusal(e: &SolidError) -> bool {
 /// side the offset moves it to, for [`OffsetFailure::Collapses`]: the one
 /// [`crate::offset::construction::sheets::proved_singular`] finds over the face's parameter
 /// box, on the face's own surface displaced by `displacement` along its NURB normal (the
-/// signed distance its collapse test offset it by, recorded with the collapsed face). That
-/// radius is attained but sampled (a grid and a pattern search), not a certified minimum,
+/// signed distance its collapse test offset it by, recorded with the collapsed face); a
+/// sphere's is its radius, read from its definition. The radius found on a NURB
+/// is attained but sampled (a grid and a pattern search), not a certified minimum,
 /// and it is only reported: the refusal itself rests on the collapse test. A face without a
 /// recorded displacement, or that the proof finds nothing on or fails on (no surface, no
 /// NURB, a radius it does not reach, an error), reports `|distance|`: its collapse test
@@ -1012,6 +1013,11 @@ fn collapsed_face_radius(
         let Some(surface) = original.face(face)?.surface.as_ref() else {
             return Ok(None);
         };
+        // a sphere's radius of curvature is its radius everywhere, by its definition: the
+        // search below samples its net, whose normal vanishes at the poles
+        if let crate::surface::surface::SurfaceKind::Sphere(sphere) = surface.kind() {
+            return Ok(Some(sphere.radius));
+        }
         let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, surface)? else {
             return Ok(None);
         };
@@ -1026,6 +1032,39 @@ fn collapsed_face_radius(
         )
     };
     proved().ok().flatten().unwrap_or_else(|| distance.abs())
+}
+
+/// Not upstream (WR-346): the extended offset's refusal of collapsed face `face`, whose
+/// offset by `distance` is no surface and which the offset cannot close across:
+/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports.
+fn collapses(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    distance: f64,
+    displacement: Option<f64>,
+) -> SolidError {
+    let radius = collapsed_face_radius(kernel, original, face, distance, displacement);
+    Failure::new(
+        OP_EXTENDED,
+        OffsetFailure::Collapses {
+            face,
+            distance,
+            radius,
+        },
+    )
+    .into_error()
+}
+
+/// Not upstream (solidcraft#13704): whether `face` has an open edge, one no other face
+/// shares (a lamina edge, [`eu::edge_is_lamina`]): only a sheet's face has one.
+fn face_has_lamina_edge(original: &Brep, face: FaceId) -> Result<bool> {
+    for edge in crate::topology::face::p4::edges(original, face, None, false, None)? {
+        if eu::edge_is_lamina(original, edge)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (#20961): a face's place in its surface's parameters, for the fold test of
@@ -1766,6 +1805,13 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         let original = given(original, OP_EXTENDED, SM_ERR_NULL_POINTER)?;
         self.check_resolvable(OP_EXTENDED, original)?;
+        // (not upstream, solidcraft#18301) a local operation's moved face whose loops touch
+        // at a vertex has that vertex split into one per fan first: the moved surface meets
+        // each side's walls in its own point (`split_moved_face_pinches`). The input here is
+        // the local operation's own copy, which the built faces replace
+        if self.operation() == OffsetOperation::LocalOperation {
+            self.split_moved_face_pinches(kernel, original)?;
+        }
         // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
         // inset by half its width) is refused, as a round's collapse is below, unless the
         // walls are a branch certified empty below, whose offsets meet only on one plane and
@@ -2029,17 +2075,7 @@ impl OffsetExecutive {
                         .iter()
                         .find(|&&(f, _)| f == face)
                         .map(|&(_, d)| d);
-                    let radius =
-                        collapsed_face_radius(kernel, original, face, distance, displacement);
-                    return Err(Failure::new(
-                        OP_EXTENDED,
-                        OffsetFailure::Collapses {
-                            face,
-                            distance,
-                            radius,
-                        },
-                    )
-                    .into_error());
+                    return Err(collapses(kernel, original, face, distance, displacement));
                 }
             }
 
@@ -2432,6 +2468,51 @@ impl OffsetExecutive {
         Ok(())
     }
 
+    /// (not upstream, solidcraft#18301) In a local operation, the vertices where a moved
+    /// face's loops touch split into one per fan of faces
+    /// ([`crate::topology::brep::vertex_fans::split_moved_face_pinches`]), the move at a
+    /// vertex the distance from it to the face's new surface (a point drop; a drop that
+    /// finds nothing reads as no move, which keeps the vertex).
+    ///
+    /// # Errors
+    ///
+    /// Those of the split and of the drops other than finding no point.
+    fn split_moved_face_pinches(&self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::DropPointOptions;
+        let moved: Vec<FaceId> = self
+            .local_faces
+            .iter()
+            .copied()
+            .filter(|f| self.moved_faces.contains(f))
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let surfaces = &self.local_surfaces;
+        let faces = &self.local_faces;
+        let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
+            let Some(surface) = faces
+                .iter()
+                .position(|&g| g == f)
+                .and_then(|i| surfaces.get(i))
+            else {
+                return Ok(0.0);
+            };
+            let p = crate::topology::vertex::point(b, v)?;
+            let domain = surface.natural_uv_domain_if_built();
+            match surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default()) {
+                Ok(dropped) if dropped.success && dropped.gap.is_finite() => Ok(dropped.gap),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Ok(_) | Err(_) => Ok(0.0),
+            }
+        };
+        crate::topology::brep::vertex_fans::split_moved_face_pinches(
+            kernel, original, &moved, &mut moves,
+        )?;
+        Ok(())
+    }
+
     fn allocate_offset_brep(
         &mut self,
         kernel: &Kernel,
@@ -2620,8 +2701,24 @@ impl OffsetExecutive {
             } else {
                 1.0
             };
-            self.collapsed_displacements
-                .push((id, sense * self.offset_distance()));
+            let displacement = sense * self.offset_distance();
+            // Not upstream (solidcraft#13704): a sheet's collapsed face with an open edge (a
+            // bend thickened to its axis or past it, a half sphere to its centre) has no
+            // offset edge to rule that edge's side wall to, and no neighbour to mate across
+            // it there: the thickened sheet would be left open along it. Refused for its
+            // cause, as an unbridged collapsed face is in `do_extended_offset`. The distance
+            // it names is the one asked for: negative, as this is an inset, where the
+            // executive holds its size.
+            if self.create_offset_solid() && face_has_lamina_edge(original, id)? {
+                return Err(collapses(
+                    kernel,
+                    original,
+                    id,
+                    -self.offset_distance(),
+                    Some(displacement),
+                ));
+            }
+            self.collapsed_displacements.push((id, displacement));
             return Ok(());
         }
         if self.skip_offset_face_geometry(id, extended, surface.is_some(), ssi.curves_3d.len())? {

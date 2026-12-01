@@ -152,6 +152,7 @@ pub mod icon_svg;
 pub mod icons;
 pub mod import_options;
 pub mod inference;
+pub mod input_sources;
 pub mod insert_handles;
 pub mod install;
 pub mod issue_report;
@@ -429,6 +430,7 @@ mod status_bar;
 mod sweep_dialog_tests;
 pub(crate) mod test_boat;
 pub mod theme;
+pub use solidcraft_ui_kit::theme_accent;
 pub use solidcraft_ui_kit::theme_files;
 #[cfg(test)]
 mod theme_files_tests;
@@ -541,6 +543,10 @@ pub struct UiState {
     pub view_angles_lock_pitch: bool,
     pub view_angles_lock_roll: bool,
     pub palette_open: bool,
+    /// Whether sketch and Show Dimensions labels omit the design's length unit (#16315).
+    /// A Sketch Palette display choice, never a saved Preferences row or geometry edit.
+    #[serde(skip)]
+    pub dimension_hide_design_unit: bool,
     /// Show only constraints of selected geometry in the Sketch Palette (view-only).
     #[serde(skip)]
     pub constraint_glyphs_selected_only: bool,
@@ -599,6 +605,7 @@ impl Default for UiState {
             view_angles_lock_pitch: false,
             view_angles_lock_roll: false,
             palette_open: false,
+            dimension_hide_design_unit: false,
             constraint_glyphs_selected_only: false,
             sketch_open_view: Default::default(),
             dark: true,
@@ -1190,6 +1197,9 @@ pub struct SolveApp {
     /// A click that came in the same frame as typing before it, held for the next frame.
     held_click: Vec<egui::Event>,
     control_click: control_click::ControlClick,
+    /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
+    /// frame to frame (`input_sources`, docs/input-sources.md).
+    pub pointers: input_sources::Pointers,
     /// Pen-tip release positions from the platform, for this frame and for a held click.
     pen_release: Option<egui::Pos2>,
     held_pen_release: Option<egui::Pos2>,
@@ -1516,6 +1526,7 @@ impl SolveApp {
             synthetic_mods: egui::Modifiers::default(),
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
+            pointers: input_sources::Pointers::default(),
             pen_release: None,
             held_pen_release: None,
             synthetic_press: false,
@@ -2164,7 +2175,7 @@ impl SolveApp {
             self.status_undo = false;
             self.status = None;
         }
-        let done = self.command_completed(id, r);
+        let done = self.command_completed_with_params(id, Some(params), r);
         if done.is_ok()
             && id == "view.navigate"
             && params.get("action").and_then(Value::as_str) == Some("turn_around")
@@ -2208,6 +2219,10 @@ impl SolveApp {
 
     /// Host effects shared by directly executed and already evaluated commands.
     pub(crate) fn command_completed(&mut self, id: &str, r: Result<Value, String>) -> Result<Value, String> {
+        self.command_completed_with_params(id, None, r)
+    }
+
+    fn command_completed_with_params(&mut self, id: &str, params: Option<&Value>, r: Result<Value, String>) -> Result<Value, String> {
         if self.dialog.as_ref().is_some_and(|dialog| dialog.command() == Some(id)) {
             self.sketch_edit_sequences.insert(self.session.uid, self.session.edit_start_sequence());
         }
@@ -2549,8 +2564,13 @@ impl SolveApp {
                     self.animate_to(to);
                 }
             }
-            // Curves drawn in construction (or centerline) mode take that line type.
-            sketch_palette::apply_mode(self, id, v);
+            // Curves drawn in construction (or centerline) mode take that line type. In
+            // Construction mode a command that says `construction` itself (Project and
+            // Intersect's checkbox) keeps its own choice; Centerline and Infinite still apply (#9945).
+            let explicit = params.and_then(|p| p.get("construction")).and_then(Value::as_bool).is_some();
+            if !(explicit && sketch_palette::mode(self) == 1) {
+                sketch_palette::apply_mode(self, id, v);
+            }
         }
         // Settings profiles live in the app: the engine only checked the parameters.
         let r = match r {
@@ -5295,6 +5315,21 @@ impl SolveApp {
     /// capture hides the report waits for it (the control channel's typing too).
     pub fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
         self.raw_input_hook_with_pen(raw, None);
+    }
+
+    /// Process a frame with the platform's raw pointer events (`input_sources`): the taps Pencil
+    /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
+    /// for navigation and tools. The web app calls this before each frame.
+    pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        let taps = self.pointers.begin_frame(input, &raw.events);
+        self.raw_input_hook_with_taps(ctx, raw, taps);
+    }
+
+    /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
+    /// web app only; then the usual hook. The desktop app calls this before each frame.
+    pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        let _ = self.pointers.begin_frame(input, &raw.events);
+        self.raw_input_hook(raw);
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger

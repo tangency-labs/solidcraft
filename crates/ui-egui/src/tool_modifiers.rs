@@ -806,6 +806,21 @@ mod tests {
     }
 
     #[test]
+    fn rounded_and_three_point_rectangles_share_the_square_action() {
+        let held = Held { shift: true, ..Default::default() };
+        let scopes = [Scope::SketchDraw, Scope::SketchDrag];
+        for tool in ["sketch.rectangle.rounded", "sketch.rectangle.three_point"] {
+            let live = resolve(&scopes, descriptor(tool), held, Trigger::Live);
+            assert!(live.contains(ModAction::SquareRectangle), "{tool}");
+            assert!(!live.contains(ModAction::TargetMidpoint), "{tool}");
+            let plain = resolve(&scopes, descriptor(tool), Held::default(), Trigger::Live);
+            assert!(!plain.contains(ModAction::SquareRectangle), "{tool}");
+        }
+        let edge_center = resolve(&scopes, descriptor("sketch.rectangle.edge_center"), held, Trigger::Live);
+        assert!(!edge_center.contains(ModAction::SquareRectangle));
+    }
+
+    #[test]
     fn action_ids_are_unique() {
         let mut seen = std::collections::BTreeSet::new();
         for a in ModAction::ALL {

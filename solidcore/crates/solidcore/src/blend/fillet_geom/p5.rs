@@ -3379,10 +3379,18 @@ impl FilletBrep {
                 // a closed edge at v, or one not at v
                 _ => continue,
             };
+            // (the move judged on the use's face's surface too, #21226)
+            let surface = crate::topology::face::p2::edgeuse_surface_copy(self.brep(), eu)?;
             let Some(curve) = self.brep_mut().edgeuse_mut(eu)?.uv_trim_curve.as_mut() else {
                 continue;
             };
-            crate::topology::face::p2::edit_uv_end_point(k, curve, uv, edit_start)?;
+            crate::topology::face::p2::edit_uv_end_point(
+                k,
+                curve,
+                uv,
+                edit_start,
+                surface.as_ref(),
+            )?;
         }
         Ok(())
     }

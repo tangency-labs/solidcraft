@@ -714,6 +714,11 @@ pub struct MotionStudySaved {
     pub steps: u32,
     /// How many keys it has.
     pub keys: usize,
+    /// One for each key that asks a joint value for more than its limits allow (how many of its
+    /// points do, and the furthest): playing the study holds the value at the limit. Left out
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
