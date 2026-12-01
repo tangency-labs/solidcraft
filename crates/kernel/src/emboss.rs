@@ -335,7 +335,7 @@ fn nearest_projected_patch(body: &Body, face: usize, at: Vec3, patches: Vec<Body
     }
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
     let [(first, patch), (second, next_patch), ..] = ranked.as_slice() else { return Ok(None) };
-    let tol = body.record().tolerance.max(patch.record().tolerance).max(next_patch.record().tolerance);
+    let tol = body.tolerance().max(patch.tolerance()).max(next_patch.tolerance());
     Ok((second - first > tol).then(|| patch.clone()))
 }
 

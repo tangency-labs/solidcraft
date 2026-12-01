@@ -3297,7 +3297,18 @@ pub fn local_extension_reach(
                             } else {
                                 let piece =
                                     |over, mid, dt| quadric_pair_piece(k, over, mid, dt, a, c);
-                                pieces(&piece, bounds, pair, surfaces.as_deref())?
+                                match pieces(&piece, bounds, pair, surfaces.as_deref()) {
+                                    // (solidcraft#18252) a moved quadric that passes the
+                                    // kept one beside it near an end of their edge: said so
+                                    Err(err) if reach_uncertified(&err) => {
+                                        let (start, end) = edge::start_end_vertices(b, e)?;
+                                        let sides = [(own_face, a), (other_face, c)];
+                                        let named =
+                                            side_misses_face(b, sides, &[start, end], &is_moved)?;
+                                        return Err(named.unwrap_or(err));
+                                    }
+                                    found => found?,
+                                }
                             }
                         }
                     }
@@ -3496,6 +3507,87 @@ fn every_two_parallel(quadrics: &[Implicit], tolerance: f64, p: Vec3) -> Option<
     Some(near)
 }
 
+/// Whether `e` is the reach's refusal without a reason of its own
+/// ([`OffsetFailure::ReachUncertified`]).
+fn reach_uncertified(e: &SolidError) -> bool {
+    matches!(
+        e.offset_failure(),
+        Some(OffsetFailure::ReachUncertified { .. })
+    )
+}
+
+/// (not in the fork, solidcraft#18252) Of the two faces of an edge whose surfaces `sides`
+/// (the moved one's new surface, the kept one's own) have no certified meeting along it, the
+/// refusal that says why, where one is proved: exactly one of them moves, and their surfaces
+/// have no common point within more than the B-rep tolerance of one of the edge's `ends`
+/// ([`quadric::apart_near`]), so the kept face does not reach the moved one there
+/// ([`OffsetFailure::SideMissesFace`]). `None` otherwise: the refusal stays
+/// [`OffsetFailure::ReachUncertified`].
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn side_misses_face(
+    b: &Brep,
+    sides: [(Option<FaceId>, &Implicit); 2],
+    ends: &[Option<crate::topology::VertexId>],
+    is_moved: &dyn Fn(Option<FaceId>) -> bool,
+) -> Result<Option<SolidError>> {
+    let [(first, q), (second, r)] = sides;
+    let (face, side) = match (is_moved(first), is_moved(second)) {
+        (true, false) => (first, second),
+        (false, true) => (second, first),
+        _ => return Ok(None),
+    };
+    let (Some(face), Some(side)) = (face, side) else {
+        return Ok(None);
+    };
+    for &vertex in ends.iter().flatten() {
+        let p = crate::topology::vertex::point(b, vertex)?;
+        let clear = quadric::apart_near(q, r, p).filter(|&h| h > b.tolerance());
+        if let Some(clear) = clear {
+            let why = OffsetFailure::SideMissesFace {
+                face,
+                side,
+                vertex,
+                clear,
+            };
+            return Ok(Some(Failure::new(LOCAL_OP, why).into_error()));
+        }
+    }
+    Ok(None)
+}
+
+/// (not in the fork, solidcraft#18252) The reason a corner of a plane and two quadrics, the
+/// `three` surfaces of `faces` at `vertex`, has no proved meeting, where one is shown: one
+/// quadric moves and the other stays, and the two have no common point near the vertex
+/// ([`side_misses_face`]). `None` otherwise: the corner is refused as
+/// [`OffsetFailure::ReachUncertified`].
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn corner_refusal(
+    b: &Brep,
+    vertex: crate::topology::VertexId,
+    faces: [Option<FaceId>; 3],
+    three: [&Exact; 3],
+    is_moved: &dyn Fn(Option<FaceId>) -> bool,
+) -> Result<Option<SolidError>> {
+    let mut walls = Vec::new();
+    for (&f, c) in faces.iter().zip(three) {
+        match c {
+            Exact::Plane(_) => {}
+            Exact::Quadric(q) => walls.push((f, q)),
+            _ => return Ok(None),
+        }
+    }
+    let &[first, second] = walls.as_slice() else {
+        return Ok(None);
+    };
+    side_misses_face(b, [first, second], &[Some(vertex)], is_moved)
+}
+
 /// A vertex of a face whose corner [`corner`] bounds, with the tolerances it decides by.
 #[derive(Debug, Clone, Copy)]
 struct Corner {
@@ -3683,7 +3775,14 @@ fn corner(
                                         quadric::Section::corner(p, plane.point, plane.raw);
                                     let meeting =
                                         quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
-                                    Some(meeting.ok_or_else(refuse)?.distance.hi)
+                                    // (solidcraft#18252) none: the corner's own reason,
+                                    // where one is proved
+                                    let Some(meeting) = meeting else {
+                                        let named =
+                                            corner_refusal(b, at.vertex, faces, three, is_moved)?;
+                                        return Err(named.unwrap_or_else(refuse));
+                                    };
+                                    Some(meeting.distance.hi)
                                 }
                             }
                             _ => return Err(refuse()),
