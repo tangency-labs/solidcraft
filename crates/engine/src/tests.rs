@@ -7239,6 +7239,36 @@ fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
     drilled(&mut s, &["c1.center"]);
 }
 
+/// #24862: a Hole at `c1.center` and `l1.end`, two points, and a chamfer on the bore at `l1.end`.
+/// The sketch later merges `c1.center` into `l1.end`, so the Hole drills one hole there. Before
+/// #24862 that hole was the one at `l1.end` (the id the sketch keeps for the point), and its faces
+/// were named after it; they still are, so the chamfer still finds its edge, and no face is named
+/// after `c1.center`.
+#[test]
+fn a_hole_whose_two_points_merge_keeps_the_face_names_of_the_surviving_point() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "Plate", "plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "profiles": [{"point": [0, 0]}], "distance": 5, "name": "Extrude1"}));
+    run(&mut s, "sketch.create", json!({"name": "Holes", "plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": true, "connect": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-10, 0], "radius": 2, "construction": true, "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Holes", "points": ["c1.center", "l1.end"], "diameter": 3, "type": "simple", "name": "Hole1"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[11.5, 0, 5]], "distance": 0.5, "name": "Bevel"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Holes"}));
+    let r = run(&mut s, "sketch.constraint.coincident", json!({"a": "c1.center", "b": "l1.end"}));
+    assert_eq!(r["point"], "l1.end", "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    let bevel = s.model.results.iter().find(|r| r.name == "Bevel").cloned().unwrap();
+    assert_eq!((bevel.error, bevel.warning), (None, None), "the chamfer still finds the bore's edge");
+    let faces = run(&mut s, "model.faces", json!({}));
+    let names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert!(names.iter().any(|n| n.contains(":point:l1.end:")), "{names:?}");
+    assert!(!names.iter().any(|n| n.contains("c1.center")), "{names:?}");
+}
+
 /// Combine keeps its tools on request and can put its result in a new component.
 #[test]
 fn combine_keep_tools_and_new_component() {
