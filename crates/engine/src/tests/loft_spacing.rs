@@ -6,6 +6,7 @@
 //! tube's radius. The overshoot also made booleans with the tube fail for some section counts and
 //! not for their neighbours.
 
+use solidcraft_derive::json;
 use std::f64::consts::PI;
 
 use super::*;

@@ -21,6 +21,7 @@ pub fn box_doc(length: &str) -> Document {
             height: "5".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )
@@ -39,6 +40,7 @@ pub fn holed_doc() -> Document {
             height: "10".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )

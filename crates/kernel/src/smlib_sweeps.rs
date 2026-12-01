@@ -460,7 +460,7 @@ mod imp {
         let distance = hi - lo;
         let base = plane.offset(lo);
         let top = plane.offset(hi);
-        let r = body.record();
+        let r = body.kernel_record();
         let size = body.size().max(1e-9);
         let tol = (size * 1e-5 + 1e-9).min(0.25 * distance);
         let seg = region.outer.segs.first().copied().ok_or_else(|| KernelError::Failed("cylinder profile segment".into()))?;
@@ -559,7 +559,7 @@ mod imp {
     fn roles(body: &Body, start: &Plane, end: Option<&Plane>, edges: &[Seed], inside: &[Seed], rest_is_end: bool) -> Result<Vec<Role>> {
         use solidcore_record::brep::{Curve as RecordCurve, Surface};
         use solidcraft_geom::brep::eval::CurveEval;
-        let r = body.record();
+        let r = body.kernel_record();
         let size = body.size().max(1e-9);
         // A cap lies on its plane to the evaluation's precision. Sized to the body, that can exceed
         // the gap between parallel start and end planes (a box 0.1 µm thick in a 14 mm body), which
@@ -1106,7 +1106,7 @@ mod imp {
         if runs.len() > 1 {
             return cornered(plane, pieces, path, &runs, translate);
         }
-        let (brep, [_, middle, last]) = swept_run(plane, pieces, path, translate)?;
+        let (brep, [_, middle, last]) = swept_open(plane, pieces, path, translate)?;
         let body = body_of(brep, "sweep")?;
         // The walls known by the profile carried half way (past the start's edges: a wall the
         // start touches by no edge, as round a closed path), and half way along each segment of
@@ -1610,6 +1610,53 @@ mod imp {
         let brep = joined_runs(joined)?;
         let middle = middle.or(bend_middle).unwrap_or(IDENTITY);
         Ok((brep, [IDENTITY, middle, total]))
+    }
+
+    /// [`swept_run`] of a route that may end back to back on its own start: a route that comes
+    /// back onto the plane it left, heading the way it set out, less than the profile's width
+    /// from where it started. Swept in one piece its two caps lie in one plane, facing opposite
+    /// ways, and over the area they share the solid goes on through both: two faces that bound
+    /// nothing, on which the next boolean finds two edges of the body at one place (and which a
+    /// path of more segments does not even stitch). Whether the ends stand so is the kernel's
+    /// answer ([`solidcore_ops::sweep::ends_back_to_back`]) from the profile and the motion to
+    /// the route's end: the route's own where it gives one ([`carried_along`], along lines and
+    /// arcs), else the one the sweep in one piece reports. Where they do, or the kernel leaves
+    /// it undecided, the route is swept in two stretches, cut at the joint in its middle, and
+    /// the stretches are joined: the union drops what the caps share, with the section the
+    /// stretches meet in. A closed route has no caps, and a route of one segment no joint: both
+    /// are swept as they are, and so is a profile only moved along the route (`translate`), which
+    /// never comes back onto its plane (a smooth route that did would run along the plane
+    /// somewhere between, which [`crate::sweep_path::crossing_check`] refuses).
+    fn swept_open(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
+        let closed = match (route.first(), route.last()) {
+            (Some(f), Some(l)) => l.end().dist(f.start()) <= 1e-6,
+            _ => false,
+        };
+        let (head, tail) = route.split_at_checked(route.len() / 2).unwrap_or((route, &[]));
+        if translate || closed || head.is_empty() || tail.is_empty() {
+            return swept_run(plane, pieces, route, translate);
+        }
+        let section: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
+        let apart = |to_end: &Affine| {
+            solidcore_ops::sweep::ends_back_to_back(&section, plane, &placed(plane, to_end))
+                .map(|shared| shared == Some(false))
+                .map_err(|e| KernelError::Failed(format!("sweep: {e}")))
+        };
+        match carried_along(route, route.iter().map(seg_len).sum()) {
+            Some(to_end) if apart(&to_end)? => return swept_run(plane, pieces, route, translate),
+            Some(_) => {}
+            None => {
+                let whole = swept_run(plane, pieces, route, translate)?;
+                let [_, _, to_end] = whole.1;
+                if apart(&to_end)? {
+                    return Ok(whole);
+                }
+            }
+        }
+        let (first, [_, middle, to_joint]) = swept_open(plane, pieces, head, translate)?;
+        let (second, [_, _, onward]) = swept_open(&placed(plane, &to_joint), pieces, tail, translate)?;
+        let joined = combined(&first, &second, solidcraft_smlib::BooleanOp::Union, "sweep ends")?;
+        Ok((joined, [IDENTITY, middle, affine_after(&onward, &to_joint)]))
     }
 
     /// A sweep along a path with corners: each smooth run of it swept on its own, and the runs

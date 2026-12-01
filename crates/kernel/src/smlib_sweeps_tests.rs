@@ -1287,3 +1287,107 @@ fn a_loft_through_a_spline_an_ellipse_and_a_spline_is_one_smooth_face() {
         }
     }
 }
+
+/// A strip 0.17 wide between two curves of two half circles each: radius 1.25 about the origin
+/// then 1.14 about (0, -0.11) outside, 1.08 and 0.97 inside, closed by two short lines on
+/// x = 0, from z = -12 to z = 12.
+fn spiral_strip() -> Body {
+    let outer = Loop2 {
+        segs: vec![
+            Seg2::Arc { center: Vec2::ZERO, radius: 1.25, start: FRAC_PI_2, sweep: PI },
+            Seg2::Arc { center: Vec2::new(0.0, -0.11), radius: 1.14, start: -FRAC_PI_2, sweep: PI },
+            Seg2::Line { a: Vec2::new(0.0, 1.03), b: Vec2::new(0.0, 0.86) },
+            Seg2::Arc { center: Vec2::new(0.0, -0.11), radius: 0.97, start: FRAC_PI_2, sweep: -PI },
+            Seg2::Arc { center: Vec2::ZERO, radius: 1.08, start: -FRAC_PI_2, sweep: -PI },
+            Seg2::Line { a: Vec2::new(0.0, 1.08), b: Vec2::new(0.0, 1.25) },
+        ],
+    };
+    crate::extrude(&Plane::XY, &[region(outer)], -12.0, 12.0).unwrap().pop().unwrap()
+}
+
+/// A triangle at the strip's top outer corner, in the plane x = 0 (`leg` in from the outer
+/// curve, 0.7 down from the top), swept along the strip's outer curve at z = 12, drawn as its
+/// two half circles or as `arcs` equal arcs of each. The path comes back onto x = 0 heading the
+/// way it set out, 0.22 nearer the origin than it started: the end section lies in the start
+/// section's plane. With a leg of 0.3 they share the triangle between y = 0.95 and y = 1.03;
+/// with a leg of 0.2 they lie 0.02 apart.
+fn corner_swept_round_the_strip(arcs: u32, leg: f64) -> Result<Body, crate::KernelError> {
+    let tri = region(Loop2::polygon(&[Vec2::new(-12.0, 1.25), Vec2::new(-12.0, 1.25 - leg), Vec2::new(-11.3, 1.25)]));
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 0.0, -1.0), y: Vec3::Y };
+    let turn = PI / f64::from(arcs);
+    let half = |from: Vec3, center: Vec3| {
+        (0..arcs).map(move |i| crate::PathSeg::Arc {
+            a: crate::build::rotate_about(from, center, Vec3::Z, turn * f64::from(i)),
+            center,
+            axis: Vec3::Z,
+            angle: turn,
+        })
+    };
+    let path: Vec<crate::PathSeg> =
+        half(Vec3::new(0.0, 1.25, 12.0), Vec3::new(0.0, 0.0, 12.0)).chain(half(Vec3::new(0.0, -1.25, 12.0), Vec3::new(0.0, -0.11, 12.0))).collect();
+    smlib_sweeps::sweep(&plane, &pieces_of(&tri), &path, false)
+}
+
+#[test]
+fn a_sweep_ending_back_to_back_on_its_start_bounds_one_solid() {
+    // Swept in one piece, the two caps lay on x = 0 facing opposite ways and both covered the
+    // triangle they share, though the solid goes on through it: two faces bounding nothing
+    // (#24777). With each half circle of the path in two arcs the sweep failed outright (status
+    // 1005). The solid's boundary has each cap less that triangle.
+    // Pappus about each arc's centre: the triangle's area times half a turn at its centroid, a
+    // third of the short leg in from the path.
+    let section = 0.5 * 0.3 * 0.7;
+    let volume = PI * section * ((1.25 - 0.1) + (1.14 - 0.1));
+    // Round an arc of radius r, half a turn each: the flat ring under the short leg, the
+    // cylinder under the long one, the cone under the slant (at its middle radius).
+    let slant = (0.3f64 * 0.3 + 0.7 * 0.7).sqrt();
+    let walls = |r: f64| PI * (0.5 * (r * r - (r - 0.3) * (r - 0.3)) + r * 0.7 + (r - 0.15) * slant);
+    // The caps share what of the start triangle lies within 0.3 - 0.22 of its inner corner.
+    let shared = 0.5 * 0.08 * (0.08 * 0.7 / 0.3);
+    let area = walls(1.25) + walls(1.14) + 2.0 * (section - shared);
+    for arcs in [1, 2] {
+        let b = corner_swept_round_the_strip(arcs, 0.3).unwrap();
+        assert_eq!(crate::validation::failing_check(&b).unwrap(), None, "{arcs}");
+        let m = crate::measure_mass(&b).unwrap();
+        close(m.volume, volume, 1e-7, "volume");
+        close(m.area, area, 1e-7, "area");
+        let o = origins(&b);
+        assert!(o.contains(&cap(false)) && o.contains(&cap(true)), "what is left of each cap is named: {o:?}");
+    }
+}
+
+#[test]
+fn a_sweep_whose_ends_lie_apart_in_one_plane_is_swept_in_one_piece() {
+    // The same path with the triangle 0.2 across: the ends lie in one plane 0.02 apart and
+    // share nothing, so nothing is joined and each wall keeps its two faces, one along each
+    // half circle: six walls and two caps.
+    let b = corner_swept_round_the_strip(1, 0.2).unwrap();
+    assert_eq!(b.face_count(), 8);
+    assert_eq!(crate::validation::failing_check(&b).unwrap(), None);
+    // Pappus: the triangle's centroid lies a third of the leg in from the path.
+    let m = crate::measure_mass(&b).unwrap();
+    close(m.volume, PI * (0.5 * 0.2 * 0.7) * ((1.25 - 0.2 / 3.0) + (1.14 - 0.2 / 3.0)), 1e-7, "volume");
+}
+
+#[test]
+fn a_cut_swept_back_onto_its_start_cuts_the_whole_curve() {
+    // #24777: the cut failed in the boolean ("relating the operands' entities failed"), which
+    // found two edges of the tool on the strip's edge from (0, 1.03, 12) to (0, 0.95, 12): one
+    // of each cap.
+    // The strip: 24 high over the area between its curves. Round each arc of outer radius r the
+    // cut takes what of the triangle lies in the strip's 0.17: at radius x, 0.7 (x - (r - 0.3)) / 0.3
+    // deep, so (Pappus, half a turn) pi times the integral of x times that depth from r - 0.17 to r.
+    let whole = 24.0 * FRAC_PI_2 * ((1.25 * 1.25 - 1.08 * 1.08) + (1.14 * 1.14 - 0.97 * 0.97));
+    let taken = |r: f64| {
+        let (a, c) = (r - 0.17, r - 0.3);
+        PI * 0.7 / 0.3 * ((r.powi(3) - a.powi(3)) / 3.0 - c * (r * r - a * a) / 2.0)
+    };
+    let want = whole - taken(1.25) - taken(1.14);
+    assert!((want - 27.854492662).abs() < 1e-8, "the closed form of the issue: {want}");
+    let strip = spiral_strip();
+    for arcs in [1, 2] {
+        let cut = crate::boolean(&strip, &corner_swept_round_the_strip(arcs, 0.3).unwrap(), crate::BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(crate::validation::failing_check(&cut).unwrap(), None, "{arcs}");
+        close(crate::measure_mass(&cut).unwrap().volume, want, 1e-7, "the strip less the swept corner");
+    }
+}
