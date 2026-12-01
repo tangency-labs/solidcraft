@@ -131,7 +131,9 @@ impl TrimBoundKey {
 }
 
 /// Not upstream (#22467): exact-input memo of [`bound_trim_pair`] outcomes, keyed by the exact
-/// content of the pair's data and bound parameters ([`TrimBoundKey`]). Each key is stored once
+/// content of the pair's data and bound parameters ([`TrimBoundKey`]), and by the content
+/// digests of a surface or curve that evaluates from more than that data (#22596,
+/// [`PairEvaluation`]). Each key is stored once
 /// behind an [`Arc`] and retained memory is bounded by both [`TRIM_MEMO_CAPACITY`] and
 /// [`TRIM_MEMO_MAX_BYTES`]. Clearing it changes no result, only speed.
 #[derive(Debug, Default)]
@@ -226,6 +228,37 @@ fn pure_nurbs_flags(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<u64>
     )
 }
 
+/// What decides how a [`bound_trim_pair`] call evaluates its surface, curve and trim, besides
+/// the [`TrimPair`] data its key holds bit for bit ([`trim_bound_key`]).
+#[derive(Clone, Copy)]
+enum PairEvaluation {
+    /// All three evaluate from the pair's own NURBS data, with these flags
+    /// ([`pure_nurbs_flags`], below `2^4`).
+    Nurbs(u64),
+    /// Not upstream (#22596): the content digests ([`crate::geom::content`]) of the surface,
+    /// the curve and the trim, for a pair whose surface or curves evaluate from more than
+    /// that data (a cone's or a cylinder's analytic definition): the bound evaluates them
+    /// when it fits its reparametrisation ([`reparametrisation`]), and two pairs with equal
+    /// data and equal digests evaluate alike bit for bit.
+    Content([crate::geom::content::ContentId; 3]),
+}
+
+impl PairEvaluation {
+    /// The pair's evaluation as [`trim_bound_key`] keys it: [`pure_nurbs_flags`] where they
+    /// apply, otherwise the three content digests, `None` where one has none (the bound is
+    /// then not kept).
+    fn of(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<Self> {
+        if let Some(flags) = pure_nurbs_flags(surface, curve, uv) {
+            return Some(Self::Nurbs(flags));
+        }
+        Some(Self::Content([
+            surface.content_id()?,
+            curve.content_id()?,
+            uv.content_id()?,
+        ]))
+    }
+}
+
 /// Exact content key of a [`bound_trim_pair`] call over `range` with net-to-surface residual
 /// `residual`; `None` for a pair past [`TRIM_MEMO_MAX_FLOATS`], a net carrying a cone apex, or
 /// a failed fallible reservation.
@@ -238,7 +271,7 @@ fn trim_bound_key(
     budget: Option<usize>,
     collapse_unproved: bool,
     any_within_enough: bool,
-    eval_flags: u64,
+    evaluation: PairEvaluation,
 ) -> Option<TrimBoundKey> {
     if pair.net.ends.apex.is_some() {
         return None;
@@ -257,7 +290,16 @@ fn trim_bound_key(
     if floats > TRIM_MEMO_MAX_FLOATS {
         return None;
     }
-    let header = if pair.net.offset.is_some() { 26 } else { 24 };
+    // (the digests' words, and a flag bit above the NURBS flags' four that tells the two kinds
+    // of key apart)
+    let (eval_flags, digests) = match evaluation {
+        PairEvaluation::Nurbs(flags) => (flags, None),
+        PairEvaluation::Content(ids) => (1 << 4, Some(ids)),
+    };
+    let mut header = if pair.net.offset.is_some() { 26 } else { 24 };
+    if digests.is_some() {
+        header += 6;
+    }
     let cap = floats.checked_add(header)?;
     let mut bits = Vec::new();
     bits.try_reserve_exact(cap).ok()?;
@@ -281,6 +323,12 @@ fn trim_bound_key(
     ]);
     if let Some(off) = pair.net.offset {
         bits.extend([off.lo.to_bits(), off.hi.to_bits()]);
+    }
+    if let Some(ids) = digests {
+        for id in ids {
+            // (a `u128` as its low and high words: the casts keep each half's bits)
+            bits.extend([id as u64, (id >> 64) as u64]);
+        }
     }
     let push_curve = |bits: &mut Vec<u64>, c: &NurbsCurve| -> Option<()> {
         bits.extend([
@@ -368,10 +416,9 @@ impl NetSurface {
     /// (`query::seam_bound` refuses it). A cone (or cylinder) evaluates by its formula, not
     /// its net: the plane, structured-trim and bisection bounds count the distance between
     /// the two over the net's box ([`net_to_surface_bound`]), so its net is not continued past
-    /// its ends, and so do [`curve_face_gap_bound`] and the kept-trim cover's
-    /// `trim_distance_bound` ([`cone_net_offset`]); [`curve_uv_gap_bound`],
-    /// [`curve_uv_gap_lower_bound`] and [`curve_piece_gap_bound`] do not yet
-    /// (tangency-labs/solidcraft#21600).
+    /// its ends, and so do [`curve_face_gap_bound`], the kept-trim cover's
+    /// `trim_distance_bound`, [`curve_uv_gap_bound`], [`curve_uv_gap_lower_bound`] and
+    /// [`curve_piece_gap_bound`] ([`cone_net_offset`]).
     pub(crate) fn of(k: &Kernel, surface: &Surface, probe: &[Point2]) -> Result<Option<Self>> {
         let Some(bs) = as_b_spline(k, surface)? else {
             return Ok(None);
@@ -1914,11 +1961,14 @@ fn kinks(cn: &NurbsCurve, lo: f64, hi: f64) -> Vec<f64> {
 
 /// A proved upper bound on `sup |C(t) − S(W(t))|` over `t` in `range`, for the 3D curve
 /// `curve` (`C`), a B-spline `uv` of parameters `(u, v, 0)` on the same parameter (`W`: a
-/// UV curve or trim of `C` on the surface), and `surface`'s net (`S`): how far the curve
-/// strays from the surface's image of its UV curve, the bound [`certified_gap`] encloses
-/// (not upstream, tangency-labs/solidcraft#18166). For a surface kept as the net of a
-/// definition (a blend's or a sweep's), `S` is the net: the caller adds the net's own bound.
-/// `floor` is the caller's scale, as for [`curve_face_gap_bound`].
+/// UV curve or trim of `C` on the surface), and `surface` (`S`): how far the curve strays
+/// from the surface's image of its UV curve — the bound [`certified_gap`] encloses on the
+/// surface's net, plus, for a cone (or cylinder), the distance from the net to the point the
+/// formula gives over `W`'s box ([`cone_net_offset`], rounded up), so the bound is on the
+/// surface and not only its net (not upstream, tangency-labs/solidcraft#18166, #21600). For
+/// a surface kept as the net of a definition (a blend's or a sweep's), `S` is the net: the
+/// caller adds the net's own bound. `floor` is the caller's scale, as for
+/// [`curve_face_gap_bound`].
 ///
 /// `None` when the gap is not enclosed: an empty, unordered or not finite `range`, a
 /// surface that is not a NURBS net or whose net's parameters are not the surface's
@@ -1951,14 +2001,21 @@ pub fn curve_uv_gap_bound(
     let Some(net) = NetSurface::of(k, &surface, &probe)? else {
         return Ok(None);
     };
-    certified_gap(k, curve, uv, &net, range, FIRST_PIECES, floor)
+    // (#21600 review: the bound is on the net's image; a cone's distance off its net added)
+    let Some(off) = cone_net_offset(k, &surface, &net, Some(uv))? else {
+        return Ok(None);
+    };
+    let gap = certified_gap(k, curve, uv, &net, range, FIRST_PIECES, floor)?;
+    Ok(gap.and_then(|g| plus_net_offset(g, off)))
 }
 
 /// A proved lower bound on `|C(t) − S(W(t))|` at the one parameter `t`, for the curves and
 /// surface of [`curve_uv_gap_bound`]: the same enclosures of `C(t)`, `W(t)` and the net's
-/// point over the box `W(t)` encloses, every rounding included, and the norm's lower end.
-/// It bounds the supremum [`curve_uv_gap_bound`] encloses from below (not upstream,
-/// tangency-labs/solidcraft#18195, a witness for ranking two gaps).
+/// point over the box `W(t)` encloses, every rounding included, and the norm's lower end,
+/// less, for a cone (or cylinder), the distance from the net to the formula over that box
+/// ([`cone_net_offset`], rounded down). It bounds the supremum [`curve_uv_gap_bound`]
+/// encloses of the surface from below (not upstream, tangency-labs/solidcraft#18195, #21600,
+/// a witness for ranking two gaps).
 ///
 /// `None` when the gap at `t` is not enclosed: `t` outside either curve's domain or not
 /// finite, a surface that is not a NURBS net or whose net's parameters are not the
@@ -2008,13 +2065,20 @@ pub fn curve_uv_gap_lower_bound(
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(None),
     };
-    Ok(norm_lower(minus(c0, surf)).map(|d| (Ivl::from(d) - Ivl::from(slack)).lo.max(0.0)))
+    // (#21600 review: the bound is on the net's image; a cone's distance off its net taken off)
+    let Some(off) = cone_net_offset(k, &surface, &net, Some(uv))? else {
+        return Ok(None);
+    };
+    let lower = norm_lower(minus(c0, surf)).map(|d| (Ivl::from(d) - Ivl::from(slack)).lo.max(0.0));
+    Ok(lower.and_then(|d| minus_net_offset(d, off)))
 }
 
 /// A proved upper bound on the distance from every point of `curve` over its parameters
 /// `range` to the surface of face `face` over that surface's parameter box: no point of the
 /// curve there is farther from the surface. `floor` is the caller's scale (a hundredth of the
-/// tolerance the bound is held to, below which a tighter bound changes nothing).
+/// tolerance the bound is held to, below which a tighter bound changes nothing). Where an end
+/// of the curve lies on a side of the surface collapsed to a point, the bound is the smaller of
+/// those over the correspondence as dropped and with that end slid back ([`slid_ends`]).
 ///
 /// `None` when the gap is not enclosed: a face without a surface or whose surface is not a
 /// NURBS net ([`NetSurface::of`]), a curve point the surface cannot be dropped from, an empty
@@ -2041,23 +2105,173 @@ pub fn curve_face_gap_bound(
         return Ok(None);
     };
     let surface = surface.clone_for_evaluation()?;
-    let Some((net, correspondence)) = correspondence(k, &surface, &rec.uv_domain, curve, [lo, hi])?
+    let Some((params, uvs)) = correspondence_samples(k, &surface, &rec.uv_domain, curve, range)?
     else {
         return Ok(None);
     };
+    let gap = gap_over_samples(k, &surface, curve, &params, &uvs, range, floor)?;
+    // an end on a collapsed side, slid back to its neighbour's parameter: either correspondence
+    // is a witness, so the smaller bound holds ([`slid_ends`])
+    let Some(slid) = slid_ends(k, &surface, &uvs, floor)? else {
+        return Ok(gap);
+    };
+    let other = gap_over_samples(k, &surface, curve, &params, &slid, range, floor)?;
+    Ok(match (gap, other) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
+/// [`curve_face_gap_bound`]'s bound over the correspondence through the samples `uvs` at the
+/// curve parameters `params` ([`correspondence`]); `None` where the surface has no net for
+/// them, the interpolation fails or the gap is not enclosed.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn gap_over_samples(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &BSplineCurve,
+    params: &[f64],
+    uvs: &[Point2],
+    range: [f64; 2],
+    floor: f64,
+) -> Result<Option<f64>> {
+    let Some(net) = NetSurface::of(k, surface, uvs)? else {
+        return Ok(None);
+    };
+    let Some(correspondence) = interpolated_correspondence(params, uvs) else {
+        return Ok(None);
+    };
     // (#20643 review: the bound is on the net's image; a cone's distance off its net added)
-    let Some(off) = cone_net_offset(k, &surface, &net, &correspondence)? else {
+    let Some(off) = cone_net_offset(k, surface, &net, Some(&correspondence))? else {
         return Ok(None);
     };
     let gap = certified_gap(k, curve, &correspondence, &net, range, FIRST_PIECES, floor)?;
     Ok(gap.and_then(|g| plus_net_offset(g, off)))
 }
 
-/// Not upstream (#20643): the distance from the net `net` of a cone (or cylinder) `surface`
-/// to the point the cone evaluates ([`net_to_surface_bound`]), for a bound taken on a net
-/// [`NetSurface::of`] gives to hold for the surface; `0` for any other surface (whose net is
-/// its evaluation, or whose caller adds the net's own bound), and for an offset's net
-/// ([`bisection_residual`] bounds those). `None` where a cone's is not enclosed.
+/// Outward-rounded upper bound on the distance from `point` to the surface of `face`,
+/// witnessed at `uv_hint` clamped into the face's `uv_domain`.
+///
+/// For any parameter `(u, v)` inside the face's surface domain, `dist(point, S_face) <=
+/// |point - S_face(u, v)|`. Here `S_face(u, v)` is enclosed by the surface's NURBS net
+/// (`NetSurface::of` or `NetSurface::of_exact`) plus any continuation slack and cone/cylinder
+/// net-to-surface residual (`cone_net_residual_within`). Returns `None` when the inputs are
+/// non-finite, the face has no surface or defined domain, or the surface cannot be enclosed.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling face; the kernel's unported and cancelled statuses.
+pub fn point_face_gap_bound(
+    k: &Kernel,
+    brep: &crate::topology::Brep,
+    face: crate::topology::FaceId,
+    point: crate::math::Point3,
+    uv_hint: Point2,
+) -> Result<Option<f64>> {
+    k.check_cancelled(OP)?;
+    if !(point.x.is_finite()
+        && point.y.is_finite()
+        && point.z.is_finite()
+        && uv_hint.x.is_finite()
+        && uv_hint.y.is_finite())
+    {
+        return Ok(None);
+    }
+    let rec = brep.face(face)?;
+    let (u_dom, v_dom) = (rec.uv_domain.u_interval(), rec.uv_domain.v_interval());
+    let (u0, u1) = (u_dom.min(), u_dom.max());
+    let (v0, v1) = (v_dom.min(), v_dom.max());
+    if !(u0.is_finite()
+        && u1.is_finite()
+        && v0.is_finite()
+        && v1.is_finite()
+        && u0 <= u1
+        && v0 <= v1)
+    {
+        return Ok(None);
+    }
+    let Some(surface) = rec.surface.as_ref() else {
+        return Ok(None);
+    };
+    let surface = surface.clone_for_evaluation()?;
+    let uv_dom = Point2::new(uv_hint.x.max(u0).min(u1), uv_hint.y.max(v0).min(v1));
+    let mut net = match NetSurface::of(k, &surface, &[uv_dom])? {
+        Some(n) => n,
+        None => match NetSurface::of_exact(k, &surface, &[uv_dom])? {
+            Some(n) => n,
+            None => return Ok(None),
+        },
+    };
+    let (nu, nv) = net.domain();
+    let mut uv = uv_dom;
+    let in_net = nu.lo <= uv.x && uv.x <= nu.hi && nv.lo <= uv.y && uv.y <= nv.hi;
+    if !in_net {
+        let (iu0, iu1) = (u0.max(nu.lo), u1.min(nu.hi));
+        let (iv0, iv1) = (v0.max(nv.lo), v1.min(nv.hi));
+        if iu0 <= iu1 && iv0 <= iv1 {
+            uv = Point2::new(uv.x.max(iu0).min(iu1), uv.y.max(iv0).min(iv1));
+            let Some(reprobed) = net.probed(k, &surface, &[uv])? else {
+                return Ok(None);
+            };
+            net = reprobed;
+        }
+    }
+    let (nu, nv) = net.domain();
+    let outside_net = !(nu.lo <= uv.x && uv.x <= nu.hi && nv.lo <= uv.y && uv.y <= nv.hi);
+    let lk = usize::from(outside_net);
+    let box_uv = [V3 {
+        x: Ivl::from(uv.x),
+        y: Ivl::from(uv.y),
+        z: Ivl::from(0.0),
+    }];
+    let (partials, slack) = match net.partials(&box_uv, lk, 0) {
+        Ok(res) => res,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    if !slack.is_finite() {
+        return Ok(None);
+    }
+    let s = partials.at(0, 0);
+    let diff = V3 {
+        x: s.x - Ivl::from(point.x),
+        y: s.y - Ivl::from(point.y),
+        z: s.z - Ivl::from(point.z),
+    };
+    let Some(dist) = norm_upper(diff) else {
+        return Ok(None);
+    };
+    let base = if slack > 0.0 {
+        (Ivl::from(dist) + Ivl::from(slack)).hi
+    } else {
+        dist
+    };
+    if !base.is_finite() {
+        return Ok(None);
+    }
+    let off = if net.offset.is_none() {
+        let box_opt = Some([[uv.x, uv.x], [uv.y, uv.y]]);
+        let Some(o) = net_to_surface_bound_within(k, &surface, &net.net, box_opt)? else {
+            return Ok(None);
+        };
+        o
+    } else {
+        0.0
+    };
+    Ok(plus_net_offset(base, off))
+}
+
+/// Not upstream (#20643, #21600): the distance from the net `net` of a cone (or cylinder)
+/// `surface` to the point the cone evaluates ([`net_to_surface_bound`]), for a bound taken on
+/// a net [`NetSurface::of`] gives to hold for the surface; `0` for any other surface (whose
+/// net is its evaluation, or whose caller adds the net's own bound), and for an offset's net
+/// ([`bisection_residual`] bounds those). `uv` is the UV curve whose box the trim's image
+/// lies over ([`uv_box`]), so the seam's tear counts only where the trim reaches it; `None`
+/// takes the whole net (for a caller holding no UV curve, as [`curve_piece_gap_bound`] has
+/// only the two ends). `None` where a cone's is not enclosed.
 ///
 /// # Errors
 ///
@@ -2066,12 +2280,12 @@ pub(super) fn cone_net_offset(
     k: &Kernel,
     surface: &Surface,
     net: &NetSurface,
-    uv: &BSplineCurve,
+    uv: Option<&BSplineCurve>,
 ) -> Result<Option<f64>> {
     use crate::surface::surface::SurfaceKind;
     match surface.kind() {
         SurfaceKind::Cone(c) if net.offset.is_none() => {
-            cone_residual::cone_net_residual_within(k, c, &net.net, uv_box(uv))
+            cone_residual::cone_net_residual_within(k, c, &net.net, uv.and_then(uv_box))
         }
         _ => Ok(Some(0.0)),
     }
@@ -2117,6 +2331,19 @@ fn nurbs_uv_box(n: &NurbsCurve) -> Option<[[f64; 2]; 2]> {
 pub(super) fn plus_net_offset(bound: f64, off: f64) -> Option<f64> {
     let b = if off > 0.0 {
         (Ivl::from(bound) + Ivl::from(off)).hi
+    } else {
+        bound
+    };
+    b.is_finite().then_some(b)
+}
+
+/// Not upstream (#21600): `bound` less `off` ([`cone_net_offset`]) rounded down, at `0` where
+/// it would go under (a distance is not negative), and `bound` as it is for an `off` of `0`
+/// (an interval difference rounds outward, so taking `0` off would move it an ulp); `None`
+/// where it is not finite.
+pub(super) fn minus_net_offset(bound: f64, off: f64) -> Option<f64> {
+    let b = if off > 0.0 {
+        (Ivl::from(bound) - Ivl::from(off)).lo.max(0.0)
     } else {
         bound
     };
@@ -4491,9 +4718,9 @@ fn straight_over(cn: &NurbsCurve, lo: f64, hi: f64) -> bool {
 
 /// The correspondence `W` of `curve` over `[lo, hi]` on `surface` (module docs): a cubic
 /// B-spline of parameters `(u, v, 0)` on the curve's own parameter, through the nearest points
-/// in `domain` of [`CORRESPONDENCE_POINTS`] equally spaced points of the curve, with the
-/// surface's net. `None` where a nearest point is not found or the surface has no net whose
-/// parameters are the surface's ([`NetSurface::of`]).
+/// in `domain` of [`CORRESPONDENCE_POINTS`] equally spaced points of the curve
+/// ([`correspondence_samples`]), with the surface's net. `None` where a nearest point is not
+/// found or the surface has no net whose parameters are the surface's ([`NetSurface::of`]).
 ///
 /// # Errors
 ///
@@ -4503,11 +4730,53 @@ pub(crate) fn correspondence(
     surface: &Surface,
     domain: &crate::geom::extent2d::Extent2d,
     curve: &BSplineCurve,
-    [lo, hi]: [f64; 2],
+    range: [f64; 2],
 ) -> Result<Option<(NetSurface, BSplineCurve)>> {
+    let Some((params, uvs)) = correspondence_samples(k, surface, domain, curve, range)? else {
+        return Ok(None);
+    };
+    let Some(net) = NetSurface::of(k, surface, &uvs)? else {
+        return Ok(None);
+    };
+    Ok(interpolated_correspondence(&params, &uvs).map(|w| (net, w)))
+}
+
+/// The cubic B-spline of parameters `(u, v, 0)` through `uvs` at the curve parameters
+/// `params` (a correspondence, [`correspondence`]); `None` where the interpolation fails.
+fn interpolated_correspondence(params: &[f64], uvs: &[Point2]) -> Option<BSplineCurve> {
+    use crate::nurbs::crv_fit::p1::ParamMethod;
+    let flat: Vec<crate::math::Vec3> = uvs
+        .iter()
+        .map(|uv| crate::math::Vec3::new(uv.x, uv.y, 0.0))
+        .collect();
+    BSplineCurve::interpolate_points(
+        &flat,
+        Some(params),
+        3,
+        None,
+        None,
+        false,
+        ParamMethod::ChordLength,
+    )
+    .ok()
+}
+
+/// The [`CORRESPONDENCE_POINTS`] equally spaced parameters of `curve` over `[lo, hi]` and the
+/// parameters in `domain` of their nearest points on `surface`; `None` where a nearest point is
+/// not found.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses; those of the curve's evaluation.
+fn correspondence_samples(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    curve: &BSplineCurve,
+    [lo, hi]: [f64; 2],
+) -> Result<Option<(Vec<f64>, Vec<Point2>)>> {
     use crate::curve::curve::Curve;
     use crate::error::ignored;
-    use crate::nurbs::crv_fit::p1::ParamMethod;
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
 
@@ -4525,8 +4794,11 @@ pub(crate) fn correspondence(
     // started from its neighbour's: an end on a side of the net collapsed to one point (the apex
     // of a loft between curves that meet there) has every parameter of that side for its nearest
     // point, and a drop with nothing to start from takes any of them, so `W` would jump there
-    // and run past the net. Continued from its neighbour it takes the neighbour's; the bound holds
-    // for any `W`, only whether the bisection closes depends on this.
+    // and run past the net. Continued from its neighbour it mostly takes the neighbour's, though
+    // not always: the drop at such an end can still leave the neighbour's parameter.
+    // [`curve_face_gap_bound`] then also bounds over the end slid back to it ([`slid_ends`]);
+    // `seam_bound`, the other user of [`correspondence`], takes the samples as dropped. The
+    // bound holds for any `W`, only whether the bisection closes depends on this.
     let n = params.len();
     let mid = n / 2;
     let order: Vec<(usize, Option<usize>)> = (mid..n)
@@ -4559,25 +4831,65 @@ pub(crate) fn correspondence(
         }
     }
     let uvs: Vec<Point2> = found.into_iter().flatten().collect();
-    let Some(net) = NetSurface::of(k, surface, &uvs)? else {
+    Ok(Some((params, uvs)))
+}
+
+/// The correspondence samples `uvs` with each end slid back to its neighbour's parameter where
+/// the surface moves by at most `floor` between the end's own parameters and the slid ones;
+/// `None` where no end slides. An end on a side of the net collapsed to one point (the apex of
+/// a loft between curves that meet there) has every parameter of that side for its nearest
+/// point. A drop there can take another one than its neighbour's, and the cubic through the
+/// samples then swings across the net between the last two: a line lying on its surface to
+/// 1e-12, a side of a Boundary Surface triangle 6000 wide whose other side is collapsed, was
+/// bounded at 11.6. The end slid keeps one of its own parameters and takes its neighbour's
+/// other one. Any correspondence inside the net's box is a witness, so a bound over the slid
+/// samples holds as well, and the caller keeps the smaller of the two; `floor` (the caller's
+/// scale) only picks the ends worth that second bound: those where the surface stays put, as
+/// on a collapsed side. ([`NetSurface::collapsed_sides`] names only a side whose control
+/// points are one point exactly; a fitted net, a Gordon surface's sum of three, need not be.)
+/// An end the surface cannot be evaluated at does not slide.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn slid_ends(
+    k: &Kernel,
+    surface: &Surface,
+    uvs: &[Point2],
+    floor: f64,
+) -> Result<Option<Vec<Point2>>> {
+    use crate::error::ignored;
+    let n = uvs.len();
+    if n < 2 {
         return Ok(None);
-    };
-    let flat: Vec<crate::math::Vec3> = uvs
-        .iter()
-        .map(|uv| crate::math::Vec3::new(uv.x, uv.y, 0.0))
-        .collect();
-    let Ok(correspondence) = BSplineCurve::interpolate_points(
-        &flat,
-        Some(&params),
-        3,
-        None,
-        None,
-        false,
-        ParamMethod::ChordLength,
-    ) else {
-        return Ok(None);
-    };
-    Ok(Some((net, correspondence)))
+    }
+    let mut slid = uvs.to_vec();
+    let mut any = false;
+    for (end, next) in [(0, 1), (n - 1, n - 2)] {
+        let (Some(&r), Some(&g)) = (uvs.get(end), uvs.get(next)) else {
+            return Ok(None);
+        };
+        let Some(at) = ignored(surface.evaluate_point(k, r))? else {
+            continue;
+        };
+        // along v at the end's own u (a side at constant u), else along u at its own v
+        for c in [Point2::new(r.x, g.y), Point2::new(g.x, r.y)] {
+            if c == r {
+                continue;
+            }
+            let Some(p) = ignored(surface.evaluate_point(k, c))? else {
+                continue;
+            };
+            if (p - at).length() <= floor {
+                if let Some(slot) = slid.get_mut(end) {
+                    *slot = c;
+                }
+                any = true;
+                break;
+            }
+        }
+    }
+    Ok(any.then_some(slid))
 }
 
 // ---- a curve piece against a point, a surface or a curve ------------------------------------
@@ -4824,7 +5136,10 @@ fn target_piece(
 /// is, never whether it holds), and the bound is that of [`certified_gap`]'s module docs: the
 /// larger end value plus `h^2 / 8 sup |g''|` per piece, the pieces cut at the curve's knots
 /// and bisected, every value enclosed in outward-rounded intervals. Bisection stops once the
-/// bound passes `limit` (it is then returned) or closes below `floor`.
+/// bound passes `limit` (it is then returned) or closes below `floor`. Against a cone (or
+/// cylinder) the piece is bounded to the target's net, and the distance from the whole net to
+/// the formula ([`cone_net_offset`], rounded up) is added, so the bound is the surface's
+/// (#21600).
 ///
 /// `None` when no bound is made: a curve kind without NURBS data ([`piece_nurbs`]), a range
 /// or target range outside its curve's domain, a surface without a net matching it at the
@@ -4854,21 +5169,26 @@ pub(crate) fn curve_piece_gap_bound(
     let Some((cn, err)) = piece_nurbs(curve, [lo, hi]) else {
         return Ok(None);
     };
-    let (prepared, target_err) = match target {
+    let (prepared, target_err, net_off) = match target {
         PieceTarget::Point(p) => {
             let p = V3 {
                 x: Ivl::from(p.x),
                 y: Ivl::from(p.y),
                 z: Ivl::from(p.z),
             };
-            (Prepared::Point(p), 0.0)
+            (Prepared::Point(p), 0.0, 0.0)
         }
         PieceTarget::Surface(s, [w0, w1]) => {
             let ends = if flip { [w1, w0] } else { [w0, w1] };
             let Some(net) = NetSurface::of(k, s, &ends)? else {
                 return Ok(None);
             };
-            (Prepared::Surface(net, ends), 0.0)
+            // (#21600 review: the bound is to the net's image; a cone's distance off its net
+            // over the whole net added, the two ends giving no box to hold the trim in)
+            let Some(off) = cone_net_offset(k, s, &net, None)? else {
+                return Ok(None);
+            };
+            (Prepared::Surface(net, ends), 0.0, off)
         }
         PieceTarget::Curve(c, [s0, s1]) => {
             let ends = if flip { [s1, s0] } else { [s0, s1] };
@@ -4876,7 +5196,7 @@ pub(crate) fn curve_piece_gap_bound(
             else {
                 return Ok(None);
             };
-            (Prepared::Curve(dn, ends), derr)
+            (Prepared::Curve(dn, ends), derr, 0.0)
         }
     };
     let range = [lo, hi];
@@ -4892,7 +5212,11 @@ pub(crate) fn curve_piece_gap_bound(
             _ => None,
         })
         .collect();
-    let extra = err + target_err;
+    // (a target's own rounding first, then a cone's residual, each rounded up; a target that
+    // adds neither gives the bound it gave before)
+    let Some(extra) = plus_net_offset(err + target_err, net_off) else {
+        return Ok(None);
+    };
     let mut worst = 0.0_f64;
     let mut made = stack.len();
     while let Some((a, b, depth, parent)) = stack.pop() {
@@ -6311,64 +6635,17 @@ fn bound_trim_pair(
     let Some(to_surface) = bisection_residual(k, surface, net, nurbs_uv_box(wn))? else {
         return Ok(TrimBoundOutcome::Unproved);
     };
-    if enough.is_finite() {
-        let meets = |bound: f64| bound <= enough && bound <= over;
-        let structured = structured_pair_bound(k, cn, c_slack, wn, net, range, !fitted, || {
-            Ok(Some(to_surface))
-        })?;
-        if let Some(bound) = structured {
-            if meets(bound) {
-                return Ok(TrimBoundOutcome::Proved(bound));
-            }
-        }
-        // (#22467: a same-parameter structured bound also bounds the Hausdorff distance and
-        // covers end rows/columns of higher-degree nets such as ball patches and spheres as
-        // well as sub-interval lines; only used when the caller treats all bounds <= `enough`
-        // identically so exact bound values for other callers stay bit-for-bit unchanged.)
-        if fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn)) {
-            if let Some(bound) =
-                structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
-                    Ok(Some(to_surface))
-                })?
-            {
-                if meets(bound) {
-                    return Ok(TrimBoundOutcome::Proved(bound));
-                }
-            }
-        }
-        // (#22273, #22820: where those cases give no bound or one above the cutoffs, a trim
-        // along a piece of a row is bounded on that piece ([`row_piece_pair_bound`], the same
-        // slack and residual added): a full row's check of a trim along a piece of it compares
-        // the piece's ends with the row's. The smaller of the two certified bounds (`structured`
-        // includes #23142's ruling bound) is the answer where it meets the cutoffs. The piece's
-        // bound is at equal parameters, and it is a certified bound on the gap as sets too:
-        // that gap is taken over the reparametrisations `ψ`, and the identity is one of them
-        // where the curve and the trim share `range`, as the piece's bound asks. So it is taken
-        // for a fitted trim as for one at equal parameters, whatever `any_within_enough`
-        // (#22820 took it for a fitted trim only where that is set, and the stitch cover does
-        // not set it, so it bisected every flank trim). For a fitted trim it can be tighter
-        // than the bound bisection stops at (`topology.brep_mirror` mat0019, mat0032 and
-        // mat0049's edge 42, through the mirror's move cover, which sets `any_within_enough`
-        // since #22820). A screw sweep's joined flank holds such a trim, along half a turn of
-        // its row, for each cylinder piece beside it, and each was bisected down to just under
-        // its tolerance without it: stress corpus S0252, a modelled M100x6 thread, 22 turns)
-        if let Some(piece) = row_piece_pair_bound(k, to_surface, cn, c_slack, wn, net, range)? {
-            let bound = structured.map_or(piece, |s| s.min(piece));
-            if meets(bound) {
-                return Ok(TrimBoundOutcome::Proved(bound));
-            }
-        }
-    }
-    if fitted {
-        k.work_counters.add_fitted_trim_bisection();
-    } else {
-        k.work_counters.add_same_parameter_bisection();
-    }
-    // (#22467: pure exact-input memoisation of `bound_trim_pair` for NURBS-evaluated move pairs.
-    // Every input that affects the outcome is encoded in `memo_key` bit for bit, so clearing
-    // `k.caches` or turning off `k.memoize_curve_caches` never changes any result.)
+    // (#22467: pure exact-input memoisation of `bound_trim_pair` for move pairs. Every input
+    // that affects the outcome is encoded in `memo_key`, the pair's data bit for bit and, for
+    // a surface or curve evaluated from more than that data, its content digest, so clearing
+    // `k.caches` or turning off `k.memoize_curve_caches` never changes any result. #22596:
+    // looked up before the structured bounds and keeping their answers too, since a boolean
+    // far from the origin moves the whole body there and back, and each move asked again for
+    // every trim of every earlier hole: a countersink's cone rims were bisected on both moves
+    // of each later boolean, and every other trim's structured bound was worked out again.
+    // A bound read back runs no bisection and counts none.)
     let memo_key = if k.memoize_curve_caches && fitted && count_move_pieces {
-        pure_nurbs_flags(surface, curve, uv).and_then(|eval_flags| {
+        PairEvaluation::of(surface, curve, uv).and_then(|evaluation| {
             trim_bound_key(
                 pair,
                 range,
@@ -6378,7 +6655,7 @@ fn bound_trim_pair(
                 budget,
                 collapse_unproved,
                 any_within_enough,
-                eval_flags,
+                evaluation,
             )
         })
     } else {
@@ -6406,6 +6683,59 @@ fn bound_trim_pair(
         }
         Ok(outcome)
     };
+    if enough.is_finite() {
+        let meets = |bound: f64| bound <= enough && bound <= over;
+        let structured = structured_pair_bound(k, cn, c_slack, wn, net, range, !fitted, || {
+            Ok(Some(to_surface))
+        })?;
+        if let Some(bound) = structured {
+            if meets(bound) {
+                return finish(memo_key, TrimBoundOutcome::Proved(bound));
+            }
+        }
+        // (#22467: a same-parameter structured bound also bounds the Hausdorff distance and
+        // covers end rows/columns of higher-degree nets such as ball patches and spheres as
+        // well as sub-interval lines; only used when the caller treats all bounds <= `enough`
+        // identically so exact bound values for other callers stay bit-for-bit unchanged.)
+        if fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn)) {
+            if let Some(bound) =
+                structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
+                    Ok(Some(to_surface))
+                })?
+            {
+                if meets(bound) {
+                    return finish(memo_key, TrimBoundOutcome::Proved(bound));
+                }
+            }
+        }
+        // (#22273, #22820: where those cases give no bound or one above the cutoffs, a trim
+        // along a piece of a row is bounded on that piece ([`row_piece_pair_bound`], the same
+        // slack and residual added): a full row's check of a trim along a piece of it compares
+        // the piece's ends with the row's. The smaller of the two certified bounds (`structured`
+        // includes #23142's ruling bound) is the answer where it meets the cutoffs. The piece's
+        // bound is at equal parameters, and it is a certified bound on the gap as sets too:
+        // that gap is taken over the reparametrisations `ψ`, and the identity is one of them
+        // where the curve and the trim share `range`, as the piece's bound asks. So it is taken
+        // for a fitted trim as for one at equal parameters, whatever `any_within_enough`
+        // (#22820 took it for a fitted trim only where that is set, and the stitch cover does
+        // not set it, so it bisected every flank trim). For a fitted trim it can be tighter
+        // than the bound bisection stops at (`topology.brep_mirror` mat0019, mat0032 and
+        // mat0049's edge 42, through the mirror's move cover, which sets `any_within_enough`
+        // since #22820). A screw sweep's joined flank holds such a trim, along half a turn of
+        // its row, for each cylinder piece beside it, and each was bisected down to just under
+        // its tolerance without it: stress corpus S0252, a modelled M100x6 thread, 22 turns)
+        if let Some(piece) = row_piece_pair_bound(k, to_surface, cn, c_slack, wn, net, range)? {
+            let bound = structured.map_or(piece, |s| s.min(piece));
+            if meets(bound) {
+                return finish(memo_key, TrimBoundOutcome::Proved(bound));
+            }
+        }
+    }
+    if fitted {
+        k.work_counters.add_fitted_trim_bisection();
+    } else {
+        k.work_counters.add_same_parameter_bisection();
+    }
     // (only a positive residual is added: an interval sum rounds outward, so adding `0`
     // would move the slack an ulp)
     let c_slack = if to_surface > 0.0 {
@@ -7235,7 +7565,7 @@ mod tests {
                 let (net, w) = correspondence(&k, &s, d, &line, [0.0, 1.0])
                     .unwrap()
                     .unwrap();
-                let residual = cone_net_offset(&k, &s, &net, &w).unwrap().unwrap();
+                let residual = cone_net_offset(&k, &s, &net, Some(&w)).unwrap().unwrap();
                 assert!(
                     g >= residual,
                     "{e:e}: {g:e} under the residual {residual:e}"
@@ -7325,6 +7655,180 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 1);
+    }
+
+    /// The full-turn cylinder of radius 12.5 that `create_cylinder` builds about `at`, its
+    /// surface, the row of its net at the low `v` lifted `eps` off the axis (`x, y` of every
+    /// control point scaled by `1 + eps`, its weights unchanged), the UV line under that row,
+    /// and the net's `u` domain.
+    ///
+    /// At `at` far from the origin the enclosures round far below the seam's tear, and the
+    /// net's probe passes at the tear (its scale is the point's coordinate sum), so a bound
+    /// that leaves the tear out is seen there.
+    fn lifted_row(
+        k: &mut Kernel,
+        at: Point3,
+        eps: f64,
+    ) -> (Surface, BSplineCurve, BSplineCurve, [f64; 2]) {
+        use crate::surface::surface::SurfaceKind;
+        let b = crate::primitive::api_primitives::create_cylinder(k, at, 12.5, 3.0).unwrap();
+        for f in crate::query::api_queries::get_faces(&b).unwrap() {
+            let Some(s) = b
+                .face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .map(|s| s.clone_for_evaluation().unwrap())
+            else {
+                continue;
+            };
+            if !matches!(s.kind(), SurfaceKind::Cone(_)) {
+                continue;
+            }
+            let net = NetSurface::of(k, &s, &[]).unwrap().unwrap().net;
+            // (the row at the low `v`, its `x` and `y` scaled by `1 + eps`, its weights kept)
+            let cps = (0..net.nu)
+                .map(|i| {
+                    let c = &net.pw[4 * (i * net.nv)..4 * (i * net.nv) + 4];
+                    CPoint::new(c[0] * (1.0 + eps), c[1] * (1.0 + eps), c[2], c[3])
+                })
+                .collect();
+            let row = NurbCurve::new(cps, net.p, net.u.clone()).unwrap();
+            let (t0, t1) = (net.u[net.p], net.u[net.nu]);
+            let v0 = net.v[net.q];
+            let uv = NurbCurve::new(
+                vec![CPoint::new(t0, v0, 0.0, 1.0), CPoint::new(t1, v0, 0.0, 1.0)],
+                1,
+                vec![t0, t0, t1, t1],
+            )
+            .unwrap();
+            return (
+                s,
+                BSplineCurve::from_nurb(row, 3, false),
+                BSplineCurve::from_nurb(uv, 2, false),
+                [t0, t1],
+            );
+        }
+        panic!("no cylinder face");
+    }
+
+    /// The largest same-parameter gap `|C(t) − S(W(t))|` of the curve `C` from the surface
+    /// `S` with the UV curve `W` under it, over `range`, at 4097 parameters.
+    fn measured(
+        k: &Kernel,
+        curve: &BSplineCurve,
+        uv: &BSplineCurve,
+        surface: &Surface,
+        [t0, t1]: [f64; 2],
+    ) -> f64 {
+        let mut worst = 0.0_f64;
+        for i in 0..=4096 {
+            let t = t0 + (t1 - t0) * f64::from(i) / 4096.0;
+            let w = uv.evaluate_point(t).unwrap();
+            let d = (curve.evaluate_point(t).unwrap()
+                - surface.evaluate_point(k, Point2::new(w.x, w.y)).unwrap())
+            .length();
+            worst = worst.max(d);
+        }
+        worst
+    }
+
+    /// [`curve_uv_gap_bound`] counts a cone's own distance off its net (#21600): the row of a
+    /// full-turn cylinder's net lifted `eps` off the axis is its own image at the UV line
+    /// under it, so its gap to the net is `eps r`; over the last `2e-7` of the net's `u` range
+    /// the net's seam snap tears the row from the formula by a hundred times that, and a bound
+    /// on the net alone comes in an order below.
+    #[test]
+    fn a_cylinders_uv_gap_bound_counts_its_net_residual() {
+        for eps in [0.0, 1.0e-9] {
+            let mut k = Kernel::default();
+            let at = Point3::new(1.0e4, 0.0, 0.0);
+            let (s, row, uv, [_, t1]) = lifted_row(&mut k, at, eps);
+            // (the seam's tear, where the net's probe passes at this distance of the point
+            // from the axis and the enclosures round far below it)
+            let range = [t1 - 2.0e-7, t1];
+            let worst = measured(&k, &row, &uv, &s, range);
+            assert!(worst > 1.0e-8, "eps {eps:e}: the tear is {worst:e}");
+            let g = curve_uv_gap_bound(&k, &row, &uv, &s, range, 1.0e-14)
+                .unwrap()
+                .unwrap_or_else(|| panic!("eps {eps:e}: no bound"));
+            assert!(g >= worst, "eps {eps:e}: {g:e} under the gap {worst:e}");
+        }
+    }
+
+    /// [`curve_uv_gap_lower_bound`] takes a cone's own distance off its net off the bound
+    /// (#21600): the formula's image of the UV line is on the surface, so its gap there is
+    /// zero, and a lower bound that leaves the seam's tear in it is positive.
+    #[test]
+    fn a_cylinders_uv_gap_lower_bound_takes_its_net_residual_off() {
+        let mut k = Kernel::default();
+        let at = Point3::new(1.0e4, 0.0, 0.0);
+        let (s, _, uv, [_, t1]) = lifted_row(&mut k, at, 0.0);
+        let u = t1 - 5.0e-8;
+        // the formula's image of the UV line at `u`: a straight generator, on the surface
+        let w = uv.evaluate_point(0.0).unwrap();
+        let (v0, v1) = (w.y, uv.evaluate_point(1.0).unwrap().y);
+        let line = |a: f64, b: f64| {
+            let (p, q) = (
+                s.evaluate_point(&k, Point2::new(u, a)).unwrap(),
+                s.evaluate_point(&k, Point2::new(u, b)).unwrap(),
+            );
+            BSplineCurve::from_nurb(
+                NurbCurve::new(
+                    vec![
+                        CPoint::new(p.x, p.y, p.z, NOW),
+                        CPoint::new(q.x, q.y, q.z, NOW),
+                    ],
+                    1,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )
+                .unwrap(),
+                3,
+                false,
+            )
+        };
+        let curve = line(v0, v1);
+        let uv_line = NurbCurve::new(
+            vec![CPoint::new(u, v0, 0.0, 1.0), CPoint::new(u, v1, 0.0, 1.0)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let uv_line = BSplineCurve::from_nurb(uv_line, 2, false);
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let lower = curve_uv_gap_lower_bound(&k, &curve, &uv_line, &s, t)
+                .unwrap()
+                .unwrap_or_else(|| panic!("t {t}: no lower bound"));
+            // (the formula's point at `u` is on the surface: the gap there is zero)
+            assert!(lower < 1.0e-9, "t {t}: {lower:e} for a gap of zero");
+        }
+    }
+
+    /// [`curve_piece_gap_bound`] counts a cone target's own distance off its net (#21600), as
+    /// [`curve_uv_gap_bound`] does: the same lifted row against the surface.
+    #[test]
+    fn a_cylinders_piece_gap_bound_counts_its_net_residual() {
+        for eps in [0.0, 1.0e-9] {
+            let mut k = Kernel::default();
+            let at = Point3::new(1.0e4, 0.0, 0.0);
+            let (s, row, uv, [_, t1]) = lifted_row(&mut k, at, eps);
+            let v0 = uv.evaluate_point(0.0).unwrap().y;
+            let range = [t1 - 2.0e-7, t1];
+            let (w0, w1) = (Point2::new(range[0], v0), Point2::new(range[1], v0));
+            let worst = measured(&k, &row, &uv, &s, range);
+            assert!(worst > 1.0e-8, "eps {eps:e}: the tear is {worst:e}");
+            let g = curve_piece_gap_bound(
+                &k,
+                &Curve::from(row.clone_exact()),
+                range,
+                PieceTarget::Surface(&s, [w0, w1]),
+                1.0e-14,
+                f64::INFINITY,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("eps {eps:e}: no bound"));
+            assert!(g >= worst, "eps {eps:e}: {g:e} under the gap {worst:e}");
+        }
     }
 
     /// A curve bowing within a plane parallel to a box's face is bounded against the face
@@ -11455,5 +11959,281 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(bound <= 1e-5, "far sphere iso trim bound {bound:e}");
+    }
+    /// A ruled triangle with one side collapsed to one point: between the curves `a` and `b`,
+    /// cubic along them and linear across, both starting at that point (the patch a loft
+    /// between two curves that meet at one end gives, as Surface › Boundary builds it, at the
+    /// size of tangency-labs/solidcraft#23054: a quarter circle of radius 6 m in `z = 0` and a
+    /// line to a corner 5 m up). The curves run along `u`, at `v = 0` and `v = 1`, and the side
+    /// `u = 0` is collapsed; `transposed`, they run along `v`, at `u = 0` and `u = 1`, and the
+    /// side `v = 0` is. Every control point has `z >= 0`, so the surface (in their hull) has
+    /// too.
+    fn collapsed_triangle(transposed: bool) -> (Kernel, Surface, [[f64; 3]; 4], [[f64; 3]; 4]) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let r = 6000.0;
+        // a cubic Bezier quarter circle (its own curve: the test needs no circle)
+        let k4 = 0.552_284_749_830_793_4 * r;
+        let a = [[0.0, -r, 0.0], [k4, -r, 0.0], [r, -k4, 0.0], [r, 0.0, 0.0]];
+        let (s, e) = (a[0], [3000.0, -1500.0, 5000.0]);
+        let b: [[f64; 3]; 4] = std::array::from_fn(|i| {
+            let t = i as f64 / 3.0;
+            std::array::from_fn(|c| s[c] + t * (e[c] - s[c]))
+        });
+        let cp = |p: [f64; 3]| CPoint::new(p[0], p[1], p[2], NOW);
+        let cubic = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let linear = vec![0.0, 0.0, 1.0, 1.0];
+        let net = if transposed {
+            let rows = vec![a.map(cp).to_vec(), b.map(cp).to_vec()];
+            NlSurface::new(rows, 1, 3, linear, cubic)
+        } else {
+            let rows = (0..4).map(|i| vec![cp(a[i]), cp(b[i])]).collect();
+            NlSurface::new(rows, 3, 1, cubic, linear)
+        }
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        (Kernel::default(), surface, a, b)
+    }
+
+    /// The cubic through the control points `p` on `[0, 1]`.
+    fn bezier(p: &[[f64; 3]; 4]) -> BSplineCurve {
+        let c = NurbCurve::new(
+            p.iter()
+                .map(|q| CPoint::new(q[0], q[1], q[2], NOW))
+                .collect(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        BSplineCurve::from_nurb(c, 3, false)
+    }
+
+    /// tangency-labs/solidcraft#23054: each side of a triangle with a side collapsed to a
+    /// point is bounded by its distance from the face, not by the swing of a correspondence
+    /// whose point at that corner took another parameter of the collapsed side than its
+    /// neighbour's, with the collapsed side across either parameter. Both sides lie on the
+    /// surface (each is a row of its net at a clamped end), so their gap is 0 and a bound closes
+    /// at the end values (the drops' distances, rounding of points of size 6000, far under
+    /// `floor`) plus `floor`: at most `2 floor`, whichever way the side runs. The quarter circle
+    /// moved `d` down has its gap `d` (the surface is in `z >= 0`, and the circle's own points
+    /// are on it): its bound is at least `d`, and closes within a [`CLOSE_RELATIVE`] of its end
+    /// values (`d`) or `floor` above them.
+    #[test]
+    fn a_side_from_a_collapsed_corner_is_bounded_by_its_distance() {
+        let floor = 1e-6;
+        let rev = |p: &[[f64; 3]; 4]| [p[3], p[2], p[1], p[0]];
+        for transposed in [false, true] {
+            let (mut k, s, a, b) = collapsed_triangle(transposed);
+            let (brep, face) = crate::topology::brep::sheet::sheet_on(&mut k, s, 1e-5).unwrap();
+            let bound = |side: &[[f64; 3]; 4]| {
+                curve_face_gap_bound(&k, &brep, face, &bezier(side), [0.0, 1.0], floor)
+                    .unwrap()
+                    .unwrap()
+            };
+            for (name, side) in [
+                ("a", a),
+                ("b", b),
+                ("a reversed", rev(&a)),
+                ("b reversed", rev(&b)),
+            ] {
+                let g = bound(&side);
+                assert!(g <= 2.0 * floor, "{name} (transposed {transposed}): {g:e}");
+            }
+            let d = 0.5;
+            for (name, side) in [("a moved", a), ("a moved, reversed", rev(&a))] {
+                let g = bound(&side.map(|[x, y, z]| [x, y, z - d]));
+                assert!(
+                    g >= d && g <= d * (1.0 + 2.0 * CLOSE_RELATIVE) + 2.0 * floor,
+                    "{name} (transposed {transposed}): {g:e} against {d:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn point_face_gap_bound_covers_plane_cylinder_sphere_and_bspline() {
+        use crate::eval::vec::VecExt;
+        use crate::surface::surface::SurfaceKind;
+        use crate::Vec3;
+
+        let mid = |d: &crate::geom::extent2d::Extent2d| {
+            Point2::new(0.5 * (d.min().x + d.max().x), 0.5 * (d.min().y + d.max().y))
+        };
+
+        let mut k = Kernel::default();
+        // Plane face (top face of a box at z = 3.0)
+        let box_b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 2.0, 3.0)
+                .unwrap();
+        let top_face = crate::query::api_queries::get_faces(&box_b)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let rec = box_b.face(f).unwrap();
+                let s = rec.surface.as_ref().unwrap();
+                let uv = mid(&rec.uv_domain);
+                (s.evaluate_point(&k, uv).unwrap().z - 3.0).abs() < 1e-9
+            })
+            .unwrap();
+        let uv_plane = mid(&box_b.face(top_face).unwrap().uv_domain);
+        let s_plane = box_b
+            .face(top_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, uv_plane)
+            .unwrap();
+        let lift = 3.5e-4;
+        let pt_plane = Point3::new(s_plane.x, s_plane.y, s_plane.z + lift);
+        let b_plane = point_face_gap_bound(&k, &box_b, top_face, pt_plane, uv_plane)
+            .unwrap()
+            .unwrap();
+        assert!(
+            b_plane >= lift && (b_plane - lift).abs() < 1e-9,
+            "plane {b_plane:e} vs {lift:e}"
+        );
+
+        // Cylinder (`Cone`) face
+        let cyl = crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 4.0)
+            .unwrap();
+        let cyl_face = crate::query::api_queries::get_faces(&cyl)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    cyl.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .unwrap();
+        let uv_cyl = mid(&cyl.face(cyl_face).unwrap().uv_domain);
+        let s_cyl = cyl
+            .face(cyl_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, uv_cyl)
+            .unwrap();
+        let radial = Vec3::new(s_cyl.x, s_cyl.y, 0.0).normalized().unwrap();
+        let pt_cyl = s_cyl + radial * lift;
+        let b_cyl = point_face_gap_bound(&k, &cyl, cyl_face, pt_cyl, uv_cyl)
+            .unwrap()
+            .unwrap();
+        assert!(
+            b_cyl >= lift && b_cyl <= lift + 1e-7,
+            "cyl {b_cyl:e} vs {lift:e}"
+        );
+
+        // Sphere face
+        let sph =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 4.0).unwrap();
+        let sph_face = crate::query::api_queries::get_faces(&sph)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    sph.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Sphere(_)
+                )
+            })
+            .unwrap();
+        let uv_sph = mid(&sph.face(sph_face).unwrap().uv_domain);
+        let s_sph = sph
+            .face(sph_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, uv_sph)
+            .unwrap();
+        let n_sph = s_sph.normalized().unwrap();
+        let pt_sph = s_sph + n_sph * lift;
+        let b_sph = point_face_gap_bound(&k, &sph, sph_face, pt_sph, uv_sph)
+            .unwrap()
+            .unwrap();
+        assert!(
+            b_sph >= lift && (b_sph - lift).abs() < 1e-9,
+            "sphere {b_sph:e} vs {lift:e}"
+        );
+
+        // BSpline face
+        let mut bs_brep = box_b;
+        let s_bs = bs_brep
+            .face(top_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone();
+        let bs = as_b_spline(&k, &s_bs).unwrap().unwrap().into_owned();
+        let bs_domain = bs.natural_uv_domain();
+        {
+            let f = bs_brep.face_mut(top_face).unwrap();
+            f.surface = Some(Surface::from(bs));
+            f.uv_domain = bs_domain;
+        }
+        let uv_bs = mid(&bs_domain);
+        let s_pt = bs_brep
+            .face(top_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, uv_bs)
+            .unwrap();
+        let b_bs = point_face_gap_bound(
+            &k,
+            &bs_brep,
+            top_face,
+            s_pt + Vec3::new(0.0, 0.0, lift),
+            uv_bs,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            b_bs >= lift && (b_bs - lift).abs() < 1e-9,
+            "bspline {b_bs:e} vs {lift:e}"
+        );
+
+        // Plane face whose stored net is lifted 1e-8 along z (within the 20x20x10 corner probe,
+        // so the net is kept and the residual adds 1e-8)
+        let mut lifted_brep =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 20.0, 20.0, 10.0)
+                .unwrap();
+        let lifted_top = crate::query::api_queries::get_faces(&lifted_brep)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let rec = lifted_brep.face(f).unwrap();
+                let s = rec.surface.as_ref().unwrap();
+                let uv = mid(&rec.uv_domain);
+                (s.evaluate_point(&k, uv).unwrap().z - 10.0).abs() < 1e-9
+            })
+            .unwrap();
+        let dz = 1e-8;
+        let uv_lifted = mid(&lifted_brep.face(lifted_top).unwrap().uv_domain);
+        let orig_surf = lifted_brep
+            .face(lifted_top)
+            .unwrap()
+            .surface
+            .clone()
+            .unwrap();
+        let s_lifted = orig_surf.evaluate_point(&k, uv_lifted).unwrap();
+        lifted_brep.face_mut(lifted_top).unwrap().surface = Some(lifted_plane(&orig_surf, dz));
+        let b_lifted = point_face_gap_bound(
+            &k,
+            &lifted_brep,
+            lifted_top,
+            Point3::new(s_lifted.x, s_lifted.y, s_lifted.z + dz),
+            uv_lifted,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            b_lifted >= dz && b_lifted <= dz * 1.05,
+            "lifted plane {b_lifted:e} vs {dz:e}"
+        );
     }
 }

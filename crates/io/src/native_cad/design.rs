@@ -425,11 +425,14 @@ impl Builder {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
                 to_ref: None,
                 from_ref: None,
                 extend_to_face: false,
+                to_snapped_face: false,
             },
             operation,
             targets,
@@ -553,6 +556,7 @@ impl Builder {
                 let dir = dir.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no direction"))?;
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features,
                     pattern: solidcraft_doc::PatternKind::Rectangular {
                         dir1: Dir(dir),
@@ -590,6 +594,7 @@ impl Builder {
                 let axis = along.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no axis"))?;
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features,
                     pattern: solidcraft_doc::PatternKind::Circular {
                         origin: solidcraft_doc::point_expr(origin),

@@ -29,6 +29,10 @@ pub(crate) const MAX_SKETCH_PLACEMENTS: usize = 1_000;
 
 #[path = "project_order.rs"]
 mod order;
+// Pierce constraints read their curve again with the links.
+#[path = "project_pierce.rs"]
+mod pierce;
+pub use pierce::pierced_curve;
 
 /// Sketch definitions read by one link, including the two sides of an intersection.
 pub(crate) fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet<u64>> {
@@ -1150,7 +1154,7 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
     if body.body.is_mesh() {
         return Ok(EdgeSection::Mesh);
     }
-    let edge = body.body.record().edges.get(e).ok_or_else(|| lost("the edge"))?;
+    let edge = body.body.edge_exact(e).ok_or_else(|| lost("the edge"))?;
     let curve = edge.parameters();
     let (points, parts) = match solidcraft_kernel::curves::plane_section(curve, edge.interval, plane).map_err(|e| DocError::Invalid(e.to_string()))? {
         PlaneSection::InPlane => return Ok(EdgeSection::InPlane),
@@ -1365,20 +1369,10 @@ fn exact_edges(body: &crate::ModelBody, plane: &Plane, edges: &[usize]) -> Resul
     edges
         .iter()
         .map(|e| {
-            let projected = if let Some(pieces) = body.body.cylinder_edge_projection(plane, *e) {
-                solidcraft_kernel::projection::classify_pieces(plane, &pieces, solidcraft_sketch::MAX_SPLINE_POINTS, solidcraft_sketch::MAX_COORD)
-                    .map(Some)
-            } else {
-                solidcraft_kernel::projection::projected_edge(
-                    body.body.record(),
-                    plane,
-                    *e,
-                    body.body.planar_edges_tolerance(),
-                    solidcraft_sketch::MAX_SPLINE_POINTS,
-                    solidcraft_sketch::MAX_COORD,
-                )
-            }
-            .map_err(|e| DocError::Invalid(e.to_string()))?;
+            let projected = body
+                .body
+                .projected_edge(plane, *e, solidcraft_sketch::MAX_SPLINE_POINTS, solidcraft_sketch::MAX_COORD)
+                .map_err(|e| DocError::Invalid(e.to_string()))?;
             match projected {
                 Some(geometry) => projection_links(geometry).map(Some),
                 None => Err(DocError::Invalid(format!("exact projection is not supported for native edge {e}"))),
@@ -1588,14 +1582,17 @@ fn projected_edges_owned(body: &crate::ModelBody, mesh: &Mesh, plane: &Plane, ed
 /// the two ends, not taken for one point, left the loop open, so an offset of one curve found
 /// no chain to follow. The vertex is the point both edges share.
 fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGeom]) {
-    let record = body.body.record();
-    let Some(edge) = record.edges.get(e) else { return };
-    let vertices: Option<Vec<_>> =
-        edge.vertices.iter().map(|v| record.vertices.get(*v as usize).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))).collect();
+    let Some(ends) = body.body.topology().edge_vertices(e) else { return };
+    let vertices: Option<Vec<_>> = ends.iter().map(|v| body.body.vertex_point(*v as usize)).collect();
     let Some(vertices) = vertices else { return };
+    let Some(edge_tolerance) = body.body.edge_tolerance(e) else { return };
     // The pieces are read within the planar-edge tolerance of the edge's curve, which passes
     // within its own tolerance of the vertices.
-    let source_tolerance = edge.vertices.iter().filter_map(|v| record.vertices.get(*v as usize)).map(|v| v.tolerance).fold(edge.tolerance, f64::max);
+    let source_tolerance = ends.iter().filter_map(|v| body.body.vertex_tolerance(*v as usize)).fold(edge_tolerance, f64::max);
+    let straight = body
+        .body
+        .edge_curve(e)
+        .is_some_and(|c| matches!(c.kind(), solidcraft_kernel::EdgeCurveKind::Line | solidcraft_kernel::EdgeCurveKind::Polyline));
     let roundoff = vertices.iter().fold(plane.origin.len().max(1.), |s, v| s.max(v.len())) * f64::EPSILON * 256.;
     // Each vertex moves the piece end nearest it (the pieces' order and direction need not be
     // the edge's).
@@ -1606,11 +1603,7 @@ fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGe
             let ends = match piece {
                 // A collapsed free-form curve may attain a bound in its interior. Moving
                 // it to a nearby source vertex could cut that extremum off again.
-                LinkGeom::Line(..)
-                    if !matches!(edge.parameters(), solidcore_record::brep::Curve::Line { .. } | solidcore_record::brep::Curve::Polyline { .. }) =>
-                {
-                    None
-                }
+                LinkGeom::Line(..) if !straight => None,
                 LinkGeom::Line(a, b) | LinkGeom::Arc { a, b, .. } | LinkGeom::Conic { a, b, .. } => Some((a, b)),
                 // A control spline's end points are its ends.
                 LinkGeom::Spline { pts, control: true, periodic: false, .. } => match pts.as_mut_slice() {
@@ -1942,7 +1935,16 @@ pub fn resolve_face_indices(
             let mut flat = Vec::new();
             for (k, (e, exact)) in edges.iter().zip(exact_edges(body, plane, &edges)?).enumerate() {
                 let fitted = || mesh.edges.get(*e).map(|pts| fit_world(plane, pts)).unwrap_or_default();
-                for g in exact.unwrap_or_else(fitted) {
+                // With the ends on the edge's vertices as the link's own pieces have them
+                // ([`projected_edges_owned`]), so a piece is the link's geometry to the digit.
+                let edge_geom = match exact {
+                    Some(mut g) => {
+                        at_vertices(body, plane, *e, &mut g);
+                        g
+                    }
+                    None => fitted(),
+                };
+                for g in edge_geom {
                     owner.push(k);
                     flat.push(g);
                 }
@@ -2738,6 +2740,10 @@ pub(crate) fn refresh_sketch_links_with(
         return Err(DocError::LostProjections { feature: String::new(), links: lost_by_name });
     }
     warn.extend(refresh_wire_targets(doc, vals, st, plane, sk, frame));
+    // Pierce constraints follow their curve, read from the model in each sketch's own frame
+    // (`placed.raw`) and placed in this one.
+    let author = frame.map_or((placed.component, crate::IDENTITY), |(c, m)| (*c, *m));
+    warn.extend(pierce::refresh_pierces(doc, placed.raw, (author.0, &author.1), sketch_plane, sk));
     Ok(warn)
 }
 
@@ -2764,7 +2770,13 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
         let mut probe = sk.clone();
         let Ok(update) = probe.update_link_detail(&l.id, &r.geom) else { return false };
         let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
-        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance)
+        // A circle's radius, a conic's rho or a spline's knots are kept on the curve, not on a
+        // point: a read that moved none of the points can still have changed them.
+        let same_values = sk.link_curves(&l.id).iter().all(|i| match (sk.curves.get(*i), probe.curves.get(*i)) {
+            (Some(held), Some(now)) => held.kind.same_values(&now.kind),
+            _ => false,
+        });
+        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance) && same_values
     };
     let mut same = crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, p)| unchanged(*index, *p));
     let found = same.next()?;

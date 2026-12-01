@@ -1,6 +1,8 @@
 //! Tests of the shared types and the checking machinery, and helpers for the per-module tests
 //! (`features_tests.rs`, …).
 
+use std::collections::BTreeSet;
+
 use schemars::Schema;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -173,6 +175,92 @@ fn points_accept_what_the_point_readers_accept() {
     for v in [json!([1, 2]), json!(null), json!([true, 1, 2]), json!({"x": 1, "y": 2}), json!("origin")] {
         assert!(parse::<PointExpr3>(v.clone()).is_none(), "{v}");
     }
+}
+
+/// A direction and a move read numbers exactly as a point does (#23215): only their meaning, and
+/// so their published description, differs. Unit text is refused by all of them, as before.
+#[test]
+fn directions_and_moves_accept_what_points_accept() {
+    let three =
+        [json!([1, 2, 3]), json!([0, 0, 0]), json!({"x": 1, "y": 2, "z": 3}), json!([1, 2]), json!([1e9, 0, 0]), json!(["2 in", 0, 0]), json!(null)];
+    for v in three {
+        let point = parse::<Point3>(v.clone()).map(|p| p.0);
+        assert_eq!(parse::<Direction3>(v.clone()).map(|d| d.0), point, "{v}");
+        assert_eq!(parse::<Move3>(v.clone()).map(|m| m.0), point, "{v}");
+    }
+    let two = [json!([1, 2]), json!([0, 0]), json!({"x": 1, "y": 2}), json!([1, 2, 3]), json!(["2 in", 0]), json!(null)];
+    for v in two {
+        let point = parse::<Point2>(v.clone()).map(|p| p.0);
+        assert_eq!(parse::<Direction2>(v.clone()).map(|d| d.0), point, "{v}");
+        assert_eq!(parse::<Move2>(v.clone()).map(|m| m.0), point, "{v}");
+    }
+}
+
+/// No command publishes a direction as a point in mm (#23215): a property named like a
+/// direction refers to a direction type, never to `Point3` or `Point2`, directly or as one of
+/// its alternatives. Nested objects count too (an explicit plane's `normal`, `x_dir` and `y_dir`),
+/// so the walk follows properties, items, alternatives and `$ref`s into `$defs`.
+#[test]
+fn no_command_publishes_a_direction_as_a_point() {
+    const DIRECTION_KEYS: [&str; 13] =
+        ["along", "axis", "dir", "dir1", "dir2", "direction", "direction2", "hook", "normal", "pull", "rotate_axis", "x_dir", "y_dir"];
+    let refs = |property: &Value| -> Vec<String> {
+        let mut found: Vec<String> = property.get("$ref").and_then(Value::as_str).map(str::to_string).into_iter().collect();
+        for key in ["anyOf", "oneOf"] {
+            for item in property.get(key).and_then(Value::as_array).into_iter().flatten() {
+                found.extend(item.get("$ref").and_then(Value::as_str).map(str::to_string));
+            }
+        }
+        found
+    };
+    fn walk(node: &Value, root: &Value, path: &str, seen: &mut BTreeSet<String>, visit: &mut dyn FnMut(&str, &str, &Value)) {
+        if let Some(r) = node.get("$ref").and_then(Value::as_str) {
+            let name = r.rsplit('/').next().unwrap_or(r);
+            if seen.insert(name.to_string())
+                && let Some(def) = root.get("$defs").and_then(|d| d.get(name))
+            {
+                walk(def, root, &format!("{path}<{name}>"), seen, visit);
+            }
+        }
+        for (key, property) in node.get("properties").and_then(Value::as_object).into_iter().flatten() {
+            visit(path, key, property);
+            walk(property, root, &format!("{path}.{key}"), seen, visit);
+        }
+        for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+            for item in node.get(key).and_then(Value::as_array).into_iter().flatten() {
+                walk(item, root, path, seen, visit);
+            }
+        }
+        for key in ["items", "additionalProperties"] {
+            if let Some(item) = node.get(key).filter(|v| v.is_object()) {
+                walk(item, root, &format!("{path}[]"), seen, visit);
+            }
+        }
+    }
+    let mut checked = 0;
+    let mut nested = 0;
+    let mut wrong = Vec::new();
+    for spec in crate::cmd::command_specs() {
+        let Some(c) = spec.contract else { continue };
+        let schema = c.input_schema();
+        let root = schema.as_value();
+        let mut seen = BTreeSet::new();
+        walk(root, root, "", &mut seen, &mut |path, key, property| {
+            if !DIRECTION_KEYS.contains(&key) {
+                return;
+            }
+            checked += 1;
+            if !path.is_empty() {
+                nested += 1;
+            }
+            if refs(property).iter().any(|r| r.ends_with("/Point3") || r.ends_with("/Point2")) {
+                wrong.push(format!("{} `{path}.{key}`", spec.id));
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "published as a point in mm: {}", wrong.join(", "));
+    assert!(checked >= 20, "only {checked} direction properties were checked");
+    assert!(nested >= 3, "only {nested} nested direction properties were checked");
 }
 
 #[test]
@@ -1421,6 +1509,7 @@ fn step_and_component_link_schema_keys_and_replies() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
         &[
+            "body_index",
             "envelope",
             "flatten",
             "folder",
@@ -1444,19 +1533,19 @@ fn step_and_component_link_schema_keys_and_replies() {
     let examples = [
         (
             "component.links",
-            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": true, "changed": false}]}),
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": true, "changed": false, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",
-            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": false, "changed": null}]}),
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": false, "changed": null, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",
-            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "importer": {"format": "step"}, "file": "/parts/part.step", "found": true, "changed": false}]}),
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "importer": {"format": "step"}, "file": "/parts/part.step", "found": true, "changed": false, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",
-            json!({"links": [{"component": 2, "name": "Board", "path": "board.kic", "importer": {"format": "kic.convert", "plugin": "kic", "version": "1.2"}, "file": "/parts/board.kic", "found": true, "changed": true}]}),
+            json!({"links": [{"component": 2, "name": "Board", "path": "board.kic", "importer": {"format": "kic.convert", "plugin": "kic", "version": "1.2"}, "file": "/parts/board.kic", "found": true, "changed": true, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",

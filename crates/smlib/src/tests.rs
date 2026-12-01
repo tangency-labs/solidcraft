@@ -197,6 +197,7 @@ const ANSWERING: &[&str] = &[
     "face_points",
     "trim_by_dropped_curves",
     "stitch",
+    "stitch_uncovered",
     "offset_sheet",
     "classify_point",
     "classify_points",
@@ -354,6 +355,7 @@ fn every_entry_point_answers() {
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("offset_sheet", sheet.offset_sheet(1.0));
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
@@ -901,7 +903,7 @@ fn every_call_starts_clean_on_any_kernel() {
 /// `#[cfg(test)]` item of another kind, or a `mod name;` declaration, hides no code).
 #[test]
 fn status_sites_only_shrink() {
-    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/offset.rs", 5), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
+    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
     /// The lines of `text` outside its top-level inline test modules (rustfmt closes one with a
     /// `}` alone at the start of a line).
     fn code_lines(text: &str) -> Vec<&str> {

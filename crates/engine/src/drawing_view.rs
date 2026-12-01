@@ -596,7 +596,7 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     let (want, given): (Vec<(u64, Vec<f64>)>, BTreeSet<(u64, usize)>) = match study {
         Some((m, step)) => {
             let m = crate::cmd::motion::resolve_study(&copy, &m, crate::drawing_scene::CMD).map_err(|_| Unmeasured::NotPosed)?;
-            (values_at(&copy, &m, f64::from(step)), keyed(&m))
+            (values_at(&copy, &m, f64::from(step), crate::drawing_scene::CMD).map_err(|_| Unmeasured::NotPosed)?, keyed(&m))
         }
         None => {
             let want: Vec<(u64, Vec<f64>)> =
