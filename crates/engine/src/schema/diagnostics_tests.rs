@@ -16,7 +16,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CrashReportsClearParams>(), &["id"]);
     assert_keys(input_schema_for::<CrashTestParams>(), &["mode"]);
     assert_keys(input_schema_for::<ProfileParams>(), &["enabled", "reset", "top", "trace"]);
-    assert_keys(input_schema_for::<ValidationParams>(), &["mode"]);
+    assert_keys(input_schema_for::<ValidationParams>(), &["mode", "prove"]);
     assert_keys(
         input_schema_for::<ReportIssueParams>(),
         &["app", "crash", "description", "design", "log", "repro", "screenshot", "system", "title", "type"],
