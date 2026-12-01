@@ -1148,6 +1148,20 @@ impl Body {
         }
     }
 
+    /// Which way face `face` (canonical index) faces: `true` when its normal out of the
+    /// material is the normal of its surface ([`Body::face_exact`]'s `surface`), `false` when
+    /// the reverse. `None` past the body's faces, or when the side cannot be read. A body
+    /// another kernel holds asks its kernel ([`solidcraft_kernel_api::HeldBody::face_sense`])
+    /// and reads its record (counted here) only when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn face_sense(&self, face: usize) -> Option<bool> {
+        match self.held_item_answer("face sense", face, crate::topology::Numbering::face_id, |b, id| b.face_sense(id)) {
+            Err(()) => None,
+            Ok(Some(sense)) => Some(sense),
+            Ok(None) => crate::offset::record_face_sense(self.record(), face),
+        }
+    }
+
     /// The record to read edge `edge` (canonical index) exactly in a plane from, and the edge's
     /// index in it: the body's own record for a body solidcore holds. For a body another kernel
     /// holds, a record of that edge alone, made from the exact curve, vertices, tolerance and

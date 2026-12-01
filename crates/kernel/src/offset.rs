@@ -38,10 +38,22 @@ fn axes(f: &Frame) -> Option<(Vec3, Vec3)> {
 /// uses its natural side.
 pub(crate) fn surf_of(b: &Brep, face: usize) -> Option<Surf> {
     let f = b.faces.get(face)?;
-    // `forward` is about the face's NURBS form, which may run against its surface.
-    let out = crate::assemble::natural_out(b, face)? != solidcore_ops::label::form_turns(f)?;
+    surf_from(&f.surface, record_face_sense(b, face)?)
+}
+
+/// Whether face `face` of the record `b` faces the way its surface does: its normal out of the
+/// material is the surface's own normal. `forward` in a shell is about the face's NURBS form,
+/// which may run against its surface.
+pub(crate) fn record_face_sense(b: &Brep, face: usize) -> Option<bool> {
+    let f = b.faces.get(face)?;
+    Some(crate::assemble::natural_out(b, face)? != solidcore_ops::label::form_turns(f)?)
+}
+
+/// What surface `surface` is, for a face whose normal out of the material is the surface's own
+/// normal when `out` ([`surf_of`]; `None` for a free-form surface).
+pub(crate) fn surf_from(surface: &Surface, out: bool) -> Option<Surf> {
     let sign = if out { 1.0 } else { -1.0 };
-    Some(match &f.surface {
+    Some(match surface {
         Surface::Plane { origin, u_axis, v_axis } => {
             let n = Vec3::from(*u_axis).cross(Vec3::from(*v_axis)).normalized()? * sign;
             Surf::Plane { n, d: n.dot(Vec3::from(*origin)) }

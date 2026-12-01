@@ -361,6 +361,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Which way face `face` (its id in [`HeldBody::topology`]) faces: `true` when its normal
+    /// out of the material, as the body uses the face, is the normal of the surface
+    /// [`HeldBody::face_exact`] gives (`FaceExact::surface`, by its own parameters), `false`
+    /// when it is the reverse. `None`: the router reads the record's.
+    fn face_sense(&self, _face: u64) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
     /// Edge `edge`'s tolerance (mm): how far its curve may stand off the faces it bounds and its
     /// vertices, as the record it exports holds it. `None`: the router reads the record's.
     fn edge_tolerance(&self, _edge: u64) -> Option<Result<f64, BackendError>> {

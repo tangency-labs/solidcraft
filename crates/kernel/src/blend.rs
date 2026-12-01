@@ -177,13 +177,18 @@ impl Faces {
 /// for a closed edge (both ends at one vertex) or one that does not end at `v`.
 pub(crate) fn leaving(rec: &Brep, e: usize, v: u32) -> Option<Vec3> {
     let edge = rec.edges.get(e)?;
-    let [a, b] = edge.vertices;
+    leaving_on(edge.vertices, edge.parameters(), edge.interval, v)
+}
+
+/// [`leaving`] of an edge from `vertices[0]` to `vertices[1]` on `curve` over `interval`.
+pub(crate) fn leaving_on(vertices: [u32; 2], curve: &Curve, interval: [f64; 2], v: u32) -> Option<Vec3> {
+    let [a, b] = vertices;
     if a == b {
         None
     } else if a == v {
-        curve_tangent(edge.parameters(), edge.interval[0])
+        curve_tangent(curve, interval[0])
     } else if b == v {
-        curve_tangent(edge.parameters(), edge.interval[1]).map(|t| t * -1.0)
+        curve_tangent(curve, interval[1]).map(|t| t * -1.0)
     } else {
         None
     }

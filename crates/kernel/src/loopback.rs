@@ -214,6 +214,11 @@ impl HeldBody for Loopback {
         Some(exact.ok_or_else(|| BackendError::Invalid(format!("no face {face}"))))
     }
 
+    fn face_sense(&self, face: u64) -> Option<Result<bool, BackendError>> {
+        let sense = usize::try_from(face).ok().and_then(|f| self.body.face_sense(f));
+        Some(sense.ok_or_else(|| BackendError::Invalid(format!("no side for face {face}"))))
+    }
+
     fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
         let t = usize::try_from(edge).ok().and_then(|e| self.body.edge_tolerance(e));
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))))
