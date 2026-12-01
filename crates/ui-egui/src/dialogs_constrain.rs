@@ -34,6 +34,8 @@ pub struct ConstrainForm {
     pub flip: bool,
     /// Keep the current twist when applying a concentric mate.
     pub lock_rotation: bool,
+    /// Move enclosing subassemblies as rigid units when mating references on nested parts.
+    pub rigid_subassemblies: bool,
     /// Why the last Apply, Suppress, Delete or Edit was refused.
     pub error: Option<String>,
     /// The two parts (a's occurrence, b's) the last rule was applied to: their rules stay listed
@@ -317,6 +319,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
             if f.rule == Some(Constraint::Concentric) {
                 crate::ui_kit::checkbox(ui, tr!("constrain.lock_rotation"), &mut f.lock_rotation);
             }
+            crate::ui_kit::checkbox(ui, tr!("constrain.rigid_subassemblies"), &mut f.rigid_subassemblies);
         }
     });
     if was != (f.center, f.center_pair) {
@@ -344,6 +347,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
                         center: f.center,
                         center_pair: f.center_pair,
                         lock_rotation: f.lock_rotation,
+                        rigid_subassemblies: f.rigid_subassemblies,
                         ..start_form()
                     };
                     sync_inputs(app, f, inputs, active);
@@ -448,6 +452,9 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
     }
     if rule == Constraint::Concentric && (f.lock_rotation || editing(f, inputs).is_some()) {
         p["lock_rotation"] = json!(f.lock_rotation);
+    }
+    if editing(f, inputs).is_none() && f.rigid_subassemblies {
+        p["rigid_subassemblies"] = json!(true);
     }
     match rule {
         Constraint::Angle => p["angle"] = json!(f.angle.trim()),
