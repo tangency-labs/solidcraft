@@ -723,8 +723,8 @@ fn document_inspect_lists_timeline_folders_and_their_direct_members() {
     run(&mut s, "solid.box", json!({"name": "Box", "length": 10, "width": 10, "height": 10}));
     let feature = s.doc.features[0].id;
     run(&mut s, "component.create", json!({"name": "Part"}));
-    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Hinge"}));
-    let joint = s.doc.joints[0].id;
+    let hinge = run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Hinge"}));
+    let joint = hinge["joint"].as_u64().unwrap();
     let parent = run(&mut s, "timeline.group", json!({"name": "Parent"}))["group"].as_u64().unwrap();
     let child = run(&mut s, "timeline.group", json!({"name": "Features", "features": [feature], "parent": parent}))["group"].as_u64().unwrap();
     let empty = run(&mut s, "timeline.group", json!({"name": "Empty"}))["group"].as_u64().unwrap();
