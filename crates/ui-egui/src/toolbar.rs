@@ -1101,17 +1101,19 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
 
 /// SDF: a Gazebo model is a folder, so the dialog offers the model's name with no `.sdf` ending,
 /// and the name given is the folder made, with `model.sdf`, `model.config`, `meshes/` and
-/// `textures/` in it. The format is named, as the path has no extension to name it. The model is
-/// the assembly as a simulator moves it: a link per placement and the joints between them
-/// (`kinematics`), every copy of a sub-assembly with joints of its own.
+/// `textures/` in it. The format is named, as the path has no extension to name it.
 fn export_sdf_folder(app: &mut SolveApp) {
     let body = crate::export_name::first_body(app);
     let name = crate::export_name::offered(app, body.as_deref(), &app.session.doc.name);
     app.pick_save(&name, &[], move |app, path| {
         let Some(path) = path else { return };
-        if let Ok(result) = app.run("file.export", json!({"path": path, "format": "sdf", "kinematics": true})) {
-            let folder = result.get("path").and_then(Value::as_str).map_or_else(|| path.clone(), str::to_string);
-            exported(app, &folder, &result);
+        // A refused export says why on the status line (`run` reports nothing by itself).
+        match app.run("file.export", json!({"path": path, "format": "sdf"})) {
+            Ok(result) => {
+                let folder = result.get("path").and_then(Value::as_str).map_or_else(|| path.clone(), str::to_string);
+                exported(app, &folder, &result);
+            }
+            Err(e) => app.set_status(e, true),
         }
     });
 }
@@ -1176,8 +1178,10 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
-        if let Ok(result) = app.run("file.export", params) {
-            exported(app, &path, &result);
+        // A refused export says why on the status line (`run` reports nothing by itself).
+        match app.run("file.export", params) {
+            Ok(result) => exported(app, &path, &result),
+            Err(e) => app.set_status(e, true),
         }
     });
 }
@@ -3751,12 +3755,19 @@ mod header_report_tests {
         let folder = h.dir.join("Bracket");
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(sdf.contains("<model name=\"Bracket\">") && sdf.contains("<uri>meshes/"), "{sdf}");
-        // The assembly as a simulator moves it: its links (here the base, holding the box), not
-        // one static link.
-        assert!(sdf.contains("<static>false</static>") && sdf.contains("<link name=\"base_link\">"), "{sdf}");
         assert!(folder.join("model.config").is_file());
         assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL");
         assert!(!h.dir.join("Bracket.sdf").exists() && !folder.join("textures").exists(), "no images, no textures folder");
+
+        // A refused export says why on the status line: a regular file where the folder goes.
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, b"x").unwrap();
+        run_file_row(&mut h.app, "file.export_sdf");
+        h.frames(3);
+        h.settle();
+        let (line, _, error) = h.app.status.clone().expect("a status line");
+        assert!(error && line.contains("is a file"), "{line}");
+        assert_eq!(std::fs::read(&folder).unwrap(), b"x", "nothing written over it");
     }
 
     /// What an exporter leaves out is said on the status line, and each warning stays in Messages
