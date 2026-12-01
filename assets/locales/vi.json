@@ -2126,6 +2126,7 @@
   "cmd.solid_rib": "Gân tăng cứng (Rib)",
   "cmd.solid_split_face": "Chia tách bề mặt",
   "cmd.solid_tab_slot": "Mộng và rãnh",
+  "cmd.solid_move_face": "Di chuyển mặt",
   "cmd.solid_transform_face": "Biến đổi mặt",
   "cmd.solid_web": "Mạng lưới gân (Web)",
   "cmd.storage_delete_blob": "Xóa tệp của plugin",
