@@ -143,6 +143,30 @@ Adds `Shift+C` to the existing `browser.collapse_all` command. No new command or
 Changed file:
 - `crates/engine/src/cmd/browser.rs`
 
+### 5. Selection Breadcrumbs and compact Selection Toolbar
+
+Adds SolidWorks-preset selection breadcrumbs and a compact toolbar without replacing the 0.53.0 Quick Menu.
+
+- Shows the selected occurrence chain and final body/face/edge/vertex crumb.
+- Supports display beside the pointer or at the viewport corner.
+- Breadcrumbs use the exact selected occurrence path, avoiding ambiguity when a component definition is instanced more than once.
+- The compact toolbar shows commands accepted by the current selection; “More…” switches to the existing full Quick Menu.
+- Adds optional pinned actions: Isolate, Zoom to Selection, Move/Copy, Properties and Export.
+- Pinned actions are copied from the current Browser/Viewport context-menu entries, preserving the existing commands and their validated parameters.
+- Navigation Preferences expose breadcrumb visibility, placement and optional toolbar actions.
+- English and Vietnamese labels are added.
+
+Changed files:
+- `crates/ui-egui/src/quick_menu.rs`
+- `crates/ui-egui/src/quick_menu_tests.rs`
+- `crates/ui-egui/src/context_menu.rs`
+- `crates/ui-egui/src/prefs/fields/navigation.rs`
+- `crates/ui-egui/src/prefs/navigation.rs`
+- `assets/locales/en.json`
+- `assets/locales/vi.json`
+
+Added tests for single-occurrence breadcrumb paths and the absence of a misleading breadcrumb for multi-selection. The existing synthetic Quick Menu click tests now explicitly mark their pointer press as a viewport click.
+
 ## Existing 0.53.0 features — preserve upstream
 
 The upstream 0.53.0 source already contains multi-document tabs, linked-component Edit in Place, asynchronous file-operation queue/progress/cancellation, occurrence drag, quick menu and navigation systems, as well as single-occurrence Ground/Unground. Do not overwrite these modules with the older 0.49.1 versions. Port any remaining behavior surgically after comparing exact APIs.
