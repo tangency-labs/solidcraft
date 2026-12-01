@@ -1,5 +1,6 @@
 //! Open and untied ends of profile curves.
 
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec2;
 
 use crate::{ConstraintKind, EndTouch, Sketch, find_profiles, loose_ends};
@@ -85,6 +86,50 @@ fn an_end_on_another_curve_is_untied_until_held() {
             sk.add_constraint(ConstraintKind::PointOnCurve { p: u.point, c }, None).unwrap();
         }
     }
+    assert!(loose_ends(&sk).is_empty(), "{:?}", loose_ends(&sk));
+}
+
+/// T-2362: a line's end held on an arc and the arc's end held on the line, each just past the
+/// other curve's end. Both constraints hold (the solver keeps a point on the whole circle and
+/// the whole line), yet 0.004 mm stays open and no profile closes. Both ends are open, so the
+/// sketch marks the gap instead of showing nothing.
+#[test]
+fn ends_held_only_past_each_others_ends_are_open() {
+    let mut sk = Sketch::new();
+    // A half disc of radius 10: an arc over the top, a U of three lines under it. The arc's left
+    // end sits 0.002 mm above the horizontal, the left line's top end 0.002 mm below it.
+    let r = 10.0;
+    let left = -(r * r - 0.002_f64.powi(2)).sqrt();
+    let right_top = sk.add_point(v(r, 0.0), None).unwrap();
+    let arc = sk.add_arc(v(0.0, 0.0), v(r, 0.0), v(left, 0.002), [None, Some(right_top), None], None).unwrap();
+    let arc_end = sk.curves[arc].kind.ends().unwrap().1;
+    let corners: Vec<usize> = [v(left, -0.002), v(left, -r), v(r, -r)].iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    let left_line = sk.add_line_pts(corners[1], corners[0], None).unwrap();
+    sk.add_line_pts(corners[1], corners[2], None).unwrap();
+    sk.add_line_pts(corners[2], right_top, None).unwrap();
+    let line_end = corners[0];
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: line_end, c: arc }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: arc_end, c: left_line }, None).unwrap();
+    // Each constraint holds: on the arc's circle, on the line's line.
+    let at = |p: usize| sk.point(p).unwrap();
+    assert!((at(line_end).dist(v(0.0, 0.0)) - r).abs() < 1e-9);
+    assert!((at(arc_end).x - left).abs() < 1e-9);
+    assert!(find_profiles(&sk).is_empty(), "the gap keeps the half disc open");
+    let report = loose_ends(&sk);
+    assert_eq!(report.open, vec![arc_end.min(line_end), arc_end.max(line_end)], "{report:?}");
+    assert!(report.untied.is_empty(), "{report:?}");
+}
+
+/// A point held on a curve where that curve is drawn stays tied, at its middle and at an end.
+#[test]
+fn an_end_held_on_the_drawn_curve_stays_tied() {
+    let mut sk = Sketch::new();
+    shared_square(&mut sk);
+    // A divider held on the bottom side and on the top side's end corner.
+    let l = sk.add_line(v(5.0, 0.0), v(0.0, 10.0), None, None, None).unwrap();
+    let (a, b) = sk.curves[l].kind.ends().unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: a, c: 0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: b, c: 2 }, None).unwrap();
     assert!(loose_ends(&sk).is_empty(), "{:?}", loose_ends(&sk));
 }
 

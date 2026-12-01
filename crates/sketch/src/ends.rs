@@ -60,6 +60,13 @@ fn profile_curve(sk: &Sketch, ci: usize) -> bool {
     sk.curves.get(ci).is_some_and(|c| !(c.construction || c.centerline || c.infinite))
 }
 
+/// Whether point `p` lies on curve `ci` as drawn, within [`END_TOL`]: on one of its segments,
+/// not on the part of its line or circle that runs on past its ends.
+fn on_drawn_curve(sk: &Sketch, p: usize, ci: usize) -> bool {
+    let Some(at) = sk.point(p).filter(|v| v.x.is_finite() && v.y.is_finite()) else { return false };
+    sk.segs(ci).into_iter().any(|seg| seg.point_at(seg.closest_param(at)).dist(at) <= END_TOL)
+}
+
 /// A box around a segment (conservative for curved ones).
 fn seg_box(s: &Seg2) -> Aabb2 {
     let hull = |pts: &[Vec2]| pts.iter().copied().collect::<Aabb2>();
@@ -109,9 +116,12 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
         }
     }
     for c in &sk.constraints {
+        // Held only where the point is on the curve as drawn. The solver keeps a point on a
+        // line's or an arc's whole line or circle, so an end can sit just past the other curve's
+        // end: its constraint holds, but no profile closes there (T-2362).
         let on = match c.kind {
             ConstraintKind::PointOnCurve { p, c } | ConstraintKind::PointAlong { p, c, .. } | ConstraintKind::Midpoint { p, l: c }
-                if profile_curve(sk, c) =>
+                if profile_curve(sk, c) && on_drawn_curve(sk, p, c) =>
             {
                 Some(p)
             }

@@ -10807,6 +10807,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::canvas::show(app, ui, &painter, &proj);
     crate::sketch_tools::show(app, ui, &painter, &proj);
+    paint_loose_ends(app, &painter, &proj);
     crate::drag_snap::show(app, &painter, &proj);
     crate::sketch_line_arc::paint_mode(app, ui, &painter, &proj);
     crate::design_properties::overlay(app, &painter, &proj);
@@ -12719,7 +12720,18 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             midpoint_marker(painter, screen, v.sel_edge);
         }
     }
-    loose_end_markers(sk, &ss.ends, &ss.plane, painter, proj, &v);
+}
+
+/// The open and untied ends of the sketch being edited ([`loose_end_markers`]). They are painted
+/// after the constraint glyphs (`sketch_tools::show`), so no glyph can hide where a profile fails
+/// to close (T-2362).
+fn paint_loose_ends(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let Some(sid) = crate::sketch_view::active_sketch(app) else { return };
+    let st = crate::open_meshing::shown_world(app);
+    // While a dimension's value is typed, its points where that value puts them.
+    let st = crate::dim_view::preview_world(app).unwrap_or(st);
+    let Some(ss) = st.sketch(sid) else { return };
+    loose_end_markers(&ss.sketch, &ss.ends, &ss.plane, painter, proj, &Tokens::view());
 }
 
 /// The curves and points of a sketch that its failing constraints hold (the solve's `failing`:
@@ -12841,15 +12853,25 @@ fn loose_end_markers(
     t: &Tokens,
 ) {
     let screen = |i: usize| sk.point(i).and_then(|p| proj.to_screen(plane.to_world(p)));
+    // A halo under each mark keeps it readable over curves, glyphs and any background.
+    let halo = Stroke::new(LOOSE_END_STROKE + 2.0 * SKETCH_HALO_WIDTH, t.sketch_halo);
+    let mark = Stroke::new(LOOSE_END_STROKE, t.warning);
     for sp in ends.open.iter().filter_map(|&i| screen(i)) {
-        painter.circle_stroke(sp, 7.0, Stroke::new(1.8, t.warning));
+        painter.circle_stroke(sp, LOOSE_END_RADIUS, halo);
+        painter.circle_stroke(sp, LOOSE_END_RADIUS, mark);
     }
     for sp in ends.untied.iter().filter_map(|u| screen(u.point)) {
-        let r = 7.5;
+        let r = LOOSE_END_RADIUS + 1.0;
         let diamond = vec![pos2(sp.x, sp.y - r), pos2(sp.x + r, sp.y), pos2(sp.x, sp.y + r), pos2(sp.x - r, sp.y)];
-        painter.add(egui::Shape::closed_line(diamond, Stroke::new(1.8, t.warning)));
+        painter.add(egui::Shape::closed_line(diamond.clone(), halo));
+        painter.add(egui::Shape::closed_line(diamond, mark));
     }
 }
+
+/// The ring round an open end (the diamond round an untied one is 1 px larger), in screen points.
+const LOOSE_END_RADIUS: f32 = 9.0;
+/// The width of a loose end's mark, in screen points.
+const LOOSE_END_STROKE: f32 = 2.4;
 
 /// The colours of a headless picture of the model (`ui.render`, the agent's view image) in the
 /// dark or the light theme and a colour vision mode, from the tokens the window draws with, so the
