@@ -2322,8 +2322,9 @@ pub fn match_loft_section_runs(
             })
             .collect()
     };
-    // What the first section follows when it is a circle: the first section that is not, or with
-    // circles only, the one with the most segments, wound as the first.
+    // What the first section follows when it is a circle: the section the pairing started at
+    // (the first that is not a circle, or with runs the first with a feature), or with circles
+    // only, the one with the most segments, wound as the first.
     let lead: Option<((Vec3, Vec3, Vec3), Traced)> = match paired.first() {
         Some(&f) => wound
             .get(f)
