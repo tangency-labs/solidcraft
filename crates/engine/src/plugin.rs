@@ -476,6 +476,15 @@ fn changed_by(live: &Session, computed: &Session) -> bool {
         || live.visibility != computed.visibility
 }
 
+/// The first feature of `after` that fails and did not fail the same way in `before`, or that the
+/// run added or changed: a plugin run may not leave one behind.
+fn newly_failing<'a>(before: &Session, after: &'a Session) -> Option<&'a solidcraft_doc::FeatureResult> {
+    after.model.results.iter().find(|r| {
+        r.error.is_some()
+            && (before.model.result(r.id).map(|was| &was.error) != Some(&r.error) || before.doc.feature(r.id) != after.doc.feature(r.id))
+    })
+}
+
 /// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
 fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
@@ -1254,7 +1263,6 @@ impl PluginHost for SolidCraftHost {
         let finish_sequence = s.sketch_finish_sequence;
         let camera_before = s.camera;
         let before = s.doc.clone();
-        let previous: BTreeMap<_, _> = s.model.results.iter().map(|r| (r.id, r.error.clone())).collect();
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
         let link_scope = scope.clone();
@@ -1272,14 +1280,6 @@ impl PluginHost for SolidCraftHost {
                     remember_link_scope(&link.path, link_scope.clone());
                 }
             }
-        }
-        if let Some(failed) = s
-            .model
-            .results
-            .iter()
-            .find(|r| r.error.is_some() && (previous.get(&r.id) != Some(&r.error) || before.feature(r.id) != s.doc.feature(r.id)))
-        {
-            return Err(HostError::CommandFailed { command: name.into(), reason: failed.error.clone().unwrap_or_default() });
         }
         let camera_after = s.camera;
         for event in s.sketch_finish_events.iter().filter(|event| event.sequence > finish_sequence && event.domain == crate::SketchDomain::Model) {
@@ -1300,8 +1300,14 @@ impl PluginHost for SolidCraftHost {
         Ok(())
     }
     fn commit_transaction(&mut self) -> craft_plugin::Result<()> {
-        if self.transaction.is_none() {
+        let Some(computed) = &self.transaction else {
             return Err(HostError::InvalidInput { field: "transaction".into(), reason: "not active".into() });
+        };
+        // A feature that fails is in the command's reply, as from a script, so the plugin can
+        // delete or change it (#24815); the run may not leave one behind.
+        if let Some(failed) = newly_failing(&self.session, computed) {
+            let reason = format!("feature `{}` fails: {}", failed.name, failed.error.as_deref().unwrap_or_default());
+            return Err(HostError::CommandFailed { command: "plugin.run".into(), reason });
         }
         // What the outer session had staged before this run; anything the transaction holds beyond
         // it was staged by a nested import (`doc.open`) and must survive the commit.
