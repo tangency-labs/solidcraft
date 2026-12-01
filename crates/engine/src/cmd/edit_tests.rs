@@ -4067,3 +4067,101 @@ fn repeated_dependents_checks_do_not_pin_superseded_timelines_before_delete() {
     let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((volume - 32_000.0).abs() < 1e-3, "expected 32000 mm3 after deleting BossB, got {volume}");
 }
+
+/// The features an action computed: those whose result is a state no result before held (a
+/// result reused, restored from the cache or kept behind the marker is the same state). Every
+/// state seen is kept in `seen`, so none is freed and its address taken again.
+fn computed(s: &Session, seen: &mut Vec<std::sync::Arc<solidcraft_doc::ModelState>>) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in &s.model.results {
+        if !seen.iter().any(|st| std::sync::Arc::ptr_eq(st, &r.state)) {
+            seen.push(r.state.clone());
+            if !r.skipped {
+                out.push(r.name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The owner's question: does a change build again what is already built? An S-curve wall, its
+/// long top edges filleted, a plate joined under it and ten small features after: each action
+/// computes only the features it changed and those after them, starting from the results before
+/// them, and the rest (undo, redo, the history marker, unsuppressing, picking, measuring,
+/// renaming, a colour, saving and opening with the model) compute nothing.
+#[test]
+fn each_action_computes_only_the_features_it_changes() {
+    let mut s = Session::default();
+    let mut seen = Vec::new();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SCurve"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 15], [40, 0], [60, -15], [80, 0]], "ids": ["s1"]}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "6 mm", "chain": true}));
+    let offset = offset["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.line", json!({"points": ["s1.start", format!("{offset}.start")]}));
+    run(&mut s, "sketch.line", json!({"points": [format!("{offset}.end"), "s1.end"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut step = |s: &mut Session, id: &str, params: Value| {
+        run(s, id, params);
+        computed(s, &mut seen)
+    };
+    let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    step(&mut s, "solid.extrude", json!({"sketch": "SCurve", "distance": 20, "name": "Wall"}));
+    // The middle of the spline's top edge, and of its offset's (6 mm over the crest at x = 20).
+    let mut add = vec![("solid.fillet", json!({"edges": [[20, 15, 20], [20, 21, 20]], "radius": 2, "name": "Round"}))];
+    add.push(("solid.box", json!({"corner": [-10, -30, -10], "length": 100, "width": 60, "height": 10, "operation": "join", "name": "Base"})));
+    for (i, [x, y]) in [[-5, -25], [85, -25], [-5, 25], [85, 25]].into_iter().enumerate() {
+        add.push(("solid.hole", json!({"position": [x, y, 0], "direction": [0, 0, -1], "diameter": 4, "depth": 6, "name": format!("H{}", i + 1)})));
+    }
+    for (i, (corner, l, w)) in [([20, -28, -3], 10, 4), ([50, 24, -3], 10, 4), ([86, -5, -3], 3, 10)].into_iter().enumerate() {
+        add.push(("solid.box", json!({"corner": corner, "length": l, "width": w, "height": 3, "operation": "cut", "name": format!("P{}", i + 1)})));
+    }
+    for (i, edge) in [[40, -30, -10], [40, 30, -10], [-10, 0, -10]].into_iter().enumerate() {
+        add.push(("solid.chamfer", json!({"edges": [edge], "distance": 1, "name": format!("C{}", i + 1)})));
+    }
+    add.push(("solid.hole", json!({"position": [40, -20, 0], "direction": [0, 0, -1], "diameter": 3, "depth": 4, "name": "H5"})));
+    // (a) Each feature added at the end is the only one computed.
+    for (id, params) in add {
+        let name = params["name"].as_str().unwrap().to_string();
+        assert_eq!(step(&mut s, id, params), std::slice::from_ref(&name), "adding {name}");
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().find(|r| r.error.is_some()));
+    let after = |s: &Session, from: &str| -> Vec<String> { s.doc.features.iter().map(|f| f.name.clone()).skip_while(|n| n != from).collect() };
+    let (from_h2, from_base) = (after(&s, "H2"), after(&s, "Base"));
+    // (b) The last feature edited: only it.
+    assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "H5", "set": {"diameter": "3.5"}})), names(&["H5"]));
+    // (c) A feature in the middle: it and those after it, from the fillet's result as it was.
+    assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "H2", "set": {"diameter": "5"}})), from_h2);
+    assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": "12"}})), from_base);
+    // (d) Undo and redo take the results back.
+    assert_eq!(step(&mut s, "edit.undo", json!({})), Vec::<String>::new());
+    assert_eq!(step(&mut s, "edit.redo", json!({})), Vec::<String>::new());
+    assert_eq!(step(&mut s, "edit.undo", json!({})), Vec::<String>::new());
+    // (e) The history marker back and forward.
+    assert_eq!(step(&mut s, "timeline.roll_to", json!({"feature": "Base"})), Vec::<String>::new());
+    assert_eq!(step(&mut s, "timeline.roll_to", json!({"position": "end"})), Vec::<String>::new());
+    // (f) Suppressing builds what came after it without it; unsuppressing takes the results back.
+    assert_eq!(step(&mut s, "timeline.suppress", json!({"feature": "H2", "suppressed": true})), from_h2[1..].to_vec());
+    assert_eq!(step(&mut s, "timeline.suppress", json!({"feature": "H2", "suppressed": false})), Vec::<String>::new());
+    // (h) Picking, hovering and measuring; (i) a rename and a colour.
+    let body = s.model.state().bodies[0].name.clone();
+    for (id, params) in [
+        ("select.set", json!({"items": [{"type": "edge", "body": body, "point": [40, -30, -10]}]})),
+        ("view.pick", json!({"rays": [{"origin": [40, -20, 50], "dir": [0, 0, -1]}]})),
+        ("inspect.measure", json!({})),
+        ("timeline.rename", json!({"feature": "Round", "name": "Big round"})),
+        ("appearance.assign", json!({"bodies": [body], "color": "#ff0000"})),
+    ] {
+        assert_eq!(step(&mut s, id, params.clone()), Vec::<String>::new(), "{id} {params}");
+    }
+    // (g) Saved with its model and opened again: nothing is evaluated.
+    let path = std::env::temp_dir().join(format!("solidcraft-each-action-{}.sc", std::process::id()));
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(reopened.model.last_recomputed, 0, "taken from the file, not evaluated");
+    let mut opened = Vec::new();
+    computed(&reopened, &mut opened);
+    run(&mut reopened, "solid.hole", json!({"position": [60, -20, 0], "direction": [0, 0, -1], "diameter": 3, "depth": 4, "name": "H6"}));
+    assert_eq!(computed(&reopened, &mut opened), names(&["H6"]), "a feature added after opening is the only one computed");
+}
