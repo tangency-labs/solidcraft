@@ -498,6 +498,24 @@ mod tests {
         }
     }
 
+    /// Exact face and edge queries of a held body ([`crate::query::Query::of`]) read the loopback's
+    /// own form, as solidcore's: the same faces at a point and the same edge points, with no
+    /// record made.
+    #[test]
+    fn a_held_body_answers_exact_queries_on_its_own_form_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(Body::from_record_unheld(drilled.record().clone()).unwrap());
+        let (q, solid) = (crate::query::Query::of(&held), crate::query::Query::of(&drilled));
+        for p in [Vec3::new(8.0, 5.0, 10.0), Vec3::new(0.0, 10.0, 15.0), Vec3::new(10.0, 20.0, 30.0)] {
+            assert_eq!(q.faces_at(p, 1e-6), solid.faces_at(p, 1e-6), "at {p:?}");
+        }
+        for e in 0..drilled.edge_count() {
+            assert_eq!(q.edge_points(e, 1e-3), solid.edge_points(e, 1e-3), "edge {e}");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
     /// A placed copy of a held part (an assembly's instance) is moved by its kernel and stays held:
     /// the same box, edges and faces as the part's record moved by solidcore, no record read of
     /// the part or the copy. Moved twice, it is the part moved by both motions.
