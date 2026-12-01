@@ -136,6 +136,13 @@ Changed files:
 
 Added a UI test for the default Standard group, all four tabs and the scoped Mate list.
 
+### 7. Browser — Collapse All shortcut
+
+Adds `Shift+C` to the existing `browser.collapse_all` command. No new command or tree-state behavior is introduced; the shortcut uses the same collapse operation that remains display-only and does not create an undo step.
+
+Changed file:
+- `crates/engine/src/cmd/browser.rs`
+
 ## Existing 0.53.0 features — preserve upstream
 
 The upstream 0.53.0 source already contains multi-document tabs, linked-component Edit in Place, asynchronous file-operation queue/progress/cancellation, occurrence drag, quick menu and navigation systems, as well as single-occurrence Ground/Unground. Do not overwrite these modules with the older 0.49.1 versions. Port any remaining behavior surgically after comparing exact APIs.
