@@ -1029,6 +1029,18 @@ impl Body {
         self.held_body().and_then(ask)
     }
 
+    /// The canonical index of face `id` as a held body's kernel names it in a ray or a point it
+    /// answers: through the numbering of its topology when it gives one (its own ids), else the
+    /// id itself (a kernel with no topology numbers faces as its record does). `None` for an id
+    /// its topology does not have.
+    fn held_face_index(&self, id: usize) -> Option<usize> {
+        let RecordCell::Held(cell) = &self.record else { return Some(id) };
+        match cell.numbering() {
+            Some(numbering) => numbering.faces.get(&u64::try_from(id).ok()?).map(|&i| i as usize),
+            None => Some(id),
+        }
+    }
+
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as
     /// any mesh from outside is, an error when they do not hold together.
     fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
@@ -1865,7 +1877,7 @@ impl Body {
     pub fn raycast_face(&self, origin: Vec3, dir: Vec3) -> Option<(f64, usize)> {
         if let Some(hits) = self.held_answer(|h| h.ray([origin.x, origin.y, origin.z], [dir.x, dir.y, dir.z])) {
             let first = hits.ok()?.into_iter().filter(|h| h.distance.is_finite()).min_by(|a, b| a.distance.total_cmp(&b.distance))?;
-            return Some((first.distance, first.face));
+            return Some((first.distance, self.held_face_index(first.face)?));
         }
         let form = self.ops_body()?;
         let (ops, order) = &*form;
@@ -3557,8 +3569,17 @@ impl Body {
         }
         if let Some(hits) = self.held_answer(|h| h.ray(origin, direction)) {
             // Nearest first, finite only, as solidcore's answer is.
-            let mut hits: Vec<_> =
-                hits.map_err(KernelError::from)?.into_iter().filter(|h| h.distance.is_finite() && h.point.iter().all(|v| v.is_finite())).collect();
+            let mut hits: Vec<_> = hits
+                .map_err(KernelError::from)?
+                .into_iter()
+                .filter(|h| h.distance.is_finite() && h.point.iter().all(|v| v.is_finite()))
+                .map(|h| {
+                    let face = self
+                        .held_face_index(h.face)
+                        .ok_or_else(|| KernelError::Invalid(format!("a ray met face {}, which the body does not have", h.face)))?;
+                    Ok(solidcraft_kernel_api::FaceHit { face, ..h })
+                })
+                .collect::<Result<_>>()?;
             hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
             return Ok(hits);
         }

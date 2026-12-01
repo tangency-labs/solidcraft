@@ -575,4 +575,24 @@ mod tests {
             assert!(crate::boolean(&a, &apart, crate::BoolOp::Intersect).unwrap().is_none(), "boxes apart share nothing");
         });
     }
+
+    /// A kernel outside the tree names the faces its rays meet by its own ids; the router
+    /// numbers them, so a pick names the face that lies there, and asks no record.
+    #[test]
+    fn a_ray_at_a_probe_box_names_the_face_it_meets() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]).unwrap()));
+        let (distance, face) = body.raycast_face(Vec3::new(5.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0)).unwrap();
+        assert!((distance - 20.0).abs() < 1e-9, "{distance}");
+        let plane = body.planar_face(face).expect("the face met is a plane");
+        let normal = plane.x.cross(plane.y);
+        assert!((Vec3::new(5.0, 5.0, 30.0) - plane.origin).dot(normal).abs() < 1e-9, "face {face} lies at the top");
+        assert!(normal.z > 0.5, "face {face} faces up, out of the box");
+        let hits = body.face_hits_by_ray([5.0, 5.0, 50.0], [0.0, 0.0, -1.0]).unwrap();
+        assert_eq!(hits.iter().map(|h| h.face).collect::<Vec<_>>().first(), Some(&face));
+        assert!(hits.iter().all(|h| h.face < 6), "every face numbered: {hits:?}");
+        assert!(body.contains(Vec3::new(1.0, 1.0, 1.0)) && !body.contains(Vec3::new(-1.0, 1.0, 1.0)));
+        let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+    }
 }
