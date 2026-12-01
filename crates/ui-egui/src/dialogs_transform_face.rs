@@ -80,23 +80,6 @@ pub(super) fn start(s: &Session) -> Dialog {
     Dialog::new(kind, vec![input()])
 }
 
-/// Composite Move Face starts in Offset mode; the same face picker is used by all three modes.
-pub(super) fn start_move(s: &Session) -> Dialog {
-    Dialog::new(
-        Kind::MoveFace {
-            mode: 0,
-            distance: length_default(s, "2"),
-            translate: std::array::from_fn(|_| length_default(s, "0")),
-            axis: 2,
-            custom_axis: ["0".into(), "0".into(), "1".into()],
-            angle: "0 deg".into(),
-            explicit_pivot: false,
-            origin: std::array::from_fn(|_| length_default(s, "0")),
-        },
-        vec![input()],
-    )
-}
-
 struct CheckedPick {
     world: Weak<ModelState>,
     pick: Sel,
