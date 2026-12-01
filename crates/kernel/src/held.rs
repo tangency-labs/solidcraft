@@ -111,14 +111,21 @@ impl HeldCell {
 }
 
 /// A held body's triangles as the mesh a viewport draws: positions and edges as points, the
-/// seams, tangent joins and kept creases it names (none, where it names none).
+/// seams, tangent joins and kept creases it names (none, where it names none), its faces and
+/// edges numbered into the record's order through `numbering` (the kernel's ids, when it gives
+/// its topology; as given, else).
 /// Checked as a mesh from outside is: every index in range, one face per triangle, one normal
-/// per position, the faces of every edge, finite points, and every face number below `faces`
-/// when the kernel gives its face count; an error naming what does not hold.
-pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) -> crate::Result<solidcraft_geom::Mesh> {
+/// per position, the faces of every edge, finite points, every face number below `faces` when
+/// the kernel gives its face count, and every id one its topology has, each edge given once;
+/// an error naming what does not hold.
+pub(crate) fn mesh_of(
+    m: solidcraft_kernel_api::HeldMesh,
+    faces: Option<usize>,
+    numbering: Option<&crate::topology::Numbering>,
+) -> crate::Result<solidcraft_geom::Mesh> {
     let bad = |what: &str| Err(crate::KernelError::Invalid(format!("a held body's mesh: {what}")));
     // Checked and copied as the kernel gave it: no geometry is worked out here.
-    let solidcraft_kernel_api::HeldMesh { positions, normals, triangles: corners, tri_face, edges, edge_faces, seams, smooth, sharp } = m;
+    let solidcraft_kernel_api::HeldMesh { positions, normals, triangles: corners, tri_face, edges, edge_faces, edge_ids, seams, smooth, sharp } = m;
     let n = positions.len();
     if normals.len() != n {
         return bad("not one normal per position");
@@ -133,14 +140,25 @@ pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) 
     if corners.iter().flatten().any(|&i| i as usize >= n) {
         return bad("a triangle's corner past its positions");
     }
+    let finite = |p: &[f64; 3]| p.iter().all(|v| v.is_finite());
+    if !positions.iter().chain(&normals).chain(edges.iter().flatten()).all(finite) {
+        return bad("a point that is not finite");
+    }
+    // Each face named as the record numbers it.
+    let face = |id: u64| -> Option<u32> {
+        match numbering {
+            Some(numbering) => numbering.faces.get(&id).copied(),
+            None => u32::try_from(id).ok(),
+        }
+    };
+    let Some(tri_face) = tri_face.into_iter().map(face).collect::<Option<Vec<u32>>>() else { return bad("a face it does not have") };
+    let Some(edge_faces) = edge_faces.into_iter().map(|fs| fs.into_iter().map(face).collect::<Option<Vec<u32>>>()).collect::<Option<Vec<_>>>() else {
+        return bad("a face it does not have");
+    };
     if let Some(faces) = faces
         && tri_face.iter().chain(edge_faces.iter().flatten()).any(|&f| f as usize >= faces)
     {
         return bad("a face number past its faces");
-    }
-    let finite = |p: &[f64; 3]| p.iter().all(|v| v.is_finite());
-    if !positions.iter().chain(&normals).chain(edges.iter().flatten()).all(finite) {
-        return bad("a point that is not finite");
     }
     let point = |p: [f64; 3]| solidcore_record::Vec3::new(p[0], p[1], p[2]);
     let count = edges.len();
@@ -148,16 +166,42 @@ pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) 
         f.resize(count, false);
         f
     };
+    let (seams, smooth, sharp) = (flags(seams), flags(smooth), flags(sharp));
+    let edges: Vec<Vec<solidcore_record::Vec3>> = edges.into_iter().map(|e| e.into_iter().map(point).collect()).collect();
+    // Edges given by the kernel's ids go where the record lists them.
+    let (edges, edge_faces, seams, smooth, sharp) = match numbering {
+        Some(numbering) if edge_ids.len() == count => {
+            let total = numbering.edge_ids.len();
+            let mut at: Vec<Option<usize>> = vec![None; total];
+            for (k, id) in edge_ids.iter().enumerate() {
+                let Some(slot) = numbering.edges.get(id).and_then(|&i| at.get_mut(i as usize)) else { return bad("an edge it does not have") };
+                if slot.replace(k).is_some() {
+                    return bad("an edge given twice");
+                }
+            }
+            let pick = |k: Option<usize>| k.filter(|&k| k < count);
+            let take = |v: &[bool]| at.iter().map(|&k| pick(k).and_then(|k| v.get(k).copied()).unwrap_or(false)).collect::<Vec<bool>>();
+            (
+                at.iter().map(|&k| pick(k).and_then(|k| edges.get(k).cloned()).unwrap_or_default()).collect(),
+                at.iter().map(|&k| pick(k).and_then(|k| edge_faces.get(k).cloned()).unwrap_or_default()).collect(),
+                take(&seams),
+                take(&smooth),
+                take(&sharp),
+            )
+        }
+        Some(_) => return bad("not one edge id per edge"),
+        None => (edges, edge_faces, seams, smooth, sharp),
+    };
     Ok(solidcraft_geom::Mesh {
         positions: positions.into_iter().map(point).collect(),
         normals: normals.into_iter().map(point).collect(),
         triangles: corners,
         tri_face,
-        edges: edges.into_iter().map(|e| e.into_iter().map(point).collect()).collect(),
+        edges,
         display_only_edges: false,
-        seams: flags(seams),
-        smooth_edges: flags(smooth),
-        sharp_edges: flags(sharp),
+        seams,
+        smooth_edges: smooth,
+        sharp_edges: sharp,
         edge_faces,
     })
 }
@@ -319,7 +363,7 @@ mod tests {
                 let (t0, t1) = if n[axis] > 0.0 { ([0, 1, 2], [0, 2, 3]) } else { ([0, 2, 1], [0, 3, 2]) };
                 m.triangles.push(t0.map(|i| base + i));
                 m.triangles.push(t1.map(|i| base + i));
-                let face = u32::try_from(f).unwrap_or(u32::MAX);
+                let face = u64::try_from(f).unwrap_or(u64::MAX);
                 m.tri_face.extend([face, face]);
             }
             for pair in &self.edges {
@@ -332,7 +376,7 @@ mod tests {
                 q[c] = self.lo[c];
                 r[c] = self.hi[c];
                 m.edges.push(vec![q, r]);
-                m.edge_faces.push(pair.to_vec());
+                m.edge_faces.push(pair.iter().map(|&f| u64::from(f)).collect());
             }
             Some(Ok(m))
         }
@@ -486,16 +530,16 @@ mod tests {
             tri_face: vec![0],
             ..Default::default()
         };
-        assert!(mesh_of(tri.clone(), Some(1)).is_ok());
+        assert!(mesh_of(tri.clone(), Some(1), None).is_ok());
         let past = solidcraft_kernel_api::HeldMesh { triangles: vec![[0, 1, 3]], ..tri.clone() };
-        assert!(mesh_of(past, None).is_err_and(|e| e.to_string().contains("past its positions")));
+        assert!(mesh_of(past, None, None).is_err_and(|e| e.to_string().contains("past its positions")));
         let faces = solidcraft_kernel_api::HeldMesh { tri_face: vec![], ..tri.clone() };
-        assert!(mesh_of(faces, None).is_err());
+        assert!(mesh_of(faces, None, None).is_err());
         let edge = solidcraft_kernel_api::HeldMesh { edges: vec![vec![[0.0; 3], [1.0, 0.0, 0.0]]], edge_faces: vec![vec![0, 4]], ..tri.clone() };
-        assert!(mesh_of(edge.clone(), None).is_ok());
-        assert!(mesh_of(edge, Some(1)).is_err_and(|e| e.to_string().contains("past its faces")));
+        assert!(mesh_of(edge.clone(), None, None).is_ok());
+        assert!(mesh_of(edge, Some(1), None).is_err_and(|e| e.to_string().contains("past its faces")));
         let nan = solidcraft_kernel_api::HeldMesh { positions: vec![[f64::NAN; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], ..tri };
-        assert!(mesh_of(nan, None).is_err());
+        assert!(mesh_of(nan, None, None).is_err());
     }
 
     /// A body a kernel outside this tree holds (the probe kernel, built against the kernel
@@ -594,5 +638,50 @@ mod tests {
         assert!(body.contains(Vec3::new(1.0, 1.0, 1.0)) && !body.contains(Vec3::new(-1.0, 1.0, 1.0)));
         let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+    }
+
+    /// A kernel outside the tree gives its triangles with faces and edges named by its own ids
+    /// and its edges in its own order; the router numbers them and puts each edge where the
+    /// record lists it, so the drawn edge at an index is the body's edge of that index.
+    #[test]
+    fn a_probe_box_is_drawn_with_its_faces_and_edges_numbered() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]).unwrap()));
+        let mesh = body.mesh(&crate::MeshTolerance::chord(0.1)).unwrap();
+        assert_eq!((mesh.triangles.len(), mesh.edges.len()), (12, 12));
+        assert!(mesh.tri_face.iter().all(|&f| f < 6), "{:?}", mesh.tri_face);
+        let topology = body.topology();
+        for (e, line) in mesh.edges.iter().enumerate() {
+            let [a, b] = topology.edge_vertices(e).unwrap();
+            let (pa, pb) = (body.vertex_point(a as usize).unwrap(), body.vertex_point(b as usize).unwrap());
+            let ends = [line[0], line[line.len() - 1]];
+            assert!(ends == [pa, pb] || ends == [pb, pa], "edge {e}: {ends:?} is not {pa:?}-{pb:?}");
+            let mut faces = topology.edge_faces(e);
+            faces.sort_unstable();
+            let mut drawn: Vec<usize> = mesh.edge_faces[e].iter().map(|&f| f as usize).collect();
+            drawn.sort_unstable();
+            assert_eq!(drawn, faces, "edge {e}");
+        }
+        let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+    }
+
+    /// A body a registered kernel holds is stored in that kernel's form for the model cache and
+    /// read back by that kernel, with no record made either way; a build without that kernel
+    /// misses the cache (the design replays).
+    #[test]
+    fn a_registered_kernel_reads_back_the_bodies_it_stored() {
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        let (bytes, back) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            let boxed = crate::box_solid(Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)).unwrap();
+            let bytes = crate::encode_native_body(&boxed).unwrap();
+            let back = crate::decode_native_body(&bytes).unwrap();
+            (bytes, back)
+        });
+        let probe = back.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).expect("the probe holds what it read back");
+        let bounds = back.outline_bounds();
+        assert_eq!((bounds.min, bounds.max), (Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)));
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+        assert!(crate::decode_native_body(&bytes).is_err(), "without the probe kernel the cache misses");
     }
 }

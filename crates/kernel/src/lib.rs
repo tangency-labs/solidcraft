@@ -42,6 +42,7 @@ mod dome;
 mod draft_corners;
 pub mod drawing_centre_mark;
 mod emboss;
+pub mod entry_rise;
 mod eval_geometry;
 pub mod exact;
 mod face_flux;
@@ -97,6 +98,9 @@ mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
 mod lip;
 pub mod loft_blend;
+mod loft_centerline;
+#[cfg(test)]
+mod loft_centerline_tests;
 mod loft_rails;
 #[cfg(test)]
 mod loft_rails_tests;
@@ -420,6 +424,7 @@ pub use lip::LipRefusal;
 pub use lip::raise_band;
 pub use lip::rim_band;
 pub use loft_blend::loft_blend;
+pub use loft_centerline::loft_along_centerline;
 pub use matchsurf::match_surface;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;

@@ -1,0 +1,130 @@
+//! File → Package (#23178, #23179): save the design and everything it links as one plain design
+//! file to send. Keep history (on by default) packages the timeline, each linked design coming
+//! in as a component with its own history; off packages the bodies only, each as exact B-rep or
+//! as a mesh. OK asks where to save the new file and runs `file.package`; the open design and its
+//! file stay as they are. A script, the control channel or MCP calls the command directly.
+
+use crate::SolveApp;
+use crate::dialogs::{Dialog, Kind};
+use serde_json::{Value, json};
+
+/// How the design is packaged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Package {
+    /// Package the timeline (true) or the bodies only.
+    pub keep_history: bool,
+    /// Without history: each body by name, and whether it goes in as a mesh (else exact B-rep).
+    pub bodies: Vec<(String, bool)>,
+}
+
+/// Open the window: history kept, every body exact B-rep when it is turned off.
+pub fn open(app: &mut SolveApp) {
+    let bodies = app.session.world_state().map(|w| w.bodies.iter().map(|b| (b.name.clone(), false)).collect()).unwrap_or_default();
+    app.dialog = Some(Dialog::new(Kind::Package(Package { keep_history: true, bodies }), Vec::new()));
+}
+
+pub fn rows(ui: &mut egui::Ui, f: &mut Package) {
+    let r = crate::ui_kit::checkbox(ui, tr!("package.keep_history"), &mut f.keep_history);
+    crate::scenario::publish_handle("dialog:package:keep_history", r.rect.center());
+    if f.keep_history {
+        crate::ui_kit::text(ui, tr!("package.history_help"), crate::ui_kit::Text::Note("package_history"));
+        return;
+    }
+    crate::ui_kit::text(ui, tr!("package.bodies_help"), crate::ui_kit::Text::Note("package_bodies"));
+    let kinds = [tr!("package.brep"), tr!("package.mesh")];
+    for (i, (name, mesh)) in f.bodies.iter_mut().enumerate() {
+        let mut selected = usize::from(*mesh);
+        crate::ui_kit::choice_row(ui, name, &format!("package_body_{i}"), &mut selected, &kinds);
+        *mesh = selected == 1;
+    }
+}
+
+/// The parameters of `file.package` for the file at `path`.
+pub fn params(f: &Package, path: &str) -> Value {
+    let mut p = json!({"path": path});
+    if !f.keep_history {
+        p["keep_history"] = json!(false);
+        let meshes: Vec<&str> = f.bodies.iter().filter(|(_, mesh)| *mesh).map(|(name, _)| name.as_str()).collect();
+        if !meshes.is_empty() {
+            p["as_mesh"] = json!(meshes);
+        }
+    }
+    p
+}
+
+/// OK: ask where to save the package, then make it.
+pub fn run(app: &mut SolveApp, f: &Package) -> Result<(), String> {
+    let form = f.clone();
+    let name = format!("{}.{}", app.session.save_as_name(), solidcraft_engine::io::DESIGN_EXT);
+    app.pick_save(&name, &[solidcraft_engine::io::DESIGN_EXT], move |app, path| {
+        let Some(path) = path else { return };
+        if let Ok(r) = app.run("file.package", params(&form, &path)) {
+            report(app, &path, &r);
+        }
+    });
+    Ok(())
+}
+
+/// The status once packaged: the links that could not come in are said, each one in the log.
+pub(crate) fn report(app: &mut SolveApp, path: &str, r: &Value) {
+    let shown = crate::display_user_path(path).to_string();
+    let missing: Vec<&str> = r["not_included"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match missing.first() {
+        None => app.set_localized_status(solidcraft_ui_text::format("package.done", &[("path", &shown)]), false),
+        Some(first) => {
+            for m in &missing {
+                app.session.echo(format!("Package: {m}"));
+            }
+            let count = missing.len().to_string();
+            let first = crate::i18n::tr_diagnostic(first);
+            app.set_localized_status(
+                solidcraft_ui_text::format("package.done_missing", &[("path", &shown), ("count", &count), ("first", &first)]),
+                true,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_on_sends_only_the_path_and_off_names_the_mesh_bodies() {
+        let mut f = Package { keep_history: true, bodies: vec![("Plate".into(), true), ("Pin".into(), false)] };
+        assert_eq!(params(&f, "p.sc"), json!({"path": "p.sc"}));
+        f.keep_history = false;
+        assert_eq!(params(&f, "p.sc"), json!({"path": "p.sc", "keep_history": false, "as_mesh": ["Plate"]}));
+        f.bodies[0].1 = false;
+        assert_eq!(params(&f, "p.sc"), json!({"path": "p.sc", "keep_history": false}));
+    }
+
+    #[test]
+    fn file_package_opens_the_window_and_ok_writes_the_package_beside_the_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"})).unwrap();
+        crate::toolbar::run_file_row(&mut h.app, "package");
+        let Some(Kind::Package(form)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no Package window") };
+        assert!(form.keep_history);
+        assert_eq!(form.bodies, [("Cube".to_string(), false)]);
+        let dir = h.dir.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("sent.sc").to_string_lossy().into_owned())))));
+        run(&mut h.app, &form).unwrap();
+        h.settle();
+        assert!(h.dir.join("sent.sc").exists());
+        assert!(h.app.session.path.is_none(), "the design stays on its own file");
+        assert!(h.app.messages.iter().any(|m| m.text.contains("sent.sc")), "{:?}", h.app.messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn links_that_could_not_come_in_are_said_in_the_status() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        report(&mut app, "p.sc", &json!({"not_included": ["the history of plate couldn't be brought in"]}));
+        assert!(
+            app.messages.iter().any(|m| m.text.contains("p.sc") && m.text.contains('1')),
+            "{:?}",
+            app.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
+        );
+        assert!(app.session.log.iter().any(|l| l.contains("plate")));
+    }
+}

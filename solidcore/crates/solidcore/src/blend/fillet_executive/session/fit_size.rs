@@ -29,6 +29,7 @@
 
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
+use crate::blend::fillet_executive::p3::FaceFit;
 use crate::blend::fillet_executive::session::ball_regular::{
     ball_section_at, ops_of, rolls_a_ball, set_ball_radius,
 };
@@ -605,7 +606,9 @@ pub fn corner_leaves_face(
 /// blend's rails stay on the faces it rolls on (`only`: on that face only): the least size
 /// of a ball, or of the solver's two offsets, that touches one face at a point of that
 /// face's boundary (an edge not the filleted one nor at its ends) and the other face, with
-/// what it sizes. `None` where no boundary point bounds it, or for a radius law.
+/// what it sizes, and the face and the boundary point where it is least (not the fork's,
+/// #24997: a refusal names where its blend runs off the face, not only its edge). `None` where
+/// no boundary point bounds it, or for a radius law.
 ///
 /// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled
 /// over a smooth far edge of its face, the whole length, rolls on the face beyond, and its
@@ -625,8 +628,8 @@ pub fn largest_size_on_its_faces(
     target: &mut Brep,
     solver: &mut SolverObject,
     only: Option<FaceId>,
-) -> Result<Option<(f64, FitKind)>> {
-    let mut found: Option<f64> = None;
+) -> Result<Option<FaceFit<FaceId>>> {
+    let mut found: Option<(f64, FaceId, Option<Point3>)> = None;
     let mut kind = FitKind::Radius;
     let base = solver.base();
     let (Some(eu0), Some(eu1)) = (base.edgeuse(0)?, base.edgeuse(1)?) else {
@@ -769,13 +772,28 @@ pub fn largest_size_on_its_faces(
                     f2 = rho_at(solver, x2)?;
                 }
             }
-            least = smos_min(least, smos_min(f1, f2));
-            if found.is_none_or(|r| least < r) {
-                found = Some(least);
+            // where it is least: the boundary point of the least of the three
+            let mut least_at = at;
+            if f1 < least {
+                least = f1;
+                least_at = x1;
+            }
+            if f2 < least {
+                least = f2;
+                least_at = x2;
+            }
+            if found.is_none_or(|(r, _, _)| least < r) {
+                let t = ivl.evaluate(smos_max(0.0, smos_min(1.0, least_at)));
+                found = Some((least, face, Some(curve.evaluate_point(k, t)?)));
             }
         }
     }
-    Ok(found.map(|r| (r, kind)))
+    Ok(found.map(|(size, face, at)| FaceFit {
+        size,
+        kind,
+        face: Some(face),
+        at,
+    }))
 }
 
 /// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): whether the
