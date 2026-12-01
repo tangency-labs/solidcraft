@@ -4667,7 +4667,7 @@ mod tests {
     }
 
     /// `width` by `height` pixels of noise from `seed`, which no PNG filter shrinks much.
-    fn noise(width: u32, height: u32, seed: u64) -> Arc<[u8]> {
+    fn pixel_noise(width: u32, height: u32, seed: u64) -> Arc<[u8]> {
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let bytes = (0..width as usize * height as usize * 4).map(|_| {
             x ^= x << 13;
@@ -4680,7 +4680,7 @@ mod tests {
 
     /// View `view` with picture `source`: `size` pixels of noise.
     fn pictured(view: u64, source: u64, size: [u32; 2]) -> SheetView {
-        let rows = PictureData::Rows(noise(size[0], size[1], view * 100 + source));
+        let rows = PictureData::Rows(pixel_noise(size[0], size[1], view * 100 + source));
         let picture = SheetPixels { source, looks: 11, dpi: 150.0, tests: 6, size, data: rows };
         SheetView { pictures: vec![picture], ..sheet_view(view) }
     }
@@ -4750,7 +4750,8 @@ mod tests {
         let saved = pictured(30, 40, [3, 2]);
         let lines = [(3, SheetLines::Views(vec![saved.clone(), sheet_view(31)]))];
         let bytes = write_design_container_with_sheets(&doc, DesignCompression::Fast, None, None, None, &lines, None).unwrap();
-        let name = format!("cache/drawings/{}/{}-{}.png", solidcraft_doc::ids::encode(3), solidcraft_doc::ids::encode(30), solidcraft_doc::ids::encode(40));
+        let name =
+            format!("cache/drawings/{}/{}-{}.png", solidcraft_doc::ids::encode(3), solidcraft_doc::ids::encode(30), solidcraft_doc::ids::encode(40));
         let mut zip = zip::ZipArchive::new(Cursor::new(&bytes[..])).unwrap();
         assert_eq!(zip.by_name(&name).unwrap().compression(), zip::CompressionMethod::Stored);
         let entries = sheet_entries(&bytes);
@@ -4800,7 +4801,14 @@ mod tests {
         }
         assert!(sheet_picture_rows(&png, [3, 2]).is_some());
         let mut entries = parts(&bytes);
-        let stray = |drawing: u64, view: u64| format!("cache/drawings/{}/{}-{}.png", solidcraft_doc::ids::encode(drawing), solidcraft_doc::ids::encode(view), solidcraft_doc::ids::encode(40));
+        let stray = |drawing: u64, view: u64| {
+            format!(
+                "cache/drawings/{}/{}-{}.png",
+                solidcraft_doc::ids::encode(drawing),
+                solidcraft_doc::ids::encode(view),
+                solidcraft_doc::ids::encode(40)
+            )
+        };
         entries.insert(stray(3, 99), png.to_vec());
         entries.insert(stray(5, 30), png.to_vec());
         let read = sheet_entries(&package(&entries));
