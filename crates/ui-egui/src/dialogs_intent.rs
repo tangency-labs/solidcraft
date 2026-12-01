@@ -75,7 +75,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
 }
 
 /// The commands OK runs: one `intent.set` for each pick.
-pub fn commands(app: &SolveApp, c: &Intent, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+pub fn commands(_app: &SolveApp, c: &Intent, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let mut out = Vec::new();
     let state = ["toggle", "auto", "on", "off"].get(c.state).copied().unwrap_or("toggle");
     for pick in crate::selection::items(inputs, 0) {
