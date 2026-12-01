@@ -5,7 +5,7 @@
 //! with their paper, Brettel on white and its own anchors.
 //!
 //! When a token edit breaks a mode here, adjust its measured variant. Shared icon accents live
-//! in `crates/look/icons/design/palette.toml`; `crates/theme/src/palettes.rs` holds the primary
+//! in `crates/color/inputs/palette.toml`; `crates/theme/src/palettes.rs` holds the primary
 //! strokes the UI tokens share with them (`icon_strokes`, held equal by an icon test) and owns the remaining UI-only colour-vision adjustments.
 
 use std::collections::BTreeSet;
@@ -622,6 +622,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("dialog_label", "dense dialog field label"),
     ("selected_ink", "foreground of selected elements"),
     ("selected_bg", "background of selected elements"),
+    ("card_fill", "neutral nested card ground"),
     ("render_accent", "the Render workspace's identity colour"),
     // The window's chrome: grounds, text and borders (measured as grounds where meaning sits on them).
     ("panel_header", "chrome"),

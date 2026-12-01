@@ -121,7 +121,7 @@ fn the_filter_narrows_the_mode() {
     stacked(&mut h);
     let top = face(&h, "Base", true);
     let edge = Hit::Edge { body: "Base".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO };
-    let curve = Hit::SketchCurve { sketch: 1, id: "c1".into(), straight: true, point: Vec3::ZERO };
+    let curve = Hit::SketchCurve { sketch: 1, id: "c1".into(), straight: true, point: Vec3::ZERO, ink_frame: None };
     let allowed = |h: &Harness, hit: &Hit| crate::selection_mode::allowed(&h.app, hit);
     h.app.ui.pick_off = vec!["faces".into()];
     set_mode(&mut h, PickMode::Faces);
@@ -221,7 +221,7 @@ fn the_bar_slot_switches_the_mode_and_shows_it() {
         assert!(h.app.session.log.iter().skip(log).any(|line| line == &echo), "{mode:?}: select.mode was not run");
         let icon = crate::navigation_slots::selection_mode_icons().find(|(m, _)| *m == mode).unwrap().1;
         assert_eq!(slot.current_icon(crate::navigation_slots::value(&h.app.ui, slot)), icon);
-        assert_eq!(crate::navigation_bar_view::slot_text(&h.app, slot), h.app.tr(crate::selection_mode::label_id(mode)));
+        assert_eq!(crate::navigation_bar_view::slot_text(&h.app, slot), h.app.tr_by_id(crate::selection_mode::label_id(mode)));
     }
     // Render picks through its own filter, and an open sketch its own geometry: the slot leaves
     // the bar in both.

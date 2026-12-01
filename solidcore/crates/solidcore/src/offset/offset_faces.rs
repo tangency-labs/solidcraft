@@ -42,7 +42,13 @@
 //!   Besides planes, a face round a group may lie on a whole sphere (#22811): the group's
 //!   edges then lie on that sphere's own surface, so the extension is never what the
 //!   result keeps. Blends of one group that come off onto the same sharp edge (the halves
-//!   of a round split where its rim was split) put back one blend on it.
+//!   of a round split where its rim was split) put back one blend on it. Not in the
+//!   fork (#22810): a face round a group may also lie on a cone or cylinder, which the
+//!   defeature continues on its own analytic surface; and a blend alone that neither
+//!   removal takes (a hole, a notch or a boss's wall cutting its rails or ends) comes off
+//!   the same way, as a group of one, its own seam no edge to another face.
+//!   Nor in the fork (#18277): a contact line the blend's own seam splits into two edges
+//!   (a rim round's circle starts away from the hole that cuts it) is one rail.
 //! - **Cached topology.** After each removal and before [`OffsetFacesExecutive::offset_faces`]
 //!   returns, the port's cached topology fields are refreshed (upstream has none).
 //! - **"Moved no face".** The fork marks the new surfaces and, after the local operation,
@@ -82,6 +88,9 @@
 //! - **Closed walls.** 9504880's removal of the edges between a moved face and one that
 //!   stayed on one surface (WR-566 addendum): a face is on a new surface there when it is
 //!   a moved face ([`MARK_MOVED`]) lying on one.
+//! - **A move past a closing face** (not in the fork): planes moved past a plane face beside
+//!   them that closes to nothing on the way move to where it closes first, then on
+//!   ([`OffsetFacesExecutive::move_faces`]); at most the body's face count of passes.
 //! - No recursion.
 
 use crate::blend::feature_executive::{is_open_base_refusal, FeatureExecutive, RebuildBrepType};
@@ -93,6 +102,7 @@ use crate::blend::fillet_removal::FilletRemoval;
 use crate::blend::fillet_solver::p1::FilletSolverType;
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use crate::blend::identify_fillet::{identify_fillet, IdentifyFilletOptions};
+use crate::curve::curve::CurveKind;
 use crate::error::offset::OffsetFailure;
 use crate::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
@@ -106,6 +116,8 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::local_operation_simple;
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
 use crate::surface::implicit::AnalyticSupport;
@@ -120,7 +132,7 @@ use crate::topology::brep::p5::{
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::edgeuse::p1::primary_edgeuse;
 use crate::topology::edgeuse::p3::normalized_evaluate;
-use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
 const OP: &str = "offset::offset_faces";
 
@@ -408,6 +420,80 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
+/// (not in the fork) One contact line of `blend` from `pieces`, the outer-loop edges
+/// `IdentifyFillet` found on one of its rails: the first piece, standing for them all, when
+/// it is the only one, or when every piece has the same face across and the pieces join one
+/// another only at the ends of the blend's own seam (an edge whose only face is the blend),
+/// into one connected line. That is a rim round's line split where its circle starts, with
+/// a hole or notch cutting the round elsewhere (#18277): one line, which the face across
+/// follows whole. `None` for pieces that are not one line so split (cut apart by a boss
+/// standing on the blend, or meeting anywhere else).
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn seam_split_rail(b: &Brep, blend: FaceId, pieces: &[EdgeId]) -> Result<Option<EdgeId>> {
+    let Some((&first, rest)) = pieces.split_first() else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(first));
+    }
+    let support = face_across(b, first, blend)?;
+    if support.is_none() {
+        return Ok(None);
+    }
+    for &piece in rest {
+        if face_across(b, piece, blend)? != support {
+            return Ok(None);
+        }
+    }
+    // the ends of the blend's own seam
+    let mut seam_ends = Vec::new();
+    for e in face_edges(b, blend)? {
+        let on = edge::faces(b, e, None)?;
+        if !on.is_empty() && on.iter().all(|&f| f == blend) {
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            seam_ends.extend([s, t].into_iter().flatten());
+        }
+    }
+    let mut ends = Vec::new();
+    for &piece in pieces {
+        let (s, t) = edge::start_end_vertices(b, piece)?;
+        let (Some(s), Some(t)) = (s, t) else {
+            return Ok(None);
+        };
+        ends.push([s, t]);
+    }
+    // every join at a seam end, and the pieces one line through such joins (from the first)
+    let mut joined: Vec<bool> = (0..ends.len()).map(|i| i == 0).collect();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (i, a) in ends.iter().enumerate() {
+            for (j, c) in ends.iter().enumerate().skip(i + 1) {
+                let common: Vec<_> = a.iter().filter(|v| c.contains(v)).collect();
+                if common.is_empty() {
+                    continue;
+                }
+                if !common.iter().all(|v| seam_ends.contains(*v)) {
+                    return Ok(None);
+                }
+                let at = |x: usize| joined.get(x).copied().unwrap_or(false);
+                if at(i) != at(j) {
+                    for x in [i, j] {
+                        if let Some(slot) = joined.get_mut(x) {
+                            *slot = true;
+                        }
+                    }
+                    grew = true;
+                }
+            }
+        }
+    }
+    Ok(joined.iter().all(|&j| j).then_some(first))
+}
+
 // ---- SmFollowed ------------------------------------------------------------------------
 
 /// One blend that follows a moved face (`SmFollowed`).
@@ -417,6 +503,9 @@ pub struct Followed {
     pub blend: Option<FaceId>,
     /// `aRails`.
     pub rails: [Option<EdgeId>; 2],
+    /// (not in the fork) The rails' other pieces, where the blend's own seam splits a
+    /// contact line into two edges: rails too, never end edges.
+    pub rail_pieces: Vec<EdgeId>,
     /// `eSolver`: [`FilletSolverType::ConstRadius`] or [`FilletSolverType::ConstDist`].
     pub solver: FilletSolverType,
     /// `dSize`: the radius, or the chord.
@@ -573,9 +662,11 @@ impl OffsetFacesExecutive {
                 {
                     continue;
                 }
-                let (&[rail0], &[rail1]) =
-                    (id.rail_edges_min.as_slice(), id.rail_edges_max.as_slice())
-                else {
+                // (each contact line one edge, or pieces the blend's own seam alone split)
+                let (Some(rail0), Some(rail1)) = (
+                    seam_split_rail(b, blend, &id.rail_edges_min)?,
+                    seam_split_rail(b, blend, &id.rail_edges_max)?,
+                ) else {
                     return Err(self.refuse(
                         OffsetFacesRefusal::Unsupported,
                         "a blend on a moved face has its contact line in pieces: it cannot be taken off and put back",
@@ -604,23 +695,30 @@ impl OffsetFacesExecutive {
                     let prim = primary_edgeuse(b, rail0)?
                         .ok_or_else(|| defect(RAIL_WITHOUT_PRIMARY_EDGEUSE, SM_ERR_NULL_POINTER))?;
                     let on0 = normalized_evaluate(k, b, prim, 0.5, false, false, true)?.point;
-                    let rail1_curve = edge::curve(b, rail1)?.ok_or_else(|| {
-                        failed(OffsetFailure::EdgeHasNoCurve { edge: Some(rail1) })
-                    })?;
                     let no_section = || failed(OffsetFailure::BlendSectionNotFound { face: blend });
-                    let d = rail1_curve.drop_point(
-                        k,
-                        &edge::interval(b, rail1)?,
-                        on0,
-                        None,
-                        tol,
-                        None,
-                        SolverOperation::Minimize,
-                    )?;
-                    if !d.success {
-                        return Err(no_section());
+                    // (the foot on the other rail: on its piece nearest, where the seam split
+                    // it)
+                    let mut foot: Option<(f64, crate::math::Point3)> = None;
+                    for &piece in &id.rail_edges_max {
+                        let curve = edge::curve(b, piece)?.ok_or_else(|| {
+                            failed(OffsetFailure::EdgeHasNoCurve { edge: Some(piece) })
+                        })?;
+                        let d = curve.drop_point(
+                            k,
+                            &edge::interval(b, piece)?,
+                            on0,
+                            None,
+                            tol,
+                            None,
+                            SolverOperation::Minimize,
+                        )?;
+                        if d.success && foot.is_none_or(|(best, _)| d.distance < best) {
+                            foot = Some((d.distance, curve.evaluate_point(k, d.parameter)?));
+                        }
                     }
-                    let on1 = rail1_curve.evaluate_point(k, d.parameter)?;
+                    let Some((_, on1)) = foot else {
+                        return Err(no_section());
+                    };
                     let surf = crate::topology::face::p2::surface(b, blend)?
                         .ok_or_else(|| failed(OffsetFailure::FaceHasNoSurface { face: blend }))?;
                     let domain = surf.natural_uv_domain_with_nurb(k)?;
@@ -678,9 +776,17 @@ impl OffsetFacesExecutive {
                         None,
                     ));
                 }
+                let rail_pieces = id
+                    .rail_edges_min
+                    .iter()
+                    .chain(&id.rail_edges_max)
+                    .copied()
+                    .filter(|&e| e != rail0 && e != rail1)
+                    .collect();
                 blends.push(Followed {
                     blend: Some(blend),
                     rails: [Some(rail0), Some(rail1)],
+                    rail_pieces,
                     solver,
                     size,
                     face_attrs: Vec::new(),
@@ -728,7 +834,7 @@ impl OffsetFacesExecutive {
                 FollowedBlendMark::add(b, across.map(EntityRef::Face), code)?;
             }
             for e in face_edges(b, blend)? {
-                if rb.rails.contains(&Some(e)) {
+                if rb.rails.contains(&Some(e)) || rb.rail_pieces.contains(&e) {
                     continue;
                 }
                 let Some(across) = face_across(b, e, blend)? else {
@@ -951,11 +1057,179 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
     Ok(false)
 }
 
+/// The faces marked [`MARK_MOVED`].
+fn marked_moved(b: &Brep) -> Result<Vec<FaceId>> {
+    Ok(crate::topology::brep::p1::faces(b, None)?
+        .into_iter()
+        .filter(|&f| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED))
+        .collect())
+}
+
+/// The first distance, of the sign of `distance` and short of it by more than the
+/// tolerances (the body's `tol` and the face's vertices'), at which moving the faces
+/// `moved` closes a face beside one of them to nothing ([`closes_at`]); `None` when no face
+/// closes on the way, when a moved face is not a plane (a plane moved by `e` and then by
+/// `d - e` is the plane moved by `d`), or when a moved face meets a face that stays at that
+/// distance or before it, within the same tolerances: moved there, the moved face would
+/// merge with the face that stays and the next pass would carry both on.
+fn first_closing(b: &Brep, moved: &[FaceId], distance: f64, tol: f64) -> Result<Option<f64>> {
+    let mut planes = Vec::new();
+    for &f in moved {
+        let Some(p) = consumed::plane(b, f)? else {
+            return Ok(None);
+        };
+        planes.push((f, p));
+    }
+    let mut first: Option<f64> = None;
+    let mut stays: Option<f64> = None;
+    for &(f, p) in &planes {
+        for e in face_edges(b, f)? {
+            for c in edge::faces(b, e, None)? {
+                if moved.contains(&c) {
+                    continue;
+                }
+                let Some(Closing {
+                    height,
+                    tolerance,
+                    meets_staying,
+                }) = closes_at(b, c, p, moved)?
+                else {
+                    continue;
+                };
+                if height * distance <= 0.0 {
+                    continue;
+                }
+                let near = height.abs() - tol.max(tolerance);
+                if meets_staying {
+                    if stays.is_none_or(|x| near < x) {
+                        stays = Some(near);
+                    }
+                } else if height.abs() + tol.max(tolerance) < distance.abs()
+                    && first.is_none_or(|x| height.abs() < x.abs())
+                {
+                    first = Some(height);
+                }
+            }
+        }
+    }
+    Ok(first.filter(|x| stays.is_none_or(|s| x.abs() < s)))
+}
+
+/// A face beside a moved plane that closes to nothing as the plane moves ([`closes_at`]):
+/// the height along the plane's normal where it closes, the largest of its vertices'
+/// tolerances, and whether the moved plane meets a face that stays there.
+struct Closing {
+    height: f64,
+    tolerance: f64,
+    meets_staying: bool,
+}
+
+/// Vertex `v`'s height above the plane `p` along its normal, and how far the vertex may be
+/// from a plane at that height: its tolerance and a bound on the height's rounding (each
+/// difference of coordinates rounded once, then three products and their sum, so at most
+/// gamma(5) of the sum of the products' magnitudes: the size of the difference, not of the
+/// coordinates).
+fn height(b: &Brep, p: consumed::Plane, v: VertexId) -> Result<(f64, f64)> {
+    let x = vertex::point(b, v)?;
+    let (n, d) = (p.normal, x - p.origin);
+    let h = n.dot(d);
+    let magnitude = n.x.abs() * d.x.abs() + n.y.abs() * d.y.abs() + n.z.abs() * d.z.abs();
+    Ok((h, vertex::tolerance(b, v)? + gamma(5) * magnitude))
+}
+
+/// The height along `p`'s normal at which face `c`, beside a moved face on the plane `p`,
+/// closes to nothing as that plane moves along its normal, and the largest of its
+/// vertices' tolerances. `c` is a plane bounded by lines, each of its vertices on `p` or on
+/// the parallel plane at that height (each to its own tolerance and the rounding of its
+/// height, [`height`]), with at least one vertex on each. Every edge of it on `p` is an edge
+/// of a moved face, and no other edge of it is. Then the face lies between the two planes,
+/// its far edges stay where they are, and the moved plane at that height holds them: the
+/// edges on `p` move onto them and the face closes to an edge where the moved plane meets
+/// the face across. `None` for any other face. Where a face across a far edge is a plane
+/// lying in the moved plane at that height (a pocket's top beside its wall, the floor
+/// raised to the top), the move meets a face that stays there and the faces would merge:
+/// the closing is marked `meets_staying`, no event, and a bound for the events beyond it.
+fn closes_at(b: &Brep, c: FaceId, p: consumed::Plane, moved: &[FaceId]) -> Result<Option<Closing>> {
+    if consumed::plane(b, c)?.is_none() {
+        return Ok(None);
+    }
+    let mut far = Vec::new();
+    let mut far_edges = Vec::new();
+    let mut tolerance = 0.0_f64;
+    let mut on_p = false;
+    for e in face_edges(b, c)? {
+        let is_line = edge::curve(b, e)?.is_some_and(|x| matches!(x.kind(), CurveKind::Line(_)));
+        let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+            return Ok(None);
+        };
+        if !is_line {
+            return Ok(None);
+        }
+        let mut ends_far = 0;
+        for v in [s, t] {
+            let (h, slack) = height(b, p, v)?;
+            tolerance = tolerance.max(vertex::tolerance(b, v)?);
+            if h.abs() > slack {
+                ends_far += 1;
+                far.push((h, slack));
+            } else {
+                on_p = true;
+            }
+        }
+        let beside_moved = edge::faces(b, e, None)?.iter().any(|g| moved.contains(g));
+        if beside_moved != (ends_far == 0) {
+            return Ok(None);
+        }
+        if ends_far == 2 {
+            far_edges.push(e);
+        }
+    }
+    let Some(&(top, top_slack)) = far.iter().max_by(|x, y| x.0.abs().total_cmp(&y.0.abs())) else {
+        return Ok(None);
+    };
+    let at_top = |(h, slack): (f64, f64)| (h - top).abs() <= slack + top_slack;
+    if !on_p || !far.iter().all(|&x| at_top(x)) {
+        return Ok(None);
+    }
+    let mut meets_staying = false;
+    for e in far_edges {
+        for g in edge::faces(b, e, None)? {
+            if g == c || consumed::plane(b, g)?.is_none() {
+                continue;
+            }
+            let mut in_moved_plane = true;
+            for x in face_edges(b, g)? {
+                let (s, t) = edge::start_end_vertices(b, x)?;
+                for v in [s, t].into_iter().flatten() {
+                    in_moved_plane &= at_top(height(b, p, v)?);
+                }
+            }
+            meets_staying |= in_moved_plane;
+        }
+    }
+    Ok(Some(Closing {
+        height: top,
+        tolerance,
+        meets_staying,
+    }))
+}
+
 impl OffsetFacesExecutive {
     /// `OffsetFaces` step 4: the faces marked [`MARK_MOVED`] moved, each onto its
     /// surface's offset by `distance` along its outward normal (inward from its mate),
     /// the faces around extended or trimmed to meet it (`SmBrep::LocalOperation`); some
     /// face must then lie on one of the new surfaces.
+    ///
+    /// Not in the fork: where the move closes a face beside a moved plane to nothing short
+    /// of `distance` ([`first_closing`], a chamfer between a pocket's floor and its wall
+    /// once the floor rises by the chamfer's height), the faces move that far first. The
+    /// face closes there, the local operation squeezes it out (WR-566), and the faces move
+    /// the rest of the way on the body without it, one such event at a time, as a moving
+    /// front of offset planes passes its events (the straight skeleton's wavefront). Moved
+    /// in one step, the face beside would be carried past its own far edges and turned
+    /// inside out. The next event is found again before each pass. Every pass but the
+    /// last removes the face that closes, so there are at most as many as the body has
+    /// faces; the passes check for cancellation.
     ///
     /// # Errors
     ///
@@ -970,11 +1244,24 @@ impl OffsetFacesExecutive {
         distance: f64,
         tol: f64,
     ) -> Result<()> {
+        let passes = crate::topology::brep::p1::faces(b, None)?.len();
+        let mut left = distance;
+        for _ in 0..passes {
+            k.check_cancelled(OP)?;
+            let Some(step) = first_closing(b, &marked_moved(b)?, left, tol)? else {
+                break;
+            };
+            self.move_by(k, b, step, tol)?;
+            left -= step;
+        }
+        self.move_by(k, b, left, tol)
+    }
+
+    /// One pass of [`Self::move_faces`]: the faces marked [`MARK_MOVED`] moved by
+    /// `distance` in one local operation.
+    fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
-        let moved: Vec<FaceId> = crate::topology::brep::p1::faces(b, None)?
-            .into_iter()
-            .filter(|&f| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED))
-            .collect();
+        let moved = marked_moved(b)?;
         let mut faces = Vec::new();
         let mut surfaces = Vec::new();
         for f in moved {
@@ -1222,15 +1509,21 @@ enum Move<'s> {
 /// whose definition is the whole sphere, all round and from pole to pole (#22811). Such a
 /// sphere's domain holds every point of the sphere, so the sharp edges the face gets, where
 /// the sphere meets the faces beside it, lie within it: the defeature's extension past its
-/// domain is never the part the result keeps. A partial sphere, a cylinder, a cone or a
-/// torus ends somewhere a sharp edge could lie past, so it is not taken.
+/// domain is never the part the result keeps. Or a cone or cylinder (#22810): the
+/// defeature extends it with [`Surface::extended_sides`], which continues a cone by its own
+/// net on its analytic surface (certified), along its rulings never past its apex, so the
+/// sharp edges the face gets lie on the cone itself; an extension that stops short of
+/// them leaves the defeature unable to close the body, which is refused. A partial sphere
+/// or a torus is not taken yet.
 fn grows_exactly(s: &Surface) -> Result<bool> {
     if s.is_kind_of(Plane::TYPE)? {
         return Ok(true);
     }
-    Ok(
-        matches!(s.kind(), SurfaceKind::Sphere(sphere) if sphere.is_closed_u() && sphere.is_closed_v()),
-    )
+    Ok(match s.kind() {
+        SurfaceKind::Sphere(sphere) => sphere.is_closed_u() && sphere.is_closed_v(),
+        SurfaceKind::Cone(_) => true,
+        _ => false,
+    })
 }
 
 impl OffsetFacesExecutive {
@@ -1238,9 +1531,10 @@ impl OffsetFacesExecutive {
     /// edge it replaced (`SmRingFilletRemoval` for a ring, `SmFilletRemoval` exact only
     /// otherwise), in rounds while any comes off; the sharp edge marked [`MARK_SHARP`].
     /// Blends that meet each other at their ends (mitred rounds, or the pieces of one
-    /// round) come off afterwards, each connected group at once, through
-    /// [`FeatureExecutive`] (the faces round the group extended until they meet), where
-    /// every face round the group is a plane or a whole sphere; the
+    /// round), and a blend neither removal takes (its rails or ends cut by other faces: a
+    /// hole, a notch, a boss's wall), come off afterwards, each connected group at once,
+    /// through [`FeatureExecutive`] (the faces round the group extended until they meet),
+    /// where every face round the group is a plane, a whole sphere or a cone; the
     /// extended faces are joined again across the group's edges, and each blend's sharp
     /// edge is found where its two faces meet.
     ///
@@ -1316,6 +1610,7 @@ impl OffsetFacesExecutive {
                     sharp.ok_or_else(|| defect(REMOVAL_WITHOUT_SHARP_EDGE, SM_ERR_NULL_POINTER))?;
                 rb.blend = None; // deleted
                 rb.rails = [None, None];
+                rb.rail_pieces.clear();
                 rb.taken_off = true;
                 let base = code_term(ii) * MARK_STRIDE;
                 FollowedBlendMark::add(b, Some(EntityRef::Edge(sharp)), base + MARK_SHARP)?;
@@ -1328,7 +1623,10 @@ impl OffsetFacesExecutive {
         // by one exactly: each one's end lies on the next one's surface. Each connected
         // group of them comes off at once (SmFeatureExecutive: the faces round the group
         // extended until they meet), where every face round it continues exactly: a
-        // plane, or a whole sphere (`grows_exactly`).
+        // plane, a whole sphere or a cone (`grows_exactly`). So does a blend alone that
+        // neither removal took: one whose contact edges or ends are cut by other faces (a
+        // hole drilled through it, a notch, a boss's wall), which are extended or trimmed
+        // to the sharp body with the blend's own two faces (#22810).
         let left: Vec<usize> = (0..blends.len())
             .filter(|&i| blends.get(i).is_some_and(|x| !x.taken_off))
             .collect();
@@ -1365,9 +1663,12 @@ impl OffsetFacesExecutive {
                 }
                 gg += 1;
             }
-            if group.len() < 2 {
-                continue;
-            }
+            // what the refusals below name
+            let (what, together, they) = if group.len() > 1 {
+                ("mitred blends on a moved face", " together", "they")
+            } else {
+                ("a blend on a moved face cut by other faces", "", "it")
+            };
             let faces: Vec<FaceId> = group
                 .iter()
                 .filter_map(|&i| blends.get(i).and_then(|x| x.blend))
@@ -1377,6 +1678,8 @@ impl OffsetFacesExecutive {
             'faces: for &f in &faces {
                 for e in face_edges(b, f)? {
                     match face_across(b, e, f)? {
+                        // its own seam: no face round it
+                        None if edge::faces(b, e, None)?.iter().all(|&g| g == f) => {}
                         None => {
                             exact = false;
                             break 'faces;
@@ -1445,7 +1748,7 @@ impl OffsetFacesExecutive {
             if !applied {
                 return Err(self.refuse_after(
                     OffsetFacesRefusal::Unsupported,
-                    "mitred blends on a moved face could not be taken off together",
+                    &format!("{what} could not be taken off{together}"),
                     None,
                     refused,
                 ));
@@ -1471,7 +1774,7 @@ impl OffsetFacesExecutive {
             if !valid || !crate::topology::brep::p2::is_manifold_solid(b)? {
                 return Err(self.refuse(
                     OffsetFacesRefusal::Unsupported,
-                    "mitred blends on a moved face came off leaving no valid solid",
+                    &format!("{what} came off leaving no valid solid"),
                     None,
                 ));
             }
@@ -1507,13 +1810,14 @@ impl OffsetFacesExecutive {
                 if !found {
                     return Err(self.refuse(
                         OffsetFacesRefusal::Unsupported,
-                        "mitred blends on a moved face came off without the edges they rounded",
+                        &format!("{what} came off without the edges {they} rounded"),
                         None,
                     ));
                 }
                 if let Some(rb) = blends.get_mut(lb) {
                     rb.blend = None; // deleted
                     rb.rails = [None, None];
+                    rb.rail_pieces.clear();
                     rb.taken_off = true;
                 }
             }
@@ -1984,6 +2288,7 @@ mod tests {
         let blends = [Followed {
             blend: None,
             rails: [None, None],
+            rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 2.0,
             face_attrs: vec![Attribute::long(20001, 7, Behavior::Copy)],
@@ -2029,6 +2334,7 @@ mod tests {
         let blends = [Followed {
             blend: None,
             rails: [None, None],
+            rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 1.0,
             face_attrs: Vec::new(),
@@ -2089,6 +2395,7 @@ mod tests {
         let mut blends = [Followed {
             blend: None,
             rails: [None, None],
+            rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 1.0,
             face_attrs: Vec::new(),
@@ -2141,6 +2448,7 @@ mod tests {
         let blends = [Followed {
             blend: None,
             rails: [None, None],
+            rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 3.5,
             face_attrs: Vec::new(),

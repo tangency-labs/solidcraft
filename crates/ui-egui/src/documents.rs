@@ -53,6 +53,8 @@ pub struct DocSlot {
     pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
+    /// The folders the caller that opened it may use (`Documents::link_scope`).
+    link_scope: Option<solidcraft_engine::io::vfs::PathScope>,
     edit_in_place: Option<crate::edit_in_place::PartContext>,
     /// The dialog or tool it had open and its toolbar tab, kept while another design is shown.
     work: DocWork,
@@ -189,6 +191,7 @@ impl DocSlot {
             reveals: Default::default(),
             agent_chat: Default::default(),
             link_stamps: Vec::new(),
+            link_scope: None,
             edit_in_place: None,
             work: DocWork::default(),
             jobs: Default::default(),
@@ -265,6 +268,18 @@ pub struct Documents {
     /// The design being shown was opened through the control channel or by the assistant: it
     /// never asks whether to load linked files from other folders (`link_folders_prompt`).
     pub(crate) quiet_open: bool,
+    /// While adopting a design whose dependency check warned, keep its saved linked bodies.
+    pub(crate) keep_saved_links_on_open: bool,
+    /// The folders the caller that opened the shown design may use, when a model that reaches
+    /// files only through the app opened it (`file_load::Request::link_scope`): the links it reads
+    /// by itself are read within them too. `None` for a design the user, an MCP client or an
+    /// agent program opened: those already have the machine.
+    pub(crate) link_scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    /// The scope of the open being adopted ([`adopt`]), handed to the design it shows.
+    pub(crate) opening_scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    /// The control request being handled comes from a model that reaches files only through the
+    /// app (`ControlRequest::app_only`): a design it puts in the tab keeps its folders.
+    pub(crate) app_only_caller: bool,
     /// The shown tab's number ([`DocSlot::tab`]); 0 until it is first asked for ([`active_tab`]).
     active_tab: u64,
     /// The shown design's views ([`DocSlot::views`] for the others); see [`apply_view`].
@@ -420,6 +435,16 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
 impl Documents {
     pub(crate) fn background_mut(&mut self) -> impl Iterator<Item = &mut DocSlot> {
         self.slots.iter_mut().filter_map(Option::as_mut)
+    }
+
+    /// The tab at `index` when it is not the shown one.
+    pub(crate) fn slot(&self, index: usize) -> Option<&DocSlot> {
+        self.slots.get(index).and_then(Option::as_ref)
+    }
+
+    /// [`Self::slot`], to change.
+    pub(crate) fn slot_mut(&mut self, index: usize) -> Option<&mut DocSlot> {
+        self.slots.get_mut(index).and_then(Option::as_mut)
     }
 
     /// The background slot (a tab not shown) holding the design with `uid`.
@@ -614,6 +639,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         reveals,
         agent_chat: outgoing_chat,
         link_stamps: std::mem::replace(&mut app.docs.link_stamps, slot.link_stamps),
+        link_scope: std::mem::replace(&mut app.docs.link_scope, slot.link_scope),
         edit_in_place: std::mem::replace(&mut app.edit_in_place.active, slot.edit_in_place),
         work,
         jobs: app.swap_jobs(slot.jobs),
@@ -1729,6 +1755,16 @@ fn views_of(app: &SolveApp, design: usize) -> Option<&ViewSet> {
     if design == app.docs.active { Some(&app.docs.views) } else { app.docs.slots.get(design)?.as_ref().map(|slot| &slot.views) }
 }
 
+/// The window's device was replaced (`SolveApp::device_replaced`): every view of the shown design,
+/// the one on screen and the tiles beside it, builds and uploads its scenes again. Other designs'
+/// views upload again when shown (`switch_to`).
+pub(crate) fn forget_view_uploads(app: &mut SolveApp) {
+    app.viewport.invalidate_view_uploads();
+    for look in app.docs.navigation.values_mut() {
+        look.scenes = Default::default();
+    }
+}
+
 /// Live root-window slots across all designs. Closed views retain their camera/navigation,
 /// but their consumed upload slots must be fresh before Reopen can draw them again.
 pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
@@ -1823,7 +1859,7 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
                     && app.docs.views.views().iter().any(|view| view.kind == kind && view.subject == subject))
                 && crate::view_windows::layout_views(app).len() >= solidcraft_views::MAX_VIEWS
             {
-                return Err(app.tr("sheet_views.limit").to_owned());
+                return Err(tr!(app, "sheet_views.limit").to_owned());
             }
             Some(view_open(app, kind, subject, reuse))
         }
@@ -1907,7 +1943,7 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
                     _ => solidcraft_views::Edge::Right,
                 };
                 let asked = v.get("id").and_then(Value::as_u64);
-                view_beside(app, asked, edge).ok_or_else(|| app.tr("sheet_views.cannot_tile").to_owned())?
+                view_beside(app, asked, edge).ok_or_else(|| tr!(app, "sheet_views.cannot_tile").to_owned())?
             };
             v["shown"] = json!(app.docs.views.tiles().map_or(1, solidcraft_views::Tiles::len));
             Some(id)
@@ -2061,6 +2097,7 @@ pub(crate) fn open_tab_behind_at(app: &mut SolveApp, mut session: Session, at: u
     session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
     let mut slot = DocSlot::new(session);
     slot.fit = true;
+    slot.link_scope = app.docs.opening_scope.clone();
     app.docs.slots.insert(at, Some(slot));
     if at <= app.docs.active {
         app.docs.active += 1;
@@ -2078,7 +2115,7 @@ pub fn open_tab(app: &mut SolveApp, session: Session) -> Result<(), String> {
 /// changes?" prompt is open or tabs are being closed one after another, nor past [`MAX_OPEN`].
 pub fn tab_room(app: &SolveApp) -> Result<(), String> {
     if app.docs.group.is_some() || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
-        return Err(app.tr("document.finish_save_prompt").to_owned());
+        return Err(tr!(app, "document.finish_save_prompt").to_owned());
     }
     if app.docs.slots.len() >= MAX_OPEN {
         return Err(format!("at most {MAX_OPEN} designs can be open"));
@@ -2090,7 +2127,7 @@ pub fn tab_room(app: &SolveApp) -> Result<(), String> {
 /// made when there is none; refused while a "save changes?" prompt is open or no tab is left.
 fn make_room(app: &mut SolveApp, at: usize) -> Result<usize, String> {
     if app.docs.group.is_some() {
-        return Err(app.tr("document.finish_save_prompt").to_owned());
+        return Err(tr!(app, "document.finish_save_prompt").to_owned());
     }
     if app.docs.slots.is_empty() {
         app.docs.slots.push(None);
@@ -2107,7 +2144,9 @@ fn make_room(app: &mut SolveApp, at: usize) -> Result<usize, String> {
 pub fn open_tab_at(app: &mut SolveApp, mut session: Session, at: usize) -> Result<(), String> {
     let at = make_room(app, at)?;
     session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
-    app.docs.slots.insert(at, Some(DocSlot::new(session)));
+    let mut slot = DocSlot::new(session);
+    slot.link_scope = app.docs.opening_scope.clone();
+    app.docs.slots.insert(at, Some(slot));
     // The shown design's slot moves along with the tabs before it.
     if at <= app.docs.active {
         app.docs.active += 1;
@@ -2174,7 +2213,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     crate::design_properties::close_object(app);
     crate::sketch_attachment_ui::clear(app);
     app.session.replace_design(session);
-    app.sketch_last_views = Default::default();
+    forget_sketch_views(app);
     give_up_renames_of_other_designs(app);
     if fresh {
         reset_chat(app);
@@ -2185,6 +2224,9 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     }
     // The blank design's record of its links goes with it; the new one's start now.
     app.docs.link_stamps.clear();
+    if fresh {
+        app.docs.link_scope = app.docs.opening_scope.clone();
+    }
     crate::history_folds::load(app);
     crate::timeline_scope::reset(app);
     crate::render_workspace::reset_document(app);
@@ -2298,6 +2340,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         return reply(serde_json::to_value(DocumentListResult {
             active_document_id: app.session.document_id.clone(),
             documents,
+            // The File / Start page hides every design tab (#24254).
+            start_page: app.home.open,
             param_warnings: Vec::new(),
         }));
     }
@@ -2325,6 +2369,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             return Err("document.activate: the design could not be shown".into());
         }
     }
+    // Shown means on screen: the File / Start page steps aside, as Back to the design does (#24254).
+    app.home.open = false;
     let s = &app.session;
     reply(serde_json::to_value(DocumentActivateResult {
         document_id: s.document_id.clone(),
@@ -2510,6 +2556,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
+        app.viewport.ink_selected_paths.retain(|(session, _, _), _| *session != uid);
     }
     if n <= 1 {
         crate::browser::discard_reveals(app);
@@ -2534,7 +2581,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         app.bom = None;
         app.session.replace_design(Session::default());
         *app.forms_prototype = Default::default();
-        app.sketch_last_views = Default::default();
+        forget_sketch_views(app);
         give_up_renames_of_other_designs(app);
         if following {
             reset_chat(app);
@@ -2568,6 +2615,16 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     if app.docs.active > i {
         app.docs.active -= 1;
     }
+}
+
+/// What the window keeps about the design's sketches: the view each one opened from, the one
+/// it closed at and the component it was opened in. All of it is keyed by feature and view ids,
+/// so a design replaced in its tab drops it: the next design's first sketch gets the same ids,
+/// and a view left from a sketch never ended would stop that sketch turning to face it (#24377).
+pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
+    app.sketch_last_views = Default::default();
+    app.pre_sketch_cam = None;
+    app.pre_sketch_component = None;
 }
 
 /// A replacement starts a fresh conversation, unless the current chat itself requested it.
@@ -2850,7 +2907,7 @@ fn tab_place(path: Option<&str>, dirty: bool, security: Option<&str>) -> String 
     let mut place = path.map_or_else(|| solidcraft_ui_text::tr_label("Not saved yet").to_string(), crate::home::friendly_path);
     if dirty && path.is_some() {
         place.push('\n');
-        place.push_str(solidcraft_ui_text::tr("document.tab_unsaved_changes"));
+        place.push_str(tr!("document.tab_unsaved_changes"));
     }
     if let Some(security) = security {
         place.push('\n');
@@ -2878,13 +2935,13 @@ fn tab_security(app: &SolveApp) -> Vec<Option<String>> {
         .map(|session| {
             if let Some(report) = &session.provenance {
                 if session.is_dirty() {
-                    return Some(solidcraft_ui_text::tr("ui.open_signature_changed").to_string());
+                    return Some(tr!("ui.open_signature_changed").to_string());
                 }
                 let trusted = report.newest().is_some_and(|record| signer_trusted(app, record));
                 return Some(signature_line(report, trusted));
             }
             let signed = session.provenance_chain.as_ref().is_some_and(|chain| !chain.records.is_empty());
-            signed.then(|| solidcraft_ui_text::tr("ui.open_signature_unverified").to_string())
+            signed.then(|| tr!("ui.open_signature_unverified").to_string())
         })
         .collect()
 }
@@ -2946,17 +3003,17 @@ pub(crate) fn signature_line(report: &solidcraft_engine::io::ProvenanceReport, t
         solidcraft_engine::io::ProvenanceStatus::Valid => match (trusted, report.newest()) {
             (true, Some(record)) => {
                 let key = signer_name(record);
-                solidcraft_ui_text::format("ui.open_signature_valid", &[("key", &key)])
+                tr!("ui.open_signature_valid", key = &key)
             }
             (_, Some(record)) => {
                 let fingerprint = record.signer.fingerprint();
-                solidcraft_ui_text::format("ui.open_signature_valid_untrusted", &[("key", &fingerprint)])
+                tr!("ui.open_signature_valid_untrusted", key = &fingerprint)
             }
-            _ => solidcraft_ui_text::tr("ui.open_signature_unverified").to_string(),
+            _ => tr!("ui.open_signature_unverified").to_string(),
         },
-        solidcraft_engine::io::ProvenanceStatus::NotCovered => solidcraft_ui_text::tr("ui.open_signature_not_covered").to_string(),
-        solidcraft_engine::io::ProvenanceStatus::Invalid(why) => solidcraft_ui_text::format("ui.open_signature_invalid", &[("reason", why)]),
-        solidcraft_engine::io::ProvenanceStatus::Unsupported(_) => solidcraft_ui_text::tr("ui.open_signature_unsupported").to_string(),
+        solidcraft_engine::io::ProvenanceStatus::NotCovered => tr!("ui.open_signature_not_covered").to_string(),
+        solidcraft_engine::io::ProvenanceStatus::Invalid(why) => tr!("ui.open_signature_invalid", reason = why),
+        solidcraft_engine::io::ProvenanceStatus::Unsupported(_) => tr!("ui.open_signature_unsupported").to_string(),
     }
 }
 
@@ -3187,7 +3244,7 @@ pub(crate) fn kind_word(kind: ViewKind) -> &'static str {
 
 /// A view's hover text: "Model 2 · Design workspace · Alt+2" (the key for the first nine views).
 fn view_tip(view: &DesignView, place: usize) -> String {
-    let workspace = solidcraft_ui_text::tr(match view.kind {
+    let workspace = solidcraft_ui_text::tr_by_id(match view.kind {
         ViewKind::Model => "tab_strip.workspace_design",
         ViewKind::Sheet => "tab_strip.workspace_drawing",
         ViewKind::Render => "tab_strip.workspace_render",
@@ -3247,7 +3304,7 @@ fn tab_menu(text: &TabMenuText) -> Vec<crate::ui_kit::Item> {
         tab_menu_item("ui.duplicateTab", &text.duplicate, "", ""),
         tab_menu_item("ui.saveTab", &text.save, "Ctrl+S", ""),
         tab_menu_item("ui.saveTabAs", &text.save_as, &text.save_as_key, ""),
-        tab_menu_item("ui.closeTab", "Close", "Ctrl+W", ""),
+        tab_menu_item("ui.closeTab", "ui.close", "Ctrl+W", ""),
         tab_menu_rules(tab_menu_item("ui.closeOtherTabs", "Close Other Tabs", "", ""), &["needs_others"]),
         tab_menu_item("ui.closeAllTabs", "Close All Tabs", "", ""),
     ]
@@ -3288,12 +3345,12 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
     let mut rename = app.menu.rename.take();
     let renaming = renaming_tab_state(rename.as_ref());
     crate::view_windows::remember_strip_order(app);
-    let new_tip = app.tr("ui.start_page").to_string();
+    let new_tip = tr!(app, "ui.start_page").to_string();
     let menu_text = TabMenuText {
-        rename: app.tr("ui.rename_design_tab").to_string(),
-        duplicate: app.tr("ui.duplicate_design_tab").to_string(),
-        save: app.tr("ui.save").to_string(),
-        save_as: format!("{}…", app.tr("ui.save_as")),
+        rename: tr!(app, "ui.rename_design_tab").to_string(),
+        duplicate: tr!(app, "ui.duplicate_design_tab").to_string(),
+        save: tr!(app, "ui.save").to_string(),
+        save_as: format!("{}…", tr!(app, "ui.save_as")),
         save_as_key: crate::keymap::effective(app, "file.save_as").unwrap_or_default(),
     };
     let menu = tab_menu(&menu_text);
@@ -3348,9 +3405,9 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 .map(|(view, _, _, window)| {
                     let other = window.and_then(|id| window_choices.iter().find(|choice| choice.id == id));
                     if let Some(other) = other {
-                        locale.format("view_tab.elsewhere", &[("view", &view.name), ("window", &other.name)])
+                        tr!(locale, "view_tab.elsewhere", view = &view.name, window = &other.name)
                     } else if window.is_some() {
-                        format!("{} · {}", view.name, app.tr("multi_window.window_mark"))
+                        format!("{} · {}", view.name, tr!(app, "multi_window.window_mark"))
                     } else {
                         let tip = view_tip(view, local_place);
                         local_place += 1;
@@ -3375,11 +3432,11 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 .collect()
         })
         .collect();
-    let more_text = solidcraft_ui_text::tr("tab_strip.more");
+    let more_text = template!("tab_strip.more");
     let sheet_entries = crate::sheet_views::menu_entries(app);
     let mut sheet_rows: Vec<_> = sheet_entries.iter().map(|(id, label)| crate::ui_kit::Item::action(id, label, "")).collect();
     sheet_rows.push(crate::ui_kit::Item::sep());
-    sheet_rows.push(crate::ui_kit::Item::action("sheet.new", app.tr("sheet_views.new"), "plus"));
+    sheet_rows.push(crate::ui_kit::Item::action("sheet.new", tr!(app, "sheet_views.new"), "plus"));
     let plus_menu: Vec<_> = crate::design_view_ui::plus_menu(solidcraft_theme::is_dark())
         .into_iter()
         .map(|mut row| {
@@ -3445,8 +3502,8 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 max: MAX_DESIGN_NAME,
             }),
             menu: &menu,
-            close_name: solidcraft_ui_text::tr("ui.close_tab"),
-            close_tip: solidcraft_ui_text::tr("ui.close"),
+            close_name: tr!("ui.close_tab"),
+            close_tip: tr!("ui.close"),
             more_tip: solidcraft_ui_text::tr_label("All open designs"),
             new_tip: &new_tip,
             id: tab_strip_id(ui.ctx().viewport_id()),
@@ -3460,9 +3517,9 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 close_design: solidcraft_ui_text::tr_label("Close design"),
                 new_view: solidcraft_ui_text::tr_label("Open another view"),
                 more: more_text,
-                switch_view: solidcraft_ui_text::tr("tab_strip.switch_view"),
-                collapse_views: solidcraft_ui_text::tr("tab_strip.collapse_views"),
-                expand_views: solidcraft_ui_text::tr("tab_strip.expand_views"),
+                switch_view: tr!("tab_strip.switch_view"),
+                collapse_views: tr!("tab_strip.collapse_views"),
+                expand_views: tr!("tab_strip.expand_views"),
             },
             view_menu: &view_menu,
             view_right_row: crate::design_view_ui::VIEW_CLOSE_RIGHT,
@@ -3562,7 +3619,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
         // selected, as the tab does; a blank one gives up, as it does for the tab.
         (Some(true), Some(mut done)) => {
             if !done.text.trim().is_empty() && !view_rename(app, done.view, &done.text) {
-                let why = app.tr("tab_strip.view_name_refused").to_string();
+                let why = tr!(app, "tab_strip.view_name_refused").to_string();
                 app.set_status(why, true);
                 done.focused = false;
                 app.docs.view_rename = Some(done);
@@ -3699,7 +3756,7 @@ pub fn duplicate(app: &mut SolveApp, i: usize) {
     let mut doc = (*source.doc).clone();
     let saved = source.model.saved(&source.doc);
     doc.visibility = source.visibility.clone();
-    doc.name = solidcraft_ui_text::format("document.copy_name", &[("name", &doc.name)]);
+    doc.name = tr!("document.copy_name", name = &doc.name);
     let mut copy = Session::opened_validating(doc, saved.as_ref(), source.validation());
     copy.mark_unsaved();
     let cam = app.cam;
@@ -3800,7 +3857,7 @@ fn revert_now(app: &mut SolveApp) {
         return;
     }
     if !solidcraft_engine::io::vfs::is_file(&path) {
-        app.set_status(format!("{path}: the file is not there to revert to"), true);
+        app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
         return;
     }
     let active = app.docs.active;
@@ -3814,10 +3871,10 @@ fn revert_prompt(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let name = tabs_info(app).get(app.docs.active).map(|x| x.0.clone()).unwrap_or_default();
-    let question = solidcraft_ui_text::format("document.revert_changes", &[("name", &crate::i18n::tr_name(&name))]);
-    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_revert_prompt"), "status_warning", solidcraft_ui_text::tr("ui.revert_question"))
+    let question = tr!("document.revert_changes", name = &crate::i18n::tr_name(&name));
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_revert_prompt"), "status_warning", tr!("ui.revert_question"))
         .tone(ui_kit::Tone::Warning)
-        .actions(solidcraft_ui_text::tr("ui.revert"), solidcraft_ui_text::tr("ui.cancel"), None)
+        .actions(tr!("ui.revert"), tr!("ui.cancel"), None)
         .show(ctx, true, |ui| {
             ui_kit::text(ui, &question, ui_kit::Text::Report("question", false));
         });
@@ -3868,17 +3925,17 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let grouped = app.docs.group.is_some();
     let title = if let Some(group) = &app.docs.group {
-        solidcraft_ui_text::format("document.save_many", &[("n", &group.rows.len().to_string())])
+        tr!("document.save_many", n = &group.rows.len().to_string())
     } else {
-        solidcraft_ui_text::format("document.save_changes", &[("name", &name_display)])
+        tr!("document.save_changes", name = &name_display)
     };
     let detail = if grouped { String::new() } else { crate::design_view_ui::closing_detail(view_counts(app).get(i).copied().unwrap_or(1)) };
-    let save_label = solidcraft_ui_text::tr(if grouped { "document.save_selected" } else { "ui.save" });
+    let save_label = if grouped { tr!("document.save_selected") } else { tr!("ui.save") };
     let mut show_tab = None;
     let mut row_action = None;
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_close_prompt"), "status_warning", &title)
         .tone(ui_kit::Tone::Warning)
-        .actions(save_label, solidcraft_ui_text::tr("ui.cancel"), Some(solidcraft_ui_text::tr("ui.don_t_save")))
+        .actions(save_label, tr!("ui.cancel"), Some(tr!("ui.don_t_save")))
         .secondary_left()
         .detail(&detail)
         .selected(match choice {
@@ -3905,7 +3962,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                                         ui.spacing_mut().item_spacing.x = t.space_8;
                                         for (key, save) in [("document.discard_row", false), ("document.save_row", true)] {
-                                            let button = ui_kit::button(ui, solidcraft_ui_text::tr(key), ui_kit::Button::Small);
+                                            let button = ui_kit::button(ui, solidcraft_ui_text::tr_by_id(key), ui_kit::Button::Small);
                                             let action = if save { "save" } else { "discard" };
                                             crate::scenario::publish_target(&format!("save_many:{action}:{index}"), button.rect);
                                             if button.clicked() {
@@ -3931,10 +3988,8 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                                 if name.clicked() {
                                                     show_tab = Some(*index);
                                                 }
-                                                let shown = session
-                                                    .path
-                                                    .as_deref()
-                                                    .map_or_else(|| solidcraft_ui_text::tr("document.not_saved_yet"), crate::display_user_path);
+                                                let shown =
+                                                    session.path.as_deref().map_or_else(|| tr!("document.not_saved_yet"), crate::display_user_path);
                                                 let path = ui_kit::text(ui, shown, ui_kit::Text::Note("save_path"));
                                                 crate::scenario::publish_rect(&format!("save_many:path:{index}"), path.rect);
                                             });
@@ -3948,11 +4003,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                 });
                 crate::scenario::publish_rect("save_many:list", list.inner_rect);
             } else {
-                ui_kit::text(
-                    ui,
-                    &solidcraft_ui_text::format("document.unsaved_changes", &[("name", &name_display)]),
-                    ui_kit::Text::Report("unsaved", false),
-                );
+                ui_kit::text(ui, &tr!("document.unsaved_changes", name = &name_display), ui_kit::Text::Report("unsaved", false));
             }
         });
     if let Some((index, save)) = row_action {
@@ -5079,6 +5130,26 @@ mod tests {
             assert!(Arc::ptr_eq(expected, &actual));
         }
         assert_eq!(app.viewport.upload_keys_for_test(), [0; 4], "reopening regenerates every consumed upload");
+    }
+
+    /// A replaced graphics device holds nothing the views uploaded: the view on screen and the
+    /// tiles beside it all build and upload their scenes again.
+    #[test]
+    fn a_replaced_device_uploads_every_shown_view_again() {
+        let mut app = app();
+        let root = app.docs.views.active().id;
+        let tile = view_duplicate(&mut app, root).unwrap();
+        let mut shown = ViewLook::from_ui(&app.ui);
+        let _ = shown.scenes.mark_uploaded_for_test(41);
+        shown.scenes.swap(&mut app.viewport);
+        let mut beside = ViewLook::from_ui(&app.ui);
+        let _ = beside.scenes.mark_uploaded_for_test(42);
+        app.docs.navigation.insert(tile, beside);
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [41; 3]);
+        app.device_replaced();
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [0; 3], "the view on screen uploads again");
+        assert_eq!(app.docs.navigation[&tile].scenes.upload_keys_for_test(), [0; 4], "the tile uploads again");
+        assert!(app.viewport.gpu_preparing, "the view says it is being prepared until the new pipelines are in");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -7289,6 +7360,23 @@ mod tests {
         assert_eq!(a.docs.active, 1);
     }
 
+    /// #24254: while the File / Start page covers the designs, `document.list` says so, and
+    /// `document.activate` on the active design brings it into view without changing tabs.
+    #[test]
+    fn document_list_says_the_start_page_covers_the_designs_and_activate_closes_it() {
+        let (mut a, ids) = three_sheets();
+        assert_eq!(a.run("document.list", json!({})).unwrap()["start_page"], false);
+        let revision = a.session.revision;
+        a.home.show(revision);
+        assert!(a.home.open);
+        let listed = a.run("document.list", json!({})).unwrap();
+        assert_eq!(listed["start_page"], true, "{listed}");
+        a.run("document.activate", json!({"document_id": ids[2]})).unwrap();
+        assert!(!a.home.open, "showing the design closes the Start page");
+        assert_eq!(a.docs.active, 2, "the active design stays active");
+        assert_eq!(a.run("document.list", json!({})).unwrap()["start_page"], false);
+    }
+
     /// A caller kept to some folders sees no path for a design saved outside them and cannot show
     /// it; a design inside them, or one never saved, is listed and shown as before.
     #[test]
@@ -8049,5 +8137,24 @@ mod tests {
         crate::dialogs::cancel(&mut h.app);
         assert!(h.app.dialog.is_none());
         assert_eq!((h.app.session.doc.features.len(), h.app.session.doc.marker), (features, None), "Cancel puts the history back");
+    }
+
+    /// Reverting to a file that is gone names the file as it is in German: a file named like an
+    /// engine sentence is not translated.
+    #[test]
+    fn german_revert_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let path = h.dir.join(format!("{sentence}sc")).to_string_lossy().into_owned();
+        h.app.session.path = Some(path.clone());
+        revert(&mut h.app);
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(said, format!("{path}: the file is not there to revert to"));
+        assert!(!said.contains(&stitch), "{said}");
     }
 }

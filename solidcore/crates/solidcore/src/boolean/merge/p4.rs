@@ -51,6 +51,11 @@
 //! in a solid region (the solid merged into the outside), is refused with `SM_ERR` (the face
 //! in the error) instead of returning that body. Where none of those uses is left, the union
 //! is refused when it has no solid region at all.
+//! Not upstream (#18235): a face that is a strip of a cylinder wall crossing a parallel wall of
+//! the other operand by a hair past the contact tolerance, its distance from that wall proved
+//! within the intersection tolerance (`crate::boolean::wall_strips`), takes the class of the
+//! material just inside that wall (`strip_region`), at a common edge before the radial sector
+//! and among the remaining faces before the edge points (docs/booleans.md §6).
 //! Own design, not upstream: in step 6 a region that a deleted face joins to another, neither
 //! with merge data (no face of the other body was copied into them, as when a union fills a
 //! void exactly), takes the class a deleted face has on both sides ([`deleted_face_sides`]);
@@ -60,6 +65,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
+use crate::boolean::wall_strips::strip_witness;
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
@@ -1260,6 +1266,68 @@ fn classify_edge_faces(
         if source_marks.is_marked(source_k, Entity::Face(source_face), mark) {
             continue;
         }
+        // Not upstream (#18235): a strip of a wall crossing a parallel wall of the other
+        // operand by a hair past the contact tolerance meets it at this edge at an angle
+        // of about the strip's width over the radius, and the radial sector, stepped off the
+        // edge within the tolerance of the other wall, reads either side; where the strip's
+        // distance from that wall is proved within the tolerance it takes the class of the
+        // material just inside the wall (`strip_region`).
+        let strip = if reverse {
+            strip_region(
+                kernels.other(),
+                kernels.primary,
+                other,
+                source_face,
+                primary,
+            )?
+        } else {
+            strip_region(
+                kernels.primary,
+                kernels.other(),
+                primary,
+                source_face,
+                other,
+            )?
+        };
+        if let Some(r) = strip {
+            let (source, source_marks, source_k, opposite) = if reverse {
+                (&*other, &mut state.other_marks, kernels.other(), &*primary)
+            } else {
+                (
+                    &*primary,
+                    &mut state.primary_marks,
+                    &*kernels.primary,
+                    &*other,
+                )
+            };
+            let keep = region_keep(operation, reverse, void(opposite, r)? != 0, None);
+            let mut collected = Vec::new();
+            traverser::collect_faces(
+                source_k,
+                source,
+                source_marks,
+                Some(source_face),
+                mark,
+                &mut collected,
+                None,
+                None,
+            )?;
+            if operation == BooleanOperation::ExtractSeparate {
+                if reverse {
+                    faces.other_sets.push(collected.clone());
+                } else {
+                    faces.primary_sets.push(collected.clone());
+                }
+            }
+            match (reverse, keep) {
+                (false, Some(true)) => faces.keep.extend(collected),
+                (false, Some(false)) => faces.delete.extend(collected),
+                (true, Some(true)) => faces.other_keep.extend(collected),
+                (true, Some(false)) => faces.other_delete.extend(collected),
+                (_, None) => {}
+            }
+            continue;
+        }
         let sector = if reverse {
             ignored(edge::find_radial_sector_between(
                 kernels.primary,
@@ -1783,6 +1851,43 @@ fn witness(
     Ok(false)
 }
 
+/// Not upstream (#18235): where face `f` of `source` is a strip of a wall of `opposite` that
+/// it crosses by a hair past the contact tolerance, its distance from that wall proved within
+/// the tolerance ([`strip_witness`], docs/booleans.md §6), the region of `opposite` it lies in:
+/// the region of the point just inside that wall, classified with the boundary solve. `None`
+/// where `f` is no such strip, or the point finds no region.
+///
+/// # Errors
+///
+/// Those of [`strip_witness`]; a cancellation or an unported step of the classification.
+fn strip_region(
+    source_k: &Kernel,
+    opposite_k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    opposite: &mut Brep,
+) -> Result<Option<RegionId>> {
+    let Some(witness) = strip_witness(source_k, source, f, opposite)? else {
+        return Ok(None);
+    };
+    let query = BrepQuery::of_brep(opposite);
+    let located = ignored(p1::classify_point_editing_disabled(
+        opposite_k,
+        &query,
+        opposite,
+        witness,
+        crate::math::EFF_ZERO,
+        true,
+    ))?;
+    Ok(match located {
+        Some(c) if c.point_class() == PointClassType::Region => match c.object() {
+            Some(EntityRef::Region(r)) => Some(r),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 fn classify_remaining(
     kernels: &BooleanKernels<'_>,
     primary: &mut Brep,
@@ -1848,8 +1953,16 @@ fn classify_remaining(
                 }
             }
             let edges = traverser::face_edges(source, f)?;
-            let mut region = None;
+            // Not upstream (#18235): a strip of a wall that crosses a parallel wall of
+            // `opposite` by a hair past the contact tolerance has its edge points on
+            // `opposite`'s boundary, which says nothing of its side; where its distance from
+            // that wall is proved within the tolerance it takes the class of the material just
+            // inside the wall (`strip_region`), before any edge point is tried.
+            let mut region = strip_region(source_k, opposite_k, source, f, opposite)?;
             for &edge_id in &edges {
+                if region.is_some() {
+                    break;
+                }
                 let e = source.edge(edge_id)?;
                 let curve = e
                     .curve
@@ -1861,13 +1974,19 @@ fn classify_remaining(
                         .evaluate(if reverse { 0.456789 } else { 0.45678 }),
                 )?;
                 // Upstream ignores a failed `Point3DClassify` and tries the next edge.
+                // Not upstream (#6472): the boundary solve runs first, so a point on a
+                // vertex, edge or face of `opposite` classifies to that entity, not to a
+                // region, and the next edge is tried: a point on the other B-rep's boundary
+                // says nothing about the side the face lies on, and a ray fired from it
+                // along an edge of that boundary (lying in its coplanar faces) can miss its
+                // start and report the region beyond.
                 let located = ignored(p1::classify_point_editing_disabled(
                     opposite_k,
                     &query,
                     opposite,
                     point,
                     crate::math::EFF_ZERO,
-                    false,
+                    true,
                 ))?;
                 let Some(classification) = located else {
                     continue;
