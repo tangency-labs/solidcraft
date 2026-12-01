@@ -2372,9 +2372,10 @@ impl Body {
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
     }
 
-    /// A box around the body worked out without meshing it: its vertices and its edges' control
-    /// points (a spline lies in the hull of its controls; a face's surface does not count, as an
-    /// imported face is often trimmed from a far larger one). A face curving out beyond all of
+    /// A box around the body worked out without meshing it: its vertices and the control points
+    /// of the piece of curve each edge spans (a spline lies in the hull of its controls; neither
+    /// a face's surface nor the rest of an edge's curve counts, as an imported face or edge is
+    /// often trimmed from a far larger one). A face curving out beyond all of
     /// its edges (a dome on a circle) can reach past it, so it frames a view while the body is
     /// still being meshed; [`Body::exact_bounds`] is the exact one. A mesh body's box is its
     /// triangles'; a body another kernel holds gives that kernel's tight box when it has one.
@@ -4200,10 +4201,11 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     ts.into_iter().map(at).collect()
 }
 
-/// Grow `b` by a curve's hull over `interval`: its control points for splines, its points for
-/// lines, circles and ellipses (their exact extreme points), the leader's hull for an
-/// intersection curve.
+/// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
+/// and polylines (an edge is often a short piece of a far larger curve), its points for lines,
+/// circles and ellipses (their exact extreme points), the leader's hull for an intersection curve.
 fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
+    use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {
             if let Ok(e) = solidcraft_geom::brep::eval::CurveEval::new(c) {
@@ -4215,16 +4217,44 @@ fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
                 }
             }
         }
-        Curve::Polyline { points } | Curve::Spline { points, .. } => points.iter().for_each(|p| b.add(v3(*p))),
-        Curve::RationalSpline { homogeneous, .. } => {
-            for h in homogeneous {
-                if h[3] > 0.0 {
-                    b.add(Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
-                }
-            }
+        Curve::Polyline { points } => polyline_hull(points, interval, b),
+        Curve::Spline { knots, points } => spline_hull(knots, &points.iter().map(|p| HPoint::weighted(v3(*p), 1.0)).collect::<Vec<_>>(), interval, b),
+        Curve::RationalSpline { knots, homogeneous } => {
+            spline_hull(knots, &homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect::<Vec<_>>(), interval, b);
         }
         Curve::SurfaceIntersection { leader, .. } => curve_hull(leader, interval, b),
     }
+}
+
+/// Grow `b` by the control points of a spline's piece on `interval`, which hold that piece. The
+/// piece's points lie in the hull of all of them, so it is cut out only when all of them would
+/// grow `b`; all of them when it cannot be. Points of weight 0 or less are left out.
+fn spline_hull(knots: &[f64], ctrl: &[solidcraft_geom::bspline::HPoint], [t0, t1]: [f64; 2], b: &mut Aabb3) {
+    use solidcraft_geom::bspline::{HPoint, MAX_SPLINE_DEGREE, segment};
+    let add = |b: &mut Aabb3, points: &[HPoint]| points.iter().filter(|h| h.w > 0.0).filter_map(|h| h.project()).for_each(|p| b.add(p));
+    let mut all = *b;
+    add(&mut all, ctrl);
+    if all == *b {
+        return;
+    }
+    let n = ctrl.len();
+    let piece = knots.len().checked_sub(n + 1).filter(|&p| p <= MAX_SPLINE_DEGREE).and_then(|p| {
+        let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
+        let (a, z) = (t0.max(lo), t1.min(hi));
+        if a > lo || z < hi { segment(p, knots, ctrl, a, z).ok() } else { None }
+    });
+    match piece {
+        Some((_, points)) => add(b, &points),
+        None => *b = all,
+    }
+}
+
+/// Grow `b` by the points of a polyline's segments that meet `interval` (segment i spans
+/// [i, i + 1]); all of them when none does.
+fn polyline_hull(points: &[[f64; 3]], [t0, t1]: [f64; 2], b: &mut Aabb3) {
+    let near = |i: usize| (t0 - 1.0..=t1 + 1.0).contains(&(i as f64));
+    let all = !(0..points.len()).any(near);
+    points.iter().enumerate().filter(|&(i, _)| all || near(i)).for_each(|(_, p)| b.add(v3(*p)));
 }
 
 #[cfg(test)]

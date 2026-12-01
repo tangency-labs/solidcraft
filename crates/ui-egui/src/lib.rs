@@ -152,6 +152,7 @@ pub mod icon_svg;
 pub mod icons;
 pub mod import_options;
 pub mod inference;
+pub mod input_sources;
 pub mod insert_handles;
 pub mod install;
 pub mod issue_report;
@@ -1196,6 +1197,9 @@ pub struct SolveApp {
     /// A click that came in the same frame as typing before it, held for the next frame.
     held_click: Vec<egui::Event>,
     control_click: control_click::ControlClick,
+    /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
+    /// frame to frame (`input_sources`, docs/input-sources.md).
+    pub pointers: input_sources::Pointers,
     /// Pen-tip release positions from the platform, for this frame and for a held click.
     pen_release: Option<egui::Pos2>,
     held_pen_release: Option<egui::Pos2>,
@@ -1522,6 +1526,7 @@ impl SolveApp {
             synthetic_mods: egui::Modifiers::default(),
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
+            pointers: input_sources::Pointers::default(),
             pen_release: None,
             held_pen_release: None,
             synthetic_press: false,
@@ -5310,6 +5315,21 @@ impl SolveApp {
     /// capture hides the report waits for it (the control channel's typing too).
     pub fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
         self.raw_input_hook_with_pen(raw, None);
+    }
+
+    /// Process a frame with the platform's raw pointer events (`input_sources`): the taps Pencil
+    /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
+    /// for navigation and tools. The web app calls this before each frame.
+    pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        let taps = self.pointers.begin_frame(input, &raw.events);
+        self.raw_input_hook_with_taps(ctx, raw, taps);
+    }
+
+    /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
+    /// web app only; then the usual hook. The desktop app calls this before each frame.
+    pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        let _ = self.pointers.begin_frame(input, &raw.events);
+        self.raw_input_hook(raw);
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger

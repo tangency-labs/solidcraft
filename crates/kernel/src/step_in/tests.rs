@@ -5967,6 +5967,74 @@ fn a_band_round_an_extruded_ellipse_imports_closed() {
     assert_closed_solid(&w.solid(&[bands, floor, roof]), 3, std::f64::consts::PI * a * b * height);
 }
 
+/// A prism whose long side is 10 mm of an ellipse 80 m wide, near its minor vertex (a nearly
+/// straight edge, as some files write one): its outline box holds its mesh and is not much
+/// larger, though the ellipse's control points lie 40 m out.
+#[test]
+fn an_edge_on_a_far_larger_ellipse_keeps_the_outline_to_its_piece() {
+    let (a, b, h) = (40_000.0_f64, 100.0_f64, 3.0_f64);
+    let y = -b + b * (1.0 - (5.0 / a).powi(2)).sqrt();
+    let corners = |z: f64| [[5.0, y, z], [-5.0, y, z], [0.0, -5.0, z]];
+    let mut w = Entities::default();
+    let line = |w: &mut Entities, p: [f64; 3], q: [f64; 3]| {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let o = w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]));
+        let u = w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0] / len, d[1] / len, d[2] / len));
+        let v = w.add(format!("VECTOR('',#{u},{len:?})"));
+        w.add(format!("LINE('',#{o},#{v})"))
+    };
+    let edge = |w: &mut Entities, from: usize, to: usize, curve: usize| w.add(format!("EDGE_CURVE('',#{from},#{to},#{curve},.T.)"));
+    let ellipse = |w: &mut Entities, z: f64| {
+        let p = w.axis([0.0, -b, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        w.add(format!("ELLIPSE('',#{p},{a:?},{b:?})"))
+    };
+    let plane = |w: &mut Entities, o: [f64; 3], n: [f64; 3], x: [f64; 3]| {
+        let p = w.axis(o, n, x);
+        w.add(format!("PLANE('',#{p})"))
+    };
+    let (vb, vt) = (corners(0.0).map(|p| w.vertex(p)), corners(h).map(|p| w.vertex(p)));
+    let arcs = [(0.0, vb), (h, vt)].map(|(z, v)| {
+        let e = ellipse(&mut w, z);
+        edge(&mut w, v[0], v[1], e)
+    });
+    let sides = [(0.0, vb), (h, vt)].map(|(z, v)| {
+        let p = corners(z);
+        let (l12, l20) = (line(&mut w, p[1], p[2]), line(&mut w, p[2], p[0]));
+        [edge(&mut w, v[1], v[2], l12), edge(&mut w, v[2], v[0], l20)]
+    });
+    let up = [0, 1, 2].map(|i| {
+        let l = line(&mut w, corners(0.0)[i], corners(h)[i]);
+        edge(&mut w, vb[i], vt[i], l)
+    });
+    let s = plane(&mut w, [0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let roof = w.face(&[(arcs[1], true), (sides[1][0], true), (sides[1][1], true)], s);
+    let s = plane(&mut w, [0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let floor = w.face(&[(arcs[0], false), (sides[0][1], false), (sides[0][0], false)], s);
+    let band = {
+        let profile = ellipse(&mut w, 0.0);
+        let d = w.add("DIRECTION('',(0.,0.,1.))");
+        let v = w.add(format!("VECTOR('',#{d},1.)"));
+        let s = w.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{profile},#{v})"));
+        w.face(&[(arcs[0], true), (up[1], true), (arcs[1], false), (up[0], false)], s)
+    };
+    let walls = [(1, 2, 0), (2, 0, 1)].map(|(from, to, k)| {
+        let (p, q) = (corners(0.0)[from], corners(0.0)[to]);
+        let len = (q[0] - p[0]).hypot(q[1] - p[1]);
+        let d = [(q[0] - p[0]) / len, (q[1] - p[1]) / len, 0.0];
+        let s = plane(&mut w, p, [d[1], -d[0], 0.0], d);
+        w.face(&[(sides[0][k], true), (up[to], true), (sides[1][k], false), (up[from], false)], s)
+    });
+    let text = w.solid(&[roof, floor, band, walls[0], walls[1]]);
+    assert_closed_solid(&text, 5, 5.0 * (5.0 + y) * h);
+    let body = &step_import(&text).unwrap().bodies[0].body;
+    let outline = body.outline_bounds();
+    let mesh = body.mesh(&crate::MeshTolerance { chord: body.size() * 1e-3, angle: Some(crate::DISPLAY_ANGLE) }).unwrap().bounds();
+    let held = outline.inflated(body.size() * 1e-6);
+    assert!(held.contains(mesh.min) && held.contains(mesh.max), "outline {outline:?} holds the mesh {mesh:?}");
+    assert!(outline.diagonal() <= mesh.diagonal() * 1.5, "outline {outline:?} is not much larger than the mesh {mesh:?}");
+}
+
 /// #13736: the edition an AP242 file declares is read, and a file whose edition is unknown is still
 /// read in full, with one warning about the file.
 #[test]
