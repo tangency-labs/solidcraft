@@ -1779,6 +1779,34 @@ pub struct GroundResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Ground or free several occurrences together, then solve the assembly once.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct GroundSelectedParams {
+    /// Occurrence ids to ground or free. Usually the current UI selection.
+    pub occurrences: Vec<u64>,
+    /// true grounds all, false frees all. Default: ground all if any are currently free,
+    /// otherwise free all.
+    #[serde(default)]
+    pub grounded: Option<bool>,
+}
+
+/// Result of grounding or freeing the selected occurrences as one operation.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GroundSelectedResult {
+    /// The unique occurrence ids changed by the operation, sorted ascending.
+    pub occurrences: Vec<u64>,
+    /// Whether all listed occurrences are grounded now.
+    pub grounded: bool,
+    /// Names of occurrences whose world placement changed in the solve.
+    pub moved: Vec<String>,
+    /// Joint errors and conflicts from the assembly-wide solve.
+    #[serde(flatten)]
+    pub solved: super::joints::SolveReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Place a component again (Paste as an instance): a new occurrence of the same component, which
 /// shares its contents, at the selected placement's transform (pending moves included) moved by
 /// `translate`. Give the `occurrence` to copy, or the `component`.
