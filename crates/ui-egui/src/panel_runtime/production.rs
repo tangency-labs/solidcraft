@@ -574,7 +574,7 @@ fn enable_production_for(app: &mut crate::SolveApp, window: &str, pop_out: Optio
     let defaults = crate::prefs::Prefs::default();
     let settings = pop_out.unwrap_or(&app.panel_layout_preferences);
     let placement = if settings.record.is_none() { &app.preferences } else { &defaults };
-    let layout = default_layout(app, placement, workspace.clone(), &registry)?;
+    let layout = default_layout(app, placement, workspace.clone(), &registry, false)?;
     let mut runtime = PanelRuntime::new(
         LayoutService::new(
             registry,
@@ -626,7 +626,7 @@ fn enable_production_for(app: &mut crate::SolveApp, window: &str, pop_out: Optio
     let mut catalogue = commands::InMemoryCatalogue::default();
     for (id, name, suffix) in WORKSPACES {
         let workspace = WorkspaceId::new(id)?;
-        let layout = default_layout(app, &defaults, workspace.clone(), integration.runtime().layout().registry())?;
+        let layout = default_layout(app, &defaults, workspace.clone(), integration.runtime().layout().registry(), true)?;
         catalogue.register_builtin(name, &LayoutEnvelope::new(layout), integration.runtime().layout().registry())?;
         catalogue.register_workspace(commands::WorkspaceDescriptor {
             id: workspace,
@@ -751,6 +751,39 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
     Ok(())
 }
 
+pub(crate) fn after_layout_replace(app: &mut crate::SolveApp, reset: bool) -> PanelResult<()> {
+    let Some(integration) = app.panel_runtime.as_ref() else { return Ok(()) };
+    if integration.production.is_none() {
+        return Ok(());
+    }
+    let layout = integration.runtime().layout().layout();
+    if reset && layout.workspace.0 == WORKSPACES[0].0 {
+        app.preferences.history_in_browser = false;
+    }
+    let browser_open = layout.instances.iter().find(|panel| panel.id.0 == Product::Browser.id()).map(|panel| panel.requested_open);
+    let history_open = layout.instances.iter().find(|panel| panel.id.0 == Product::History.id()).map(|panel| panel.requested_open);
+    if let Some(open) = browser_open {
+        app.ui.show_browser = open;
+    }
+    if let Some(open) = history_open {
+        app.ui.show_timeline = open;
+    }
+    refresh_production(app)
+}
+
+pub(crate) fn reopen_history_panel(app: &mut crate::SolveApp) -> PanelResult<()> {
+    app.preferences.history_in_browser = false;
+    app.ui.show_timeline = true;
+    if app.panel_runtime.is_some() {
+        refresh_production(app)?;
+        if let Some(integration) = app.panel_runtime.as_mut() {
+            integration.tick(&app.session)?;
+        }
+        crate::browser::reveal_shared_panel(app, Product::History.id());
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_placement_command(app: &mut crate::SolveApp, command: &str, params: &serde_json::Value) -> PanelResult<()> {
     match command {
         "view.history_layout" => {
@@ -759,8 +792,15 @@ pub(crate) fn apply_placement_command(app: &mut crate::SolveApp, command: &str, 
                 app.preferences.history_in_browser = true;
                 return Ok(());
             }
+            let width = params.get("width").and_then(serde_json::Value::as_f64).map(|width| width as f32);
+            let collapsed = params.get("collapsed").and_then(serde_json::Value::as_bool).or(dock.map(|_| false));
+            let empty_request = dock.is_none() && width.is_none() && collapsed.is_none();
+            let reopen = dock.is_some() || collapsed == Some(false) || (empty_request && !crate::timeline::panel_open(app));
             let was_combined = app.preferences.history_in_browser;
-            if dock.is_some() {
+            if reopen {
+                super::app::ensure_production(app)?;
+                reopen_history_panel(app)?;
+            } else if dock.is_some() {
                 app.preferences.history_in_browser = false;
             }
             let zone = match dock {
@@ -768,8 +808,6 @@ pub(crate) fn apply_placement_command(app: &mut crate::SolveApp, command: &str, 
                 Some("left" | "under_browser") => Some(Zone::Left),
                 _ => None,
             };
-            let width = params.get("width").and_then(serde_json::Value::as_f64).map(|width| width as f32);
-            let collapsed = params.get("collapsed").and_then(serde_json::Value::as_bool).or(dock.map(|_| false));
             let result = place_compatibly(app, &[(Product::History, zone)], dock == Some("under_browser"), width, collapsed);
             if result.is_err() {
                 app.preferences.history_in_browser = was_combined;
@@ -1345,15 +1383,29 @@ fn registry() -> PanelResult<PanelRegistry> {
     Ok(registry)
 }
 
-fn default_layout(app: &crate::SolveApp, placement: &crate::prefs::Prefs, workspace: WorkspaceId, registry: &PanelRegistry) -> PanelResult<Layout> {
+fn default_layout(
+    app: &crate::SolveApp,
+    placement: &crate::prefs::Prefs,
+    workspace: WorkspaceId,
+    registry: &PanelRegistry,
+    builtin: bool,
+) -> PanelResult<Layout> {
     let mut layout = Layout::empty(workspace);
-    let vertical = app.ui.show_timeline && placement.timeline_left;
+    let vertical = (builtin || app.ui.show_timeline) && placement.timeline_left;
     let stacked = vertical && placement.timeline_under_browser;
     let share = placement.browser_share;
     let share = if (0.05..=0.95).contains(&share) { share } else { 0.5 };
     for product in Product::ALL.iter().copied() {
         let id = InstanceId::new(product.id())?;
-        let requested_open = product != Product::Bom && product.visible(app);
+        let requested_open = if builtin {
+            match product {
+                Product::Browser | Product::History => true,
+                Product::Bom => false,
+                _ => product.visible(app),
+            }
+        } else {
+            product != Product::Bom && product.visible(app)
+        };
         let kind = PanelKind::new(product.kind())?;
         let spec = registry.get(&kind)?;
         let zone = product.default_zone(placement);

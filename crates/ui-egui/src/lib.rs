@@ -2408,6 +2408,18 @@ impl SolveApp {
                         browser::close_shared_panel(self, "browser");
                     }
                 }
+                // The History timeline bar is a panel of the layout: closing it from its host menu
+                // left no way back, so this command opens or closes it (#25216). Showing it also
+                // leaves History-in-Browser mode so the bar actually appears.
+                "view.timeline" => {
+                    let visible = v.get("visible").and_then(Value::as_bool).unwrap_or(!timeline::panel_open(self));
+                    if visible {
+                        let _ = panel_runtime::reopen_history_panel(self);
+                    } else {
+                        self.ui.show_timeline = false;
+                        browser::close_shared_panel(self, "history");
+                    }
+                }
                 "view.next_tab" | "view.previous_tab" => documents::cycle(self, id == "view.next_tab"),
                 "view.toolbar_reset_all" => toolbar_custom::reset_all(self),
                 "view.ribbon_tabs_only" => {
@@ -3228,6 +3240,7 @@ impl SolveApp {
                 | "view.ground_shadow"
                 | "view.navigation_bar"
                 | "view.browser"
+                | "view.timeline"
                 | "view.parts_library"
                 | "view.next_tab"
                 | "view.previous_tab"

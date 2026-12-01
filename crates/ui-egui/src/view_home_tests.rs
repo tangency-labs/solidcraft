@@ -535,6 +535,98 @@ fn a_double_toggle_of_the_browser_tree_leaves_it_open() {
     assert!(crate::browser::panel_open(&h.app), "the tree is open again");
 }
 
+/// Whether the panel layout holds the History timeline open, and how it is asked to be.
+fn timeline_layout_open(app: &crate::SolveApp) -> Option<bool> {
+    app.panel_runtime()
+        .and_then(|runtime| runtime.layout().layout().instances.iter().find(|panel| panel.id.0 == "history").map(|panel| panel.requested_open))
+}
+
+/// The History timeline bar closes from its own host menu, which left no way back; the View menu,
+/// Preferences › Layout, `view.history_layout`, and Reset Layout (`layout.reset`) all restore it
+/// (#25216).
+#[test]
+fn the_view_menu_and_layout_controls_bring_the_timeline_back() {
+    let mut h = Harness::new();
+    moved_block(&mut h);
+    // Close the History timeline through the panel command, as its own host menu does.
+    h.app.run("panel.close", json!({"target": {"type": "instance", "id": "history"}})).unwrap();
+    h.settle();
+    assert!(!crate::timeline::panel_open(&h.app), "the timeline starts closed");
+    assert_eq!(timeline_layout_open(&h.app), Some(false));
+    let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+    let echo = tr!(language, "ui.command_done", command = language.label(crate::command_label("view.timeline")));
+    h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
+    assert!(crate::scenario::rect_of("view:timeline").is_some(), "the View menu has the History timeline row");
+    for open in [true, false] {
+        let log = h.app.session.log.len();
+        h.step(&json!({"click":{"handle":"view:timeline"}})).unwrap();
+        h.settle();
+        assert_eq!(crate::timeline::panel_open(&h.app), open, "the row turns the timeline {open}");
+        assert!(h.app.session.log.iter().skip(log).any(|line| line == &echo), "the row runs the command: {echo}");
+    }
+    // The Layout preference brings the timeline back as well.
+    h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
+    h.call("ui.prefs", json!({"open":"Layout"}));
+    h.frames(4);
+    crate::prefs::reveal_preference(&mut h, "prefs:timeline");
+    let log = h.app.session.log.len();
+    h.step(&json!({"click":{"handle":"prefs:timeline"}})).unwrap();
+    h.settle();
+    assert!(crate::timeline::panel_open(&h.app), "the Layout setting brings the timeline back");
+    assert!(h.app.session.log.iter().skip(log).any(|line| line == &echo), "the setting runs the command: {echo}");
+}
+
+/// Two quick `view.timeline` toggles leave the timeline open again, and `view.history_layout` and
+/// `layout.reset` both restore a closed timeline (and clear History-in-Browser on reset) (#25216).
+#[test]
+fn timeline_toggle_history_layout_and_reset_layout_restore_a_closed_timeline() {
+    let mut h = Harness::new();
+    moved_block(&mut h);
+    assert_eq!(timeline_layout_open(&h.app), Some(true), "the timeline starts open in the layout");
+
+    // Double toggle reads the updated closed state before panels sync.
+    h.app.run("view.timeline", json!({})).unwrap();
+    assert!(!h.app.ui.show_timeline);
+    h.app.run("view.timeline", json!({})).unwrap();
+    assert!(h.app.ui.show_timeline);
+    assert_eq!(timeline_layout_open(&h.app), Some(true));
+    assert!(crate::timeline::panel_open(&h.app));
+
+    // Close via panel.close, then reopen via `view.history_layout` with no params (Command Search).
+    h.app.run("panel.close", json!({"target": {"type": "instance", "id": "history"}})).unwrap();
+    h.settle();
+    assert!(!crate::timeline::panel_open(&h.app));
+    h.app.run("view.history_layout", json!({})).unwrap();
+    h.settle();
+    assert!(crate::timeline::panel_open(&h.app) && h.app.ui.show_timeline, "empty view.history_layout reopens a closed timeline");
+
+    // Close again, then reopen and dock left via `view.history_layout {"dock": "left"}`.
+    h.app.run("panel.close", json!({"target": {"type": "instance", "id": "history"}})).unwrap();
+    h.settle();
+    assert!(!crate::timeline::panel_open(&h.app));
+    h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+    h.settle();
+    assert!(crate::timeline::panel_open(&h.app) && h.app.ui.show_timeline, "docking view.history_layout reopens a closed timeline");
+
+    // Close again, then restore via Reset Layout (`layout.reset`): syncs show_timeline back to true.
+    h.app.run("panel.close", json!({"target": {"type": "instance", "id": "history"}})).unwrap();
+    h.settle();
+    assert!(!h.app.ui.show_timeline);
+    assert!(!crate::panel_runtime::layout_preferences_view(&h.app).unwrap().default_matches);
+    h.app.run("layout.reset", json!({})).unwrap();
+    h.settle();
+    assert!(crate::timeline::panel_open(&h.app) && h.app.ui.show_timeline, "layout.reset restores a closed timeline");
+
+    // Switching History into the Browser enables Reset Layout, and layout.reset restores the bar.
+    h.app.run("view.history_layout", json!({"dock": "browser"})).unwrap();
+    h.settle();
+    assert!(h.app.preferences.history_in_browser && !crate::timeline::panel_open(&h.app));
+    assert!(!crate::panel_runtime::layout_preferences_view(&h.app).unwrap().default_matches);
+    h.app.run("layout.reset", json!({})).unwrap();
+    h.settle();
+    assert!(!h.app.preferences.history_in_browser && crate::timeline::panel_open(&h.app) && h.app.ui.show_timeline);
+}
+
 #[test]
 fn origin_axes_display_menu_and_preferences_share_an_opt_in_setting() {
     let mut h = Harness::new();

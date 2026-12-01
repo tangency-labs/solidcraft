@@ -18,6 +18,19 @@ use solidcraft_engine::doc::Document;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 
+/// Whether the History timeline bar is open now. The panel layout holds the effective state (a
+/// panel closed from its host menu keeps its instance with `requested_open` false), and the
+/// window's flag is the fallback for a layout without a History instance yet. While History is
+/// shown inside the Browser, the separate timeline bar is hidden.
+pub(crate) fn panel_open(app: &SolveApp) -> bool {
+    if app.preferences.history_in_browser {
+        return false;
+    }
+    app.panel_runtime()
+        .and_then(|runtime| runtime.layout().layout().instances.iter().find(|panel| panel.id.0 == "history").map(|panel| panel.requested_open))
+        .unwrap_or(app.ui.show_timeline)
+}
+
 /// Apply transport actions from the current marker; endpoints stay bounded, including an
 /// empty design. All orientations reach the same rollback command.
 pub(crate) fn run_transport(app: &mut SolveApp, control: crate::ui_kit::HistoryTransport) {

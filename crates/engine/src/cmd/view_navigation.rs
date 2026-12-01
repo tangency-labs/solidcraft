@@ -11,8 +11,8 @@ use crate::schema::view_navigation::{
     LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams, NavigationBarResult, NavigationTool,
     NavigatorParams, NormalToParams, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
     RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams, RenderStageResult, RibbonTabsOnly,
-    RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, ToolParams, ToolResult, ToolbarResetAll, ToolbarResetAllParams, VisualStyle,
-    VisualStyleParams, VisualStyleResult, ZoomTool,
+    RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult, ToolParams, ToolResult,
+    ToolbarResetAll, ToolbarResetAllParams, VisualStyle, VisualStyleParams, VisualStyleResult, ZoomTool,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Sel, Session};
@@ -32,6 +32,7 @@ const NORMAL_TO_CONTRACT: TypedContract<NormalToParams> = TypedContract::new();
 const RIBBON_TABS_ONLY_CONTRACT: TypedContract<RibbonTabsOnlyParams> = TypedContract::new();
 const TOOLBAR_RESET_ALL_CONTRACT: TypedContract<ToolbarResetAllParams> = TypedContract::new();
 const BROWSER_TREE_CONTRACT: TypedContract<BrowserTreeParams> = TypedContract::new();
+const TIMELINE_PANEL_CONTRACT: TypedContract<TimelinePanelParams> = TypedContract::new();
 const LAYOUT_CONTRACT: TypedContract<LayoutParams> = TypedContract::new();
 const HISTORY_LAYOUT_CONTRACT: TypedContract<HistoryLayoutParams> = TypedContract::new();
 const GRAPHICS_PRESET_CONTRACT: TypedContract<GraphicsPresetParams> = TypedContract::new();
@@ -79,6 +80,10 @@ CommandSpec::new("view.browser", "Browser Tree", crate::checked!("view.browser",
     .icon("list").noundo().doc_only()
     .contract(&BROWSER_TREE_CONTRACT).output(output_schema_for::<BrowserTreeResult>)
     .params("visible?: bool (omitted: toggle) → visible?; show or hide the Browser tree panel, the design's tree of components, bodies and sketches (window setting)"),
+CommandSpec::new("view.timeline", "History Timeline", crate::checked!("view.timeline", timeline_panel))
+    .icon("list").noundo().doc_only()
+    .contract(&TIMELINE_PANEL_CONTRACT).output(output_schema_for::<TimelinePanelResult>)
+    .params("visible?: bool (omitted: toggle) → visible?; show or hide the History timeline bar with the design's features (window setting)"),
 CommandSpec::new("view.fit", "Fit", crate::checked!("view.fit", fit))
     // F6 also fits: the window handles it itself (`keymap::RESERVED`), so End is the key that can change.
     .icon("fit").key("End").noundo().doc_only().any_part()
@@ -458,6 +463,19 @@ fn browser_tree(_s: &mut Session, p: &Value) -> Result<Value> {
     };
     let request: BrowserTreeParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
     serde_json::to_value(BrowserTreeResult { visible: request.visible, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// `view.timeline`: the History timeline bar is a window setting, so the engine only checks the
+/// request and echoes it. The window opens or closes the panel; the design is not changed.
+fn timeline_panel(_s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "view.timeline";
+    let p = match p {
+        Value::Null => json!({}),
+        Value::Object(_) => p.clone(),
+        _ => return Err(bad(cmd, "parameters must be an object")),
+    };
+    let request: TimelinePanelParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    serde_json::to_value(TimelinePanelResult { visible: request.visible, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn ribbon_tabs_only(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -913,6 +931,30 @@ mod tests {
             json!([]),
         ] {
             assert!(s.execute("view.browser", &params).is_err(), "{params}");
+        }
+        assert_eq!(s.doc.to_json(), before);
+        assert!(s.undo.is_empty());
+    }
+
+    #[test]
+    fn timeline_panel_echoes_the_request_without_editing_the_design() {
+        let mut s = Session::default();
+        let before = s.doc.to_json();
+        assert_eq!(s.execute("view.timeline", &json!({})).unwrap(), json!({}));
+        assert_eq!(s.execute("view.timeline", &Value::Null).unwrap(), json!({}));
+        for visible in [false, true] {
+            assert_eq!(s.execute("view.timeline", &json!({"visible": visible})).unwrap(), json!({"visible": visible}));
+        }
+        for params in [
+            json!({"visible": 0}),
+            json!({"visible": "true"}),
+            json!({"visible": null}),
+            json!({"visible": []}),
+            json!({"unexpected": true}),
+            json!(true),
+            json!([]),
+        ] {
+            assert!(s.execute("view.timeline", &params).is_err(), "{params}");
         }
         assert_eq!(s.doc.to_json(), before);
         assert!(s.undo.is_empty());
