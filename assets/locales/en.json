@@ -4669,6 +4669,8 @@
   "ui.selection_crumb_face": "Face",
   "ui.selection_crumb_edge": "Edge",
   "ui.selection_crumb_vertex": "Vertex",
+  "ui.selection_view_mates": "View Mates",
+  "ui.selection_no_mates": "No Mates",
   "prefs.recover_after_browser_leave": "Offer recovery after leaving this browser tab",
   "prefs.recover_after_browser_leave_tip": "When off, leaving this tab without the back/forward cache hides its autosave recovery offer, even if the browser skips its confirmation. Reloads still offer recovery. Keep unsaved work in this browser uses separate copies.",
   "prefs.region_pick_takes_holes": "A click inside a profile also picks the shapes inside it",
