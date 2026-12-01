@@ -5184,6 +5184,26 @@ fn a_short_edge_across_a_closed_splines_seam_is_that_edge_not_the_whole_curve() 
     }
 }
 
+/// The same short edge where the knots are far from even: the last 1 µm of the square is the knot
+/// span from 4 to 100, 96 % of the parameter range. The edge from 0.75 µm before the seam to
+/// 0.5 µm after it is at parameters 4 + 96 × 0.25 = 28 and 5e-4 / 10 = 5e-5, so it takes 72 % of
+/// the range and is still the 1.25 µm across the seam, not the rest of the square.
+#[test]
+fn a_short_edge_across_a_seam_is_short_however_its_knots_are_spaced() {
+    let square = BCurve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 100.0, 100.0],
+        points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0], [0.0, 1e-3, 0.0], [0.0, 0.0, 0.0]],
+    };
+    let (before, after) = ([0.0, 7.5e-4, 0.0], [5e-4, 0.0, 0.0]);
+    let m = open_or_closed(square, before, after, true, false, 1e-3).unwrap();
+    let [t0, t1] = m.interval;
+    assert!((t0 - 28.0).abs() < 1e-6 && (t1 - 100.00005).abs() < 1e-6, "{:?}", m.interval);
+    let c = CurveEval::new(&m.curve).unwrap();
+    for (t, p) in [(t0, before), (100.0, [0.0; 3]), (t1, after)] {
+        assert!(c.point(t).unwrap().dist(v3(p)) < 1e-9, "at {t}: {:?}", c.point(t));
+    }
+}
+
 /// A closed square of side 10, a knot span a side: its seam at the origin, its last side coming
 /// down x = 0 to it. A point `y` up that side is at parameter 4 - y / 10.
 fn closed_square() -> BCurve {

@@ -2082,6 +2082,10 @@ fn circle_edge(b: &crate::geom::BSplineCurve, ps: P3, pe: P3, same_sense: bool, 
 /// A spline or polyline: the vertices' parameters by projection. On an open curve the edge runs
 /// the way its vertices go; on a closed one (its ends coincide) the edge's sense decides, and a
 /// vertex at the seam takes whichever end the sense needs.
+/// Points taken along each knot span of a piece of a closed curve beside its seam, to see whether
+/// the piece stays at the seam ([`open_or_closed`]).
+const SEAM_PIECE_SAMPLES: usize = 8;
+
 fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool, tol: f64) -> R<Mapped> {
     let eval = CurveEval::new(&curve).map_err(|e| e.to_string())?;
     let Natural::Range(a, b) = curve.natural() else { return Err("a periodic spline".into()) };
@@ -2152,7 +2156,23 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         // ends to the seam would make them the whole curve too, so an end of theirs stays where
         // it is unless its parameter is the seam's, and the curve is started anew at the edge's
         // start below.
-        let short = start_near && end_near && (b - from) + (to - a) < from - to;
+        // Which of the two it is, is read from where its points lie, not from how much of the
+        // parameter range it takes: a knot span of any length may lie on the last µm of the
+        // curve. The few µm across the seam stay within the tolerance of the seam all along.
+        let at_seam = |lo: f64, hi: f64| -> bool {
+            let mut cuts = vec![lo];
+            cuts.extend(knots.iter().copied().filter(|k| *k > lo && *k < hi));
+            cuts.push(hi);
+            cuts.dedup();
+            cuts.windows(2).all(|w| {
+                let &[s, e] = w else { return false };
+                (0..=SEAM_PIECE_SAMPLES).all(|k| {
+                    let t = s + (e - s) * (k as f64 / SEAM_PIECE_SAMPLES as f64);
+                    eval.point(t).is_some_and(|p| p.dist(pa).min(p.dist(pb)) <= tol)
+                })
+            })
+        };
+        let short = start_near && end_near && at_seam(from, b) && at_seam(a, to);
         if start_at_end || (start_near && !short) {
             from = a;
         }
