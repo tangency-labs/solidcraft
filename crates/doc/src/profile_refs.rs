@@ -226,8 +226,9 @@ fn quoted(ids: &[String]) -> String {
 /// `None` when nothing plausibly matches.
 ///
 /// 1. All of its curves are still there and still close a loop on their own, but other curves
-///    now cut the region inside: the pieces inside that loop that touch it, whose union is the
-///    region that was picked (islands inside it stay holes, as they were).
+///    now cut the region inside: the pieces inside that loop that join up with it
+///    ([`joined_pieces`]: a piece bounded only by new curves too), whose union is the region that
+///    was picked (islands inside it stay holes, as they were).
 /// 2. Otherwise the profile whose outer loop shares the most of its curves, at least half of
 ///    them; a tie goes to the one with the fewest curves the loop did not have, and a tie left
 ///    after that is not guessed.
@@ -264,23 +265,16 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
         return None;
     }
     let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
-    let touches = |profile: &solidcraft_sketch::Profile| profile.outer_curves.iter().any(|id| stored.contains(id.as_str()));
     // 1. The loop alone still closes: take the pieces of the region it bounds.
     if stored.iter().all(|id| drawn(id)) {
         let loops = solidcraft_sketch::find_profiles(&alone_sketch(sketch, |id| stored.contains(id)));
         if let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
             && let Some(region) = loops.get(index).map(|profile| &profile.region)
         {
-            let pieces: Vec<usize> = ss
-                .profiles
-                .iter()
-                .enumerate()
-                .filter(|(_, profile)| touches(profile) && region.outer.contains(profile.region.interior_point()))
-                .map(|(index, _)| index)
-                .collect();
+            let pieces = joined_pieces(ss, |profile| region.outer.contains(profile.region.interior_point()), |id| stored.contains(id));
             if !pieces.is_empty() {
                 let note = format!(
-                    "the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it",
+                    "the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it ({ISLANDS})",
                     ss.name,
                     quoted(curves),
                     pieces.len()
@@ -741,12 +735,51 @@ fn alone_sketch(sketch: &solidcraft_sketch::Sketch, keep: impl Fn(&str) -> bool)
     alone
 }
 
+/// What the notes of [`joined_pieces`]' callers say of islands.
+const ISLANDS: &str = "islands inside it stay holes";
+
+/// The profiles of `ss` that `inside` places in the region the saved curves alone bound and that
+/// join up with those curves: a profile is taken when its outer loop has a saved curve, or a curve
+/// of the outer loop of a profile taken. A piece bounded only by new curves (a middle cell where
+/// new curves cross) shares them with the pieces around it, so it is taken. An island inside the
+/// region (a loop touching none of the curves around it, such as a hole the picked region had)
+/// shares no curve with an outer loop outside it, so it and everything inside it stay out: holes
+/// stay holes. Only curve ids are compared; the order is the profiles' order.
+fn joined_pieces(ss: &SolvedSketch, inside: impl Fn(&solidcraft_sketch::Profile) -> bool, saved: impl Fn(&str) -> bool) -> Vec<usize> {
+    use std::collections::BTreeMap;
+    let candidates: Vec<usize> = ss.profiles.iter().enumerate().filter(|(_, profile)| inside(profile)).map(|(index, _)| index).collect();
+    let outer = |index: usize| ss.profiles.get(index).map(|profile| profile.outer_curves.as_slice()).unwrap_or_default();
+    let mut by_curve: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for &index in &candidates {
+        for id in outer(index) {
+            by_curve.entry(id.as_str()).or_default().push(index);
+        }
+    }
+    let mut queue: Vec<usize> = candidates.iter().copied().filter(|&index| outer(index).iter().any(|id| saved(id))).collect();
+    let mut taken = BTreeSet::new();
+    let mut reached = BTreeSet::new();
+    while let Some(index) = queue.pop() {
+        if !taken.insert(index) {
+            continue;
+        }
+        for id in outer(index) {
+            if reached.insert(id.as_str())
+                && let Some(next) = by_curve.get(id.as_str())
+            {
+                queue.extend(next.iter().copied().filter(|other| !taken.contains(other)));
+            }
+        }
+    }
+    taken.into_iter().collect()
+}
+
 /// The pieces a sided pick's region was cut into, with a note saying so: when the curves of
-/// `want` are all still drawn and alone bound one region on those sides, every profile inside it
-/// that touches one of them (islands inside it stay holes, as for [`fallback_loop`]'s step 1).
-/// Together they are the region that was picked, even when no piece touches every saved curve; a
-/// piece on the other side of a saved curve lies outside it and is never taken. `None` when the
-/// curves alone bound no such region, or several, or no profile lies inside it.
+/// `want` are all still drawn and alone bound one region on those sides, the profiles inside it
+/// that join up with those curves ([`joined_pieces`]: a middle piece bounded only by new curves is
+/// taken, an island inside the region stays a hole, as for [`fallback_loop`]'s step 1). Together
+/// they are the region that was picked, even when no piece touches every saved curve; a piece on
+/// the other side of a saved curve lies outside it and is never taken. `None` when the curves
+/// alone bound no such region, or several, or no profile lies inside it.
 fn sided_pieces(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, CurveSide>) -> Option<(Vec<usize>, String)> {
     let sketch = &ss.sketch;
     if want.is_empty() || want.len() > 512 || ss.profiles.len() > 10_000 {
@@ -766,20 +799,12 @@ fn sided_pieces(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, Curve
     if regions.next().is_some() {
         return None;
     }
-    let pieces: Vec<usize> = ss
-        .profiles
-        .iter()
-        .enumerate()
-        .filter(|(_, profile)| {
-            profile.outer_curves.iter().any(|id| want.contains_key(id.as_str())) && region.contains(profile.region.interior_point())
-        })
-        .map(|(index, _)| index)
-        .collect();
+    let pieces = joined_pieces(ss, |profile| region.contains(profile.region.interior_point()), |id| want.contains_key(id));
     if pieces.is_empty() {
         return None;
     }
     let note = format!(
-        "the profile of {} that lies {} is cut by another curve now; using the {} pieces inside it",
+        "the profile of {} that lies {} is cut by another curve now; using the {} pieces inside it ({ISLANDS})",
         ss.name,
         sided_names(want),
         pieces.len()
