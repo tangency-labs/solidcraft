@@ -332,7 +332,10 @@ fn a_cone_apex_has_the_limit_normal_of_each_of_its_triangles() {
         );
         let exact = [c * h, s * h, r].map(|x| x / det::hypot(h, r));
         for &i in t.iter().filter(|&&i| apex(i)) {
-            worst = worst.max(angle(m.normals[i as usize], exact));
+            let off = angle(m.normals[i as usize], exact);
+            // `max` would pass over a NaN.
+            assert!(off.is_finite(), "apex normal {:?}", m.normals[i as usize]);
+            worst = worst.max(off);
             count += 1;
         }
     }
