@@ -11020,3 +11020,115 @@ fn tight_corner_testfillet01_r4_and_seam_continuity_report() {
         check_seams("convex box R=5", &part, 4, base_r2 - straight - corners);
     }
 }
+
+/// SolidCraft #24772: a slot cut into a ring using an intersection with a wide planar slab
+/// (±2000 or asymmetric [-500, 3500]) tilted at 60° produces exact-class fillets supported by
+/// that wide plane. Re-importing the filleted body through its record must keep the plane's
+/// exact placement so `adopt_definitions` / `check_exact_net` certifies every face without
+/// corner-derivation drift.
+#[test]
+fn fillet_on_slot_cut_by_wide_planar_sheet_reimports_and_certifies() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, revolve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let x_dir = [0.0, 0.0, -1.0];
+    let y_dir = [-0.866_025_403_784_438_6, 0.500_000_000_000_000_1, 0.0];
+    // normal = x_dir x y_dir
+    let normal = [0.500_000_000_000_000_1, 0.866_025_403_784_438_6, 0.0];
+    let pt_on = |u: f64, v: f64, w: f64| -> [f64; 3] {
+        [
+            u * x_dir[0] + v * y_dir[0] + w * normal[0],
+            u * x_dir[1] + v * y_dir[1] + w * normal[1],
+            u * x_dir[2] + v * y_dir[2] + w * normal[2],
+        ]
+    };
+    // Profile rotated -90° about +Z so a +180° revolve is symmetric about `y_dir`.
+    let pt_rot = |u: f64, v: f64| -> [f64; 3] {
+        [
+            u * x_dir[0] + v * normal[0],
+            u * x_dir[1] + v * normal[1],
+            u * x_dir[2] + v * normal[2],
+        ]
+    };
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let poly = |pts: &[[f64; 3]]| -> Vec<Curve> {
+        pts.iter()
+            .enumerate()
+            .map(|(i, &p)| line(p, pts[(i + 1) % pts.len()]))
+            .collect()
+    };
+
+    for (label, lo, hi) in [
+        ("symmetric_2000", -2000.0, 2000.0),
+        ("asymmetric_2000", -200.0, 2000.0),
+    ] {
+        let ring_prof = poly(&[
+            pt_on(15.0, 18.0, 0.0),
+            pt_on(30.0, 18.0, 0.0),
+            pt_on(30.0, 25.0, 0.0),
+            pt_on(15.0, 25.0, 0.0),
+        ]);
+        let ring = revolve(&ring_prof, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+
+        let slot_prof = poly(&[
+            pt_rot(19.0, 25.0),
+            pt_rot(26.0, 25.0),
+            pt_rot(26.0, 23.0),
+            pt_rot(21.0, 23.0),
+        ]);
+        let s_turn = revolve(&slot_prof, [0.0; 3], [0.0, 0.0, 1.0], PI, true).unwrap();
+
+        let rect = poly(&[
+            pt_on(lo, lo, -3.0),
+            pt_on(hi, lo, -3.0),
+            pt_on(hi, hi, -3.0),
+            pt_on(lo, hi, -3.0),
+        ]);
+        let slab = extrude(&rect, normal, 6.0, 0.0, DraftCorner::Round, true).unwrap();
+        let slot = boolean(s_turn, slab, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let part = boolean(ring, slot, BooleanOp::Subtract).unwrap().unwrap();
+
+        let picks = [
+            [-22.121_301_459_168_087, 9.307_637_737_137_805, -26.0],
+            [
+                -22.121_301_459_168_087,
+                9.307_637_737_137_805,
+                -20.000_331_283_678_435,
+            ],
+            [
+                -19.121_301_459_168_087,
+                14.503_790_159_844_437,
+                -20.000_331_283_678_435,
+            ],
+            [-19.121_301_459_168_087, 14.503_790_159_844_437, -26.0],
+        ];
+        let mut edges = Vec::new();
+        for p in picks {
+            let e = nearest_edge(&part, p);
+            if !edges.contains(&e) {
+                edges.push(e);
+            }
+        }
+        assert_eq!(edges.len(), 4, "{label}: expected 4 distinct slot edges");
+        let radii = vec![0.5; edges.len()];
+        blend(&part, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: fillet failed: {e}"));
+
+        let (record, _) = part
+            .to_record()
+            .unwrap_or_else(|e| panic!("{label}: to_record failed: {e}"));
+        let (reloaded, _) = Body::from_record(&record, true)
+            .unwrap_or_else(|e| panic!("{label}: re-import failed: {e}"));
+        let rep = reloaded.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{label}: reloaded body invalid: {rep}");
+        let v = reloaded.volume(1e-8).unwrap();
+        assert!(
+            rel(v, 14_112.683_576_307) < 1e-9,
+            "{label}: volume {v} vs expected 14112.683576307"
+        );
+    }
+}

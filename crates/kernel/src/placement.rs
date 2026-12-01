@@ -7,7 +7,8 @@
 //! parameters of the other geometry, and a reflection the orientation: those are a kernel
 //! operation, not this.
 use solidcore_record::brep::blend::{
-    BlendDefinition, BlendDefinitionRecord, NurbsCurveRecord, NurbsSurfaceRecord, ProceduralBlendRecord, RevolutionRecord, SupportRecord,
+    BlendDefinition, BlendDefinitionRecord, NurbsCurveRecord, NurbsSurfaceRecord, PlaneSupportRecord, ProceduralBlendRecord, RevolutionRecord,
+    SupportRecord,
 };
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMotion};
 use solidcore_record::brep::{Brep, Curve, Frame, Surface};
@@ -285,12 +286,20 @@ impl Rigid {
         Some(RevolutionRecord { origin: self.point(r.origin), x_axis, y_axis, radius: r.radius, semi_angle_deg: r.semi_angle_deg })
     }
 
+    /// The plane moved. `None` when the moved axes are not a frame: the support then keeps
+    /// no stored plane and reopens from its label.
+    fn plane(&self, p: &PlaneSupportRecord) -> Option<PlaneSupportRecord> {
+        let [x_axis, y_axis] = solidcore_ops::affine::orthonormal_axes(self.direction(p.x_axis), self.direction(p.y_axis)).ok()?;
+        Some(PlaneSupportRecord { origin: self.point(p.origin), x_axis, y_axis, uv_scale: p.uv_scale })
+    }
+
     fn support(&self, s: &SupportRecord) -> Option<SupportRecord> {
         Some(match s {
-            SupportRecord::Nurbs { kind, form, revolution } => SupportRecord::Nurbs {
+            SupportRecord::Nurbs { kind, form, revolution, plane } => SupportRecord::Nurbs {
                 kind: *kind,
                 form: self.nurbs_surface(form)?,
                 revolution: revolution.as_ref().and_then(|r| self.revolution(r)),
+                plane: plane.as_ref().and_then(|p| self.plane(p)),
             },
             SupportRecord::Blend(b) => {
                 let net = self.nurbs_surface(&b.net)?;

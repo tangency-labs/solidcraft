@@ -76,6 +76,21 @@ pub struct RevolutionRecord {
     pub semi_angle_deg: f64,
 }
 
+/// A plane the NURBS form was built from: its placement's origin and orthonormal axes,
+/// and the parameter scales along those axes. A reader uses it only where the form lies
+/// on that plane and reproduces its parametrisation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlaneSupportRecord {
+    /// The placement's origin, the point at `(u, v) = (0, 0)`.
+    pub origin: [f64; 3],
+    /// The placement's unit X axis.
+    pub x_axis: [f64; 3],
+    /// The placement's unit Y axis, square to [`Self::x_axis`].
+    pub y_axis: [f64; 3],
+    /// The parameter scales `[su, sv]` along `x_axis` and `y_axis`.
+    pub uv_scale: [f64; 2],
+}
+
 /// The analytic kind of a support, a label beside its NURBS form, which is the support's
 /// one geometric truth: the kernel derives the analytic surface from the form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -117,6 +132,9 @@ pub enum SupportRecord {
         /// The cone or cylinder the form was built from. None for any other surface.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revolution: Option<RevolutionRecord>,
+        /// The plane the form was built from. None for any other surface.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane: Option<PlaneSupportRecord>,
     },
     /// A procedural blend (nested, at most [`RECORD_MAX_DEPTH`] deep in all).
     Blend(Box<ProceduralBlendRecord>),
@@ -321,14 +339,29 @@ fn revolution_finite(r: &RevolutionRecord) -> bool {
         && r.semi_angle_deg.is_finite()
 }
 
+fn plane_finite(p: &PlaneSupportRecord) -> bool {
+    points_finite(&[p.origin, p.x_axis, p.y_axis])
+        && p.uv_scale[0].is_finite()
+        && p.uv_scale[1].is_finite()
+        && p.uv_scale[0] != 0.0
+        && p.uv_scale[1] != 0.0
+}
+
 fn validate_support_form(
     form: &NurbsSurfaceRecord,
     revolution: Option<&RevolutionRecord>,
+    plane: Option<&PlaneSupportRecord>,
     field: &'static str,
 ) -> Result<(), RecordError> {
     form.validate(field)?;
     if revolution.is_some_and(|r| !revolution_finite(r)) {
         return Err(refuse(field, "a cone or cylinder's numbers are finite"));
+    }
+    if plane.is_some_and(|p| !plane_finite(p)) {
+        return Err(refuse(
+            field,
+            "a plane's numbers are finite with non-zero scales",
+        ));
     }
     Ok(())
 }
@@ -447,8 +480,16 @@ impl ProceduralBlendRecord {
         for support in &d.supports {
             match support {
                 SupportRecord::Nurbs {
-                    form, revolution, ..
-                } => validate_support_form(form, revolution.as_ref(), "definition.supports")?,
+                    form,
+                    revolution,
+                    plane,
+                    ..
+                } => validate_support_form(
+                    form,
+                    revolution.as_ref(),
+                    plane.as_ref(),
+                    "definition.supports",
+                )?,
                 SupportRecord::Blend(b) => b.validate_at(depth + 1)?,
             }
         }
@@ -644,8 +685,11 @@ impl ExactRoundRecord {
         for support in &self.supports {
             match support {
                 SupportRecord::Nurbs {
-                    form, revolution, ..
-                } => validate_support_form(form, revolution.as_ref(), "supports")?,
+                    form,
+                    revolution,
+                    plane,
+                    ..
+                } => validate_support_form(form, revolution.as_ref(), plane.as_ref(), "supports")?,
                 SupportRecord::Blend(_) => {
                     return Err(refuse("supports", "an exact round's supports are faces"))
                 }
@@ -1139,8 +1183,11 @@ fn mixed_breaks_split(breaks: &[f64]) -> bool {
 fn corner_surface(s: &SupportRecord, field: &'static str) -> Result<(), RecordError> {
     match s {
         SupportRecord::Nurbs {
-            form, revolution, ..
-        } => validate_support_form(form, revolution.as_ref(), field),
+            form,
+            revolution,
+            plane,
+            ..
+        } => validate_support_form(form, revolution.as_ref(), plane.as_ref(), field),
         SupportRecord::Blend(_) => Err(refuse(field, "a corner's face is a NURBS form")),
     }
 }
@@ -1203,8 +1250,16 @@ impl CornerRecord {
                 for round in &r.rounds {
                     match &round.surface {
                         SupportRecord::Nurbs {
-                            form, revolution, ..
-                        } => validate_support_form(form, revolution.as_ref(), "rounds")?,
+                            form,
+                            revolution,
+                            plane,
+                            ..
+                        } => validate_support_form(
+                            form,
+                            revolution.as_ref(),
+                            plane.as_ref(),
+                            "rounds",
+                        )?,
                         SupportRecord::Blend(b) => b.validate()?,
                     }
                     if !round.end.is_finite() {
@@ -1256,8 +1311,16 @@ impl CornerRecord {
                 for b in &r.blends {
                     match b {
                         SupportRecord::Nurbs {
-                            form, revolution, ..
-                        } => validate_support_form(form, revolution.as_ref(), "blends")?,
+                            form,
+                            revolution,
+                            plane,
+                            ..
+                        } => validate_support_form(
+                            form,
+                            revolution.as_ref(),
+                            plane.as_ref(),
+                            "blends",
+                        )?,
                         SupportRecord::Blend(b) => b.validate()?,
                     }
                 }
@@ -1576,8 +1639,11 @@ impl FootBlendRecord {
         for support in &self.supports {
             match support {
                 SupportRecord::Nurbs {
-                    form, revolution, ..
-                } => validate_support_form(form, revolution.as_ref(), "supports")?,
+                    form,
+                    revolution,
+                    plane,
+                    ..
+                } => validate_support_form(form, revolution.as_ref(), plane.as_ref(), "supports")?,
                 SupportRecord::Blend(_) => {
                     return Err(refuse("supports", "a foot blend's supports are faces"))
                 }
