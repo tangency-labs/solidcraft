@@ -119,7 +119,10 @@ fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Result<B
     if kernel == crate::loopback::NAME {
         return crate::loopback::restore(stored);
     }
-    let _ = stored;
+    // A kernel the composition root registered reads back what it stored.
+    if let Some(held) = crate::route::held_kernel::run("restore a stored body", |k| if k.backend().0 == kernel { k.restore(stored) } else { None }) {
+        return Ok(Body::held(held));
+    }
     Err(invalid(format!("a body of the kernel `{kernel}`, which this build does not have")))
 }
 

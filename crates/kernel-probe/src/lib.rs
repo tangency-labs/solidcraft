@@ -24,8 +24,8 @@ use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigi
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind, HeldEdge,
-    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody,
-    UnitNormal, Validity,
+    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive,
+    StoredBody, UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -288,6 +288,12 @@ impl HeldBody for ProbeBox {
         Some(Ok(Validity::Valid))
     }
 
+    fn mass(&self) -> Option<Result<HeldMass, BackendError>> {
+        let [dx, dy, dz] = [0, 1, 2].map(|k| self.max[k] - self.min[k]);
+        let centroid = [0, 1, 2].map(|k| (self.min[k] + self.max[k]) / 2.0);
+        Some(Ok(HeldMass { volume: dx * dy * dz, area: 2.0 * (dx * dy + dy * dz + dz * dx), centroid }))
+    }
+
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
         self.history.clone().map(Ok)
     }
@@ -425,6 +431,18 @@ impl HeldKernel for ProbeKernel {
                 .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>)
                 .ok_or_else(|| BackendError::Invalid("a box needs finite corners apart on every axis".into())),
         )
+    }
+
+    fn restore(&self, stored: &StoredBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        if stored.version != VERSION {
+            return Some(Err(BackendError::Invalid(format!("a body of {}, not {VERSION}", stored.version))));
+        }
+        let values: Vec<f64> = stored.bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
+        let body = match values[..] {
+            [a, b, c, d, e, f] if stored.bytes.len() == 48 => ProbeBox::new([a, b, c], [d, e, f]),
+            _ => None,
+        };
+        Some(body.map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>).ok_or_else(|| BackendError::Invalid("not a probe box".into())))
     }
 
     fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: BoolOp) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
