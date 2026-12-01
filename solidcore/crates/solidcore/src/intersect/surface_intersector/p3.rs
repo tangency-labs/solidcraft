@@ -63,6 +63,13 @@
 //!   ([`SurfaceIntersector::add_deferred_touching_points`]). A crossing curve through
 //!   it that runs along the boundary curve it lies on is that touch and gives way to it
 //!   ([`SurfaceIntersector::runs_along_boundary`]).
+//! - **Points on a seam** (not upstream, solidcraft#19261). A point of a traced curve lies
+//!   on the seam of a closed direction only where the intersection does. A boundary
+//!   solution that is the seam's closest approach to the other surface, which it passes
+//!   without meeting, is no start point (`BoundaryPointClass::beside_seam`, part 2; a
+//!   degenerate one is a touching point as upstream). A corrected point of
+//!   `ComputeNextPoint` on a seam the curve runs along is solved again to rounding, and
+//!   the root inside the domain is taken (`root_beside_seam`).
 //! - **Dead code.** The face edge branch of `FindBoundaryStartPoints`
 //!   (`static constexpr bGWCAddEdgeThroughPoints = FALSE`: target curves beyond the
 //!   four natural boundaries, `ApproximateCurve` of non-B-spline targets, through
@@ -982,7 +989,18 @@ impl SurfaceIntersector<'_> {
 
         // Set bIsDegenerate = TRUE: a degenerate point xsect curve (status ignored
         // upstream, passed on as the fork does)
-        let is_degenerate = self.classify_boundary_start_point_intersection(k, &tsp)?;
+        let class = self.classify_boundary_point(k, &tsp)?;
+        let is_degenerate = class.degenerate;
+        // Not upstream (solidcraft#19261): a seam's closest approach to the other surface
+        // is no point of the intersection, so no start point. Taken for one, the trace
+        // passed through it (`TestPoint` snaps to a start point on a boundary the curve
+        // runs along), and the curve's UV image then lay on the seam at a point the
+        // intersection never reaches. The curve it runs beside is traced from its own
+        // start points, or found as an interior curve. A degenerate one stays the touching
+        // point upstream makes of it.
+        if class.beside_seam && !is_degenerate {
+            return Ok(());
+        }
 
         // when a degenerate point not on an output curve yet: classify it at the end
         if is_degenerate && !self.is_point_on_curve(k, tsp.crv_pos(), &out.curves_3d, None)? {
@@ -1291,6 +1309,12 @@ impl SurfaceIntersector<'_> {
             }
         }
 
+        // Not upstream (solidcraft#19261): on a seam the curve runs along, only where the
+        // intersection is (`root_beside_seam`)
+        if let Some(uvs) = self.root_beside_seam(k, next_uvs, &prev_tsp, &previous_uv)? {
+            next_uvs = uvs;
+        }
+
         // compute actual step to guess step
         let guess_step = guess_uv0 - prev_tsp.uv_pos(s0);
         let actual_step = next_uvs[0] - prev_tsp.uv_pos(s0);
@@ -1369,6 +1393,75 @@ impl SurfaceIntersector<'_> {
         res.deviation_found = acc.deviation_found;
         res.angle_found_rad = Some(acc.angle_found_rad);
         Ok(res)
+    }
+
+    /// Not upstream (solidcraft#19261): the intersection point beside a seam, for the
+    /// corrected UV points `uvs` of a trace step from `prev`, when they lie on the seam of a
+    /// closed direction that runs along the curve there
+    /// ([`SurfaceIntersector::on_seam_along_curve`]) and the intersection does not.
+    ///
+    /// [`SurfaceIntersector::refine_point`] solves to `this_approx_tol_3d` and clamps its
+    /// answer to the domains, so a guess the step's clipping put on the seam, already within
+    /// that tolerance of both surfaces, comes back as it went in: a point of the seam, which
+    /// need not be a point of the intersection. Where the curve crosses the seam that is its
+    /// end, to the tolerance. Where it runs along the seam inside the domain (a wall that
+    /// passes the seam's plane 7e-8 away) the trace took the seam's point, whose tangents,
+    /// read off two surface points that are not one point, led out of the domain: the trace
+    /// stopped there as at a boundary, and the piece of the curve beyond was never traced.
+    ///
+    /// The same solve, in the same plane, is run again to the rounding of the points
+    /// (`SM_EFF_ZERO` scaled by their size), without the boundary solves. A root inside
+    /// both domains and off their seams is the curve's point, and the trace goes on from it.
+    /// A root on a seam (the curve does touch or cross it there), one outside a domain, or
+    /// no root leaves the points as they are. `None` then, and when the points are on no
+    /// such seam or cannot be evaluated.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] and a cancellation.
+    fn root_beside_seam(
+        &self,
+        k: &Kernel,
+        uvs: [Point2; 2],
+        prev: &TsectPnt,
+        previous_uv: &[Point2],
+    ) -> Result<Option<[Point2; 2]>> {
+        let on_seam = |uvs: [Point2; 2]| {
+            self.uv_on_seam(SrfIndex::First, uvs[0]) || self.uv_on_seam(SrfIndex::Second, uvs[1])
+        };
+        if !on_seam(uvs) {
+            return Ok(None);
+        }
+        // the corrected point's own values: its tangent against the seam's
+        let mut on = TsectPnt::zeroed();
+        on.point_type = IntersectionPointType::Unknown;
+        if ignored(self.compute_point_values(k, uvs, &mut on, Some(prev), None))?.is_none()
+            || on.point_type != IntersectionPointType::Crossing
+            || !self.on_seam_along_curve(&on)
+        {
+            return Ok(None);
+        }
+        let rounding = EFF_ZERO * (1.0 + on.crv_pos().max_dimension());
+        let solved = super::p1::surface_local_surface_intersect(
+            k,
+            self.surface(SrfIndex::First),
+            &self.uv_domains[0],
+            self.surface(SrfIndex::Second),
+            &self.uv_domains[1],
+            rounding,
+            uvs[0],
+            uvs[1],
+            Some(prev.crv_deriv()),
+            Some(previous_uv),
+            false,
+        );
+        let Some((true, [u0, v0, u1, v1])) = ignored(solved)? else {
+            return Ok(None);
+        };
+        let root = [Point2::new(u0, v0), Point2::new(u1, v1)];
+        let inside = self.uv_domains[0].contains_point(root[0], 0.0)
+            && self.uv_domains[1].contains_point(root[1], 0.0);
+        Ok((inside && !on_seam(root)).then_some(root))
     }
 
     /// Whether the refined UV points `uvs` reach `pole`'s pole: on its degenerate boundary

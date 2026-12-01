@@ -2643,7 +2643,7 @@ impl Assembly<'_> {
             BCurve::Spline { .. } | BCurve::RationalSpline { .. } => x,
             curve => {
                 let c = CurveEval::new(curve).map_err(|m| m.to_string())?;
-                let Some(t) = crate::topology::project(&c, lo, hi, &[], p) else { return Ok(None) };
+                let Some(t) = crate::topology::project(&c, lo, hi, &[], p, false) else { return Ok(None) };
                 if !c.point(t).is_some_and(|q| q.dist(p) <= self.tol) {
                     return Ok(None);
                 }
