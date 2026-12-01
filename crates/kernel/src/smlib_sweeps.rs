@@ -333,7 +333,8 @@ mod imp {
                 _ => Err(not_one()),
             })
             .collect::<Result<Vec<_>>>()?;
-        let c = solidcore_ops::sweep::join_loft_pieces(&pieces).map_err(|_| not_one())?;
+        let c = solidcore_ops::sweep::join_loft_pieces(&pieces)
+            .map_err(|e| KernelError::Invalid(format!("the pieces of one curve cannot be joined: {e}")))?;
         Ok(ops_nurbs(c))
     }
 
