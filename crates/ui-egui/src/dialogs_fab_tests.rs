@@ -121,6 +121,31 @@ fn each_style_sends_the_settings_it_reads() {
     assert!(matches!(params(app, &k, &[]), Err(Problem::Field(e)) if e.starts_with("Sheet thickness:")));
 }
 
+/// Keep sends nothing (the command's default), Drop all only `loose`, Drop below `loose` and its
+/// area; the area row shows only for Drop below.
+#[test]
+fn the_loose_pieces_choice_sends_only_the_keys_it_reads() {
+    let mut h = with_box();
+    open(&mut h);
+    assert!(shown("Loose pieces") && !shown("Smallest piece kept"));
+    let p = { let k = form(&mut h).clone(); params(&h.app, &k, &[]) }.unwrap();
+    assert!(p.get("loose").is_none() && p.get("loose_area").is_none(), "{p}");
+    form(&mut h).loose = 2;
+    h.frames(2);
+    assert!(!shown("Smallest piece kept"));
+    let p = { let k = form(&mut h).clone(); params(&h.app, &k, &[]) }.unwrap();
+    assert_eq!(p["loose"], "drop_all");
+    assert!(p.get("loose_area").is_none(), "{p}");
+    form(&mut h).loose = 1;
+    form(&mut h).loose_area = "2.5 cm²".into();
+    h.frames(2);
+    assert!(shown("Smallest piece kept"));
+    let p = { let k = form(&mut h).clone(); params(&h.app, &k, &[]) }.unwrap();
+    assert_eq!((p["loose"].clone(), p["loose_area"].clone()), (json!("drop_below"), json!(250.0)));
+    form(&mut h).loose_area = "lots".into();
+    assert!(matches!({ let k = form(&mut h).clone(); params(&h.app, &k, &[]) }, Err(Problem::Field(e)) if e.starts_with("Smallest piece kept:")));
+}
+
 #[test]
 fn the_form_takes_as_many_dowels_as_the_recipe() {
     let h = Harness::new();
@@ -254,6 +279,15 @@ fn warnings_are_worded_by_their_code() {
     let mut v = result();
     v["warnings"] = json!([{"code": "never_cross", "message": "x"}, {"code": "something_new", "message": "Something new"}]);
     assert_eq!(warnings(&h.app, &v), ["The two sets of slices never cross: nothing holds them together", "Something new"]);
+    v["warnings"] = json!([
+        {"code": "loose_dropped", "message": "x", "part": "L3", "pieces": 1, "area": 900.0},
+        {"code": "loose_dropped", "message": "x", "part": "L4", "pieces": 2, "area": 2400.0}
+    ]);
+    let mm2 = |v: f64| crate::prefs::show_mm(&h.app, v, 2);
+    assert_eq!(
+        warnings(&h.app, &v),
+        [format!("L3: 1 loose piece ({}) was left out", mm2(900.0)), format!("L4: 2 loose pieces ({}) were left out", mm2(2400.0))]
+    );
 }
 
 #[test]
