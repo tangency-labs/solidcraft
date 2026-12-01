@@ -1,6 +1,7 @@
 //! `inspect.interference`: the mesh pre-filter, the bodies it must not clear, and the budget.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -697,6 +698,29 @@ fn measure_overlap_stops_when_deadline_expires() {
     assert!(matches!(active, super::Outcome::Hit(h) if (h.volume_mm3 - 500.0).abs() < 1e-6), "active deadline must find the 500 mm³ overlap");
 }
 
+/// #2665: the overlap of an eccentric pin and its bore is a circular crescent.
+/// Opening the bore with a slot removes the entire crescent, even though the bodies'
+/// bounding boxes still overlap. The pin must not be reported as interfering.
+#[test]
+fn a_slot_through_the_bore_clears_an_eccentric_pin() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 9, "base": [0, 0, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 9, "base": [0.1, 0, -2], "operation": "new", "body_name": "Pin"}));
+    let r = run(&mut s, "inspect.interference", json!({"bodies": ["Plate", "Pin"]}));
+    // Independent reference: the crescent area is 2R² asin(d / (2R)) + (d/2) sqrt(4R² - d²).
+    // R = 3 mm, d = 0.1 mm, overlap height = 5 mm.
+    let want = 2.999_861_105_323_5;
+    assert_eq!(r["count"], 1, "{r}");
+    assert_eq!(r["unchecked"].as_array().map(Vec::len), Some(0), "{r}");
+    assert!((f(&r["interferences"][0]["volume_mm3"]) - want).abs() < 1e-4, "{r}: expected {want}");
+    // Every point in the crescent has x > d/2, so the slot covers it completely.
+    run(&mut s, "solid.box", json!({"length": 4, "width": 8, "height": 7, "corner": [0, -4, -1], "operation": "cut", "targets": ["Plate"]}));
+    let r = run(&mut s, "inspect.interference", json!({"bodies": ["Plate", "Pin"]}));
+    assert_eq!(r["count"], 0, "{r}");
+    assert_eq!(r["unchecked"].as_array().map(Vec::len), Some(0), "{r}");
+}
+
 /// Whole-body overlap verification rejects a fabricated 100%-volume overlap for a Ø12 x 2 disk
 /// sitting inside a Ø12.4 x 4.2 pocket (all interior points of the disk classify strictly outside
 /// the pocketed housing), while accepting a genuine 100%-volume overlap when the same disk is
@@ -897,4 +921,29 @@ fn whole_body_overlap_contradicted_rejects_partial_overlap_claiming_entire_body(
     let mut partial_mass = screw_mass.clone();
     partial_mass.volume = screw_mass.volume * 0.15;
     assert_eq!(super::impossible_overlap(&partial_mass, screw, plate), None);
+}
+
+/// A surface body cutting through a solid is never passed as clear: its pair is listed under
+/// `unchecked` as an open body. A closed pair beside it is still intersected.
+#[test]
+fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [3, -5, 5], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let line = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    // A closed pair: a second box sharing 5 x 10 x 5 mm with the block, away from the strip.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [18, -5, 5], "operation": "new", "body_name": "Cube"}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    let unchecked = i["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|r| r.starts_with("open body")) && u["b"].is_string()),
+        "the strip through the block must be reported, not cleared: {i}"
+    );
+    assert_eq!(i["count"], 1, "{i}");
+    assert!(i["pairs_intersected"].as_u64().unwrap_or(0) >= 1, "{i}");
+    let got = f(&i["interferences"][0]["volume_mm3"]);
+    assert!((got - 250.0).abs() < 1e-3 * 250.0, "{got}: {i}");
 }

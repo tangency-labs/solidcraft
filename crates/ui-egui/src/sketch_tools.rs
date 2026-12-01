@@ -1507,6 +1507,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         dim_history: Vec::new(),
         dims_stage: usize::MAX,
         dims_focus: false,
+        square: false,
         arc_turn: 0.0,
         lined: Vec::new(),
         chain: Default::default(),

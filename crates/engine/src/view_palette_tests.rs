@@ -2,8 +2,8 @@
 //! while `solidcraft-cli snapshot`, MCP screenshots and thumbnails keep [`Palette::DEFAULT`].
 
 use super::*;
-use serde_json::json;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource};
 
 /// #4214: the grid's fade is at full strength in the middle of the view, and gone before the

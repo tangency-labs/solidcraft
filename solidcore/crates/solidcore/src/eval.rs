@@ -29,6 +29,7 @@ pub mod forms_view_queries;
 pub mod geometry;
 pub mod hole_stacks;
 pub mod label;
+pub mod machinability;
 pub mod normal_section;
 pub mod outline;
 pub mod pcurve;
@@ -44,6 +45,7 @@ pub mod sphere;
 pub mod spline;
 pub mod surface;
 pub mod surface_plan;
+pub mod sweep_along;
 pub mod uv;
 pub mod vec;
 

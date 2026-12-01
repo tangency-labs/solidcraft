@@ -95,8 +95,26 @@ Each shown image, canvas or decal, becomes one more `<visual>` of the link:
   warning. An image made partly transparent in SolidCraft (`opacity` below 1) is written
   opaque, with a warning.
 
+## Kinematics
+
+By default the model is one link. With `kinematics: true`, or `expand_linked: true` (which
+implies it), the export writes every link and joint: `fixed`, `continuous`, `revolute` and
+`prismatic` joints with limits, effort, velocity and dynamics, and inertial, visual and collision
+per link. `expand_linked` also reads linked child documents as for the URDF
+([Linked sub-assemblies](urdf.md#linked-sub-assemblies)), naming elements
+by the occurrence path, sanitized (`Arm:1/Shoulder` is `Arm_1_Shoulder`). `pose` is `current`
+(default) or `reference` (all joints at zero, moved into their limits);
+limits are written relative to the pose. `static` then defaults to false. The reply carries
+`links`, `joints` and a `report`. SDF 1.9 has no mimic: motion links are only warned about.
+Decals are not written in this form, and `bodies` cannot be combined with it.
+A model that is not static is held to the world by a fixed joint on its root link (`world_to_<link>`)
+when the design grounds at least one occurrence; a design with nothing grounded (a mobile robot, a
+drone) has no such joint and stays free. A link or joint SDFormat reserves a name for (`world`,
+`__model__`) is written `world_link` or `world_joint`, `model_link`, with a warning; links and
+joints are siblings in SDF, so no name is given twice between them.
+
 ## Not covered
 
-- Joints and moving parts: the model is one link. Export a URDF (docs/urdf.md) for a robot.
+- Joints and moving parts, unless `kinematics` or `expand_linked` is set: the model is one link.
 - A decal on a curved face: a decal lies on a plane.
 - Body textures other than decals (render setups' images and optics).

@@ -22,6 +22,9 @@ pub(crate) struct HeldCell {
     /// The record once made, and why the body did not give one when it did not.
     made: OnceLock<(Arc<Brep>, Option<String>)>,
     reads: AtomicU64,
+    /// The topology the kernel gave, numbered into canonical order, once asked for; `None` when
+    /// it gives none or gives one that does not hold together (the record answers then).
+    topology: OnceLock<Option<(crate::topology::Topology, crate::topology::Numbering)>>,
 }
 
 impl std::fmt::Debug for HeldCell {
@@ -32,7 +35,33 @@ impl std::fmt::Debug for HeldCell {
 
 impl HeldCell {
     pub(crate) fn new(body: Arc<dyn HeldBody>) -> HeldCell {
-        HeldCell { body, made: OnceLock::new(), reads: AtomicU64::new(0) }
+        HeldCell { body, made: OnceLock::new(), reads: AtomicU64::new(0), topology: OnceLock::new() }
+    }
+
+    /// The body's topology in canonical indices, walked once from what its kernel gives
+    /// ([`HeldBody::topology`]) and kept; `None` when the kernel gives none, or gives one that does
+    /// not hold together or panics giving it (logged): the caller reads the record then.
+    pub(crate) fn topology(&self) -> Option<&crate::topology::Topology> {
+        self.topology
+            .get_or_init(|| {
+                let given = crate::guard("held body topology", || match self.body.topology() {
+                    None => Ok(None),
+                    Some(t) => crate::topology::canonical(&t.map_err(crate::KernelError::from)?).map(Some),
+                });
+                given.unwrap_or_else(|e| {
+                    log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());
+                    None
+                })
+            })
+            .as_ref()
+            .map(|(t, _)| t)
+    }
+
+    /// The canonical index of each of the kernel's ids, from the same walk as
+    /// [`HeldCell::topology`]; `None` when that gives none.
+    pub(crate) fn numbering(&self) -> Option<&crate::topology::Numbering> {
+        self.topology()?;
+        self.topology.get().and_then(Option::as_ref).map(|(_, n)| n)
     }
 
     /// The record, exported the first time it is read; every read counted at `at`. A body that
@@ -467,5 +496,103 @@ mod tests {
         assert!(mesh_of(edge, Some(1)).is_err_and(|e| e.to_string().contains("past its faces")));
         let nan = solidcraft_kernel_api::HeldMesh { positions: vec![[f64::NAN; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], ..tri };
         assert!(mesh_of(nan, None).is_err());
+    }
+
+    /// A body a kernel outside this tree holds (the probe kernel, built against the kernel
+    /// interface alone) is counted, framed, edged and named by the router from what that kernel
+    /// gives in its own ids, and the router never asks it for a record: the probe refuses to give
+    /// one and counts the ask. Its answers match solidcore's box of the same corners.
+    #[test]
+    fn a_body_an_outside_kernel_holds_is_read_with_no_record() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let (lo, hi) = ([1.0, 2.0, 3.0], [11.0, 22.0, 33.0]);
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new(lo, hi).unwrap()));
+        let probe = || body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        let solid = crate::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 8));
+        assert_eq!(body.outline_bounds(), solid.exact_bounds().unwrap());
+        assert_eq!(crate::merged_topology(&body).unwrap(), crate::merged_topology(&solid).unwrap());
+        assert!(crate::seam_flags(&body, &solidcraft_geom::Mesh::default()).iter().all(|s| !s), "a box has no seams");
+        for e in 0..12 {
+            assert_eq!(crate::whole_edge(&body, e), vec![e], "edge {e} is a whole edge");
+        }
+        let lengths = |b: &Body| {
+            let mut l: Vec<u64> = b.edges(1e-3).unwrap().iter().map(|e| (e.length * 1e6).round() as u64).collect();
+            l.sort_unstable();
+            l
+        };
+        assert_eq!(lengths(&body), lengths(&solid));
+        let corners = |b: &Body| {
+            let mut c: Vec<[i64; 3]> =
+                (0..8).map(|v| b.vertex_point(v).unwrap()).map(|p| [p.x, p.y, p.z].map(|x| (x * 1e6).round() as i64)).collect();
+            c.sort_unstable();
+            c
+        };
+        assert_eq!(corners(&body), corners(&solid));
+        let near = body.edge_lines().nearest(Vec3::new(6.0, 2.0, 3.0)).unwrap();
+        let exact = body.edge_exact(near).unwrap();
+        assert!(matches!(exact.curve, solidcore_record::brep::Curve::Line { .. }), "the edge nearest a point on an edge is that line");
+        assert_eq!(body.ray_tolerance(), 1e-7);
+        assert_eq!(crate::offset::with_same_surface(&body, &[0]), vec![0], "no other face lies on its plane");
+        assert_eq!(probe().exports(), 0, "the router asked the probe for a record: {:?}", record_reads().sites);
+    }
+
+    /// A kernel the composition root hands the router makes the boxes it is asked for, held in
+    /// its own form; the operations it does not take run on solidcore as before.
+    #[test]
+    fn a_registered_kernel_makes_the_primitives_it_takes() {
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        let (boxed, ball) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            (crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap(), crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0).unwrap())
+        });
+        let probe = boxed.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).expect("the probe kernel holds the box");
+        assert_eq!((boxed.face_count(), boxed.edge_count()), (6, 12));
+        assert!(ball.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME), "a sphere is solidcore's");
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+        // Outside the scope the router is solidcore alone again.
+        let plain = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        assert!(plain.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME));
+    }
+
+    /// Two boxes the registered kernel holds are intersected by that kernel: the result is held
+    /// by it and carries its history renumbered over both operands, and no record of any of the
+    /// three is asked for. Boxes apart leave nothing.
+    #[test]
+    fn a_registered_kernel_intersects_the_bodies_it_holds() {
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+            let b = crate::box_solid(Vec3::new(5.0, 0.0, 2.0), Vec3::new(20.0, 10.0, 8.0)).unwrap();
+            let both = crate::boolean(&a, &b, crate::BoolOp::Intersect).unwrap().unwrap();
+            let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
+            assert_eq!(probe(&both), Some(0), "the probe holds the result: {:?}", record_reads().sites);
+            let bounds = both.outline_bounds();
+            assert_eq!((bounds.min, bounds.max), (Vec3::new(5.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 8.0)));
+            let history = both.history().expect("the kernel's history, renumbered");
+            assert_eq!((history.operands, history.faces.len(), history.edges.len()), (2, 6, 12));
+            assert_eq!((probe(&a), probe(&b)), (Some(0), Some(0)), "{:?}", record_reads().sites);
+            let apart = crate::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 1.0, 1.0)).unwrap();
+            assert!(crate::boolean(&a, &apart, crate::BoolOp::Intersect).unwrap().is_none(), "boxes apart share nothing");
+        });
+    }
+
+    /// A kernel outside the tree names the faces its rays meet by its own ids; the router
+    /// numbers them, so a pick names the face that lies there, and asks no record.
+    #[test]
+    fn a_ray_at_a_probe_box_names_the_face_it_meets() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]).unwrap()));
+        let (distance, face) = body.raycast_face(Vec3::new(5.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0)).unwrap();
+        assert!((distance - 20.0).abs() < 1e-9, "{distance}");
+        let plane = body.planar_face(face).expect("the face met is a plane");
+        let normal = plane.x.cross(plane.y);
+        assert!((Vec3::new(5.0, 5.0, 30.0) - plane.origin).dot(normal).abs() < 1e-9, "face {face} lies at the top");
+        assert!(normal.z > 0.5, "face {face} faces up, out of the box");
+        let hits = body.face_hits_by_ray([5.0, 5.0, 50.0], [0.0, 0.0, -1.0]).unwrap();
+        assert_eq!(hits.iter().map(|h| h.face).collect::<Vec<_>>().first(), Some(&face));
+        assert!(hits.iter().all(|h| h.face < 6), "every face numbered: {hits:?}");
+        assert!(body.contains(Vec3::new(1.0, 1.0, 1.0)) && !body.contains(Vec3::new(-1.0, 1.0, 1.0)));
+        let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
     }
 }

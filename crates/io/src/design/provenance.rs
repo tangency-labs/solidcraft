@@ -1168,6 +1168,7 @@ mod tests {
                 components: Vec::new(),
                 skip: Vec::new(),
                 records: None,
+                body_index: None,
             },
             None,
         )
@@ -1357,6 +1358,7 @@ mod tests {
                 height: "5".into(),
                 operation: solidcraft_doc::Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
