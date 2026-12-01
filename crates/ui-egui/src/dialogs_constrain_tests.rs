@@ -36,6 +36,34 @@ fn plate_and_block() -> SolveApp {
     SolveApp::new(s, Services::default())
 }
 
+/// A grounded shaft and a free collar, for the Concentric Mate's Lock Rotation option.
+fn shaft_and_collar() -> SolveApp {
+    let mut s = Session::default();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("component.activate", json!({"component":"root"}));
+    run("component.create", json!({"name":"Shaft"}));
+    run("solid.cylinder", json!({"base":[0,0,0],"axis":[0,0,1],"radius":5,"height":20,"operation":"new"}));
+    run("component.activate", json!({"component":"root"}));
+    run("component.create", json!({"name":"Collar"}));
+    run("solid.cylinder", json!({"base":[50,10,30],"axis":[0,0,1],"radius":5,"height":10,"operation":"new"}));
+    run("component.activate", json!({"component":"root"}));
+    run("occurrence.ground", json!({"occurrence":"Shaft:1","grounded":true}));
+    run("occurrence.move", json!({"occurrence":"Collar:1","axis":[0,0,1],"angle":"27 deg","origin":[50,10,30]}));
+    SolveApp::new(s, Services::default())
+}
+
+/// Pick the cylindrical walls of the shaft and collar in the Constrain dialog.
+fn picked_cylinders(app: &mut SolveApp) {
+    app.start("assembly.constraint.create");
+    let mut d = app.dialog.take().unwrap();
+    for (i, p) in [Vec3::new(5.0, 0.0, 10.0), Vec3::new(55.0, 10.0, 35.0)].into_iter().enumerate() {
+        d.active = i;
+        let pick = face(app, p);
+        d.pick(&app.session, pick);
+    }
+    app.dialog = Some(d);
+}
+
 /// A pick of the face a point of the exact geometry lies on (the nearest face of any body).
 fn face(app: &SolveApp, p: Vec3) -> Sel {
     let st = app.session.world_state().unwrap();
@@ -153,6 +181,40 @@ fn two_faces_picked_make_a_mate() {
     let d = app.dialog.as_ref().unwrap();
     let cmds = preview_commands(&app, d).unwrap();
     assert!(crate::dialogs_assembly::world_preview(&app.session, &cmds, COLORS).is_some(), "the constraint is previewed on the placed model");
+}
+
+
+#[test]
+fn concentric_mate_dialog_exposes_lock_rotation_and_loads_its_saved_state() {
+    let mut app = shaft_and_collar();
+    picked_cylinders(&mut app);
+    form(&mut app).lock_rotation = true;
+
+    let d = app.dialog.as_ref().unwrap();
+    let commands = apply_commands(&app, d).unwrap();
+    assert_eq!(commands[0].0, "assembly.constraint.create");
+    assert_eq!(commands[0].1["type"], "concentric");
+    assert_eq!(commands[0].1["lock_rotation"], true);
+    for (cmd, params) in commands {
+        app.run(&cmd, params).unwrap();
+    }
+    let joint = app.session.doc.assembly.joints.first().unwrap();
+    assert_eq!(joint.constraint, Some(Constraint::Concentric));
+    assert_eq!(joint.kind, joints::JointKind::Slider, "the saved lock is represented by a slider along the shared axis");
+
+    let id = joint.id;
+    app.start("assembly.constraint.create");
+    let mut d = app.dialog.take().unwrap();
+    let mut active = d.active;
+    if let Kind::Assembly(Asm::Constrain(f)) = &mut d.kind {
+        load(&app, f, &mut d.inputs, &mut active, id);
+        assert!(f.lock_rotation, "editing an already locked concentric mate restores the checkbox state");
+        f.lock_rotation = false;
+    }
+    app.dialog = Some(d);
+    let commands = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].0, "assembly.constraint.edit");
+    assert_eq!(commands[0].1["lock_rotation"], false);
 }
 
 /// The status line reads the preview's reply while a rule is previewed, and the saved design
