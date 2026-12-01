@@ -20791,12 +20791,12 @@ fn plane_out_of_range(units: &str) -> String {
 }
 
 /// If the target contains the axis, revolve directly to its first crossing. Otherwise sweep to
-/// the first extremum of signed plane distance, then retain the sketch side. Every point of a
-/// one-sided region shares a starting radial ray, so its signed distance along the orbit differs
-/// only by an axial constant and a positive radial scale. At the extremum the entire region has
-/// had one chance to cross the target; nothing has crossed back.
+/// the first extremum of signed plane distance, then retain the sketch side. The angle is
+/// [`solidcore_ops::revolve_plane::sweep_to_plane`]. Every point of a one-sided region shares a
+/// starting radial ray, so at the extremum the region has had one chance to cross the target.
 fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec2, Vec2), target: &Plane) -> Result<Vec<Traced>> {
     use kernel::history::{Change, FaceOrigin};
+    use solidcore_ops::revolve_plane::{Fallback, SweepToPlane};
 
     let pivot = ss.plane.to_world(origin);
     // The half-space tool needs a finite distance from the plane's origin to the revolved body.
@@ -20804,120 +20804,80 @@ fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec
         return Err(DocError::Kernel(kernel::KernelError::HalfSpaceOutOfRange));
     }
     let normal = target.normal();
-    let axis_world = ss.plane.dir_to_world(axis).normalized().ok_or_else(|| DocError::Invalid("the revolve axis has no direction".into()))?;
-    // Use the direct sweep only when the axis is in the plane to floating-point roundoff.
-    // A small tilt can put the cap off the target over the height of a large profile.
-    let roundoff = 4.0 * f64::EPSILON;
-    let through_axis = normal.dot(axis_world).abs() <= roundoff && target.height(pivot).abs() <= (roundoff * (pivot - target.origin).len()).min(1e-8);
+    // The axis is the same for every region, including when none is selected.
+    if matches!(
+        solidcore_ops::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, &Region2::default(), target.origin, normal),
+        SweepToPlane::Invalid
+    ) {
+        return Err(DocError::Invalid("the revolve axis has no direction".into()));
+    }
     let misses = || DocError::Invalid("the plane is out of reach for the revolved profile".into());
+    let too_close = || DocError::Invalid("the plane is too close to the profile to build the thin solid between them".into());
     let mut out = Vec::new();
     for region in regions {
-        // A witness on the actual boundary chooses a side. The Boolean's unchanged start
-        // cap below then verifies the *whole* profile was on the chosen side. A nonzero
-        // projection of a profile segment of degree at most nine cannot vanish at ten
-        // distinct parameters (circle arcs meet a line at most twice).
-        let degree = solidcore_record::MAX_BEZIER_DEGREE;
-        let points = || region.outer.segs.iter().flat_map(|seg| (0..=degree).map(|i| ss.plane.to_world(seg.point_at(i as f64 / degree as f64))));
-        let tangent = ss.plane.normal();
-        let radial = tangent.cross(axis_world);
-        let mut radial_distances = points().map(|p| (p - pivot).dot(radial)).filter(|distance| distance.abs() > 1e-8);
-        let side = if through_axis {
-            // The revolve builder can snap a corner just across the axis onto it.
-            radial_distances.max_by(|a, b| a.abs().total_cmp(&b.abs()))
-        } else {
-            radial_distances.next()
-        }
-        .ok_or_else(|| DocError::Invalid("the profile lies on the revolve axis".into()))?;
-        let radial = radial * side.signum();
+        let decision = solidcore_ops::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, region, target.origin, normal);
         let build = |sweep| -> Result<Traced> {
             let body = kernel::revolve(&ss.plane, std::slice::from_ref(region), origin, axis, sweep)?.pop().ok_or_else(misses)?;
             Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(region)).tool(body, None))
         };
-        if through_axis {
-            // Positive rotation follows the sketch normal. For a plane through the axis the
-            // signed distance is radius times a*cos(angle) + b*sin(angle), so the first crossing
-            // is shared by all radii and lies within a half turn.
-            let (a, b) = (normal.dot(radial), normal.dot(tangent));
-            // Allow for rounding in the dot product when the two planes coincide.
-            if a.abs() <= roundoff {
-                return Err(DocError::Invalid("the starting profile lies in the target plane".into()));
-            }
-            // Snapping the profile onto the axis can change its radial side. Test the
-            // first crossing for each ray, with the end cap facing the side it enters.
-            let direct = [-a.signum(), a.signum()].into_iter().find_map(|end_side| {
-                let tool = build(a.abs().atan2(end_side * b)).ok()?;
-                kernel::has_sweep_end_cap_at(&tool.body, target, end_side > 0.0).then_some(tool)
-            });
-            if let Some(tool) = direct {
-                out.push(tool);
-                continue;
-            }
-            // A first crossing turned through less than the revolve builder's smallest angle is
-            // a plane nearer the profile's own plane than it resolves, not one out of reach.
-            if a.abs().atan2(b.abs()) < 2e-6 {
-                return Err(DocError::Invalid("the plane is too close to the profile to build the thin solid between them".into()));
-            }
-        }
-        let start = points()
-            .map(|p| target.height(p))
-            .find(|height| height.abs() > 1e-8)
-            .ok_or_else(|| DocError::Invalid("the starting profile lies in the target plane".into()))?;
-        let toward = normal * -start.signum();
-        let (a, b) = (toward.dot(radial), toward.dot(tangent));
-        let turn = a.hypot(b);
-        if turn <= 1e-9 {
-            return Err(misses());
-        }
-        let sweep = b.atan2(a).rem_euclid(std::f64::consts::TAU);
-        if !(1e-6..std::f64::consts::TAU - 1e-9).contains(&sweep) {
-            // The turn to the extremum is below what the builder resolves. If any point of the
-            // profile reaches the plane by then (its toward-distance, f at the start plus its
-            // radius times the gain `turn - a` of the best turn, is not negative), the plane
-            // is nearer the profile than the builder resolves; otherwise it is out of reach.
-            let reached = points().any(|p| {
-                let gain = (p - pivot).dot(radial) * (turn - a);
-                -start.signum() * target.height(p) + gain >= -1e-9
-            });
-            return Err(if reached {
-                DocError::Invalid("the plane is too close to the profile to build the thin solid between them".into())
-            } else {
-                misses()
-            });
-        }
-        let tool = build(sweep)?;
         // The sweep did reach the plane, so a part the cut leaves empty is a plane nearer the
-        // profile than the kernel resolves, not one out of reach.
-        let too_close = || DocError::Invalid("the plane is too close to the profile to build the thin solid between them".into());
-        let trimmed = half_space_traced(&tool, target, start > 0.0, "end")?.ok_or_else(too_close)?;
-        if !kernel::has_cap_at(&trimmed.body, target, 0.0, tool.body.size()) {
-            return Err(misses());
-        }
-        // Inspect the source cap identities. At exactly 180 degrees the start and far caps
-        // share a support plane, so comparing the planes cannot tell the two apart.
-        let source = tool.body.history().ok_or_else(misses)?;
-        let history = trimmed.body.history().ok_or_else(misses)?;
-        let mut kept_start = false;
-        for face in &history.faces {
-            for from in &face.origins {
-                if let FaceOrigin::Face { operand: 0, face: index } = *from
-                    && let Some(original) = source.faces.get(index)
-                {
-                    if original.origins.contains(&FaceOrigin::Cap { end: true }) {
-                        return Err(misses());
-                    }
-                    if original.origins.contains(&FaceOrigin::Cap { end: false }) {
-                        if face.change != Change::Kept {
-                            return Err(DocError::Invalid("the plane crosses the starting profile".into()));
+        // profile than the kernel resolves, not one out of reach. At exactly 180 degrees the
+        // start and far caps share a support plane, so the source cap identities tell them apart.
+        let finish = |sweep, start_positive| -> Result<Traced> {
+            let tool = build(sweep)?;
+            let trimmed = half_space_traced(&tool, target, start_positive, "end")?.ok_or_else(too_close)?;
+            if !kernel::has_cap_at(&trimmed.body, target, 0.0, tool.body.size()) {
+                return Err(misses());
+            }
+            let source = tool.body.history().ok_or_else(misses)?;
+            let history = trimmed.body.history().ok_or_else(misses)?;
+            let mut kept_start = false;
+            for face in &history.faces {
+                for from in &face.origins {
+                    if let FaceOrigin::Face { operand: 0, face: index } = *from
+                        && let Some(original) = source.faces.get(index)
+                    {
+                        if original.origins.contains(&FaceOrigin::Cap { end: true }) {
+                            return Err(misses());
                         }
-                        kept_start = true;
+                        if original.origins.contains(&FaceOrigin::Cap { end: false }) {
+                            if face.change != Change::Kept {
+                                return Err(DocError::Invalid("the plane crosses the starting profile".into()));
+                            }
+                            kept_start = true;
+                        }
                     }
                 }
             }
+            if !kept_start {
+                return Err(DocError::Invalid("the plane crosses the starting profile".into()));
+            }
+            Ok(trimmed)
+        };
+        match decision {
+            SweepToPlane::Invalid => return Err(DocError::Invalid("the revolve axis has no direction".into())),
+            SweepToPlane::OnAxis => return Err(DocError::Invalid("the profile lies on the revolve axis".into())),
+            SweepToPlane::ProfileInPlane => return Err(DocError::Invalid("the starting profile lies in the target plane".into())),
+            SweepToPlane::TooClose => return Err(too_close()),
+            SweepToPlane::OutOfReach => return Err(misses()),
+            SweepToPlane::Extremum(end) => out.push(finish(end.radians, end.start_positive)?),
+            SweepToPlane::ThroughAxis { attempts, fallback } => {
+                // Snapping the profile onto the axis can change its radial side. Test the
+                // first crossing for each ray, with the end cap facing the side it enters.
+                let direct = attempts.into_iter().find_map(|(radians, end_positive)| {
+                    let tool = build(radians).ok()?;
+                    kernel::has_sweep_end_cap_at(&tool.body, target, end_positive).then_some(tool)
+                });
+                if let Some(tool) = direct {
+                    out.push(tool);
+                    continue;
+                }
+                match fallback {
+                    Fallback::TooClose => return Err(too_close()),
+                    Fallback::Extremum(end) => out.push(finish(end.radians, end.start_positive)?),
+                }
+            }
         }
-        if !kept_start {
-            return Err(DocError::Invalid("the plane crosses the starting profile".into()));
-        }
-        out.push(trimmed);
     }
     if out.is_empty() {
         return Err(DocError::Invalid("no profile selected".into()));

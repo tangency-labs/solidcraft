@@ -1127,7 +1127,14 @@ pub fn has_sweep_end_cap_at(body: &Body, plane: &Plane, positive: bool) -> bool 
         .filter_map(|(i, _)| body.planar_face(i))
         .any(|cap| {
             let outward = cap.normal();
-            (outward.dot(normal) > 0.0) == positive && outward.cross(normal).len() <= 1e-12 && plane.height(cap.origin).abs() <= tol
+            solidcore_ops::revolve_plane::sweep_end_cap_faces(
+                [cap.origin.x, cap.origin.y, cap.origin.z],
+                [outward.x, outward.y, outward.z],
+                [plane.origin.x, plane.origin.y, plane.origin.z],
+                [normal.x, normal.y, normal.z],
+                positive,
+                tol,
+            )
         })
 }
 
