@@ -97,6 +97,19 @@ pub(crate) fn supports_selection_toolbar(app: &SolveApp) -> bool {
         && !crate::drawing_workspace::active(app)
 }
 
+/// Open a placed part at the selected assembly transform. Native linked parts use the
+/// existing Edit in Place workflow; internal/STEP-backed placements use an embedded view.
+pub(crate) fn open_part_in_position(app: &mut SolveApp, path: Vec<u64>) -> Result<(), String> {
+    let placement = app.session.occurrence_placement(&path).map_err(|e| e.to_string())?;
+    match app.session.doc.links.get(&placement.component) {
+        Some(link) if link.step_names.is_none() => {
+            crate::edit_in_place::open_in_position(app, placement.component, path);
+            Ok(())
+        }
+        _ => crate::documents::open_embedded_part(app, &path),
+    }
+}
+
 /// Optional commands a user can pin beside the breadcrumb and suggested-command row.
 pub(crate) const EXTRA: &[(&str, &str)] = &[
     ("ui.isolateOccurrence", "Isolate"),
@@ -105,6 +118,7 @@ pub(crate) const EXTRA: &[(&str, &str)] = &[
     ("ui.properties", "Properties"),
     ("ui.export", "Export…"),
     ("ui.viewOccurrenceMates", "View Mates"),
+    ("ui.openPartInPosition", "Open Part in Position"),
 ];
 
 /// The commands that take the session's selection, in toolbar order: constraints with the
