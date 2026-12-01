@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use solidcore_ops::cap::{is_face_on_plane, is_point_on_plane};
 use solidcore_record::Vec3;
-use solidcore_record::brep::Curve;
+use solidcore_record::brep::{Curve, Loop};
 use solidcraft_geom::Aabb3;
 
 use crate::assemble::{AFace, AUse, Assembly};
@@ -612,6 +612,15 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
             } else if keep.len() == 1 {
                 dropped.insert(*v);
             }
+        }
+        // A vertex loop has no edge use, so the corner solve cannot move it. Refuse a heal
+        // that would leave one at the old point while moving or dropping its shared vertex.
+        let detached = rec.faces.iter().enumerate().find(|(fi, face)| {
+            !del.contains(fi)
+                && face.loops.iter().any(|lp| matches!(lp, Loop::Vertex { vertex } if moved.contains_key(vertex) || dropped.contains(vertex)))
+        });
+        if let Some((fi, _)) = detached {
+            return Ok(Err(fail(format!("healing the gap would detach a vertex loop on face {fi}"))));
         }
         let q = size * 1e-7;
         let mut shared = Shared { q, vertices: HashMap::new(), lines: HashMap::new() };
@@ -1427,6 +1436,19 @@ mod tests {
         assert_eq!(back.face_count(), 6);
         assert_eq!(back.unmeshed_faces(), 0);
         assert_eq!(back.classify_point(Vec3::new(20.0, 1.0, 5.0)).unwrap(), crate::PointClass::Inside);
+        // The notch apex also serves as a point boundary of the top face. Healing must not
+        // detach that vertex loop from the edges that meet it.
+        let mut record = crate::brep_record(&notched).unwrap();
+        let apex = [20.0, 5.0, 10.0];
+        let pole = record.vertices.iter().position(|v| v.point.into_iter().zip(apex).all(|(a, b)| (a - b).abs() < 1e-7)).unwrap() as u32;
+        let top = notched.nearest_face(Vec3::new(10.0, 10.0, 10.0)).unwrap().1;
+        record.faces[top].loops.push(solidcore_record::brep::Loop::Vertex { vertex: pole });
+        let with_pole = crate::Body::from_record(record.canonical().unwrap().brep).unwrap();
+        let result = delete_faces(&with_pole, &sides);
+        assert!(
+            result.is_err_and(|err| err.to_string().contains("would detach a vertex loop")),
+            "the heal must refuse to detach the top face's vertex loop"
+        );
         // A V groove along x across the top: mouth y 5..15 at z = 10, apex at z = 5.
         let cutter = crate::convex_polyhedron(&[
             half(Vec3::new(-1.0, 0.0, 0.0), 1.0),
