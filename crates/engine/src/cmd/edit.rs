@@ -1873,6 +1873,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -2066,6 +2067,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.from_curved_level") {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
+    keep_scale_thread_records(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
@@ -3304,6 +3306,15 @@ fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after:
     }
 }
 
+/// A Scale keeps its thread-record marker through an edit or a redefine, in both directions: the
+/// format step sets it on a Scale saved before scaled bodies dropped their thread records, and no
+/// command sets or clears it.
+fn keep_scale_thread_records(before: &Feature, after: &mut Feature) {
+    if let (FeatureKind::Scale { keeps_thread_records: was, .. }, FeatureKind::Scale { keeps_thread_records, .. }) = (&before.kind, &mut after.kind) {
+        *keeps_thread_records = *was;
+    }
+}
+
 /// An old design's To, From and To2 picks keep their older reading (`pick_clamped`: moved clear of the
 /// face's edges) through an edit or a redefine that keeps every one of them as it was; a pick made again
 /// is a new pick, kept exactly where it was made, as a new extrude's is.
@@ -3676,6 +3687,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         };
         trial.doc_mut().remove_occurrences(&removed.into_iter().collect());
     }
+    // A box moved or pasted into a turned component keeps its turn through an edit of its size:
+    // the edit rebuilds it square to the component, which would swing it (and its holes) back.
+    if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. }) = (&old.kind, &mut new.kind) {
+        *after = *before;
+    }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
     }
@@ -3714,8 +3730,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // To Object out of an extrude that had none takes the new rule (#19671): what the old
     // extent had to say about the body it runs to was about nothing.
     if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind)
-        && after.to.is_some()
-        && before.to.is_some()
+        && (after.to.is_some() || after.to2.is_some())
+        && (before.to.is_some() || before.to2.is_some())
         && params.get("to_body_apart").is_none()
     {
         after.to_body_apart = before.to_body_apart;
@@ -3742,6 +3758,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
+    keep_scale_thread_records(&old, &mut new);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
@@ -4021,8 +4038,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
-    let warning =
-        if rolled_back { r.get("warning").and_then(Value::as_str).map(str::to_string) } else { s.model.result(id).and_then(|r| r.warning.clone()) };
+    // A legacy Scale keeps its thread records, but the trial built it with the marker off and
+    // its warning says they were dropped; the warning comes from a build with the marker back on.
+    let legacy_scale = rolled_back && matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Scale { keeps_thread_records: true, .. }));
+    let warning = if legacy_scale {
+        let mut built = s.scratch();
+        built.doc_mut().marker = None;
+        built.refresh();
+        built.model.result(id).and_then(|r| r.warning.clone())
+    } else if rolled_back {
+        r.get("warning").and_then(Value::as_str).map(str::to_string)
+    } else {
+        s.model.result(id).and_then(|r| r.warning.clone())
+    };
     // Report the trial's rebuild, plus anything the session still had to compute itself (a kept
     // result its budget dropped); `s.model`'s own counters would only report the reuse (#5694).
     let note = rolled_back.then(|| {

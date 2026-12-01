@@ -119,7 +119,8 @@ impl BodyEdges {
 /// The edge of a body a stored edge name finds: the edge with that name; else the one edge
 /// between the faces it names exactly (see [`exactly`]). A numbered name (`~k`) was one of
 /// several edges between its faces, told apart only by where they lay, so the one edge left
-/// between them is it only where the reference's point still lies on it. A name whose faces no
+/// between them is it only where the reference's point still lies on it; where several are left
+/// and none has its number, the one the point lies on (see [`retied_piece`]). A name whose faces no
 /// edge's faces answer to at all, one of them gone from a feature that is still there, is the edge
 /// of the other face the reference's point lies on, clear of its ends (see [`renamed_edge`]).
 /// A name with a face named after neighbours it no longer has, or answering to several faces, is
@@ -183,10 +184,30 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"))
         }
         [i] => exact(*i),
-        _ => {
-            resuffixed_edge(b, &m, &faces, wanted, near, false).map(resuffixed).unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge")))
-        }
+        _ => resuffixed_edge(b, &m, &faces, wanted, near, false)
+            .map(resuffixed)
+            .or_else(|| numbered.then(|| retied_piece(b, &m, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
+            .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
     }
+}
+
+/// The piece a numbered edge name (`~k`) meant when its number finds no edge, but several edges
+/// still lie between the faces it names exactly (`cands`): the one the reference's point lies
+/// on, clear of its ends (see [`edge_through`]), named `wanted` today but for its own number
+/// (`names`, the body's edge names). Such pieces were told apart only by where they
+/// lay, and how many there are depends on how a build splits the curve they share: a counterbore
+/// rim that a build left in fifteen same-named pieces is left in fewer since #22623 merges what a
+/// boolean cut apart, so a design saved before names a number past the last. The point was
+/// picked on the piece the number was given to, and the piece through it now holds it, whole or
+/// as part of a longer one. A point on no piece, at the end of one (where two meet), or on an
+/// edge between other faces says nothing, and the name stays lost. So does a piece between
+/// faces that only answer to the name's as numbered siblings (`top#2` for a saved `top#1`): the
+/// edge's own number told it apart from that one, and the saved number is not its (#22418).
+fn retied_piece(b: &ModelBody, m: &Mesh, names: &[String], cands: &[usize], wanted: &str, near: Vec3) -> Option<usize> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    edge_through(b, m, near).filter(|i| cands.contains(i) && names.get(*i).is_some_and(|n| strip_edge_number(n) == wanted))
 }
 
 /// Edge name `name` without the numbers that tell its faces apart from tied pieces of the same
@@ -1412,14 +1433,15 @@ impl FaceHit {
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         use solidcraft_kernel::{Members, point_closest};
         let b = st.bodies.get(self.body)?;
-        let record = b.body.record();
+        let topology = b.body.topology();
         let tolerance = on_tolerance(b);
         let nearest = point_closest(p, &b.body, Members::Faces(&[self.face])).ok()??;
         if nearest.distance <= tolerance {
             return Some(p);
         }
-        let edges: Vec<usize> =
-            record.edges.iter().enumerate().filter(|(_, e)| e.uses.iter().any(|u| u.face as usize == self.face)).map(|(i, _)| i).collect();
+        let edges: Vec<usize> = (0..topology.edge_count())
+            .filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == self.face)))
+            .collect();
         let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
         Some(if clear { nearest.to } else { self.pick_point(st, p) })
     }
@@ -1430,7 +1452,7 @@ impl FaceHit {
 /// 1e-7. [`FaceHit::exact_pick`] keeps a pick this near its face and moves one this near an edge of it clear
 /// of the edge; the extrude's edge pick reads a pick this near an edge as on it, so the two agree.
 pub(crate) fn on_tolerance(b: &ModelBody) -> f64 {
-    b.body.record().tolerance.max(1e-7)
+    b.body.tolerance().max(1e-7)
 }
 
 /// The incentre and inradius of triangle abc (`None`: degenerate).
@@ -1807,7 +1829,48 @@ pub(crate) fn face_resolved_on_body(st: &ModelState, body_index: usize, name: &s
 /// [`resuffixed_level_face`]. A feature that works on the face's material (a shell, an offset
 /// face, a draft) still uses [`locate_face_on_body`] and refuses split or un-split faces.
 pub fn locate_level_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
-    locate_face_on_body(st, body, name, p).or_else(|| split_face_piece(st, name, p)).or_else(|| resuffixed_level_face(st, body, name, p))
+    locate_face_on_body(st, body, name, p)
+        .or_else(|| split_face_piece(st, name, p))
+        .or_else(|| resuffixed_level_face(st, body, name, p))
+        .or_else(|| numbered_level_face(st, body, name, p))
+}
+
+/// For a surface-level reference saved under a numbered piece (`stem#k`, `stem#[…]#k`: only its
+/// number told it from pieces nothing else told apart): the one face of that stem the saved point
+/// `p` lies on. An edit can leave the face whole again, or split it otherwise, so the number ranks
+/// other pieces or none; every piece of a face lies on that face's surface, so the face of the
+/// stem that holds the point is at the level the pick stood for. Prefers the target `body` (when
+/// named) before scanning all solid bodies, as [`locate_face_on_body`] does. `None` without a
+/// point, for any other name, or when the point lies on no face of the stem or on several.
+fn numbered_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() {
+        return None;
+    }
+    let (core, _) = crate::history_names::instance_suffix(name);
+    let (_, number) = core.rsplit_once('#')?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let search = |bodies: &[(usize, &ModelBody)]| -> Option<FaceHit> {
+        let mut on = bodies.iter().flat_map(|&(bi, b)| {
+            let names = naming::names(b);
+            (0..names.faces.len())
+                .filter(|&f| crate::history_names::matches(&names, f, name).is_some())
+                .filter_map(|f| on_face(b, f, p))
+                .map(|(face, point)| FaceHit { body: bi, face, point, verified: names.verified(face), on_point: true })
+                .collect::<Vec<_>>()
+        });
+        let hit = on.next()?;
+        on.next().is_none().then_some(hit)
+    };
+    if let Some(i) = body.and_then(|n| st.bodies.iter().position(|b| b.name == n))
+        && let Some(b) = st.bodies.get(i).filter(|b| !b.body.is_mesh())
+        && let Some(hit) = search(&[(i, b)])
+    {
+        return Some(hit);
+    }
+    let solids: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).collect();
+    search(&solids)
 }
 
 /// For a surface-level reference (`Hole`, `Extrude` From/To, …) saved under a non-numbered
