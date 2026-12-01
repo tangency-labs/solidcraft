@@ -2604,6 +2604,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved body copies predating cosmetic thread propagation must rebuild once.
         "body-copy-threads".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
+        // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
+        // joints matched across the sections (#17014), rebuild once.
+        "loft-joined-sections".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
