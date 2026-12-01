@@ -55,7 +55,8 @@ fn only_test_code_can_stop_a_plugin_time_limit_clock() {
 }
 
 use super::*;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 #[test]
 fn edit_form_prefill_validates_fields_and_programmatic_open_is_refused() {
@@ -4417,19 +4418,23 @@ mod importers {
         path.to_string_lossy().into_owned()
     }
 
-    /// An importer runs on its own thread in a fresh session, which reads the clock of the session
-    /// that opens the file. 50 million fuel is far more than 1 ms of work: a 1 ms limit runs out of
-    /// fuel on a stopped clock (a test's) and out of time on the running one (the app's).
+    /// Owner: opening a file the user picked is never stopped by an arbitrary limit. The fixture's
+    /// W works through about 100 million fuel, past the manifest's 50 million and its 1 ms, and
+    /// still opens, on a stopped clock (a test's) and on the running one (the app's).
     #[test]
-    fn an_importer_reads_the_time_limit_clock_of_the_session_that_opens_the_file() {
+    fn an_importer_opening_a_file_runs_past_its_manifests_fuel_and_time_limits() {
         let (mut s, root) = installed("clock", &[("smp", &["smp"], false)]);
         let mut m = importer_manifest("smp", &["smp"], false);
         m["runtime"]["limits"] = json!({"fuel":50_000_000,"memory_mib":2,"deadline_ms":1,"stack_kib":16384});
         std::fs::write(root.join("plugins/smp/plugin.json"), m.to_string()).unwrap();
-        for (stopped, limit) in [(true, "fuel"), (false, "deadline_ms")] {
+        let mut work = b"W".to_vec();
+        work.extend(design());
+        for stopped in [true, false] {
             s.plugin_state.set_time_limit_clock_stopped(stopped);
-            let error = s.execute("doc.open", &json!({"path": put(&root, "loop.smp", b"L")})).unwrap_err();
-            assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit: stopped_by, .. }) if stopped_by == limit), "{stopped}: {error}");
+            let error = s.execute("doc.open", &json!({"path": put(&root, "work.smp", &work)})).unwrap_err();
+            // It ran to the end: what it wrote (a W before the design) is what SolidCraft refuses.
+            assert!(error.host_error().is_none_or(|e| !matches!(e, HostError::Exhausted { .. })), "{stopped}: {error}");
+            assert!(error.to_string().contains("a design SolidCraft can't read"), "{stopped}: {error}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5236,15 +5241,8 @@ mod importers {
             error.to_string(),
             "Sample Importer could not open big.smp: it asks for 2048 MiB of memory, and plugins may use 128 MiB. Install the plugin again and allow its memory request, or raise Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file)."
         );
-        // The time limit, in seconds.
-        s.plugin_state.set_time_limit_clock_stopped(false);
-        m["runtime"]["limits"] = json!({"fuel":100_000_000_000_u64,"memory_mib":2,"deadline_ms":50,"stack_kib":16384});
-        std::fs::write(&path, m.to_string()).unwrap();
-        let error = s.execute("doc.open", &json!({"path": put(&root, "slow.smp", b"L")})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Sample Importer could not open slow.smp: This plugin used all 50 ms of guest time allowed. It asks for 50. Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
-        );
+        // Opening a file has no time limit (Cancel stops it), so there is no time-limit message to
+        // check here: see an_importer_opening_a_file_runs_past_its_manifests_fuel_and_time_limits.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -7622,4 +7620,45 @@ fn the_links_of_a_design_a_plugin_opens_keep_the_plugins_folders() {
     assert!(scope.check(&part.to_string_lossy()).is_ok());
     assert!(scope.check(&root.to_string_lossy()).is_err(), "nothing outside the plugin's folders");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A live screen's face is kept by its persistent name: it survives an upstream edit and a save,
+/// reports itself lost when its face goes, and clears.
+#[test]
+fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
+    let mut s = Session::default();
+    let reply = s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[0,0,0],"body_name":"Cabinet"})).unwrap();
+    let feature = reply["feature"].as_u64().unwrap();
+    // The face looking down -Y: the front of the cabinet.
+    let marked = s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet","point":[20, 0, 15]})).unwrap();
+    assert_eq!(marked["body"], json!("Cabinet"));
+    let face = marked["face"].as_str().unwrap().to_string();
+    let status = |s: &mut Session| s.execute("plugin.screens", &json!({})).unwrap()["screens"][0].clone();
+    assert_eq!(status(&mut s)["status"], json!("set"));
+
+    s.execute("timeline.edit", &json!({"feature": feature, "set": {"length": "60"}})).unwrap();
+    let after = status(&mut s);
+    assert_eq!((after["status"].clone(), after["face"].clone()), (json!("set"), json!(face)), "a wider cabinet keeps its screen");
+    let world = s.world_state().unwrap();
+    let screen = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
+    let plane = screen.body.body.planar_face(screen.face).unwrap();
+    use solidcraft_geom::prelude::*;
+    assert!(plane.normal().y < -0.99, "still the front face");
+
+    let saved = serde_json::to_value(&s.doc).unwrap();
+    let reopened: solidcraft_doc::Document = serde_json::from_value(saved).unwrap();
+    assert_eq!(reopened.plugin_screens, s.doc.plugin_screens, "the screen is saved with the design");
+
+    s.execute("timeline.delete", &json!({"feature": feature.to_string()})).unwrap();
+    assert_eq!(status(&mut s)["status"], json!("lost"));
+
+    s.execute("plugin.screen", &json!({"plugin":"arcade"})).unwrap();
+    assert!(s.doc.plugin_screens.is_empty());
+    assert!(s.execute("plugin.screen", &json!({"plugin":"Arcade!","body":"Cabinet","point":[0,0,0]})).is_err());
+    assert!(s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet"})).is_err(), "a body needs a point");
+
+    let run = s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"play"})).unwrap();
+    assert_eq!((run["plugin"].clone(), run["action"].clone()), (json!("arcade"), json!("play")), "the app carries out the checked request");
+    assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
+    assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
 }

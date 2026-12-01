@@ -1,7 +1,9 @@
 //! What a perforation field's holes take out of a sheet metal part: each hole's volume, the area
 //! its walls add to the part's faces less the area it opens in them, its centroid, and its inertia
 //! about that centroid at unit density. The holes are not cut into the body: an application takes
-//! them off the body's measure.
+//! them off the body's measure. A field may be cut into the solid instead ([`cut_holes`] says
+//! which holes go through which panel); the application's solid then has those, and only the
+//! others' masses are taken off it.
 //!
 //! A hole is a circle in the developed flat. On a flat panel it is a cylinder through the
 //! thickness. A bend made after the field runs through it, as a press brake bends perforated
@@ -24,6 +26,7 @@
 //! Deviations: none (no upstream counterpart). No recursion. Each hole takes a fixed number of
 //! evaluations.
 
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 
 use super::fold::Bent;
@@ -33,7 +36,7 @@ use super::plane::{Box2, Planar};
 use super::seg::SegMeasure;
 use super::{Rigid2, Rigid3, Zone};
 use crate::math::{det, Vec2, Vec3};
-use crate::prism::profile::{Loop2, Region2};
+use crate::prism::profile::{Loop2, Region2, Seg2};
 
 /// A 3 × 3 tensor, row by row.
 type Tensor3 = [[f64; 3]; 3];
@@ -97,6 +100,18 @@ pub enum HoleRefusal {
     Unreadable,
     /// A hole in a bend has no volume.
     NoVolume,
+    /// Holes of the two fields `fields` (sorted) go into the solid and meet there
+    /// ([`cut_holes`]).
+    Meet {
+        /// The two fields.
+        fields: [u64; 2],
+    },
+    /// A hole of the field `field` goes into the solid and meets a keep-out region there
+    /// ([`cut_holes`]).
+    KeepOut {
+        /// The field.
+        field: u64,
+    },
 }
 
 /// Three-point Gauss–Legendre nodes and weights on [−1, 1]: exact up to degree five.
@@ -177,35 +192,174 @@ pub fn hole_masses(
     };
     let mut out = Vec::new();
     for &(c, r) in holes {
-        let reached: Vec<(&BendZone, Reach)> = zones
-            .iter()
-            .filter_map(|z| Some((z, z.reach(c, r)?)))
-            .collect();
-        match reached.as_slice() {
-            [] => {
-                let (i, _) = material
-                    .iter()
-                    .find(|(_, g)| region_holds(g, c))
-                    .ok_or(HoleRefusal::NoPanel)?;
-                let (frame, flat) = panel(*i)?;
-                out.push(cylinder(&frame, flat.inverse().point(c), r, t));
-            }
+        match place(&zones, material, c, r)? {
             // A tab is laid out with its panel and folds with it: the panel's chart carried on.
-            [(_, Reach::Tab(i))] => {
-                let (frame, flat) = panel(*i)?;
+            Place::Panel(i) | Place::Tab(i) => {
+                let (frame, flat) = panel(i)?;
                 out.push(cylinder(&frame, flat.inverse().point(c), r, t));
             }
-            [(zone, Reach::Bends)] => {
+            Place::Bend(zone) => {
                 if !zone.holds_along(c, r) {
                     return Err(HoleRefusal::AcrossBendEnd);
                 }
                 let [a, b] = zone.panels;
                 out.push(zone.bent_hole(c, r, t, panel(a)?, panel(b)?)?);
             }
-            _ => return Err(HoleRefusal::TwoBends),
+            Place::TwoBends => return Err(HoleRefusal::TwoBends),
         }
     }
     Ok(out)
+}
+
+/// The holes of a sheet's perforation fields that go into its solid (`cut: model`), each as the
+/// panel it goes through and its outline in the flat, a cut-out's loop (two half circles,
+/// clockwise: a whole circle's ends would be one vertex), else `None`. `holes` are circles in the
+/// developed flat, each with its
+/// field and whether that field is cut into the solid. A hole of such a field goes through its
+/// panel when it lies in a flat panel's material clear of every bend's zone, as [`hole_masses`]
+/// places it. One a bend reaches, one on a tab, on a roll or on no panel stays out of the solid,
+/// and its mass is [`hole_masses`]'s. Linear in the holes for each size of hole among them (radii
+/// within a factor of two): a hole is compared only with the holes of its size and wider ones
+/// near it, so a few wide holes never widen the search among many narrow ones.
+///
+/// # Errors
+/// [`HoleRefusal::Hole`] for a hole that is not one; [`HoleRefusal::Meet`] when holes of two
+/// fields go into the solid and meet or touch there, which the solid cannot have; and
+/// [`HoleRefusal::KeepOut`] when one meets or touches a region of `keep_out` (a bead's
+/// footprint).
+pub fn cut_holes(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[(Circle, u64, bool)],
+    keep_out: &[Region2],
+) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
+    if !holes.iter().all(|(h, _, _)| readable(h)) {
+        return Err(HoleRefusal::Hole);
+    }
+    let zones: Vec<BendZone> = bends.iter().filter_map(BendZone::new).collect();
+    let mut out = Vec::new();
+    for &((c, r), field, cut) in holes {
+        let on = match place(&zones, material, c, r) {
+            Ok(Place::Panel(i)) if cut && panels.get(i).is_some_and(|p| p.planar) => Some(i),
+            _ => None,
+        };
+        if on.is_some() && keep_out.iter().any(|k| overlaps(k, c, r + TOUCH)) {
+            return Err(HoleRefusal::KeepOut { field });
+        }
+        out.push(on);
+    }
+    // Two fields' holes in the solid that meet, found from the narrower of the two: each hole is
+    // compared with those of its own size and each wider one (radii within a factor of two) in its
+    // own and the neighbouring cells of that size's grid. A size's cells are as wide as its widest
+    // hole and the contact distance, so two holes that touch lie at most a cell apart.
+    let cut: Vec<(Vec2, f64, u64)> = holes
+        .iter()
+        .zip(&out)
+        .filter(|(_, on)| on.is_some())
+        .map(|(&((c, r), field, _), _)| (c, r, field))
+        .collect();
+    let size = |r: f64| det::log2(r).floor() as i32;
+    let key = |p: Vec2, cell: f64| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+    let mut grids: BTreeMap<i32, SizeGrid> = BTreeMap::new();
+    for h in &cut {
+        let (cell, _) = grids
+            .entry(size(h.1))
+            .or_insert_with(|| (TOUCH, HashMap::new()));
+        *cell = cell.max(2.0 * h.1 + TOUCH);
+    }
+    for (k, h) in cut.iter().enumerate() {
+        if let Some((cell, grid)) = grids.get_mut(&size(h.1)) {
+            grid.entry(key(h.0, *cell)).or_default().push(k);
+        }
+    }
+    for (k, &(c, r, field)) in cut.iter().enumerate() {
+        let own = size(r);
+        for (&wide, (cell, grid)) in grids.range(own..) {
+            let (i, j) = key(c, *cell);
+            for di in -1..=1 {
+                for dj in -1..=1 {
+                    for &o in grid.get(&(i + di, j + dj)).into_iter().flatten() {
+                        let Some(&(oc, or, other)) = cut.get(o) else {
+                            continue;
+                        };
+                        // Two holes of one size are compared once, from the first.
+                        if (wide > own || o > k) && other != field && c.dist(oc) <= r + or + TOUCH {
+                            let fields = [field.min(other), field.max(other)];
+                            return Err(HoleRefusal::Meet { fields });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out
+        .into_iter()
+        .zip(holes)
+        .map(|(on, &((c, r), _, _))| on.map(|i| (i, cut_out(c, r))))
+        .collect())
+}
+
+/// The hole of radius `r` round `c` as a cut-out's loop: two half circles, clockwise.
+fn cut_out(c: Vec2, r: f64) -> Loop2 {
+    let half = |start: f64| Seg2::Arc {
+        center: c,
+        radius: r,
+        start,
+        sweep: -PI,
+    };
+    Loop2 {
+        segs: vec![half(2.0 * PI), half(PI)],
+    }
+}
+
+/// How near a hole in the solid may come to another hole or a keep-out region and still be clear
+/// of it (mm): nearer, the two would share a point, which the solid cannot have.
+const TOUCH: f64 = 1e-6;
+
+/// One size of hole's grid in [`cut_holes`]: its cells' width, and the holes in each cell by their
+/// place among the holes cut into the solid.
+type SizeGrid = (f64, HashMap<(i64, i64), Vec<usize>>);
+
+/// Where a hole lies in a sheet's flat (see [`place`]).
+enum Place<'z, 'a> {
+    /// In panel `.0`'s material, clear of every bend's zone.
+    Panel(usize),
+    /// On a tab a cut left of a zone, flat with panel `.0`.
+    Tab(usize),
+    /// A bend runs through it.
+    Bend(&'z BendZone<'a>),
+    /// Two bends reach it.
+    TwoBends,
+}
+
+/// Where the hole of radius `r` round `c` lies: on the panel whose material holds its centre
+/// when no zone reaches it, on a tab of a zone, or in a bend.
+///
+/// # Errors
+/// [`HoleRefusal::NoPanel`] when no zone reaches it and no panel's material holds its centre.
+fn place<'z, 'a>(
+    zones: &'z [BendZone<'a>],
+    material: &[(usize, Region2)],
+    c: Vec2,
+    r: f64,
+) -> Result<Place<'z, 'a>, HoleRefusal> {
+    let reached: Vec<(&BendZone, Reach)> = zones
+        .iter()
+        .filter_map(|z| Some((z, z.reach(c, r)?)))
+        .collect();
+    Ok(match reached.as_slice() {
+        [] => {
+            let (i, _) = material
+                .iter()
+                .find(|(_, g)| region_holds(g, c))
+                .ok_or(HoleRefusal::NoPanel)?;
+            Place::Panel(*i)
+        }
+        [(_, Reach::Tab(i))] => Place::Tab(*i),
+        [(zone, Reach::Bends)] => Place::Bend(zone),
+        _ => Place::TwoBends,
+    })
 }
 
 /// Whether a hole is one: its centre a point and its radius a positive number.

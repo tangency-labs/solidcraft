@@ -562,7 +562,16 @@ mod tests {
             h.app.dialog.as_mut().map(|d| &mut d.kind)
         {
             assert_eq!((study.as_deref(), steps.as_str()), (Some(push.as_str()), "15"));
-            assert_eq!(*tracks, vec![crate::dialogs_motion::Track { joint: 0, index: 0, points: vec![(0, "10 mm".into()), (15, "-5 mm".into())] }]);
+            assert_eq!(
+                *tracks,
+                vec![crate::dialogs_motion::Track {
+                    joint: 0,
+                    index: 0,
+                    points: vec![(0, "10 mm".into()), (15, "-5 mm".into())],
+                    easings: Vec::new(),
+                    curves: Vec::new(),
+                }]
+            );
             (analysis.what, analysis.quantity) = (1, 1);
         }
         h.frames(4);

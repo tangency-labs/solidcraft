@@ -1472,9 +1472,7 @@ impl SolveApp {
         self.poll_answering(ctx, JobTarget::Chat);
         self.poll_foreground_job(ctx, JobTarget::App);
         self.poll_foreground_job(ctx, JobTarget::Chat);
-        if !self.preferences.agent_shared_session {
-            self.poll_background_chat_jobs(ctx);
-        }
+        self.poll_background_chat_jobs(ctx);
     }
 
     /// Snapshot the open designs and window configuration needed to serve background-tab chat
@@ -1540,7 +1538,8 @@ impl SolveApp {
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
+            let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
                 policy,
@@ -1622,10 +1621,10 @@ impl SolveApp {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
                                 let chat_turn = job.req.chat_turn.as_ref();
-                                let replies =
-                                    crate::agent_chat::with_tool_request_on(&mut slot.agent_chat, &mut slot.session, chat_turn, |session| {
-                                        session.accept_commands(prepared)
-                                    });
+                                let chat = shared_chat.as_deref_mut().unwrap_or(&mut slot.agent_chat);
+                                let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
+                                    session.accept_commands(prepared)
+                                });
                                 if replies.is_err() || Arc::ptr_eq(&before, &slot.session.doc) {
                                     slot.session.redo = redo;
                                 }
@@ -1694,7 +1693,7 @@ impl SolveApp {
                 }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
                 slot.session.model.keep(Some(kept));
-                let reply = crate::control::handle_background_slot(slot, &mut bg, &job.req);
+                let reply = crate::control::handle_background_slot(slot, &mut bg, shared_chat.as_deref_mut(), &job.req);
                 slot.session.model.keep(None);
                 let _ = job.req.reply.send(reply);
             }
@@ -1730,7 +1729,8 @@ impl SolveApp {
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
+            let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
                 policy,
@@ -1778,6 +1778,7 @@ impl SolveApp {
                     let Some(req) = offload_background_chat_control(
                         slot,
                         &mut bg,
+                        shared_chat.as_deref_mut(),
                         req,
                         apply_off_thread,
                         quality,
@@ -1786,7 +1787,7 @@ impl SolveApp {
                     ) else {
                         continue;
                     };
-                    let reply = crate::control::handle_background_slot(slot, &mut bg, &req);
+                    let reply = crate::control::handle_background_slot(slot, &mut bg, shared_chat.as_deref_mut(), &req);
                     let _ = req.reply.send(reply);
                 }
             }
@@ -2005,10 +2006,11 @@ fn answer_on_a_copy_for(
 }
 
 /// Offload slow reads, exports, plugins, and `Ahead` modeling commands for a background tab's
-/// per-tab Assistant onto worker threads; returns `Some(req)` when it should run inline now.
+/// agent chat onto worker threads; returns `Some(req)` when it should run inline now.
 fn offload_background_chat_control(
     slot: &mut crate::documents::DocSlot,
     bg: &mut crate::control::BackgroundContext<'_>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
     req: ControlRequest,
     apply_off_thread: Option<std::time::Duration>,
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
@@ -2133,7 +2135,7 @@ fn offload_background_chat_control(
     if within_wait_duration(apply_off_thread, &job.done).is_some() {
         let Work::Ahead { kept, .. } = job.work else { return Some(job.req) };
         slot.session.model.keep(Some(kept));
-        let reply = crate::control::handle_background_slot(slot, bg, &job.req);
+        let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &job.req);
         slot.session.model.keep(None);
         let _ = job.req.reply.send(reply);
         return None;

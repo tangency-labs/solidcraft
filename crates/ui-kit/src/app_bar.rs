@@ -3907,12 +3907,32 @@ pub struct Switcher<'a> {
     pub handle_target: &'a str,
 }
 
+/// What the switcher was asked for in a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwitcherClick {
+    /// Clicked: the app opens its workspace menu from `ws`.
+    pub picked: bool,
+    /// Right-clicked, or Shift+F10 or the Menu key while it has the focus: the app opens the
+    /// workspace's options menu here.
+    pub options: Option<Pos2>,
+}
+
 /// Draws the switcher in `ws`; returns whether it was clicked (the app opens its workspace menu
-/// from `ws`).
-pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> bool {
+/// from `ws`) or asked for its options.
+pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> SwitcherClick {
     let t = Tokens::get();
     let painter = ui.painter().clone();
     let wresp = ui.interact(ws, ui.scope_id().with("workspace_switcher"), Sense::click());
+    let options = if wresp.secondary_clicked() {
+        Some(wresp.interact_pointer_pos().unwrap_or(ws.left_bottom()))
+    } else if wresp.has_focus()
+        && ui
+            .input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || input.consume_key(egui::Modifiers::NONE, egui::Key::Menu))
+    {
+        Some(ws.left_bottom())
+    } else {
+        None
+    };
     if wresp.hovered() || data.open {
         painter.rect_filled(ws, if data.floating { t.radius_lg } else { 0 }, t.hover);
     }
@@ -3964,10 +3984,10 @@ pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> bool {
         let arrow = pos2(ws.center().x - 6.0 + label_width / 2.0 + 7.0, ws.top() + if labels { 89.5 } else { 70.5 });
         crate::ribbon::dropdown_arrow(&painter, arrow, t.text_dim);
     }
-    let clicked = wresp.backing_on_hover_text(data.tip).clicked();
+    let picked = wresp.backing_on_hover_text(data.tip).clicked();
     solidcraft_ui_registry::publish_rect(data.handle_rect, ws);
     solidcraft_ui_registry::publish_target(data.handle_target, ws);
-    clicked
+    SwitcherClick { picked, options }
 }
 
 #[cfg(test)]

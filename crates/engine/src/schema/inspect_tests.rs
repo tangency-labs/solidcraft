@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use super::{
@@ -1344,4 +1345,39 @@ fn document_inspection_lists_every_body_placement_without_changing_the_design() 
     assert_eq!(moved["timeline"], full["timeline"]);
     assert_eq!(state(&s), before);
     assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+}
+
+/// A measure reply with a body that could not be measured names it (`unmeasured_bodies`) and
+/// warns, and matches the schema; a reply of bodies that all measured has neither key.
+#[test]
+fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
+    use super::{BodyFailure, BodyMeasurement, BodyOutcome, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, UnmeasuredBody};
+    let total = || MeasureTotal { open_bodies_skipped: 0, volume_mm3: 0.0, area_mm2: 0.0, mass_g: 0.0, faces: 0, edges: 0, vertices: 0 };
+    let body = MeasuredBody {
+        measurement: BodyMeasurement {
+            name: "Housing".into(),
+            outcome: BodyOutcome::Failed(BodyFailure { error: "boom".into(), faces: None, edges: None, vertices: None }),
+        },
+        material: "Steel".into(),
+        density_g_cm3: None,
+        mass_g: None,
+        sheet_metal: None,
+    };
+    let reported = MeasuredBodies {
+        body_count: 1,
+        bodies: vec![body],
+        total: total(),
+        unmeasured_bodies: vec![UnmeasuredBody { body: "Housing".into(), reason: "boom".into() }],
+        warnings: vec!["1 of 1 bodies could not be measured".into()],
+    };
+    let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(reported), param_warnings: Vec::new() }).unwrap_or_default();
+    assert_eq!(reply["unmeasured_bodies"], json!([{"body": "Housing", "reason": "boom"}]), "{reply}");
+    assert_eq!(reply["total"]["open_bodies_skipped"], 0, "{reply}");
+    let schema = output_schema_for::<MeasureResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+
+    let plain = MeasuredBodies { body_count: 0, bodies: Vec::new(), total: total(), unmeasured_bodies: Vec::new(), warnings: Vec::new() };
+    let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(plain), param_warnings: Vec::new() }).unwrap_or_default();
+    assert!(reply.get("unmeasured_bodies").is_none() && reply.get("warnings").is_none(), "{reply}");
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
 }
