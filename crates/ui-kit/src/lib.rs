@@ -20,7 +20,9 @@ pub mod navigation_bar;
 pub mod panel_runtime;
 pub mod plugin_ui;
 pub mod prefs_appearance;
+pub mod prefs_appearance_figures;
 pub mod prefs_appearance_page;
+pub mod prefs_appearance_themes;
 pub mod prefs_window;
 pub mod ribbon;
 pub mod start_page;
@@ -39,6 +41,7 @@ mod assistant_entry;
 mod attention;
 #[cfg(not(target_arch = "wasm32"))]
 mod blur_plan;
+mod card;
 mod checks;
 mod choice;
 mod color;
@@ -124,6 +127,7 @@ pub use actions::*;
 pub use assistant::*;
 pub use assistant_entry::*;
 pub use attention::*;
+pub use card::CardSurface;
 pub use checks::*;
 pub use choice::*;
 pub use color::*;
@@ -298,6 +302,8 @@ mod blur_plan_tests;
 pub mod gallery;
 #[cfg(test)]
 mod prefs_appearance_tests;
+#[cfg(test)]
+mod prefs_appearance_themes_tests;
 #[cfg(test)]
 mod slider_tests;
 #[cfg(any(test, feature = "test-support"))]

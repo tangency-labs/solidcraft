@@ -89,6 +89,7 @@ pub(in crate::cmd) fn play(
     m: &MotionStudy,
     n: usize,
     contact: bool,
+    cmd: &str,
     mut each: impl FnMut(&Session, usize) -> Result<bool>,
 ) -> Result<Stopped> {
     let mut t = s.scratch();
@@ -99,7 +100,7 @@ pub(in crate::cmd) fn play(
     }
     let given = keyed(m);
     for k in 0..n {
-        let want = values_at(&t, m, step_of(m, k, n));
+        let want = values_at(&t, m, step_of(m, k, n), cmd)?;
         let (r, _) = drive_with_contact(&mut t, &want, &given)?;
         let go = each(&t, k)?;
         let (by_loop, by_contact) = (r["stopped_by_loop"].as_object(), r["stopped_by_contact"].as_object());
@@ -212,7 +213,7 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let mut values: Vec<Vec<f64>> = vec![Vec::new(); series.len()];
     let mut path: Vec<Vec3> = Vec::new();
     let mut taken = 0;
-    let stop = play(s, &m, n, true, |t, _| {
+    let stop = play(s, &m, n, true, cmd, |t, _| {
         taken += 1;
         let now = active_joint_values(&t.doc);
         for ((id, i), out) in series.iter().zip(values.iter_mut()) {
@@ -494,7 +495,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
     let mut found: BTreeMap<(u64, u64), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
     let mut booleans = MAX_BOOLEANS;
-    let stop = play(s, &m, n, false, |t, k| {
+    let stop = play(s, &m, n, false, cmd, |t, k| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             truncated = true;
             return Ok(false);
