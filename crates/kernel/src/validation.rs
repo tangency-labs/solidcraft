@@ -190,6 +190,19 @@ pub(crate) fn check_decoded(what: &str, record: &Record) -> Result<DecodedCheck>
     brep.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e))
 }
 
+/// [`check_decoded`] of `body`'s record, on the form [`Body::smlib`] keeps for the operations
+/// after it: the same import (`Brep::from_record(record, true)`), made once for the check and those
+/// operations rather than once each. Importing a record with blend faces certifies each face's net
+/// against its definition again, which can cost as much as the blend that made it. The check owns
+/// a copy of the form, so the token over this thread's work stops it. A record the import refuses
+/// goes to [`check_decoded`], which says why.
+fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
+    match body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))) {
+        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e)),
+        Err(_) => check_decoded(what, body.record()),
+    }
+}
+
 /// What a step says of a result SMLib's check refuses, naming the operands (the input of a
 /// blend) whose own check (`checks`, in order) fails or could not run: only when every operand
 /// check succeeds and passes is the refusal reported as result-only.
@@ -239,7 +252,8 @@ fn test_names(text: &str) -> Option<Vec<&str>> {
 
 /// The tests of how a curve is stored, not of what the solid is: a part from another system can carry
 /// them as it is (repeated control points, polar angles that do not run one way) and no step on it makes or fixes them.
-const STORAGE_TESTS: &[&str] = &["SmBSplineCurve::", "SmPolarConversion::"];
+/// Whole test names: other tests of the same classes (a cusp, a kink) say something about the shape.
+const STORAGE_TESTS: &[&str] = &["SmBSplineCurve::Test #15 Bad Repeated CPts", "SmPolarConversion::Test #3 Angles"];
 
 /// Whether `detail`, the check of a step's result, fails only [`STORAGE_TESTS`] an operand's check
 /// (`operands`, as [`refuses`] takes them) fails too. A boolean, round or shell that carries
@@ -249,8 +263,10 @@ const STORAGE_TESTS: &[&str] = &["SmBSplineCurve::", "SmPolarConversion::"];
 /// run all refuse the result.
 pub(crate) fn inherited(detail: &str, operands: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> bool {
     let Some(names) = test_names(detail).filter(|n| !n.is_empty()) else { return false };
-    let had: Vec<&str> = operands.iter().filter_map(|c| c.as_ref().ok()).filter_map(|c| test_names(&c.text)).flatten().collect();
-    names.iter().all(|n| STORAGE_TESTS.iter().any(|t| n.starts_with(t)) && had.contains(n))
+    let Ok(checks) = operands.iter().map(|c| c.as_ref()).collect::<std::result::Result<Vec<_>, _>>() else { return false };
+    let had: Vec<&str> = checks.iter().filter_map(|c| test_names(&c.text)).flatten().collect();
+    let storage = |n: &str| STORAGE_TESTS.iter().any(|t| n.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')));
+    names.iter().all(|n| storage(n) && had.contains(n))
 }
 
 /// Whether `err` is a step refusal caused solely by SMLib's check rejecting the result while
@@ -261,14 +277,14 @@ pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
 
 /// SMLib's full check of a body a feature keeps, once a step of the feature left its check to
 /// the end: an error with the check's reason unless it passes. Checked on the body's decoded
-/// record as SMLib imports it for every later operation (`Brep::from_record(record, true)`). A
-/// mesh body has nothing to check.
+/// record as SMLib imports it for every later operation ([`check_imported`]). A mesh body has
+/// nothing to check.
 pub fn check_kept(body: &Body) -> Result<()> {
     if body.is_mesh() {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(body.record.arc()).map(|o| (u, o))) {
-        Some((u, operands)) => verdict(&u.what, check_decoded(&u.what, body.record()), &operands),
+        Some((u, operands)) => verdict(&u.what, check_imported(&u.what, body), &operands),
         None => verdict("SMLib", body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[]),
     }
 }
@@ -414,22 +430,24 @@ pub struct KeptCheck(Kept, Option<solidcraft_smlib::stop::Stop>);
 enum Kept {
     /// A mesh body: nothing to check.
     Nothing,
-    /// A step's decoded record, taken from the body with its operands.
-    Step { what: String, record: Arc<Record>, operands: Vec<Arc<Record>> },
+    /// A step's result, taken with its operands: a clone of the body, which shares its record and
+    /// the SMLib form made from it ([`check_imported`]).
+    Step { what: String, body: Box<Body>, operands: Vec<Arc<Record>> },
     /// A copy of the body's SMLib form, made when the check was detached.
     Copy(Box<Result<solidcraft_smlib::Brep>>),
 }
 
-/// [`check_kept`] of `body`, detached from it: the step's record and operands are taken now, or
-/// the body's SMLib form is copied now, so the check reads nothing the operations after it use and
-/// can run on another thread beside them ([`KeptCheck::run`]).
+/// [`check_kept`] of `body`, detached from it: the step's result and operands are taken now, or
+/// the body's SMLib form is copied now, so the check can run on another thread beside the
+/// operations after it ([`KeptCheck::run`]). A step's check checks its own copy of the SMLib form
+/// those operations share ([`check_imported`]): whichever asks first imports the record, once.
 pub fn detach_kept(body: &Body) -> KeptCheck {
     let stop = solidcraft_smlib::stop::current();
     if body.is_mesh() {
         return KeptCheck(Kept::Nothing, stop);
     }
     if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(body.record.arc()).map(|o| (u, o))) {
-        return KeptCheck(Kept::Step { what: u.what.clone(), record: body.record.arc().clone(), operands }, stop);
+        return KeptCheck(Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands }, stop);
     }
     KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))))), stop)
 }
@@ -447,7 +465,7 @@ impl Kept {
         match self {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
-            Kept::Step { what, record, operands } => verdict(&what, check_decoded(&what, &record), &operands),
+            Kept::Step { what, body, operands } => verdict(&what, check_imported(&what, &body), &operands),
             Kept::Copy(copy) => {
                 verdict("SMLib", (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[])
             }
@@ -541,6 +559,24 @@ mod tests {
         assert!(!inherited(&detail(polar), &[Err(solidcraft_smlib::Error::Argument)]), "an operand the check could not run");
         assert!(!inherited("record refused: vertex tolerance grown past 1 mm", &operands), "not a list of failed tests");
         assert!(!inherited(&detail(""), &operands), "nothing named");
+    }
+
+    /// BUG-21 review (#24039): only the two storage tests by their whole name are carried over,
+    /// not every test of their classes, and an operand whose check could not run refuses the
+    /// result even when another operand fails the same storage test.
+    #[test]
+    fn a_curve_shape_test_or_an_operand_check_error_refuses_an_inherited_result() {
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let detail = |text: &str| format!("{} failed tests:\n{text}", text.lines().count());
+        let spline = "SmBSplineCurve::Test #15 Bad Repeated CPts: BSplineCurve has Internal Coincident ControlPoints (tolerance= 1e-06) [owner SmBSplineCurve]";
+        let cusp = "SmBSplineCurve::Test #13 Bad CurveCusp: 2D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve]";
+        assert!(!inherited(&detail(cusp), &[Ok(report(cusp))]), "a cusp is the curve's shape, not how it is stored");
+        assert!(!inherited(&detail(&format!("{spline}\n{cusp}")), &[Ok(report(&format!("{spline}\n{cusp}")))]), "a cusp beside a storage test");
+        assert!(inherited(&detail(spline), &[Ok(report(spline))]), "the storage test alone is still carried over");
+        assert!(
+            !inherited(&detail(spline), &[Ok(report(spline)), Err(solidcraft_smlib::Error::Argument)]),
+            "an operand whose check could not run refuses, whatever the other one fails"
+        );
     }
 
     #[test]

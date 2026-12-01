@@ -377,6 +377,28 @@ fn with_several_holes_on_a_face_a_pick_adds_one_and_a_pick_on_a_hole_takes_it_ou
 }
 
 #[test]
+fn with_several_holes_on_a_face_undo_takes_back_the_last_hole_picked() {
+    // Ctrl+Z takes back the last hole picked, as it takes back other picks in a window (#24385),
+    // and leaves the design's history alone.
+    let mut h = block_as_installed();
+    crate::prefs::set(&mut h.app, &json!({"hole_several": true})).unwrap();
+    let depth = h.app.session.undo.len();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let spots = [Vec3::new(30.0, 8.0, 20.0), Vec3::new(32.0, 24.0, 20.0)];
+    for p in spots {
+        let at = screen(&mut h, p);
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+    }
+    let near = |got: &[Vec3], want: &[Vec3]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.dist(*w) < 0.2);
+    assert!(near(&places(&h), &spots), "two holes on the one face: {:?}", places(&h));
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(4);
+    assert!(near(&places(&h), &spots[..1]), "the last hole goes: {:?}", places(&h));
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+}
+
+#[test]
 fn several_holes_on_a_round_face_are_one_per_pick() {
     // A round face split at its seam is picked whole (both halves), but each pick is one hole.
     let mut h = Harness::new();

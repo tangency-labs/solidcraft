@@ -118,5 +118,12 @@
   "prefs.wheel_trackpad": "Roda dan trackpad",
   "prefs.zoom_stop_at_model": "Hentikan zoom di model",
   "prefs.zoom_stop_at_model_tip": "Mouse 3D dan aplikasi perangkat melakukan zoom ke arah permukaan di tengah tampilan; zoom seret menahan titik tempat seretan dimulai. Mati: zoom dapat menembus model. Roda dan cubit memakai Zoom ke kursor secara terpisah",
-  "prefs.zoom_toward_cursor": "Zoom, ke arah kursor"
+  "prefs.zoom_toward_cursor": "Zoom, ke arah kursor",
+  "ui.colour_vision": "Penglihatan warna",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Mode",
+  "ui.colour_vision_off": "Mati",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Tema"
 }

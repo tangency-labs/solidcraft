@@ -878,6 +878,9 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
 pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
+    if reply.get("link_warning").is_some() {
+        return None;
+    }
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
         Some(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")))
@@ -2064,6 +2067,7 @@ mod tests {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
             body_name_template: None,
+            body_name_start: None,
             features: Vec::new(),
             bodies: Vec::new(),
             placements: Vec::new(),
@@ -2083,6 +2087,7 @@ mod tests {
                 start: None,
                 start_fraction: None,
                 follow_frame: true,
+                from_seed: true,
             },
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);

@@ -82,8 +82,8 @@ pub(crate) struct Draft {
 pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_many_rails,
-    loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial,
-    skin_sections, sphere, sweep, sweep_controlled, torus,
+    loft_to_point, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw,
+    screw_holds_axis, screw_radial, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -1876,11 +1876,24 @@ mod imp {
     }
 
     /// The point of `path` (its segments `lens` long) nearest `q`, and the length along the path
-    /// to it: the nearest of points read along each segment, then narrowed between its neighbours.
+    /// to it.
     fn nearest_on_path(path: &[crate::PathSeg], lens: &[f64], q: Vec3) -> Option<(Vec3, f64)> {
-        let mut best: Option<(Vec3, f64, f64)> = None;
+        nearest_piece(path, lens, q).map(|(p, _, _, along)| (p, along))
+    }
+
+    /// Which segment of `path` holds the point nearest `q`, and how far (0…1) along it.
+    pub(crate) fn nearest_on_chain(path: &[crate::PathSeg], q: Vec3) -> Option<(usize, f64)> {
+        let lens: Vec<f64> = path.iter().map(seg_len).collect();
+        nearest_piece(path, &lens, q).map(|(_, i, f, _)| (i, f))
+    }
+
+    /// The point of `path` (its segments `lens` long) nearest `q`, the segment and share of it
+    /// that holds it, and the length along the path to it: the nearest of points read along each
+    /// segment, then narrowed between its neighbours.
+    fn nearest_piece(path: &[crate::PathSeg], lens: &[f64], q: Vec3) -> Option<(Vec3, usize, f64, f64)> {
+        let mut best: Option<(Vec3, usize, f64, f64, f64)> = None;
         let mut before = 0.0;
-        for (s, len) in path.iter().zip(lens) {
+        for (k, (s, len)) in path.iter().zip(lens).enumerate() {
             let dist = |f: f64| seg_at(s, f).map_or(f64::INFINITY, |(p, _)| p.dist(q));
             let n = CROSSING_SAMPLES as f64;
             let Some(i) = (0..=CROSSING_SAMPLES).min_by(|a, b| dist(*a as f64 / n).total_cmp(&dist(*b as f64 / n))) else { continue };
@@ -1895,13 +1908,13 @@ mod imp {
             }
             let f = 0.5 * (lo + hi);
             if let Some((p, _)) = seg_at(s, f)
-                && best.is_none_or(|(_, _, d)| p.dist(q) < d)
+                && best.is_none_or(|(_, _, _, _, d)| p.dist(q) < d)
             {
-                best = Some((p, before + f * len, p.dist(q)));
+                best = Some((p, k, f, before + f * len, p.dist(q)));
             }
             before += len;
         }
-        best.map(|(p, along, _)| (p, along))
+        best.map(|(p, k, f, along, _)| (p, k, f, along))
     }
 
     /// The rigid motion carrying a section from the start of `path` to `along` (clamped to the

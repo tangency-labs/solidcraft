@@ -1370,6 +1370,67 @@ fn a_block_s_rounds_between_planes_take_their_closed_forms() {
     assert!(rel(volume(&body), 18000.0 + edge * r * r * 20.0) < 1e-9);
 }
 
+/// tangency-labs/solidcraft#24294: rounds on the upright edges of a cavity sealed inside a
+/// block, the pocket of an open block closed over by a lid. The block [-20, 20]^2 x [0, 21]
+/// less the cavity [-8, 8] x [-6, 6] x [10, 20] holds 33600 - 1920 = 31680; each R2 round
+/// of a right-angled inside corner fills the corner's square less its quarter disc,
+/// (1 - pi/4) 2^2, along the cavity's height 10. The round sits on the cavity's shell: its
+/// faces join the cavity's region, so the cavity stays empty and the corners it fills are
+/// material. Counts: the block's 6 faces, 12 edges, 8 vertices beside the cavity's; each
+/// round trades the cavity's upright edge for a face, two tangent lines, two arcs and two
+/// more vertices.
+#[test]
+fn rounds_on_the_upright_edges_of_a_sealed_cavity_fill_its_corners() {
+    use solidcore_ops::measure::PointClass as Class;
+    all_fixes();
+    let corners = [[-8.0, -6.0], [8.0, -6.0], [8.0, 6.0], [-8.0, 6.0]];
+    let r = 2.0;
+    for n in [1, 4] {
+        let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 21.0]).unwrap();
+        let cavity = make_box([-8.0, -6.0, 10.0], [16.0, 12.0, 10.0]).unwrap();
+        let body =
+            solidcore_ops::boolean::boolean(block, cavity, solidcore_ops::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        assert!(rel(volume(&body), 31680.0) < 1e-12);
+        let edges: Vec<usize> = corners[..n]
+            .iter()
+            .map(|&[x, y]| edge_at(&body, [x, y, 15.0]))
+            .collect();
+        blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "{n} rounds"
+        );
+        let want = 31680.0 + n as f64 * (1.0 - PI / 4.0) * r * r * 10.0;
+        assert!(
+            rel(volume(&body), want) < 1e-9,
+            "{n} rounds: {} against {want}",
+            volume(&body)
+        );
+        assert_eq!(
+            body.counts().unwrap(),
+            [6 + 6 + n, 12 + 12 + 3 * n, 8 + 8 + 2 * n],
+            "{n} rounds"
+        );
+        // A point 0.2 in from both walls of a rounded corner is sqrt(2) 1.8 > R from the
+        // round's axis: inside the material the round adds. The cavity's middle stays void,
+        // under the lid and over the floor.
+        for &[x, y] in &corners[..n] {
+            let p = [x - 0.2 * x.signum(), y - 0.2 * y.signum(), 15.0];
+            assert_eq!(body.classify_point(p).unwrap(), Class::Inside, "{p:?}");
+        }
+        for (p, class) in [
+            ([0.0, 0.0, 15.0], Class::Outside),
+            ([0.0, 0.0, 20.5], Class::Inside),
+            ([0.0, 0.0, 5.0], Class::Inside),
+            ([30.0, 0.0, 10.0], Class::Outside),
+        ] {
+            assert_eq!(body.classify_point(p).unwrap(), class, "{n} rounds, {p:?}");
+        }
+    }
+}
+
 #[test]
 fn rounds_meet_a_chord_round_at_a_chamfered_notch() {
     all_fixes();
@@ -3123,6 +3184,68 @@ fn a_records_procedural_blend_is_certified_once_on_a_kernel() {
         blends,
         "other tolerances were taken as the same"
     );
+}
+
+/// A kernel that writes a body to its record reads that record back without certifying its blends
+/// again: every blend face of a body is certified within its bound (docs/definitions-and-certificates.md
+/// §7 inv. 1) and its record rebuilds bit for bit (inv. 9), so the write keeps the certificate a
+/// reader would prove. Each fillet in SolidCraft gave its result back as a record that the next
+/// step (its own check, its bounds) read again, proving the round's net a second and a third time
+/// (T-1613: 1.5 s of a 2 s fillet). The body read back is the one written; a kernel with the memo
+/// off, or one that did not write the record, still certifies each blend.
+#[test]
+fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let blends = record
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }))
+        .count() as u64;
+    assert!(blends > 0, "the variable round kept no definition");
+    let kernel = |memo: bool| Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        memoize_curve_caches: memo,
+        ..Kernel::default()
+    };
+    let read = |k: &mut Kernel, r: &solidcore_record::brep::Brep| {
+        let before = k.work_counters.blends_recertified();
+        let (made, _) = solidcore_convert::brep::to_kernel(k, r, true).unwrap();
+        (k.work_counters.blends_recertified() - before, made)
+    };
+    for memo in [true, false] {
+        let mut k = kernel(memo);
+        let (first, mut made) = read(&mut k, &record);
+        assert_eq!(
+            first, blends,
+            "memo {memo}: the first read certifies each blend"
+        );
+        // what the read kept is let go: only the write below can keep a certificate
+        *k.recertify_memo.lock().unwrap() =
+            solidcore::surface::procedural_blend::convert::RecertifyMemo::default();
+        let (written, _) = solidcore_convert::brep::to_record(&mut k, &mut made).unwrap();
+        let (certified, mut again) = read(&mut k, &written);
+        assert_eq!(
+            certified,
+            if memo { 0 } else { blends },
+            "memo {memo}: reading back the record the kernel wrote"
+        );
+        let (rewritten, _) = solidcore_convert::brep::to_record(&mut k, &mut again).unwrap();
+        assert_eq!(
+            written, rewritten,
+            "memo {memo}: the body read back is another one"
+        );
+        // an unrelated kernel proves the record afresh
+        let (fresh, _) = read(&mut kernel(true), &written);
+        assert_eq!(
+            fresh, blends,
+            "memo {memo}: an unrelated kernel took the blends as certified"
+        );
+    }
 }
 
 /// A law with a corner rounds its edge as the union of its balls (`docs/generic-blend.md` §3.2,
@@ -10648,6 +10771,139 @@ fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
             assert!(
                 (got - want).abs() <= 1e-9 * want,
                 "{case}: {got} vs closed form {want}"
+            );
+        }
+    }
+}
+
+/// SolidCraft #1370: a circular-arc swept handle whose flat upper end cap protrudes slightly
+/// outside a tapered cup cone leaves two mirror-symmetric 3x2 mixed-convexity corners (at +y
+/// and -y) where the concave cone/handle edge meets the convex end-cap rim. At each corner
+/// the concave fillet meets the extended end-cap plane in a curve whose two ends both lie on
+/// the cone (one at +y, one at -y); each corner must take the end nearest its own vertex
+/// rather than the first end on the face.
+#[test]
+fn symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end() {
+    use solidcore_ops::sweep::{sweep_placed, Curve, SweepFrame};
+    all_fixes();
+
+    let cup = make_cone([0.0, 0.0, 0.0], 33.5, 38.497, 88.0).unwrap();
+
+    // Circular profile (r = 6) in the YZ plane at (33.5, 0, 25), swept along an XZ arc
+    // through +X to (36.8, 0, 73).
+    let cx = 36.881_141_199_226_3_f64;
+    let cz = 48.880_984_042_553_195_f64;
+    let r_arc = (33.5_f64 - cx).hypot(25.0 - cz);
+    let a_start = (25.0_f64 - cz).atan2(33.5 - cx);
+    let a_end = (73.0_f64 - cz).atan2(36.8 - cx);
+
+    let profile = [Curve::Arc {
+        center: [33.5, 0.0, 25.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 6.0,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    }];
+    let path = [Curve::Arc {
+        center: [cx, 0.0, cz],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r_arc,
+        start: a_start,
+        end: a_end,
+    }];
+    let (handle, _, _) = sweep_placed(&profile, &path, SweepFrame::Follow, true).unwrap();
+    let base = solidcore_ops::boolean::boolean(cup, handle, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let base_vol = base.volume(1e-6).unwrap();
+
+    let (k, brep) = kernel_copy(&base);
+    let mut edges: Vec<usize> = Vec::new();
+    for (i, &e) in brep.edge_list().iter().enumerate() {
+        let ed = brep.edge(e).unwrap();
+        let mid_t = 0.5 * (ed.interval.min() + ed.interval.max());
+        let mid = ed
+            .curve
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, mid_t)
+            .unwrap();
+        let faces = edge::faces(&brep, e, None).unwrap();
+        if mid.x > 34.0 && mid.z > 60.0 && mid.z < 85.0 && faces.len() == 2 && faces[0] != faces[1]
+        {
+            let f0 = brep
+                .face(faces[0])
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .type_string();
+            let f1 = brep
+                .face(faces[1])
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .type_string();
+            if f0.contains("BSpline") || f1.contains("BSpline") {
+                edges.push(i);
+            }
+        }
+    }
+    assert_eq!(
+        edges.len(),
+        4,
+        "expected 3 cone/handle edges + 1 cap rim edge"
+    );
+
+    let mut prev_vol = base_vol;
+    for radius in [1.0, 1.5] {
+        let b = base.copy().unwrap();
+        let radii = vec![radius; edges.len()];
+        let out = blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("radius {radius}: {e:?}"));
+        assert!(
+            out.dropped.iter().all(|&d| !d) && out.holes.is_empty(),
+            "radius {radius}: incomplete blend {out:?}"
+        );
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "radius {radius}: {report}");
+
+        let vol = b.volume(1e-6).unwrap();
+        assert!(
+            vol > prev_vol,
+            "radius {radius}: expected concave junction fillet to increase volume ({vol} <= {prev_vol})"
+        );
+        prev_vol = vol;
+
+        // Every -y corner vertex must have a mirror-symmetric +y twin across y = 0.
+        let (_, blended_brep) = kernel_copy(&b);
+        let pts: Vec<[f64; 3]> = blended_brep
+            .vertex_list()
+            .iter()
+            .map(|&v| blended_brep.vertex(v).unwrap().point)
+            .filter(|p| p.x > 34.0 && p.z > 60.0 && p.z < 85.0)
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        let neg_y: Vec<[f64; 3]> = pts.iter().copied().filter(|p| p[1] < -1e-4).collect();
+        assert_eq!(
+            neg_y.len(),
+            4,
+            "radius {radius}: expected 4 -y corner vertices"
+        );
+        for p in neg_y {
+            let mirror = [p[0], -p[1], p[2]];
+            let has_mirror = pts.iter().any(|q| {
+                let dx = q[0] - mirror[0];
+                let dy = q[1] - mirror[1];
+                let dz = q[2] - mirror[2];
+                (dx * dx + dy * dy + dz * dz).sqrt() < 1e-4
+            });
+            assert!(
+                has_mirror,
+                "radius {radius}: -y corner vertex {p:?} missing +y mirror {mirror:?}"
             );
         }
     }
