@@ -1569,6 +1569,53 @@ fn move_z_refuses_a_circle_and_changes_nothing() {
     assert_eq!(s.doc.to_json(), before, "a refused lift changes nothing");
 }
 
+/// `z` lifts an arc too (#24977): it becomes an exact drawn 3D arc through its start, middle
+/// and end, that far off the plane, and its centre point goes. One undo puts the arc back.
+#[test]
+fn move_z_lifts_an_arc_to_an_exact_3d_arc() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[-10,0]}))["curves"][0].as_str().unwrap().to_string();
+    let before = s.doc.sketch(sketch).unwrap().clone();
+    let r = run(&mut s, "sketch.move", json!({"entities":[arc], "translate":[0,0], "z": 5}));
+    let sk = s.doc.sketch(sketch).unwrap();
+    assert!(sk.curves.is_empty(), "the plane arc went: {r}");
+    assert_eq!(sk.points.len(), 1, "only the origin is left: the arc's centre went");
+    assert_eq!(sk.wires.len(), 1);
+    let w = &sk.wires[0];
+    let a = w.arc.expect("an exact 3D arc");
+    near(w.fit[0], Vec3::new(10.0, 0.0, 5.0));
+    near(w.fit[1], Vec3::new(0.0, 10.0, 5.0));
+    near(w.fit[2], Vec3::new(-10.0, 0.0, 5.0));
+    near(a.center, Vec3::new(0.0, 0.0, 5.0));
+    assert!((a.radius - 10.0).abs() < 1e-9, "{a:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let back = s.doc.sketch(sketch).unwrap();
+    assert_eq!((&back.curves, &back.wires, &back.points), (&before.curves, &before.wires, &before.points));
+}
+
+/// An arc's end leaves the plane as a line's does: the arc becomes an exact 3D arc with just
+/// that end moved. Its centre alone cannot leave the plane: the arc would stay behind.
+#[test]
+fn an_arc_end_lifts_and_its_centre_is_refused() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[-10,0]}))["curves"][0].as_str().unwrap().to_string();
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.move3d", &json!({"point": format!("{arc}.center"), "by":[0,0,3]})).unwrap_err().to_string();
+    assert!(e.contains("centre of arc"), "{e}");
+    let e = s.execute("sketch.move", &json!({"entities":[format!("{arc}.center")], "translate":[0,0], "z": 3})).unwrap_err().to_string();
+    assert!(e.contains("centre of arc"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "a refused lift changes nothing");
+
+    let r = run(&mut s, "sketch.move3d", json!({"point": format!("{arc}.start"), "by":[0,0,3]}));
+    let sk = s.doc.sketch(sketch).unwrap();
+    let w = &sk.wires[sk.wire_index(r["curves"][0].as_str().unwrap()).unwrap()];
+    assert!(w.arc.is_some(), "an exact 3D arc");
+    near(w.fit[0], Vec3::new(10.0, 0.0, 3.0));
+    near(w.fit[1], Vec3::new(0.0, 10.0, 0.0));
+    near(w.fit[2], Vec3::new(-10.0, 0.0, 0.0));
+    assert!(sk.curves.is_empty());
+}
+
 /// `z` needs a 3D sketch: on a flat sketch it is refused and nothing changes.
 #[test]
 fn move_z_needs_a_3d_sketch() {

@@ -98,6 +98,24 @@ pub fn ellipse_point(c: Vec2, m: Vec2, r: f64, t: f64) -> Vec2 {
     c + u * t.cos() + v * t.sin()
 }
 
+/// The middle of the counter-clockwise arc about `o` from `start` to `end`, at the radius of
+/// `start`. `None` for an arc of no radius.
+pub fn arc_middle(o: Vec2, start: Vec2, end: Vec2) -> Option<Vec2> {
+    let (u, v) = (start - o, end - o);
+    let r = u.x.hypot(u.y);
+    if r <= f64::EPSILON || !r.is_finite() {
+        return None;
+    }
+    let a0 = u.y.atan2(u.x);
+    let mut sweep = v.y.atan2(v.x) - a0;
+    // Equal ends: a full turn, as the planar arc draws it.
+    while sweep <= 1e-12 {
+        sweep += std::f64::consts::TAU;
+    }
+    let half = a0 + sweep / 2.0;
+    Some(Vec2::new(o.x + r * half.cos(), o.y + r * half.sin()))
+}
+
 pub fn ellipse_polyline(c: Vec2, m: Vec2, r: f64) -> Vec<Vec2> {
     let n = SPAN_SAMPLES * 4;
     (0..=n).map(|i| ellipse_point(c, m, r, TAU * i as f64 / n as f64)).collect()
