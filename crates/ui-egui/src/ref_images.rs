@@ -72,12 +72,40 @@ fn forget_removed(app: &SolveApp) {
 
 /// Canvas `c` is drawn: shown, in play at the timeline's position, and not hidden by an Isolate.
 /// An Isolate leaves only what was picked, so with the other parts set to Hidden the images go
-/// too, all but the one whose canvas panel is open.
+/// too, all but the one whose canvas panel is open and a decal on a face of a body still shown
+/// (#24879).
 fn drawn(app: &SolveApp, c: &Canvas) -> bool {
     use solidcraft_engine::schema::view_navigation::IsolateShow;
+    if !c.visible || app.session.doc.canvas_rolled_back(c) {
+        return false;
+    }
     let isolated = app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
     let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
-    c.visible && !app.session.doc.canvas_rolled_back(c) && (!isolated || edited)
+    !isolated || edited || face_body(app, c).is_some_and(|body| app.session.body_visible(&body))
+}
+
+/// The body whose face canvas `c` lies on, found the way its plane is: by the face's anchor, or
+/// for an older design by the face's name at the picked point. `None` for a canvas on any other
+/// plane, or when the face is gone.
+fn face_body(app: &SolveApp, c: &Canvas) -> Option<String> {
+    use solidcraft_engine::doc::PlaneRef;
+    let state = app.session.model.state();
+    if let Some(anchor) = solidcraft_engine::doc::face_anchor::plane_face_anchor(&c.plane) {
+        return app.session.doc.anchored_body(&state, &anchor.target).map(|b| b.name.clone());
+    }
+    let mut plane = &c.plane;
+    loop {
+        match plane {
+            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
+                plane = base
+            }
+            PlaneRef::Face { at, name: Some(name), anchor: None, .. } => {
+                let hit = solidcraft_engine::doc::naming::locate_face(&state, name, *at)?;
+                return state.bodies.get(hit.body).map(|b| b.name.clone());
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// The visible canvases as GPU quads.
@@ -305,6 +333,30 @@ mod codec_tests {
 
         h.app.run("browser.unisolate", json!({})).unwrap();
         assert_eq!(super::gpu_images(&h.app).len(), 1, "Unisolate brings the image back");
+    }
+
+    /// A decal on a face of an isolated body stays; one on a body the Isolate hid goes (#24879).
+    #[test]
+    fn an_isolate_keeps_the_decal_on_the_isolated_body() {
+        use serde_json::json;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "operation": "new"})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [5, 5, 10], "width": 6, "name": "OnFirst"})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [35, 5, 10], "width": 6, "name": "OnSecond"})).unwrap();
+        let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(super::gpu_images(&h.app).len(), 2);
+
+        h.app.run("browser.visibility", json!({"visible": true, "items": [names[0]], "isolate": true})).unwrap();
+        let drawn: Vec<String> = h.app.session.doc.canvases.iter().filter(|c| super::drawn(&h.app, c)).map(|c| c.name.clone()).collect();
+        assert_eq!(drawn, ["OnFirst"], "the isolated body keeps its decal, the hidden one's goes");
+
+        h.app.run("browser.unisolate", json!({})).unwrap();
+        assert_eq!(super::gpu_images(&h.app).len(), 2, "Unisolate brings both back");
     }
 
     #[test]
