@@ -2729,6 +2729,15 @@ impl Body {
         Ok(m)
     }
 
+    /// Whether [`Body::mesh`] gives this body's mesh with its edges flagged by
+    /// [`Body::flag_mesh_edges`] for this body itself: a B-rep body solidcore meshes through
+    /// the recent meshes ([`crate::mesh_cache`], found by this record, split lines and size,
+    /// all the flags read). Not a placed copy (flagged for its original), a body keeping its
+    /// own meshes (kept by record only), a body another kernel holds or a mesh body.
+    pub(crate) fn mesh_flagged_for_itself(&self) -> bool {
+        !self.is_mesh() && self.held_body().is_none() && self.display_of.is_none() && self.memo().filter(|memo| memo.meshes).is_none()
+    }
+
     /// Classify display edges from polylines and face adjacency in this body's coordinates and
     /// record order. This does not require a triangle mesh.
     pub fn flag_mesh_edges(&self, mesh: &mut Mesh) {
