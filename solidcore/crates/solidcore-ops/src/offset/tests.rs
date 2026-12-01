@@ -3375,6 +3375,22 @@ fn the_offset_refusals_are_typed() {
         }
     );
     assert_eq!(super::status(up(1001), &none), Error::Status(1001));
+    // a face's surface the offset cannot extend, by its refusal, with the longest extension
+    // the kernel names (#18802), no longer a bare status
+    let not_extended = |distance| SolidError::ExtendRefused {
+        operation: "test",
+        refusal: solidcore::surface::extend::ExtendRefusal::WeightVanishes,
+        distance,
+    };
+    for longest in [None, Some(0.25)] {
+        assert_eq!(
+            super::status(not_extended(longest), &none),
+            Error::OffsetRefused {
+                face: None,
+                why: crate::OffsetRefusal::NotExtended { longest },
+            }
+        );
+    }
 }
 
 /// Each of the kernel's other offset refusals as [`Error::OffsetRefused`] (#14783): its reason,
@@ -5962,7 +5978,11 @@ fn a_closed_shell_of_a_rounded_notched_spline_prism_names_its_refusal() {
     match shell(&b, &o, &[], -1.9) {
         Ok(()) => {
             assert!(b.is_manifold_solid().unwrap());
-            assert!(volume(&b) > 0.0 && volume(&b) < solid, "{} {solid}", volume(&b));
+            assert!(
+                volume(&b) > 0.0 && volume(&b) < solid,
+                "{} {solid}",
+                volume(&b)
+            );
         }
         Err(e) => assert!(
             !matches!(e, Error::Status(_)),
