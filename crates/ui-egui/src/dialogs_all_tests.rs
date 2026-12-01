@@ -2400,6 +2400,62 @@ fn transform_face_accepts_a_curved_display_pick_and_disables_ok_for_invalid_fiel
     }
 }
 
+/// Move Face routes Offset, Translate, Rotate and their combination to the existing feature engines.
+#[test]
+fn move_face_dialog_routes_all_four_modes_to_existing_face_features() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Block"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let body = state.body("Block").unwrap();
+    let point = Vec3::new(10.0, 10.0, 20.0);
+    let name = naming::face_name_at_body(body, point).unwrap();
+    let index = naming::face_on_body(body, &name, point).unwrap().0;
+    let pick = Sel::Face { body: "Block".into(), index, point };
+
+    let mut d = Dialog::for_command(&h.app, "solid.move_face").expect("Move Face has its own dialog");
+    d.inputs[0].items = vec![pick.clone()];
+    let Kind::MoveFace { distance, .. } = &mut d.kind else { panic!("expected MoveFace") };
+    *distance = "3 mm".into();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "solid.offset_face");
+    assert_eq!(commands[0].1["faces"], json!([name]));
+    assert_eq!(commands[0].1["body"], "Block");
+    assert_eq!(commands[0].1["distance"], "3 mm");
+    h.app.session.preview(&commands).unwrap();
+
+    let cases = [
+        (1usize, ["5 mm", "0 mm", "0 mm"], "0 deg", None),
+        (2usize, ["0 mm", "0 mm", "0 mm"], "30 deg", None),
+        (3usize, ["5 mm", "2 mm", "0 mm"], "30 deg", Some(["10 mm", "10 mm", "20 mm"])),
+    ];
+    for (mode, delta, angle, pivot) in cases {
+        let mut dialog = Dialog::for_command(&h.app, "solid.move_face").unwrap();
+        dialog.inputs[0].items = vec![pick.clone()];
+        let Kind::MoveFace { mode: picked_mode, translate, angle: picked_angle, explicit_pivot, origin, .. } = &mut dialog.kind else {
+            panic!("expected MoveFace")
+        };
+        *picked_mode = mode;
+        *translate = delta.map(str::to_owned);
+        *picked_angle = angle.into();
+        if let Some(pivot) = pivot {
+            *explicit_pivot = true;
+            *origin = pivot.map(str::to_owned);
+        }
+        let commands = apply_commands(&h.app, &dialog).unwrap();
+        assert_eq!(commands[0].0, "solid.transform_face", "mode {mode}");
+        assert_eq!(commands[0].1["body"], "Block", "mode {mode}");
+        assert_eq!(commands[0].1["angle"], angle, "mode {mode}");
+        assert_eq!(commands[0].1["translate"], json!(delta), "mode {mode}");
+        if let Some(pivot) = pivot {
+            assert_eq!(commands[0].1["origin"], json!(pivot), "mode {mode}");
+        } else {
+            assert!(commands[0].1.get("origin").is_none(), "default pivot follows the face pick");
+        }
+        h.app.session.preview(&commands).unwrap();
+    }
+}
+
 #[test]
 fn draft_rejects_faces_from_different_bodies() {
     let h = Harness::new();
