@@ -3468,19 +3468,17 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     let st = crate::open_meshing::session_world(&app.session);
     let mut out = Vec::new();
     for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
-        let picks: Vec<(String, usize, [Vec3; 2])> = match item {
-            Sel::Face { body, index, point } => vec![(body.clone(), *index, [*point; 2])],
-            Sel::Body { name } => {
-                st.body(name).map(|b| face_spots(&b.mesh()).into_iter().map(|(f, p)| (name.clone(), f, p)).collect()).unwrap_or_default()
-            }
-            _ => Vec::new(),
+        let (name, picks) = match item {
+            Sel::Face { body, index, point } => (body, vec![(*index, *point)]),
+            Sel::Body { name } => (name, st.body(name).map(|b| face_spots(&b.body)).unwrap_or_default()),
+            _ => continue,
         };
-        for (body, face, spots) in picks {
-            let Some(b) = st.body(&body) else { continue };
-            if b.body.is_mesh() {
-                continue;
-            }
-            if let Some((at, n)) = spots.into_iter().find_map(|at| b.body.face_normal_at(face, at).ok().flatten().map(|n| (at, n))) {
+        let Some(b) = st.body(name) else { continue };
+        if b.body.is_mesh() {
+            continue;
+        }
+        for (face, at) in picks {
+            if let Ok(Some(n)) = b.body.face_normal_at(face, at) {
                 out.extend(sides.iter().map(|s| (at, n * *s)));
             }
         }
@@ -3488,35 +3486,24 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     out
 }
 
-/// Where to draw on each face of a display mesh: its middle (the area-weighted centre of its
-/// triangles), which lies on a flat face, then the corner nearest that middle, which lies on the
-/// face's surface where the face is curved or the middle falls outside it.
-fn face_spots(m: &Mesh) -> Vec<(usize, [Vec3; 2])> {
-    let mut mid: Vec<(Vec3, f64)> = Vec::new();
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let Some([a, b, c]) = m.tri(t) else { continue };
-        let f = *f as usize;
-        if mid.len() <= f {
-            mid.resize(f + 1, (Vec3::ZERO, 0.0));
-        }
-        let area = (b - a).cross(c - a).len() * 0.5;
-        if let Some(slot) = mid.get_mut(f) {
-            slot.0 = slot.0 + (a + b + c) * (area / 3.0);
-            slot.1 += area;
-        }
-    }
-    let centre = |(sum, area): (Vec3, f64)| (area > 0.0).then(|| sum * (1.0 / area));
-    let mut best: Vec<Option<(f64, Vec3)>> = vec![None; mid.len()];
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let (Some(slot), Some(c)) = (best.get_mut(*f as usize), mid.get(*f as usize).copied().and_then(centre)) else { continue };
-        for p in t.iter().filter_map(|i| m.positions.get(*i as usize)) {
-            let d = (*p - c).len();
-            if slot.is_none_or(|(e, _)| d < e) {
-                *slot = Some((d, *p));
-            }
-        }
-    }
-    best.into_iter().zip(mid).enumerate().filter_map(|(f, (corner, m))| Some((f, [centre(m)?, corner?.1]))).collect()
+/// A body's faces drawn with a normal arrow at most: past this many, a body is no surface a
+/// Reverse Normal or a Thicken is read on, and each arrow costs the kernel a solve every frame.
+const NORMAL_ARROW_FACES: usize = 64;
+
+/// Where to draw on each face of a body: the point of the face nearest the face's centroid, by the
+/// kernel's exact closest-point solve, so it lies on the face even where the face is curved or
+/// its centroid falls outside it.
+fn face_spots(body: &solidcraft_engine::kernel::Body) -> Vec<(usize, Vec3)> {
+    let Ok(faces) = body.faces(body.size() * 1e-3) else { return Vec::new() };
+    faces
+        .iter()
+        .take(NORMAL_ARROW_FACES)
+        .filter_map(|f| {
+            let c = f.centroid;
+            let on = body.closest_to_point(&[f.index], &[], [c.x, c.y, c.z]).ok().flatten()?;
+            Some((f.index, Vec3::from(on.to)))
+        })
+        .collect()
 }
 
 fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
@@ -3528,11 +3515,12 @@ fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
     let step = app.cam.half_height() * 0.01;
     for (at, n) in arrows {
         let (Some(a), Some(b)) = (proj.to_screen(at), proj.to_screen(at + n * step)) else { continue };
-        let v = b - a;
-        if v.length() < 1e-3 {
+        // The arrow is 48 points long on screen, whatever the zoom.
+        let pixels = (b - a).length();
+        if pixels < 1e-3 {
             continue;
         }
-        arrow(painter, a, a + v.normalized() * 48.0, ink);
+        arrow(painter, a, a + (b - a) * (48.0 / pixels), ink);
     }
 }
 
