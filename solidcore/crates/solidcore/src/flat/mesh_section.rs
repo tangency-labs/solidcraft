@@ -18,12 +18,17 @@
 //! ([`FlatError::MeshOpen`]). Each connected component of the mesh (triangles sharing a welded
 //! vertex, found once by union-find) is chained, gap-closed and filled on its own, and the
 //! components' regions are united: separate shells that interpenetrate (wheels through a body)
-//! unite instead of cancelling where they overlap.
+//! unite instead of cancelling where they overlap. The rings are thinned within half the chord
+//! ([`region::simplify_ring`]), pieces under [`MIN_PIECE_AREA`] dropped, and the points held to
+//! [`MAX_SECTION_SAMPLES`]. The last [`MEMO_SIZE`] sections are kept, so a style sectioning
+//! one plane twice (waffle probing, plated base) cuts it once.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use crate::flat::region;
-use crate::flat::section::{drop_repeats, near, nudge, sorted_coords};
+use std::collections::VecDeque;
+
+use crate::flat::section::{drop_repeats, near, nudge, sorted_coords, MAX_SECTION_SAMPLES};
 use crate::flat::slice::{Axis, Sectioner, Warning};
 use crate::flat::{FlatError, FlatResult, Region, Ring, P2};
 use crate::math::det;
@@ -57,6 +62,17 @@ pub const MAX_OPEN_ENDS: usize = 2_000;
 
 /// The most slabs a per-axis bucket index has.
 const MAX_SLABS: usize = 4096;
+
+/// The section rings are thinned within this share of the chord: a mesh section is exact (no
+/// curve tracing or sampling error to share the chord with), so half of it goes to thinning
+/// the thousands of tiny segments of a scan.
+const THIN_SHARE: f64 = 0.5;
+
+/// Pieces of a section with less material than this (mm²) are dropped: bridged scan noise.
+pub const MIN_PIECE_AREA: f64 = 1e-6;
+
+/// How many of the last sections are kept for a repeated plane.
+pub const MEMO_SIZE: usize = 4;
 
 /// What [`MeshSection::new`] repaired or found in the mesh.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,6 +122,18 @@ pub struct MeshSection {
     gap_warnings: Vec<Warning>,
     /// Whether [`Warning::MeshRepaired`] was taken already.
     repair_told: bool,
+    /// The last [`MEMO_SIZE`] sections, oldest first.
+    memo: VecDeque<Memo>,
+}
+
+/// A section kept for a repeated plane: the axis and position asked for (its bits), the
+/// region and the gaps it bridged.
+#[derive(Clone, Debug)]
+struct Memo {
+    axis: Axis,
+    at: u64,
+    region: Region,
+    bridged: Bridged,
 }
 
 /// The gaps wider than [`JOIN`] a section bridged with straight lines.
@@ -300,6 +328,7 @@ impl MeshSection {
             bridged: Bridged::default(),
             gap_warnings: Vec::new(),
             repair_told: false,
+            memo: VecDeque::new(),
         })
     }
 
@@ -411,6 +440,22 @@ impl MeshSection {
     }
 }
 
+impl MeshSection {
+    /// Notes the gaps the section at `axis = at` bridged: [`MeshSection::bridged`] and, when
+    /// any, a [`Warning::GapsClosed`].
+    fn record(&mut self, axis: Axis, at: f64, bridged: Bridged) {
+        self.bridged = bridged;
+        if bridged.gaps > 0 {
+            self.gap_warnings.push(Warning::GapsClosed {
+                axis,
+                at,
+                gaps: bridged.gaps,
+                widest: bridged.widest,
+            });
+        }
+    }
+}
+
 impl Sectioner for MeshSection {
     fn bounds(&self) -> [f64; 6] {
         self.bounds
@@ -418,18 +463,32 @@ impl Sectioner for MeshSection {
 
     /// The section at the nudged position ([`MeshSection::nudged`]): the cut segments of each
     /// connected component chained into rings (open ends paired within the component) and filled
-    /// even-odd, then the components' regions united. Its errors name the position asked for.
+    /// even-odd, then the components' regions united, pieces under [`MIN_PIECE_AREA`] dropped.
+    /// The rings are thinned within half the chord. A plane among the last [`MEMO_SIZE`] asked
+    /// for is answered from the memo (its gap warning repeated). Its errors name the position
+    /// asked for.
     ///
     /// # Errors
     /// [`FlatError::Setting`] for `at` not finite or a million mm or more from the origin;
     /// [`FlatError::MeshOpen`] when an open end is left farther than `mesh_gap` from any other
-    /// unpaired one, or there are more than [`MAX_OPEN_ENDS`].
+    /// unpaired one, or there are more than [`MAX_OPEN_ENDS`]; [`FlatError::TooBig`] for more
+    /// than [`MAX_SECTION_SAMPLES`] points in the thinned rings.
     fn section(&mut self, axis: Axis, at: f64) -> FlatResult<Region> {
         if !(at.is_finite() && at.abs() < region::KM) {
             return Err(FlatError::Setting {
                 name: "section position",
                 limit: "finite and less than 1000000 mm from the origin",
             });
+        }
+        let key = at.to_bits();
+        let hit = self
+            .memo
+            .iter()
+            .find(|m| m.axis == axis && m.at == key)
+            .map(|m| (m.region.clone(), m.bridged));
+        if let Some((region, bridged)) = hit {
+            self.record(axis, at, bridged);
+            return Ok(region);
         }
         let plane = self.nudged(axis, at);
         let mut segments = self.cut(axis, plane);
@@ -443,6 +502,8 @@ impl Sectioner for MeshSection {
         segments.sort_by_key(component);
         let mut regions: Vec<Region> = Vec::new();
         let mut bridged = Bridged::default();
+        let mut budget = MAX_SECTION_SAMPLES;
+        let tol = self.chord * THIN_SHARE;
         for group in segments.chunk_by(|a, b| component(a) == component(b)) {
             let (rings, b) = chain(group, self.mesh_gap).map_err(|gap| FlatError::MeshOpen {
                 axis,
@@ -452,22 +513,33 @@ impl Sectioner for MeshSection {
             })?;
             bridged.gaps += b.gaps;
             bridged.widest = bridged.widest.max(b.widest);
+            let rings: Vec<Ring> = rings
+                .iter()
+                .map(|r| region::simplify_ring(r, tol))
+                .collect();
+            let points: usize = rings.iter().map(Vec::len).sum();
+            budget = budget
+                .checked_sub(points)
+                .ok_or(FlatError::TooBig("section sample points"))?;
             regions.push(region::from_rings(&rings, true));
         }
-        self.bridged = bridged;
-        if bridged.gaps > 0 {
-            self.gap_warnings.push(Warning::GapsClosed {
-                axis,
-                at,
-                gaps: bridged.gaps,
-                widest: bridged.widest,
-            });
-        }
-        Ok(if regions.len() > 1 {
+        let united = if regions.len() > 1 {
             region::union_all(&regions)
         } else {
             regions.pop().unwrap_or_default()
-        })
+        };
+        let result = region::pieces(&united, MIN_PIECE_AREA);
+        self.record(axis, at, bridged);
+        if self.memo.len() >= MEMO_SIZE {
+            self.memo.pop_front();
+        }
+        self.memo.push_back(Memo {
+            axis,
+            at: key,
+            region: result.clone(),
+            bridged,
+        });
+        Ok(result)
     }
 
     /// [`Warning::MeshRepaired`] the first time when the mesh was not clean, then the
@@ -1649,5 +1721,226 @@ mod tests {
         assert_eq!(closed, layers);
         // taken once: a second take has nothing left
         assert!(m.take_warnings().is_empty());
+    }
+
+    /// A UV sphere of radius `r` about the origin: `seg` points per latitude ring, `rings`
+    /// bands from pole to pole, outward triangles. Ring `k` (1..rings) is at
+    /// `z = r cos(pi k / rings)`; point `1 + (k - 1) * seg + i` is point `i` of ring `k`.
+    fn uv_sphere(r: f64, seg: u32, rings: u32) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        let mut p = vec![[0.0, 0.0, r]];
+        for k in 1..rings {
+            let (st, ct) = det::sin_cos(std::f64::consts::PI * f64::from(k) / f64::from(rings));
+            for i in 0..seg {
+                let (sp, cp) = det::sin_cos(std::f64::consts::TAU * f64::from(i) / f64::from(seg));
+                p.push([r * st * cp, r * st * sp, r * ct]);
+            }
+        }
+        p.push([0.0, 0.0, -r]);
+        let south = rings.saturating_sub(1) * seg + 1;
+        let at = |k: u32, i: u32| 1 + (k - 1) * seg + i % seg;
+        let mut t = Vec::new();
+        for i in 0..seg {
+            t.push([0, at(1, i), at(1, i + 1)]);
+            for k in 1..rings.saturating_sub(1) {
+                t.push([at(k, i), at(k + 1, i), at(k + 1, i + 1)]);
+                t.push([at(k, i), at(k + 1, i + 1), at(k, i + 1)]);
+            }
+            t.push([south, at(rings - 1, i + 1), at(rings - 1, i)]);
+        }
+        (p, t)
+    }
+
+    /// A deterministic linear congruential generator (Knuth's MMIX constants).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    #[test]
+    fn mesh_section_scan_like_sphere_matches_clean() {
+        let (seg, rings) = (128, 64);
+        let (mut p, clean) = uv_sphere(20.0, seg, rings);
+        let mut rng = Lcg(7);
+        let mut t = clean.clone();
+        // three far-apart triangles of the band just above the equator (z in 0..0.98)
+        let band = |i: u32| 2 * (31 - 1) + 1 + i * (2 * (rings - 2) + 2);
+        for i in [80, 40, 0] {
+            t.remove(band(i) as usize);
+        }
+        for tri in &mut t {
+            if rng.below(10) < 3 {
+                tri.swap(1, 2);
+            }
+        }
+        let dups = t.len() / 20;
+        for _ in 0..dups {
+            let k = rng.below(t.len());
+            let mut d = t[k];
+            if rng.below(2) == 0 {
+                d.swap(0, 1);
+            }
+            t.push(d);
+        }
+        for i in 0..5 {
+            t.push([1 + i, 1 + i, 2 + i]);
+        }
+        // a fin on a ring edge, flat and outward, 0.5 mm: non-manifold, never crossed
+        let (a, b) = (1 + 9 * seg + 3, 1 + 9 * seg + 4);
+        let (pa, pb) = (p[a as usize], p[b as usize]);
+        let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0, pa[2]];
+        let out = 1.0 + 0.5 / det::hypot(mid[0], mid[1]);
+        p.push([mid[0] * out, mid[1] * out, mid[2]]);
+        t.push([a, b, (p.len() - 1) as u32]);
+        for k in (1..t.len()).rev() {
+            let j = rng.below(k + 1);
+            t.swap(k, j);
+        }
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let mut want = MeshSection::new(&p, &clean, 0.01, None).unwrap();
+        assert_eq!(
+            *m.report(),
+            MeshReport {
+                duplicates: dups,
+                degenerate: 5,
+                non_manifold_edges: 1,
+                open_edges: 9 + 2,
+            }
+        );
+        let mut layers: Vec<f64> = (-6..=6).map(|k| f64::from(k) * 3.0).collect();
+        layers.push(0.5);
+        for at in layers {
+            let got = m.section(Axis::Z, at).unwrap();
+            let clean = want.section(Axis::Z, at).unwrap();
+            let (a, c) = (region::area(&got), region::area(&clean));
+            assert!(c > 0.0 && (a - c).abs() <= 0.01 * c, "Z = {at}: {a} vs {c}");
+            assert_eq!(got.len(), 1, "Z = {at}");
+            let w = m.take_warnings();
+            let closed: Vec<&Warning> = w
+                .iter()
+                .filter(|w| matches!(w, Warning::GapsClosed { .. }))
+                .collect();
+            // Z = 0 is on the equator ring, nudged up into the band of the deleted triangles
+            if (0.0..1.0).contains(&at) {
+                assert!(
+                    matches!(closed.as_slice(), [Warning::GapsClosed { gaps: 3, .. }]),
+                    "{w:?}"
+                );
+            } else {
+                assert!(closed.is_empty(), "Z = {at}: {w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_section_thins_rings_within_half_the_chord() {
+        let (p, t) = uv_sphere(20.0, 512, 64);
+        let mut fine = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let mut coarse = MeshSection::new(&p, &t, 0.5, None).unwrap();
+        let a = fine.section(Axis::Z, 1.0).unwrap();
+        let b = coarse.section(Axis::Z, 1.0).unwrap();
+        let (na, nb) = (region::point_count(&a), region::point_count(&b));
+        // the 512-gon of the fine section loses points under the coarse chord
+        assert!(nb < na / 4, "{na} vs {nb}");
+        let (aa, ab) = (region::area(&a), region::area(&b));
+        let perimeter = std::f64::consts::TAU * 20.0;
+        assert!((aa - ab).abs() <= 0.25 * perimeter, "{aa} vs {ab}");
+    }
+
+    #[test]
+    fn mesh_section_memo_answers_repeated_planes() {
+        let (p, t) = cube(20.0);
+        let mut open = t.clone();
+        open.remove(6);
+        let mut m = MeshSection::new(&p, &open, 0.01, Some(25.0)).unwrap();
+        let first = m.section(Axis::Z, 3.0).unwrap();
+        assert_eq!(m.memo.len(), 1);
+        let again = m.section(Axis::Z, 3.0).unwrap();
+        assert_eq!(first, again);
+        assert_eq!(m.memo.len(), 1);
+        // the repeated plane repeats its gap warning; make keeps one per plane
+        let w = m.take_warnings();
+        let closed = w
+            .iter()
+            .filter(|w| matches!(w, Warning::GapsClosed { .. }))
+            .count();
+        assert_eq!(closed, 2, "{w:?}");
+        for k in 0..6 {
+            m.section(Axis::X, f64::from(k)).unwrap();
+        }
+        assert_eq!(m.memo.len(), MEMO_SIZE);
+        assert!(m.memo.iter().all(|e| e.axis == Axis::X));
+        // the same position along another axis is another section
+        assert!(m.section(Axis::Y, 3.0).is_ok());
+        assert_eq!(m.memo.back().map(|e| e.axis), Some(Axis::Y));
+    }
+
+    #[test]
+    fn mesh_section_drops_sliver_pieces() {
+        // a thin box 20 x 20 x 2 and a separate sliver tetra-box 1e-4 x 1e-4 x 2 beside it
+        let (mut p, mut t) = cube(1.0);
+        for q in &mut p {
+            *q = [q[0] * 20.0, q[1] * 20.0, q[2] * 2.0];
+        }
+        let (sp, st) = cube(1.0);
+        for q in sp {
+            p.push([q[0] * 1e-4 + 30.0, q[1] * 1e-4, q[2] * 2.0]);
+        }
+        t.extend(st.iter().map(|tri| tri.map(|v| v + 8)));
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let r = m.section(Axis::Z, 0.0).unwrap();
+        assert_eq!(r.len(), 1);
+        assert!((region::area(&r) - 400.0).abs() < 1e-9);
+    }
+
+    /// A UV sphere of about 50 000 triangles (radius 20).
+    fn big_sphere() -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        uv_sphere(20.0, 200, 126)
+    }
+
+    #[test]
+    fn mesh_section_candidates_per_layer_far_fewer_than_triangles() {
+        let (p, t) = big_sphere();
+        let n = t.len();
+        assert!(n > 49_000, "{n}");
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        for k in 0..30 {
+            let at = -19.5 + 39.0 * f64::from(k) / 29.0;
+            let plane = m.nudged(Axis::Z, at);
+            let candidates = m.candidates(Axis::Z, plane).len();
+            // the slab the query scans, before its span filter: bucketing, not a full scan
+            let scanned = m.buckets[2]
+                .as_ref()
+                .and_then(|b| b.slabs.get(b.slab(plane)))
+                .map_or(usize::MAX, Vec::len);
+            assert!(candidates <= scanned, "Z = {at}");
+            assert!(scanned * 10 < n, "Z = {at}: {scanned} of {n}");
+        }
+    }
+
+    /// Run with `cargo test --release -p solidcore --lib -- --ignored mesh_slice_speed`.
+    #[test]
+    #[ignore = "timing; release builds only"]
+    fn mesh_slice_speed() {
+        use crate::flat::slice::{make, Style};
+        let (p, t) = big_sphere();
+        let start = std::time::Instant::now();
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let mut s = settings(Style::Stacked);
+        s.thickness = 40.0 / 30.0;
+        let res = make(&mut m, &s).unwrap();
+        let took = start.elapsed();
+        assert!(res.parts.len() >= 25, "{}", res.parts.len());
+        assert!(took.as_secs_f64() < 1.0, "{took:?}");
     }
 }
