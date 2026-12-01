@@ -2653,6 +2653,7 @@ fn record_curve(s: &Seg2) -> Option<(Curve, [f64; 2])> {
 /// ([`first_meeting`]). A side that runs straight across the band, out through its far line (a
 /// slanted slit or a slanted edge), bounds it where it crosses each line: the band's end follows
 /// it, so that a slit's far side, which a square end there would cross, keeps its band (#11903).
+/// A straight side split at vertices of its loop is one side there ([`straight_start`]).
 /// Any other side bounds it square across at its reach, its furthest point the way `way` (−1
 /// past the zone's start, 1 past its end), never short of `at`, read off the points that hold
 /// each segment ([`extremes`]). `None` where the crossing is on no loop of the panel (a sheet
@@ -2671,7 +2672,7 @@ fn side_reach(
     let walk = match walk_region(region, place, frame.at(at, line), |q: Vec2| {
         ((q - frame.origin).dot(frame.toward_b) - line) * sign
     }) {
-        Walk::Round(walk) => walk,
+        Walk::Round(walk) => straight_start(walk),
         Walk::Along => Vec::new(),
         Walk::NotOn => return None,
     };
@@ -2699,6 +2700,36 @@ fn side_reach(
     }
     let x = at + way * reach;
     Some((x, x))
+}
+
+/// `walk` with the lines it starts with read as one where they run on in line, each from where
+/// the last ended to a point further along their line, within [`EDGE_TOL`] of it: a straight
+/// side split at vertices of its loop (an edge of the part split there) is one side.
+fn straight_start(walk: Vec<Seg2>) -> Vec<Seg2> {
+    let Some(&Seg2::Line { a, b }) = walk.first() else {
+        return walk;
+    };
+    let mut end = b;
+    let mut k = 1;
+    while let Some(&Seg2::Line { a: p, b: q }) = walk.get(k) {
+        let Some(dir) = (end - a).normalized() else {
+            break;
+        };
+        if p.dist(end) > EDGE_TOL
+            || dir.cross(q - a).abs() > EDGE_TOL
+            || (q - end).dot(dir) <= EDGE_TOL
+        {
+            break;
+        }
+        end = q;
+        k += 1;
+    }
+    if k == 1 {
+        return walk;
+    }
+    std::iter::once(Seg2::Line { a, b: end })
+        .chain(walk.into_iter().skip(k))
+        .collect()
 }
 
 /// What [`carried`] makes of a panel's outline at a bend's end.

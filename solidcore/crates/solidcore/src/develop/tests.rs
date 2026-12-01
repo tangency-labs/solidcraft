@@ -2022,6 +2022,80 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
     );
 }
 
+/// The bracket of [`slanted_bracket`] with its plate's slanted side made a slit's, as where a
+/// flange stands on a hole's edge between slits (#11903): the plate runs on round a hole, whose
+/// top edge lies on the band's far line (y = −2, T past the sharp), and the slit's side runs
+/// from the hole's corner at (1.5, −2) up through (−3, 4) on the plate's tangent line to its
+/// tip at (−13.5, 18), the plate past it. `split` puts a vertex in that side at (−1.5, 2),
+/// halfway across the band.
+fn slit_bracket(split: bool) -> Sheet {
+    let mut sheet = slanted_bracket(Relief::Outline);
+    let mut hole = vec![(1.5, -2.0)];
+    if split {
+        hole.push((-1.5, 2.0));
+    }
+    hole.extend([
+        (-13.5, 18.0),
+        (-15.0, 18.0),
+        (0.0, -2.0),
+        (0.0, -60.0),
+        (100.0, -60.0),
+        (100.0, -2.0),
+    ]);
+    let ring = |pts: &[(f64, f64)]| {
+        ccw(polygon(
+            &pts.iter()
+                .map(|&(x, y)| Vec2::new(x, y))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    if let Some(plate) = sheet.panels.get_mut(0) {
+        plate.region = Region2 {
+            outer: ring(&[(-60.0, -80.0), (140.0, -80.0), (140.0, 60.0), (-60.0, 60.0)]),
+            holes: vec![ring(&hole).reversed()],
+        };
+    }
+    sheet
+}
+
+/// A straight side split at a vertex of its loop (an edge of the part split there) bounds the
+/// band as the side whole does. The slit's side of [`slit_bracket`] runs straight across the
+/// plate's band, so the band's end follows it, from (−3, 4) on the plate's tangent line to
+/// (1.5, −2) on its far line, and the plate past the slit keeps its band. Split halfway across
+/// the band, the side still does: a square end at −3 would cross the slit and take a triangle
+/// of the plate past it.
+#[test]
+fn a_straight_side_split_at_a_vertex_bounds_the_band_as_one_side() {
+    let trim = |split: bool| {
+        let dev = match develop(&slit_bracket(split), &[(0, Rigid2::IDENTITY)]) {
+            Ok(d) => d,
+            Err(e) => panic!("the bracket lays out (split {split}): {e:?}"),
+        };
+        dev.trims
+            .iter()
+            .find(|t| t.panel == 0)
+            .map(|t| {
+                t.region
+                    .outer
+                    .segs
+                    .iter()
+                    .map(Seg2::start)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let (whole, split) = (trim(false), trim(true));
+    assert!(
+        whole.iter().any(|p| p.dist(Vec2::new(-3.0, 4.0)) < 2e-3)
+            && whole.iter().any(|p| p.dist(Vec2::new(1.5, -2.0)) < 2e-3),
+        "the side whole: the band's end follows it across: {whole:?}"
+    );
+    assert!(
+        whole.len() == split.len() && whole.iter().zip(&split).all(|(a, b)| a.dist(*b) < 1e-9),
+        "the side split cuts the same band: {whole:?} vs {split:?}"
+    );
+}
+
 /// A free end square to its bend follows both sides straight across: the zone is the one a notch
 /// gives, a rectangle of the zone's width.
 #[test]

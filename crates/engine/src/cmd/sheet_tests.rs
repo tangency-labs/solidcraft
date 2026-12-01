@@ -3390,6 +3390,7 @@ fn a_tongue_between_slits_at_its_holes_corners_follows_them() {
         let length = f["bends"][0]["length"].as_f64().unwrap_or(f64::NAN);
         assert!((length - bend).abs() < 1e-9, "{position}: {length}");
         run(&mut s, "sheet.unfold", json!({}));
+        assert!(no_errors_or_warnings(&s), "{position}: unfolded {:?}", s.model.results);
         assert!(one_valid_shell(&s), "{position}: unfolded in one piece");
         assert!(rel(volume(&mut s), folded) < 1e-9, "{position}: K 0.5 keeps the volume, {} vs {folded}", volume(&mut s));
     }
