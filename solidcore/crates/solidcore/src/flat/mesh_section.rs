@@ -7,7 +7,8 @@
 //! range) and duplicate faces (the same three corners in either winding), and counts open and
 //! non-manifold edges into a [`MeshReport`]. It keeps the bounds of the used vertices and their
 //! sorted coordinates per axis, so a plane is nudged off the vertices by the same rule as the
-//! B-rep sectioner ([`crate::flat::section`]).
+//! B-rep sectioner ([`crate::flat::section`]). The triangles a plane may cut are found through
+//! per-axis buckets ([`Buckets`]), built on the first query along that axis.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -30,6 +31,9 @@ const MIN_AUTO_GAP: f64 = 1.0;
 
 /// The automatic `mesh_gap` as a share of the mesh's largest bounds side.
 const AUTO_GAP_SHARE: f64 = 0.05;
+
+/// The most slabs a per-axis bucket index has.
+const MAX_SLABS: usize = 4096;
 
 /// What [`MeshSection::new`] repaired or found in the mesh.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,6 +73,101 @@ pub struct MeshSection {
     chord: f64,
     /// Open ends up to this far apart (mm) are bridged with a straight line.
     mesh_gap: f64,
+    /// The bucket index along X, Y and Z, each built on the first query along its axis.
+    buckets: [Option<Buckets>; 3],
+}
+
+/// The triangles of a mesh sorted into equal slabs along one axis: each triangle is in every
+/// slab its extent along the axis touches, so a plane's candidates are in its own slab.
+#[derive(Clone, Debug)]
+struct Buckets {
+    /// The low end of the slabs (the mesh's low bound along the axis).
+    lo: f64,
+    /// The slab width (mm), positive and finite.
+    width: f64,
+    /// The number of slabs, at least 1.
+    count: usize,
+    /// Each triangle's `[min, max]` along the axis.
+    spans: Vec<[f64; 2]>,
+    /// The triangle indices in each slab, ascending.
+    slabs: Vec<Vec<usize>>,
+}
+
+impl Buckets {
+    /// Sorts `triangles` into `clamp(ceil(sqrt(n)), 1, MAX_SLABS)` equal slabs over `[lo, hi]`
+    /// along axis `i`.
+    fn new(points: &[[f64; 3]], triangles: &[[usize; 3]], i: usize, lo: f64, hi: f64) -> Self {
+        let n = triangles.len();
+        let root = n.isqrt();
+        let want = if root.saturating_mul(root) < n {
+            root + 1
+        } else {
+            root
+        }
+        .clamp(1, MAX_SLABS);
+        let width = (hi - lo) / want as f64;
+        // a mesh flat along the axis (or empty) gets one slab
+        let (count, width) = if width > 0.0 && width.is_finite() {
+            (want, width)
+        } else {
+            (1, 1.0)
+        };
+        let coord = |v: usize| {
+            points
+                .get(v)
+                .and_then(|p| p.get(i))
+                .copied()
+                .unwrap_or(f64::NAN)
+        };
+        let spans: Vec<[f64; 2]> = triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(coord);
+                [a.min(b).min(c), a.max(b).max(c)]
+            })
+            .collect();
+        let mut buckets = Buckets {
+            lo,
+            width,
+            count,
+            spans: Vec::new(),
+            slabs: vec![Vec::new(); count],
+        };
+        for (t, &[min, max]) in spans.iter().enumerate() {
+            for k in buckets.slab(min)..=buckets.slab(max) {
+                if let Some(slab) = buckets.slabs.get_mut(k) {
+                    slab.push(t);
+                }
+            }
+        }
+        buckets.spans = spans;
+        buckets
+    }
+
+    /// The slab holding coordinate `c`, clamped into the slabs (NaN gives the first).
+    fn slab(&self, c: f64) -> usize {
+        let last = self.count.saturating_sub(1) as f64;
+        // float to int `as` saturates and maps NaN to 0, it never panics
+        ((c - self.lo) / self.width).floor().clamp(0.0, last) as usize
+    }
+
+    /// The triangles whose extent along the axis holds `plane` (`min <= plane <= max`),
+    /// ascending.
+    fn query(&self, plane: f64) -> Vec<usize> {
+        self.slabs
+            .get(self.slab(plane))
+            .map(|slab| {
+                slab.iter()
+                    .copied()
+                    .filter(|&t| {
+                        self.spans
+                            .get(t)
+                            .is_some_and(|&[min, max]| min <= plane && plane <= max)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 impl MeshSection {
@@ -148,7 +247,25 @@ impl MeshSection {
             sorted,
             chord,
             mesh_gap,
+            buckets: [None, None, None],
         })
+    }
+
+    /// The kept triangles (indices into [`MeshSection::triangles`], ascending) whose extent
+    /// along `axis` holds `plane`: the only ones a plane square to `axis` at `plane` can cut.
+    /// Builds the axis's bucket index on its first query.
+    pub fn candidates(&mut self, axis: Axis, plane: f64) -> Vec<usize> {
+        let i = axis.index();
+        let lo = self.bounds.get(i).copied().unwrap_or(f64::NAN);
+        let hi = self.bounds.get(i + 3).copied().unwrap_or(f64::NAN);
+        let (points, triangles) = (&self.points, &self.triangles);
+        self.buckets
+            .get_mut(i)
+            .map(|b| {
+                b.get_or_insert_with(|| Buckets::new(points, triangles, i, lo, hi))
+                    .query(plane)
+            })
+            .unwrap_or_default()
     }
 
     /// What was repaired or found in the mesh.
@@ -502,6 +619,78 @@ mod tests {
             MeshSection::new(&p, &t, 0.01, None),
             Err(FlatError::Setting { .. })
         ));
+    }
+
+    #[test]
+    fn mesh_section_bucket_query_equals_brute_force() {
+        // deterministic LCG
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut p = Vec::new();
+        let mut t = Vec::new();
+        for k in 0..2000_u32 {
+            // mostly small triangles, every tenth a long one spanning much of the box
+            let size = if k % 10 == 0 { 60.0 } else { 3.0 };
+            let c = [next() * 100.0 - 50.0, next() * 80.0, next() * 40.0 - 5.0];
+            for _ in 0..3 {
+                p.push([
+                    c[0] + (next() - 0.5) * size,
+                    c[1] + (next() - 0.5) * size,
+                    c[2] + (next() - 0.5) * size,
+                ]);
+            }
+            t.push([3 * k, 3 * k + 1, 3 * k + 2]);
+        }
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        assert_eq!(m.triangles().len(), 2000, "{:?}", m.report());
+        assert!(m.buckets.iter().all(Option::is_none), "buckets are lazy");
+        let b = m.bounds();
+        let mut total = 0;
+        for axis in [Axis::X, Axis::Y, Axis::Z] {
+            let i = axis.index();
+            let (lo, hi) = (b[i], b[i + 3]);
+            let mut planes: Vec<f64> = (0..100)
+                .map(|_| lo - 5.0 + next() * (hi - lo + 10.0))
+                .collect();
+            // the bounds themselves and a triangle corner exactly
+            planes.extend([lo, hi, m.points()[m.triangles()[7][0]][i]]);
+            for plane in planes {
+                let brute: Vec<usize> = m
+                    .triangles()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tri)| {
+                        let c = tri.map(|v| m.points()[v][i]);
+                        c[0].min(c[1]).min(c[2]) <= plane && plane <= c[0].max(c[1]).max(c[2])
+                    })
+                    .map(|(k, _)| k)
+                    .collect();
+                let got = m.candidates(axis, plane);
+                assert_eq!(got, brute, "{axis} = {plane}");
+                total += got.len();
+            }
+            assert!(m.buckets[i].is_some());
+        }
+        assert!(total > 0);
+        // ceil(sqrt(2000)) = 45 slabs
+        assert_eq!(m.buckets[0].as_ref().unwrap().count, 45);
+    }
+
+    #[test]
+    fn mesh_section_bucket_flat_and_empty() {
+        // a mesh flat along Z: one slab, every triangle a candidate at its height only
+        let p = [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]];
+        let mut m = MeshSection::new(&p, &[[0, 1, 2]], 0.01, None).unwrap();
+        assert_eq!(m.candidates(Axis::Z, 1.0), vec![0]);
+        assert!(m.candidates(Axis::Z, 1.5).is_empty());
+        assert_eq!(m.buckets[2].as_ref().unwrap().count, 1);
+        let mut e = MeshSection::new(&[], &[], 0.01, None).unwrap();
+        assert!(e.candidates(Axis::X, 0.0).is_empty());
     }
 
     #[test]
