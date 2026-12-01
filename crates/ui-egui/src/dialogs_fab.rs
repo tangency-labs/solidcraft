@@ -509,7 +509,7 @@ pub(crate) fn warnings(app: &SolveApp, v: &Value) -> Vec<String> {
                 locale.format("fab.warn_mesh_repaired", &[("defects", &defects.join(", "))])
             }
             "gaps_closed" => locale.format(
-                "fab.warn_gaps_closed",
+                if w["gaps"].as_u64() == Some(1) { "fab.warn_gaps_closed_one" } else { "fab.warn_gaps_closed_many" },
                 &[("axis", &text(w, "axis")), ("at", &length(w, "at")), ("gaps", &text(w, "gaps")), ("widest", &length(w, "widest"))],
             ),
             _ => w["message"].as_str().unwrap_or_default().to_string(),

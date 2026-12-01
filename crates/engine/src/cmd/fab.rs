@@ -263,13 +263,12 @@ fn warning(w: &Warning) -> FabWarning {
             d.insert("at".into(), json!(at));
             d.insert("gaps".into(), json!(gaps));
             d.insert("widest".into(), json!(widest));
-            (
-                "gaps_closed",
-                format!(
-                    "Slice at {} = {at:.1} mm: the mesh is open there; closed {gaps} gaps (widest {widest:.2} mm) with straight lines",
-                    axis_name(*axis)
-                ),
-            )
+            let closed = if *gaps == 1 {
+                format!("closed 1 gap ({widest:.2} mm) with a straight line")
+            } else {
+                format!("closed {gaps} gaps (widest {widest:.2} mm) with straight lines")
+            };
+            ("gaps_closed", format!("Slice at {} = {at:.1} mm: the mesh is open there; {closed}", axis_name(*axis)))
         }
     };
     FabWarning { code: code.into(), message, details: d }
