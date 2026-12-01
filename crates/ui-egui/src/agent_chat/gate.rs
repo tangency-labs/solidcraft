@@ -125,6 +125,21 @@ fn unknown(id: &str) -> Verdict {
 /// Parameter names that hold a file or folder and nothing else.
 const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "overlay", "filename", "target_path", "output_path"];
 
+/// What "Always allow" remembers for a real `assembly.propagate` (`dry_run` false): not the key
+/// of the dry run, so an answer given for a dry run never covers a run that saves designs.
+const PROPAGATE_WRITE_KEY: &str = "assembly.propagate (real run)";
+
+/// Whether `assembly.propagate` with `params` saves designs: anything but a dry run (which is
+/// the default). A `dry_run` of another type is not a dry run either (the engine refuses it).
+fn propagate_writes(params: &Value) -> bool {
+    !matches!(params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true)))
+}
+
+/// The key "Always allow" remembers for the command `id` (registered) run with `params`.
+fn approval_key(id: &str, params: &Value) -> String {
+    if id == "assembly.propagate" && propagate_writes(params) { PROPAGATE_WRITE_KEY.into() } else { id.into() }
+}
+
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
 /// pattern's curve ids, an occurrence's ids; `source`: a feature or body; `root`: a folder, or a
 /// butt weld's root). They name a file only
@@ -172,8 +187,16 @@ const FILE_EXTENSIONS: &[&str] = &[
 ];
 
 /// Commands that read or write the file their `path` names although their id has no file verb.
-const FILE_PATH_COMMANDS: &[&str] =
-    &["assembly.bom", "motion.study", "inspect.compare_picture", "render.settings.capture_hdr", "render.hdr.inspect", "render.preflight"];
+const FILE_PATH_COMMANDS: &[&str] = &[
+    "assembly.bom",
+    "assembly.propagate",
+    "inspect.where_used",
+    "motion.study",
+    "inspect.compare_picture",
+    "render.settings.capture_hdr",
+    "render.hdr.inspect",
+    "render.preflight",
+];
 
 /// Commands that only read (not counted as changes). Section Analysis changes only the view, but
 /// each change is an undo step.
@@ -394,6 +417,14 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
     }
+    // A real propagation saves every design above `path` under `root`: always a question, whatever
+    // the paths look like (a relative `root` is still a folder on disk). A dry run writes nothing
+    // and goes the way of any command that names a folder (`root` is one of the file keys).
+    if id == "assembly.propagate" && propagate_writes(params) {
+        let shown =
+            |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
+        return Verdict::Ask(format!("{id}: update and save the designs under {} that link {}", shown("root"), shown("path")));
+    }
     if let Some(p) = names_a_file(id, params) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));
     }
@@ -485,7 +516,7 @@ pub fn tool_key(method: &str, params: &Value) -> String {
     match method {
         "engine.execute" => {
             let id = command_of(params).unwrap_or("");
-            resolve(id).map_or_else(|| id.chars().take(120).collect(), String::from)
+            resolve(id).map_or_else(|| id.chars().take(120).collect(), |id| approval_key(id, params.get("params").unwrap_or(&Value::Null)))
         }
         "engine.batch" => "batch".into(),
         m => m.into(),
@@ -511,7 +542,7 @@ pub fn asking_keys_as(method: &str, params: &Value, undo_left: usize, reach: Rea
         let id = command_of(s).unwrap_or("");
         match command_as(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach) {
             Verdict::Ask(_) => {
-                let key = resolve(id).map_or_else(|| id.chars().take(120).collect(), String::from);
+                let key = resolve(id).map_or_else(|| id.chars().take(120).collect(), |id| approval_key(id, s.get("params").unwrap_or(&Value::Null)));
                 if !keys.contains(&key) {
                     keys.push(key);
                 }
@@ -1148,6 +1179,14 @@ mod tests {
     }
 
     #[test]
+    fn the_mcp_server_may_observe_the_design_revision_without_changing_it() {
+        assert_eq!(request("document.revision", &json!({}), 0), Verdict::Run { change: false });
+        for method in ["document.activate", "document.close", "document.list", "assistant.send", "prefs.get"] {
+            assert!(matches!(request(method, &json!({}), 0), Verdict::Refuse(_)), "{method}");
+        }
+    }
+
+    #[test]
     fn the_mcp_server_may_read_build_information_without_running_help_actions() {
         for params in [json!({}), json!({"item": null})] {
             assert_eq!(request("ui.help", &params, 0), Verdict::Run { change: false }, "{params}");
@@ -1167,5 +1206,79 @@ mod tests {
         let elsewhere = json!({"path": "/home/u/Desktop/shot.png", "allow_paths": ["/tmp/solidcraft-mcp-41-a3", "/home/u/Desktop"]});
         assert!(matches!(request("ui.screenshot", &elsewhere, 0), Verdict::Ask(_)));
         assert_eq!(request("ui.render", &json!({"width": 400}), 0), Verdict::Run { change: false });
+    }
+
+    /// A real `assembly.propagate` saves designs: it asks whatever the paths look like (a relative
+    /// `root` included), in a batch and spelled in another case.
+    #[test]
+    fn a_real_propagation_always_asks() {
+        for p in [
+            json!({"path": "part.sc", "root": "designs", "dry_run": false}),
+            json!({"path": "part.sc", "root": "/abs/designs", "dry_run": false}),
+            json!({"path": "part", "root": ".", "dry_run": false}),
+            json!({"path": "part.sc", "root": "designs", "dry_run": "false"}),
+            json!({"path": "part.sc", "root": "designs", "dry_run": 0}),
+            json!({"path": "part.sc", "dry_run": false}),
+        ] {
+            assert!(matches!(exec("assembly.propagate", p.clone()), Verdict::Ask(a) if a.contains("save")), "{p}");
+            assert!(matches!(exec("ASSEMBLY.Propagate", p.clone()), Verdict::Ask(_)), "{p}");
+            let batch = json!({"commands": [{"command": "solid.box"}, {"command": "assembly.propagate", "params": p}]});
+            assert!(matches!(request("engine.batch", &batch, 0), Verdict::Ask(_)), "{p}");
+        }
+        let Verdict::Ask(question) = exec("assembly.propagate", json!({"path": "part.sc", "root": "designs", "dry_run": false})) else {
+            panic!("a real propagation asks")
+        };
+        assert!(question.contains("part.sc") && question.contains("designs"), "{question}");
+    }
+
+    /// `root` and `.sc` name files: a dry run (explicit or by default) and the link commands ask
+    /// naming the folder, and the other commands that carry a `root` keyword are not stopped.
+    #[test]
+    fn the_link_commands_name_the_folder_they_read() {
+        for p in [
+            json!({"path": "part.sc", "root": "designs", "dry_run": true}),
+            json!({"path": "part.sc", "root": "/abs/designs"}),
+            json!({"path": "part.sc", "root": "designs", "dry_run": null}),
+        ] {
+            assert!(matches!(exec("assembly.propagate", p.clone()), Verdict::Ask(a) if a.contains("designs") && !a.contains("save")), "{p}");
+        }
+        assert!(matches!(exec("inspect.where_used", json!({"path": "part.sc", "root": "designs"})), Verdict::Ask(a) if a.contains("designs")));
+        assert!(
+            matches!(exec("inspect.where_used", json!({"path": "part.sc", "root": "/abs/designs"})), Verdict::Ask(a) if a.contains("/abs/designs"))
+        );
+        // A `.sc` path names a file in a command whose `path` is ambiguous.
+        assert!(matches!(exec("solid.box", json!({"path": "part.sc"})), Verdict::Ask(a) if a.contains("part.sc")));
+        // A weld's `root` is a keyword, not a folder.
+        assert_eq!(exec("weld.create", json!({"root": "melt_through"})), Verdict::Run { change: true });
+    }
+
+    /// "Always allow" for a dry run is not an answer for a real run: the two have their own keys,
+    /// alone and in a batch, and the real run keeps asking.
+    #[test]
+    fn always_allow_for_a_dry_run_does_not_cover_a_real_run() {
+        let dry = json!({"command": "assembly.propagate", "params": {"path": "part.sc", "root": "designs", "dry_run": true}});
+        let default = json!({"command": "assembly.propagate", "params": {"path": "part.sc", "root": "designs"}});
+        let real = json!({"command": "assembly.propagate", "params": {"path": "part.sc", "root": "designs", "dry_run": false}});
+        let spelled = json!({"id": " ASSEMBLY.PROPAGATE ", "params": {"path": "part.sc", "root": "designs", "dry_run": false}});
+        assert_eq!(tool_key("engine.execute", &dry), "assembly.propagate");
+        assert_eq!(tool_key("engine.execute", &default), "assembly.propagate");
+        assert_ne!(tool_key("engine.execute", &real), "assembly.propagate");
+        assert_eq!(tool_key("engine.execute", &real), tool_key("engine.execute", &spelled));
+        assert_eq!(asking_keys("engine.execute", &dry, 0), ["assembly.propagate"]);
+        assert_eq!(asking_keys("engine.execute", &real, 0), [PROPAGATE_WRITE_KEY]);
+        let batch = |step: &Value| json!({"commands": [{"command": "solid.box"}, step.clone()]});
+        assert_eq!(asking_keys("engine.batch", &batch(&dry), 0), ["assembly.propagate"]);
+        assert_eq!(asking_keys("engine.batch", &batch(&real), 0), [PROPAGATE_WRITE_KEY]);
+        // What a remembered dry run covers: the keys of the requests that ask. The real run's
+        // key is not among them, so it is still asked about.
+        let remembered = asking_keys("engine.execute", &dry, 0);
+        for step in [&real, &spelled] {
+            let needed = asking_keys("engine.execute", step, 0);
+            assert!(!needed.iter().all(|k| remembered.contains(k)), "{step}");
+            let needed = asking_keys("engine.batch", &batch(step), 0);
+            assert!(!needed.iter().all(|k| remembered.contains(k)), "{step}");
+        }
+        // The command itself is judged the same way whatever was remembered.
+        assert!(matches!(request("engine.execute", &real, 0), Verdict::Ask(_)));
     }
 }

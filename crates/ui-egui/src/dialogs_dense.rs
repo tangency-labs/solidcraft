@@ -367,15 +367,6 @@ fn finger_joint_count_row(ui: &mut egui::Ui, app: &SolveApp, value: &mut String)
     enter
 }
 
-/// The distance types a rectangular pattern direction offers, in the order of
-/// [`PatternDistance`]'s words.
-const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
-    (PatternDistance::CountSpacing, "ui.pattern_count_spacing"),
-    (PatternDistance::CountExtent, "ui.pattern_count_extent"),
-    (PatternDistance::SpacingExtent, "ui.pattern_spacing_extent"),
-    (PatternDistance::CountList, "ui.pattern_count_list"),
-];
-
 /// One rectangular pattern direction (`index` 0 or 1) as its own titled group: the direction's
 /// pick, its Distance Type, the values that type takes (Quantity, Spacing, Extent, Spacing List,
 /// Copy at the end) and (for features) Alignment, in the same order for both directions, so a direction's
@@ -1074,10 +1065,28 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
+            // A seat on the far side, where a hole that comes out of the part comes out (#17908);
+            // its sizes stand in the section below, at the bottom of the hole.
+            if crate::dialogs_hole::far_side_offered(opts, to_object) {
+                form_row(ui, "ui.hole_far_side", |ui| {
+                    ui_kit::dropdown(ui, "hole_far", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS);
+                });
+            }
             enter |= crate::dialogs_hole::rows(doc, ui, &mut d.kind, to_object, &eval);
         }
         _ => enter |= additional_rows(app, d, ui),
     }
+    if d.editing.is_some()
+        && !matches!(d.kind, Kind::Extrude { .. })
+        && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
+    {
+        let mut name = name.to_string();
+        form_row(ui, "Name", |ui| {
+            enter |= ui_kit::text_field(ui, &mut name, "").0;
+        });
+        d.extra.insert("feature_edit_name".into(), json!(name));
+    }
+    crate::hole_presets::options(app, ui, d);
     enter |= body_name_row(d, ui);
     error_rows(app, ctx, d, ui);
     enter
@@ -2091,9 +2100,8 @@ fn measure_rows(
                 true,
             ));
         }
-        let delta = b - a;
-        for (label, value) in [("ΔX", delta.x), ("ΔY", delta.y), ("ΔZ", delta.z)] {
-            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value.abs(), 1, *dual), None, true));
+        for (label, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
+            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value, 1, *dual), None, true));
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
@@ -2179,9 +2187,19 @@ fn measure_rows(
     });
 }
 
+/// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.
+pub(crate) const AXIS_OFFSETS: [&str; 3] = ["ΔX", "ΔY", "ΔZ"];
+
+/// How far apart a measured distance's two ends `a` and `b` are along X, Y and Z, each without
+/// its sign: the Measure tool's ΔX, ΔY and ΔZ (quick measurement lists the same).
+pub(crate) fn axis_offsets(a: Vec3, b: Vec3) -> [f64; 3] {
+    let delta = b - a;
+    [delta.x.abs(), delta.y.abs(), delta.z.abs()]
+}
+
 /// The axis (0, 1, 2) whose offset a Measure row with this key shows.
 fn offset_axis(key: &str) -> Option<usize> {
-    ["ΔX", "ΔY", "ΔZ"].iter().position(|axis| *axis == key)
+    AXIS_OFFSETS.iter().position(|axis| *axis == key)
 }
 
 /// The origin planes the view sees edge-on, as lines with nothing to click (#17606): in a top
@@ -3374,9 +3392,9 @@ mod tests {
                 let disabled = tree
                     .nodes
                     .iter()
-                    .find_map(|(_, node)| (node.role() == egui::accesskit::Role::Button && node.label() == Some("OK")).then(|| node.is_disabled()))
+                    .find_map(|(_, node)| (node.role() == egui::accesskit::Role::Button && node.label() == Some("Done")).then(|| node.is_disabled()))
                     .unwrap();
-                assert_eq!(disabled, count == 0, "OK follows the actual required edge selection");
+                assert_eq!(disabled, count == 0, "Done follows the actual required edge selection");
             }
             let mut output = h.ctx.run_ui(
                 egui::RawInput {
@@ -3394,7 +3412,7 @@ mod tests {
                 (field.width() - scenario::rect_of("dialog:control:Edges").unwrap().width()).abs() < 0.02,
                 "clear is inside the full field (allow egui subpixel rounding)"
             );
-            assert!(h.widget("OK").is_some());
+            assert!(h.widget("Done").is_some());
             if count == 0 {
                 h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
                 assert!(h.app.dialog.is_some(), "invalid OK stays disabled");
