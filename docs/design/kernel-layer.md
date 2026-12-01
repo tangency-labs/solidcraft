@@ -1409,12 +1409,16 @@ The owner approved them on 2026-11-26. Each step follows the rules at the top of
    - Then one io pull request switches its `solidcore-step`, `-cadir` and record STEP uses to
      `crates/kernel`.
    - The `solidcore-cadir` line leaves the public list.
+   - This step follows RFC 0021 (`docs/rfcs/0021-cadmpeg-boundary.md`). `kernel-api` carries no
+     CADIR or cadmpeg types. Foreign formats come in through io's readers, then exchange to the
+     active kernel.
 8. **smlib below ops.** This is the existing stage 3b switch, one ops family per pull request
    (boolean, blend, offset, sweep, split, trim, measure and check, merge, convert and file,
    history, ssi, transform). Each family's missing ops entry points go to solidcore first. The
    `crates/smlib -> solidcore` seam line goes in the last one.
 9. **The kernel's own STEP and IGES code** switches to the new ops entry points. The
-   `solidcore-step` line leaves the public list.
+   `solidcore-step` line leaves the public list. This step follows RFC 0021: STEP is read and
+   written by our own reader, and `kernel-api` carries no CADIR or cadmpeg types.
 10. **The split.**
     - `git mv` the solidcore code of `crates/kernel`, together with all of `crates/smlib`, into
       `crates/kernel-solidcore`, leaving `crates/kernel` as the router with the same public API.
@@ -1432,6 +1436,11 @@ The owner approved them on 2026-11-26. Each step follows the rules at the top of
       history on every operation.
     - A scheduled CI job runs the naming corpus and the rig under loopback; both must be
       identical to the default. Any difference is a bug in the exchange path, fixed here.
+    - This step follows RFC 0021. `kernel-api` carries no CADIR or cadmpeg types. Foreign
+      formats come in through io's readers, then exchange to the active kernel.
+    - A backend may also declare native import/export formats. The router then prefers that
+      backend's native path for those formats, and every other format goes through our readers
+      plus exchange.
 13. **Measurement.** `--kernel` and strict mode on the rig, `NAMING_CORPUS_KERNEL`,
     `xtask kernel-compare`, and the brep-bench runner. The loopback table is the first table, and
     every row in it equals solidcore's.

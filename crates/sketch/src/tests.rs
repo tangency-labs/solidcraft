@@ -2710,6 +2710,57 @@ fn pattern_upkeep_does_not_search_ids_per_copy() {
     assert!(sk.curves.iter().all(|c| c.reversed));
 }
 
+/// #23878: a rectangular pattern direction with `offsets` puts each slot at its offset along the
+/// direction, not at a multiple of the spacing, and keeps it there when the pattern is rebuilt.
+/// Offsets that don't fit the count or are out of range are refused.
+#[test]
+fn rectangular_pattern_rows_place_copies_at_their_offsets() {
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(v(5.0, 5.0), 1.0, None, None).unwrap();
+    let entities = vec![sk.curves[circle].id.clone()];
+    let kind = |count: usize, offsets: Vec<f64>, offsets2: Vec<f64>| SketchPatternKind::Rectangular {
+        dir: v(0.0, 1.0),
+        dir2: Some(v(1.0, 0.0)),
+        direction: None,
+        direction2: None,
+        count,
+        spacing: 10.0,
+        count2: 2,
+        spacing2: 7.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::new(SketchPatternRow { distance: PatternDistance::CountList, offsets, ..Default::default() }),
+        row2: Box::new(SketchPatternRow { offsets: offsets2, ..Default::default() }),
+    };
+    let id = sk.fresh("pat").unwrap();
+    let first = kind(3, vec![0.0, 10.0, 30.0], vec![]);
+    sk.patterns.push(SketchPattern { id, entities, kind: first.clone(), count_expression: None, instances: vec![], expressions: Default::default() });
+    sk.update_pattern(0, first).unwrap();
+    sk.validate_patterns().unwrap();
+    let centres = |sk: &Sketch| -> Vec<([usize; 2], Vec2)> {
+        sk.patterns[0].instances.iter().map(|i| (i.index, sk.point(sk.resolve_point(&format!("{}.center", i.curves[0])).unwrap()).unwrap())).collect()
+    };
+    let at = |sk: &Sketch, slot: [usize; 2]| centres(sk).into_iter().find(|(index, _)| *index == slot).unwrap().1;
+    assert!(at(&sk, [1, 0]).dist(v(5.0, 15.0)) < 1e-9 && at(&sk, [2, 0]).dist(v(5.0, 35.0)) < 1e-9);
+    // The second direction has no offsets: its slot stands at the spacing.
+    assert!(at(&sk, [2, 1]).dist(v(12.0, 35.0)) < 1e-9);
+    let ids: Vec<String> = sk.patterns[0].instances.iter().map(|i| i.curves[0].clone()).collect();
+    sk.update_pattern(0, kind(3, vec![0.0, 4.0, 6.0], vec![0.0, -3.0])).unwrap();
+    assert_eq!(sk.patterns[0].instances.iter().map(|i| i.curves[0].clone()).collect::<Vec<_>>(), ids);
+    assert!(at(&sk, [2, 1]).dist(v(2.0, 11.0)) < 1e-9);
+    sk.follow_pattern_seeds();
+    assert!(at(&sk, [1, 0]).dist(v(5.0, 9.0)) < 1e-9);
+    let before = sk.clone();
+    for (offsets, offsets2) in
+        [(vec![0.0, 4.0], vec![]), (vec![0.0, 4.0, f64::NAN], vec![]), (vec![0.0, 4.0, 1e300], vec![]), (vec![], vec![0.0, 1.0, 2.0])]
+    {
+        assert!(sk.update_pattern(0, kind(3, offsets, offsets2)).is_err());
+        assert!(sk == before, "a refused edit changes nothing");
+    }
+}
+
 /// A sketch shaped like a hostile design file. One circular pattern copy names, at every
 /// reference, the last of `n` points, `n` curves and `2n` constraints, the last a pattern relation.
 /// Then `m` patterns that need no copies (a circular one of count 1 and a 1 by 1 rectangular one
@@ -2754,6 +2805,8 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
                 alignment2: PatternAlignment::Right,
                 reversed: false,
                 reversed2: false,
+                row: Default::default(),
+                row2: Default::default(),
             }
         };
         SketchPattern {
@@ -2898,6 +2951,8 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
             alignment2: PatternAlignment::Right,
             reversed: false,
             reversed2: false,
+            row: Default::default(),
+            row2: Default::default(),
         },
         count_expression: None,
         instances: vec![PatternInstance { index: [1, 0], curves: vec![], points: vec![], constraints: vec![format!("f{i}")] }],

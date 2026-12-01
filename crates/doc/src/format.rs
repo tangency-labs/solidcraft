@@ -1008,6 +1008,16 @@ fn finish_decode(
             if key.exprs.iter().flatten().any(|e| e.len() > 4096) {
                 return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long expression", study.name)));
             }
+            let max_segments = key.points.len().saturating_sub(1);
+            if key.easings.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more easings than segments", study.name)));
+            }
+            if key.curves.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more curve formulas than segments", study.name)));
+            }
+            if key.curves.iter().flatten().any(|e| e.len() > 4096) {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long curve formula", study.name)));
+            }
         }
     }
     if !all_unique(d.features.iter().map(|f| f.id))
@@ -2456,12 +2466,14 @@ mod tests {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
                         from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
                         extend_to_face: false,
+                        to_snapped_face: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -2497,6 +2509,8 @@ mod tests {
         // The extent is kept, and its From Object keeps starting at the face's level (#17639).
         let mut old_kind = old_kind;
         old_kind["extent"]["from_level"] = Value::Bool(true);
+        // And its To and From picks keep moving clear of the face's edges (`extrude-exact-object-pick`).
+        old_kind["extent"]["pick_clamped"] = Value::Bool(true);
         old_kind["extent"]["from_curved_level"] = Value::Bool(true);
         for field in ["extent", "sketch", "operation", "profiles"] {
             assert_eq!(saved["features"][1][field], old_kind[field]);

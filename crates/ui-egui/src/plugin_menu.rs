@@ -906,15 +906,31 @@ pub(crate) fn command_icon<'a>(plugin: &'a Listed, entry: &solidcraft_engine::pl
         .map_or(crate::plugin_images::GENERIC, String::as_str)
 }
 
-/// A plugin command's title, in the menu, on its ribbon button and on its dialog: the entry's
-/// `menu` slot name when it declares one, else the plugin's name when the plugin has this one
-/// command, else the entry's own name.
+/// A plugin command's title: its schema title, its declared label or slot name, then the
+/// existing plugin or entry name fallback. The entry id still identifies the command.
 pub(crate) fn command_title(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> String {
+    schema_text(entry, "title")
+        .map(str::to_owned)
+        .or_else(|| slot_label_or_name(entry, "menu"))
+        .or_else(|| slot_label_or_name(entry, "ribbon"))
+        .unwrap_or_else(|| standalone_ribbon_title(plugin, entry))
+}
+
+// Standalone ribbon buttons retain their existing label and hover-name fallback.
+fn standalone_ribbon_title(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> String {
     match slot_name(entry, "menu") {
         Some(name) => name,
         None if plugin.entries.len() == 1 => plugin.name.clone(),
         None => entry.name.clone(),
     }
+}
+
+fn schema_text<'a>(entry: &'a solidcraft_engine::plugin::Entry, key: &str) -> Option<&'a str> {
+    entry.input_schema.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn command_description<'a>(plugin: &'a Listed, name: &str) -> &'a str {
+    plugin.entries.iter().find(|entry| entry.name == name).and_then(|entry| schema_text(entry, "description")).unwrap_or(plugin.description.as_str())
 }
 
 /// The name of the entry's first slot of `kind` (`menu` or `ribbon`).
@@ -1018,7 +1034,7 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
             if (grouped || !entry_shows_in_model_group(entry) || !listed_in_menus(plugin, entry)) && !individually_pinned(app, plugin, entry) {
                 continue;
             }
-            let title = command_title(plugin, entry);
+            let title = standalone_ribbon_title(plugin, entry);
             let name = if title == plugin.name { title.clone() } else { format!("{}: {title}", plugin.name) };
             buttons.push(RibbonButton {
                 id: format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name),
@@ -1171,6 +1187,49 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows
 }
 
+/// The Model ribbon menu preserves the ordinary Plugins entries and adds a
+/// shared secondary pin toggle to each eligible individual ribbon command.
+pub(crate) fn ribbon_pin_rows(app: &SolveApp) -> Vec<ui_kit::Item> {
+    let buttons = ribbon_buttons(app);
+    fn add_pins(app: &SolveApp, buttons: &[RibbonButton], items: &mut [ui_kit::Item]) {
+        for item in items {
+            if let Some((p, e)) = item
+                .id
+                .strip_prefix("entry:")
+                .and_then(|id| id.split_once(':'))
+                .and_then(|(p, e)| Some((p.parse::<usize>().ok()?, e.parse::<usize>().ok()?)))
+                && let Some(plugin) = app.plugin_menu.listed.get(p)
+                && let Some(entry) = plugin.entries.get(e)
+            {
+                let id = format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name);
+                if buttons.iter().any(|button| button.id == id) {
+                    let pinned = app.toolbar_custom.plugin_pinned(&id);
+                    let label = if pinned { tr!(app, "ui.removeFromToolbar") } else { tr!(app, "ui.pinToToolbar") };
+                    let mut pin = ui_kit::Item::action(&format!("plugin_pin:{id}"), label, if pinned { "status_pin" } else { "plus" })
+                        .checked(pinned)
+                        .keep_open(true);
+                    pin.tip = Some(label.to_owned());
+                    item.secondary = Some(Box::new(pin));
+                }
+            }
+            add_pins(app, buttons, &mut item.children);
+        }
+    }
+    let mut items = rows(app);
+    add_pins(app, &buttons, &mut items);
+    items
+}
+
+/// Dispatch a pin without running its plugin command. Recheck that the
+/// command is still eligible (the plugin may have changed while open).
+pub(crate) fn choose_pin(app: &mut SolveApp, id: &str) -> bool {
+    let Some(command) = id.strip_prefix("plugin_pin:") else { return false };
+    if ribbon_buttons(app).iter().any(|b| b.id == command && b.id.starts_with(RIBBON_PREFIX)) {
+        app.toolbar_custom.toggle_plugin_pin(command);
+    }
+    true
+}
+
 /// The Plugins button was clicked at `rect`: open the menu (reading the installed plugins), or
 /// close it.
 pub(crate) fn toggle(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
@@ -1238,6 +1297,7 @@ pub(crate) fn menu(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let rows = match &app.plugin_menu.ribbon_group {
         Some(id) => ribbon_group_rows(app, id),
+        None if app.plugin_menu.y.is_some() => ribbon_pin_rows(app),
         None => rows(app),
     };
     if rows.is_empty() {
@@ -1252,7 +1312,9 @@ pub(crate) fn menu(app: &mut SolveApp, ctx: &egui::Context) {
     if out.close {
         app.plugin_menu.open = false;
     }
-    if let Some(picked) = out.picked {
+    if let Some(picked) = out.picked
+        && !choose_pin(app, &picked.id)
+    {
         choose(app, &picked.id);
     }
 }
@@ -3150,10 +3212,11 @@ fn body(
     let field_errors = dialog.form_guard.as_ref().map(|_| dialog.field_errors(app)).unwrap_or_default();
     let id = dialog.id;
     let plugin = &dialog.plugin;
-    let about = if plugin.description.is_empty() {
+    let description = command_description(plugin, &dialog.entry);
+    let about = if description.is_empty() {
         format!("{} {}", plugin.name, plugin.version)
     } else {
-        format!("{} {} · {}", plugin.name, plugin.version, plugin.description)
+        format!("{} {} · {}", plugin.name, plugin.version, description)
     };
     ui_kit::text(ui, &about, ui_kit::Text::Note("plugin_about"));
     let missing = missing_groups(app, plugin);

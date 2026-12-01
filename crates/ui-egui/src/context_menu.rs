@@ -158,6 +158,8 @@ pub enum Target {
     },
     /// The quick menu at the cursor: the commands that take the selection (#5501).
     Quick,
+    /// The Parts Library header's Sort by button: the card orders (#23334).
+    PartsLibrarySort,
     /// A projection (link) listed under its sketch.
     SketchLink {
         sketch: u64,
@@ -729,6 +731,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Quick => crate::quick_menu::items(app),
         Target::HistoryControls => crate::timeline::transport_items(app),
         Target::Timeline2dOptions => crate::timeline_2d::option_items(app),
+        Target::PartsLibrarySort => crate::parts_library::sort_items(app),
         Target::HistoryFolder => crate::timeline::history_folder_items(app),
         Target::Timeline { feature } => crate::timeline::feature_items(app, *feature),
         Target::Workspace => {
@@ -1528,6 +1531,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
     };
     let mut items = vec![
         act("ui.extrudeSketch", "Extrude", "extrude").key("E").with(json!({ "sketch": id })).on(has_profiles && !editing),
+        act("ui.revolveSketch", "Revolve", "revolve").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
         draw,
@@ -3014,6 +3018,12 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::prefs::choose_nav_preset(&mut app.preferences, preset);
             }
         }
+        "ui.librarySort" => {
+            // Picked here, an order sets what the Parts Library's Sort by menu sets.
+            if let Some(sort) = p.get("sort").and_then(Value::as_str).and_then(crate::prefs::LibrarySort::from_id) {
+                app.preferences.library_sort = sort;
+            }
+        }
         "ui.historyPlayButton" => {
             if let Err(e) = crate::prefs::set(app, &json!({ "history_play_button": p["show"] })) {
                 app.set_status(e, true);
@@ -3146,12 +3156,10 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.pick_save_command(&format!("{name}.svg"), &["svg"], "sketch.export_svg", json!({"sketch": id}));
             }
         }
-        "ui.extrudeSketch" => {
+        "ui.extrudeSketch" | "ui.revolveSketch" => {
             if let Some(id) = id_of(&p, "sketch") {
-                let n = crate::open_meshing::session_world(&app.session).sketch(id).map_or(0, |s| s.profiles.len());
-                let items: Vec<Value> = (0..n).map(|i| json!({"type": "profile", "sketch": id, "index": i})).collect();
-                let _ = app.run("select.set", json!({ "items": items }));
-                app.start("solid.extrude");
+                let command = if item.id == "ui.revolveSketch" { "solid.revolve" } else { "solid.extrude" };
+                crate::dialogs::start_from_sketch(app, command, id);
             }
         }
         "ui.lookAt" => {
@@ -3838,6 +3846,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::AppBar { .. }
         | Target::HistoryControls
         | Target::Timeline2dOptions
+        | Target::PartsLibrarySort
         | Target::Workspace
         | Target::NamedViews
         | Target::ViewGizmo

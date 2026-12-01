@@ -455,6 +455,81 @@ struct SessionObjects<'target> {
 }
 
 impl SessionObjects<'_> {
+    /// (not upstream, #21937) Whether the band of solver `from`, on `edge`, runs on past its
+    /// end at `at` onto material it keeps: along the tangent chain of blended convex edges
+    /// that go on smoothly from it there (one at each vertex; none where two do), the first
+    /// whose band keeps material behind some section of it ([`band_cuts::band_sections`]).
+    /// A chain that ends, closes or turns concave keeps none.
+    ///
+    /// # Errors
+    /// Those of the topology walks, the tangents and the sections.
+    fn band_kept_beyond(
+        &mut self,
+        k: &Kernel,
+        from: usize,
+        edge: EdgeId,
+        at: VertexId,
+    ) -> Result<bool> {
+        let mut visited = vec![from];
+        let (mut edge, mut at) = (edge, at);
+        for _ in 0..self.solvers.len() {
+            let mut next: Option<(usize, EdgeId)> = None;
+            for (i, slot) in self.solvers.iter().enumerate() {
+                let Some(other) = slot.as_ref() else {
+                    continue;
+                };
+                if visited.contains(&i) {
+                    continue;
+                }
+                let Some(eu) = other.base().edgeuse(0)? else {
+                    continue;
+                };
+                let Some(e) = crate::topology::edgeuse::p1::edge(self.target, eu)? else {
+                    continue;
+                };
+                let ends = [
+                    crate::topology::edge::start_vertex(self.target, e)?,
+                    crate::topology::edge::end_vertex(self.target, e)?,
+                ];
+                if e == edge
+                    || !ends.contains(&Some(at))
+                    || !band_cuts::runs_on_smoothly(k, self.target, edge, e, at)?
+                {
+                    continue;
+                }
+                if next.is_some() {
+                    return Ok(false);
+                }
+                next = Some((i, e));
+            }
+            let Some((i, e)) = next else {
+                return Ok(false);
+            };
+            if !crate::blend::fillet_solver::p5::edge_bounds_material(self.target, e)?
+                || crate::blend::fillet_solver::p5::is_concave_edge(k, self.target, e)?
+            {
+                return Ok(false);
+            }
+            let Some(solver) = self.solvers.get_mut(i).and_then(Option::as_mut) else {
+                return Ok(false);
+            };
+            let Some(sections) =
+                band_cuts::band_sections(k, self.target, solver, &mut self.band_cut_cache)?
+            else {
+                return Ok(false);
+            };
+            if sections.keeps_somewhere() {
+                return Ok(true);
+            }
+            visited.push(i);
+            let Some(far) = crate::topology::edge::other_vertex(self.target, e, Some(at))? else {
+                return Ok(false);
+            };
+            (edge, at) = (e, far);
+        }
+        Ok(false)
+    }
+
     /// Returns the shared tight-corner bridge for `id` if a corner in `self.corners` was
     /// classified as [`BlendCornerEvent::TightCornerJoin`] for it.
     fn tight_corner_bridge_for_solver(
@@ -1295,6 +1370,67 @@ fn end_passing_over_end_face(
         failure = failure.at(EntityRef::Vertex(v));
     }
     Ok(failure.into_error())
+}
+
+/// Not the fork's (#3465): the failure `error` of End `failed`'s edges, where it is no refusal
+/// already and a rail of the End runs past the end of its side edge onto the face its end face
+/// runs on into tangentially ([`end_face_runs_on_past_a_side_edge`]), as the refusal of a
+/// contact line leaving the face it runs along (`RailLeavesFace`), noted at the End's vertex
+/// with no size: the End's rib on its end face alone cannot close the blend there, and an end
+/// across both faces is not built yet. A smaller blend whose rails end on the side edges
+/// builds. `error` as it is otherwise, or where the test fails.
+///
+/// [`end_face_runs_on_past_a_side_edge`]: crate::blend::blend_corner::end::end_face_runs_on_past_a_side_edge
+///
+/// # Errors
+/// [`SolidError::Unported`] and a cancellation from the test.
+fn end_running_on_past_end_face(
+    k: &Kernel,
+    target: &mut Brep,
+    corners: &[FilletCorner],
+    failed: usize,
+    executive: &mut FilletExecutive<FilletObject>,
+    error: SolidError,
+) -> Result<SolidError> {
+    use crate::blend::blend_corner::end::{
+        end_face_runs_on_past_a_side_edge, END_RUNS_ON_PAST_END_FACE,
+    };
+    use crate::blend::fillet_executive::NoRoomReason;
+    if matches!(
+        error.blend_failure(),
+        Some(crate::error::blend::BlendFailure::NoRoom(_))
+    ) {
+        return Ok(error);
+    }
+    let Some(corner) = corners.get(failed) else {
+        return Ok(error);
+    };
+    match end_face_runs_on_past_a_side_edge(k, target, corner) {
+        Ok(true) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(error),
+    }
+    let vertex = corner.filleted_vertex();
+    let location = match vertex {
+        Some(v) => crate::topology::vertex::point(target, v).ok(),
+        None => None,
+    };
+    executive.error.note_vertex_error(
+        vertex.map(|v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v))),
+        location,
+        crate::blend::fillet_geom::p1::FilStatus::Failure,
+        crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
+        Some(END_RUNS_ON_PAST_END_FACE),
+    );
+    executive.error.no_room = Some(NoRoomReason::RailLeavesFace);
+    let mut failure = crate::error::Failure::new(
+        error.operation(),
+        crate::error::blend::BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
+    );
+    if let Some(v) = vertex {
+        failure = failure.at(EntityRef::Vertex(v));
+    }
+    Ok(failure.caused_by(error).into_error())
 }
 
 /// `SmFilletCorner::CalcCornerVertGeom` of the ordinary Nx1, Nx2 (the blend corners, the
@@ -4118,18 +4254,28 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
         match built {
             // an End whose contact line passes over its end face is refused as too large,
             // naming the radius that fits (noted, so the executive keeps it)
-            Err(e) if !e.is_unported_or_cancelled() => Err(end_passing_over_end_face(
-                k,
-                target,
-                pseudo,
-                solvers.as_slice(),
-                extended_surfaces,
-                corners.as_slice(),
-                id.0 as usize,
-                false,
-                executive,
-                e,
-            )?),
+            Err(e) if !e.is_unported_or_cancelled() => {
+                let e = end_passing_over_end_face(
+                    k,
+                    target,
+                    pseudo,
+                    solvers.as_slice(),
+                    extended_surfaces,
+                    corners.as_slice(),
+                    id.0 as usize,
+                    false,
+                    executive,
+                    e,
+                )?;
+                Err(end_running_on_past_end_face(
+                    k,
+                    target,
+                    corners.as_slice(),
+                    id.0 as usize,
+                    executive,
+                    e,
+                )?)
+            }
             built => built,
         }
     }
@@ -4624,6 +4770,43 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         }))
     }
 
+    fn creation_end_fit_into_the_part(
+        &mut self,
+        k: &Kernel,
+        corner: FilletObject,
+        executive: &FilletExecutive<FilletObject>,
+        cap: f64,
+    ) -> Result<Option<(f64, FilletObject)>> {
+        let FilletObject::Corner(id) = corner else {
+            return Err(invalid("object is not a corner"));
+        };
+        let SessionObjects {
+            target,
+            solvers,
+            corners,
+            ..
+        } = self;
+        let corner = corners
+            .get(id.0 as usize)
+            .ok_or_else(|| invalid("corner is not live"))?;
+        if corner.blend.is_none() {
+            return Ok(None);
+        }
+        let lookup = SweptSessionSolvers {
+            solvers: solvers.as_slice(),
+            executive: Some(executive),
+        };
+        Ok(crate::blend::blend_corner::end::fit_of_end_into_the_part(
+            k, target, corner, &lookup, cap,
+        )?
+        .map(|(fit, edge)| {
+            (
+                fit,
+                FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge)),
+            )
+        }))
+    }
+
     fn creation_solver_fit(
         &self,
         solver: FilletObject,
@@ -4685,11 +4868,47 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         {
             return Ok(None);
         }
-        let Some(cut) = band_cuts::band_cuts_the_part_cached(
+        let Some(mut sections) =
+            band_cuts::band_sections(k, self.target, current, &mut self.band_cut_cache)?
+        else {
+            return Ok(None);
+        };
+        // (#21937) a run of cutting sections that reaches an end of the edge is no cut there
+        // only where the part runs out: where the band runs on along a blended edge the edge
+        // goes on into smoothly, onto sections that keep material, it cuts the part as one
+        // with material kept on both sides along the edge would
+        let mut beyond = [false; 2];
+        for (end, open) in sections.open_ends().into_iter().enumerate() {
+            if !open {
+                continue;
+            }
+            for v in [
+                crate::topology::edge::start_vertex(self.target, edge)?,
+                crate::topology::edge::end_vertex(self.target, edge)?,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let at = crate::topology::vertex::point(self.target, v)?;
+                if sections.end_at(at) == end && self.band_kept_beyond(k, id.0 as usize, edge, v)? {
+                    if let Some(kept) = beyond.get_mut(end) {
+                        *kept = true;
+                    }
+                }
+            }
+        }
+        let current = self
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        let Some(cut) = band_cuts::band_cut_of(
             k,
             self.target,
             current,
             &mut self.band_cut_cache,
+            &mut sections,
+            beyond,
         )?
         else {
             return Ok(None);

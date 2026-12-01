@@ -1,4 +1,8 @@
 {
+  "policy.set_by_organization": "Organisaatiosi asettama",
+  "prefs.accent": "Korostusväri",
+  "prefs.accent_locked": "Tällä teemalla on oma korostusvärinsä",
+  "prefs.accent_theme": "Teeman oma",
   "prefs.anti_aliasing_amd_dx12": "Reunanpehmennys käyttää tasoa 1×, koska käynnistystarkistus ei piirtänyt mitään moninäytteistyksellä ja onnistui tasolla 1×. Voit valita toisen asetuksen yllä; käynnistä uudelleen ottaaksesi sen käyttöön, jos tarkistus onnistuu.",
   "prefs.appearance.colour_vision_help": "Muuttaa merkitystä kantavia värejä: luonnosten tilat, akselit, taivutukset, analyysit ja kuvakkeet.",
   "prefs.appearance.interface_scale": "Käyttöliittymän skaalaus",
@@ -252,5 +256,12 @@
   "prefs.windows_smooth_window_drag_help": "Kun vedät ikkunaa otsikkorivistä, SolidCraft ei piirrä mitään ja ikkuna seuraa osoitinta sujuvasti. Animaatiot ja edistyminen keskeytyvät, kunnes päästät irti. Pois: SolidCraft jatkaa piirtämistä vedon aikana, ja ikkuna voi liikkua epätasaisesti.",
   "prefs.zoom_stop_at_model": "Pysäytä zoomaus malliin",
   "prefs.zoom_stop_at_model_tip": "3D-hiiri ja laitesovellus zoomaavat kohti näkymän keskellä olevaa pintaa; vetozoomaus pitää kohdan, josta veto alkoi. Pois: zoomaus voi kulkea mallin läpi. Rulla ja nipistys käyttävät erikseen asetusta Zoomaa kohdistinta kohti",
-  "prefs.zoom_toward_cursor": "Zoomaa kohdistinta kohti"
+  "prefs.zoom_toward_cursor": "Zoomaa kohdistinta kohti",
+  "ui.colour_vision": "Värinäkö",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Tila",
+  "ui.colour_vision_off": "Pois",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Teema"
 }

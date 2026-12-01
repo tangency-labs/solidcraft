@@ -14,6 +14,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
         &[
+            "body_index",
             "envelope",
             "flatten",
             "folder",
@@ -391,4 +392,129 @@ fn strict_runs_the_calls_that_work() {
     }
     let e = s.execute("file.insert_step", &json!({"path": block, "uints": 1})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("unknown key `uints`"), "{e}");
+}
+
+/// A STEP file holding a unit cube written as a closed shell of five faces (the top is missing):
+/// the shell is open, so no solid can be made of it and it comes in as surfaces.
+fn open_cube_file(dir: &Path) -> String {
+    let pts: [[f64; 3]; 8] = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
+    let mut t = String::from(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('open','',(''),(''),'','hand','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n",
+    );
+    for (i, p) in pts.iter().enumerate() {
+        t += &format!("#{}=CARTESIAN_POINT('',({:.1},{:.1},{:.1}));\n#{}=VERTEX_POINT('',#{});\n", 200 + i, p[0], p[1], p[2], 220 + i, 200 + i);
+    }
+    // Corners counter-clockwise about the outward normal, and that normal.
+    let faces: [([usize; 4], [f64; 3]); 5] = [
+        ([0, 3, 2, 1], [0., 0., -1.]),
+        ([0, 1, 5, 4], [0., -1., 0.]),
+        ([1, 2, 6, 5], [1., 0., 0.]),
+        ([2, 3, 7, 6], [0., 1., 0.]),
+        ([3, 0, 4, 7], [-1., 0., 0.]),
+    ];
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut face_ids = Vec::new();
+    for (f, (corners, n)) in faces.iter().enumerate() {
+        let base = 400 + f * 20;
+        let mut uses = Vec::new();
+        for k in 0..4 {
+            let (a, z) = (corners[k], corners[(k + 1) % 4]);
+            let key = (a.min(z), a.max(z));
+            let e = match edges.iter().position(|x| *x == key) {
+                Some(e) => e,
+                None => {
+                    edges.push(key);
+                    edges.len() - 1
+                }
+            };
+            t += &format!("#{}=ORIENTED_EDGE('',*,*,#{},{});\n", base + k, 320 + e, if a < z { ".T." } else { ".F." });
+            uses.push(format!("#{}", base + k));
+        }
+        let o = pts[corners[0]];
+        t += &format!("#{}=EDGE_LOOP('',({}));\n#{}=FACE_OUTER_BOUND('',#{},.T.);\n", base + 5, uses.join(","), base + 6, base + 5);
+        t += &format!(
+            "#{}=CARTESIAN_POINT('',({:.1},{:.1},{:.1}));\n#{}=DIRECTION('',({:.1},{:.1},{:.1}));\n",
+            base + 7,
+            o[0],
+            o[1],
+            o[2],
+            base + 8,
+            n[0],
+            n[1],
+            n[2]
+        );
+        t += &format!("#{}=AXIS2_PLACEMENT_3D('',#{},#{},$);\n#{}=PLANE('',#{});\n", base + 9, base + 7, base + 8, base + 10, base + 9);
+        t += &format!("#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", base + 11, base + 6, base + 10);
+        face_ids.push(format!("#{}", base + 11));
+    }
+    for (e, (a, z)) in edges.iter().enumerate() {
+        let d: Vec<f64> = (0..3).map(|k| pts[*z][k] - pts[*a][k]).collect();
+        t += &format!("#{}=DIRECTION('',({:.1},{:.1},{:.1}));\n#{}=VECTOR('',#{},1.);\n", 340 + 2 * e, d[0], d[1], d[2], 341 + 2 * e, 340 + 2 * e);
+        t += &format!(
+            "#{}=LINE('',#{},#{});\n#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n",
+            300 + e,
+            200 + a,
+            341 + 2 * e,
+            320 + e,
+            220 + a,
+            220 + z,
+            300 + e
+        );
+    }
+    t += &format!("#100=CLOSED_SHELL('',({}));\n#101=MANIFOLD_SOLID_BREP('Cube',#100);\n", face_ids.join(","));
+    t += "#10=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#11))GLOBAL_UNIT_ASSIGNED_CONTEXT((#12,#13))REPRESENTATION_CONTEXT('',''));\n";
+    t += "#11=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#12,'','');\n#12=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n";
+    t += "#13=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Open',(#101),#10);\n";
+    t += "ENDSEC;\nEND-ISO-10303-21;\n";
+    let path = dir.join("open.step");
+    std::fs::write(&path, t).unwrap_or_else(|e| panic!("{e}"));
+    path.to_string_lossy().to_string()
+}
+
+/// `surface_bodies` names each body that came in as open surfaces because no closed solid could be
+/// made of it, with why, and is left out of the reply when every body is a solid; with
+/// `split_to_files` too.
+#[test]
+fn surface_bodies_are_listed_only_when_a_body_fell_back_to_surfaces() {
+    let dir = folder("surface-bodies");
+    let block = block_file(&dir);
+    let frame = frame_file(&dir);
+    let open = open_cube_file(&dir);
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut run = |p: Value| {
+        let r = s.execute("file.insert_step", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        matches(&r);
+        r
+    };
+
+    // Closed solids, in one part and in an assembly, flat or split: nothing falls back, and the
+    // reply carries no such key.
+    let plain = run(json!({"path": block}));
+    assert!(plain.get("surface_bodies").is_none(), "{plain}");
+    let assembly = run(json!({"path": frame}));
+    assert!(assembly.get("surface_bodies").is_none(), "{assembly}");
+    let flat = run(json!({"path": frame, "flatten": true}));
+    assert!(flat.get("surface_bodies").is_none(), "{flat}");
+
+    // An open shell: its body is listed with the reason, which the warnings give too.
+    let surfaced = run(json!({"path": open}));
+    let listed = surfaced["surface_bodies"].as_array().unwrap_or_else(|| panic!("{surfaced}"));
+    assert_eq!(listed.len(), 1, "{surfaced}");
+    assert!(listed[0]["name"].as_str().is_some_and(|n| !n.is_empty()), "{surfaced}");
+    let why = listed[0]["reason"].as_str().unwrap_or_default();
+    assert!(why.contains("not closed"), "{surfaced}");
+    assert!(
+        surfaced["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("imported as surfaces") && w.contains(why)))),
+        "{surfaced}"
+    );
+
+    // Split to files: the same list, and still none for a file of solids.
+    let parts = dir.join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    let split = run(json!({"path": open, "split_to_files": true, "split_folder": parts.to_string_lossy(), "overwrite": true}));
+    assert_eq!(split["surface_bodies"].as_array().map(Vec::len), Some(1), "{split}");
+    let solids = run(json!({"path": frame, "split_to_files": true, "split_folder": parts.to_string_lossy(), "overwrite": true}));
+    assert!(solids.get("surface_bodies").is_none(), "{solids}");
 }
