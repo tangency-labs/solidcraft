@@ -5706,6 +5706,11 @@ mod workspace_menu_tests {
         assert!(crate::refused_part::needs_repair(&h.app.session.model, bloco));
         assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &st, ["Bloco"]), Some("Bloco".to_string()));
         assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &st, ["Clean"]), None);
+        // When placement fails (`session_world` returns an empty state), root bodies still fall back to `model.state()`.
+        assert_eq!(
+            crate::refused_part::needs_repair_among(&h.app.session.model, &solidcraft_engine::doc::ModelState::default(), ["Bloco"]),
+            Some("Bloco".to_string())
+        );
 
         for in_browser in [true, false] {
             let bloco_menu = body_items(&h.app, &["Bloco".to_string()], in_browser);
