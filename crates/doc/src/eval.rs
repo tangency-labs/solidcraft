@@ -14187,8 +14187,12 @@ fn hole_tools_reaching(
             }
             tools.extend(bore(tip_angle.as_ref())?);
         }
-        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle } => {
+        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle, head_clearance } => {
             let (rc, half) = (val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0);
+            let hc = match head_clearance {
+                Some(e) => val(vals, e, Kind::Length)?,
+                None => 0.0,
+            };
             // The angle and the width are told apart: an angle out of range is not a countersink
             // too narrow (#9625). The cone's length grows as 1 / tan(half), so a near-flat angle
             // is refused at a floor the message names, rather than built kilometres long.
@@ -14202,18 +14206,27 @@ fn hole_tools_reaching(
             if !(rc > r) {
                 return Err(DocError::Invalid("the countersink must be wider than the hole".into()));
             }
-            // One revolved tool: the cone from its rim on the face to just inside the hole
-            // radius, and above the face the rim's cylinder, as the bore's own cylinder runs on
-            // above it. The cone widening on above the face would cut what stands beside the rim
-            // (#5041). The cone is the profile's first segment (`csink:side:0`).
+            if !(hc >= 0.0 && hc.is_finite()) {
+                return Err(DocError::Invalid("the countersink head clearance must be non-negative".into()));
+            }
+            let hc = if hc == 0.0 { 0.0 } else { hc };
+            if hc > 0.0 && !(-hc > bottom) {
+                return Err(DocError::Invalid("the countersink head clearance must be shallower than the hole".into()));
+            }
+            // One revolved tool: the cylindrical head-clearance pocket from `+top` down to `-hc`
+            // (when `hc > 0`), then the cone from its rim at `-hc` to just inside the hole radius,
+            // and above the face the rim's cylinder, as the bore's own cylinder runs on above it.
+            // The cone widening on above the face would cut what stands beside the rim (#5041).
+            // The cone is the profile's first segment (`csink:side:0`).
             // The cone stops at the hole's depth when that comes first: a countersink deeper
             // than its hole is cut to the hole (#10697).
             let reach = (rc - r * 0.9) / half.tan();
-            let len = reach.min(-bottom);
+            let len = reach.min((-bottom - hc).max(0.0));
             let r_end = rc - len * half.tan();
+            let z_rim = 0.0 - hc;
             let up = -dir;
             let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-            let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, top), Vec2::new(rc, top)];
+            let pts = [Vec2::new(rc, z_rim), Vec2::new(r_end, z_rim - len), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, top), Vec2::new(rc, top)];
             let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
             tools.extend(
                 kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
