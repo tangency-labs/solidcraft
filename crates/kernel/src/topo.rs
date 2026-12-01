@@ -346,9 +346,7 @@ pub fn running_on_vertices(b: &Body) -> Vec<u32> {
     }
     let mut out = Vec::new();
     for (v, edges) in (0u32..).zip(&at) {
-        let joins = |a: usize| {
-            gathers(&faces, keep, a) && runs_on(&faces, keep, a, v, edges.iter().copied()).is_some()
-        };
+        let joins = |a: usize| gathers(&faces, keep, a) && runs_on(&faces, keep, a, v, edges.iter().copied()).is_some();
         if edges.len() >= 2 && edges.iter().any(|&a| joins(a)) {
             out.push(v);
         }

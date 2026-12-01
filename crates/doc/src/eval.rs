@@ -13868,7 +13868,9 @@ fn has_seam_in_plane(body: &Body, plane: &Plane, origin: Vec3, axis: Vec3) -> bo
             && topology.edge_vertices(index).is_some_and(|ends| {
                 ends.iter().all(|vertex| body.vertex_point(*vertex as usize).is_some_and(|p| plane.height(p).abs() <= tolerance))
                     && topology.edge_uses(index).is_some_and(|mut uses| {
-                        uses.any(|u| body.face_exact(u.face as usize).is_some_and(|f| kernel::turns_about(&f.surface, origin, axis, tolerance, body.size())))
+                        uses.any(|u| {
+                            body.face_exact(u.face as usize).is_some_and(|f| kernel::turns_about(&f.surface, origin, axis, tolerance, body.size()))
+                        })
                     })
             })
     })
