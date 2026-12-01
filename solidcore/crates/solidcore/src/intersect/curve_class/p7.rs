@@ -864,7 +864,9 @@ impl<O: ClassObject> CurveClassification<O> {
         ) else {
             return Ok(None);
         };
-        let other = if let Some((b, EntityRef::Edge(e))) = geometry.topology_entity(object) {
+        let (other, domain) = if let Some((b, EntityRef::Edge(e))) =
+            geometry.topology_entity(object)
+        {
             let edge = b.edge(e)?;
             let Some(other) = edge.curve.as_ref() else {
                 return Ok(None);
@@ -901,12 +903,12 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
                 _ => {}
             }
-            other
+            (other, edge.interval)
         } else {
             let Some(other) = geometry.curve(object) else {
                 return Ok(None);
             };
-            other
+            (other, other.natural_interval())
         };
         if surface.procedural_definition().is_some() {
             return Ok(None);
@@ -935,7 +937,9 @@ impl<O: ClassObject> CurveClassification<O> {
             }
             _ => return Ok(None),
         };
-        Ok(native_curve_in_strip(other, origin, across, threshold))
+        Ok(native_curve_in_strip(
+            other, domain, origin, across, threshold,
+        ))
     }
 
     /// Whether an edge at the vertex end `pc` other than the curve's own edges runs beside
@@ -1678,7 +1682,7 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
             .vertex_object()
             .ok_or_else(|| missing_defect(OP_FILLET, PC_NO_OBJECT))?;
         let point = vertex_point(access.geometry(), other_v)?;
-        access.set_vertex_point(this_v, point)?;
+        access.set_vertex_point(k, this_v, point)?;
     }
 
     // when asked - set EndVertex Geometry
@@ -1697,7 +1701,7 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
             .vertex_object()
             .ok_or_else(|| missing_defect(OP_FILLET, PC_NO_OBJECT))?;
         let point = vertex_point(access.geometry(), other_v)?;
-        access.set_vertex_point(this_v, point)?;
+        access.set_vertex_point(k, this_v, point)?;
     }
 
     // when asked - set MidEdge Geometry
@@ -2567,11 +2571,130 @@ trait FaceQueries<O: ClassObject> {
     ) -> Result<()>;
 }
 
+/// Not upstream (#21421): `point`, the fillet's vertex position that
+/// [`set_do_filleting_geometry_with`] gives the body's vertex `v`, put on a seam of a face of
+/// `v` when its point on that seam lies within the vertex's tolerance of `point` and
+/// `1000 * EFF_ZERO` or more from it; otherwise `point` as it is. A `point` nearer the seam
+/// than that is on it as the seam check sees it, and keeps upstream's bits.
+///
+/// The seams are those `v` is on now (its point within `1000 * EFF_ZERO` of the face's seam,
+/// `IsOnSeam`), so that taking the fillet's position does not move the vertex off a seam it
+/// is on whenever that seam passes within the vertex's tolerance of the position. When it is on none, they are the seams of the edges at `v` (an edge use's UV trim curve
+/// an iso curve on the face's seam, [`iso_curve_seam`](crate::topology::trimming_tools::iso_curve_seam)):
+/// the body's vertex is where the fillet's rail split such an edge. Of these the nearest
+/// seam point wins, the first in `GetFaces` (then `GetEdges`, `GetEdgeuses`) order on a tie.
+/// A seam's point is the surface's point at the seam's exact bound and the parameter along
+/// the seam of `point` dropped onto the surface.
+///
+/// The fillet's position is computed from the fillet's own surfaces (a round's end-cap corner)
+/// and lies off the seam by the round's solve error. Off any other edge that offset is covered
+/// by the vertex's tolerance and means nothing more; off a seam it is the face's boundary
+/// leaving the seam by a sliver, which the seam check reports as a near miss
+/// (`has_near_misses`: a vertex `1000 * EFF_ZERO` or more off it). The fillet's vertex is glued
+/// into the body's later and the body's point is kept, so the fillet's edges then end within
+/// the vertex's tolerance of it, as they do of any vertex the stitch glues. Two faces' seams
+/// through one vertex can disagree by more than that (#21421's input: an exact sphere's seam,
+/// and B-spline seams 2^-20 off it); the seam the vertex is on is kept, and the nearest one is
+/// picked otherwise, so the vertex is never moved further than the nearest seam. Keeping the
+/// seam the vertex is on keeps such a disagreement on the face the input has it on: #21421's
+/// input vertex lies on the sphere's seam and its B-spline face already reports the near miss,
+/// and upstream's position (on the B-spline's seam) would hand that near miss to the sphere.
+///
+/// # Errors
+///
+/// Those of the topology queries, of `IsIsoCurve`, `IsClosed` and `IsOnSeam`, and of the
+/// surfaces' `DropPoint` and evaluation.
+fn onto_seam(k: &Kernel, b: &Brep, v: VertexId, point: Point3) -> Result<Point3> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    use crate::topology::edgeuse::p1 as eu1;
+    use crate::topology::trimming_tools::iso_curve_seam;
+    let near_miss = 1000.0 * EFF_ZERO;
+    let tolerance = vertex::tolerance(b, v)?;
+    let old = b.vertex(v)?.point;
+    // The seams, as (face, constant direction).
+    let mut seams: Vec<(FaceId, SurfParamType)> = Vec::new();
+    for f in vertex::faces(b, v)? {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let was = surface.drop_point::<NoObject>(k, old, &domain, &DropPointOptions::default())?;
+        // Written to accept: a NaN gap is not within the near miss.
+        let on_surface = was.success && was.gap < near_miss;
+        if !on_surface {
+            continue;
+        }
+        let seam = surface.is_on_seam(k, was.result_uv, Some(near_miss))?;
+        if seam.on_seam && matches!(seam.seam_dir, SurfParamType::U | SurfParamType::V) {
+            seams.push((f, seam.seam_dir));
+        }
+    }
+    if seams.is_empty() {
+        for e in vertex::edges(b, v, None)? {
+            for eu in edge::edgeuses(b, e, None, None)? {
+                let Some(f) = eu1::face(b, eu)? else {
+                    continue;
+                };
+                let (Some(surface), Some(uv)) =
+                    (b.face(f)?.surface.as_ref(), eu1::uv_trim_curve(b, eu)?.0)
+                else {
+                    continue;
+                };
+                if let Some((side, _)) = iso_curve_seam(k, surface, uv)? {
+                    if !seams.contains(&(f, side)) {
+                        seams.push((f, side));
+                    }
+                }
+            }
+        }
+    }
+    let mut best: Option<(f64, Point3)> = None;
+    for (f, side) in seams {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let dropped =
+            surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+        if !dropped.success {
+            continue;
+        }
+        let at = dropped.result_uv;
+        let (lo, hi) = (domain.min(), domain.max());
+        let nearer = |x: f64, lo: f64, hi: f64| {
+            if (x - lo).abs() <= (x - hi).abs() {
+                lo
+            } else {
+                hi
+            }
+        };
+        let on = if side == SurfParamType::U {
+            Point2::new(nearer(at.x, lo.x, hi.x), at.y)
+        } else {
+            Point2::new(at.x, nearer(at.y, lo.y, hi.y))
+        };
+        let on = surface.evaluate_point(k, on)?;
+        let d = on.distance(point);
+        // Written to accept: a NaN distance is not within the tolerance.
+        if d <= tolerance && best.is_none_or(|(c, _)| d < c) {
+            best = Some((d, on));
+        }
+    }
+    // A point already within the near miss of the seam is on it as the seam check sees it,
+    // and stays as it is: its vertex is then the fillet's exactly, as upstream's.
+    Ok(match best {
+        Some((d, on)) if d >= near_miss => on,
+        _ => point,
+    })
+}
+
 /// The mutable and read-only topology operations of [`set_do_filleting_geometry_with`].
 trait FilletAccess<O: ClassObject> {
     type Geometry: ClassGeometry<O>;
     fn geometry(&self) -> &Self::Geometry;
-    fn set_vertex_point(&mut self, vertex: O, point: Point3) -> Result<()>;
+    fn set_vertex_point(&mut self, k: &Kernel, vertex: O, point: Point3) -> Result<()>;
     fn set_edge_curve(&mut self, edge: O, curve: Curve) -> Result<()>;
 }
 
@@ -2586,7 +2709,7 @@ impl<O: ClassObject, G: ClassGeometry<O>> FilletAccess<O> for ReadOnly<'_, G> {
     fn geometry(&self) -> &G {
         self.0
     }
-    fn set_vertex_point(&mut self, _vertex: O, _point: Point3) -> Result<()> {
+    fn set_vertex_point(&mut self, _k: &Kernel, _vertex: O, _point: Point3) -> Result<()> {
         // DISPATCH GAP: SmVertex::SetPoint (topology.vertex, green)
         // Proof (unreachable): the ReadOnly view serves queries that only make caches, and
         // 0 hits in the green difftest sweep show none met this; Mutable and the B-rep
@@ -2937,13 +3060,16 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FilletAccess<O> for Mutable<'_, G> 
     fn geometry(&self) -> &G {
         self.0
     }
-    fn set_vertex_point(&mut self, vertex: O, point: Point3) -> Result<()> {
+    fn set_vertex_point(&mut self, k: &Kernel, vertex: O, point: Point3) -> Result<()> {
         match self.0.topology_entity_mut(vertex) {
             Some((b, EntityRef::Vertex(v))) => {
+                // `onto_seam` only refines upstream's `point`: a query it cannot answer
+                // leaves `point` as upstream sets it (cancellation still propagates).
+                let point = ignored(onto_seam(k, b, v, point))?.unwrap_or(point);
                 b.vertex_mut(v)?.point = point;
                 Ok(())
             }
-            _ => ReadOnly(&*self.0).set_vertex_point(vertex, point),
+            _ => ReadOnly(&*self.0).set_vertex_point(k, vertex, point),
         }
     }
     fn set_edge_curve(&mut self, edge: O, curve: Curve) -> Result<()> {
@@ -3685,18 +3811,23 @@ fn interval_dot(a: [Ivl; 3], b: [Ivl; 3]) -> Ivl {
         .fold(Ivl::from(0.0), |sum, (a, b)| sum + a * b)
 }
 
-/// Whether `uv_seam` is, exactly, a line of constant angle `u` on the cone or
-/// cylinder: a native line whose direction has no `u` component. Read from the line's
-/// stored point and vector, as [`same_iso_support`] reads a constant coordinate; no
-/// station is sampled.
-fn constant_angle_uv_line(uv_seam: &Curve) -> bool {
+/// Whether `uv_seam` is, exactly, a line of constant sweep angle on the cone or
+/// cylinder: a native line whose direction has no component in the sweep parameter
+/// (`u` normally, `v` when `swap_uv` is set). Read from the line's stored point and
+/// vector, as [`same_iso_support`] reads a constant coordinate; no station is sampled.
+fn constant_angle_uv_line(uv_seam: &Curve, swap_uv: bool) -> bool {
     let CurveKind::Line(line) = uv_seam.kind() else {
         return false;
     };
     let (point, vector) = (line.line_point(), line.line_vector());
-    vector.x == 0.0
-        && vector.y != 0.0
-        && vector.y.is_finite()
+    let (const_dir, run_dir) = if swap_uv {
+        (vector.y, vector.x)
+    } else {
+        (vector.x, vector.y)
+    };
+    const_dir == 0.0
+        && run_dir != 0.0
+        && run_dir.is_finite()
         && point.x.is_finite()
         && point.y.is_finite()
 }
@@ -3721,7 +3852,8 @@ fn ruling_frame(
     domain: Extent1d,
 ) -> Result<Option<([Ivl; 3], [Ivl; 3])>> {
     const MARGIN: f64 = 1e-12;
-    if !(matches!(seam.kind(), CurveKind::Line(_)) || constant_angle_uv_line(uv_seam)) {
+    let swap_uv = matches!(surface.kind(), SurfaceKind::Cone(cone) if cone.rev.swap_uv());
+    if !(matches!(seam.kind(), CurveKind::Line(_)) || constant_angle_uv_line(uv_seam, swap_uv)) {
         return Ok(None);
     }
     let stations = [domain.min(), domain.mid(), domain.max()];
@@ -3783,6 +3915,7 @@ fn ruling_frame(
 /// and the direction's length. Only native polynomial/rational definitions qualify.
 fn native_curve_in_strip(
     curve: &Curve,
+    domain: Extent1d,
     origin: [Ivl; 3],
     across: [Ivl; 3],
     threshold: f64,
@@ -3807,10 +3940,13 @@ fn native_curve_in_strip(
     };
     match curve.kind() {
         CurveKind::Line(_) => {
-            let line = of_line(curve, curve.natural_interval())?;
+            if !(domain.min().is_finite() && domain.max().is_finite()) {
+                return None;
+            }
+            let line = of_line(curve, domain)?;
             let ends = [
-                in_strip(line.jet_over(Ivl::from(curve.natural_interval().min())).0),
-                in_strip(line.jet_over(Ivl::from(curve.natural_interval().max())).0),
+                in_strip(line.jet_over(Ivl::from(domain.min())).0),
+                in_strip(line.jet_over(Ivl::from(domain.max())).0),
             ];
             if ends.contains(&Some(false)) {
                 Some(false)
@@ -4514,5 +4650,263 @@ mod tests {
                 .set_class_object(PointClassType::Unknown, None);
             assert!(cc.has_near_misses(&k, &geo, false).unwrap());
         }
+    }
+
+    #[test]
+    fn a_seam_vertex_with_a_sliver_uses_the_near_miss_threshold() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::math::Vec2;
+        use crate::topology::{brep::p1, Brep, VertexId};
+
+        struct SliverGeo {
+            seam: SeamGeo,
+            brep: Brep,
+            own_edge: EdgeId,
+            vertex: VertexId,
+        }
+
+        impl ClassGeometry<H> for SliverGeo {
+            fn curve(&self, o: H) -> Option<&Curve> {
+                self.seam.curve(o)
+            }
+            fn surface(&self, o: H) -> Option<&Surface> {
+                self.seam.surface(o)
+            }
+            fn volume(&self, _o: H) -> Option<&Volume> {
+                None
+            }
+            fn point(&self, _o: H) -> Option<Point3> {
+                None
+            }
+            fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+                match o {
+                    H(0, K::Edge) => Some((&self.brep, EntityRef::Edge(self.own_edge))),
+                    H(0, K::Vertex) => Some((&self.brep, EntityRef::Vertex(self.vertex))),
+                    _ => None,
+                }
+            }
+            fn classification_vertex_point(&self, _o: H) -> Option<Point3> {
+                Some(self.seam.vertex)
+            }
+            fn topology_zone_tol_3d(&self, o: H) -> Option<f64> {
+                self.seam.topology_zone_tol_3d(o)
+            }
+        }
+
+        let mut k = Kernel::default();
+        // Use the box's shared vertices and faces for the classification fixture.
+        let mut brep =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let own_edge = p1::edges(&brep, None).unwrap()[0];
+        let vertex = brep.edge(own_edge).unwrap().vertices[1];
+        let faces = edge::faces(&brep, own_edge, None).unwrap();
+        let adjacent = vertex::edges(&brep, vertex, None)
+            .unwrap()
+            .into_iter()
+            .find(|&id| {
+                id != own_edge
+                    && edge::faces(&brep, id, None)
+                        .unwrap()
+                        .iter()
+                        .any(|f| faces.contains(f))
+            })
+            .unwrap();
+        let seam_curve = line([0.0; 3], [1.0, 0.0, 0.0]);
+        let own = brep.edge_mut(own_edge).unwrap();
+        own.interval = seam_curve.natural_interval();
+        own.curve = Some(seam_curve.clone());
+
+        let gap = 1e-8;
+        let mut geo = SliverGeo {
+            seam: SeamGeo {
+                curves: vec![seam_curve.clone(), seam_curve],
+                plane: Surface::from(crate::surface::plane::Plane::new(
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::Y,
+                    Vec2::new(1.0, 1.0),
+                    &Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0),
+                )),
+                vertex: Point3::new(1.0, gap, 0.0),
+            },
+            brep,
+            own_edge,
+            vertex,
+        };
+
+        let mut cc = classification(&k, &[0.0, 1.0]);
+        cc.set_uv_curve1(Some(H(1, K::Curve)));
+        cc.set_surface1(Some(H(0, K::Surface)));
+        let interval = cc.at_mut(0).unwrap();
+        interval
+            .mid
+            .set_class_object(PointClassType::Edge, Some(H(0, K::Edge)));
+        interval.mid.set_gap_3d(0.0);
+        interval
+            .end
+            .set_class_object(PointClassType::Vertex, Some(H(0, K::Vertex)));
+        interval.end.set_t_param(1.0, false);
+        interval.end.set_gap_3d(gap);
+
+        for (far_y, expected) in [(0.5, false), (2e-8, true)] {
+            let curve = line([1.0, gap, 0.0], [0.0, far_y, 0.0]);
+            let edge = geo.brep.edge_mut(adjacent).unwrap();
+            edge.interval = curve.natural_interval();
+            edge.curve = Some(curve);
+            assert_eq!(cc.has_near_misses(&k, &geo, false).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn canonical_line_seam_edge_on_cylinder_proves_coincidence_over_edge_interval() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::surface::cone::Cone;
+        use crate::topology::Edge;
+
+        struct CylSeamGeo {
+            curves: Vec<Curve>,
+            surface: Surface,
+            brep: Brep,
+            edge: EdgeId,
+            vertex: Point3,
+        }
+
+        impl ClassGeometry<H> for CylSeamGeo {
+            fn curve(&self, o: H) -> Option<&Curve> {
+                self.curves.get(o.0)
+            }
+            fn surface(&self, o: H) -> Option<&Surface> {
+                (o.0 == 0).then_some(&self.surface)
+            }
+            fn volume(&self, _o: H) -> Option<&Volume> {
+                None
+            }
+            fn point(&self, _o: H) -> Option<Point3> {
+                None
+            }
+            fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+                (o == H(0, K::Edge)).then_some((&self.brep, EntityRef::Edge(self.edge)))
+            }
+            fn classification_vertex_point(&self, _vertex: H) -> Option<Point3> {
+                Some(self.vertex)
+            }
+            fn topology_zone_tol_3d(&self, _object: H) -> Option<f64> {
+                Some(1e-5)
+            }
+        }
+
+        let k = Kernel::default();
+        let origin = Point3::new(-60.0, -200.0, 160.0);
+        let mut cyl = Cone::new_cylinder_bounded(
+            origin,
+            Vec3::X,
+            Vec3::Y,
+            2.25,
+            0.0,
+            360.0,
+            3.0,
+            false,
+            false,
+            false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        let surface = Surface::from(cyl);
+        let seam = surface
+            .create_seam_curve(&k, SurfParamType::U, true)
+            .unwrap()
+            .unwrap();
+        let seam_uv = seam.uv_curve().clone();
+        let seam_curve = Curve::from(seam);
+
+        // An unbounded canonical line (natural interval +-1_234_567) used over the
+        // finite trimmed seam edge interval [0.5, 3.0], as imported from a flat record.
+        let seam_origin = Point3::new(-57.75, -200.0, 160.0);
+        let edge_curve = Curve::from(Line::create_canonical(seam_origin, Vec3::Z));
+        let mut brep = Brep::new();
+        let edge = brep
+            .add_edge_record(Edge {
+                vertices: [VertexId::from_index(0), VertexId::from_index(0)],
+                edgeuses: Vec::new(),
+                interval: Extent1d::from_min_max(0.5, 3.0),
+                tolerance: 1e-5,
+                curve: Some(edge_curve),
+            })
+            .unwrap();
+
+        let split = 0.5 / 3.0;
+        let mut geo = CylSeamGeo {
+            curves: vec![seam_curve, seam_uv],
+            surface,
+            brep,
+            edge,
+            vertex: Point3::new(-57.75, -200.0 + 1e-8, 160.5),
+        };
+        let mut cc = classification(&k, &[0.0, split, 1.0]);
+        cc.set_uv_curve1(Some(H(1, K::Curve)));
+        cc.set_surface1(Some(H(0, K::Surface)));
+        for (i, end) in [(0, true), (1, false)] {
+            let ivl = cc.at_mut(i).unwrap();
+            let pc = if end { &mut ivl.end } else { &mut ivl.start };
+            pc.set_class_object(PointClassType::Vertex, Some(H(0, K::Vertex)));
+            pc.set_t_param(split, false);
+            pc.set_gap_3d(1e-8);
+        }
+        cc.at_mut(1)
+            .unwrap()
+            .mid
+            .set_class_object(PointClassType::Edge, Some(H(0, K::Edge)));
+
+        // The adjacent Out/Unknown interval [0, split] ends at the trimmed seam edge's
+        // vertex. Evaluating the canonical line over edge.interval ([0.5, 3.0]) proves
+        // coincidence and grants the 1e-5 vertex-zone tolerance.
+        assert!(!cc.has_near_misses(&k, &geo, false).unwrap());
+
+        // Past the vertex zone, the vertex is still a near miss.
+        geo.vertex.y = -200.0 + 2e-5;
+        cc.at_mut(0).unwrap().end.set_gap_3d(2e-5);
+        cc.at_mut(1).unwrap().start.set_gap_3d(2e-5);
+        assert!(cc.has_near_misses(&k, &geo, false).unwrap());
+
+        // A canonical line slanted out of the 1e-9 strip within edge.interval gets no relief.
+        geo.vertex.y = -200.0 + 1e-8;
+        cc.at_mut(0).unwrap().end.set_gap_3d(1e-8);
+        cc.at_mut(1).unwrap().start.set_gap_3d(1e-8);
+        geo.brep.edge_mut(edge).unwrap().curve = Some(Curve::from(Line::create_canonical(
+            seam_origin,
+            Vec3::new(0.0, 1e-7, 1.0),
+        )));
+        assert!(cc.has_near_misses(&k, &geo, false).unwrap());
+    }
+
+    #[test]
+    fn swapped_uv_cylinder_seam_gets_a_ruling_frame() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let mut cyl = Cone::new_cylinder_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            2.25,
+            0.0,
+            360.0,
+            3.0,
+            true,
+            false,
+            false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        let surface = Surface::from(cyl);
+        let seam = surface
+            .create_seam_curve(&k, SurfParamType::V, true)
+            .unwrap()
+            .unwrap();
+        let uv = seam.uv_curve().clone();
+        let domain = seam.natural_interval();
+        assert!(ruling_frame(&k, &Curve::from(seam), &uv, &surface, domain)
+            .unwrap()
+            .is_some());
     }
 }

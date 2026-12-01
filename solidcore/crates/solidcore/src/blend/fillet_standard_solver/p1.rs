@@ -54,6 +54,16 @@
 //! | [`JacobianSurfaces`]                                     | the `rpSurface1`, `rpSurface2` arguments of `LoadJacobian` |
 //!
 //! Deviations:
+//! - **The edge curve continued as its end span.** (not upstream, tangency-labs/solidcraft#20705)
+//!   [`CurveBasedFs::evaluate_base_curve`] continues the edge curve past its ends C-infinity
+//!   (its end span's polynomial, `CreateExtendedCurve`'s precise extension), where upstream
+//!   continues it G1. The variable radius solver reads the curve's parameter as the radius
+//!   law's argument, and the law is continued past the edge as its end span's polynomial
+//!   (#2706): a G1 extension keeps the curve's tangent at the joint but not its speed, so the
+//!   radius by distance along the round turned there, a corner of the balls that neither the
+//!   law nor the faces have. The skin's hold (`FlushCurve`, #15256) cannot prove a skin of
+//!   smooth spans over that corner, and split the spans about it to its station cap (minutes
+//!   of work before the refusal). A rational arc's continuation stays on its conic.
 //! - **Rails that meet end at one point.** (WR-594, the fork's tangency-labs/smlib
 //!   `5fdefb9`; no longer opt-in) `CircularCrossSectionFsg::create_surface_from_curves`
 //!   moves both rails' end control points to their midpoint at an end where they lie
@@ -64,6 +74,10 @@
 //!   each circle of fewer arcs again with the most (`ArcCounts`), as the approximated
 //!   arcs' second pass does with knots; and each point section takes the nearest
 //!   circle's arcs and weights (`collapse_point_sections`).
+//! - **Mirrored sections mirrored once.** (WR-21288, not upstream) With mirrored
+//!   approximated arcs of equal radii, the second pass keeps a section that already has
+//!   the most knots as the first pass mirrored it; upstream mirrors it a second time,
+//!   back to the unmirrored arc.
 //! - **Knife edges.** With `fixes.fillet_knife_edge_rounds` (WR-570, the fork's
 //!   tangency-labs/smlib `b7ec55b`, not in SMLib at the pin) the edge-use constructors
 //!   orient their offsets by `sector_sides` (`sm_SectorSides`), which also sides a
@@ -307,6 +321,7 @@ impl SolverRails for FilletSolver {
     }
 
     fn set_offsets(&mut self, radius: f64) -> Result<()> {
+        self.check_station_radius(radius, OP)?;
         for rail in 0..2 {
             let d = radius * self.orientation(rail)?;
             self.rail_mut(rail)?.set_offset_distance(d);
@@ -1081,14 +1096,33 @@ impl SurfaceSurfaceFs {
 
 // ---- SmConstantDistanceFS -----------------------------------------------------------------
 
-/// The constant-distance fillet/chamfer solver (`SmConstantDistanceFS`): every cross
-/// section has the same chord length between the rails.
+/// The constant-distance fillet/chamfer solver (`SmConstantDistanceFS`): a fixed
+/// chord between rails, or a fixed common setback on the two tangent planes.
 #[derive(Debug, Clone)]
 pub struct ConstantDistanceFs {
     /// The `SmFilletSolver` base.
     pub solver: FilletSolver,
     /// `m_dDistance`: the distance between corresponding rail points.
     pub distance: f64,
+}
+
+/// The equal setback's rolling radius and its derivative with respect to the dot
+/// of the inward unit normals. Their angle is the supplement of the tangent
+/// planes' wedge, so r/d = tan(wedge/2) = |n0+n1| / |n0-n1|.
+pub(crate) fn equal_setback_radius(setback: f64, [n0, n1]: [Vec3; 2]) -> Result<(f64, f64)> {
+    let sum_sq = (n0 + n1).length_squared();
+    let diff_sq = (n0 - n1).length_squared();
+    let radius = setback * (sum_sq / diff_sq).sqrt();
+    let derivative = 4.0 * radius / (sum_sq * diff_sq);
+    if !radius.is_finite() || radius <= 0.0 || !derivative.is_finite() {
+        return Err(SolidError::blend_trace(
+            OP_CD_JAC,
+            TraceFailure::EdgeFacesTangent {
+                dot: Some(n0.dot(n1)),
+            },
+        ));
+    }
+    Ok((radius, derivative))
 }
 
 /// The outputs of [`ConstantDistanceFs::load_initial_values`] besides the arrays it
@@ -1311,6 +1345,34 @@ impl ConstantDistanceFs {
         // set sDiff2 = vector between points on the fillet center curve (desire sDiff2.Length == 0.0)
         let diff2 = diff1 + radius * (n_f - n_g);
 
+        let (value, row, diverged) = if let Some(setback) = self.solver.station_setback() {
+            let (target, dr_dp) = equal_setback_radius(setback, [n_f, n_g])?;
+            (
+                radius - target,
+                (
+                    -dr_dp * n_g.dot(unit_n_f_du),
+                    -dr_dp * n_g.dot(unit_n_f_dv),
+                    -dr_dp * n_f.dot(unit_n_g_du),
+                    -dr_dp * n_f.dot(unit_n_g_dv),
+                    1.0,
+                ),
+                diff1.length() > 20.0 * setback,
+            )
+        } else {
+            let value = diff1.dot(diff1) - self.distance * self.distance;
+            (
+                value,
+                (
+                    2.0 * diff1.dot(du_f),
+                    2.0 * diff1.dot(dv_f),
+                    -2.0 * diff1.dot(du_g),
+                    -2.0 * diff1.dot(dv_g),
+                    0.0,
+                ),
+                value.abs().sqrt() > 10.0 * self.distance,
+            )
+        };
+
         if let Some(j) = jacobian {
             let mut i = *num_equations;
             let last_column = add(surf2_off.max(surf1_off), 2, OP)?;
@@ -1339,13 +1401,7 @@ impl ConstantDistanceFs {
                     -dv_g.z - radius * unit_n_g_dv.z,
                     n_f.z - n_g.z,
                 ),
-                (
-                    2.0 * diff1.dot(du_f),
-                    2.0 * diff1.dot(dv_f),
-                    -2.0 * diff1.dot(du_g),
-                    -2.0 * diff1.dot(dv_g),
-                    0.0,
-                ),
+                row,
             ] {
                 set_j(j, i, surf1_off, a, OP)?;
                 set_j(j, i, s1, b, OP)?;
@@ -1358,14 +1414,13 @@ impl ConstantDistanceFs {
 
         // Compute function values - distance vector between offset points on fillet center curve
         //                           distance between points on rail curves
-        let value = diff1.dot(diff1) - self.distance * self.distance;
         for v in [diff2.x, diff2.y, diff2.z, value] {
             set_f(f, *num_equations, v, OP)?;
             *num_equations = add(*num_equations, 1, OP)?;
         }
 
         // failure: railPoints more than 10*m_Distance apart
-        if value.abs().sqrt() > 10.0 * self.distance {
+        if diverged {
             // No convergance just skip out of here
             return Err(SolidError::blend_trace(
                 OP,
@@ -1399,9 +1454,9 @@ impl ConstantDistanceFs {
     /// extended by the extension factor becomes two new intervals at
     /// `rIntervals[len(rGuessT)..]`, two `false` periodicities and the new UV guess are
     /// appended, and `surface2_index` becomes the old guess count. Then always:
-    /// `rIntervals[surface2_index + 2] = [0, 10 L]`, a `false` periodicity, both
-    /// offset distances `L sqrt(2) / 2` (times the orientations), and that radius
-    /// appended to the guesses.
+    /// the radius is nonnegative, bounded above by `10 L` for a chord and free to
+    /// take any finite value for equal setbacks. A `false` periodicity is appended
+    /// and the initial radius `L sqrt(2) / 2` sets both offsets (with orientations).
     ///
     /// # Errors
     ///
@@ -1459,9 +1514,16 @@ impl ConstantDistanceFs {
             guess_t.push(uv2.y);
         }
 
-        // Last of all load the distance
+        // For equal setbacks the radius is d cot(phi / 2), unbounded as the
+        // normal separation phi decreases to zero. The reference wedge only
+        // seeds the solve, so retain the whole nonnegative finite range.
+        let upper = if self.solver.station_setback().is_some() {
+            f64::MAX
+        } else {
+            self.distance * 10.0
+        };
         *interval_mut(intervals, add(surface2_index, 2, OP)?, OP)? =
-            Extent1d::from_min_max(0.0, self.distance * 10.0);
+            Extent1d::from_min_max(0.0, upper);
         periodicities.push(false);
         let approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
         self.solver.set_offsets(approx_radius)?;
@@ -1824,8 +1886,10 @@ impl CurveBasedFs {
     /// `0..=num_derivs` of the extended curve (when there is one) or the original
     /// curve at `parameter`. A parameter within `SM_EFF_ZERO * (1 + |min| + |max|)`
     /// outside that curve's interval snaps to its end; one further out extends the
-    /// original (a B-spline based curve) with `G1` continuity to twice the overshoot,
-    /// at least a tenth of the interval length past the end, and keeps the extension.
+    /// original (a B-spline based curve) as its end span's polynomial (C-infinity, not
+    /// upstream's G1: the parameter runs on past the end at the speed it has there, as the
+    /// radius law read by it does, #2706) to twice the overshoot, at least a tenth of the
+    /// interval length past the end, and keeps the extension.
     ///
     /// # Errors
     ///
@@ -1899,7 +1963,11 @@ impl CurveBasedFs {
                 } else if extend_param < ivl.max() + len / 10.0 {
                     extend_param = ivl.max() + len / 10.0;
                 }
-                let extended = bsc.create_extended_curve(extend_param, ContinuityType::G1, true)?;
+                // (not upstream's G1, which keeps the tangent but not the speed: the radius law
+                // read by this parameter would turn at the joint, a corner of the balls; the
+                // module's Deviations)
+                let extended =
+                    bsc.create_extended_curve(extend_param, ContinuityType::CInfinity, true)?;
                 // (upstream evaluates a NULL extension: it is always made here, the
                 // parameter lies outside the original's interval)
                 let extended = extended.ok_or_else(|| {
@@ -3352,18 +3420,23 @@ impl CircularCrossSectionFsg {
                     let num_unique_knots = current.number_of_unique_knots()?;
 
                     // when needed - replace pArc with a new Arc with appropriate number of knots
-                    if num_unique_knots != *max_num_unique_knots {
-                        let max_ctrl_pts = add(*max_num_unique_knots, 2, OP)? as u64;
-                        *slot = Some(BSplineCurve::approximate_arc(
-                            3,
-                            Some(max_ctrl_pts),
-                            &placement,
-                            radius1,
-                            0.0,
-                            angle * 180.0 / PI,
-                            self.tol_percent_radius,
-                        )?);
+                    if num_unique_knots == *max_num_unique_knots {
+                        // Not upstream (WR-21288): a section that already has the most
+                        // knots is kept as the 1st pass made it, mirrored already. Upstream
+                        // mirrors it again below, back to the unmirrored arc; only a
+                        // section built again here is mirrored.
+                        continue;
                     }
+                    let max_ctrl_pts = add(*max_num_unique_knots, 2, OP)? as u64;
+                    *slot = Some(BSplineCurve::approximate_arc(
+                        3,
+                        Some(max_ctrl_pts),
+                        &placement,
+                        radius1,
+                        0.0,
+                        angle * 180.0 / PI,
+                        self.tol_percent_radius,
+                    )?);
                 } else {
                     // on 2nd pass with unequal gapVector radii
                     // Do need to fix knot vector of blend
@@ -3493,6 +3566,7 @@ pub struct RailSurface<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// Fork 66b02de (the rail end-span knots: `SER( pRail2->InsertOneKnot(..) )`): the
     /// second rail runs over another parameter range, so the first rail's span middle
@@ -3757,6 +3831,118 @@ mod tests {
     }
 
     #[test]
+    fn a_shallow_station_can_solve_above_the_chord_radius_limit() {
+        use crate::blend::fillet_solver::p3::StepSolveOutcome;
+        use crate::intersect::surface_intersector::p1::SrfIndex;
+        use crate::surface::plane::Plane;
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+
+        let k = Kernel::default();
+        let setback = 0.2;
+        let angle = 2.0_f64.to_radians();
+        // At mid-arc one normal has rotated 45 degrees from the station normal.
+        let reference = PI - det::acos(det::cos(angle) * std::f64::consts::FRAC_1_SQRT_2);
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances([setback; 2]), reference)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        let distance = chamfer.offsets().unwrap()[0] * std::f64::consts::SQRT_2;
+        let expected = setback / det::tan(0.5 * angle);
+        assert!(expected > 10.0 * distance);
+
+        let domain = Extent2d::from_bounds(-1.0, -1.0, 1.0, 1.0);
+        let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
+        solver.chamfer = Some(chamfer);
+        solver.orientations = [1.0; 2];
+        for (i, x) in [Vec3::X, Vec3::new(det::cos(angle), 0.0, -det::sin(angle))]
+            .into_iter()
+            .enumerate()
+        {
+            let plane = Plane::new(Vec3::ZERO, x, Vec3::Y, Vec2::new(1.0, 1.0), &domain);
+            solver.surfaces[i] = Some(OffsetSurfaceSlot {
+                key: i as u64,
+                surface: OffsetSurface::new(
+                    &k,
+                    0.0,
+                    Surface::from(plane),
+                    SurfaceId::Free(i as u32),
+                    SS_UNKNOWN,
+                )
+                .unwrap(),
+            });
+        }
+
+        let mut fs = ConstantDistanceFs { solver, distance };
+        // The two rails are parallel to Y. Their centre is d along X and r above
+        // the first face. Step past v = 1 to make the trace intersect that UV edge.
+        let uv = Point2::new(0.0, 0.0);
+        let mut point = TsectPnt::new();
+        assert!(FilletSolver::point_on_plane_solve(
+            &mut fs,
+            &k,
+            None,
+            Vec3::ZERO,
+            Vec3::Y,
+            &domain,
+            &domain,
+            uv,
+            uv,
+            &mut point
+        )
+        .unwrap());
+        assert!((point.user_doubles[0] - expected).abs() < 1e-9);
+
+        for rail in [SrfIndex::First, SrfIndex::Second] {
+            *point.uv_deriv_mut(rail) = Vec2::new(0.0, 1.0);
+        }
+        *point.crv_deriv_mut() = Vec3::Y;
+        *point.crv_pos_mut() = Vec3::new(setback, 0.0, expected);
+        let mut next = TsectPnt::new();
+        let mut step = 1.5;
+        let mut outcome = StepSolveOutcome::default();
+        FilletSolver::step_solve(
+            &mut fs,
+            &k,
+            None,
+            &point,
+            &mut step,
+            &domain,
+            &domain,
+            &mut next,
+            &mut outcome,
+        )
+        .unwrap();
+        assert!(outcome.clipped && outcome.found_good_point);
+        assert!((step - 1.0).abs() < 1e-9);
+        assert!((next.uv_pos(SrfIndex::First).y - 1.0).abs() < 1e-9);
+        assert!((next.user_doubles[0] - expected).abs() < 1e-9);
+
+        let mut clipped = crate::blend::fillet_solver::p1::FindClippedRadiusEfo::new(
+            &mut fs.solver,
+            0,
+            &[domain; 2],
+            SurfParamType::U,
+            0.0,
+            [uv; 2],
+            distance,
+        )
+        .unwrap();
+        for radius in [f64::INFINITY, f64::NAN, -1.0] {
+            assert!(matches!(
+                clipped.evaluate(&k, radius),
+                Err(SolidError::InvalidInput { .. })
+            ));
+        }
+        let parallel = equal_setback_radius(setback, [Vec3::Z; 2]).unwrap_err();
+        assert!(matches!(
+            parallel.blend_failure(),
+            Some(crate::error::blend::BlendFailure::Trace(
+                TraceFailure::EdgeFacesTangent { .. }
+            ))
+        ));
+    }
+
+    #[test]
     fn base_curve_snaps_extends_and_keeps_the_extension() {
         let k = &Kernel::default();
         let mut fs = CurveBasedFs::new(1e-6, 0.5, 0.03);
@@ -3788,6 +3974,60 @@ mod tests {
             SolidError::blend_trace(OP_BASE, TraceFailure::CurveNotExtendable)
         );
         assert_eq!(fs.type_string(), "SmCurveBasedFS_TYPE");
+    }
+
+    /// tangency-labs/solidcraft#20705: past an arc's end the edge curve runs on as its end
+    /// span's polynomial, so it stays on the arc's circle and its parameter keeps the speed it
+    /// has at the end. A variable round reads its radius law by that parameter: with upstream's
+    /// G1 extension (tangent kept, speed not) the radius by distance turned at the edge's end,
+    /// and the skin's hold split the spans about the turn to its station cap.
+    #[test]
+    fn base_curve_runs_on_past_an_arc_on_its_circle_at_its_end_speed() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+        let k = &Kernel::default();
+        let radius = 960.0;
+        let frame = Axis2Placement::new(p(0.0, 0.0, 720.0), Vec3::X, Vec3::Y);
+        let arc = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            radius,
+            -90.0,
+            0.0,
+            NurbCircleParam::Quadratic,
+        )
+        .expect("arc");
+        let ivl = arc.natural_interval();
+        let at_end = arc.evaluate(ivl.max(), 1, true, true).expect("end");
+        let at_start = arc.evaluate(ivl.min(), 1, true, true).expect("start");
+        let mut fs = CurveBasedFs::new(1e-6, 0.5, 0.03);
+        fs.set_original_curve(Some(Curve::from(arc)));
+        let len = ivl.length();
+        for (t, end) in [(ivl.max(), &at_end), (ivl.min(), &at_start)] {
+            let out = if t == ivl.max() { 1.0 } else { -1.0 };
+            // well past the end: on the circle (z = 720, at the radius from its axis)
+            let far = fs
+                .evaluate_base_curve(k, t + out * 0.05 * len, 0)
+                .expect("extend");
+            let q = far[0];
+            assert!(
+                (q.z - 720.0).abs() < 1e-9 * radius,
+                "{q:?} leaves the arc's plane"
+            );
+            let off = (det::hypot(q.x, q.y) - radius).abs();
+            assert!(off < 1e-9 * radius, "{q:?} is {off} off the arc's circle");
+            // just past the end: the end's first derivative, its speed included
+            let near = fs
+                .evaluate_base_curve(k, t + out * 1e-7 * len, 1)
+                .expect("near");
+            let (d, d_end) = (near[1], end[1]);
+            let jump = (d - d_end).length() / d_end.length();
+            assert!(
+                jump < 1e-5,
+                "the parameter's derivative jumps by {jump} past the end: {d:?} after {d_end:?}"
+            );
+            fs.extended = None;
+        }
     }
 
     #[test]

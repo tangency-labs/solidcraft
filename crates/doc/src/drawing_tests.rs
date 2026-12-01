@@ -1,5 +1,5 @@
+use crate::drawing::measure::{LinearDirection, Reading};
 use serde_json::json;
-use solidcraft_geom::drawing_measure::{LinearDirection, Reading};
 use solidcraft_geom::drawing_sheet::{Margins, Orientation, PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide};
 use solidcraft_geom::paper::line::LineGroup;
@@ -56,7 +56,7 @@ pub(crate) fn plate() -> Drawing {
     let (assembly, bolt_sheet) = (d.sheets[0].id, d.sheets[1].id);
     let mut add = |d: &mut Drawing, sheet, kind, place, settings, reference_shown_percent| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, label: None })]);
+        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, centre_marks: None, label: None })]);
         id
     };
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
@@ -104,7 +104,7 @@ pub(crate) fn plate() -> Drawing {
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
-    d.balloons.add([Arc::new(Balloon { id, view: front, edge: edge("F1:front|F1:top"), at: [60.0, 45.0], parts_list: None })]);
+    d.balloons.add([Arc::new(Balloon { id, view: front, edge: edge("F1:front|F1:top"), at: [60.0, 45.0], parts_list: None, along: None })]);
     d.validate().unwrap();
     d
 }
@@ -416,7 +416,14 @@ fn full_block() -> TitleBlock {
     use solidcraft_geom::cell::{Content, Fit, HAlign, Part};
     let cell = |i: usize| {
         let (x, y) = ((i % 8) as f64 * 20.0 - 160.0, (i / 8) as f64 * 6.75);
-        let value = TextCell { content: Content(vec![Part::Text("-".into())]), cap_mm: 2.5, align: HAlign::Left, fit: Fit::default(), image: None };
+        let value = TextCell {
+            content: Content(vec![Part::Text("-".into())]),
+            cap_mm: 2.5,
+            align: HAlign::Left,
+            fit: Fit::default(),
+            image: None,
+            mass_unit: None,
+        };
         Cell { name: format!("cell_{i}"), rect_mm: [x, y, x + 20.0, y + 6.75], label: None, kind: CellKind::Text(value) }
     };
     TitleBlock { size_mm: Vec2::new(160.0, 54.0), outline_line_mm: 0.7, cell_line_mm: 0.35, cells: (0..64).map(cell).collect() }
@@ -462,7 +469,7 @@ fn a_sheets_title_block_outline() {
     assert_eq!(d.sheets[0].title_block_outline().unwrap(), None);
     Arc::make_mut(&mut d.sheets[0]).title_block = Some(solidcraft_geom::title_block::default_block());
     let outline = d.sheets[0].title_block_outline().unwrap().unwrap();
-    assert_eq!((outline.min, outline.max), (Vec2::new(230.0, 10.0), Vec2::new(410.0, 59.0)));
+    assert_eq!((outline.min, outline.max), (Vec2::new(230.0, 10.0), Vec2::new(410.0, 71.0)));
 }
 
 /// The most a drawing's blocks can ask of every edit's check: 1000 sheets, each with a 64-cell block.
@@ -652,6 +659,33 @@ fn a_sheet_goes_with_everything_on_it() {
     moved.validate().unwrap();
     moved.remove_sheet(assembly);
     assert!(moved.validate().unwrap_err().to_string().contains("parent"), "{:?}", moved.validate());
+}
+
+/// A list edited by number keeps its other items in order, and refuses a number past its end, one
+/// given twice and a count its rule refuses, each before the count is asked when it comes first.
+#[test]
+fn a_list_is_edited_by_number_before_anything_is_added() {
+    let list = ["a", "b", "c", "d"];
+    let counted = std::cell::Cell::new(None);
+    let count = |n: usize| {
+        counted.set(Some(n));
+        Ok(())
+    };
+    assert_eq!(kept_by_number(&list, &[3, 0], 2, count).unwrap(), ["b", "c"]);
+    assert_eq!(counted.get(), Some(4), "the count is of the kept and the added together");
+    assert_eq!(kept_by_number(&list, &[], 0, |_| Ok(())).unwrap(), list);
+    let empty: [&str; 0] = [];
+    assert!(matches!(kept_by_number(&list, &[4], 0, |_| Ok(())), Err(ByNumber::Past { last: Some(3) })));
+    assert!(matches!(kept_by_number(&empty, &[0], 0, |_| Ok(())), Err(ByNumber::Past { last: None })));
+    assert!(matches!(kept_by_number(&list, &[1, 2, 1], 0, |_| Ok(())), Err(ByNumber::Twice)));
+    assert!(matches!(kept_by_number(&list, &[0, 1, 2, 3, 0], 0, |_| Ok(())), Err(ByNumber::Twice)), "more numbers than items");
+    let refused = kept_by_number(&list, &[0], 9, |n| require(n <= 4, || format!("at most 4, not {n}")));
+    assert!(matches!(&refused, Err(ByNumber::Count(DocError::Invalid(why))) if why == "at most 4, not 12"), "{refused:?}");
+    // A hostile list of numbers, refused in one pass and never sorted.
+    counted.set(None);
+    let many = vec![1; 100_000];
+    assert!(matches!(kept_by_number(&list, &many, 0, count), Err(ByNumber::Twice)));
+    assert_eq!(counted.get(), None, "a refused edit never reaches the count");
 }
 
 #[test]
@@ -957,16 +991,17 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
     // A field and a second sheet it can't read stay out, named, and go back.
     file["future_views"] = json!([{"id": "a"}]);
     let mut future_sheet = file["sheets"][0].clone();
+    future_sheet["id"] = json!(ids::encode(3));
     future_sheet["name"] = json!("Future");
     future_sheet["future_layers"] = json!([1]);
-    file["sheets"].as_array_mut().unwrap().push(future_sheet);
+    file["sheets"].as_array_mut().unwrap().insert(1, future_sheet);
     let opened = Drawing::from_json(&file.to_string()).unwrap();
     assert_eq!(opened.sheets, d.sheets);
     let said = &opened.newer_file.as_ref().unwrap().not_understood;
     assert!(said.iter().any(|what| what.contains("future_views")) && said.iter().any(|what| what.contains("Future")), "{said:?}");
     let again: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
     assert_eq!(again["future_views"], file["future_views"]);
-    assert_eq!(again["sheets"].as_array().unwrap().len(), d.sheets.len() + 1);
+    assert_eq!(again["sheets"], file["sheets"], "an unreadable sheet keeps its place");
     assert_eq!(again["format"], json!(newer));
     // A source of another design's file reads; one it can't read (a field a later build adds) stays
     // out, named by its path, and goes back.
@@ -981,6 +1016,244 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
     assert!(said.iter().any(|what| what.contains("parts/bolt.sc")), "{said:?}");
     let again: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
     assert_eq!(again["sources"].as_array().unwrap().last(), Some(&bolt));
+}
+
+#[test]
+fn newer_drawing_list_elements_are_reported_and_restored() {
+    use table::{Kind, Place, SheetTable};
+
+    let mut with_annotations = plate();
+    let sheet = with_annotations.sheets[0].id;
+    let kind = Kind::Revision;
+    with_annotations.tables.add([Arc::new(SheetTable { id: 52, sheet, table: kind.default_table(), place: Place::At([10.0, 20.0]), kind })]);
+    with_annotations.symbols.add([Arc::new(Symbol {
+        id: 53,
+        name: "Mark".into(),
+        pieces: vec![symbol::Piece::Text {
+            at: [0.0, 0.0],
+            content: serde_json::from_value(json!([{"text": "Mark"}])).unwrap(),
+            cap_mm: None,
+            align: Default::default(),
+        }],
+    })]);
+    let mut annotated = file(&with_annotations);
+    annotated["notes"] = json!([{"id": ids::encode(54), "anchor": {"sheet": ids::encode(sheet)}, "at": [4, 6], "content": [{"text": "Note"}]}]);
+    let (doc, drawing, _) = w38d_record_fixture(false);
+    let filled = file(doc.drawing(drawing).unwrap());
+
+    for (original, key, kind) in [
+        (&annotated, "views", "view"),
+        (&annotated, "dimensions", "dimension"),
+        (&annotated, "balloons", "balloon"),
+        (&annotated, "notes", "note"),
+        (&annotated, "tables", "table"),
+        (&annotated, "symbols", "symbol"),
+        (&filled, "sketches", "sketch"),
+        (&filled, "fills", "fill"),
+        (&filled, "patterns", "pattern"),
+    ] {
+        assert!(read(original).is_ok(), "{key}: {}", refusal(original));
+        let mut future = original.clone();
+        future[key][0]["future_field"] = json!({"mode": "v2", "inset": [2, 5]});
+        assert!(read(&future).is_err(), "{key}");
+        future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+        let opened = read(&future).unwrap_or_else(|why| panic!("{key}: {why}"));
+        let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+        assert!(notice.iter().any(|entry| entry.starts_with(kind)), "{key}: {notice:?}");
+        let round_trip = file(&opened);
+        assert_eq!(round_trip[key], future[key], "{key}");
+        if key == "sketches" {
+            assert!(opened.fills.is_empty());
+            assert_eq!(round_trip["fills"], future["fills"]);
+        }
+    }
+}
+
+#[test]
+fn a_newer_drawing_counts_retained_sources_towards_the_edit_limit() {
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let source = |i: u64| json!({"id": ids::encode(1000 + i), "path": format!("source-{i}.sc")});
+    let mut sources: Vec<_> = (0..MAX_SOURCES as u64).map(source).collect();
+    sources[0]["future_source"] = json!(true);
+    saved["sources"] = json!(sources);
+    let mut opened = read(&saved).unwrap();
+    assert_eq!(opened.sources.len(), MAX_SOURCES - 1);
+    opened.name = "Renamed at the limit".into();
+    assert_eq!(Drawing::from_json(&opened.to_json().unwrap()).unwrap().name, opened.name);
+    opened.sources.push(serde_json::from_value(source(MAX_SOURCES as u64)).unwrap());
+    let expected = format!("sources must be a list of at most {MAX_SOURCES} records");
+    assert!(opened.validate().unwrap_err().to_string().contains(&expected));
+    assert!(opened.to_json().unwrap_err().to_string().contains(&expected));
+}
+
+#[test]
+fn a_newer_drawing_refuses_a_sketch_edit_over_the_combined_entity_budget() {
+    use solidcraft_sketch::{MAX_CONSTRAINTS, MAX_CURVES, MAX_POINTS, Sketch};
+
+    let mut d = bare();
+    d.sketches.push(Arc::new(SheetSketch { id: 1000, owner: Owner::Sheet(d.sheets[0].id), name: "Editable sketch".into(), sketch: Sketch::new() }));
+    let mut saved = file(&d);
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    // The readable origin and the unknown sketch entities together use the full budget.
+    let mut remaining = MAX_POINTS + MAX_CURVES + MAX_CONSTRAINTS - d.sketches[0].sketch.points.len();
+    for id in 1001.. {
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(MAX_POINTS);
+        saved["sketches"].as_array_mut().unwrap().push(json!({
+            "id": ids::encode(id), "sketch": {"points": vec![Value::Null; take]}, "future_geometry": true
+        }));
+        remaining -= take;
+    }
+
+    let mut open = read(&saved).unwrap();
+    let before = open.to_json().unwrap();
+    let original = open.sheet_sketch(1000).unwrap().clone();
+    let change = |sketch: &mut Sketch| {
+        sketch.add_point(Vec2::new(3.0, 4.0), Some("extra"))?;
+        Ok(())
+    };
+    let error = open.edit_sheet_sketch(&crate::Document::default(), 1000, change).unwrap_err().to_string();
+    assert!(error.contains("drawing sketch entity limit exceeded"), "{error}");
+    assert!(Arc::ptr_eq(open.sheet_sketch(1000).unwrap(), &original));
+    assert_eq!(open.to_json().unwrap(), before);
+    assert_eq!(Drawing::from_json(&before).unwrap().sketches.len(), 1);
+    let mut candidate = (*original).clone();
+    change(&mut candidate.sketch).unwrap();
+    open.sketches[0] = Arc::new(candidate);
+    assert!(open.validate().unwrap_err().to_string().contains("drawing sketch entity limit exceeded"));
+}
+
+#[test]
+fn a_newer_drawing_refuses_a_fill_edit_over_the_combined_region_budget() {
+    let (doc, id, _) = w38d_record_fixture(false);
+    let d = doc.drawing(id).unwrap();
+    let live_pieces: usize = d.fills[0].last_region.loops().map(|boundary| boundary.segs.len()).sum();
+    let mut saved = file(d);
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["fills"].as_array_mut().unwrap().push(json!({
+        "id": ids::encode(1000), "future_fill": true,
+        "last_region": {"outer": {"segs": vec![Value::Null; MAX_FILL_REGION_PIECES - live_pieces]}}
+    }));
+    let mut opened = read(&saved).unwrap();
+    assert_eq!(opened.fills.len(), 1);
+    assert_eq!(Drawing::from_json(&opened.to_json().unwrap()).unwrap().fills.len(), 1);
+    let mut another = (*opened.fills[0]).clone();
+    another.id = 1001;
+    opened.fills.push(Arc::new(another));
+    let error = opened.validate().unwrap_err().to_string();
+    assert!(error.contains("raw retained regions exceed"), "{error}");
+}
+
+#[test]
+fn a_newer_drawing_keeps_an_unreadable_sheet_before_its_surviving_neighbour() {
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let a = saved["sheets"][0].clone();
+    let mut future = a.clone();
+    future["id"] = json!(ids::encode(1000));
+    future["name"] = json!("Future");
+    future["future_layers"] = json!([1]);
+    let mut b = a.clone();
+    b["id"] = json!(ids::encode(1001));
+    b["name"] = json!("B");
+    saved["sheets"] = json!([a, future, b]);
+    let mut opened = read(&saved).unwrap();
+    let first = opened.sheets[0].id;
+    opened.remove_sheet(first);
+    assert_eq!(file(&opened)["sheets"], json!([future, b]));
+    assert_eq!(Drawing::from_json(&opened.to_json().unwrap()).unwrap().sheets[0].name, "B");
+}
+
+#[test]
+fn a_newer_drawing_withholds_an_unsupported_sketch_and_its_fill() {
+    let (doc, id, _) = w38d_record_fixture(false);
+    let mut saved = file(doc.drawing(id).unwrap());
+    let curve = saved["sketches"][0]["sketch"]["curves"][0]["id"].clone();
+    saved["sketches"][0]["sketch"]["equations"] = json!([{
+        "curve": curve, "y": "x", "start": "0", "end": "1", "tolerance": 0.01, "variable_unit": "number"
+    }]);
+    assert!(refusal(&saved).contains("not supported yet: sheet sketch equations"));
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+
+    let opened = read(&saved).unwrap();
+    assert!(!opened.sheets.is_empty());
+    assert!(opened.sketches.is_empty() && opened.fills.is_empty());
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(notice.iter().any(|item| item.contains("sheet sketch equations")), "{notice:?}");
+    assert!(notice.iter().any(|item| item.starts_with("fill ") && item.contains("unavailable object")), "{notice:?}");
+    let written = file(&opened);
+    assert_eq!(written["sketches"], saved["sketches"]);
+    assert_eq!(written["fills"], saved["fills"]);
+}
+
+#[test]
+fn a_newer_drawing_leaves_out_a_view_and_its_dependents() {
+    let drawing = plate();
+    let mut saved = file(&drawing);
+    let front = drawing.views.iter().find(|v| matches!(v.kind, ViewKind::Base { .. }) && v.sheet == drawing.sheets[0].id).unwrap();
+    let front_id = json!(ids::encode(front.id));
+    let views = saved["views"].as_array_mut().unwrap();
+    views.iter_mut().find(|v| v["id"] == front_id).unwrap()["future_settings"] = json!({"curves": [1, 2, 3]});
+    let note = json!({"id": ids::encode(42), "anchor": {"view": front_id}, "at": [5.0, 12.0], "content": [{"text": "On the front"}]});
+    saved["notes"] = json!([note]);
+    assert!(read(&saved).is_err(), "this version's drawings are still strict");
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+
+    let mut opened = read(&saved).unwrap();
+    assert_eq!(opened.sheets, drawing.sheets);
+    assert_eq!(opened.views.len(), 1, "both projected generations follow their parent");
+    assert!(opened.dimensions.is_empty() && opened.balloons.is_empty() && opened.notes.is_empty());
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    for kind in ["view", "dimension", "balloon", "note"] {
+        assert!(notice.iter().any(|entry| entry.starts_with(kind)), "{notice:?}");
+    }
+    opened.name = "Renamed drawing".into();
+    let again = file(&opened);
+    assert_eq!(again["name"], "Renamed drawing");
+    for key in ["views", "dimensions", "balloons", "notes"] {
+        assert_eq!(again[key], saved[key], "{key}");
+    }
+    assert_eq!(file(&read(&again).unwrap()), again);
+}
+
+#[test]
+fn a_newer_revision_row_and_its_tag_round_trip_with_the_readable_rows() {
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let row = json!({"id": ids::encode(41), "revision": "A", "future_approval": ["CAD"]});
+    let tag = json!({"id": ids::encode(42), "row": row["id"], "sheet": saved["sheets"][0]["id"], "at": [5.0, 10.0], "size_mm": 8.3});
+    saved["revisions"] = json!({"rows": [row, {"id": ids::encode(43), "revision": "B"}], "tags": [tag]});
+
+    let opened = read(&saved).unwrap();
+    assert_eq!(opened.revisions.rows()[0].revision, "B");
+    assert!(opened.revisions.tags().is_empty());
+    let written = file(&opened);
+    assert_eq!(written["revisions"]["rows"][0], row);
+    assert_eq!(written["revisions"]["tags"][0], tag);
+    assert!(read(&written).is_ok());
+}
+
+#[test]
+fn a_newer_drawing_keeps_unknown_references_valid_when_edited() {
+    let drawing = plate();
+    let mut saved = file(&drawing);
+    let sheet = drawing.sheets[1].id;
+    let view = drawing.views.iter().find(|v| v.sheet == sheet).unwrap().id;
+    let mut seed = IdSource::seeded(17);
+    let placement = drawing.allocate_id(&mut seed).unwrap();
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["placed_symbols"] = json!([{"id": ids::encode(placement), "on": {"view": ids::encode(view)}}]);
+    let mut opened = read(&saved).unwrap();
+    assert_ne!(opened.allocate_id(&mut IdSource::seeded(17)).unwrap(), placement);
+    Arc::make_mut(&mut opened.sheets[1]).name = "Renamed sheet".into();
+    assert_eq!(file(&opened)["placed_symbols"], saved["placed_symbols"]);
+    opened.sheets.retain(|s| s.id != sheet);
+    opened.views.retain(|v| v.id != view);
+    let why = opened.to_json().unwrap_err().to_string();
+    assert!(why.contains(&ids::encode(view)) && why.contains("newer SolidCraft"), "{why}");
 }
 
 // W38a: original paper-mm payload, independent of any Drawing UI or model solver.
@@ -1011,6 +1284,40 @@ fn sheet_sketch_records_round_trip_in_paper_millimetres() {
     assert_eq!(saved["sketches"][0]["sketch"]["constraints"][0]["value"], json!(40.0));
     assert_eq!(saved["sketches"][0]["sketch"]["constraints"][0]["param"], json!("Width"));
     assert_eq!(read(&saved).unwrap().to_json().unwrap(), loaded.to_json().unwrap());
+}
+
+#[test]
+fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
+    use solidcraft_sketch::{CurveKind, Sketch};
+    let mut sketch = Sketch::new();
+    for (x, y) in [(10.0, 10.0), (30.0, 20.0), (15.0, 15.0), (25.0, 20.0)] {
+        sketch.add_point(solidcore_record::Vec2::new(x, y), None).unwrap();
+    }
+    sketch
+        .add_curve(CurveKind::Spline { pts: vec![1, 2], handles: vec![3, 4], degree: 3, control: false, periodic: false, nurbs: None }, Some("s1"))
+        .unwrap();
+    let line = sketch.add_line_pts(1, 3, Some("h1")).unwrap();
+    sketch.curves[line].construction = true;
+    sketch.curves[line].spline_handle_of = Some("s1".into());
+    assert!(sketch.validate_spline_handles().is_err());
+    let mut input = paper_sketch_file();
+    input["sketches"][0]["sketch"] = json!(sketch);
+    let expected = format!("{} sketch: spline s1 was missing 1 tangent line; it was restored", input["sheets"][0]["name"].as_str().unwrap());
+    let loaded = read(&input).unwrap();
+    assert_eq!(loaded.load_warnings, std::slice::from_ref(&expected));
+    let repaired = &loaded.sketches[0].sketch;
+    repaired.validate_spline_handles().unwrap();
+    assert!(repaired.curves.iter().any(|curve| {
+        curve.construction && curve.spline_handle_of.as_deref() == Some("s1") && matches!(curve.kind, CurveKind::Line { a: 2, b: 4 })
+    }));
+    assert!(read(&file(&loaded)).unwrap().load_warnings.is_empty());
+
+    // Embedded drawings report the same repair through the design's load warnings.
+    let mut design = serde_json::to_value(crate::Document::new("Sheet repair")).unwrap();
+    design["drawings"] = json!([input]);
+    let design = crate::format::read(&design.to_string()).unwrap();
+    assert_eq!(design.load_warnings, [expected]);
+    design.drawings[0].sketches[0].sketch.validate_spline_handles().unwrap();
 }
 
 #[test]
@@ -1150,13 +1457,19 @@ fn a_view_sketch_goes_with_its_view_and_with_its_views_sheet() {
     assert!(why.contains("owner"), "{why}");
 }
 
-/// A drawing saved before view sketches (its `format_pending` lacks `view-sketches`) opens with each
-/// sheet sketch's `sheet` as its owner, keeps its id and geometry, and saves the same bytes again.
+/// A drawing saved before view sketches (format 5, which they came with, its `format_pending`
+/// lacking `view-sketches`) opens with each sheet sketch's `sheet` as its owner, keeps its id and
+/// geometry, and saves the same bytes again.
 #[test]
 fn an_older_drawings_sheet_sketches_open_with_their_sheet_as_owner() {
     let current = file(&read(&view_sketch_file()).unwrap());
     let mut older = current.clone();
-    older["format_pending"] = json!(DRAWING.pending_names().into_iter().filter(|name| name != "view-sketches").collect::<Vec<_>>());
+    // The drawing as an older build saved it: format 5, the one that holds the sheet-owner change
+    // (`drawing/format/v5/view-sketches.rs`), with an empty list of the changes it has, so that
+    // change runs as it opens. Not `DRAWING.current()` with `pending_names()` less this change:
+    // another pending change moves the current number past 5, and the change never ran.
+    older["format"] = json!(DRAWING.format_string(5));
+    older["format_pending"] = json!([]);
     let mut record = current["sketches"][1].clone();
     let object = record.as_object_mut().unwrap();
     object.remove("owner");
@@ -1680,7 +1993,14 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     // current deduplication only in this hostile-size fixture, preserving the
     // original validation work at both sides of the production limit.
     for i in 0..703 {
-        sk.constraints.push(Constraint { id: format!("budget_h{i}"), kind: K::Horizontal { l: line }, param: None, driven: false, text: None });
+        sk.constraints.push(Constraint {
+            id: format!("budget_h{i}"),
+            kind: K::Horizontal { l: line },
+            param: None,
+            driven: false,
+            driven_param: None,
+            text: None,
+        });
     }
     sk.add_constraint(K::Radius { c: a, value: 5.0 }, None).unwrap();
     sk.add_constraint(K::Radius { c: b, value: 5.0 }, None).unwrap();
@@ -1694,7 +2014,14 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     let before = d.clone();
     let e = d
         .edit_sheet_sketch(&crate::Document::default(), 41, |sketch| {
-            sketch.constraints.push(Constraint { id: "budget_h703".into(), kind: K::Horizontal { l: line }, param: None, driven: false, text: None });
+            sketch.constraints.push(Constraint {
+                id: "budget_h703".into(),
+                kind: K::Horizontal { l: line },
+                param: None,
+                driven: false,
+                driven_param: None,
+                text: None,
+            });
             assert_eq!(sketch.constraints.len(), 707);
             assert_eq!(4 * sketch.constraints.len().pow(2) + sketch.constraints.len() - 1, 2_000_102);
             Ok(())
@@ -1739,7 +2066,7 @@ fn w38d_record_fixture(hole: bool) -> (crate::Document, u64, crate::WholeProfile
         .unwrap()
         .boundary;
     let region = drawing.sheet_fill_region(&doc, 41, &boundary).unwrap();
-    drawing.patterns.push(Arc::new(PatternSnapshot { id: 71, pattern: solidcore_record::hatch::Pattern::lines_45() }));
+    drawing.patterns.push(Arc::new(PatternSnapshot { id: 71, pattern: crate::drawing::hatch::Pattern::lines_45() }));
     drawing.fills.push(Arc::new(SketchFill { id: 70, sketch: 41, boundary: boundary.clone(), paint: FillPaint::Solid, last_region: region }));
     drawing.validate().unwrap();
     doc.put_drawing(Arc::new(drawing));
@@ -2033,6 +2360,7 @@ fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving
                 end: "1".into(),
                 tolerance: 0.01,
                 variable_unit: solidcraft_sketch::VariableUnit::Number,
+                radians_trig: false,
             });
             "equations"
         };
@@ -2067,4 +2395,60 @@ fn a_drawing_saved_with_the_old_smallest_symbol_cell_opens() {
     let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();
     let layout = read.sheets[0].title_block_layout().unwrap().unwrap();
     assert_eq!(layout.cells.iter().filter_map(|c| c.symbol_mm).collect::<Vec<_>>(), [2.5]);
+}
+
+/// Issue #21257: current-version drawings take the direct streaming path without building a
+/// whole-document `serde_json::Value` tree, while keeping legacy v1 upgrades and error contracts.
+#[test]
+fn current_version_drawing_direct_path_matches_round_trip_and_errors() {
+    assert!(!DRAWING.needs_upgrade(DRAWING.current(), None));
+    assert!(DRAWING.needs_upgrade(1, None));
+
+    let d = plate();
+    let text = d.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&text).unwrap(), d);
+
+    // Format 1 drawing still upgrades cleanly via the bounded Value path.
+    let f1 = DRAWING.format_string(1);
+    let legacy = format!(
+        r#"{{"format":"{f1}","id":"0000000000002","name":"Legacy","sources":[],"language":"en","sheets":[{{"id":"0000000000003","name":"S","sheet":{{"size":{{"standard":"a4"}}}}}}]}}"#,
+    );
+    let upgraded = Drawing::from_json(&legacy).unwrap();
+    assert_eq!(upgraded.format, DRAWING.format_string(DRAWING.current()));
+    assert_eq!(upgraded.name, "Legacy");
+
+    // Current-version unknown fields, deep nesting, and out-of-range floats keep exact errors.
+    let current = DRAWING.format_string(DRAWING.current());
+    let deep = format!(r#"{{"format":"{current}","annotations":{}1{}}}"#, "[".repeat(70), "]".repeat(70));
+    assert_eq!(Drawing::from_json(&deep).unwrap_err().to_string(), "damaged drawing: nested too deeply");
+    let huge = format!(r#"{{"format":"{current}","annotations":1e10}}"#);
+    let why = Drawing::from_json(&huge).unwrap_err().to_string();
+    assert!(why.starts_with("damaged drawing: the number ") && why.ends_with(" is out of range"), "{why}");
+
+    // `"images": null` without `image_files` is rejected (matching `from_value`), while
+    // set-aside `image_files` + `placed_images` still restore cleanly when `"images": null` is present.
+    let mut null_images: Value = serde_json::from_str(&text).unwrap();
+    null_images["images"] = Value::Null;
+    assert!(Drawing::from_json(&null_images.to_string()).is_err());
+
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(16u32.to_be_bytes());
+    png.extend(16u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0]);
+    let mut with_image = plate();
+    let mut id_source = IdSource::seeded(SEED + 99);
+    let img_id = with_image.allocate_id(&mut id_source).unwrap();
+    let placed_id = with_image.allocate_id(&mut id_source).unwrap();
+    with_image.images.add([Arc::new(image::ImageFile::from_file(img_id, &png).unwrap())]);
+    with_image.sheet_images.add([Arc::new(image::SheetImage {
+        id: placed_id,
+        sheet: with_image.sheets[0].id,
+        rect_mm: [10.0, 20.0, 40.0, 50.0],
+        image: img_id,
+    })]);
+    let (saved, parts) = crate::blob::collecting_parts(|| with_image.to_json());
+    let mut with_null_legacy: Value = serde_json::from_str(&saved.unwrap()).unwrap();
+    with_null_legacy["images"] = Value::Null;
+    let restored = crate::blob::with_parts(parts.into_iter().collect(), || Drawing::from_json(&with_null_legacy.to_string())).unwrap();
+    assert_eq!(restored, with_image);
 }

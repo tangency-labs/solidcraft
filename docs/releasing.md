@@ -178,6 +178,17 @@ change release infrastructure does not itself request publication of the applica
 
 5. Confirm that the release is public and its tag resolves to the recorded SHA. Report the
    release URL, version, checks performed, and any remaining limitations.
+6. When a release becomes Latest (published as one, or a pre-release flipped to a release), update
+   solidcraft.io's download links. The website builds its pages from a checked-in snapshot of the
+   latest release; its Release sync workflow refreshes it on a schedule, but start it right away:
+
+   ```sh
+   gh workflow run release-sync.yml -R tangency-labs/website
+   ```
+
+   When the run has pushed and Cloudflare Pages has deployed, `curl -s https://solidcraft.io/download/`
+   (no JavaScript) shows the new version in its links. A failed run leaves the site on the older
+   release, so check it rather than assume.
 
 ## Dry runs and retries
 
@@ -216,6 +227,12 @@ Pages assembles the documentation, browser app, and Flatpak repository together.
 docs updates include the latest stable Flatpak release too. Verify the resulting Pages run,
 not only the dispatch job, so a release cannot erase the docs or app and docs updates cannot
 erase the package repository.
+
+Only one Pages run waits at a time, so a later push to `main` cancels the release's own Pages
+request; that later run includes the release, but if it fails nothing deploys. The Flatpak workflow
+therefore also runs hourly: when `flatpak/index.html` names an older release than the latest stable
+one and no Pages run is queued, it requests one for the latest tag, once per commit on `main`. If
+that run fails too, the hourly check fails until a Pages run succeeds.
 
 ## Snap package and Snap Store
 
@@ -303,9 +320,84 @@ To enable it once (owner):
 3. Keep the fork `bherbruck/winget-pkgs` (Komac pushes its branches there). Its default branch
    doesn't need syncing.
 
+**Install scope.** The MSI installs for all users by default and just for the user with
+`ALLUSERS=2 MSIINSTALLPERUSER=1`. WinGet doesn't pass either by itself: a manifest that only
+says `Scope: machine` (as the winget-pkgs one does) keeps installing for all users, unchanged.
+To offer `winget install --scope user`, the manifest needs a second installer entry per
+architecture, with the same URL, hash and product code, plus:
+
+```yaml
+  Scope: user
+  InstallerSwitches:
+    Custom: ALLUSERS=2 MSIINSTALLPERUSER=1
+```
+
+and the existing entries `Scope: machine`. That first edit is made by hand in the winget-pkgs
+pull request of the first release with the scope choice. Komac copies the other fields from the
+previous manifest, so later updates should keep both entries; check the next one does.
+
 When the token expires, create a new one the same way and run step 2 again. If a release was
 published while the secret was missing or expired, submit it afterwards with
 `gh workflow run winget.yml -R bherbruck/solidcraft -f tag=v<version>`.
+
+## Python packages
+
+`release.yml`'s `python` job builds the Python client's one wheel (`python/`,
+[python-api.md](python-api.md)), `py3-none-any` with no binary, and the CLI archives the client
+downloads on first use, with `packaging/python/wheels.sh`. The macOS, Linux and FreeBSD packages
+carry the launcher as `solidcraft-cli` (one engine binary per package), so those package jobs write
+the real CLI alone. Windows keeps the real CLI in its package: its archive is made from the portable
+zip's signed `solidcraft-cli.exe`.
+
+| Package job | CLI archive |
+|---|---|
+| `packaging/linux/package.sh` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
+| `packaging/freebsd/package.sh` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
+| `packaging/windows/package.ps1` (its portable zip) | `solidcraft-cli-<version>-windows-<arch>.zip` |
+| the macOS job | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
+
+`wheels.sh` copies the Linux and FreeBSD archives, rebuilds the Windows one from the portable zip's
+real CLI, and generates the bindings from the Linux x86_64 one.
+
+The client finds them by these names in the release `v<version>` and checks each against
+`SHA256SUMS.txt`, so renaming one breaks the download for that platform. The job installs the
+wheel into a clean environment, lets it download the Linux x86_64 archive from a `file://` copy of
+these files and runs the client's tests against it. It then uploads everything as
+`release-python`, so the files are attached to the draft and listed in `SHA256SUMS.txt` like every
+other asset. Wheel versions follow PEP 440: `0.52.0`, `0.52.0rc1`, and
+`0.52.0.dev<date><run><attempt>` for a nightly.
+
+`pypi.yml` uploads the release's wheel with PyPI trusted publishing, so no token is stored.
+Publishing a pre-release sends its wheels to TestPyPI only. The release reaches PyPI when it becomes
+a full release: flipping the pre-release to a release (or publishing one as a release) uploads its
+wheels to PyPI with no manual run, and the flip doesn't upload to TestPyPI again. A pre-release
+never goes to PyPI. Like `winget.yml`, an event made with `GITHUB_TOKEN` (every nightly) doesn't
+trigger it, so flip the release as yourself;
+to upload one by hand, run `gh workflow run pypi.yml -R tangency-labs/solidcraft --ref v<version> -f tag=v<version>`
+(from the tag: the environments deploy from `v*` tags only, step 2).
+A release with no wheels uploads nothing. PyPI refuses to replace a file it already has, so a
+version is uploaded once; the upload skips files PyPI already has, so running it again after a
+partial upload sends only the missing ones.
+
+The workflow does nothing until the owner turns it on, once:
+
+1. Create the `solidcraft` project's trusted publisher on <https://pypi.org/manage/account/publishing/>
+   (a "pending publisher" before the first upload): owner `tangency-labs`, repository `solidcraft`,
+   workflow `pypi.yml`, environment `pypi`. Do the same on <https://test.pypi.org> with environment
+   `testpypi`.
+2. Create the repository environments `pypi` and `testpypi` (Settings > Environments), and under
+   each one's "Deployment branches and tags" choose "Selected branches and tags" with the tag rule
+   `v*` only. PyPI trusts the workflow file name and the environment, not the ref it ran from, and
+   `workflow_dispatch` runs from any ref: without the rule, anyone who can push a branch could
+   dispatch a changed `pypi.yml` from it and publish under the project's name. A release event runs
+   from its tag, so releases are unaffected. Requiring a reviewer on `pypi` adds a manual approval
+   before each upload.
+3. Set the repository variable: `gh variable set PYTHON_PUBLISH -R tangency-labs/solidcraft --body true`.
+
+A platform wheel holds the whole `solidcraft-cli`. PyPI's default limit is 100 MB per file, and the
+universal macOS binary may come close to it: the `python` job's log lists every wheel's size. If one
+is over the limit, ask PyPI for a larger limit for the project
+(<https://github.com/pypi/support>), and upload the wheels again with `pypi.yml` once it is granted.
 
 ## macOS signing and notarization
 

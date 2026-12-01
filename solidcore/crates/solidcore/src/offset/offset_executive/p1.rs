@@ -9,6 +9,8 @@
 //! | [`OffsetExecutive`] accessors | `GetInset`, `GetTangencyTolDegrees`, `GetExtendConvexEdges`, `GetOffsetBrep`, `GetShellFaces`, setters |
 //! | `notify_edge_and_vertices` (private) | `sm_NotifyEdgeAndVertices` |
 //! | [`OffsetExecutive::replace_implicit_offsets`] | `ReplaceImplicitOffsets` |
+//! | `seams_onto_iso_curves`, `seam_iso_curve` (private) | none (a replaced face's seams onto its net's seam) |
+//! | [`certified_offset_surface`] | none (the net `ReplaceImplicitOffsets` puts in an offset face's place, certified; WR-718) |
 //! | [`OffsetExecutive::remove_excess_faces`] | `RemoveExcessFaces` |
 //! | `forget_seconds`, `forget_firsts`, `removed_faces_edgeuses` (private) | `sm_ForgetSeconds`, `sm_ForgetFirsts`, `RemoveExcessFaces`' `sGone` |
 //! | [`OffsetExecutive::get_create_extended_surface`] | `GetCreateExtendedSurface` |
@@ -27,7 +29,9 @@
 //! | `build_boolean_offset_faces` (private) | `BuildOffsetOfFaceuse` 2D-boolean branch |
 //! | [`OffsetExecutive::map_edgeuses`] | `MapEdgeuses` |
 //!
-//! Deviations: RAII replaces the destructor. Constructor scalars are an immutable snapshot
+//! Deviations: not upstream (#13685), a rounded offset's cap whose tube folds over itself is
+//! refused (`refuse_folding_tube`, the certificate `query::tangent_edge::tube_regularity`).
+//! RAII replaces the destructor. Constructor scalars are an immutable snapshot
 //! of `SmOffsetGeometryCreation` parameters, not a retained creator reference or its implementation. `Relation` uses deterministic id order
 //! instead of upstream hash/pointer order; bubble sorting remains stable, including unordered
 //! floating-point comparisons. Extension identity is a caller-supplied key, never an address.
@@ -56,7 +60,8 @@
 //! `BuildOffsetOfFaceuse` moves the offset surface into `MakeFaceWithCurves` (upstream
 //! hands over the pointer); a failed constructor drops it and, as upstream, relates no
 //! face. Its `SmSSIData` UV curves are cloned into the merge input; a missing entry,
-//! which upstream dereferences, is a null-pointer error. `GetInfiniteRegion` is the
+//! which upstream dereferences, is [`OffsetFailure::SelfIntersectionWithoutUvCurve`].
+//! `GetInfiniteRegion` is the
 //! `Brep` accessor. In the 2D-boolean branch the offset surface goes to the first
 //! resulting face and each later face owns an exact copy (upstream they all share the
 //! one pointer); the temporary planar and domain B-reps notify through arena-only
@@ -64,20 +69,21 @@
 //! planar boolean does, and `GetSurfaces` selects the surfaces owned under those
 //! names. `FillGapEdgeuses` builds its corner-blend faces through `make_cap_face`'s
 //! `CreateFaceFromSurface`, notifying through the caller's result-keyed stores; a
-//! null closest edge (dereferenced upstream) is a null-pointer error, a null
-//! same-oriented edge use or end mate a defect, a null blended face is `RelatePair`'s
-//! invalid input, and any failed `CreateCornerBlend` is `SM_ERR` (`SER(SM_ERR)`),
-//! unported callees and defects aside, which are passed on.
+//! null closest edge (dereferenced upstream) is [`OffsetFailure::GapEndWithoutEdge`], a
+//! null same-oriented edge use or end mate a defect, a null blended face is `RelatePair`'s
+//! invalid input, and any failed `CreateCornerBlend` is
+//! [`OffsetFailure::GapCornerBlendNotMade`] with `SM_ERR` (`SER(SM_ERR)`) and the blend's
+//! error as its cause, which decides its class (a defect is passed on), unported callees
+//! aside.
 //!
 //! Failures (the conversion guide, `docs/failure-codes-and-reproduction.md` §6): each keeps
 //! the status upstream's site returned. A link or entity of a B-rep, or of the executive's
 //! own data, that is not there is an [`OffsetFailure::Defect`] (`SM_ERR_NULL_POINTER`)
-//! whose `why` says which; a missing argument and an edge of the input with no curve are
-//! the caller's input; a kind the routine does not handle is named
-//! ([`OffsetFailure::OffsetBaseKindUnsupported`], [`OffsetFailure::CurveKindUnsupported`]).
-//! The face-use offset's sites (`piecewise_merge` to `map_edgeuses`) and three others (the
-//! pieces of an edge's two sides that do not pair, a gap end with no edge, a failed corner
-//! blend) are still bare statuses; the next part converts them. Where the executive reads a
+//! whose `why` says which; a missing argument, a face of the input with no surface and an
+//! edge of the input with no curve are the caller's input; a kind the routine does not
+//! handle is named ([`OffsetFailure::OffsetBaseKindUnsupported`],
+//! [`OffsetFailure::CurveKindUnsupported`]), and so are the pieces of an edge's two sides
+//! that do not pair ([`OffsetFailure::EdgeOffsetsUnpaired`]). Where the executive reads a
 //! step's failure as a step that did not apply (the gap fills' pipe fallback, and p2's
 //! calls whose status upstream ignores), a defect is passed on ([`ignored_unless_defect`]).
 //! No new input-driven recursion; existing topology walks are cycle-bounded.
@@ -85,7 +91,10 @@
 //! the offset B-rep alone (both upstream operands are that B-rep); it notifies under
 //! `DELETE_FACES_NAMESPACE` rather than the caller's offset keys.
 //! `ReplaceImplicitOffsets` replaces each implicit offset by its certified net
-//! (`certified_offset`, WR-718), not by NLib's `N_SrfOffset` fit checked at samples.
+//! (`certified_offset`, WR-718), not by NLib's `N_SrfOffset` fit checked at samples, and
+//! then gives each seam edge of a replaced face the net's iso curve along the seam, where
+//! upstream keeps the curve lifted from the exact offset (within the edge's tolerance of the
+//! net, but beside its seam).
 //!
 //! Cancellation: `replace_implicit_offsets` polls the kernel's cancel token (#2136, #2372) per face and inside each surface offset.
 
@@ -118,6 +127,7 @@ use crate::offset::offset_geometry_creation::{OffsetGeometryCreation, SsiData};
 
 use super::edgeuse::{CapNotifications, MarkSource};
 use super::p2::OffsetNotifications;
+use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1::{self as bp1, SetRegionVoidType};
@@ -247,6 +257,14 @@ pub struct OffsetExecutive {
     /// edge uses ([`Self::keep_unmoved_edges`]).
     pub(super) kept_edges: BTreeSet<EdgeId>,
     pub(super) kept_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream: the original face uses of a local operation whose face keeps its
+    /// surface and every edge and vertex unchanged ([`Self::keep_unmoved_edges`]).
+    pub(super) kept_faceuses: BTreeSet<FaceuseId>,
+    /// Not upstream (#22806): the kept offset faces of a local operation whose
+    /// `extend_result_faces_prefix` extension exceeded the extended domain and restored
+    /// the original surface (with UV trims removed), so `resolve_crossing_loops_of_face`
+    /// skips them until `restore_kept_edges` puts the original edges and trims back.
+    pub(super) kept_extension_restored: BTreeSet<FaceId>,
     /// Not upstream: the uses of the original edges of a local operation where the two new
     /// surfaces cross ([`super::reach::LocalReach::crossing`]), tangent in the input or not.
     crossing_edgeuses: BTreeSet<EdgeuseId>,
@@ -274,11 +292,22 @@ pub struct OffsetExecutive {
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
     /// Source uses whose paired edge curves were successfully installed.
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream: the source uses whose mated offset reached no neighbour's offset at
+    /// either end (the trim took the drop of both its vertices): where both edges of a
+    /// face of two edges are such, the face's offset is empty (`eliminate_empty_lenses`).
+    pub(super) unreached_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream: the original faces of two edges whose offset is empty, their
+    /// neighbours' offsets mated across them (`eliminate_empty_lenses`).
+    pub(super) eliminated_lenses: BTreeSet<FaceId>,
     /// The faces of a local operation and the surfaces replacing theirs, in step (the
     /// part of `SmLocalOperationGeometryCreation` the executive reads: `m_vFaces`,
     /// `m_vSurfaces`).
     pub(super) local_faces: Vec<FaceId>,
     pub(super) local_surfaces: Vec<Surface>,
+    /// Not upstream (#21674): the steps the check for crossed planar insets of an unmerged
+    /// inset may take (`p2::refuse_crossing_planar_insets`), `p2::CROSSING_WITNESS_STEPS`
+    /// unless a test shrinks it ([`Self::set_crossing_witness_steps`]).
+    crossing_witness_steps: usize,
 }
 
 impl OffsetExecutive {
@@ -330,6 +359,8 @@ impl OffsetExecutive {
             moved_faces: Vec::new(),
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
+            kept_faceuses: BTreeSet::new(),
+            kept_extension_restored: BTreeSet::new(),
             crossing_edgeuses: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
@@ -338,8 +369,11 @@ impl OffsetExecutive {
             wall_extensions: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
             mated_edgeuses: BTreeSet::new(),
+            unreached_edgeuses: BTreeSet::new(),
+            eliminated_lenses: BTreeSet::new(),
             local_faces: Vec::new(),
             local_surfaces: Vec::new(),
+            crossing_witness_steps: super::p2::CROSSING_WITNESS_STEPS,
         }
     }
 
@@ -421,6 +455,20 @@ impl OffsetExecutive {
         self.inset = value;
     }
 
+    /// Not upstream (#21674): sets the steps the check for crossed planar insets of an
+    /// unmerged inset may take, so a test can make them run out part way through its scan.
+    /// Only tests call this; every operation runs with the default.
+    #[doc(hidden)]
+    pub fn set_crossing_witness_steps(&mut self, steps: usize) {
+        self.crossing_witness_steps = steps;
+    }
+
+    /// The steps the check for crossed planar insets may take
+    /// ([`Self::set_crossing_witness_steps`]).
+    pub(super) const fn crossing_witness_steps(&self) -> usize {
+        self.crossing_witness_steps
+    }
+
     /// Sets `m_bExtendConvexEdges`.
     pub fn set_extend_convex_edges(&mut self, value: bool) {
         self.extend_convex_edges = value;
@@ -477,23 +525,50 @@ impl OffsetExecutive {
     pub(super) fn keep_unmoved_edges(&mut self, original: &Brep) -> Result<()> {
         self.kept_edges.clear();
         self.kept_edgeuses.clear();
+        self.kept_faceuses.clear();
+        self.kept_extension_restored.clear();
         if self.operation != OffsetOperation::LocalOperation {
             return Ok(());
         }
+        let local_faces = &self.local_faces;
+        let moved_faces = &self.moved_faces;
+        let keeps_surface = |f: &FaceId| local_faces.contains(f) && !moved_faces.contains(f);
         for e in bp1::edges(original, None)? {
             let mut faces = edge::faces(original, e, None)?;
             let (start, end) = vertex::edge_vertex_pair(original, e)?;
             for v in [start, end].into_iter().flatten() {
                 faces.extend(vertex::faces(original, v)?);
             }
-            let keeps_surface =
-                |f: &FaceId| self.local_faces.contains(f) && !self.moved_faces.contains(f);
             if faces.is_empty() || !faces.iter().all(keeps_surface) {
                 continue;
             }
             self.kept_edges.insert(e);
             self.kept_edgeuses
                 .extend(edge::edgeuses(original, e, None, None)?);
+        }
+        for f in bp1::faces(original, None)? {
+            if !keeps_surface(&f) {
+                continue;
+            }
+            if !face_edges(original, f)?
+                .iter()
+                .all(|e| self.kept_edges.contains(e))
+            {
+                continue;
+            }
+            let mut all_vertices_kept = true;
+            for v in face_vertices(original, f)? {
+                if !vertex::faces(original, v)?.iter().all(keeps_surface) {
+                    all_vertices_kept = false;
+                    break;
+                }
+            }
+            if !all_vertices_kept {
+                continue;
+            }
+            let (primary, mate) = face::faceuses(original, f)?;
+            self.kept_faceuses
+                .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
     }
@@ -502,6 +577,25 @@ impl OffsetExecutive {
     /// own curves ([`Self::keep_unmoved_edges`]).
     pub(super) fn keeps_edgeuse(&self, edgeuse: EdgeuseId) -> bool {
         self.kept_edgeuses.contains(&edgeuse)
+    }
+
+    /// Not upstream: whether offset face `face` came wholly from original faces that keep
+    /// their surfaces and every edge and vertex unchanged ([`Self::keep_unmoved_edges`]),
+    /// so its original surface and edges are restored if extension fails with
+    /// [`OffsetFailure::TrimPastExtension`].
+    pub(super) fn is_kept_offset_face(&self, face: FaceId) -> bool {
+        if self.operation != OffsetOperation::LocalOperation || self.inverted_faces.contains(&face)
+        {
+            return false;
+        }
+        let sources = self.faceuse_to_faces.firsts(face);
+        !sources.is_empty() && sources.iter().all(|fu| self.kept_faceuses.contains(fu))
+    }
+
+    /// Not upstream (#22806): whether `extend_result_faces_prefix` restored kept offset
+    /// face `face` to its original surface after [`OffsetFailure::TrimPastExtension`].
+    pub(super) fn is_kept_extension_restored(&self, face: FaceId) -> bool {
+        self.kept_extension_restored.contains(&face)
     }
 
     /// Not upstream: whether the new surfaces of a local operation cross along the edge of
@@ -567,8 +661,12 @@ impl OffsetExecutive {
     /// beyond a collapsed face, seen from its edge use `edgeuse`. Across a rail (a
     /// tangent edge of a four-sided round) it is the radial of the opposite rail; across
     /// an end edge, seen from `from` (one of that edge's vertices), the radial of the
-    /// rail at the edge's other vertex. `None` when the edge use's face did not
-    /// collapse, the face across collapsed too, or the face has another shape.
+    /// rail at the edge's other vertex. A round of more or fewer sides (one that meets
+    /// another round at a corner, or ends on a sliver of a third face) has its rails
+    /// told from its ends by what they bound: across a rail it is the radial of the
+    /// loop's one other tangent edge onto a face that keeps an offset. `None` when the
+    /// edge use's face did not collapse, the face across collapsed too, or the face has
+    /// another shape.
     ///
     /// # Errors
     ///
@@ -590,11 +688,33 @@ impl OffsetExecutive {
         let tan_tol_deg = self.tangency_tol_degrees();
         let next = if eu2::is_tangent_sector(kernel, original, edgeuse, tan_tol_deg, false, true)? {
             let loopuse = present(eu::loopuse(original, edgeuse)?, EU_NO_LOOPUSE)?;
-            if eu::loopuse_edgeuses(original, loopuse)?.len() != 4 {
-                return Ok(None);
+            let uses = eu::loopuse_edgeuses(original, loopuse)?;
+            if uses.len() == 4 {
+                let ccw = present(eu::ccw_edgeuse(original, edgeuse)?, EU_NO_NEIGHBOUR)?;
+                eu::ccw_edgeuse(original, ccw)?
+            } else {
+                // a rail is a tangent edge onto a face that keeps an offset: an end met by
+                // another collapsed round (a seam's split, a corner's mitre) is not one
+                let mut rails = Vec::new();
+                for &u in &uses {
+                    if u == edgeuse
+                        || !eu2::is_tangent_sector(kernel, original, u, tan_tol_deg, false, true)?
+                    {
+                        continue;
+                    }
+                    let beyond = match eu::radial(original, u)? {
+                        Some(r) if r != u => eu::face(original, r)?,
+                        _ => None,
+                    };
+                    if beyond.is_some_and(|f| !self.is_collapsed_face(f)) {
+                        rails.push(u);
+                    }
+                }
+                match rails.as_slice() {
+                    [rail] => Some(*rail),
+                    _ => None,
+                }
             }
-            let ccw = present(eu::ccw_edgeuse(original, edgeuse)?, EU_NO_NEIGHBOUR)?;
-            eu::ccw_edgeuse(original, ccw)?
         } else {
             let Some(from) = from else {
                 return Ok(None);
@@ -671,7 +791,9 @@ impl OffsetExecutive {
         self.crossing_edgeuses.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
+        self.unreached_edgeuses.clear();
         self.wall_extensions.clear();
+        self.kept_extension_restored.clear();
     }
 
     /// Records how far the surface of original face `face` must be extended for its
@@ -963,7 +1085,9 @@ impl OffsetExecutive {
     /// changed; each face is then notified (`PRE_EDIT`), given the new surface's
     /// natural domain and the surface (`SmBrep::ReplaceSurface`, old surface to the
     /// deleted list, UV trim curves rebuilt) and notified again (`POST_EDIT`), in
-    /// face order. `notifications` must be keyed by `brep`'s identities.
+    /// face order. Not upstream: then each of those faces' seam edges gets the net's iso
+    /// curve along the seam as its curve ([`seams_onto_iso_curves`]). `notifications` must
+    /// be keyed by `brep`'s identities.
     ///
     /// # Errors
     ///
@@ -990,42 +1114,15 @@ impl OffsetExecutive {
             else {
                 continue;
             };
-            // get SmOffsetSurface base (use extended surface if there is one)
-            let base = offset
-                .extended_base_surface()
-                .unwrap_or_else(|| offset.base_surface());
-            // make sure base surface is an SmBSplineSurface (`SM_CAST_PTR`, which every
-            // subclass passes: plane, extrusion, revolution, cone, sphere, torus); its
-            // B-spline part with the NURB `GetOrCreateGwNurbPointer` makes when missing
-            let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, base)? else {
-                // a kind with no B-spline form (an offset surface: an offset of an offset)
-                return Err(failed(OffsetFailure::OffsetBaseKindUnsupported {
-                    surface_type: base.type_code(),
-                }));
-            };
-            // Not upstream (WR-718, #2350 S1): the offset certified within the tolerance
-            // at every parameter, in the base's parametrisation, where upstream fits
-            // NLib's `N_SrfOffset` and checks it at samples (the cancel token polled
-            // inside, #2136 / #2372)
-            let base_nurb = present(
-                nurb.gw_nurb(),
-                "the base's B-spline form has no NURB, though `with_nurb` makes it from the \
-                 surface's own exact definition where it is missing",
-            )?;
-            let made = crate::offset::construction::sheets::certified_offset(
-                kernel,
-                base_nurb,
-                offset.offset_distance(),
-                approximation_tol_3d,
-            )?;
-            let approximation =
-                crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface, false);
+            let (approximation, _) =
+                certified_offset_surface(kernel, offset, approximation_tol_3d)?;
             // remember face/surface pair
-            fix.push((f, Surface::from(approximation)));
+            fix.push((f, approximation));
         }
 
         // for every face that had an approximate surface built for an exact offset
         // surface
+        let mut replaced = Vec::new();
         let mut state = NotifyState::from_kernel_stores(notifications);
         for (f, new_surface) in fix {
             state.with_kernel_env(kernel, |kernel, env| {
@@ -1061,6 +1158,13 @@ impl OffsetExecutive {
                     [Some(face_ref), None, None],
                 ))
             })?;
+            replaced.push(f);
+        }
+
+        // not upstream: each replaced face's seams onto its net's seam
+        for f in replaced {
+            kernel.check_cancelled(OP)?;
+            seams_onto_iso_curves(kernel, brep, f, notifications)?;
         }
         Ok(())
     }
@@ -1107,6 +1211,52 @@ impl OffsetExecutive {
             }
             forget_seconds(&mut self.edgeuse_to_edgeuses, &gone, Some(&live))?;
             self.forget_faces(&gone_faces)?;
+        }
+        Ok(())
+    }
+
+    /// A face of the offset replaced by `fragments` (a cancellation's remainders, a
+    /// repaired face): each place of `old` in the face maps, and its closing role, passes
+    /// to every fragment, and `old` goes from them. With no fragment the face is only
+    /// forgotten.
+    pub(super) fn replace_face_relations(
+        &mut self,
+        old: FaceId,
+        fragments: &[FaceId],
+    ) -> Result<()> {
+        for original in self.faceuse_to_faces.firsts(old) {
+            self.faceuse_to_faces.remove_pair(original, old)?;
+            for &new in fragments {
+                self.faceuse_to_faces.relate_pair(original, new)?;
+            }
+        }
+        for original in self.edge_to_faces.firsts(old) {
+            self.edge_to_faces.remove_pair(original, old)?;
+            for &new in fragments {
+                self.edge_to_faces.relate_pair(original, new)?;
+            }
+        }
+        for original in self.vertex_to_faces.firsts(old) {
+            self.vertex_to_faces.remove_pair(original, old)?;
+            for &new in fragments {
+                self.vertex_to_faces.relate_pair(original, new)?;
+            }
+        }
+        for blended in self.blend_to_faces.seconds(old) {
+            self.blend_to_faces.remove_pair(old, blended)?;
+            for &new in fragments {
+                self.blend_to_faces.relate_pair(new, blended)?;
+            }
+        }
+        for blend in self.blend_to_faces.firsts(old) {
+            self.blend_to_faces.remove_pair(blend, old)?;
+            for &new in fragments {
+                self.blend_to_faces.relate_pair(blend, new)?;
+            }
+        }
+        if self.closing_faces.contains(&old) {
+            self.closing_faces.retain(|&f| f != old);
+            self.closing_faces.extend_from_slice(fragments);
         }
         Ok(())
     }
@@ -1398,6 +1548,7 @@ impl OffsetExecutive {
         };
         let creator = self.geometry_creator();
         let mut new_faces = Vec::new();
+        let mut tube_checked = false;
         // cpp:2918–3071: every mapped offset edge-use pair may need a cap face.
         for (index, offset) in synchronized.edgeuses.iter().copied().enumerate() {
             let mut other_offset = paired_other(&synchronized, index, edge)?;
@@ -1449,6 +1600,18 @@ impl OffsetExecutive {
             let Some(surface) = cap.surface else {
                 continue;
             };
+            // Not upstream (#13685): a rounded offset's cap is the tube of radius |d| about
+            // the edge; one that folds over itself is refused, naming the largest distance at
+            // which it is proved not to fold, never built into an unsound body. Checked once an edge, on the first cap
+            // built; a closing wall and a local operation's caps are no such tube.
+            if !tube_checked
+                && !cap.closing_wall
+                && self.local_faces.is_empty()
+                && self.operation() != OffsetOperation::LocalOperation
+            {
+                tube_checked = true;
+                self.refuse_folding_tube(kernel, original, edgeuse, edge)?;
+            }
             // Build a face in m_pOffsetBrep for the new cap surface; its own
             // `sLoopPoints` is empty.
             let new_face = self.make_cap_face(
@@ -1480,6 +1643,39 @@ impl OffsetExecutive {
             &new_faces,
             &mut notifications.rekey(offset_key_of),
         )
+    }
+
+    /// Not upstream (#13685): refuses the rounded offset when the tube of radius `|d|` its cap
+    /// about `edge` lies on folds over itself ([`crate::error::offset::OffsetFailure::TubeFolds`],
+    /// naming the largest distance at which it is proved not to fold) or is not proved regular
+    /// ([`crate::error::offset::OffsetFailure::TubeNotCertified`]). The tube runs along the
+    /// face use normals for an outset, against them for an inset: those on the side of
+    /// `edgeuse`, the use of `edge` the offset builds from.
+    fn refuse_folding_tube(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        edgeuse: EdgeuseId,
+        edge: EdgeId,
+    ) -> Result<()> {
+        use crate::error::offset::OffsetFailure;
+        use crate::error::Failure;
+        use crate::query::tangent_edge::{tube_regularity, TubeRegularity};
+        let d = self.offset_distance.abs();
+        let outward = (self.offset_distance >= 0.0) != self.inset();
+        let reason = match tube_regularity(kernel, original, edgeuse, d, outward)? {
+            TubeRegularity::Regular => return Ok(()),
+            TubeRegularity::Folds { largest } => OffsetFailure::TubeFolds {
+                edge,
+                distance: self.offset_distance,
+                largest,
+            },
+            TubeRegularity::NotCertified => OffsetFailure::TubeNotCertified {
+                edge,
+                distance: self.offset_distance,
+            },
+        };
+        Err(Failure::new(OP, reason).into_error())
     }
 
     /// The geometry creator this executive's scalars stand for
@@ -1690,7 +1886,8 @@ impl OffsetExecutive {
             for candidate in [*first, *second] {
                 // upstream dereferences a null closest edge or same-oriented edge use. No
                 // closest edge: the vertex near the gap's end has no edge (a vertex loop's)
-                let e = candidate.ok_or_else(|| SolidError::null_pointer(OP))?;
+                let e =
+                    candidate.ok_or_else(|| failed(OffsetFailure::GapEndWithoutEdge { edge }))?;
                 let same = present(edge::same_oriented_edgeuse(brep, e)?, EDGE_NO_SAME_EDGEUSE)?;
                 edgeuses.push(same);
                 let face = eu::face(brep, same)?;
@@ -1709,11 +1906,16 @@ impl OffsetExecutive {
                 self.tangency_tol_radians,
             ) {
                 Ok(surfaces) => surfaces,
-                // a defect is passed on, never read as a blend that could not be made
-                Err(error) if error.is_unported_or_cancelled() || error.is_defect() => {
-                    return Err(error)
+                Err(error) if error.is_unported_or_cancelled() => return Err(error),
+                // `SER(SM_ERR)` upstream: the blend's error is kept and decides the class (a
+                // defect is passed on, never read as a blend that could not be made)
+                Err(error) => {
+                    return Err(
+                        Failure::new(OP, OffsetFailure::GapCornerBlendNotMade { edge })
+                            .caused_by(error)
+                            .into_error(),
+                    )
                 }
-                Err(_) => return Err(SolidError::sm_err(OP)),
             };
 
             for surface in blend_surfaces {
@@ -1758,10 +1960,10 @@ impl OffsetExecutive {
         if let [only] = edges.as_slice() {
             let mut edgeuse = present(eu::primary_edgeuse(original, *only)?, EDGE_NO_EDGEUSE)?;
             if start_vertex(original, edgeuse)? != vertex {
-                edgeuse = present(eu::radial(original, edgeuse)?, EU_NO_RADIAL)?;
+                edgeuse = input_edgeuse_radial(original, edgeuse)?;
             }
             if eu::is_strut(original, edgeuse)? {
-                let faceuse = present(eu::faceuse(original, edgeuse)?, EU_NO_FACEUSE)?;
+                let faceuse = input_edgeuse_faceuse(original, edgeuse)?;
                 let mut faces = self.faceuse_to_faces.seconds(faceuse);
                 if faces.is_empty() {
                     // GetSeconds accepts a null key and returns an empty list upstream.
@@ -1979,7 +2181,7 @@ impl OffsetExecutive {
         self.mark_offset_roles(original)?;
         if !self.merge_results {
             self.clear_relations();
-            let mut result = required(self.offset_brep.take())?;
+            let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
             // the stitch statuses are ignored upstream and passed on here (WR-658). Its edits notify the offset's
             // objects (its glue merges and splits carry their attributes, as upstream's
             // objects' own do) through the caller's stores under the result identities;
@@ -2042,7 +2244,7 @@ impl OffsetExecutive {
         let result = self.required_offset_brep()?;
         let mut no_ssi: Relation<FaceId, FaceId> = Relation::default();
         for faceuse in self.faceuse_to_faces.all_firsts() {
-            let face = required(original.faceuse(faceuse)?.face)?;
+            let face = input_faceuse_face(original, faceuse)?;
             for offset_face in self.faceuse_to_faces.seconds(faceuse) {
                 for edge_id in face_edges(original, face)? {
                     let edge_faces = self.edge_to_faces.seconds(edge_id);
@@ -2063,7 +2265,8 @@ impl OffsetExecutive {
                         continue;
                     }
                     if edge::is_manifold(original, edge_id)? {
-                        let primary = required(eu::primary_edgeuse(original, edge_id)?)?;
+                        let primary =
+                            present(eu::primary_edgeuse(original, edge_id)?, EDGE_NO_EDGEUSE)?;
                         // Not upstream (WR-344, tangency-labs/solidcore#469): see
                         // `relates_mated_offsets`.
                         let unmated = edge::edgeuses(original, edge_id, None, None)?
@@ -2085,8 +2288,8 @@ impl OffsetExecutive {
                         {
                             for edgeuse in edge::edgeuses(original, edge_id, None, None)? {
                                 if eu::faceuse(original, edgeuse)? == Some(faceuse) {
-                                    let radial = required(eu::radial(original, edgeuse)?)?;
-                                    let radial_faceuse = required(eu::faceuse(original, radial)?)?;
+                                    let radial = input_edgeuse_radial(original, edgeuse)?;
+                                    let radial_faceuse = input_edgeuse_faceuse(original, radial)?;
                                     for radial_face in self.faceuse_to_faces.seconds(radial_faceuse)
                                     {
                                         relate_surface_pair(
@@ -2115,12 +2318,12 @@ impl OffsetExecutive {
         }
         self.clear_relations();
         // Shrink the geometry - this helps some for self intersections
-        shrink_geometry(kernel, required(self.offset_brep.as_mut())?)?;
+        shrink_geometry(kernel, present(self.offset_brep.as_mut(), NO_OFFSET)?)?;
         // Now Get things ready for piecewise merge (cpp:2453–2474)
         let notifications = notifications.ok_or_else(|| {
             SolidError::invalid_input(OP, "a merging PiecewiseMerge needs notification stores")
         })?;
-        let offset = required(self.offset_brep.take())?;
+        let offset = present(self.offset_brep.take(), NO_OFFSET)?;
         let (result, offset) = super::merge::merge_offset(
             kernel,
             offset,
@@ -2154,7 +2357,7 @@ impl OffsetExecutive {
         offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
         offset_curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
     ) -> Result<()> {
-        let faceuse = required(faceuse)?;
+        let faceuse = faceuse.ok_or_else(|| failed(OffsetFailure::FaceuseNotGiven))?;
         let Some(surface) = offset_surface.as_mut() else {
             return Ok(());
         };
@@ -2193,8 +2396,8 @@ impl OffsetExecutive {
             _ => {}
         }
         let original_faceuse = faceuse;
+        let face_id = input_faceuse_face(original, faceuse)?;
         let faceuse = original.faceuse(faceuse)?;
-        let face_id = required(faceuse.face)?;
         let orientation = faceuse.orientation;
         // Not upstream (WR-342, tangency-labs/solidcore#974): a face that does not fit the
         // offset surface's domain is clipped to it by a 2D boolean of planar faces made
@@ -2221,7 +2424,10 @@ impl OffsetExecutive {
         if face_domain.is_contained_by(&offset_domain, EFF_ZERO)
             || self.operation == OffsetOperation::LocalOperation
         {
-            let surface = required(offset_surface.take())?;
+            // (there since the null-surface return above: no failure to report)
+            let Some(surface) = offset_surface.take() else {
+                return Ok(());
+            };
             let new_faces = self.build_contained_offset_faces(
                 kernel,
                 original,
@@ -2386,17 +2592,27 @@ impl OffsetExecutive {
                 let mut copy_plane = {
                     // GetSurfaces: the surfaces their faces own, under the faces' identities.
                     let owners = bp1::surface_owners(&domain_brep, None, &arena_face)?;
-                    let first_face = required(owners.first().copied())?;
-                    let first = required(domain_brep.face(first_face)?.surface.as_ref())?;
-                    if !matches!(first.kind(), SurfaceKind::Plane(_)) {
+                    let first_face = present(
+                        owners.first().copied(),
+                        "the domain B-rep has no face, though the face bounded by the four \
+                         sides of the offset surface's domain box was just made in it",
+                    )?;
+                    let first = domain_brep.face(first_face)?.surface.as_ref();
+                    match first {
+                        Some(first) if matches!(first.kind(), SurfaceKind::Plane(_)) => {
+                            first.copy(kernel)?
+                        }
                         // SM_CAST_PTR yields NULL, dereferenced next upstream.
-                        return Err(SolidError::null_pointer(OP));
+                        _ => return Err(defect(DOMAIN_FACE_NOT_PLANAR, SM_ERR_NULL_POINTER)),
                     }
-                    first.copy(kernel)?
                 };
                 let mut copy_domain = copy_plane.natural_uv_domain_with_nurb(kernel)?;
                 let SurfaceKind::Plane(plane) = copy_plane.kind_mut() else {
-                    return Err(SolidError::null_pointer(OP));
+                    return Err(defect(
+                        "the copy of a plane is not a plane, though a copy keeps its surface's \
+                         kind",
+                        SM_ERR_NULL_POINTER,
+                    ));
                 };
 
                 // increase the copy domain to include the projection of every UV trim curve
@@ -2470,14 +2686,22 @@ impl OffsetExecutive {
                 Ok(result)
             })?;
         // Upstream dereferences the result next, even when Boolean2D left it null.
-        let mut result = required(result)?;
+        let mut result = present(
+            result,
+            "the 2D boolean of the face's domain with the offset surface's returned no B-rep, \
+             though it returns one whenever both B-reps have a face, and each was just given one",
+        )?;
 
         // The result's faces represent the UV domain of the part of the original face
         // that corresponds to the offset face. Their edge curves are UV trim curves,
         // mapped into the offset B-rep with the offset surface.
-        let surface = required(offset_surface.take())?;
-        let result_faces = bp1::faces(&result, None)?;
         let mut new_faces = Vec::new();
+        // (there since `build_offset_of_faceuse` returned on a null surface: no failure to
+        // report)
+        let Some(surface) = offset_surface.take() else {
+            return Ok(new_faces);
+        };
+        let result_faces = bp1::faces(&result, None)?;
         for (index, &result_face) in result_faces.iter().enumerate() {
             // (not upstream, WR-342: the loops in the sense of the faceuse's orientation,
             // which the offset face is made with; upstream takes SM_OT_SAME)
@@ -2516,7 +2740,7 @@ impl OffsetExecutive {
                 surface.copy(kernel)?
             };
             let this_face = |face| offset_key_of(EntityRef::Face(face));
-            let brep = required(self.offset_brep.as_mut())?;
+            let brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
             let region = brep.infinite_region();
             let made = bp7::make_face_with_curves(
                 kernel,
@@ -2530,7 +2754,7 @@ impl OffsetExecutive {
                 &this_face,
                 &mut offset_env(notifications, offset_key_of),
             )?;
-            let offset_face = required(made.face)?;
+            let offset_face = present(made.face, NO_NEW_FACE)?;
             new_faces.push(offset_face);
             // SM_NO_GET_BREP is NULL in the pinned reference; the status is not checked.
             ignore_status(face3::notify(
@@ -2606,9 +2830,10 @@ impl OffsetExecutive {
             loop_points: curves.loop_points,
         };
         let this_face = |face| offset_key_of(EntityRef::Face(face));
-        let brep = required(self.offset_brep.as_mut())?;
+        let brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
         let region = brep.infinite_region();
-        // Only success continues; a failed constructor leaves no face to relate.
+        // Only success continues; a failed constructor leaves no face to relate (upstream
+        // ignores its status), but a defect is passed on, never read as no face.
         // The surface moves into the face constructor and is dropped on failure.
         let mut owners = Vec::new();
         let made = match bp7::make_face_with_curve_owners_at_vertices(
@@ -2627,10 +2852,12 @@ impl OffsetExecutive {
             &mut offset_env(notifications, offset_key_of),
         ) {
             Ok(made) => made,
-            Err(error) if error.is_unported_or_cancelled() => return Err(error),
+            Err(error) if error.is_unported_or_cancelled() || error.is_defect() => {
+                return Err(error)
+            }
             Err(_) => return Ok(Vec::new()),
         };
-        let new_face = required(made.face)?;
+        let new_face = present(made.face, NO_NEW_FACE)?;
         // SM_NO_GET_BREP is NULL in the pinned reference; the status is not checked.
         ignore_status(face3::notify(
             original,
@@ -2643,11 +2870,17 @@ impl OffsetExecutive {
 
         let mut new_edges = Vec::new();
         if self.merge_results && !self_intersections.curves_3d.is_empty() {
-            // Upstream dereferences each UV curve unchecked.
+            // Upstream dereferences each UV curve unchecked; the intersection can leave an
+            // entry null, which the merge cannot cut along.
             let mut merged = Vec::new();
             for (index, curve_3d) in self_intersections.curves_3d.iter().enumerate() {
                 let uv_curve = |list: &[Option<Curve>]| -> Result<Curve> {
-                    required(list.get(index).and_then(Option::as_ref)).cloned()
+                    list.get(index)
+                        .and_then(Option::as_ref)
+                        .cloned()
+                        .ok_or_else(|| {
+                            failed(OffsetFailure::SelfIntersectionWithoutUvCurve { face: face_id })
+                        })
                 };
                 merged.push(SelfIntersectionCurve {
                     curve_3d: curve_3d.clone(),
@@ -2684,7 +2917,10 @@ impl OffsetExecutive {
                 if !eu::edge_is_lamina(brep, edge)? {
                     continue;
                 }
-                let edgeuse = required(edge::same_oriented_edgeuse(brep, edge)?)?;
+                let edgeuse = present(
+                    edge::same_oriented_edgeuse(brep, edge)?,
+                    EDGE_NO_SAME_EDGEUSE,
+                )?;
                 let point =
                     eu3::normalized_evaluate(kernel, brep, edgeuse, 0.4567, false, false, true)?
                         .point;
@@ -2692,7 +2928,10 @@ impl OffsetExecutive {
                 let test_distance = offset_distance * 1.1;
                 let original_face = original.face(face_id)?;
                 let uv_domain = original_face.uv_domain;
-                let original_surface = required(original_face.surface.as_ref())?;
+                let original_surface = original_face
+                    .surface
+                    .as_ref()
+                    .ok_or_else(|| failed(OffsetFailure::FaceHasNoSurface { face: face_id }))?;
                 // Upstream turns the surface cache's point test off here so the solve
                 // keeps all solutions without classifying them against the trim
                 // boundaries (`SmOffsetExecutive.cpp:3730-3734`).
@@ -2806,7 +3045,8 @@ impl OffsetExecutive {
     ) -> Result<()> {
         let original_use = original.faceuse(original_faceuse)?;
         let original_orientation = original_use.orientation;
-        let original_face = original.face(required(original_use.face)?)?;
+        let original_face_id = input_faceuse_face(original, original_faceuse)?;
+        let original_face = original.face(original_face_id)?;
         let brep = self.required_offset_brep()?;
         let offset_face = brep.face(offset_face)?;
         // Upstream ignores Intersect's status and initializes its output on failure;
@@ -2814,35 +3054,34 @@ impl OffsetExecutive {
         let domain = original_face.uv_domain.intersect(&offset_face.uv_domain)?;
         let mid_uv = domain.evaluate(0.5, 0.5);
         // (`EvaluateNormal(sMidUV, TRUE, TRUE, ..)`: from the left)
-        let normal = required(original_face.surface.as_ref())?.evaluate_normal(
-            kernel.kernel(),
-            mid_uv,
-            Side::Left,
-            Side::Left,
-        )?;
-        let offset_normal = required(offset_face.surface.as_ref())?.evaluate_normal(
-            kernel.kernel(),
-            mid_uv,
-            Side::Left,
-            Side::Left,
-        )?;
+        let normal = original_face
+            .surface
+            .as_ref()
+            .ok_or_else(|| {
+                failed(OffsetFailure::FaceHasNoSurface {
+                    face: original_face_id,
+                })
+            })?
+            .evaluate_normal(kernel.kernel(), mid_uv, Side::Left, Side::Left)?;
+        let offset_normal = present(offset_face.surface.as_ref(), OFFSET_FACE_NO_SURFACE)?
+            .evaluate_normal(kernel.kernel(), mid_uv, Side::Left, Side::Left)?;
         let same_normals = normal.dot(offset_normal) > 0.0;
         let mut original_uses: Vec<Option<EdgeuseId>> =
             eu::faceuse_edgeuses(original, original_faceuse, false, None)?
                 .into_iter()
                 .map(Some)
                 .collect();
-        let upward = required(offset_face.faceuse)?;
+        let upward = present(offset_face.faceuse, OFFSET_FACE_NO_FACEUSE)?;
         let offset_use = if (same_normals && original_orientation == OrientType::Same)
             || (!same_normals && original_orientation == OrientType::Opposite)
         {
             upward
         } else {
-            required(brep.faceuse(upward)?.mate)?
+            present(brep.faceuse(upward)?.mate, FU_NO_MATE)?
         };
         for offset in eu::faceuse_edgeuses(brep, offset_use, false, None)? {
             // Only 0.5 is used: matched uses may run in opposite directions.
-            let brep = required(self.offset_brep.as_mut())?;
+            let brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
             let offset_point =
                 eu3::normalized_evaluate(kernel.kernel(), brep, offset, 0.5, true, false, true)?
                     .point;
@@ -2868,7 +3107,14 @@ impl OffsetExecutive {
                     found = distance < uv_tol * scale;
                     // Curves may have been split: drop onto the original UV curve.
                     if !found && scale > 10.0 {
-                        let uv_curve = required(eu::uv_trim_curve(original, original_use)?.0)?;
+                        let uv_curve =
+                            eu::uv_trim_curve(original, original_use)?
+                                .0
+                                .ok_or_else(|| {
+                                    failed(OffsetFailure::EdgeuseHasNoUvTrim {
+                                        edge: eu::edge(original, original_use).ok().flatten(),
+                                    })
+                                })?;
                         found = uv_curve
                             .drop_point(
                                 kernel.kernel(),
@@ -2904,7 +3150,7 @@ impl OffsetExecutive {
                             original,
                             original_use,
                             original_edge,
-                            required(self.offset_brep.as_mut())?,
+                            present(self.offset_brep.as_mut(), NO_OFFSET)?,
                             offset,
                             offset_edge,
                             // Ends pair at the base tolerance: `scale` only finds a
@@ -3136,12 +3382,6 @@ fn uv_curve_bounding_box(kernel: &Kernel, curve: &mut Curve) -> Result<Extent3d>
         .unwrap_or_else(Extent3d::new))
 }
 
-/// `value`, or `SM_ERR_NULL_POINTER` (upstream `NER`): the bare status of the face-use
-/// offset's sites, which the next part converts.
-fn required<T>(value: Option<T>) -> Result<T> {
-    value.ok_or_else(|| SolidError::null_pointer(OP))
-}
-
 /// A defect of p1 ([`OffsetFailure::Defect`]): `why` says which step failed and why that
 /// is the kernel's fault, with `status`, the status of the site it replaced
 /// (`SM_ERR_NULL_POINTER` for an upstream `NER`, else `SM_ERR`).
@@ -3152,10 +3392,97 @@ fn defect(why: &'static str, status: i32) -> SolidError {
         .into_error()
 }
 
+/// The certified B-spline of the implicit offset surface `offset`: a bicubic B-spline within
+/// `tolerance` of the exact offset of its extended (else its own) base at every parameter, in
+/// the base's parametrisation, with the certified bound of that distance
+/// ([`crate::offset::construction::sheets::certified_offset`]; not upstream, WR-718: upstream
+/// fits NLib's `N_SrfOffset` and checks it at samples). What
+/// [`OffsetExecutive::replace_implicit_offsets`] puts in an offset face's place, and what an
+/// export that cannot keep the offset writes for it (#21926). The base must have a B-spline
+/// form (`SM_CAST_PTR` to `SmBSplineSurface`, which every subclass passes: plane, extrusion,
+/// revolution, cone, sphere, torus); its NURB is made where it is missing
+/// (`GetOrCreateGwNurbPointer`).
+///
+/// # Errors
+///
+/// [`OffsetFailure::OffsetBaseKindUnsupported`] (`SM_ERR`) for a base with no B-spline form
+/// (an offset surface: an offset of an offset); those of `certified_offset` (the cancel token
+/// is polled inside, #2136 / #2372).
+pub fn certified_offset_surface(
+    kernel: &Kernel,
+    offset: &OffsetSurface,
+    tolerance: f64,
+) -> Result<(Surface, f64)> {
+    // get SmOffsetSurface base (use extended surface if there is one)
+    let base = offset
+        .extended_base_surface()
+        .unwrap_or_else(|| offset.base_surface());
+    let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, base)? else {
+        return Err(failed(OffsetFailure::OffsetBaseKindUnsupported {
+            surface_type: base.type_code(),
+        }));
+    };
+    let base_nurb = present(
+        nurb.gw_nurb(),
+        "the base's B-spline form has no NURB, though `with_nurb` makes it from the \
+         surface's own exact definition where it is missing",
+    )?;
+    let made = crate::offset::construction::sheets::certified_offset(
+        kernel,
+        base_nurb,
+        offset.offset_distance(),
+        tolerance,
+    )?;
+    // the sheet keeps its definition: the base it was certified on, offset by the distance. Its
+    // bound is the one a reader proves from the stored numbers, so a written sheet reads back with
+    // the bound it was stored with.
+    let base_surface = Surface::from(
+        crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(base_nurb.clone(), false),
+    );
+    let net =
+        crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
+    let distance = offset.offset_distance();
+    let bound =
+        crate::surface::offset_definition::sheet_bound(kernel, &base_surface, &net, distance)?;
+    let sheet = crate::surface::offset_definition::certified_sheet_surface(
+        made.surface,
+        base_surface,
+        distance,
+        bound,
+    )?;
+    Ok((sheet, bound))
+}
+
 /// The failure of p1 for `cause`, with the cause's status (that of the site it replaced).
 #[track_caller]
 fn failed(cause: OffsetFailure) -> SolidError {
     Failure::new(OP, cause).into_error()
+}
+
+/// The face of `faceuse`, a face use of the operation's input: the caller's body as
+/// supplied (a caller can build a face use with no face), so a missing face is
+/// [`OffsetFailure::FaceuseHasNoFace`], not a defect.
+fn input_faceuse_face(original: &Brep, faceuse: FaceuseId) -> Result<FaceId> {
+    original
+        .faceuse(faceuse)?
+        .face
+        .ok_or_else(|| failed(OffsetFailure::FaceuseHasNoFace { faceuse }))
+}
+
+/// The radial of `edgeuse`, an edge use of the operation's input: a caller can clear it
+/// with `Brep::edgeuse_mut`, so a missing radial is [`OffsetFailure::EdgeuseHasNoRadial`],
+/// not a defect.
+fn input_edgeuse_radial(original: &Brep, edgeuse: EdgeuseId) -> Result<EdgeuseId> {
+    eu::radial(original, edgeuse)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoRadial { edgeuse }))
+}
+
+/// The face use of `edgeuse`, an edge use of the operation's input: a caller can unlink it
+/// with `Brep::edgeuse_mut` or `Brep::loopuse_mut`, so a missing face use is
+/// [`OffsetFailure::EdgeuseHasNoFaceuse`], not a defect.
+fn input_edgeuse_faceuse(original: &Brep, edgeuse: EdgeuseId) -> Result<FaceuseId> {
+    eu::faceuse(original, edgeuse)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoFaceuse { edgeuse }))
 }
 
 /// `value`, or the defect `why` with `SM_ERR_NULL_POINTER` ([`defect`]): a link or entity
@@ -3184,7 +3511,8 @@ pub(super) fn ignored_unless_defect<T>(r: Result<T>) -> Result<Option<T>> {
 // makes both with every link.
 
 /// Why the offset B-rep is not there.
-const NO_OFFSET: &str = "the offset B-rep is not there, though the executive's caller sets it \
+pub(super) const NO_OFFSET: &str =
+    "the offset B-rep is not there, though the executive's caller sets it \
                          before any step that builds into it, and every step that takes it \
                          gives it back";
 /// Why an edge use has no edge.
@@ -3205,12 +3533,6 @@ const EU_NO_NEIGHBOUR: &str = "an edge use has no neighbour in its loop, though 
 /// Why an edge use has no mate.
 const EU_NO_MATE: &str =
     "an edge use has no mate, though the kernel makes edge uses in mated pairs";
-/// Why an edge use has no radial.
-const EU_NO_RADIAL: &str = "an edge use has no radial, though the kernel links the uses around \
-                            every edge in a ring";
-/// Why an edge use has no face use.
-const EU_NO_FACEUSE: &str = "an edge use of a face has no face use, though the kernel makes \
-                             every edge use of a face in a loop of its face use";
 /// Why an edge has no edge use.
 const EDGE_NO_EDGEUSE: &str =
     "an edge has no edge use, though the kernel makes every edge with its uses";
@@ -3218,16 +3540,30 @@ const EDGE_NO_EDGEUSE: &str =
 const EDGE_NO_SAME_EDGEUSE: &str = "an edge has no edge use running with its curve, though the \
                                     kernel makes an edge's uses in mated pairs, one each way";
 /// Why an edge has no vertex at an end.
-const EDGE_NO_VERTEX: &str =
+pub(super) const EDGE_NO_VERTEX: &str =
     "an edge has no vertex at an end, though the kernel bounds every edge by its vertices";
 /// Why a vertex of a loop use is missing.
 const LOOP_NO_VERTEX: &str = "a loop use has an edge use with no vertex, though the kernel \
                               starts every edge use of a loop at a vertex";
+/// Why a face use has no mate.
+const FU_NO_MATE: &str = "a face use has no mate, though the kernel makes face uses in mated pairs";
+/// Why an offset face has no surface.
+pub(super) const OFFSET_FACE_NO_SURFACE: &str =
+    "an offset face has no surface, though the offset gives every face it builds one";
+/// Why an offset face has no face use.
+const OFFSET_FACE_NO_FACEUSE: &str =
+    "an offset face has no face use, though the kernel makes every face with its face uses";
 /// Why an offset edge has no curve.
 const OFFSET_EDGE_NO_CURVE: &str =
     "an offset edge has no curve, though the offset gives every edge it builds one";
+/// Why the face made from the offset surface's domain box has no plane.
+const DOMAIN_FACE_NOT_PLANAR: &str = "the face made from the four sides of the offset surface's \
+                                      domain box has no plane, though the planar face \
+                                      construction makes its face on the plane through its \
+                                      curves";
 /// Why a face just built is not returned.
-const NO_NEW_FACE: &str = "the face construction succeeded but returned no face, though a face \
+pub(super) const NO_NEW_FACE: &str =
+    "the face construction succeeded but returned no face, though a face \
                            construction that succeeds returns the face it made";
 
 /// Why the trimmed B-spline curve of the input's `edge` is missing
@@ -3268,17 +3604,17 @@ fn no_trimmed_curve(original: &Brep, edge: EdgeId) -> SolidError {
 /// `sOtherEUS[ii]`: the other side's offset edge use paired with this side's `index`th of
 /// original edge `edge`, read past the list's end upstream. A split that the other side's
 /// break asks for is refused near a piece's end, so this side can keep more pieces than the
-/// other ([`insert_breaks`], [`extract_gaps`]).
+/// other ([`insert_breaks`], [`extract_gaps`]): [`OffsetFailure::EdgeOffsetsUnpaired`].
 fn paired_other(
     synchronized: &SynchronizedEdgeuses,
     index: usize,
-    _edge: EdgeId,
+    edge: EdgeId,
 ) -> Result<Option<EdgeuseId>> {
     synchronized
         .other_edgeuses
         .get(index)
         .copied()
-        .ok_or_else(|| SolidError::null_pointer(OP))
+        .ok_or_else(|| failed(OffsetFailure::EdgeOffsetsUnpaired { edge }))
 }
 
 /// The edge of `edgeuse` (a defect where it has none: [`EU_NO_EDGE`]).
@@ -3710,6 +4046,99 @@ fn clear_offset_roles(b: &mut Brep) -> Result<()> {
     Ok(())
 }
 
+/// Not upstream: each seam edge of face `f` (the face on both of its sides) whose UV trim
+/// curve on `f` is an iso line gets the iso curve of `f`'s surface along that line as its
+/// curve, exactly, where that curve runs between the edge's own vertices within the edge's
+/// tolerance ([`seam_iso_curve`]); then the face's missing UV trim curves are made again.
+/// Other edges are left as they are.
+///
+/// [`OffsetExecutive::replace_implicit_offsets`] runs it on each face it gives a net: the
+/// seam was lifted from the exact offset the net replaced, so it lies within its tolerance of
+/// the net but not on the net's seam (up to 8.5e-7 off on a thickened closed loft's offset),
+/// and an edge cut across it later ends at a vertex that far beside the seam, which the
+/// face's seam test refuses (`SmFace` test #36, "Face Near missing Seam").
+///
+/// # Errors
+///
+/// Those of the topology queries, the iso curve's extraction and evaluation,
+/// [`crate::topology::brep::p2::replace_curve`] and the UV trim curves' creation.
+fn seams_onto_iso_curves(
+    kernel: &mut Kernel,
+    brep: &mut Brep,
+    f: FaceId,
+    notifications: &mut NotificationStores<'_>,
+) -> Result<()> {
+    let mut seams: Vec<EdgeId> = Vec::new();
+    for e in face_edges(brep, f)? {
+        if !seams.contains(&e) && edge::face_on_both_sides(brep, e, f)? {
+            seams.push(e);
+        }
+    }
+    let mut replaced = false;
+    for e in seams {
+        let Some(iso) = seam_iso_curve(kernel, brep, f, e)? else {
+            continue;
+        };
+        crate::topology::brep::p2::replace_curve(kernel, brep, e, iso, notifications)?;
+        replaced = true;
+    }
+    if replaced {
+        // the seam's edge uses lost their UV trim curves with their old curve
+        NotifyState::from_kernel_stores(notifications).with_kernel_env(kernel, |kernel, env| {
+            face3::create_uv_trim_curves_notified(kernel, brep, f, true, None, Some(env))
+                .map(|_| ())
+        })?;
+    }
+    Ok(())
+}
+
+/// The iso curve of face `f`'s surface along the UV trim curve of seam edge `e`'s first edge
+/// use on `f`, over that trim curve's interval (`Surface::lift_curve`'s iso extraction,
+/// exact on a B-spline surface), where the trim curve is an iso line and the iso curve's ends
+/// lie within the edge's tolerance of the edge's start and end vertices; else `None`.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the iso curve's extraction and evaluation.
+fn seam_iso_curve(kernel: &Kernel, brep: &Brep, f: FaceId, e: EdgeId) -> Result<Option<Curve>> {
+    let Some(surface) = face::surface(brep, f)? else {
+        return Ok(None);
+    };
+    let mut uv_curve = None;
+    for u in edge::edgeuses(brep, e, None, None)? {
+        if eu::face(brep, u)? == Some(f) {
+            if let Some(c) = brep.edgeuse(u)?.uv_trim_curve.as_ref() {
+                uv_curve = Some(c);
+                break;
+            }
+        }
+    }
+    let Some(uv_curve) = uv_curve else {
+        return Ok(None);
+    };
+    let (Some(start), Some(end)) = (edge::start_vertex(brep, e)?, edge::end_vertex(brep, e)?)
+    else {
+        return Ok(None);
+    };
+    let tolerance = edge::tolerance(brep, e)?;
+    let domain = surface.natural_uv_domain_with_nurb(kernel)?;
+    let interval = uv_curve.natural_interval();
+    let Some((iso, _)) = crate::surface::surface::p11::extract_iso_curve(
+        kernel, surface, &domain, uv_curve, &interval, tolerance,
+    )?
+    else {
+        return Ok(None);
+    };
+    let ends = iso.natural_interval();
+    let on_vertices = iso
+        .evaluate_point(kernel, ends.min())?
+        .closer_than(tolerance, vertex::point(brep, start)?)
+        && iso
+            .evaluate_point(kernel, ends.max())?
+            .closer_than(tolerance, vertex::point(brep, end)?);
+    Ok(on_vertices.then_some(iso))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3718,12 +4147,43 @@ mod tests {
     use crate::geom::attribute::{AttributeStore, ObjectKey};
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::vector2d::Vec2;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::surface::extend::Continuity;
     use crate::surface::plane::Plane;
     use crate::surface::side::BoxSide;
     use crate::topology::{Edge, Edgeuse, Face, Faceuse, ShellId, Vertex, Vertexuse};
+
+    /// A radial or face use missing from an edge use of the input is the caller's input
+    /// (the conversion guide, rule 9): a caller can build such a body with the public record
+    /// mutators, so each names its cause, not a defect.
+    #[test]
+    fn a_missing_input_edgeuse_radial_or_faceuse_is_named() {
+        // an edge use in no loop and with no neighbour around its edge
+        let mut original = Brep::new();
+        let edgeuse = original
+            .add_edgeuse_record(Edgeuse {
+                owner: crate::topology::EdgeuseOwner::Shell(None),
+                ..Edgeuse::default()
+            })
+            .unwrap();
+        let input = |e: SolidError, cause: OffsetFailure| {
+            assert!(!e.is_defect(), "{e}");
+            assert_eq!(e.offset_failure(), Some(&cause), "{e}");
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+            assert_eq!(e.sm_status(), Some(SM_ERR_NULL_POINTER), "{e}");
+            assert_eq!(e.entity(), Some(EntityRef::Edgeuse(edgeuse)), "{e}");
+        };
+        input(
+            input_edgeuse_radial(&original, edgeuse).unwrap_err(),
+            OffsetFailure::EdgeuseHasNoRadial { edgeuse },
+        );
+        input(
+            input_edgeuse_faceuse(&original, edgeuse).unwrap_err(),
+            OffsetFailure::EdgeuseHasNoFaceuse { edgeuse },
+        );
+    }
 
     /// The fork's tangency-labs/smlib@9d8ace9 (tangency-labs/solidcore#1795, WR-344):
     /// an edge whose mate failed is left out of the merge's no-SSI pairs in the
@@ -4518,6 +4978,7 @@ mod tests {
         executive.keep_unmoved_edges(&brep).unwrap();
         assert!(executive.kept_edges.is_empty());
         assert!(executive.kept_edgeuses.is_empty());
+        assert!(executive.kept_faceuses.is_empty());
 
         let surfaces = faces
             .iter()
@@ -4543,6 +5004,8 @@ mod tests {
         assert_eq!(executive.kept_edges, expected);
         // each edge has four uses: two per face, one on each of its face uses
         assert_eq!(executive.kept_edgeuses.len(), 16);
+        // only the single face opposite `moved` keeps all its edges and vertices: 2 face uses
+        assert_eq!(executive.kept_faceuses.len(), 2);
     }
 
     /// The reach's edge bounds ([`super::super::reach::EdgeBounds`]) live for one local
@@ -4928,6 +5391,125 @@ mod tests {
         let r = sync(&mut executive, Some(a), None);
         assert_eq!(outcome(&r), (ErrorKind::StageFailed, null, true), "{r:?}");
         assert_eq!(r.unwrap_err().operation(), OP);
+    }
+
+    /// The face-use offset: no face use is the caller's input; so is a face use of the
+    /// input with no face, met when its edge uses are matched (a caller can build one), at
+    /// the face use. Both keep `SM_ERR_NULL_POINTER`.
+    #[test]
+    fn the_face_use_offsets_missing_argument_and_links_keep_their_status() {
+        let null = Some(SM_ERR_NULL_POINTER);
+        let mut executive = executive();
+        executive.set_offset_brep(Brep::new());
+        let r = split_env(ObjectKey(0), &[], |env, curve_ref| {
+            executive.build_offset_of_faceuse(
+                &mut Kernel::default(),
+                &mut Brep::new(),
+                None,
+                &mut None,
+                &SsiData::default(),
+                env,
+                &loopuse::notify_ref,
+                curve_ref,
+            )
+        });
+        assert_eq!(outcome(&r), (ErrorKind::InvalidInput, null, false), "{r:?}");
+        let e = r.unwrap_err();
+        assert_eq!(e.offset_failure(), Some(&OffsetFailure::FaceuseNotGiven));
+        let mut original = Brep::new();
+        let faceuse = original.add_faceuse_record(Faceuse::default()).unwrap();
+        let r = split_env(ObjectKey(0), &[], |env, _| {
+            executive.map_edgeuses(
+                &Kernel::default(),
+                &mut original,
+                faceuse,
+                FaceId::from_index(0),
+                env,
+                &loopuse::notify_ref,
+            )
+        });
+        assert_eq!(outcome(&r), (ErrorKind::InvalidInput, null, false), "{r:?}");
+        let e = r.unwrap_err();
+        assert_eq!(
+            e.offset_failure(),
+            Some(&OffsetFailure::FaceuseHasNoFace { faceuse })
+        );
+        assert_eq!(e.entity(), Some(EntityRef::Faceuse(faceuse)));
+        // a face of the input with no surface, met when the normals are compared: the
+        // caller's input, at the face
+        let (face, faceuse) = add_face(&mut original, plane(0.0));
+        original.face_mut(face).unwrap().surface = None;
+        let mut offset = Brep::new();
+        let (offset_face, _) = add_face(&mut offset, plane(1.0));
+        executive.set_offset_brep(offset);
+        let r = split_env(ObjectKey(0), &[], |env, _| {
+            executive.map_edgeuses(
+                &Kernel::default(),
+                &mut original,
+                faceuse,
+                offset_face,
+                env,
+                &loopuse::notify_ref,
+            )
+        });
+        assert_eq!(outcome(&r), (ErrorKind::InvalidInput, null, false), "{r:?}");
+        let e = r.unwrap_err();
+        assert_eq!(
+            e.offset_failure(),
+            Some(&OffsetFailure::FaceHasNoSurface { face })
+        );
+        // ... and an offset face with none: the offset's fault
+        original.face_mut(face).unwrap().surface = Some(plane(0.0));
+        let mut offset = executive.take_offset_brep().unwrap();
+        offset.face_mut(offset_face).unwrap().surface = None;
+        executive.set_offset_brep(offset);
+        let r = split_env(ObjectKey(0), &[], |env, _| {
+            executive.map_edgeuses(
+                &Kernel::default(),
+                &mut original,
+                faceuse,
+                offset_face,
+                env,
+                &loopuse::notify_ref,
+            )
+        });
+        assert_eq!(outcome(&r), (ErrorKind::StageFailed, null, true), "{r:?}");
+        assert!(r.unwrap_err().to_string().contains(OFFSET_FACE_NO_SURFACE));
+    }
+
+    /// A split the other side's break asks for can be refused (here: editing is off), so
+    /// one side keeps more pieces than the other. The cap loop's read past the other side's
+    /// list, a null pointer upstream, is named at the input's edge, with
+    /// `SM_ERR_NULL_POINTER`.
+    #[test]
+    fn unpaired_pieces_after_a_refused_split_are_named_at_the_edge() {
+        let mut executive = executive();
+        let mut brep = Brep::new();
+        let first_half = add_use(&mut brep, 0.0, 0.5, 1.0);
+        let second_half = add_use(&mut brep, 0.5, 1.0, 1.0);
+        let whole = wire_use(&mut brep, 0.0, 1.0);
+        let (a, b) = (EdgeuseId::from_index(80), EdgeuseId::from_index(81));
+        executive.relate_edgeuses(a, first_half);
+        executive.relate_edgeuses(a, second_half);
+        executive.relate_edgeuses(b, whole);
+        executive.set_offset_brep(brep);
+        let out = sync(&mut executive, Some(a), Some(b)).unwrap();
+        assert_eq!(out.edgeuses, vec![Some(first_half), Some(second_half)]);
+        assert_eq!(out.other_edgeuses, vec![Some(whole)]);
+        let edge = EdgeId::from_index(9);
+        assert_eq!(paired_other(&out, 0, edge), Ok(Some(whole)));
+        let r = paired_other(&out, 1, edge);
+        assert_eq!(
+            outcome(&r),
+            (ErrorKind::Unsupported, Some(SM_ERR_NULL_POINTER), false),
+            "{r:?}"
+        );
+        let e = r.unwrap_err();
+        assert_eq!(
+            e.offset_failure(),
+            Some(&OffsetFailure::EdgeOffsetsUnpaired { edge })
+        );
+        assert_eq!(e.entity(), Some(EntityRef::Edge(edge)));
     }
 
     /// p1's helpers: a defect keeps the status of the site it replaced and says why; the
@@ -5434,12 +6016,13 @@ mod tests {
         let r = uv_curve_bounding_box(&kernel, &mut curve);
         assert!(
             matches!(
-                r,
-                Err(SolidError::Upstream {
-                    operation: "nurbs::b_spline_curve::p1::BSplineCurve::make_nurb",
-                    code: 1001,
-                    ..
-                })
+                &r,
+                Err(e) if e.operation() == "nurbs::b_spline_curve::p1::BSplineCurve::make_nurb"
+                    && e.upstream_status() == Some(1001)
+                    && e.nurbs_failure()
+                        == Some(&crate::error::nurbs::NurbsFailure::BSpline(
+                            crate::error::nurbs::BSplineFailure::NoNurbsForm
+                        ))
             ),
             "{r:?}"
         );
@@ -6459,12 +7042,12 @@ mod tests {
             panic!("a box's top is a plane");
         };
         let q = *plane.position();
-        let (s, c) = (deg * PI / 180.0).sin_cos();
+        let (s, c) = det::sin_cos(deg * PI / 180.0);
         let (x, y) = (
             q.x_axis() * c + q.y_axis() * s,
             q.y_axis() * c - q.x_axis() * s,
         );
-        let (ts, tc) = (2.0 * PI / 180.0).sin_cos();
+        let (ts, tc) = det::sin_cos(2.0 * PI / 180.0);
         let tilt = |v: Vec3| Vec3::new(v.x, tc * v.y - ts * v.z, ts * v.y + tc * v.z);
         let given = Surface::from(Plane::new(
             q.origin() + Vec3::Z,

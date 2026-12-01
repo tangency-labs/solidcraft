@@ -161,6 +161,7 @@
 //! - No recursion.
 
 use crate::curve::curve::{Curve, CurveKind};
+use crate::error::query::QueryFailure;
 use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -179,6 +180,7 @@ use crate::intersect::point_class::{
 use crate::kernel::Kernel;
 use crate::math::{max2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::query::r#loop::{contains_uv_point_with_topology, UvContainment, WalkExclusion};
 use crate::surface::surface::p1::{
     get_surface_cache_with_face, get_trim_surface_cache, make_surface_cache, make_trim_srf_cache,
@@ -254,8 +256,11 @@ impl CacheFace<EntityRef> for BrepCacheFace<'_> {
     }
 
     fn create_uv_trim_curves(&mut self, k: &Kernel) -> Result<()> {
-        // (TRUE, NULL, NULL, ..): adjust tolerances, no given curves
-        crate::topology::face::p3::create_uv_trim_curves(k, self.b, self.f, true, None).map(|_| ())
+        // No given curves. A validate-only body keeps its tolerances: a check must report
+        // the gaps it finds, not hide them by growing a vertex over one (#19593).
+        let adjust_tolerances = !self.b.validate_only();
+        crate::topology::face::p3::create_uv_trim_curves(k, self.b, self.f, adjust_tolerances, None)
+            .map(|_| ())
     }
 
     fn upward_loopuses(&self) -> Result<Vec<EntityRef>> {
@@ -340,7 +345,7 @@ impl CacheFace<EntityRef> for BrepCacheFace<'_> {
     fn natural_uv_domain(&self) -> Result<Option<Extent2d>> {
         Ok(Some(
             fp2::surface(self.b, self.f)?
-                .ok_or_else(|| SolidError::query_missing(OP_CACHE_FACE, "the face's surface"))?
+                .ok_or_else(|| SolidError::query(OP_CACHE_FACE, QueryFailure::FaceWithoutSurface))?
                 // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
                 .natural_uv_domain_if_built(),
         ))
@@ -436,7 +441,7 @@ pub fn face_surface_cache(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<FaceSur
         .face(f)?
         .surface
         .as_ref()
-        .ok_or_else(|| SolidError::query_missing(OP_CACHE_FACE, "the face's surface"))?
+        .ok_or_else(|| SolidError::query(OP_CACHE_FACE, QueryFailure::FaceWithoutSurface))?
         .clone_for_evaluation()?;
     // `GetFace()` is NULL while the owner is cleared
     let cleared = b.is_surface_owner_cleared(f);
@@ -634,6 +639,7 @@ fn surface_cache_of_face(
             match e {
                 SolidError::Unported { .. }
                 | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }
                 | SolidError::InvalidInput { .. }
                 | SolidError::PortInvariant { .. }
                 | SolidError::NotFound { .. } => Err(e),
@@ -1124,9 +1130,45 @@ fn point_classify_with_topology(
 
     // No Work: TargetPoint outside of Face->UVDomain
     let scaled_zero = EFF_ZERO_SQRT * (1.0 + face_uv_domain.size().length());
+    // Not upstream: a closed surface repeats a UV point every period, and a solve may name the
+    // seam's far side. A drop the face stops short of is the same point as one whole period
+    // away on the face's own chart, so classify that point but keep the stored drop (#23204).
+    let mut uv = uv;
     if !face_uv_domain.contains_point(uv, scaled_zero) {
-        // TargetPoint is outside of Face
-        return Ok(());
+        let Some(surface) = face.surface.as_ref() else {
+            return Ok(());
+        };
+        let nat_domain = surface.natural_uv_domain_with_nurb(k)?;
+        let mut on_chart = None;
+        for (axis, period) in [
+            (SurfParamType::U, nat_domain.x_length()),
+            (SurfParamType::V, nat_domain.y_length()),
+        ] {
+            if !period.is_finite() || period <= 0.0 {
+                continue;
+            }
+            if !surface.is_closed(k, &nat_domain, axis, None, false)?.0 {
+                continue;
+            }
+            for n in [1.0, -1.0] {
+                let candidate = match axis {
+                    SurfParamType::U => Point2::new(uv.x + n * period, uv.y),
+                    _ => Point2::new(uv.x, uv.y + n * period),
+                };
+                if face_uv_domain.contains_point(candidate, scaled_zero) {
+                    on_chart = Some(candidate);
+                    break;
+                }
+            }
+            if on_chart.is_some() {
+                break;
+            }
+        }
+        let Some(point) = on_chart else {
+            // TargetPoint is outside of Face
+            return Ok(());
+        };
+        uv = point;
     }
 
     // locals
@@ -1195,7 +1237,7 @@ fn point_classify_with_topology(
         .face(f)?
         .surface
         .as_ref()
-        .ok_or_else(|| SolidError::query_missing(OP_CLASSIFY, "the face's surface"))?;
+        .ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::FaceWithoutSurface))?;
     // (an owned surface: the loop classification edits the B-rep while it walks)
     let surface: Surface = if let Some(copy) = with_out_of_bounds_enabled(surface)? {
         copy
@@ -1342,14 +1384,9 @@ fn point_classify_with_topology(
 /// The failure of [`point_classify`] when no loop of the face `this` classifies the point
 /// (upstream `SM_ERR`, about the face).
 fn no_loop_classifies(this: EntityRef) -> SolidError {
-    crate::error::Failure::new(
-        OP_CLASSIFY,
-        crate::error::query::QueryFailure::Failed(
-            "the point is in no loop of the face (a loop crosses its seam)",
-        ),
-    )
-    .at(this)
-    .into_error()
+    crate::error::Failure::new(OP_CLASSIFY, QueryFailure::NoLoopClassifies)
+        .at(this)
+        .into_error()
 }
 
 /// The on-boundary exit of [`point_classify`]: the edge, its parameter, the gap from
@@ -1436,6 +1473,7 @@ pub fn classify_param_on_faces(
             Err(
                 e @ (SolidError::Unported { .. }
                 | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }
                 | SolidError::InvalidInput { .. }
                 | SolidError::PortInvariant { .. }
                 | SolidError::NotFound { .. }),
@@ -1673,6 +1711,9 @@ impl<G: ClassGeometry<O>, O: ClassObject> ClassGeometry<O> for WithVertexFaceGap
     fn curve(&self, o: O) -> Option<&Curve> {
         self.inner.curve(o)
     }
+    fn intersect_curve(&self, o: O) -> Option<&Curve> {
+        self.inner.intersect_curve(o)
+    }
     fn surface(&self, o: O) -> Option<&Surface> {
         self.inner.surface(o)
     }
@@ -1743,7 +1784,7 @@ fn boundary_edge<O: ClassObject>(
     };
     let record = objects.brep().edge(edge)?;
     if record.curve.is_none() {
-        return Err(SolidError::query_missing(OP_CURVE, "the edge's curve"));
+        return Err(SolidError::query(OP_CURVE, QueryFailure::EdgeWithoutCurve));
     }
     Ok(BoundaryEdge {
         edge: objects.edge(edge),
@@ -1769,11 +1810,7 @@ fn seam_ends(k: &Kernel, b: &Brep, edge: EdgeId, face: FaceId) -> Result<Option<
     if !crate::topology::edge::face_on_both_sides(b, edge, face)? {
         return Ok(None);
     }
-    let first = crate::topology::edge::vertex(b, edge)?;
-    let second = match first {
-        Some(v) => crate::topology::edge::other_vertex(b, edge, Some(v))?,
-        None => None,
-    };
+    let (first, second) = crate::topology::edge::start_end_vertices(b, edge)?;
     let mut ends = [None, None];
     for (slot, v) in ends.iter_mut().zip([first, second]) {
         let Some(v) = v else { continue };
@@ -1840,6 +1877,9 @@ impl<'g, G> SnapshotObjects<'g, G> {
 impl<O: ClassObject, G: ClassGeometry<O>> ClassGeometry<O> for SnapshotObjects<'_, G> {
     fn curve(&self, o: O) -> Option<&Curve> {
         self.inner.curve(o)
+    }
+    fn intersect_curve(&self, o: O) -> Option<&Curve> {
+        self.inner.intersect_curve(o)
     }
     fn surface(&self, o: O) -> Option<&Surface> {
         self.inner.surface(o)
@@ -1996,6 +2036,12 @@ where
             None => self.inner.curve(o),
         }
     }
+    fn intersect_curve(&self, o: O) -> Option<&Curve> {
+        if self.trims.iter().any(|(h, _)| *h == o) {
+            return None;
+        }
+        self.inner.intersect_curve(o)
+    }
     fn surface(&self, o: O) -> Option<&Surface> {
         self.inner.surface(o)
     }
@@ -2093,19 +2139,20 @@ fn boundary_loops<O: ClassObject>(
     cached: bool,
 ) -> Result<Vec<BoundaryLoop<O>>> {
     let fu = fp2::upward_faceuse(objects.brep(), face)?
-        .ok_or_else(|| SolidError::query_missing(OP_CURVE, "the face's upward face use"))?;
+        .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutFaceuse))?;
     let loopuses = objects.brep().faceuse(fu)?.loopuses.clone();
     let mut loops = Vec::new();
     for lu in loopuses {
         let mut vertices = Vec::new();
         for vu in loopuse::vertexuses(objects.brep(), lu, None)? {
-            let vu =
-                vu.ok_or_else(|| SolidError::query_missing(OP_CURVE, "a loop use's vertex use"))?;
+            let vu = vu.ok_or_else(|| {
+                SolidError::query(OP_CURVE, QueryFailure::LoopuseWithoutVertexuse)
+            })?;
             let b = objects.brep();
             let vertex = b
                 .vertexuse(vu)?
                 .vertex
-                .ok_or_else(|| SolidError::query_missing(OP_CURVE, "a vertex use's vertex"))?;
+                .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::VertexuseWithoutVertex))?;
             let record = b.vertex(vertex)?;
             let (point, zone_tol_3d) = (record.point, record.tolerance);
             // Cached traversal supplies its own UV only for visited vertices.
@@ -2130,11 +2177,11 @@ fn boundary_loops<O: ClassObject>(
         }
         let mut edges = Vec::new();
         for eu in loopuse::edgeuses(objects.brep(), lu, None, None)? {
-            let edge = objects
-                .brep()
-                .edgeuse(eu)?
-                .edge
-                .ok_or_else(|| SolidError::query_missing(OP_CURVE, "an edge use's edge"))?;
+            let edge = objects.brep().edgeuse(eu)?.edge.ok_or_else(|| {
+                crate::error::Failure::new(OP_CURVE, QueryFailure::EdgeuseWithoutEdge)
+                    .with_status(crate::error::SM_ERR_NULL_POINTER)
+                    .into_error()
+            })?;
             // the trim curve as of now: ComputeUVPoint above may have made it
             let (trim, owner) = eu1::uv_trim_curve(objects.brep(), eu)?;
             let trim_curve = match (trim, owner) {
@@ -2299,6 +2346,39 @@ pub fn curve_on_classify_mut_with_seams<O: ClassObject>(
     uv_space_okay: bool,
     face_has_seam_known: Option<bool>,
 ) -> Result<bool> {
+    curve_on_classify_mut_with_seams_and_own_edge(
+        k,
+        f,
+        objects,
+        do_point_classify,
+        cc,
+        has_big_gaps,
+        do_check_3d,
+        uv_space_okay,
+        face_has_seam_known,
+        None,
+    )
+}
+
+/// [`curve_on_classify_mut_with_seams`], when the curve being classified is already known to be
+/// boundary edge `own_edge` of face `f` (as in a coincident face-pair intersection). Restricting
+/// the self-classification of `own_edge` on its own face to `own_edge`, its endpoints, and edges
+/// of `f` adjacent to those endpoints preserves tangent-corner overlaps while preventing an
+/// unrelated vertex or parallel edge of `f` across a narrow `(1e-5, 2e-5]` gap from falsely
+/// splitting `own_edge` on its own face.
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
+    k: &Kernel,
+    f: FaceId,
+    objects: &mut impl CurveOnClassifyBrep<O>,
+    do_point_classify: bool,
+    cc: &mut CurveClassification<O>,
+    has_big_gaps: bool,
+    do_check_3d: bool,
+    uv_space_okay: bool,
+    face_has_seam_known: Option<bool>,
+    own_edge: Option<EdgeId>,
+) -> Result<bool> {
     let earlier = cc.seam_hint();
     cc.set_seam_hint(face_has_seam_known.map(|s| (objects.face(f), s)));
     let result = curve_on_classify_body(
@@ -2310,13 +2390,14 @@ pub fn curve_on_classify_mut_with_seams<O: ClassObject>(
         has_big_gaps,
         do_check_3d,
         uv_space_okay,
+        own_edge,
     );
     cc.set_seam_hint(earlier);
     result
 }
 
 /// The body of [`curve_on_classify_mut_with_seams`].
-#[allow(clippy::fn_params_excessive_bools)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 fn curve_on_classify_body<O: ClassObject>(
     k: &Kernel,
     f: FaceId,
@@ -2326,10 +2407,12 @@ fn curve_on_classify_body<O: ClassObject>(
     has_big_gaps: bool,
     do_check_3d: bool,
     uv_space_okay: bool,
+    own_edge: Option<EdgeId>,
 ) -> Result<bool> {
     // init output
     reset_classification(k, cc)?;
     cc.set_face(Some(objects.face(f)));
+    cc.set_native_material_contacts(!has_big_gaps);
     let mut modified = false;
     // the UV trim curves made by the trim boundary intersection's ComputeUVPoint calls
     // that `objects` cannot resolve (see WithMadeTrimCurves)
@@ -2354,12 +2437,7 @@ fn curve_on_classify_body<O: ClassObject>(
             match intersect_ts_bound(k, objects, &mut made_trims, cc, f, do_check_3d) {
                 Ok(()) => {}
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {
-                    return Err(SolidError::query_failed(
-                        OP_CURVE,
-                        "the UV curve of an edge use could not be made",
-                    ))
-                }
+                Err(e) => return Err(boundary_not_intersected(e)),
             }
         } else {
             // 3D Curve Branch
@@ -2373,7 +2451,26 @@ fn curve_on_classify_body<O: ClassObject>(
                         .ok_or_else(|| null(OP_CURVE, "unresolvable target loop"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let vertices = face_vertices(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+            let own_endpoints = if let Some(e) = own_edge.filter(|_| !cc.tgt_loops_only()) {
+                let (v0, v1) = crate::topology::edge::start_end_vertices(objects.brep(), e)?;
+                let mut vs = Vec::with_capacity(2);
+                if let Some(v) = v0 {
+                    vs.push(v);
+                }
+                if let Some(v) = v1 {
+                    if !vs.contains(&v) {
+                        vs.push(v);
+                    }
+                }
+                Some((e, vs))
+            } else {
+                None
+            };
+            let vertices = if let Some((_, ref vs)) = own_endpoints {
+                vs.clone()
+            } else {
+                face_vertices(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?
+            };
             if objects.classify_surface(f)?.is_none() {
                 return Err(null(OP_CURVE, "face without surface"));
             }
@@ -2422,7 +2519,24 @@ fn curve_on_classify_body<O: ClassObject>(
             cc.intersect_vertices_mut(k, &mut geometry, &vertices, &surface, has_big_gaps, true)?;
 
             // 2nd intersect face edges with the curve
-            let edges = face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+            let edges = if let Some((own_e, ref vs)) = own_endpoints {
+                let all_edges =
+                    face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+                let mut kept = Vec::new();
+                for e in all_edges {
+                    if e == own_e {
+                        kept.push(e);
+                        continue;
+                    }
+                    let (a, b) = crate::topology::edge::start_end_vertices(objects.brep(), e)?;
+                    if a.is_some_and(|v| vs.contains(&v)) || b.is_some_and(|v| vs.contains(&v)) {
+                        kept.push(e);
+                    }
+                }
+                kept
+            } else {
+                face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?
+            };
             intersect_edges(k, objects, cc, &edges, f, has_big_gaps)?;
         }
     }
@@ -2512,6 +2626,16 @@ fn reset_classification<O: ClassObject>(k: &Kernel, cc: &mut CurveClassification
     cc.reset(k, &ResetOptions::default())
 }
 
+/// The face boundary's intersection with the 2D classification curve failed with `e`:
+/// upstream's `SM_ERR`, with `e` kept as the cause. Its own class is `failed`
+/// ([`SolidError::kind`]); whether it is a defect or a refusal is decided by its cause
+/// ([`SolidError::is_defect`] and [`SolidError::is_refusal`] follow the chain).
+fn boundary_not_intersected(e: SolidError) -> SolidError {
+    crate::error::Failure::new(OP_CURVE, QueryFailure::BoundaryNotIntersected)
+        .caused_by(e)
+        .into_error()
+}
+
 /// `SmCurveClassification::IntersectTSBound(this, bDoCheck3d)`, on the face's B-rep
 /// (see [`WithMadeTrimCurves`]).
 fn intersect_ts_bound<O: ClassObject>(
@@ -2523,17 +2647,17 @@ fn intersect_ts_bound<O: ClassObject>(
     do_check_3d: bool,
 ) -> Result<()> {
     if objects.classify_surface(face)?.is_none() {
-        return Err(SolidError::query_missing(OP_CURVE, "the face's surface"));
+        return Err(SolidError::query(
+            OP_CURVE,
+            QueryFailure::FaceWithoutSurface,
+        ));
     }
     // Face->surface and TrimCache: smsurf_GetSurfaceCache(pSurface) (made on the
     // face's B-rep); NER of a surface cache that is not a trimmed one
     let lease = face_surface_cache(k, objects.brep_mut(), face)?;
     if !lease.trimmed {
         lease.release();
-        return Err(SolidError::query_missing(
-            OP_CURVE,
-            "the face's trim curves",
-        ));
+        return Err(SolidError::query(OP_CURVE, QueryFailure::NoTrimmedCache));
     }
     // the cached branch reads the vertex uses' UV points from the cache
     let base = lease.cache.base();
@@ -2544,7 +2668,7 @@ fn intersect_ts_bound<O: ClassObject>(
         let visits = {
             let surface = objects
                 .classify_surface(face)?
-                .ok_or_else(|| SolidError::query_missing(OP_CURVE, "the face's surface"))?;
+                .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
             let objects_r = &*objects;
             let cache_handle = |h: EntityRef| match h {
                 EntityRef::Vertexuse(vu) => Some(objects_r.vertexuse(vu)),
@@ -2591,14 +2715,15 @@ fn cached_ts_bound<O: ClassObject>(
     // the face's edge uses behind the handles
     let b = objects.brep();
     let fu = fp2::upward_faceuse(b, face)?
-        .ok_or_else(|| SolidError::query_missing(OP_CURVE, "the face's upward face use"))?;
+        .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutFaceuse))?;
     let mut ids = Vec::new();
     for &lu in &b.faceuse(fu)?.loopuses {
         for eu in loopuse::edgeuses(b, lu, None, None)? {
-            let edge = b
-                .edgeuse(eu)?
-                .edge
-                .ok_or_else(|| SolidError::query_missing(OP_CURVE, "an edge use's edge"))?;
+            let edge = b.edgeuse(eu)?.edge.ok_or_else(|| {
+                crate::error::Failure::new(OP_CURVE, QueryFailure::EdgeuseWithoutEdge)
+                    .with_status(crate::error::SM_ERR_NULL_POINTER)
+                    .into_error()
+            })?;
             ids.push((objects.edgeuse(eu), eu, edge));
         }
     }
@@ -2608,7 +2733,7 @@ fn cached_ts_bound<O: ClassObject>(
     for vertex in visits.vertices {
         let surface = objects
             .classify_surface(face)?
-            .ok_or_else(|| SolidError::query_missing(OP_CURVE, "the face's surface"))?;
+            .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
         cc.ts_bound_vertex(
             k,
             &WithMadeTrimCurves {
@@ -2624,7 +2749,13 @@ fn cached_ts_bound<O: ClassObject>(
         let &(_, eu, edge) = ids
             .iter()
             .find(|(h, _, _)| *h == edgeuse.edgeuse)
-            .ok_or_else(|| SolidError::query_missing(OP_CURVE, "the classification's edge use"))?;
+            // the caller's adapter named a visited edge use the face's loops do not hold
+            .ok_or_else(|| {
+                SolidError::intersect(
+                    OP_CURVE,
+                    crate::error::intersect::IntersectFailure::CacheItemNotOnBoundary,
+                )
+            })?;
         // get/create the UVCurve for this Edgeuse
         if edgeuse.trim_curve.is_none() {
             let fetch = crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
@@ -2649,7 +2780,7 @@ fn cached_ts_bound<O: ClassObject>(
         edgeuse.edge = boundary_edge(k, objects, face, edge, false, false)?;
         let surface = objects
             .classify_surface(face)?
-            .ok_or_else(|| SolidError::query_missing(OP_CURVE, "the face's surface"))?;
+            .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
         cc.ts_bound_edgeuse(
             k,
             &WithMadeTrimCurves {
@@ -2684,7 +2815,10 @@ fn intersect_edges<O: ClassObject>(
     has_big_gaps: bool,
 ) -> Result<()> {
     if objects.classify_surface(face)?.is_none() {
-        return Err(SolidError::query_missing(OP_CURVE, "the face's surface"));
+        return Err(SolidError::query(
+            OP_CURVE,
+            QueryFailure::FaceWithoutSurface,
+        ));
     }
     // IntersectEdges reads the edge/face gaps with the surface's owner cleared
     // (SmTemporaryChangeValue on m_pOwner)
@@ -2865,7 +2999,7 @@ pub(crate) mod tests {
         assert_eq!(e.kind(), crate::error::ErrorKind::Failed);
         assert!(matches!(
             e.query_failure(),
-            Some(crate::error::query::QueryFailure::Failed(_))
+            Some(QueryFailure::NoLoopClassifies)
         ));
     }
 
@@ -3149,6 +3283,10 @@ pub(crate) mod tests {
         assert!(
             matches!(&r, Err(e) if e.upstream_status() == Some(crate::error::SM_ERR_NULL_POINTER)),
             "{r:?}"
+        );
+        assert_eq!(
+            r.as_ref().err().and_then(SolidError::query_failure),
+            Some(&QueryFailure::FaceWithoutSurface)
         );
     }
 
@@ -3463,6 +3601,97 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(cc.size(), 1);
     }
+    /// A failed boundary intersection stays upstream's `SM_ERR` and keeps its cause.
+    #[test]
+    fn a_failed_boundary_intersection_keeps_its_cause() {
+        let cause = SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface);
+        // invalid input is neither a refusal nor a defect, so neither is the wrapper
+        assert!(!cause.is_refusal() && !cause.is_defect());
+        let e = boundary_not_intersected(cause);
+        assert_eq!(e.kind(), crate::error::ErrorKind::Failed);
+        assert!(!e.is_refusal());
+        assert!(!e.is_defect());
+        assert_eq!(
+            e.query_failure(),
+            Some(&QueryFailure::BoundaryNotIntersected)
+        );
+        assert_eq!(e.sm_status(), Some(crate::error::SM_ERR));
+        assert_eq!(
+            e.cause().and_then(SolidError::query_failure),
+            Some(&QueryFailure::FaceWithoutSurface)
+        );
+        let defect = crate::error::Failure::new(
+            OP_CURVE,
+            QueryFailure::Defect {
+                why: "a test defect",
+            },
+        )
+        .into_error();
+        let e = boundary_not_intersected(defect);
+        assert_eq!(e.kind(), crate::error::ErrorKind::Failed);
+        assert!(e.is_defect());
+        // a refusal cause makes the wrapper a refusal, keeping its own class
+        let refusal = SolidError::blend(
+            "blend::op",
+            crate::error::blend::BlendFailure::NoRoom(
+                crate::blend::fillet_executive::NoRoomReason::TangentContinuationEndUnsupported,
+            ),
+        );
+        assert!(refusal.is_refusal());
+        let e = boundary_not_intersected(refusal);
+        assert_eq!(e.kind(), crate::error::ErrorKind::Failed);
+        assert!(e.is_refusal() && !e.is_defect());
+    }
+
+    /// Each broken link of the caller's body the boundary walk reads is named, keeping
+    /// upstream's `SM_ERR_NULL_POINTER` (the edge use's missing edge through the
+    /// status override, as its cause defaults to `SM_ERR`).
+    #[test]
+    fn broken_boundary_links_are_named_null_pointers() {
+        let k = Kernel::default();
+        let walk = |b: &Brep, f: FaceId| {
+            let objects = Handles {
+                b,
+                source: Curve::from(Line::from_points(Vec3::ZERO, Vec3::X, 2)),
+            };
+            let mut copy = b.clone_standing_for_self().unwrap();
+            boundary_loops(
+                &k,
+                &mut SnapshotObjects::new(&objects, b, &mut copy),
+                &mut Vec::new(),
+                f,
+                true,
+            )
+            .map(|_| ())
+        };
+        let check = |r: Result<()>, want: QueryFailure| {
+            let e = r.unwrap_err();
+            assert_eq!(e.query_failure(), Some(&want), "{e:?}");
+            assert_eq!(e.sm_status(), Some(crate::error::SM_ERR_NULL_POINTER));
+            assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+        };
+
+        let mut b = Brep::new();
+        let f = square(&mut b);
+        b.face_mut(f).unwrap().faceuse = None;
+        check(walk(&b, f), QueryFailure::FaceWithoutFaceuse);
+
+        let mut b = Brep::new();
+        let f = square(&mut b);
+        b.edgeuse_mut(EdgeuseId::from_index(1)).unwrap().vertexuse = None;
+        check(walk(&b, f), QueryFailure::LoopuseWithoutVertexuse);
+
+        let mut b = Brep::new();
+        let f = square(&mut b);
+        b.vertexuse_mut(VertexuseId::from_index(2)).unwrap().vertex = None;
+        check(walk(&b, f), QueryFailure::VertexuseWithoutVertex);
+
+        let mut b = Brep::new();
+        let f = square(&mut b);
+        b.edgeuse_mut(EdgeuseId::from_index(3)).unwrap().edge = None;
+        check(walk(&b, f), QueryFailure::EdgeuseWithoutEdge);
+    }
+
     #[test]
     fn cached_boundary_views_resolve_real_edge_and_trim_handles() {
         let k = Kernel::default();

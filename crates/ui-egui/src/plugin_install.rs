@@ -3,9 +3,14 @@
 //! this question is the menu's.
 
 use serde_json::{Value, json};
-use solidcraft_ui_text::{format, tr};
+use solidcraft_ui_text::{format, tr_by_id};
 
 use crate::{SolveApp, ui_kit};
+
+/// The plugin package jobs running now, for `control.pending` and `control.running` (#20814).
+pub fn running_jobs() -> Vec<Value> {
+    crate::plugins::running_jobs()
+}
 
 /// The plugin waiting for the user's answer.
 #[derive(Default)]
@@ -13,6 +18,7 @@ pub(crate) struct State {
     pub(crate) ask: Option<Ask>,
     /// A late folder picker answer belongs only to the review that opened it.
     generation: u64,
+    pub(crate) url: Option<String>,
 }
 
 pub(crate) struct Ask {
@@ -20,6 +26,10 @@ pub(crate) struct Ask {
     /// `plugin.install`'s dry-run reply.
     pub(crate) plugin: Value,
     pub(crate) grants: solidcraft_engine::plugin::Grants,
+    /// A downloaded update of an installed plugin (`plugin_updates`).
+    pub(crate) update: bool,
+    /// URL-only provenance from the dry-run reply, never the manifest's update source.
+    pub(crate) source: Option<String>,
 }
 
 /// Whether this build installs plugins: the browser has no plugins folder.
@@ -32,19 +42,53 @@ pub fn start(app: &mut SolveApp) {
     if !available() {
         return;
     }
-    app.pick_file(tr("plugin_install.zip_kind"), &["zip"], |app, path| {
+    app.pick_file(tr!("plugin_install.zip_kind"), &["zip"], |app, path| {
         if let Some(path) = path {
             review(app, path);
         }
     });
 }
 
+/// The URL form starts the same background command and permission review as a local archive.
+fn show_url(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(mut url) = app.plugin_install.url.take() else { return };
+    let valid = !url.trim().is_empty() && !crate::plugins::busy(app);
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_plugin_install_url"), "import", tr!("plugin_install.url_title"))
+        .actions(tr!("plugin_install.url_fetch"), tr!("plugin_install.cancel"), None)
+        .show(ctx, valid, |ui| {
+            ui_kit::text(ui, tr!("plugin_install.url_label"), ui_kit::Text::Report("plugin_url_label", false));
+            let response = ui.scope(|ui| ui_kit::text_field(ui, &mut url, tr!("plugin_install.url_hint")));
+            crate::scenario::publish_target("prefs:plugins:url", response.response.rect);
+            ui_kit::text(ui, tr!("plugin_install.url_hint"), ui_kit::Text::Hint("plugin_url_hint"));
+        });
+    match action {
+        ui_kit::Action::Ok => {
+            let source = url.trim().to_string();
+            if let Err(error) = crate::plugins::start_package(
+                app,
+                "plugin.install",
+                json!({"url":source,"dry_run":true}),
+                crate::plugins::PackageAction::Describe { path: source },
+            ) {
+                app.set_status(tr!("plugin_install.failed", error = &error), true);
+            }
+        }
+        ui_kit::Action::Cancel => {}
+        _ if closed => {}
+        _ => app.plugin_install.url = Some(url),
+    }
+}
+
 /// Checks the `.zip` and asks; a `.zip` that can't be installed is said at once.
 pub(crate) fn review(app: &mut SolveApp, path: String) {
-    if let Err(error) =
-        crate::plugins::start_package(app, "plugin.install", json!({"path": path, "dry_run": true}), crate::plugins::PackageAction::Describe { path })
+    let mut params = json!({"path": path, "dry_run": true});
+    if let Some(repository) = crate::plugin_updates::repository(app, &path)
+        && let Some(fields) = params.as_object_mut()
     {
-        app.set_status(format("plugin_install.failed", &[("error", &error)]), true);
+        fields.insert("repository".into(), json!(repository));
+    }
+    if let Err(error) = crate::plugins::start_package(app, "plugin.install", params, crate::plugins::PackageAction::Describe { path }) {
+        app.set_status(tr!("plugin_install.failed", error = &error), true);
     }
 }
 
@@ -84,15 +128,25 @@ pub(crate) fn described(app: &mut SolveApp, path: String, plugin: Value) {
         memory_mib: memory_request(&plugin, app.preferences.plugin_max_memory_mib),
         input_folder: permissions.and_then(|p| p.get("input_folder")).and_then(Value::as_bool).unwrap_or(false),
     };
+    let update = match crate::plugin_updates::prepare(app, &path, &plugin) {
+        None => false,
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            let name = text(&plugin, "name");
+            app.set_status(tr!("plugin_update.failed", plugin = &name, error = &error), true);
+            return;
+        }
+    };
     // These are editable starting values, not grants for the new package. Install validates
     // every folder on its worker, including a stored folder that has since disappeared.
     app.plugin_install.generation = app.plugin_install.generation.wrapping_add(1);
-    app.plugin_install.ask = Some(Ask { path, plugin, grants });
+    let source = plugin.get("source").and_then(Value::as_str).map(str::to_owned);
+    app.plugin_install.ask = Some(Ask { path, plugin, grants, update, source });
 }
 
 fn browse_folder(app: &mut SolveApp, name: String) {
     let generation = app.plugin_install.generation;
-    app.pick_folder(move |app, path| {
+    app.pick_folder("", move |app, path| {
         if app.plugin_install.generation == generation
             && let Some(path) = path
             && let Some(ask) = app.plugin_install.ask.as_mut()
@@ -129,66 +183,169 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
     let mut lines: Vec<String> = list(permissions.and_then(|p| p.get("command_groups")))
         .iter()
         .map(|group| match group.as_str() {
-            "app" | "doc" | "file" | "plugin" => tr(&std::format!("prefs.plugin_group_{group}")).to_string(),
+            "app" | "doc" | "file" | "plugin" => tr_by_id(&std::format!("prefs.plugin_group_{group}")).to_string(),
             other => other.to_string(),
         })
         .collect();
+    for workspace in plugin.get("workspaces").and_then(Value::as_array).into_iter().flatten() {
+        let name = workspace.get("name").and_then(Value::as_str).unwrap_or_default();
+        lines.push(tr!("ui.plugin_workspace.install", name = name));
+        if workspace.get("on_enter").and_then(Value::as_str).is_some() || workspace.get("on_exit").and_then(Value::as_str).is_some() {
+            lines.push(tr!("ui.plugin_workspace.hooks").to_owned());
+        }
+    }
     for folder in permissions.and_then(|p| p.get("files")).and_then(Value::as_array).into_iter().flatten() {
         let name = folder.get("name").and_then(Value::as_str).unwrap_or_default();
         let read = folder.get("read").and_then(Value::as_bool).unwrap_or(false);
         let write = folder.get("write").and_then(Value::as_bool).unwrap_or(false);
-        let access = tr(match (read, write) {
+        let access = tr_by_id(match (read, write) {
             (true, true) => "prefs.plugin_folder_read_write",
             (false, true) => "prefs.plugin_folder_write",
             _ => "prefs.plugin_folder_read",
         });
-        lines.push(format("prefs.plugin_folder", &[("name", name), ("access", access)]));
+        lines.push(tr!("prefs.plugin_folder", name = name, access = access));
     }
     let opens = list(plugin.get("opens"));
     if !opens.is_empty() {
         let extensions = opens.iter().map(|e| std::format!(".{e}")).collect::<Vec<_>>().join(", ");
-        lines.push(format("plugin_install.opens", &[("extensions", &extensions)]));
+        lines.push(tr!("plugin_install.opens", extensions = &extensions));
     }
     let writes = list(plugin.get("writes"));
     if !writes.is_empty() {
         let extensions = writes.iter().map(|e| std::format!(".{e}")).collect::<Vec<_>>().join(", ");
-        lines.push(format("plugin_install.writes", &[("extensions", &extensions)]));
+        lines.push(tr!("plugin_install.writes", extensions = &extensions));
     }
     if permissions.and_then(|p| p.get("input_folder")).and_then(Value::as_bool).unwrap_or(false) {
-        lines.push(tr("plugin_install.input_folder").to_string());
+        lines.push(tr!("plugin_install.input_folder").to_string());
     }
     if permissions.and_then(|p| p.get("clock")).and_then(Value::as_bool).unwrap_or(false) {
-        lines.push(tr("plugin_install.clock").to_string());
+        lines.push(tr!("plugin_install.clock").to_string());
     }
     for panel in plugin.get("panels").and_then(Value::as_array).into_iter().flatten() {
         if let Some(title) = panel.get("title").and_then(Value::as_str) {
-            lines.push(format("plugin_install.panel", &[("title", title)]));
+            lines.push(tr!("plugin_install.panel", title = title));
         }
     }
     for listener in plugin.get("listeners").and_then(Value::as_array).into_iter().flatten() {
         if let Some(entry) = listener.get("entry").and_then(Value::as_str) {
-            lines.push(format("prefs.plugin_design_listener", &[("entry", entry)]));
+            lines.push(tr!("prefs.plugin_design_listener", entry = entry));
         }
     }
     let commands = list(plugin.get("commands")).len();
     match commands {
         0 => {}
-        1 => lines.push(tr("plugin_install.command_one").to_string()),
-        n => lines.push(format("plugin_install.commands", &[("count", &n.to_string())])),
+        1 => lines.push(tr!("plugin_install.command_one").to_string()),
+        n => lines.push(tr!("plugin_install.commands", count = &n.to_string())),
+    }
+    // Backgrounds for the 3D view (shaders@0.1), drawn only when picked in Preferences.
+    let shaders = list(plugin.get("shaders"));
+    if !shaders.is_empty() {
+        lines.push(tr!("plugin_install.shaders", names = &shaders.join(", ")));
+    }
+    // Colours for the ribbon and panels (shaders@0.2), also only when picked in Preferences.
+    let tints = list(plugin.get("tints"));
+    if !tints.is_empty() {
+        lines.push(tr!("plugin_install.tints", names = &tints.join(", ")));
+    }
+    let panels = list(plugin.get("panel_shaders"));
+    if !panels.is_empty() {
+        lines.push(tr!("plugin_install.panel_shaders", names = &panels.join(", ")));
+    }
+    let themes = plugin.get("themes").and_then(Value::as_array).into_iter().flatten().filter_map(|t| t.get("id").and_then(Value::as_str));
+    let themes: Vec<&str> = themes.collect();
+    if !themes.is_empty() {
+        lines.push(tr!("plugin_install.themes", names = &themes.join(", ")));
+    }
+    // Review every declaration, including capabilities a newer host might grant.
+    let granted = list(plugin.get("granted_capabilities"));
+    for capability in list(plugin.get("optional_capabilities")) {
+        let key = if granted.contains(&capability) {
+            "plugin_install.optional_capability_supported"
+        } else {
+            "plugin_install.optional_capability_unavailable"
+        };
+        lines.push(format(key, &[("capability", &capability)]));
     }
     lines
 }
 
+/// Label the action the user is confirming. A current version in the replacement receipt
+/// is the final, space-free word, even when the plugin's name has spaces (#18762).
+fn install_action(plugin: &Value) -> &'static str {
+    let Some(previous) = plugin.get("replaces").and_then(Value::as_str) else { return "plugin_install.install" };
+    if previous.split_whitespace().last() == plugin.get("version").and_then(Value::as_str) {
+        "plugin_install.replace"
+    } else {
+        "plugin_install.update"
+    }
+}
+
+/// Keep the installed and incoming versions together near the start of the confirmation,
+/// before the list of permissions a replacement will request.
+fn replacement_comparison(plugin: &Value) -> Option<String> {
+    let previous = plugin.get("replaces").and_then(Value::as_str)?;
+    let next = std::format!("{} {}", text(plugin, "name"), text(plugin, "version"));
+    Some(tr!("plugin_install.version_comparison", installed = previous, new = &next))
+}
+
+/// Compare named requests with the stored approval, not the selected host paths.
+fn permission_changes(old: &solidcraft_engine::plugin::Grants, new: &solidcraft_engine::plugin::Grants) -> (Vec<String>, Vec<String>) {
+    use std::collections::BTreeMap;
+    fn entries(grants: &solidcraft_engine::plugin::Grants) -> BTreeMap<(u8, String), String> {
+        let mut entries = BTreeMap::new();
+        for group in &grants.command_groups {
+            let label = match group.as_str() {
+                "app" | "doc" | "file" | "plugin" => solidcraft_ui_text::tr_by_id(&std::format!("prefs.plugin_group_{group}")).to_string(),
+                _ => group.clone(),
+            };
+            entries.insert((0, group.clone()), label);
+        }
+        for folder in &grants.folders {
+            // Read and write are separate permissions, including write without read.
+            for (enabled, kind, key) in [(folder.read, 1, "prefs.plugin_folder_read"), (folder.write, 2, "prefs.plugin_folder_write")] {
+                if enabled {
+                    entries.insert(
+                        (kind, folder.name.clone()),
+                        tr!("prefs.plugin_folder", name = &folder.name, access = solidcraft_ui_text::tr_by_id(key)),
+                    );
+                }
+            }
+        }
+        if grants.input_folder {
+            entries.insert((3, String::new()), tr!("plugin_install.input_folder").to_string());
+        }
+        if let Some(fuel) = grants.fuel {
+            entries.insert((4, fuel.to_string()), tr!("plugin_install.comparison_fuel", value = &fuel.to_string()));
+        }
+        if let Some(memory) = grants.memory_mib {
+            entries.insert((5, memory.to_string()), tr!("plugin_install.comparison_memory", value = &memory.to_string()));
+        }
+        entries
+    }
+    let old = entries(old);
+    let new = entries(new);
+    let added = new.iter().filter(|(key, _)| !old.contains_key(*key)).map(|(_, label)| label.clone()).collect();
+    let removed = old.iter().filter(|(key, _)| !new.contains_key(*key)).map(|(_, label)| label.clone()).collect();
+    (added, removed)
+}
+
 /// The question, while a plugin waits for it.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    show_url(app, ctx);
     let Some(mut ask) = app.plugin_install.ask.take() else { return };
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let plugin = &ask.plugin;
     let (name, version, summary) = (text(plugin, "name"), text(plugin, "version"), text(plugin, "description"));
     let replaces = plugin.get("replaces").and_then(Value::as_str).map(str::to_string);
     let lines = permission_lines(plugin);
-    let title = tr("plugin_install.title").to_string();
-    let (install, cancel) = (tr("plugin_install.install").to_string(), tr("plugin_install.cancel").to_string());
+    let changes = replaces
+        .as_ref()
+        .and_then(|_| plugin.get("id").and_then(Value::as_str))
+        .and_then(|id| app.session.plugin_state.grants.get(id))
+        .map(|old| permission_changes(old, &ask.grants));
+    let title = (if ask.update { tr!("plugin_update.title") } else { tr!("plugin_install.title") }).to_string();
+    let install = if ask.update { tr!("plugin_update.update") } else { solidcraft_ui_text::tr_by_id(install_action(plugin)) }.to_string();
+    let cancel = tr!("plugin_install.cancel").to_string();
     let valid = crate::plugins::valid_grants(&ask.grants) && !crate::plugins::busy(app);
     let can_browse = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
     let mut browse = None;
@@ -197,90 +354,113 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(&install, &cancel, None)
         .show(ctx, valid, |ui| {
             egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.55).show(ui, |ui| {
+                if let Some(source) = &ask.source {
+                    ui_kit::status_line(ui, tr!("plugin_install.custom_banner"), ui_kit::StatusTone::Warning);
+                    ui_kit::text(ui, source, ui_kit::Text::Heading("plugin_install_source"));
+                }
                 ui_kit::text(ui, &std::format!("{name} {version}"), ui_kit::Text::Heading("plugin_install_name"));
+                if let Some(comparison) = replacement_comparison(plugin) {
+                    ui_kit::text(ui, &comparison, ui_kit::Text::Report("plugin_install_version_comparison", false));
+                }
+                if replaces.is_some() {
+                    ui_kit::text(ui, tr!("plugin_install.comparison_heading"), ui_kit::Text::Heading("plugin_install_changes"));
+                    match &changes {
+                        Some((added, removed)) => {
+                            if added.is_empty() && removed.is_empty() {
+                                ui_kit::text(ui, tr!("plugin_install.comparison_unchanged"), ui_kit::Text::Hint("plugin_install_unchanged"));
+                            }
+                            for (key, lines) in [("plugin_install.comparison_added", added), ("plugin_install.comparison_removed", removed)] {
+                                for (i, line) in lines.iter().enumerate() {
+                                    ui.push_id((key, i), |ui| {
+                                        let line = format(key, &[("permission", line)]);
+                                        ui_kit::text(ui, &line, ui_kit::Text::Report("plugin_install_change", false));
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            ui_kit::text(ui, tr!("plugin_install.comparison_unavailable"), ui_kit::Text::Hint("plugin_install_unavailable"));
+                        }
+                    }
+                }
                 if !summary.is_empty() {
                     ui_kit::text(ui, &summary, ui_kit::Text::Report("plugin_install_summary", false));
                 }
-                ui_kit::text(ui, tr("plugin_install.asks"), ui_kit::Text::Report("plugin_install_asks", false));
+                ui_kit::text(ui, tr!("plugin_install.asks"), ui_kit::Text::Report("plugin_install_asks", false));
                 if lines.is_empty() && ask.grants.memory_mib.is_none() && ask.grants.fuel.is_none() {
-                    ui_kit::text(ui, tr("plugin_install.asks_nothing"), ui_kit::Text::Hint("plugin_install_nothing"));
+                    ui_kit::text(ui, tr!("plugin_install.asks_nothing"), ui_kit::Text::Hint("plugin_install_nothing"));
                 }
                 for (i, line) in lines.iter().enumerate() {
                     ui.push_id(i, |ui| ui_kit::text(ui, &std::format!("• {line}"), ui_kit::Text::Hint("plugin_install_permission")));
                 }
                 if let Some(fuel) = ask.grants.fuel {
-                    let line = format("plugin_install.fuel", &[("fuel", &fuel.to_string()), ("limit", &app.preferences.plugin_max_fuel.to_string())]);
+                    let line = tr!("plugin_install.fuel", fuel = &fuel.to_string(), limit = &app.preferences.plugin_max_fuel.to_string());
                     ui_kit::text(ui, &std::format!("• {line}"), ui_kit::Text::Hint("plugin_install_fuel"));
                 }
                 if let Some(memory) = ask.grants.memory_mib {
-                    let line = format(
-                        "plugin_install.memory",
-                        &[("memory", &memory.to_string()), ("limit", &app.preferences.plugin_max_memory_mib.to_string())],
-                    );
+                    let line = tr!("plugin_install.memory", memory = &memory.to_string(), limit = &app.preferences.plugin_max_memory_mib.to_string());
                     ui_kit::text(ui, &std::format!("• {line}"), ui_kit::Text::Hint("plugin_install_memory"));
                 }
                 for warning in list(plugin.get("param_warnings")) {
                     ui_kit::status_line(ui, &warning, ui_kit::StatusTone::Warning);
                 }
                 for grant in &mut ask.grants.folders {
-                    let access = tr(match (grant.read, grant.write) {
+                    let access = tr_by_id(match (grant.read, grant.write) {
                         (true, true) => "prefs.plugin_folder_read_write",
                         (false, true) => "prefs.plugin_folder_write",
                         _ => "prefs.plugin_folder_read",
                     });
-                    let label = format("prefs.plugin_folder", &[("name", &grant.name), ("access", access)]);
+                    let label = tr!("prefs.plugin_folder", name = &grant.name, access = access);
                     let mut path = grant.folder.display().to_string();
                     ui.push_id(&grant.name, |ui| {
                         ui_kit::row(ui, &label, |ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if can_browse && ui_kit::button(ui, tr("plugin_install.browse"), ui_kit::Button::Normal).clicked() {
+                                if can_browse && ui_kit::button(ui, tr!("plugin_install.browse"), ui_kit::Button::Normal).clicked() {
                                     browse = Some(grant.name.clone());
                                 }
-                                ui_kit::text_field(ui, &mut path, tr("prefs.plugin_folder_path"));
+                                ui_kit::text_field(ui, &mut path, tr!("prefs.plugin_folder_path"));
                             });
                         });
                     });
                     grant.folder = path.into();
                 }
                 if !ask.grants.folders.is_empty() {
-                    ui_kit::text(ui, tr("prefs.plugin_folder_note"), ui_kit::Text::Hint("plugin_folder"));
+                    ui_kit::text(ui, tr!("prefs.plugin_folder_note"), ui_kit::Text::Hint("plugin_folder"));
                 }
                 let entries: Vec<solidcraft_engine::plugin::Entry> =
                     plugin.get("entry_points").cloned().and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
                 if !entries.is_empty() {
-                    ui_kit::text(ui, tr("prefs.plugin_entries"), ui_kit::Text::Report("plugin_entries", false));
+                    ui_kit::text(ui, tr!("prefs.plugin_entries"), ui_kit::Text::Report("plugin_entries", false));
                 }
                 for entry in &entries {
                     ui_kit::text(ui, &entry.name, ui_kit::Text::Hint("plugin_entry"));
                     for slot in &entry.slots {
                         let (key, name) = match slot {
-                            solidcraft_engine::plugin::UiSlot::Menu { name } => {
+                            solidcraft_engine::plugin::UiSlot::Menu { name, .. } => {
                                 let name = match crate::plugin_slots::menu_name(name) {
-                                    Some("File") => tr("ui.file"),
-                                    Some("Help") => tr("ui.help"),
-                                    _ => tr("ui.plugins"),
+                                    Some("File") => tr!("ui.file"),
+                                    Some("Help") => tr!("ui.help"),
+                                    _ => tr!("ui.plugins"),
                                 };
                                 ("prefs.plugin_slot_menu", name.to_string())
                             }
-                            solidcraft_engine::plugin::UiSlot::Ribbon { name } => (
+                            solidcraft_engine::plugin::UiSlot::Ribbon { name, .. } => (
                                 "prefs.plugin_slot_ribbon",
                                 // A tab the app doesn't have: the entry goes in the Plugins group.
                                 crate::plugin_slots::ribbon_name(name)
-                                    .map_or_else(|| tr("ui.plugins").to_string(), |tab| crate::toolbar::ribbon_label(app, tab)),
+                                    .map_or_else(|| tr!("ui.plugins").to_string(), |tab| crate::toolbar::ribbon_label(app, tab)),
                             ),
                         };
                         ui_kit::text(ui, &format(key, &[("name", &name)]), ui_kit::Text::Hint("plugin_entry_slot"));
                     }
                     if entry.slots.is_empty() {
-                        ui_kit::text(ui, tr("prefs.plugin_slot_command"), ui_kit::Text::Hint("plugin_entry_command"));
+                        ui_kit::text(ui, tr!("prefs.plugin_slot_command"), ui_kit::Text::Hint("plugin_entry_command"));
                     }
                 }
+                // Keep the existing replacement report after entry-point details. The
+                // comparison above is additive and does not move this warning (#18762).
                 if let Some(replaces) = &replaces {
-                    ui_kit::text(
-                        ui,
-                        &format("plugin_install.replaces", &[("plugin", replaces)]),
-                        ui_kit::Text::Report("plugin_install_replaces", true),
-                    );
+                    ui_kit::text(ui, &tr!("plugin_install.replaces", plugin = replaces), ui_kit::Text::Report("plugin_install_replaces", true));
                 }
             });
         });
@@ -298,7 +478,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Installs the reviewed `.zip` with only the permissions and host folders shown in the question.
-fn install_now(app: &mut SolveApp, ask: &Ask) {
+pub(crate) fn install_now(app: &mut SolveApp, ask: &Ask) {
     let replace = ask.plugin.get("replaces").is_some_and(Value::is_string);
     let folders: Vec<Value> = ask
         .grants
@@ -310,19 +490,23 @@ fn install_now(app: &mut SolveApp, ask: &Ask) {
             })
         })
         .collect();
-    if let Err(error) = crate::plugins::start_package(
-        app,
-        "plugin.install",
-        json!({"path": ask.path, "approval": text(&ask.plugin, "approval"), "archive": text(&ask.plugin, "archive"), "replace": replace, "approve":{"command_groups":ask.grants.command_groups,"folders":folders,"fuel":ask.grants.fuel,"memory_mib":ask.grants.memory_mib,"input_folder":ask.grants.input_folder}}),
-        crate::plugins::PackageAction::Install,
-    ) {
-        app.set_status(format("plugin_install.failed", &[("error", &error)]), true);
+    let mut params = json!({"approval": text(&ask.plugin, "approval"), "archive": text(&ask.plugin, "archive"), "replace": replace, "approve":{"command_groups":ask.grants.command_groups,"folders":folders,"fuel":ask.grants.fuel,"memory_mib":ask.grants.memory_mib,"input_folder":ask.grants.input_folder}});
+    if let Some(fields) = params.as_object_mut() {
+        fields.insert(if ask.plugin.get("source").is_some() { "url" } else { "path" }.into(), json!(ask.path));
+    }
+    if let Some(repository) = crate::plugin_updates::repository(app, &ask.path)
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.insert("repository".into(), json!(repository));
+    }
+    if let Err(error) = crate::plugins::start_package(app, "plugin.install", params, crate::plugins::PackageAction::Install) {
+        app.set_status(tr!("plugin_install.failed", error = &error), true);
     }
 }
 
 pub(crate) fn installed(app: &mut SolveApp, plugin: &Value) {
     let shown = std::format!("{} {}", text(plugin, "name"), text(plugin, "version"));
-    app.set_status(format("plugin_install.done", &[("plugin", &shown)]), false);
+    app.set_status(tr!("plugin_install.done", plugin = &shown), false);
 }
 #[cfg(test)]
 mod tests {
@@ -359,6 +543,18 @@ mod tests {
     }
 
     #[test]
+    fn plugin_install_lists_workspaces_and_read_only_hooks_before_approval() {
+        crate::i18n::install();
+        let lines = permission_lines(&json!({"workspaces":[
+            {"name":"Machining", "on_enter":"refresh"}, {"name":"Review"}
+        ]}));
+        assert!(lines.iter().any(|line| line.contains("Machining")));
+        assert!(lines.iter().any(|line| line.contains("Review")));
+        assert!(lines.iter().any(|line| line == tr!("ui.plugin_workspace.hooks")));
+        assert!(permission_lines(&json!({})).is_empty());
+    }
+
+    #[test]
     fn install_review_shows_swatch_warnings_and_keeps_install_available() {
         let mut h = crate::scenario::Harness::new();
         let warning = "x-solidcraft-swatch bad.png: invalid image; swatch omitted";
@@ -384,6 +580,42 @@ mod tests {
     }
 
     #[test]
+    fn plugin_install_url_form_shows_repository_field_without_installing() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.plugin_install.url = Some("https://github.com/maker/gears".into());
+        for (size, filename) in [(egui::vec2(1280.0, 720.0), "plugin-install-url.png"), (egui::vec2(640.0, 480.0), "plugin-install-url-small.png")] {
+            let ctx = crate::fonts::test_context();
+            let mut textures = std::collections::HashMap::new();
+            for frame in 0..6 {
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                let mut output =
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
+                        crate::ui_kit::scope(ui, |ui| show(&mut h.app, ui.ctx()));
+                    });
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if frame == 5 {
+                    let text = crate::test_support::text_shapes(&output).map(|s| s.galley.text().to_owned()).collect::<Vec<_>>().join("\n");
+                    assert!(
+                        text.contains("Repository on GitHub") && text.contains("Review package") && text.contains("https://github.com/maker/gears"),
+                        "{text}"
+                    );
+                    let field = crate::scenario::rect_of("prefs:plugins:url").unwrap();
+                    assert!(bounds.contains_rect(field), "the URL field fits: {field:?}");
+                    if let Ok(directory) = std::env::var("SOLIDCRAFT_PLUGINS_EVIDENCE") {
+                        let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+                        std::fs::create_dir_all(&directory).unwrap();
+                        image.save(std::path::Path::new(&directory).join(filename)).unwrap();
+                    }
+                }
+            }
+        }
+        assert!(h.app.plugin_install.ask.is_none() && !crate::plugins::busy(&h.app));
+        assert!(h.app.session.plugin_state.packages.is_empty());
+    }
+
+    #[test]
     fn plugin_install_permissions_use_plain_words_and_exact_folder_access() {
         // Each test runs in its own process under nextest: load the catalogs, or `tr` returns ids.
         crate::i18n::install();
@@ -397,7 +629,7 @@ mod tests {
             lines,
             [
                 "Change application settings and use application diagnostics.",
-                "Open, recover or switch designs.",
+                "Open, recover or switch designs, and see where the open design is saved.",
                 "Read or write files within the approved folders.",
                 "Inspect, install, remove or run other plugins.",
                 "source (read)",
@@ -409,11 +641,101 @@ mod tests {
     }
 
     #[test]
+    fn plugin_install_review_names_all_optional_capabilities() {
+        crate::i18n::install();
+        let plugin = json!({
+            "capabilities": ["commands@0.2"],
+            "optional_capabilities": ["user-storage@0.1", "future@0.1"],
+            "granted_capabilities": ["commands@0.2", "user-storage@0.1"]
+        });
+        assert_eq!(
+            permission_lines(&plugin),
+            [
+                "Optional capability: user-storage@0.1 (supported by this app)",
+                "Optional capability: future@0.1 (not supported by this app; may be enabled by a later version)",
+            ]
+        );
+        assert!(permission_lines(&json!({"capabilities":["commands@0.2"]})).is_empty());
+    }
+
+    #[test]
     fn plugin_install_asks_for_memory_only_above_the_ceiling() {
         assert_eq!(memory_request(&json!({"limits":{"memory_mib":1024}}), 128), Some(1024));
         assert_eq!(memory_request(&json!({"limits":{"memory_mib":64}}), 128), None);
         assert_eq!(memory_request(&json!({"limits":{"memory_mib":99999}}), 128), None);
         assert_eq!(memory_request(&json!({}), 128), None);
+    }
+
+    /// A review says Update for a different incoming version, Replace for the same version,
+    /// and retains Install when no package with the id is installed (#18762).
+    #[test]
+    fn replacement_review_uses_correct_action_and_both_versions() {
+        crate::i18n::install();
+        let fresh = json!({"name":"Gear Tools","version":"2.0.0"});
+        assert_eq!(install_action(&fresh), "plugin_install.install");
+        assert!(replacement_comparison(&fresh).is_none());
+
+        let newer = json!({"name":"Gear Tools","version":"2.0.0","replaces":"Gear Tools 1.0.0"});
+        assert_eq!(install_action(&newer), "plugin_install.update");
+        let comparison = replacement_comparison(&newer).expect("two versions");
+        assert_eq!(comparison, "Installed: Gear Tools 1.0.0. Incoming: Gear Tools 2.0.0.");
+
+        let same = json!({"name":"Gear Tools","version":"2.0.0","replaces":"Gear Tools 2.0.0"});
+        assert_eq!(install_action(&same), "plugin_install.replace");
+        assert!(replacement_comparison(&same).unwrap().contains("Incoming: Gear Tools 2.0.0"));
+
+        // The actual confirmation draws the replacement text above the permissions.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.plugin_install.ask = Some(Ask { path: "unused.zip".into(), plugin: newer, grants: Default::default(), update: false, source: None });
+        let ctx = crate::fonts::test_context();
+        for frame in 0..3 {
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
+                crate::ui_kit::scope(ui, |ui| show(&mut app, ui.ctx()))
+            });
+            if frame == 2 {
+                let labels = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>().join(" ");
+                assert!(labels.contains("Update"), "the confirmation uses Update: {labels}");
+                assert!(labels.contains("Gear Tools 1.0.0") && labels.contains("Gear Tools 2.0.0"), "old and new versions: {labels}");
+            }
+            output.textures_delta.clear();
+        }
+        assert!(app.plugin_install.ask.is_some(), "review never installs without approval");
+    }
+
+    #[test]
+    fn url_review_shows_custom_banner_and_repository_but_zip_does_not() {
+        let _language = solidcraft_ui_text::scope("en");
+        let mut h = crate::scenario::Harness::new();
+        // These are the URL-only fields returned by plugin.install's dry run.
+        // A zip may name the same repository in its manifest's updates field.
+        for from_url in [true, false] {
+            let mut plugin = json!({"name":"Gears","version":"1.0.0",
+                "updates":{"github":"maker/gears"}});
+            if from_url {
+                plugin["source"] = json!("github.com/maker/gears");
+                plugin["repository"] = json!("maker/gears");
+            }
+            described(&mut h.app, "gears.zip".into(), plugin);
+            assert_eq!(h.app.plugin_install.ask.as_ref().unwrap().source.as_deref(), from_url.then_some("github.com/maker/gears"));
+            for frame in 0..3 {
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));
+                let output = h.ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(bounds),
+                        time: Some((frame + if from_url { 0 } else { 3 }) as f64 / 60.0),
+                        ..Default::default()
+                    },
+                    |ui| crate::ui_kit::scope(ui, |ui| show(&mut h.app, ui.ctx())),
+                );
+                if frame == 2 {
+                    let labels = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>().join(" ");
+                    assert_eq!(labels.contains("Not in the Workshop, not reviewed"), from_url, "{labels}");
+                    assert_eq!(labels.contains("github.com/maker/gears"), from_url, "{labels}");
+                }
+            }
+            assert!(h.app.plugin_install.ask.is_some(), "review requires approval");
+        }
     }
 
     fn review_folder_package(h: &mut crate::scenario::Harness, version: &str, files: Value) {
@@ -572,7 +894,7 @@ mod tests {
         let chosen = h.dir.join("Chosen exports");
         std::fs::create_dir(&chosen).unwrap();
         let answer = chosen.to_string_lossy().into_owned();
-        h.app.services.pick_folder = Some(Box::new(move || Box::pin(std::future::ready(Some(answer.clone())))));
+        h.app.services.pick_folder = Some(Box::new(move |_: &str| Box::pin(std::future::ready(Some(answer.clone())))));
         review_folder_package(&mut h, "0.1.0", json!([{"name":"source","read":true},{"name":"exports","write":true}]));
         h.frames(3);
         h.step(&json!({"widget":"Browse…","near":"exports (write)"})).unwrap();
@@ -581,7 +903,7 @@ mod tests {
         assert!(ask.grants.folders[0].folder.as_os_str().is_empty());
         assert_eq!(ask.grants.folders[1].folder, chosen);
         assert!(h.app.session.plugin_state.grants.is_empty(), "Browse does not approve anything");
-        h.app.services.pick_folder = Some(Box::new(|| Box::pin(std::future::ready(None))));
+        h.app.services.pick_folder = Some(Box::new(|_: &str| Box::pin(std::future::ready(None))));
         h.frames(3);
         h.step(&json!({"widget":"Browse…","near":"exports (write)"})).unwrap();
         crate::file_picker::tick(&mut h.app, &h.ctx);
@@ -602,7 +924,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
         let response = answer.clone();
-        h.app.services.pick_folder = Some(Box::new(move || {
+        h.app.services.pick_folder = Some(Box::new(move |_: &str| {
             let response = response.clone();
             Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
         }));
@@ -684,7 +1006,7 @@ mod tests {
         assert!(!crate::plugins::valid_grants(&ask.grants));
         // The screenshot shows a folder a person would pick; the install below uses the test's own folder.
         h.app.plugin_install.ask.as_mut().unwrap().grants.folders[0].folder = std::path::PathBuf::from("/home/maker/Documents/Gear exports");
-        h.app.services.pick_folder = Some(Box::new(|| Box::pin(std::future::ready(None))));
+        h.app.services.pick_folder = Some(Box::new(|_: &str| Box::pin(std::future::ready(None))));
         capture_confirm(&mut h.app);
         h.app.plugin_install.ask.as_mut().unwrap().grants.folders[0].folder = h.dir.clone();
         let ask = h.app.plugin_install.ask.take().unwrap();
@@ -719,4 +1041,29 @@ mod tests {
         assert!(h.app.status.as_ref().is_some_and(|s| s.2), "the plugin review reports the invalid archive");
         assert_eq!(h.app.docs.count(), tabs);
     }
+}
+
+#[test]
+fn permission_comparison_checks_exact_access_and_ignores_paths() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("en");
+    use solidcraft_engine::plugin::{FileGrant, Grants};
+    let old = Grants {
+        command_groups: ["doc".to_string()].into_iter().collect(),
+        folders: vec![FileGrant { name: "data".into(), folder: "/private/old".into(), read: true, write: false }],
+        ..Default::default()
+    };
+    let mut new = old.clone();
+    new.folders[0].folder = "/private/new".into();
+    assert_eq!(permission_changes(&old, &new), (vec![], vec![]));
+    new.folders[0].read = false;
+    new.folders[0].write = true;
+    new.command_groups.insert("file".into());
+    new.input_folder = true;
+    let (added, removed) = permission_changes(&old, &new);
+    assert_eq!(added.len(), 3);
+    assert_eq!(removed.len(), 1);
+    assert!(added.iter().any(|line| line.contains("data") && line.contains("write")));
+    assert!(removed[0].contains("data") && removed[0].contains("read"));
+    assert!(added.iter().chain(&removed).all(|line| !line.contains("/private/")));
 }

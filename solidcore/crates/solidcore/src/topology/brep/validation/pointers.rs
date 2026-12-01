@@ -25,7 +25,8 @@
 //! `ok_to_make_uv_trim_curve = FALSE`, so the `const` validation no longer stores a
 //! new UV trim curve on a neighbour that had none. The 3D evaluation, its drop onto
 //! the existing face and every status are kept.
-use super::{invalid, required, Object, Reports, ERROR, SUCCESS};
+use super::spatial::SpatialIndex;
+use super::{invalid, required, Object, Reports};
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
 use crate::geom::assert_array::{AssertArray, AssertReport, ReportSpec};
@@ -359,10 +360,31 @@ fn preflight(b: &Brep, r: &mut Reports<'_>, cache: &mut Lists) -> Result<bool> {
     Ok(true)
 }
 
+/// What [`validate_pointers`] concluded about a body's topology links.
+///
+/// Ordinary failed checks are reports in the report array, not a different result: a pass
+/// that only added reports is still [`PointerCheck::Passed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PointerCheck {
+    /// Every required link was walked; failed checks, if any, are in the reports.
+    Passed,
+    /// A required link was missing before the walk (the preflight, or an edgeuse owned by
+    /// nothing live), or the geometric vertex exclusion failed with no report array to hold it.
+    Failed,
+    /// The walk stopped at a missing link it had just reported, before checking the rest.
+    StoppedEarly,
+}
+
+impl PointerCheck {
+    /// Whether the check passed.
+    pub fn is_passed(self) -> bool {
+        self == PointerCheck::Passed
+    }
+}
+
 /// Runs `SmBrep::ValidatePointers`, appending its failed reports in native order.
-/// `walk` skips `CheckFace`'s loop checks, as `SM_WALK` does. The returned integer
-/// preserves native `SM_SUCCESS` (1000), required-pointer failure (1001), and the
-/// early boolean return (0). Ordinary failed checks are reports, not an error status.
+/// `walk` skips `CheckFace`'s loop checks, as `SM_WALK` does. Ordinary failed checks
+/// are reports, not a failed result; see [`PointerCheck`] for what each result means.
 /// Geometric exclusion also returns failure when the caller omits the report array.
 /// `keys` supplies the caller's topology identities used by curve-owner checks.
 /// `level` is the native `SM_LEVEL_0` through `SM_LEVEL_GIVEN` (0 through 4).
@@ -373,13 +395,18 @@ pub fn validate_pointers(
     level: u8,
     walk: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
-) -> Result<i32> {
-    Ok(validate_pointers_excluding(k, b, reports, level, walk, keys)?.0)
+) -> Result<PointerCheck> {
+    Ok(validate_pointers_excluding(k, b, reports, level, walk, keys, true)?.0)
 }
 
 /// [`validate_pointers`], also saying whether the geometric vertex exclusion (Test #82 for a
 /// vertex at or past the ratio) failed. With a report array that failure is only a report and
 /// the status stays success; `AssertValid` needs it to agree with the reports it carries.
+///
+/// Not upstream (#21105): `repair_ends` straightens an edge curve or UV trim end that turns
+/// back on itself, as upstream's `ValidatePointers` does (`N_CrvIsNotReversed` with
+/// `Fixit = TRUE`); without it the pass leaves the curve as it is and reports the end as
+/// warning 147. [`validate_pointers`], the operation, repairs; a validity check does not.
 pub(crate) fn validate_pointers_excluding(
     k: &Kernel,
     b: &mut Brep,
@@ -387,8 +414,9 @@ pub(crate) fn validate_pointers_excluding(
     level: u8,
     walk: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
-) -> Result<(i32, bool)> {
-    validate_pointers_traced(k, b, reports, level, walk, keys, &mut true)
+    repair_ends: bool,
+) -> Result<(PointerCheck, bool)> {
+    validate_pointers_traced(k, b, reports, level, walk, keys, &mut true, repair_ends)
 }
 
 /// [`validate_pointers_excluding`], also clearing `faces_whole` (not upstream) when a face's
@@ -403,7 +431,8 @@ pub(crate) fn validate_pointers_traced(
     walk: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     faces_whole: &mut bool,
-) -> Result<(i32, bool)> {
+    repair_ends: bool,
+) -> Result<(PointerCheck, bool)> {
     if level > 4 {
         return Err(invalid("invalid assert test level"));
     }
@@ -413,7 +442,7 @@ pub(crate) fn validate_pointers_traced(
     };
     let mut cache = Lists::new(b);
     if !preflight(b, &mut r, &mut cache)? {
-        return Ok((ERROR, false));
+        return Ok((PointerCheck::Failed, false));
     }
     r.check(
         b,
@@ -445,7 +474,7 @@ pub(crate) fn validate_pointers_traced(
             };
             if !ok {
                 r.check(b, 98, false, EntityRef::Edgeuse(eu))?;
-                return Ok((ERROR, false));
+                return Ok((PointerCheck::Failed, false));
             }
         }
     }
@@ -481,22 +510,30 @@ pub(crate) fn validate_pointers_traced(
         // evaluates its curves and surface (solidcore#3247)
         k.check_cancelled("topology::brep::validation::pointers::validate_pointers")?;
         let tol = b.face(f)?.tolerance;
-        let on = if crate::topology::trimming_tools::face_uv_curves_present(b, f)? {
-            &mut *b
+        // not upstream: a face whose neighbourhood passed this check on a body before
+        // passes it again ([`crate::geom::check_memo`])
+        let clean = crate::geom::check_memo::face_clean(k, f);
+        let on = if clean {
+            None
+        } else if crate::topology::trimming_tools::face_uv_curves_present(b, f)? {
+            Some(&mut *b)
         } else {
-            match &mut standing {
+            Some(match &mut standing {
                 Some(copy) => copy,
                 none => none.insert(b.clone_standing_for_self()?),
-            }
+            })
         };
-        let checked = crate::topology::trimming_tools::check_face(
-            k,
-            on,
-            f,
-            tol,
-            r.array.as_deref_mut(),
-            walk,
-        );
+        let checked = match on {
+            Some(on) => crate::topology::trimming_tools::check_face(
+                k,
+                on,
+                f,
+                tol,
+                r.array.as_deref_mut(),
+                walk,
+            ),
+            None => Ok(()),
+        };
         if let Err(e) = checked {
             if e.is_unported_or_cancelled() {
                 return Err(e);
@@ -523,7 +560,7 @@ pub(crate) fn validate_pointers_traced(
         }
         let Some(fu) = face.faceuse else {
             r.check(b, 12, false, EntityRef::Face(f))?;
-            return Ok((0, false));
+            return Ok((PointerCheck::StoppedEarly, false));
         };
         r.check(b, 13, true, EntityRef::Faceuse(fu))?;
         r.check(
@@ -534,7 +571,7 @@ pub(crate) fn validate_pointers_traced(
         )?;
         let Some(fum) = b.faceuse(fu)?.mate else {
             r.check(b, 15, false, EntityRef::Faceuse(fu))?;
-            return Ok((0, false));
+            return Ok((PointerCheck::StoppedEarly, false));
         };
         for (i, ok, owner) in [
             (16, true, EntityRef::Faceuse(fum)),
@@ -557,11 +594,11 @@ pub(crate) fn validate_pointers_traced(
         }
         let Some(s1) = b.faceuse(fu)?.shell else {
             r.check(b, 23, false, EntityRef::Faceuse(fu))?;
-            return Ok((0, false));
+            return Ok((PointerCheck::StoppedEarly, false));
         };
         let Some(s2) = b.faceuse(fum)?.shell else {
             r.check(b, 24, false, EntityRef::Faceuse(fum))?;
-            return Ok((0, false));
+            return Ok((PointerCheck::StoppedEarly, false));
         };
         for (i, ok, s) in [
             (25, true, s1),
@@ -580,11 +617,11 @@ pub(crate) fn validate_pointers_traced(
             r.check(b, 29, loop_face == f, EntityRef::Loop(l))?;
             let Some(lu) = b.loop_(l)?.loopuse else {
                 r.check(b, 30, false, EntityRef::Loop(l))?;
-                return Ok((0, false));
+                return Ok((PointerCheck::StoppedEarly, false));
             };
             let Some(lum) = b.loopuse(lu)?.mate else {
                 r.check(b, 31, false, EntityRef::Loop(l))?;
-                return Ok((0, false));
+                return Ok((PointerCheck::StoppedEarly, false));
             };
             for (i, owner) in [
                 (32, EntityRef::Loop(l)),
@@ -649,7 +686,7 @@ pub(crate) fn validate_pointers_traced(
                 }
                 if !matches!(b.loopuse(this)?.start, LoopuseStart::Edgeuse(Some(_))) {
                     r.check(b, missing, false, EntityRef::Loopuse(this))?;
-                    return Ok((0, false));
+                    return Ok((PointerCheck::StoppedEarly, false));
                 }
                 for eu in cache.walk(b, this)? {
                     r.check(b, offset, true, EntityRef::Edgeuse(eu))?;
@@ -698,7 +735,7 @@ pub(crate) fn validate_pointers_traced(
             r.check(b, 111, mated, EntityRef::Loopuse(lu))?;
         }
     }
-    check_edges(k, b, &mut r, &cache, keys)?;
+    check_edges(k, b, &mut r, &cache, keys, repair_ends)?;
     check_vertices(b, &mut r)?;
     for region in p1::regions(b, None)? {
         for &s in &b.region(region)?.shells {
@@ -769,7 +806,7 @@ pub(crate) fn validate_pointers_traced(
             let list = &b.faceuse(this)?.loopuses;
             let Some(&first) = list.first() else {
                 r.check(b, missing, false, EntityRef::Faceuse(this))?;
-                return Ok((0, false));
+                return Ok((PointerCheck::StoppedEarly, false));
             };
             r.check(
                 b,
@@ -835,9 +872,9 @@ pub(crate) fn validate_pointers_traced(
     r.failed |= !topology_intact;
     // Without a report array the status is the caller's only refusal signal.
     if exclusion_failed && r.array.is_none() {
-        return Ok((ERROR, true));
+        return Ok((PointerCheck::Failed, true));
     }
-    Ok((SUCCESS, exclusion_failed))
+    Ok((PointerCheck::Passed, exclusion_failed))
 }
 
 fn check_edges(
@@ -846,6 +883,7 @@ fn check_edges(
     r: &mut Reports<'_>,
     cache: &Lists,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
+    repair_ends: bool,
 ) -> Result<()> {
     for e in p1::edges(b, None)? {
         r.check(b, 57, true, EntityRef::Edge(e))?;
@@ -876,12 +914,16 @@ fn check_edges(
             b.tolerance() * 0.99,
             tol,
         )?;
-        let good = match check_edge_geometry(k, b, e, cache, keys) {
-            Ok(()) => true,
+        let (good, turned_back) = match check_edge_geometry(k, b, e, cache, keys, repair_ends) {
+            Ok(turned_back) => (true, turned_back),
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            Err(_) => false,
+            Err(_) => (false, false),
         };
         r.check(b, 61, good, EntityRef::Edge(e))?;
+        // Not upstream (#21105): an end that turns back is reported, not repaired
+        if turned_back {
+            r.warning(b, 147, EntityRef::Edge(e))?;
+        }
         let uses = b.edge(e)?.edgeuses.clone();
         r.check(b, 62, uses.len() % 2 == 0, EntityRef::Edge(e))?;
         let mut last = b.edgeuse(required(uses.last().copied())?)?.orientation;
@@ -1408,20 +1450,29 @@ impl Obstacle<'_> {
     }
 
     /// A box bounding the entity over `cell`, grown by its zone; `None` proves nothing.
-    fn cell_box(&self, k: &Kernel, cell: &Cell) -> Result<Option<Extent3d>> {
+    fn cell_box(
+        &self,
+        k: &Kernel,
+        cell: &Cell,
+        use_surface_cell_box: bool,
+    ) -> Result<Option<Extent3d>> {
         let (found, zone) = match (self, cell) {
             (Self::Face { surface, zone, .. }, Cell::Surface(c)) => (
-                match surface.kind() {
-                    // A plane's box over a cell is the hull of the cell's corners (the plane is
-                    // affine); its own bounding box is the whole plane.
-                    SurfaceKind::Plane(_) => plane_cell_box(k, surface, c)?,
-                    _ => exclusion_probe(surface.calculate_bounding_box(
-                        k,
-                        c,
-                        [true, false, false],
-                        true,
-                    ))?
-                    .and_then(|boxes| boxes.normal_box),
+                if use_surface_cell_box {
+                    surface_cell_box(k, surface, c)?
+                } else {
+                    match surface.kind() {
+                        // A plane's box over a cell is the hull of the cell's corners (the plane is
+                        // affine); its own bounding box is the whole plane.
+                        SurfaceKind::Plane(_) => plane_cell_box(k, surface, c)?,
+                        _ => exclusion_probe(surface.calculate_bounding_box(
+                            k,
+                            c,
+                            [true, false, false],
+                            true,
+                        ))?
+                        .and_then(|boxes| boxes.normal_box),
+                    }
                 },
                 *zone,
             ),
@@ -1506,18 +1557,45 @@ fn split_cell(cell: &Cell) -> Vec<Cell> {
 /// by boxes over pairs of pieces (the curve's, the entity's, each split in turn where its box is
 /// the larger): a pair whose boxes, the entity's grown by its zone, are `radius` apart is clear.
 /// A box that cannot be had, a piece that cannot be split or too many pairs prove nothing: false.
-fn tube_clears(
+fn tube_clears_with(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
     obstacle: &Obstacle<'_>,
     radius: f64,
+    trimmed: bool,
 ) -> Result<bool> {
     let tube = Obstacle::Edge {
         curve,
         interval: *interval,
         zone: 0.0,
     };
+    if trimmed {
+        let Some(tube_whole) = tube.cell_box(k, &tube.root(), true)? else {
+            return Ok(false);
+        };
+        if let Obstacle::Face {
+            surface,
+            domain,
+            zone,
+        } = obstacle
+        {
+            if let Some(mut whole) = exclusion_probe(surface.calculate_bounding_box(
+                k,
+                domain,
+                [true, false, false],
+                true,
+            ))?
+            .and_then(|boxes| boxes.normal_box)
+            .filter(Extent3d::is_defined)
+            {
+                whole.expand_absolute(*zone);
+                if tube_whole.min_distance(&whole) >= radius {
+                    return Ok(true);
+                }
+            }
+        }
+    }
     let mut pairs = vec![(tube.root(), obstacle.root())];
     let mut asked = 0_usize;
     while let Some((a, o)) = pairs.pop() {
@@ -1526,7 +1604,10 @@ fn tube_clears(
             return Ok(false);
         }
         asked += 1;
-        let (Some(box_a), Some(box_o)) = (tube.cell_box(k, &a)?, obstacle.cell_box(k, &o)?) else {
+        let (Some(box_a), Some(box_o)) = (
+            tube.cell_box(k, &a, trimmed)?,
+            obstacle.cell_box(k, &o, trimmed)?,
+        ) else {
             return Ok(false);
         };
         if box_a.min_distance(&box_o) >= radius {
@@ -1546,6 +1627,305 @@ fn tube_clears(
     Ok(true)
 }
 
+fn extents2d_disjoint(a: &Extent2d, b: &Extent2d) -> bool {
+    let ok = |e: &Extent2d| {
+        let (lo, hi) = (e.min(), e.max());
+        lo.x.is_finite()
+            && lo.y.is_finite()
+            && hi.x.is_finite()
+            && hi.y.is_finite()
+            && lo.x <= hi.x
+            && lo.y <= hi.y
+    };
+    ok(a)
+        && ok(b)
+        && (a.max().x < b.min().x
+            || b.max().x < a.min().x
+            || a.max().y < b.min().y
+            || b.max().y < a.min().y)
+}
+
+fn uv_box_clears_trims(
+    k: &Kernel,
+    uv_box: &Extent2d,
+    trims: &[(Curve, Extent1d)],
+    gap_boxes: &[Extent2d],
+    uv_trim_pad: f64,
+) -> Result<bool> {
+    for gb in gap_boxes {
+        let expanded = Extent2d::from_bounds(
+            gb.min().x - uv_trim_pad,
+            gb.min().y - uv_trim_pad,
+            gb.max().x + uv_trim_pad,
+            gb.max().y + uv_trim_pad,
+        );
+        if !extents2d_disjoint(uv_box, &expanded) {
+            return Ok(false);
+        }
+    }
+    for (trim_curve, trim_ivl) in trims {
+        let mut tcells = vec![*trim_ivl];
+        let mut asked = 0_usize;
+        while let Some(cell) = tcells.pop() {
+            k.check_cancelled("topology::brep::validation::tube_clearance")?;
+            if asked >= 256 {
+                return Ok(false);
+            }
+            asked += 1;
+            let Some(b3) = exclusion_probe(trim_curve.certified_bounding_box(k, &cell))?
+                .flatten()
+                .filter(Extent3d::is_defined)
+            else {
+                return Ok(false);
+            };
+            let eb = Extent2d::from_bounds(
+                b3.min().x - uv_trim_pad,
+                b3.min().y - uv_trim_pad,
+                b3.max().x + uv_trim_pad,
+                b3.max().y + uv_trim_pad,
+            );
+            if extents2d_disjoint(uv_box, &eb) {
+                continue;
+            }
+            let halves = split_cell(&Cell::Curve(cell));
+            if halves.is_empty() {
+                return Ok(false);
+            }
+            for h in halves {
+                if let Cell::Curve(hc) = h {
+                    tcells.push(hc);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Certified check that `curve` (tube radius `radius`) clears trimmed planar face `f` when the
+/// untrimmed `uv_domain` check in `tube_clears` was inconclusive (e.g., an edge inside a cutout).
+fn planar_trimmed_face_clears(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    surface: &Surface,
+    curve: &Curve,
+    interval: &Extent1d,
+    radius: f64,
+) -> Result<bool> {
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(false);
+    };
+    let (domain, face_tol) = {
+        let face = b.face(f)?;
+        (face.uv_domain, face.tolerance)
+    };
+    let face_zone = tol::zone_tol3d(k, face_tol);
+
+    let pos = plane.position();
+    let uv_scale = plane.uv_scale();
+    let o = pos.origin();
+    let eu = pos.x_axis() * uv_scale.x;
+    let ev = pos.y_axis() * uv_scale.y;
+    if ![o, eu, ev]
+        .iter()
+        .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+    {
+        return Ok(false);
+    }
+    let cross = eu.cross(ev);
+    let cross_len = cross.length();
+    let a = eu.dot(eu);
+    let b_dot = eu.dot(ev);
+    let c = ev.dot(ev);
+    let det = a * c - b_dot * b_dot;
+    if !(cross_len > 0.0 && det > 0.0 && cross_len.is_finite() && det.is_finite()) {
+        return Ok(false);
+    }
+    let n = cross / cross_len;
+    let u_scale = (c / det).sqrt();
+    let v_scale = (a / det).sqrt();
+    if !(u_scale.is_finite() && v_scale.is_finite()) {
+        return Ok(false);
+    }
+
+    let loopuses = crate::topology::face::p4::upward_loopuses(b, f, false, None)?;
+    if loopuses.is_empty() {
+        return Ok(false);
+    }
+    let mut trims = Vec::new();
+    let mut gap_boxes = Vec::new();
+    for lu in loopuses {
+        let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start else {
+            return Ok(false);
+        };
+        let mut eus = Vec::new();
+        let mut cur = start;
+        let mut steps = 0_usize;
+        loop {
+            if steps >= MAX_WALK {
+                return Ok(false);
+            }
+            steps += 1;
+            eus.push(cur);
+            let Some(next) = eu1::ccw_edgeuse(b, cur)? else {
+                return Ok(false);
+            };
+            cur = next;
+            if cur == start {
+                break;
+            }
+        }
+        for &loop_eu in &eus {
+            let (Some(trim), _) = eu1::uv_trim_curve(b, loop_eu)? else {
+                return Ok(false);
+            };
+            let ivl = trim.natural_interval();
+            trims.push((trim.clone(), ivl));
+        }
+        let Some(&last_eu) = eus.last() else {
+            return Ok(false);
+        };
+        let mut prev_eu = last_eu;
+        for &curr_eu in &eus {
+            let Some(prev_eval) = exclusion_probe(eu3::normalized_evaluate(
+                k, b, prev_eu, 1.0, true, false, false,
+            ))?
+            else {
+                return Ok(false);
+            };
+            let Some(curr_eval) = exclusion_probe(eu3::normalized_evaluate(
+                k, b, curr_eu, 0.0, true, false, false,
+            ))?
+            else {
+                return Ok(false);
+            };
+            let (pp, cp) = (prev_eval.point, curr_eval.point);
+            if !(pp.x.is_finite() && pp.y.is_finite() && cp.x.is_finite() && cp.y.is_finite()) {
+                return Ok(false);
+            }
+            let p0 = Point2::new(pp.x, pp.y);
+            let p1 = Point2::new(cp.x, cp.y);
+            if p0 != p1 {
+                gap_boxes.push(Extent2d::from_points(p0, p1));
+            }
+            prev_eu = curr_eu;
+        }
+    }
+
+    let pad_3d = radius + face_zone;
+    let pad_u = pad_3d * u_scale * (1.0 + 1e-11) + 1e-11;
+    let pad_v = pad_3d * v_scale * (1.0 + 1e-11) + 1e-11;
+    let uv_trim_pad = face_zone * u_scale.max(v_scale) + 1e-9;
+
+    let project_box_to_plane = |bbox: &Extent3d| -> Option<(Extent2d, f64, f64)> {
+        let (lo, hi) = (bbox.min(), bbox.max());
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        let mut max_abs = 1.0_f64;
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    let d = Vec3::new(x, y, z) - o;
+                    let z_c = d.dot(n);
+                    let du = d.dot(eu);
+                    let dv = d.dot(ev);
+                    let u_c = (du * c - dv * b_dot) / det;
+                    let v_c = (a * dv - b_dot * du) / det;
+                    if !(z_c.is_finite() && u_c.is_finite() && v_c.is_finite()) {
+                        return None;
+                    }
+                    u_min = u_min.min(u_c);
+                    u_max = u_max.max(u_c);
+                    v_min = v_min.min(v_c);
+                    v_max = v_max.max(v_c);
+                    z_min = z_min.min(z_c);
+                    z_max = z_max.max(z_c);
+                    max_abs = max_abs.max(d.x.abs()).max(d.y.abs()).max(d.z.abs());
+                }
+            }
+        }
+        let eps_z = max_abs * 1e-11;
+        let eps_u = max_abs * u_scale * 1e-11 + 1e-12;
+        let eps_v = max_abs * v_scale * 1e-11 + 1e-12;
+        Some((
+            Extent2d::from_bounds(u_min - eps_u, v_min - eps_v, u_max + eps_u, v_max + eps_v),
+            z_min - eps_z,
+            z_max + eps_z,
+        ))
+    };
+
+    let mut cells = vec![*interval];
+    let mut asked = 0_usize;
+    while let Some(cell) = cells.pop() {
+        k.check_cancelled("topology::brep::validation::tube_clearance")?;
+        if asked >= 256 {
+            return Ok(false);
+        }
+        asked += 1;
+        let Some(box_c) = exclusion_probe(curve.certified_bounding_box(k, &cell))?
+            .flatten()
+            .filter(Extent3d::is_defined)
+        else {
+            return Ok(false);
+        };
+        let Some((uv_c, z_min, z_max)) = project_box_to_plane(&box_c) else {
+            return Ok(false);
+        };
+        if z_min >= pad_3d || z_max <= -pad_3d {
+            continue;
+        }
+        let uv_expanded = Extent2d::from_bounds(
+            uv_c.min().x - pad_u,
+            uv_c.min().y - pad_v,
+            uv_c.max().x + pad_u,
+            uv_c.max().y + pad_v,
+        );
+        if extents2d_disjoint(&uv_expanded, &domain) {
+            continue;
+        }
+        if uv_box_clears_trims(k, &uv_expanded, &trims, &gap_boxes, uv_trim_pad)? {
+            let mid = Point2::new(
+                0.5 * (uv_expanded.min().x + uv_expanded.max().x),
+                0.5 * (uv_expanded.min().y + uv_expanded.max().y),
+            );
+            let mut pc = PointClassification::<EntityRef>::new(face_tol);
+            let classified = k.with_held_trim_raise_ref(|k| {
+                exclusion_probe(crate::query::face::p2::point_classify(
+                    k,
+                    b,
+                    f,
+                    mid,
+                    &mut pc,
+                    crate::query::face::p2::PointClassifyOptions {
+                        use_uv_classification: true,
+                        ..Default::default()
+                    },
+                ))
+            })?;
+            if classified.is_some()
+                && matches!(
+                    pc.point_class(),
+                    PointClassType::Unknown | PointClassType::Nothing
+                )
+            {
+                continue;
+            }
+        }
+        let (lo, hi) = (cell.min(), cell.max());
+        let mid_t = 0.5 * (lo + hi);
+        if !(lo.is_finite() && hi.is_finite() && lo < mid_t && mid_t < hi) {
+            return Ok(false);
+        }
+        cells.push(Extent1d::from_min_max(lo, mid_t));
+        cells.push(Extent1d::from_min_max(mid_t, hi));
+    }
+    Ok(true)
+}
+
 /// Whether the tolerance tube of edge `e` (radius its stored tolerance) may reach an entity it
 /// does not bound, as the vertex ball is held to the same ([`vertex_ball_reaches`]): every face
 /// and edge that is not `e`, a face of `e`, or incident to an end vertex of `e` (which meet its
@@ -1556,6 +1936,20 @@ fn tube_clears(
 ///
 /// As [`vertex_ball_reaches`].
 pub fn edge_tube_reaches(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    edge_tube_reaches_with(k, b, e, false)
+}
+
+/// Variant of [`edge_tube_reaches`] for tolerance healing that also proves clearance on curved
+/// faces with tight whole-face boxes and on planar faces outside trimmed loops.
+///
+/// # Errors
+///
+/// As [`edge_tube_reaches`].
+pub fn edge_tube_reaches_trimmed(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    edge_tube_reaches_with(k, b, e, true)
+}
+
+fn edge_tube_reaches_with(k: &Kernel, b: &mut Brep, e: EdgeId, trimmed: bool) -> Result<bool> {
     let data = b.edge(e)?;
     let (radius, interval) = (data.tolerance, data.interval);
     let Some(curve) = data.curve.clone() else {
@@ -1595,7 +1989,13 @@ pub fn edge_tube_reaches(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
             domain,
             zone,
         };
-        if !tube_clears(k, &curve, &interval, &obstacle, radius)? {
+        if !tube_clears_with(k, &curve, &interval, &obstacle, radius, trimmed)? {
+            if trimmed
+                && matches!(surface.kind(), SurfaceKind::Plane(_))
+                && planar_trimmed_face_clears(k, b, f, &surface, &curve, &interval, radius)?
+            {
+                continue;
+            }
             return Ok(true);
         }
     }
@@ -1622,7 +2022,7 @@ pub fn edge_tube_reaches(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
             interval: data.interval,
             zone: tol::zone_tol3d(k, data.tolerance),
         };
-        if !tube_clears(k, &curve, &interval, &obstacle, radius)? {
+        if !tube_clears_with(k, &curve, &interval, &obstacle, radius, trimmed)? {
             return Ok(true);
         }
     }
@@ -1745,13 +2145,74 @@ fn check_vertex_clearance(
     if vertices.is_empty() {
         return Ok(());
     }
+    let mut vertex_balls = Vec::new();
+    let mut vertex_boxes = Vec::new();
+    for &v in vertices {
+        let vertex = b.vertex(v)?;
+        let point = vertex.point;
+        let radius = vertex.tolerance;
+        let bbox = (point.x.is_finite()
+            && point.y.is_finite()
+            && point.z.is_finite()
+            && radius.is_finite()
+            && radius >= 0.0)
+            .then(|| {
+                let bounds = |c: f64| {
+                    let margin = radius + 4.0 * f64::EPSILON * (c.abs() + radius);
+                    (c - margin, c + margin)
+                };
+                let (x0, x1) = bounds(point.x);
+                let (y0, y1) = bounds(point.y);
+                let (z0, z1) = bounds(point.z);
+                Extent3d::from_bounds(x0, y0, z0, x1, y1, z1)
+            });
+        vertex_balls.push((point, radius));
+        vertex_boxes.push(bbox);
+    }
+    let vertex_index = SpatialIndex::new(vertex_boxes);
     let mut caches = FaceCaches::new();
     let mut neighbourhoods = BTreeMap::new();
     let mut excluded = BTreeSet::new();
     for f in b.face_list().to_vec() {
+        k.check_cancelled("topology::brep::validation::vertex_exclusion")?;
+        if b.face(f)?.surface.is_none() {
+            // The missing surface has already been reported by the pointer check.
+            continue;
+        }
+        let bbox = exclusion_probe(crate::query::face::p1::calculate_bounding_box(
+            k, &mut *b, f, false,
+        ))?
+        .filter(Extent3d::is_defined);
+        let candidates = match bbox {
+            Some(bounds) => vertex_index.boxes_in_box(&bounds, 0.0),
+            None => (0..vertices.len()).collect(),
+        };
+        let active: Vec<usize> = candidates
+            .into_iter()
+            .filter(|&idx| {
+                let (Some(&v), Some(&(point, radius))) = (vertices.get(idx), vertex_balls.get(idx))
+                else {
+                    return false;
+                };
+                if excluded.contains(&v) {
+                    return false;
+                }
+                // Proven clear: the face's box is at least the ball's radius away.
+                !bbox.is_some_and(|bounds| box_distance(&bounds, point) >= radius)
+            })
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
         let incident: BTreeSet<_> = crate::topology::face::p4::vertices(b, f, None, false, None)?
             .into_iter()
             .collect();
+        if active
+            .iter()
+            .all(|&idx| vertices.get(idx).is_none_or(|v| incident.contains(v)))
+        {
+            continue;
+        }
         let face_edges = crate::topology::face::p4::edges(b, f, None, false, None)?;
         let mut vertex_loops = Vec::new();
         for lu in crate::topology::face::p4::upward_loopuses(b, f, false, None)? {
@@ -1762,23 +2223,16 @@ fn check_vertex_clearance(
             }
         }
         let Some(surface) = b.face(f)?.surface.as_ref() else {
-            // The missing surface has already been reported by the pointer check.
             continue;
         };
         let surface = exclusion_probe(surface.clone_for_evaluation())?;
-        let bbox = exclusion_probe(crate::query::face::p1::calculate_bounding_box(
-            k, &mut *b, f, false,
-        ))?
-        .filter(Extent3d::is_defined);
-        for &v in vertices {
+        for idx in active {
             k.check_cancelled("topology::brep::validation::vertex_exclusion")?;
-            if incident.contains(&v) || excluded.contains(&v) {
+            let (Some(&v), Some(&(point, radius))) = (vertices.get(idx), vertex_balls.get(idx))
+            else {
                 continue;
-            }
-            let point = b.vertex(v)?.point;
-            let radius = b.vertex(v)?.tolerance;
-            // Proven clear: the face's box is at least the ball's radius away.
-            if bbox.is_some_and(|bbox| box_distance(&bbox, point) >= radius) {
+            };
+            if incident.contains(&v) || excluded.contains(&v) {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = neighbourhoods.entry(v) {
@@ -1855,8 +2309,7 @@ fn check_vertex_clearance(
         }
     }
     for e in b.edge_list().to_vec() {
-        let first = edge::vertex(b, e)?;
-        let last = edge::other_vertex(b, e, first)?;
+        k.check_cancelled("topology::brep::validation::vertex_exclusion")?;
         let data = b.edge(e)?;
         let Some(curve) = data.curve.as_ref() else {
             continue;
@@ -1868,19 +2321,41 @@ fn check_vertex_clearance(
                 bbox.expand_absolute(tol::zone_tol3d(k, data.tolerance));
                 bbox
             });
-        for &v in vertices {
+        let candidates = match bbox {
+            Some(bounds) => vertex_index.boxes_in_box(&bounds, 0.0),
+            None => (0..vertices.len()).collect(),
+        };
+        let active: Vec<usize> = candidates
+            .into_iter()
+            .filter(|&idx| {
+                let (Some(&v), Some(&(point, radius))) = (vertices.get(idx), vertex_balls.get(idx))
+                else {
+                    return false;
+                };
+                if excluded.contains(&v) {
+                    return false;
+                }
+                !bbox.is_some_and(|bounds| box_distance(&bounds, point) >= radius)
+            })
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        let first = edge::vertex(b, e)?;
+        let last = edge::other_vertex(b, e, first)?;
+        for idx in active {
             k.check_cancelled("topology::brep::validation::vertex_exclusion")?;
-            if Some(v) == first || Some(v) == last || excluded.contains(&v) {
+            let (Some(&v), Some(&(point, radius))) = (vertices.get(idx), vertex_balls.get(idx))
+            else {
                 continue;
-            }
-            let vertex = b.vertex(v)?;
-            if bbox.is_some_and(|bbox| box_distance(&bbox, vertex.point) >= vertex.tolerance) {
+            };
+            if Some(v) == first || Some(v) == last || excluded.contains(&v) {
                 continue;
             }
             let drop = exclusion_probe(curve.drop_point(
                 k,
                 &data.interval,
-                vertex.point,
+                point,
                 None,
                 b.tolerance(),
                 None,
@@ -1891,7 +2366,7 @@ fn check_vertex_clearance(
                 excluded.insert(v);
                 continue;
             };
-            if drop.distance <= vertex.tolerance {
+            if drop.distance <= radius {
                 if let std::collections::btree_map::Entry::Vacant(entry) = neighbourhoods.entry(v) {
                     let Some(local) = exclusion_probe(vertex_neighbourhood_edges(k, b, v))? else {
                         report_vertex_exclusion(b, r, v, EntityRef::Edge(e), None)?;
@@ -1908,14 +2383,7 @@ fn check_vertex_clearance(
                 }
                 report_vertex_exclusion(b, r, v, EntityRef::Edge(e), Some(drop.distance))?;
                 excluded.insert(v);
-            } else if !curve_clears(
-                k,
-                curve,
-                &data.interval,
-                data.tolerance,
-                vertex.point,
-                vertex.tolerance,
-            )? {
+            } else if !curve_clears(k, curve, &data.interval, data.tolerance, point, radius)? {
                 // the solve found no contact but boxes cannot prove there is none
                 report_vertex_exclusion(b, r, v, EntityRef::Edge(e), None)?;
                 excluded.insert(v);
@@ -2001,36 +2469,10 @@ fn first_fundamental_form(
 /// fork's `PassesReverseDirectionCheckOn`): a trim whose end the surface cannot
 /// evaluate is left unfixed, and a 3D curve takes the plain test.
 fn fix_reversed_on(k: &Kernel, c: &mut Curve, surface: Option<&Surface>) -> Result<()> {
-    use crate::curve::curve::CurveKind;
     let owner = c.owner();
     let edge_zone_tol_3d = c.owner_zone_tol_3d();
-    let base = match c.kind_mut() {
-        CurveKind::BSpline(base) => base,
-        CurveKind::Line(line) => {
-            if line.base().gw_nurb().is_none() {
-                line.make_nurb()?;
-            }
-            line.base_mut()
-        }
-        CurveKind::Ellipse(ellipse) => {
-            if ellipse.base().gw_nurb().is_none() {
-                ellipse.make_nurb_owned_with_edge_tol(k, owner, edge_zone_tol_3d)?;
-            }
-            ellipse.base_mut()
-        }
-        CurveKind::Hyperbola(h) => {
-            if h.base().gw_nurb().is_none() {
-                h.make_nurb(owner)?;
-            }
-            h.base_mut()
-        }
-        CurveKind::Parabola(p) => {
-            if p.base().gw_nurb().is_none() {
-                p.make_nurb(owner)?;
-            }
-            p.base_mut()
-        }
-        _ => return Ok(()),
+    let Some(base) = nurb_base(k, c, owner, edge_zone_tol_3d)? else {
+        return Ok(());
     };
     let surface = surface.filter(|_| base.dim == 2);
     let points = base.get_or_create_gw_nurb()?.cpts_mut();
@@ -2064,6 +2506,74 @@ fn fix_reversed_on(k: &Kernel, c: &mut Curve, surface: Option<&Surface>) -> Resu
         }
     }
     Ok(())
+}
+
+/// The curve base [`fix_reversed_on`] straightens, with its NURB made first where it has
+/// none (a line's, or a conic's for its owner `owner` and the owner's zone tolerance
+/// `edge_zone_tol_3d`); `None` for a curve kind it leaves as it is.
+fn nurb_base<'c>(
+    k: &Kernel,
+    c: &'c mut Curve,
+    owner: Option<crate::geom::object::ObjectRef>,
+    edge_zone_tol_3d: Option<f64>,
+) -> Result<Option<&'c mut crate::nurbs::b_spline_curve::p1::BSplineCurve>> {
+    use crate::curve::curve::CurveKind;
+    Ok(Some(match c.kind_mut() {
+        CurveKind::BSpline(base) => base,
+        CurveKind::Line(line) => {
+            if line.base().gw_nurb().is_none() {
+                line.make_nurb()?;
+            }
+            line.base_mut()
+        }
+        CurveKind::Ellipse(ellipse) => {
+            if ellipse.base().gw_nurb().is_none() {
+                ellipse.make_nurb_owned_with_edge_tol(k, owner, edge_zone_tol_3d)?;
+            }
+            ellipse.base_mut()
+        }
+        CurveKind::Hyperbola(h) => {
+            if h.base().gw_nurb().is_none() {
+                h.make_nurb(owner)?;
+            }
+            h.base_mut()
+        }
+        CurveKind::Parabola(p) => {
+            if p.base().gw_nurb().is_none() {
+                p.make_nurb(owner)?;
+            }
+            p.base_mut()
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Not upstream (#21105): whether [`fix_reversed_on`] would straighten an end of `c`,
+/// judged without writing to it. A check reports a turned-back end instead of repairing
+/// it: the curve's own NURB is read, and a curve without one is judged on a copy given
+/// the NURB the repair would make (from `c`'s owner, which the copy does not keep).
+fn ends_turned_back(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<bool> {
+    use crate::curve::curve::CurveKind;
+    let base = match c.kind() {
+        CurveKind::BSpline(base) => base,
+        CurveKind::Line(line) => line.base(),
+        CurveKind::Ellipse(ellipse) => ellipse.base(),
+        CurveKind::Hyperbola(h) => h.base(),
+        CurveKind::Parabola(p) => p.base(),
+        _ => return Ok(false),
+    };
+    if let Some(nurb) = base.gw_nurb() {
+        let surface = surface.filter(|_| base.dim == 2);
+        return Ok(turned_ends(k, nurb.cpts(), surface)?.is_some_and(|t| t.contains(&true)));
+    }
+    let mut copy = c.clone();
+    let Some(base) = nurb_base(k, &mut copy, c.owner(), c.owner_zone_tol_3d())? else {
+        return Ok(false);
+    };
+    // (the dimension as `fix_reversed_on` reads it: after the NURB is made)
+    let surface = surface.filter(|_| base.dim == 2);
+    let points = base.get_or_create_gw_nurb()?.cpts();
+    Ok(turned_ends(k, points, surface)?.is_some_and(|t| t.contains(&true)))
 }
 
 /// Which ends (`[start, end]`) of the control polygon `points` turn back, as
@@ -2159,14 +2669,15 @@ fn check_edge_geometry(
     e: EdgeId,
     cache: &Lists,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
-) -> Result<()> {
+    repair_ends: bool,
+) -> Result<bool> {
     let primary = required(b.edge(e)?.edgeuses.first().copied())?;
     let eu = if b.edgeuse(primary)?.orientation == OrientType::Same {
         primary
     } else {
         required(cache.mate(b, primary, false)?)?
     };
-    edge_geometry(k, b, e, eu, false, keys)
+    edge_geometry(k, b, e, eu, false, repair_ends, keys)
 }
 
 /// `SmEdge::ValidateGeometry(bFixTolerances)` (CO-PORTED by unit
@@ -2190,7 +2701,7 @@ pub(crate) fn validate_geometry(
     } else {
         required(eu1::mate(b, primary)?)?
     };
-    edge_geometry(k, b, e, eu, fix_tolerances, keys)
+    edge_geometry(k, b, e, eu, fix_tolerances, true, keys).map(|_| ())
 }
 
 /// The body of `SmEdge::ValidateGeometry(bFixTolerances)` from the edge use `eu` the
@@ -2198,27 +2709,51 @@ pub(crate) fn validate_geometry(
 /// tolerances allow, but closer than 100 vertex tolerances, grows the vertex tolerance
 /// to twice the gap instead of failing, and a UV trim curve whose interval differs from
 /// the edge's is reparameterized to it.
+///
+/// Not upstream (#21105): a curve end that turns back on itself (`N_CrvIsNotReversed`,
+/// which upstream calls with `Fixit = TRUE`) is straightened only with `repair_ends`, as
+/// upstream's `ValidateGeometry` and `ValidatePointers` do; a validity check (`repair_ends`
+/// false) leaves the curve as it is and returns whether the edge curve or a UV trim has
+/// such an end, for the check to report as a warning (upstream logs `SM_ERR_WARNING` and
+/// returns success either way).
 fn edge_geometry(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
     eu: EdgeuseId,
     fix_tolerances: bool,
+    repair_ends: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
-) -> Result<()> {
+) -> Result<bool> {
     let vu = required(b.edgeuse(eu)?.vertexuse)?;
     let start = required(b.vertexuse(vu)?.vertex)?;
     let end = required(edge::other_vertex(b, e, Some(start))?)?;
-    if reversed_needs_fix(k, required(b.edge(e)?.curve.as_ref())?, None)? {
+    // not upstream: an edge whose neighbourhood passed this check on a body before, with
+    // no report and no warning, gives the same geometry answers and has no end that turns
+    // back ([`crate::geom::check_memo`]); only its curve's owner is checked again
+    if !fix_tolerances && !repair_ends && crate::geom::check_memo::edge_clean(k, e) {
+        let curve = required(b.edge(e)?.curve.as_ref())?;
+        if curve.owner() != Some(keys(EntityRef::Edge(e))) {
+            return Err(crate::SolidError::topology(
+                super::OP,
+                crate::error::topology::TopologyFailure::CurveNotOwnedByEdge,
+            ));
+        }
+        return Ok(false);
+    }
+    let mut turned_back = false;
+    if !repair_ends {
+        turned_back |= ends_turned_back(k, required(b.edge(e)?.curve.as_ref())?, None)?;
+    } else if reversed_needs_fix(k, required(b.edge(e)?.curve.as_ref())?, None)? {
         fix_reversed(k, required(b.edge_mut(e)?.curve.as_mut())?)?;
     }
     let curve = required(b.edge(e)?.curve.as_ref())?;
     // The owner naming scheme belongs to the caller; the type and edge-owner
     // identity resolved by that caller are kept by the curve itself.
     if curve.owner() != Some(keys(EntityRef::Edge(e))) {
-        return Err(crate::SolidError::topology_failed(
+        return Err(crate::SolidError::topology(
             super::OP,
-            "the edge's curve is not owned by the edge",
+            crate::error::topology::TopologyFailure::CurveNotOwnedByEdge,
         ));
     }
     let ivl = b.edge(e)?.interval;
@@ -2232,9 +2767,12 @@ fn edge_geometry(
                 let zone = tol::zone_tol3d(k, dist * 2.0);
                 crate::topology::vertex::set_tolerance(b, v, zone, true, true)?;
             } else {
-                return Err(crate::SolidError::topology_failed(
+                return Err(crate::SolidError::topology(
                     super::OP,
-                    "the edge's end is farther from its vertex than their tolerances",
+                    crate::error::topology::TopologyFailure::EdgeEndOffVertex {
+                        distance: dist,
+                        tolerance: v_tol + b.edge(e)?.tolerance,
+                    },
                 ));
             }
         }
@@ -2281,7 +2819,9 @@ fn edge_geometry(
             }
             // not upstream (WR-406, #891): the turn judged on the face's surface
             let surface = required(b.face(f)?.surface.as_ref())?.clone_for_evaluation()?;
-            if reversed_needs_fix(k, trim, Some(&surface))? {
+            if !repair_ends {
+                turned_back |= ends_turned_back(k, trim, Some(&surface))?;
+            } else if reversed_needs_fix(k, trim, Some(&surface))? {
                 fix_reversed_on(
                     k,
                     required(b.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
@@ -2290,13 +2830,14 @@ fn edge_geometry(
             }
         }
     }
-    Ok(())
+    Ok(turned_back)
 }
 
 #[cfg(test)]
 mod issue_891_tests {
     use super::*;
     use crate::curve::curve::{Curve, CurveKind};
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::p1::{
         BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
     };
@@ -2311,8 +2852,8 @@ mod issue_891_tests {
         let point = |deg: f64, scale: f64| {
             let t = deg.to_radians();
             Vec3::new(
-                (cx + scale * r * t.cos()) / 60.0,
-                (cy + scale * r * t.sin()) / 4.0,
+                (cx + scale * r * det::cos(t)) / 60.0,
+                (cy + scale * r * det::sin(t)) / 4.0,
                 0.0,
             )
         };
@@ -2397,6 +2938,40 @@ mod issue_891_tests {
             ..Kernel::default()
         };
         assert!(reversed_needs_fix(&off, &trim(), Some(&plane)).unwrap());
+    }
+
+    /// A curve end off its vertex by more than the vertex's and the edge's tolerance fails
+    /// as `EdgeEndOffVertex` with that gap and that tolerance, and `fix_tolerances` does
+    /// not grow a vertex 100 tolerances or more away (review of #21132).
+    #[test]
+    fn an_edge_end_off_its_vertex_reports_the_gap_and_the_tolerance() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 2.0, 3.0, 4.0)
+            .unwrap();
+        let e = b.edge_list()[0];
+        let owner = b.owner_identity(EntityRef::Edge(e));
+        let keys = move |_: EntityRef| owner;
+        validate_geometry(&k, &mut b, e, false, &keys).unwrap();
+        let v = b.edge(e).unwrap().vertices[0];
+        let tolerance = b.vertex(v).unwrap().tolerance + b.edge(e).unwrap().tolerance;
+        let gap = 0.25;
+        let moved = b.vertex(v).unwrap().point + Vec3::new(0.0, 0.0, gap);
+        b.vertex_mut(v).unwrap().point = moved;
+        for fix in [false, true] {
+            let e = validate_geometry(&k, &mut b, e, fix, &keys).unwrap_err();
+            let Some(&crate::error::topology::TopologyFailure::EdgeEndOffVertex {
+                distance,
+                tolerance: exceeded,
+            }) = e.topology_failure()
+            else {
+                panic!("{e:?}");
+            };
+            assert!((distance - gap).abs() < 1e-9, "{distance}");
+            assert_eq!(exceeded, tolerance);
+            assert!(distance > exceeded);
+            assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
+            assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
+        }
     }
 
     #[test]
@@ -2765,7 +3340,7 @@ mod issue_891_tests {
 
     /// `ValidatePointers` on [`half_disc`]: its status and the arc trims' middle
     /// control points before and after.
-    fn validate_half_disc() -> (i32, Vec<Vec3>, Vec<Vec3>) {
+    fn validate_half_disc() -> (PointerCheck, Vec<Vec3>, Vec<Vec3>) {
         let mut k = Kernel::default();
         let mut b = half_disc(&mut k);
         let before = rational_trim_middles(&mut b);
@@ -2782,7 +3357,7 @@ mod issue_891_tests {
     #[test]
     fn issue_891_kernel_fix_keeps_the_exact_trim() {
         let (status, before, after) = validate_half_disc();
-        assert_eq!(status, SUCCESS);
+        assert_eq!(status, PointerCheck::Passed);
         assert_eq!(before.len(), 2);
         assert_eq!(after, before);
         assert_eq!(after[0], middle_control_point(&mut trim()));
@@ -2976,10 +3551,10 @@ mod issue_891_tests {
                 .collect()
         }
 
-        type ReversalRun = (i32, Vec<EdgeuseId>, Vec<(EdgeuseId, Vec<Vec3>)>);
+        type ReversalRun = (PointerCheck, Vec<EdgeuseId>, Vec<(EdgeuseId, Vec<Vec3>)>);
 
         struct Run {
-            status: i32,
+            status: PointerCheck,
             before: Vec<EdgeuseId>,
             after: Vec<EdgeuseId>,
             arc_before: Vec<(EdgeuseId, Vec<Vec3>)>,
@@ -3029,7 +3604,7 @@ mod issue_891_tests {
             }
 
             let no_new = run();
-            assert_eq!(no_new.status, SUCCESS);
+            assert_eq!(no_new.status, PointerCheck::Passed);
 
             // No chord trim is made, and nothing present is removed.
             assert_eq!(
@@ -3088,7 +3663,7 @@ mod issue_891_tests {
         fn wr446_all_trims_present_is_inert() {
             let (s0, t0, g0) = all_present_run();
             let (s1, t1, g1) = all_present_run();
-            assert_eq!(s0, SUCCESS);
+            assert_eq!(s0, PointerCheck::Passed);
             assert_eq!(s0, s1);
             assert_eq!(t0, t1);
             assert_eq!(g0, g1);
@@ -3104,7 +3679,7 @@ mod issue_891_tests {
             let before = b.edgeuses().iter().count();
             let mut reports = AssertArray::new();
             let status = validate_pointers(&k, &mut b, Some(&mut reports), 2, true, &key).unwrap();
-            assert_eq!(status, SUCCESS);
+            assert_eq!(status, PointerCheck::Passed);
             assert!(reports.is_empty(), "{:?}", reports.reports());
             assert!(
                 trimmed_edgeuses(&b).is_empty(),
@@ -3112,5 +3687,235 @@ mod issue_891_tests {
             );
             assert_eq!(b.edgeuses().iter().count(), before);
         }
+    }
+
+    #[test]
+    fn spatial_index_wide_vertex_clearance_passes_clear_and_catches_reaching() {
+        use crate::curve::line::Line;
+        use crate::topology::brep::p5::create_wire_edge_from_curve;
+
+        let mut k = Kernel::default();
+        let mut body =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 4.0, 4.0, 4.0)
+                .unwrap();
+        // Add 10 separated wire edges spaced along y so the SpatialIndex builds a multi-node tree.
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        for i in 0..10u32 {
+            let y = 10.0 + f64::from(i) * 3.0;
+            let line = Line::create_line_segment(
+                3,
+                Vec3::new(0.0, y, 0.0),
+                Vec3::new(2.0, y, 0.0),
+                Some(&interval),
+            )
+            .unwrap();
+            create_wire_edge_from_curve(&mut k, &mut body, Curve::from(line), interval).unwrap();
+        }
+        // Body tolerance 5e-4 -> wide_vertex_limit is 0.5, GROWTH_PAST_RATIO * limit is 1.0.
+        body.set_tolerance(5e-4);
+        let all_vertices = body.vertex_list().to_vec();
+        for &v in &all_vertices {
+            body.vertex_mut(v).unwrap().tolerance = 0.75;
+        }
+        let mut array = AssertArray::new();
+        let mut reports = Reports {
+            array: Some(&mut array),
+            failed: false,
+        };
+        check_vertex_exclusion(&k, &mut body, &mut reports).unwrap();
+        assert!(
+            !reports.failed,
+            "clear wide vertices should pass: {:?}",
+            array.reports()
+        );
+
+        // Add a separate wire edge 0.5 units from box vertex (0, 0, 0) so only that wide vertex
+        // reaches it.
+        let near = Line::create_line_segment(
+            3,
+            Vec3::new(-0.5, 0.0, 0.0),
+            Vec3::new(-0.5, 0.0, 1.0),
+            Some(&interval),
+        )
+        .unwrap();
+        create_wire_edge_from_curve(&mut k, &mut body, Curve::from(near), interval).unwrap();
+        let mut array = AssertArray::new();
+        let mut reports = Reports {
+            array: Some(&mut array),
+            failed: false,
+        };
+        check_vertex_exclusion(&k, &mut body, &mut reports).unwrap();
+        assert!(reports.failed);
+        assert!(
+            array.reports().iter().any(|report| report.test_index == 82),
+            "expected Test #82 clearance failure: {:?}",
+            array.reports()
+        );
+    }
+
+    #[test]
+    fn edge_tube_clears_curved_face_whose_whole_box_overlaps_edge() {
+        use crate::curve::line::Line;
+
+        let mut k = Kernel::default();
+        let cyl = crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 10.0, 10.0)
+            .unwrap();
+        let cyl_face = cyl
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                matches!(
+                    cyl.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .expect("cylindrical face");
+        let face = cyl.face(cyl_face).unwrap();
+        let surface = face
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let obstacle = Obstacle::Face {
+            surface: &surface,
+            domain: face.uv_domain,
+            zone: tol::zone_tol3d(&k, face.tolerance),
+        };
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let line = Line::create_line_segment(
+            3,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 9.0),
+            Some(&interval),
+        )
+        .unwrap();
+        let curve = Curve::from(line);
+        assert!(
+            tube_clears_with(&k, &curve, &interval, &obstacle, 0.05, true).unwrap(),
+            "axis line is 10 mm from cylinder wall and must clear 0.05 mm tube"
+        );
+        assert!(
+            !tube_clears_with(&k, &curve, &interval, &obstacle, 10.5, true).unwrap(),
+            "10.5 mm tube must reach cylinder wall"
+        );
+    }
+
+    #[test]
+    fn edge_tube_clears_planar_face_when_edge_sits_outside_trims_and_catches_interior() {
+        use crate::curve::line::Line;
+        use crate::topology::brep::p5::create_wire_edge_from_curve;
+
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let bottom = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                let face = b.face(f).unwrap();
+                let s = face.surface.as_ref().unwrap();
+                if !matches!(s.kind(), SurfaceKind::Plane(_)) {
+                    return false;
+                }
+                let o = s.evaluate_point(&k, Point2::ZERO).unwrap();
+                let du = s.evaluate_point(&k, Point2::new(1.0, 0.0)).unwrap() - o;
+                let dv = s.evaluate_point(&k, Point2::new(0.0, 1.0)).unwrap() - o;
+                let n = du.cross(dv);
+                let nl = n.length();
+                nl > 0.0 && (n.z / nl).abs() > 0.99 && o.z < 0.0 + 1e-6
+            })
+            .expect("bottom horizontal planar face");
+        crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, bottom, false, None).unwrap();
+        let verts = crate::topology::face::p4::vertices(&b, bottom, None, false, None).unwrap();
+        let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut z0 = 0.0;
+        for v in verts {
+            let p = b.vertex(v).unwrap().point;
+            xmin = xmin.min(p.x);
+            xmax = xmax.max(p.x);
+            ymin = ymin.min(p.y);
+            ymax = ymax.max(p.y);
+            z0 = p.z;
+        }
+        let dom = b.face(bottom).unwrap().uv_domain;
+        let widened = Extent2d::from_bounds(
+            dom.min().x - 20.0,
+            dom.min().y - 20.0,
+            dom.max().x + 20.0,
+            dom.max().y + 20.0,
+        );
+        {
+            let face_mut = b.face_mut(bottom).unwrap();
+            face_mut.uv_domain = widened;
+            let s = face_mut.surface.as_mut().unwrap();
+            if let SurfaceKind::Plane(p) = s.kind() {
+                let mut p = p.clone();
+                p.adjust_step_uv_domain(&widened).unwrap();
+                *s = Surface::from(p);
+            }
+        }
+
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let add_wire = |k: &mut Kernel, b: &mut Brep, p0: Vec3, p1: Vec3| {
+            let line = Line::create_line_segment(3, p0, p1, Some(&interval)).unwrap();
+            let e = create_wire_edge_from_curve(k, b, Curve::from(line), interval).unwrap();
+            b.edge_mut(e).unwrap().tolerance = 0.01;
+            e
+        };
+        let y_mid = 0.5 * (ymin + ymax);
+        let e_ext = add_wire(
+            &mut k,
+            &mut b,
+            Vec3::new(xmin - 5.0, ymin + 1.0, z0 + 0.001),
+            Vec3::new(xmin - 5.0, ymax - 1.0, z0 + 0.001),
+        );
+        let e_int = add_wire(
+            &mut k,
+            &mut b,
+            Vec3::new(0.5 * (xmin + xmax), ymin + 1.0, z0 + 0.001),
+            Vec3::new(0.5 * (xmin + xmax), y_mid - 1.0, z0 + 0.001),
+        );
+        let e_cross = add_wire(
+            &mut k,
+            &mut b,
+            Vec3::new(xmin - 3.0, ymax - 1.0, z0 + 0.001),
+            Vec3::new(0.5 * (xmin + xmax), ymax - 1.0, z0 + 0.001),
+        );
+
+        let surf = b
+            .face(bottom)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let obstacle = Obstacle::Face {
+            surface: &surf,
+            domain: widened,
+            zone: tol::zone_tol3d(&k, b.face(bottom).unwrap().tolerance),
+        };
+        let ext_curve = b.edge(e_ext).unwrap().curve.clone().unwrap();
+        assert!(
+            !tube_clears_with(&k, &ext_curve, &interval, &obstacle, 0.01, true).unwrap(),
+            "untrimmed widened domain must overlap e_ext so planar_trimmed_face_clears runs"
+        );
+        assert!(
+            !edge_tube_reaches_trimmed(&k, &mut b, e_ext).unwrap(),
+            "exterior wire edge outside trims must clear bottom face"
+        );
+        assert!(
+            edge_tube_reaches_trimmed(&k, &mut b, e_int).unwrap(),
+            "interior wire edge inside trims must reach bottom face"
+        );
+        assert!(
+            edge_tube_reaches_trimmed(&k, &mut b, e_cross).unwrap(),
+            "crossing wire edge must reach bottom face"
+        );
     }
 }

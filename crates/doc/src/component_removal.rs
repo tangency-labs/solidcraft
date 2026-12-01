@@ -1,6 +1,7 @@
 //! Removing a component tree: its components, the features made in them, their placements, and
 //! every assembly record that refers to them.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::{DocError, Document, FeatureKind, Result};
@@ -21,6 +22,18 @@ pub struct RemovedTree {
 }
 
 impl Document {
+    /// The assembly built at the current history position. A copy when necessary leaves the
+    /// original occurrence and assembly records intact for later reactivation.
+    pub fn active_assembly(&self) -> Cow<'_, Document> {
+        let inactive = self.inactive_pattern_occurrences();
+        if inactive.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let mut active = self.clone();
+        active.remove_occurrences(&inactive);
+        Cow::Owned(active)
+    }
+
     /// Did feature `f` make the component tree it sits at the top of: an inserted file
     /// (`Feature::inserted`) or a linked design's bodies? Deleting it then removes that tree.
     pub fn feature_owns_component(&self, f: &crate::Feature) -> bool {
@@ -31,22 +44,76 @@ impl Document {
 
     /// Remove component `root` with every component inside it, the features made in them, their
     /// occurrences, the joints, motion links, joint origins, contact sets, motion keys and
-    /// exploded moves that refer to those occurrences, the bodies' component assignments, and the
-    /// components' standard-part, link, appearance and configuration records.
+    /// exploded moves that refer to those occurrences, the bodies' component assignments, materials
+    /// and appearances, and the components' standard-part, link, appearance and configuration
+    /// records.
     ///
     /// Refused (nothing changes) for the design itself, an unknown component, or a tree that
     /// supplies a body transfer recorded outside it.
     pub fn remove_component_tree(&mut self, root: u64) -> Result<RemovedTree> {
+        self.remove_tree(root, false)
+    }
+
+    /// Remove everything inside component `root` as [`Self::remove_component_tree`] does, but keep
+    /// `root` itself, its placements, its link and its place in the design: the components and
+    /// features made in it, their occurrences, and the records that refer to them go. A linked
+    /// board that is read again is rebuilt in the component it had.
+    pub fn remove_component_contents(&mut self, root: u64) -> Result<RemovedTree> {
+        self.remove_tree(root, true)
+    }
+
+    fn remove_tree(&mut self, root: u64, keep_root: bool) -> Result<RemovedTree> {
         if root == 0 {
             return Err(DocError::Invalid("the design itself can't be deleted".into()));
         }
         if !self.components.iter().any(|c| c.id == root) {
             return Err(DocError::Unknown(format!("component {root}")));
         }
-        let tree: BTreeSet<u64> = self.components.iter().filter(|c| self.component_within(c.id, root)).map(|c| c.id).collect();
-        let kept = self.components_kept_by_outside_placements(root, &tree);
-        let components: Vec<u64> = self.components.iter().map(|c| c.id).filter(|c| tree.contains(c) && !kept.contains(c)).collect();
-        let inside: BTreeSet<u64> = components.iter().copied().collect();
+        self.remove_trees(&BTreeSet::from([root]), keep_root)
+    }
+
+    /// The components inside any of `roots`, those included: found in one walk down from them,
+    /// where asking each component of the design whether it is inside would search the design
+    /// for each.
+    pub fn components_within(&self, roots: &BTreeSet<u64>) -> BTreeSet<u64> {
+        let mut children: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
+        for c in &self.components {
+            children.entry(c.parent).or_default().push(c.id);
+        }
+        let mut inside: BTreeSet<u64> = BTreeSet::new();
+        let mut todo: Vec<u64> = roots.iter().copied().filter(|root| *root != 0 && self.components.iter().any(|c| c.id == *root)).collect();
+        while let Some(id) = todo.pop() {
+            if inside.insert(id) {
+                todo.extend(children.get(&id).into_iter().flatten().copied());
+            }
+        }
+        inside
+    }
+
+    /// [`Self::remove_component_tree`] for every one of `roots` at once: one pass over the
+    /// design, however many they are. The design itself and unknown components among them are
+    /// passed over.
+    pub fn remove_component_trees(&mut self, roots: &BTreeSet<u64>) -> Result<RemovedTree> {
+        self.remove_trees(roots, false)
+    }
+
+    /// The removal behind [`Self::remove_component_trees`], one root at a time or several at
+    /// once. `keep_root` keeps the one root of [`Self::remove_component_contents`] and its
+    /// placements, and takes everything inside it.
+    fn remove_trees(&mut self, roots: &BTreeSet<u64>, keep_root: bool) -> Result<RemovedTree> {
+        let tree = self.components_within(roots);
+        let mut kept: BTreeSet<u64> = BTreeSet::new();
+        for root in roots {
+            kept.extend(self.components_kept_by_outside_placements(*root, &tree));
+        }
+        let components: Vec<u64> =
+            self.components.iter().map(|c| c.id).filter(|c| tree.contains(c) && !kept.contains(c) && !(keep_root && roots.contains(c))).collect();
+        let removed_components: BTreeSet<u64> = components.iter().copied().collect();
+        // What the removal reaches into: the components that go and, when they stay, the roots.
+        let mut inside: BTreeSet<u64> = removed_components.clone();
+        if keep_root {
+            inside.extend(roots.iter().copied());
+        }
         if self.features.iter().any(|feature| {
             !inside.contains(&feature.component)
                 && matches!(&feature.kind, FeatureKind::BodyTransfer { from, to, .. } if inside.contains(from) || inside.contains(to))
@@ -56,10 +123,12 @@ impl Document {
             ));
         }
         let features: Vec<u64> = self.features.iter().filter(|f| inside.contains(&f.component)).map(|f| f.id).collect();
+        let feature_bodies: Vec<(u64, Vec<String>)> =
+            self.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
         let deleted = if features.is_empty() { Vec::new() } else { self.delete_features(&features)? };
 
         let occurrences: BTreeSet<u64> =
-            self.occurrences.iter().filter(|o| inside.contains(&o.component) || inside.contains(&o.parent)).map(|o| o.id).collect();
+            self.occurrences.iter().filter(|o| removed_components.contains(&o.component) || inside.contains(&o.parent)).map(|o| o.id).collect();
         // Linked parts this removal leaves without a placement: they go too.
         let orphans: Vec<u64> = self
             .links
@@ -73,19 +142,53 @@ impl Document {
             .collect();
         let joints = self.remove_occurrences(&occurrences);
 
-        let bodies: BTreeSet<String> = self.body_components.iter().filter(|(_, c)| inside.contains(*c)).map(|(name, _)| name.clone()).collect();
+        let mut bodies: BTreeSet<String> = self.body_components.iter().filter(|(_, c)| inside.contains(*c)).map(|(name, _)| name.clone()).collect();
         self.body_components.retain(|_, c| !inside.contains(c));
+        let surviving: BTreeSet<String> =
+            self.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(self.body_components.keys().cloned()).collect();
+        {
+            let deleted_ids: BTreeSet<u64> = deleted.iter().copied().collect();
+            for (id, names) in feature_bodies {
+                if deleted_ids.contains(&id) {
+                    for name in names {
+                        if !name.is_empty() && !surviving.contains(&name) {
+                            bodies.insert(name);
+                        }
+                    }
+                }
+            }
+        }
         self.body_offsets.retain(|name, _| !bodies.contains(name));
+        let gone = |name: &str| bodies.contains(name) && !surviving.contains(name);
+        self.materials.retain(|name, _| !gone(name));
+        self.appearances.bodies.retain(|name, _| !gone(name));
+        self.appearances.faces.retain(|face| !gone(&face.body));
+        self.collision_shapes.retain(|name, _| !gone(name));
+        self.edgeless_bodies.retain(|name| !gone(name));
+        self.print_faces.retain(|name, _| !gone(name));
+        self.plastic.assigned.retain(|name, _| !gone(name));
         // A kept component sat under the tree it was made in: it moves up to the component the
-        // removed root sat in, which is left (read before the root goes).
-        let up = self.components.iter().find(|c| c.id == root).map_or(0, |c| c.parent);
-        self.components.retain(|c| !inside.contains(&c.id));
-        for c in self.components.iter_mut().filter(|c| kept.contains(&c.id) && inside.contains(&c.parent)) {
-            c.parent = up;
+        // removed root sat in, which is left (read before the root goes) — or into the root
+        // itself when that one stays.
+        let ups: std::collections::BTreeMap<u64, u64> = roots
+            .iter()
+            .map(|root| (*root, if keep_root { *root } else { self.components.iter().find(|c| c.id == *root).map_or(0, |c| c.parent) }))
+            .collect();
+        let mut kept_up: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        for c in self.components.iter().filter(|c| kept.contains(&c.id) && inside.contains(&c.parent)) {
+            if let Some(up) = ups.iter().find(|(root, _)| self.component_within(c.id, **root)).map(|(_, up)| *up) {
+                kept_up.insert(c.id, up);
+            }
+        }
+        self.components.retain(|c| !removed_components.contains(&c.id));
+        for c in self.components.iter_mut() {
+            if let Some(up) = kept_up.get(&c.id) {
+                c.parent = *up;
+            }
         }
         self.assembly.rigid_groups.retain(|g| !inside.contains(&g.component));
-        self.parts.retain(|c, _| !inside.contains(c));
-        self.links.retain(|c, _| !inside.contains(c));
+        self.parts.retain(|c, _| !removed_components.contains(c));
+        self.links.retain(|c, _| !removed_components.contains(c));
         self.remove_configuration_components(&components);
         let mut removed =
             RemovedTree { components, features, deleted, occurrences: occurrences.into_iter().collect(), joints: joints.into_iter().collect() };
@@ -130,13 +233,7 @@ impl Document {
     /// either side on one (with those joints' motion links and motion keys), the joint origins
     /// on them, their places in contact sets and their exploded moves. Returns the joints removed.
     pub fn remove_occurrences(&mut self, occurrences: &BTreeSet<u64>) -> BTreeSet<u64> {
-        let joints: BTreeSet<u64> = self
-            .assembly
-            .joints
-            .iter()
-            .filter(|j| j.a.occurrences().chain(j.b.occurrences()).any(|o| occurrences.contains(&o)))
-            .map(|j| j.id)
-            .collect();
+        let joints: BTreeSet<u64> = self.assembly.joints.iter().filter(|j| j.uses_any_occurrence(occurrences)).map(|j| j.id).collect();
         for group in &mut self.timeline_groups {
             group.joints.retain(|id| !joints.contains(id));
         }
@@ -156,7 +253,19 @@ impl Document {
         for group in &mut assembly.rigid_groups {
             group.members.retain(|o| !occurrences.contains(o));
         }
+        let gone = |p: &crate::joints::PlacedPose| {
+            occurrences.contains(&p.occurrence) || occurrences.contains(&p.inner) || p.through.iter().any(|under| occurrences.contains(under))
+        };
+        assembly.poses.retain(|p| !gone(p));
+        for tree in self.links.values_mut().filter_map(|link| link.tree.as_mut()) {
+            tree.flexible.retain(|occurrence, _| !occurrences.contains(occurrence));
+            tree.nested.retain(|occurrence| !occurrences.contains(occurrence));
+        }
         self.occurrences.retain(|o| !occurrences.contains(&o.id));
+        if !joints.is_empty() {
+            let removed: Vec<u64> = joints.iter().copied().collect();
+            self.remove_configuration_joints(&removed);
+        }
         joints
     }
 }

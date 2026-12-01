@@ -31,6 +31,9 @@
 //! skips the features it has not reached, and the kernel starts no further boolean
 //! ([`solidcraft_engine::doc::progress`]); what it computed after that is not kept. One running
 //! on the window thread can't be cancelled.
+//!
+//! In a configured native host, Form CAD reads share an immutable producer input and a bounded
+//! awaiting queue regardless of the agent preference, including when the answer slots are full.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -98,6 +101,7 @@ const AHEAD_AREAS: &[&str] = &[
     "explode",
     "expr",
     "face",
+    "frame",
     "joint",
     "material",
     "mesh",
@@ -119,19 +123,25 @@ const NAMES_A_FILE: &[&str] = &["path", "paths", "file", "files", "dir", "folder
 const ANSWERED_ON_A_COPY: &[&str] = &[
     "file.export",
     "file.export_3mf",
+    "file.export_mjcf",
     "file.export_obj",
     "file.export_sdf",
     "file.export_step",
     "file.export_stl",
     "file.export_urdf",
+    "file.export_urdf_options",
     "file.save_mesh",
+    "frame.export_cope_dxf",
 ];
 
 /// Commands that only read the design, which can take long on a large one (a measure of every
 /// body, an inspection that measures them, #4604; a clearance or interference check of every pair
-/// of bodies, minutes on an assembly of 150): they run on a copy too, whatever the preference,
-/// since an answer from the design as it was when asked has no order to keep.
+/// of bodies, minutes on an assembly of 150; exact hidden-line drawing views of a thousand-body
+/// assembly, #20484): they run on a copy too, whatever the preference, since an answer from the
+/// design as it was when asked has no order to keep.
 const READ_ON_A_COPY: &[&str] = &[
+    "drawing.scene",
+    "drawing.view.snapshot",
     "model.mesh",
     "plugin.inspect",
     // Compiles the package's component to check it: tens of seconds for a large importer.
@@ -141,6 +151,10 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.clearance",
     "inspect.interference",
     "inspect.parameter_variants",
+    // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
+    // took the window thread minutes, so the window stopped answering and the app was closed
+    // as not responding (#15333).
+    "motion.interference",
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
@@ -148,6 +162,98 @@ const READ_ON_A_COPY: &[&str] = &[
 
 /// Exports and readings computing at once; more run here.
 const MAX_ANSWERING: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FORM_VALIDATION_WAITING: usize = 256;
+
+#[cfg(not(target_arch = "wasm32"))]
+const FORM_VALIDATION: &str = "form.prototype.validate";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_form_validation(req: &ControlRequest) -> bool {
+    matches!(req.method.as_str(), "engine.execute" | "command")
+        && req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str).and_then(spec_id) == Some(FORM_VALIDATION)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type FormInput = solidcraft_engine::forms_prototype::validation::Input;
+#[cfg(not(target_arch = "wasm32"))]
+type FormStamp = solidcraft_engine::forms_prototype::validation::Stamp;
+#[cfg(not(target_arch = "wasm32"))]
+type AnswerTask = Box<dyn FnOnce() -> Option<Value> + Send>;
+#[cfg(not(target_arch = "wasm32"))]
+type AnswerChannel = Option<Receiver<Option<Value>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+enum FormValidationSource {
+    /// None pins the absence of a Form at receipt, rather than targeting a later one.
+    Ready(Option<Arc<FormInput>>),
+    Preparing(FormStamp),
+}
+
+/// Read requests waiting for their producer snapshot or a bounded answer slot.
+/// A ready input stays pinned even if the live document changes afterwards.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct FormValidationRequest {
+    req: ControlRequest,
+    params: Value,
+    level: solidcraft_engine::schema::ParamCheck,
+    echo: Option<solidcraft_engine::schema::ParamCheck>,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    source: FormValidationSource,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validation_reply(result: solidcraft_engine::Result<Value>, echo: Option<solidcraft_engine::schema::ParamCheck>) -> Value {
+    let mut reply = match result {
+        Ok(value) => json!({"ok":true,"result":value}),
+        Err(error) => json!({"ok":false,"error":error.to_string()}),
+    };
+    if let Some(level) = echo {
+        reply["param_check"] = json!(level.name());
+    }
+    reply
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validation_failed(req: &ControlRequest, echo: Option<solidcraft_engine::schema::ParamCheck>, message: impl Into<String>) {
+    if req.refuse_cancelled_chat() {
+        return;
+    }
+    let reply = if req.ticket.back() {
+        validation_reply(Err(solidcraft_engine::EngineError::Other(message.into())), echo)
+    } else {
+        stopped_reply(FORM_VALIDATION, false)
+    };
+    let _ = req.reply.send(reply);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn refuse_cancelled_validation(req: &ControlRequest) -> bool {
+    if req.refuse_cancelled_chat() {
+        return true;
+    }
+    if req.ticket.is_cancelled() {
+        let _ = req.reply.send(stopped_reply(FORM_VALIDATION, false));
+        return true;
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_validation(
+    params: &Value,
+    level: solidcraft_engine::schema::ParamCheck,
+    echo: Option<solidcraft_engine::schema::ParamCheck>,
+    input: Option<Arc<FormInput>>,
+) -> Value {
+    let result = solidcraft_engine::schema::run_read_query_checked(level, params, FORM_VALIDATION, || {
+        let args: solidcraft_engine::schema::forms_prototype::Validate =
+            serde_json::from_value(params.clone()).map_err(|error| solidcraft_engine::EngineError::Other(error.to_string()))?;
+        let input = input.ok_or_else(|| solidcraft_engine::EngineError::Other("create a Form first".into()))?;
+        Ok(json!(input.check(&args)?))
+    });
+    validation_reply(result, echo)
+}
 
 /// How often a design change is computed again because the design changed under it before it
 /// runs here anyway.
@@ -192,6 +298,13 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
     }
 }
 
+/// An `engine.execute` of `document.list`, in any spelling the engine takes: it only reads which
+/// designs are open, so it answers while a file loads or a save is written.
+pub(crate) fn lists_designs(req: &ControlRequest) -> bool {
+    matches!(req.method.as_str(), "engine.execute" | "command")
+        && executed(&req.params).and_then(|(command, _)| spec_id(command)) == Some("document.list")
+}
+
 /// Requests that change the design: they wait while one computes.
 pub(crate) fn changes_the_design(method: &str) -> bool {
     matches!(
@@ -227,6 +340,9 @@ enum Work {
     Ahead { commands: Vec<(String, Value)>, doc: Arc<solidcraft_engine::doc::Document>, revision: u64, tries: u8, kept: Arc<KeptResults> },
     /// Run on a copy; the reply comes from there.
     Answer { inspection: Option<(u64, usize)> },
+    /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
+    #[cfg(not(target_arch = "wasm32"))]
+    FormValidation { replied: bool },
     /// External code executes once on its worker. Stale/cancelled results are discarded.
     Plugin {
         prepared: Receiver<Result<solidcraft_engine::ComputedCommands, String>>,
@@ -234,6 +350,10 @@ enum Work {
         grants: std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>,
         limits: solidcraft_engine::plugin::HostLimits,
         level: Option<solidcraft_engine::schema::ParamCheck>,
+        /// What the plugin reports as it runs (`control.progress`): its step and how far, in per cent.
+        progress: Arc<Progress>,
+        /// The plugin's name and the entry's, for the operations panel.
+        names: (String, String),
     },
 }
 
@@ -251,6 +371,14 @@ pub struct ControlJob {
     steps: Option<Arc<Steps>>,
 }
 
+/// Which foreground job queue owns a control request: external/shared MCP (`App`) or per-tab
+/// Assistant (`Chat`, which moves with its tab on switch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobTarget {
+    App,
+    Chat,
+}
+
 impl ControlJob {
     fn poll(&self) -> Option<Option<Value>> {
         match self.done.try_recv() {
@@ -259,14 +387,97 @@ impl ControlJob {
             Err(TryRecvError::Empty) => None,
         }
     }
+
+    /// Promote an in-flight cursor `Ahead` evaluation into a standalone `ControlJob` when its
+    /// owning tab moves to the background.
+    pub(crate) fn from_ahead(req: ControlRequest, ahead: Ahead) -> Self {
+        ControlJob {
+            req,
+            work: Work::Ahead { commands: ahead.commands, doc: ahead.doc, revision: ahead.revision, tries: ahead.tries, kept: ahead.kept },
+            done: ahead.done,
+            started: ahead.started,
+            label: ahead.label,
+            steps: Some(ahead.steps),
+        }
+    }
+
+    /// Return this job's request to a held queue if it was not cancelled meanwhile.
+    pub(crate) fn into_requeued_request(self) -> Option<ControlRequest> {
+        if let Some(steps) = &self.steps {
+            steps.progress.cancel();
+        }
+        if let Work::Plugin { progress, .. } = &self.work {
+            progress.cancel();
+        }
+        if self.req.ticket.wait_again() {
+            self.req.started.store(false, Ordering::Relaxed);
+            Some(self.req)
+        } else {
+            let writes_file = matches!(self.work, Work::Plugin { .. });
+            let _ = self.req.reply.send(stopped_reply(&self.label, writes_file));
+            None
+        }
+    }
+
+    /// Stop the worker and refuse the request when its owning tab closes or is replaced.
+    pub(crate) fn cancel_for_close(self) {
+        self.req.ticket.stop();
+        if let Some(steps) = &self.steps {
+            steps.progress.cancel();
+        }
+        if let Work::Plugin { progress, .. } = &self.work {
+            progress.cancel();
+        }
+        let _ = self.req.reply.send(crate::control::cancelled_chat_response());
+    }
+
+    /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
+    /// tab switch: keep an in-flight `Ahead` job aligned with the new view revision.
+    pub(crate) fn view_changed(&mut self, before: u64, after: u64) {
+        if let Work::Ahead { revision, .. } = &mut self.work
+            && *revision == before
+        {
+            *revision = after;
+        }
+    }
 }
 
 /// Most steps still to come that the agent row's tooltip lists: a 100-step batch must not fill
 /// the screen.
 pub(crate) const MAX_NEXT_SHOWN: usize = 12;
 
+/// A plugin run's names in the operations panel: the plugin's and the entry's, from the dialog that
+/// runs it, else the plugin's folder and the entry as the request names them (an agent's run).
+fn plugin_names(app: &SolveApp, params: &Value) -> (String, String) {
+    let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+    let entry = params.get("entry").and_then(Value::as_str).unwrap_or_default();
+    if let Some(dialog) = app.plugin_menu.dialogs.iter().find(|d| d.plugin.path == path && d.entry == entry) {
+        return (dialog.plugin.name.clone(), dialog.label.clone());
+    }
+    let folder = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    (folder, entry.to_string())
+}
+
+/// "Gears: Pocket", with the step the plugin reports ("Gears: Pocket, roughing"). A plugin with
+/// one command titles it with the plugin's own name: that name is said once.
+fn plugin_label((plugin, entry): &(String, String), step: Option<&str>) -> String {
+    let step = step.map(str::trim).filter(|s| !s.is_empty());
+    match step {
+        _ if entry.is_empty() || entry == plugin => match step {
+            Some(step) => tr!("operations.plugin_job", plugin = plugin, entry = step),
+            None => plugin.clone(),
+        },
+        Some(step) => tr!("operations.plugin_job_step", plugin = plugin, entry = entry, step = step),
+        None => tr!("operations.plugin_job", plugin = plugin, entry = entry),
+    }
+}
+
 fn label(app: &SolveApp, command: &str) -> String {
-    crate::agent_label::name_in(solidcraft_ui_text::Locale::for_language(&app.preferences.language), command)
+    label_for(&app.preferences.language, command)
+}
+
+fn label_for(language: &str, command: &str) -> String {
+    crate::agent_label::name_in(solidcraft_ui_text::Locale::for_language(language), command)
 }
 
 /// Run `f` on a worker thread (with the request's folder scope, stopping early once `progress`
@@ -302,13 +513,18 @@ pub(crate) struct Steps {
 }
 
 impl Steps {
+    #[cfg(test)]
     fn new(app: &SolveApp, request: &Value, commands: &[(String, Value)]) -> Arc<Steps> {
+        Self::new_for(&app.preferences.language, request, commands)
+    }
+
+    fn new_for(language: &str, request: &Value, commands: &[(String, Value)]) -> Arc<Steps> {
         // A batch counts all its steps, also those after the ones computed ahead.
         let total = request.get("commands").and_then(Value::as_array).map_or(commands.len(), Vec::len).max(commands.len());
         Arc::new(Steps {
             now: AtomicUsize::new(0),
-            labels: commands.iter().map(|(c, _)| label(app, c)).collect(),
-            later: batch_runs(request).into_iter().skip(commands.len()).flatten().map(|(c, _)| label(app, &c)).collect(),
+            labels: commands.iter().map(|(c, _)| label_for(language, c)).collect(),
+            later: batch_runs(request).into_iter().skip(commands.len()).flatten().map(|(c, _)| label_for(language, &c)).collect(),
             total,
             progress: Default::default(),
         })
@@ -349,10 +565,20 @@ fn evaluate_ahead(
     ticket: &Ticket,
     commands: Vec<(String, Value)>,
 ) -> Option<(Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>)> {
-    let scope = crate::control::request_scope(app, request).ok()?;
-    let ahead = app.session.ahead();
+    evaluate_ahead_for(&app.session, &app.preferences.language, request, ticket, commands)
+}
+
+fn evaluate_ahead_for(
+    session: &solidcraft_engine::Session,
+    language: &str,
+    request: &Value,
+    ticket: &Ticket,
+    commands: Vec<(String, Value)>,
+) -> Option<(Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>)> {
+    let scope = crate::control::request_scope_for_session(session, request).ok()?;
+    let ahead = session.ahead();
     let kept = ahead.kept();
-    let steps = Steps::new(app, request, &commands);
+    let steps = Steps::new_for(language, request, &commands);
     let counting = steps.clone();
     let rx = spawn(scope, progress_of(ticket), move || {
         let _ = ahead.evaluate_counting(&commands, &counting.now);
@@ -368,11 +594,202 @@ fn begin_ahead(
     commands: Vec<(String, Value)>,
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
-    let (rx, kept, steps) = evaluate_ahead(app, &req.params, &req.ticket, commands.clone())?;
-    Some((Work::Ahead { commands, doc: app.session.doc.clone(), revision: app.session.revision, tries, kept }, rx, steps))
+    begin_ahead_for(&app.session, &app.preferences.language, req, commands, tries)
+}
+
+fn begin_ahead_for(
+    session: &solidcraft_engine::Session,
+    language: &str,
+    req: &ControlRequest,
+    commands: Vec<(String, Value)>,
+    tries: u8,
+) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
+    let (rx, kept, steps) = evaluate_ahead_for(session, language, &req.params, &req.ticket, commands.clone())?;
+    Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept }, rx, steps))
 }
 
 impl SolveApp {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn hold_form_answer_for_test(
+        &mut self,
+        turn: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> (std::sync::mpsc::Sender<Option<Value>>, Receiver<Value>) {
+        let (mut req, reply) = ControlRequest::new("engine.execute", json!({"command":FORM_VALIDATION,"params":{}}));
+        req.chat_turn = turn;
+        req.ticket.computing(false);
+        let (tx, done) = std::sync::mpsc::channel();
+        self.control_answering.push(ControlJob {
+            req,
+            work: Work::FormValidation { replied: false },
+            done,
+            started: crate::now_ms(),
+            label: FORM_VALIDATION.into(),
+            steps: None,
+        });
+        (tx, reply)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn finish_control_answers_for_test(&mut self) -> Result<(), std::sync::mpsc::RecvError> {
+        for job in std::mem::take(&mut self.control_answering) {
+            let reply = job.done.recv()?;
+            self.answered(job, reply);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn advance_form_validation_for_test(&mut self, stamp: Option<&FormStamp>, input: Option<&Arc<FormInput>>, error: Option<&str>) {
+        self.poll_form_validation_prepared(stamp, input, error);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn fail_form_validation_spawn_for_test(&mut self) -> Result<Option<solidcraft_engine::io::vfs::PathScope>, &'static str> {
+        let request = self.control_form_validation.pop_front().ok_or("no Form CAD read is awaiting a worker")?;
+        let mut forwarded = None;
+        self.start_form_validation_with(request, |scope, _work| {
+            forwarded = scope;
+            None
+        });
+        Ok(forwarded)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn queue_form_validation(&mut self, req: ControlRequest) {
+        if req.refuse_cancelled_chat() {
+            return;
+        }
+        // Match control::handle's metadata error ordering and echo policy.
+        let echo = match crate::control::request_param_check(&req.method, &req.params) {
+            Ok(level) => level,
+            Err(error) => {
+                let _ = req.reply.send(json!({"ok":false,"error":error}));
+                return;
+            }
+        };
+        let scope = match crate::control::request_scope(self, &req.params) {
+            Ok(scope) => scope,
+            Err(error) => {
+                let _ = req.reply.send(json!({"ok":false,"error":error}));
+                return;
+            }
+        };
+        let Some((_, params)) = executed(&req.params) else {
+            let _ = req.reply.send(json!({"ok":false,"error":"missing Form validation command"}));
+            return;
+        };
+        let level = echo.unwrap_or(self.session.param_check);
+        if let Some(spec) = solidcraft_engine::find_command(FORM_VALIDATION) {
+            let own = self.session.param_check;
+            self.session.param_check = level;
+            let allowed = solidcraft_engine::io::vfs::scoped(scope.clone(), || self.session.check_command(spec, &params));
+            self.session.param_check = own;
+            if let Err(error) = allowed {
+                let _ = req.reply.send(validation_reply(Err(error), echo));
+                return;
+            }
+        }
+        req.ticket.computing(false);
+        let (stamp, input) = crate::forms_prototype::validation_prepared(self);
+        let source = match (input, stamp) {
+            (Some(input), _) => FormValidationSource::Ready(Some(input)),
+            (None, Some(stamp)) => FormValidationSource::Preparing(stamp),
+            (None, None) => FormValidationSource::Ready(None),
+        };
+        let request = FormValidationRequest { req, params, level, echo, scope, source };
+        if self.control_form_validation.is_empty()
+            && self.control_answering.len() < MAX_ANSWERING
+            && matches!(request.source, FormValidationSource::Ready(_))
+        {
+            self.start_form_validation(request);
+        } else if self.control_form_validation.len() < MAX_FORM_VALIDATION_WAITING {
+            self.control_form_validation.push_back(request);
+        } else {
+            validation_failed(&request.req, request.echo, "too many Form CAD checks are awaiting preparation or an answer slot (maximum 256)");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_form_validation(&mut self, request: FormValidationRequest) {
+        let progress = progress_of(&request.req.ticket);
+        self.start_form_validation_with(request, |scope, work| spawn(scope, progress, work));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_form_validation_with(
+        &mut self,
+        request: FormValidationRequest,
+        launch: impl FnOnce(Option<solidcraft_engine::io::vfs::PathScope>, AnswerTask) -> AnswerChannel,
+    ) {
+        let FormValidationRequest { req, params, level, echo, scope, source } = request;
+        if refuse_cancelled_validation(&req) {
+            return;
+        }
+        let FormValidationSource::Ready(input) = source else {
+            validation_failed(&req, echo, "the Form CAD input was not prepared");
+            return;
+        };
+        let rx = launch(scope, Box::new(move || Some(compute_validation(&params, level, echo, input))));
+        match rx {
+            Some(done) => self.control_answering.push(ControlJob {
+                label: label(self, FORM_VALIDATION),
+                req,
+                work: Work::FormValidation { replied: false },
+                done,
+                started: crate::now_ms(),
+                steps: None,
+            }),
+            None => validation_failed(&req, echo, "could not start the Form CAD check worker"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_form_validation(&mut self, ctx: &egui::Context) {
+        if self.control_form_validation.is_empty() {
+            return;
+        }
+        // One source lookup per frame, independent of the number waiting.
+        let (current, input) = crate::forms_prototype::validation_prepared(self);
+        let error = current.as_ref().and_then(|stamp| crate::forms_prototype::validation_preparation_error(self, stamp)).map(str::to_owned);
+        self.poll_form_validation_prepared(current.as_ref(), input.as_ref(), error.as_deref());
+        if !self.control_form_validation.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_form_validation_prepared(&mut self, current: Option<&FormStamp>, input: Option<&Arc<FormInput>>, error: Option<&str>) {
+        let count = self.control_form_validation.len();
+        for _ in 0..count {
+            let Some(mut request) = self.control_form_validation.pop_front() else { break };
+            if refuse_cancelled_validation(&request.req) {
+                continue;
+            }
+            if let FormValidationSource::Preparing(given) = &request.source {
+                if current != Some(given) {
+                    validation_failed(
+                        &request.req,
+                        request.echo,
+                        "the Form source changed while its CAD check input was preparing; request the check again",
+                    );
+                    continue;
+                }
+                if let Some(error) = error {
+                    validation_failed(&request.req, request.echo, format!("the Form CAD check input could not be prepared: {error}"));
+                    continue;
+                }
+                if let Some(input) = input {
+                    request.source = FormValidationSource::Ready(Some(input.clone()));
+                }
+            }
+            if self.control_answering.len() < MAX_ANSWERING && matches!(request.source, FormValidationSource::Ready(_)) {
+                self.start_form_validation(request);
+            } else {
+                self.control_form_validation.push_back(request);
+            }
+        }
+    }
+
     /// Run a control request here with what was computed ahead for it at hand ([`KeptResults`]):
     /// its features are found there rather than computed again on the window thread.
     pub(crate) fn run_with_kept<R>(&mut self, kept: Option<Arc<KeptResults>>, run: impl FnOnce(&mut SolveApp) -> R) -> R {
@@ -486,7 +903,11 @@ fn batch_runs(p: &Value) -> Vec<Option<(String, Value)>> {
 
 /// Wait the app's wait for a worker: `Some(result)` when it finished within it.
 fn within_wait(app: &SolveApp, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
-    let wait = app.apply_off_thread?;
+    within_wait_duration(app.apply_off_thread, rx)
+}
+
+fn within_wait_duration(wait: Option<std::time::Duration>, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
+    let wait = wait?;
     if wait.is_zero() {
         return None;
     }
@@ -503,14 +924,30 @@ impl SolveApp {
     pub fn agent_computing(&self) -> Option<(f64, String)> {
         self.control_job
             .as_ref()
-            .map(|j| (j.started, j.steps.as_ref().map_or_else(|| j.label.clone(), |s| s.shown())))
+            .or(self.chat_jobs.job.as_ref())
+            .map(|j| {
+                let label = match (&j.work, &j.steps) {
+                    (Work::Plugin { progress, names, .. }, _) => plugin_label(names, progress.item().as_ref().map(|(step, _, _)| step.as_str())),
+                    (_, Some(steps)) => steps.shown(),
+                    (_, None) => j.label.clone(),
+                };
+                (j.started, label)
+            })
             .or_else(|| self.agent.computing())
+    }
+
+    /// How far the plugin running as the agent's command says it is, in per cent, once it says.
+    pub(crate) fn agent_plugin_percent(&self) -> Option<usize> {
+        match self.control_job.as_ref().or(self.chat_jobs.job.as_ref()).map(|j| &j.work) {
+            Some(Work::Plugin { progress, .. }) => progress.item().map(|(_, done, total)| done.saturating_mul(100).checked_div(total).unwrap_or(0)),
+            _ => None,
+        }
     }
 
     /// How far the agent's design change computing off the window thread is, when it counts its
     /// steps ([`Steps`]).
     pub(crate) fn agent_steps(&self) -> Option<Arc<Steps>> {
-        self.control_job.as_ref().map_or_else(|| self.agent.computing_steps(), |j| j.steps.clone())
+        self.control_job.as_ref().or(self.chat_jobs.job.as_ref()).map_or_else(|| self.agent.computing_steps(), |j| j.steps.clone())
     }
 
     /// The steps of the computing batch still to come, as (number from 1, command), at most
@@ -522,7 +959,7 @@ impl SolveApp {
 
     /// The design changes held behind what is running, in the order they run, as (serial, command).
     pub(crate) fn agent_held(&self) -> Vec<(u64, String)> {
-        let held = self.control_held.iter().filter(|r| changes_the_design(&r.method));
+        let held = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method));
         held.map(|r| {
             let first = match r.method.as_str() {
                 "engine.execute" | "command" => executed(&r.params).map(|(c, _)| c),
@@ -548,8 +985,13 @@ impl SolveApp {
 
     /// Cancel the held request with this serial (its client is told it was cancelled; it never runs).
     pub(crate) fn cancel_held(&mut self, serial: u64) {
-        let at = self.control_held.iter().position(|r| r.serial == serial);
-        if let Some(req) = at.and_then(|at| self.control_held.remove(at)) {
+        let removed = self
+            .control_held
+            .iter()
+            .position(|r| r.serial == serial)
+            .and_then(|at| self.control_held.remove(at))
+            .or_else(|| self.chat_jobs.held.iter().position(|r| r.serial == serial).and_then(|at| self.chat_jobs.held.remove(at)));
+        if let Some(req) = removed {
             req.ticket.cancel();
             let _ = req.reply.send(cancelled_reply(&req.method));
         }
@@ -564,7 +1006,7 @@ impl SolveApp {
             steps.progress.cancel();
         }
         crate::operations::ended(self, "agent", crate::operations::Outcome::Cancelled);
-        let stopped = match self.control_job.take() {
+        let stopped = match self.control_job.take().or_else(|| self.chat_jobs.job.take()) {
             Some(job) => {
                 job.req.ticket.stop();
                 let writes_file = matches!(job.work, Work::Plugin { .. });
@@ -588,15 +1030,27 @@ impl SolveApp {
     /// Take a control request off the window thread when it computes long (see the module
     /// notes). Returns it when it should simply run here now.
     pub(crate) fn offload_control(&mut self, ctx: &egui::Context, req: ControlRequest) -> Option<ControlRequest> {
+        self.offload_control_into(ctx, req, JobTarget::App)
+    }
+
+    pub(crate) fn offload_control_into(&mut self, ctx: &egui::Context, req: ControlRequest, target: JobTarget) -> Option<ControlRequest> {
         let req = crate::plugins::offload_control(self, ctx, req)?;
         crate::plugins::sync_policy(self);
+        let job_busy = self.control_job.is_some() || self.chat_jobs.job.is_some();
+        let answering_len = match target {
+            JobTarget::App => self.control_answering.len(),
+            JobTarget::Chat => self.chat_jobs.answering.len(),
+        };
         if cfg!(not(target_arch = "wasm32"))
             && matches!(req.method.as_str(), "engine.execute" | "command")
             && let Some((command, params)) = executed(&req.params)
             && command.eq_ignore_ascii_case("plugin.run")
         {
-            if self.control_job.is_some() {
-                self.control_held.push_back(req);
+            if job_busy {
+                match target {
+                    JobTarget::App => self.control_held.push_back(req),
+                    JobTarget::Chat => self.chat_jobs.held.push_back(req),
+                }
                 return None;
             }
             let scope = match crate::control::request_scope(self, &req.params) {
@@ -614,15 +1068,18 @@ impl SolveApp {
             solidcraft_engine::plugin::sync_panels(&mut self.session);
             let mut copy = self.session.scratch();
             copy.plugin_forms_interactive = crate::plugin_menu::take_interactive_run(self, req.serial);
+            copy.plugin_state.user.dialog_folders = crate::plugin_menu::take_folder_consent(self, req.serial);
             if let Some(level) = level {
                 copy.param_check = level;
             }
-            let quality = solidcraft_engine::doc::display_quality::current();
+            let quality = crate::prefs::drawn_quality(self);
             let (tx, prepared) = std::sync::mpsc::channel();
             #[cfg(test)]
             let gate = self.apply_gate.clone();
             let progress = progress_of(&req.ticket);
             let warm_progress = progress.clone();
+            let reported = progress.clone();
+            let names = plugin_names(self, &params);
             let Some(done) = spawn(scope, progress, move || {
                 #[cfg(test)]
                 if let Some(gate) = gate {
@@ -638,12 +1095,12 @@ impl SolveApp {
                 let _ = tx.send(result);
                 None
             }) else {
-                let _ = req.reply.send(json!({"ok":false,"error":self.tr("ui.plugin_start_failed")}));
+                let _ = req.reply.send(json!({"ok":false,"error":tr!(self, "ui.plugin_start_failed")}));
                 return None;
             };
             req.ticket.computing(true);
-            self.control_job = Some(ControlJob {
-                label: label(self, "plugin.run"),
+            let job = ControlJob {
+                label: plugin_label(&names, None),
                 req,
                 work: Work::Plugin {
                     prepared,
@@ -651,34 +1108,51 @@ impl SolveApp {
                     grants: self.preferences.plugin_grants.clone(),
                     limits: self.session.plugin_limits,
                     level,
+                    progress: reported,
+                    names,
                 },
                 done,
                 started: crate::now_ms(),
                 steps: None,
-            });
+            };
+            match target {
+                JobTarget::App => self.control_job = Some(job),
+                JobTarget::Chat => self.chat_jobs.job = Some(job),
+            }
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.apply_off_thread.is_some() && is_form_validation(&req) {
+            // No session/editor copy, wait-on-worker, or synchronous saturation
+            // fallback. A ready producer Arc is pinned at request receipt.
+            self.queue_form_validation(req);
             return None;
         }
         if self.apply_off_thread.is_none() || self.file_load_holds() || self.file_picker.is_some() {
             return Some(req);
         }
-        // Reading the design (a measure, an inspection that measures): on a copy, answered from
-        // there, preference or not. On a large assembly it took a minute on the window thread,
-        // and the window, answering nothing meanwhile, was closed as not responding (#4604).
-        if self.control_answering.len() < MAX_ANSWERING
+        // Reading the design (a measure, an inspection that measures, an automatic drawing scene):
+        // on a copy, answered from there, preference or not. On a large assembly it took a minute
+        // on the window thread, and the window, answering nothing meanwhile, was closed as not
+        // responding (#4604, #20484). A deferred drawing's `drawing.scene` settles the live sheet
+        // cache, so it stays on the window thread.
+        if answering_len < MAX_ANSWERING
             && let Some((id, params)) = reading(&req)
+            && (id != "drawing.scene"
+                || self.session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic))
         {
-            return self.answer_on_a_copy(req, id, params);
+            return self.answer_on_a_copy_into(req, id, params, target);
         }
         if !self.preferences.agent_off_thread {
             return Some(req);
         }
         // An export: on a copy, answered from there.
         if matches!(req.method.as_str(), "engine.execute" | "command")
-            && self.control_answering.len() < MAX_ANSWERING
+            && answering_len < MAX_ANSWERING
             && let Some((command, params)) = executed(&req.params)
             && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
         {
-            return self.answer_on_a_copy(req, id, params);
+            return self.answer_on_a_copy_into(req, id, params, target);
         }
         let commands = ahead_commands(&req.method, &req.params);
         let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
@@ -691,19 +1165,22 @@ impl SolveApp {
             return None;
         }
         job.req.ticket.computing(false);
-        self.control_job = Some(job);
+        match target {
+            JobTarget::App => self.control_job = Some(job),
+            JobTarget::Chat => self.chat_jobs.job = Some(job),
+        }
         None
     }
 
     /// Run command `id` on a copy of the session, off the window thread, and answer `req` from
     /// there: at once when it is done within the app's wait, otherwise once it is in. `None`: it
     /// is taken care of; `Some`: it runs here (no threads).
-    fn answer_on_a_copy(&mut self, req: ControlRequest, id: &'static str, params: Value) -> Option<ControlRequest> {
+    fn answer_on_a_copy_into(&mut self, req: ControlRequest, id: &'static str, params: Value, target: JobTarget) -> Option<ControlRequest> {
         let Ok(scope) = crate::control::request_scope(self, &req.params) else { return Some(req) };
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-        let mut copy = self.session.scratch();
+        let mut copy = if id == "drawing.scene" { self.session.scratch_as_shown() } else { self.session.scratch() };
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -741,7 +1218,10 @@ impl SolveApp {
             None => {
                 // Stopped, an export's worker may still write its file; a reading writes none.
                 job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
-                self.control_answering.push(job);
+                match target {
+                    JobTarget::App => self.control_answering.push(job),
+                    JobTarget::Chat => self.chat_jobs.answering.push(job),
+                }
             }
         }
         None
@@ -750,77 +1230,78 @@ impl SolveApp {
     /// An export's or a reading's reply, from its copy, with the echo an export leaves when it
     /// runs here.
     fn answered(&mut self, job: ControlJob, reply: Option<Value>) {
-        // What the copy evaluated to answer is done with: its bodies let go of their kernel
-        // forms now, not at this session's next command (#19629).
-        self.session.release_left();
-        if job.req.refuse_cancelled_chat() {
-            return;
-        }
-        if !job.req.ticket.back() {
-            let _ = job.req.reply.send(stopped_reply(&job.label, true));
-            return;
-        }
-        let mut reply = reply.unwrap_or_else(|| json!({"ok": false, "error": format!("`{}` ended without a reply", job.label)}));
-        // Inspection runs on a scratch session. Retain its inert registration so namespaced
-        // entries resolve on the live session without loading or executing code on the window.
-        if reply["ok"] == true
-            && let Some((command, params)) = executed(&job.req.params)
-            && spec_id(command) == Some("plugin.inspect")
-            && let (Some(id), Some(path)) = (reply.pointer("/result/manifest/id").and_then(Value::as_str), params.get("path").and_then(Value::as_str))
-        {
-            let current = match job.work {
-                Work::Answer { inspection: Some((uid, version)) } if uid == self.session.uid => {
-                    let key = (uid, id.to_owned());
-                    if self.plugins.inspection_versions.get(&key).is_some_and(|latest| *latest > version) {
-                        false
-                    } else {
-                        self.plugins.inspection_versions.insert(key, version);
-                        true
-                    }
-                }
-                _ => false,
-            };
-            if current {
-                self.session.plugin_state.packages.insert(id.to_owned(), path.to_owned());
-            } else {
-                reply = json!({"ok":false,"error":self.tr("ui.plugin_context_changed")});
-            }
-        }
-        let export = executed(&job.req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id));
-        if reply["ok"] == true && export {
-            let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
-            self.session.echo(language.format("ui.command_done", &[("command", job.label.as_str())]));
-        }
-        let _ = job.req.reply.send(reply);
+        answered_on(&mut self.session, &mut self.plugins.inspection_versions, &self.preferences, job, reply);
     }
 
-    /// Each frame: exports that are done reply; a design change whose evaluation is in runs.
-    /// Those their client cancelled are answered as stopped.
-    pub(crate) fn poll_control_jobs(&mut self, ctx: &egui::Context) {
-        if !self.agent_replies.is_empty() {
-            self.forward_agent_replies();
+    fn poll_answering(&mut self, ctx: &egui::Context, target: JobTarget) {
+        let len = match target {
+            JobTarget::App => self.control_answering.len(),
+            JobTarget::Chat => self.chat_jobs.answering.len(),
+        };
+        if len == 0 {
+            return;
         }
-        if !self.control_answering.is_empty() {
-            let mut i = 0;
-            while i < self.control_answering.len() {
-                if self.control_answering.get(i).is_some_and(|job| job.req.refuse_cancelled_chat()) {
-                    self.control_answering.remove(i);
-                    continue;
-                }
-                let cancelled = self.control_answering.get(i).is_some_and(|j| j.req.ticket.is_cancelled());
-                match self.control_answering.get(i).and_then(ControlJob::poll).or_else(|| cancelled.then_some(None)) {
-                    Some(reply) => {
-                        let job = self.control_answering.remove(i);
-                        self.answered(job, reply);
-                    }
-                    None => i += 1,
-                }
+        let mut i = 0;
+        loop {
+            let list = match target {
+                JobTarget::App => &mut self.control_answering,
+                JobTarget::Chat => &mut self.chat_jobs.answering,
+            };
+            if i >= list.len() {
+                break;
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(job) = list.get_mut(i)
+                && let Work::FormValidation { replied } = &mut job.work
+            {
+                if !*replied {
+                    *replied = job.req.refuse_cancelled_chat();
+                    if *replied {
+                        job.req.ticket.stop();
+                    } else if job.req.ticket.is_cancelled() {
+                        let _ = job.req.reply.send(stopped_reply(&job.label, false));
+                        *replied = true;
+                    }
+                }
+                if let Some(reply) = job.poll() {
+                    let job = list.remove(i);
+                    self.answered(job, reply);
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if list.get(i).is_some_and(|job| job.req.refuse_cancelled_chat()) {
+                list.remove(i);
+                continue;
+            }
+            let cancelled = list.get(i).is_some_and(|j| j.req.ticket.is_cancelled());
+            match list.get(i).and_then(ControlJob::poll).or_else(|| cancelled.then_some(None)) {
+                Some(reply) => {
+                    let job = list.remove(i);
+                    self.answered(job, reply);
+                }
+                None => i += 1,
+            }
         }
-        let Some(job) = &self.control_job else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    fn poll_foreground_job(&mut self, ctx: &egui::Context, target: JobTarget) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(target, JobTarget::App) {
+            self.poll_form_validation(ctx);
+        }
+        let job_ref = match target {
+            JobTarget::App => self.control_job.as_ref(),
+            JobTarget::Chat => self.chat_jobs.job.as_ref(),
+        };
+        let Some(job) = job_ref else { return };
         if job.req.refuse_cancelled_chat() {
-            self.control_job = None;
+            match target {
+                JobTarget::App => self.control_job = None,
+                JobTarget::Chat => self.chat_jobs.job = None,
+            }
             return;
         }
         // The design it computes for has left the window (closed, another tab, a file opened):
@@ -828,7 +1309,11 @@ impl SolveApp {
         // are for the design shown, don't wait for it.
         let left = matches!(&job.work, Work::Ahead { doc, .. } if !shows_design(&self.session, doc));
         if left {
-            if let Some(job) = self.control_job.take() {
+            let taken = match target {
+                JobTarget::App => self.control_job.take(),
+                JobTarget::Chat => self.chat_jobs.job.take(),
+            };
+            if let Some(job) = taken {
                 let _ = job.req.reply.send(design_replaced(&job.label));
             }
             return;
@@ -837,9 +1322,13 @@ impl SolveApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
-        let Some(job) = self.control_job.take() else { return };
+        let taken = match target {
+            JobTarget::App => self.control_job.take(),
+            JobTarget::Chat => self.chat_jobs.job.take(),
+        };
+        let Some(job) = taken else { return };
         ctx.request_repaint();
-        if let Work::Plugin { prepared, disabled, grants, limits, level } = &job.work {
+        if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
             if !job.req.ticket.back() {
                 let _ = job.req.reply.send(stopped_reply(&job.label, true));
                 return;
@@ -851,17 +1340,18 @@ impl SolveApp {
                 || grants != &self.preferences.plugin_grants
                 || *limits != crate::plugins::host_limits(&self.preferences)
             {
-                Err(self.tr("ui.plugin_context_changed").to_string())
+                Err(tr!(self, "ui.plugin_context_changed").to_string())
             } else {
                 prepared
                     .try_recv()
-                    .map_err(|_| self.tr("ui.plugin_no_result").to_string())
+                    .map_err(|_| tr!(self, "ui.plugin_no_result").to_string())
                     .and_then(|r| r)
                     .and_then(|prepared| {
                         let before = self.session.doc.clone();
                         // Move the redo stack instead of cloning the whole history on the window thread.
                         let redo = std::mem::take(&mut self.session.redo);
-                        let replies = self.session.accept_commands(prepared);
+                        let chat_turn = job.req.chat_turn.as_ref();
+                        let replies = crate::agent_chat::with_tool_request(self, chat_turn, |app| app.session.accept_commands(prepared));
                         // A read or a failed run leaves this design's document as it was, so the
                         // Start page stays up. An edit that landed shows this design, as clicking
                         // its tab does (`documents::switch`). The dialog only runs on the session
@@ -875,18 +1365,30 @@ impl SolveApp {
                             if let Some(solidcraft_engine::plugin::HostError::StaleRevision { expected, actual }) = error.host_error() {
                                 stale_revision = Some((expected.clone(), actual.clone()));
                                 error.to_string()
+                            } else if error.host_error().is_some() {
+                                error.to_string()
                             } else {
-                                self.tr("ui.plugin_context_changed").to_string()
+                                tr!(self, "ui.plugin_context_changed").to_string()
                             }
                         })
                     })
-                    .and_then(|replies| replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| self.tr("ui.plugin_no_result").to_string()))
+                    .and_then(|replies| {
+                        replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| tr!(self, "ui.plugin_no_result").to_string())
+                    })
             };
             self.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
             let result = result.and_then(|reply| {
                 if let Some(exits) = reply.get("sketch_exits").and_then(Value::as_array) {
                     for sketch in exits {
-                        self.sketch_closed(sketch.as_u64());
+                        self.sketch_closed(sketch.as_u64(), false);
+                    }
+                }
+                if let Some(messages) = reply.get("messages").and_then(Value::as_array) {
+                    for m in messages {
+                        let level = m.get("level").and_then(Value::as_str).unwrap_or("info");
+                        let text = m.get("message").and_then(Value::as_str).unwrap_or_default();
+                        let error = level == "error";
+                        self.messages.push(text, error, crate::now_ms());
                     }
                 }
                 crate::render_workspace::apply_command(self, "plugin.run", &reply)?;
@@ -920,7 +1422,10 @@ impl SolveApp {
         }
         // A file opening meanwhile: the request waits for it as any design change does.
         if (self.file_load_holds() || self.file_picker.is_some()) && job.req.ticket.wait_again() {
-            self.control_held.push_front(job.req);
+            match target {
+                JobTarget::App => self.control_held.push_front(job.req),
+                JobTarget::Chat => self.chat_jobs.held.push_front(job.req),
+            }
             return;
         }
         // Cancelled by its client while it computed (requests behind it go on).
@@ -939,7 +1444,11 @@ impl SolveApp {
             // A person's edit went first: computed again for the design as it is now.
             if let Some((work, rx, steps)) = begin_ahead(self, &job.req, commands, tries + 1) {
                 job.req.ticket.computing(false);
-                self.control_job = Some(ControlJob { work, done: rx, steps: Some(steps), ..job });
+                let next = ControlJob { work, done: rx, steps: Some(steps), ..job };
+                match target {
+                    JobTarget::App => self.control_job = Some(next),
+                    JobTarget::Chat => self.chat_jobs.job = Some(next),
+                }
                 return;
             }
         }
@@ -951,6 +1460,342 @@ impl SolveApp {
         self.run_with_kept(Some(kept), |app| app.run_control(ctx, req));
         self.agent_replies.push((tapped, reply_to));
         self.forward_agent_replies();
+    }
+
+    /// Each frame: exports that are done reply; a design change whose evaluation is in runs.
+    /// Those their client cancelled are answered as stopped.
+    pub(crate) fn poll_control_jobs(&mut self, ctx: &egui::Context) {
+        if !self.agent_replies.is_empty() {
+            self.forward_agent_replies();
+        }
+        self.poll_answering(ctx, JobTarget::App);
+        self.poll_answering(ctx, JobTarget::Chat);
+        self.poll_foreground_job(ctx, JobTarget::App);
+        self.poll_foreground_job(ctx, JobTarget::Chat);
+        if !self.preferences.agent_shared_session {
+            self.poll_background_chat_jobs(ctx);
+        }
+    }
+
+    /// Snapshot the open designs and window configuration needed to serve background-tab chat
+    /// requests without borrowing foreground tab state.
+    fn snapshot_background_docs(&self) -> (Vec<solidcraft_engine::schema::documents::OpenDocument>, String, Vec<String>) {
+        let open_documents = crate::documents::open_sessions(self)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| solidcraft_engine::schema::documents::OpenDocument {
+                document_id: s.document_id.clone(),
+                name: crate::documents::tab_name(self, s),
+                path: s.path.clone(),
+                active: i == self.docs.active,
+                dirty: s.is_dirty(),
+            })
+            .collect();
+        let active_document_id = self.session.document_id.clone();
+        let open_paths = crate::documents::open_sessions(self).into_iter().filter_map(|s| s.path.clone()).collect();
+        (open_documents, active_document_id, open_paths)
+    }
+
+    fn finish_background_effects(
+        &mut self,
+        saved_events: Vec<crate::control::BackgroundSavedEvent>,
+        saved_recent_paths: Vec<String>,
+        revoked_plugins: Vec<String>,
+    ) {
+        if !saved_events.is_empty() || !saved_recent_paths.is_empty() {
+            crate::control::post_background_saved(self, saved_events, saved_recent_paths);
+        }
+        if !revoked_plugins.is_empty() {
+            self.session.plugin_state.grants.clone_from(&self.preferences.plugin_grants);
+            let mut removed = false;
+            for id in &revoked_plugins {
+                removed |= self.session.plugin_state.grants.remove(id).is_some();
+                for slot in self.docs.background_mut() {
+                    slot.session.plugin_state.grants.remove(id);
+                }
+            }
+            if removed {
+                if let Err(e) = crate::plugins::persist_grants(self) {
+                    log::warn!("plugins: {e}");
+                }
+                crate::plugin_slots::invalidate(self);
+            }
+        }
+    }
+
+    /// Poll off-thread `ChatJobs` (`answering` and `job`) on all background tabs.
+    fn poll_background_chat_jobs(&mut self, ctx: &egui::Context) {
+        let any_active = self.docs.background_mut().any(|slot| slot.jobs.chat_jobs.job.is_some() || !slot.jobs.chat_jobs.answering.is_empty());
+        if !any_active {
+            return;
+        }
+        let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
+        let viewport_dark = self.viewport_dark();
+        let show_grid = self.ui.show_grid;
+        let view_fov = self.view_fov();
+        let has_gpu = self.viewport.gpu.is_some();
+        let custom_titlebar = self.custom_titlebar;
+        let persist_design_present = self.services.persist_design.is_some();
+        let start_page = self.home.open;
+        let mut need_repaint = false;
+        let mut need_poll_repaint = false;
+        let (saved_events, saved_recent_paths, revoked_plugins) = {
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let mut bg = crate::control::BackgroundContext {
+                preferences,
+                policy,
+                keymap,
+                viewport_dark,
+                show_grid,
+                view_fov,
+                has_gpu,
+                help_gpu: help.gpu.as_deref(),
+                custom_titlebar,
+                persist_design_present,
+                open_documents,
+                active_document_id,
+                start_page,
+                open_paths,
+                inspection_versions: &mut plugins.inspection_versions,
+                saved_events: Vec::new(),
+                saved_recent_paths: Vec::new(),
+                revoked_plugins: Vec::new(),
+            };
+            for slot in docs.background_mut() {
+                if !slot.jobs.chat_jobs.answering.is_empty() {
+                    let mut i = 0;
+                    while i < slot.jobs.chat_jobs.answering.len() {
+                        if slot.jobs.chat_jobs.answering.get(i).is_some_and(|job| job.req.refuse_cancelled_chat()) {
+                            slot.jobs.chat_jobs.answering.remove(i);
+                            continue;
+                        }
+                        let cancelled = slot.jobs.chat_jobs.answering.get(i).is_some_and(|j| j.req.ticket.is_cancelled());
+                        match slot.jobs.chat_jobs.answering.get(i).and_then(ControlJob::poll).or_else(|| cancelled.then_some(None)) {
+                            Some(reply) => {
+                                let job = slot.jobs.chat_jobs.answering.remove(i);
+                                answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply);
+                                need_repaint = true;
+                            }
+                            None => i += 1,
+                        }
+                    }
+                    if !slot.jobs.chat_jobs.answering.is_empty() {
+                        need_poll_repaint = true;
+                    }
+                }
+                let Some(job) = &slot.jobs.chat_jobs.job else { continue };
+                if job.req.refuse_cancelled_chat() {
+                    slot.jobs.chat_jobs.job = None;
+                    continue;
+                }
+                let left = matches!(&job.work, Work::Ahead { doc, .. } if !shows_design(&slot.session, doc));
+                if left {
+                    if let Some(job) = slot.jobs.chat_jobs.job.take() {
+                        let _ = job.req.reply.send(design_replaced(&job.label));
+                    }
+                    continue;
+                }
+                if job.poll().is_none() && !job.req.ticket.is_cancelled() {
+                    need_poll_repaint = true;
+                    continue;
+                }
+                let Some(job) = slot.jobs.chat_jobs.job.take() else { continue };
+                need_repaint = true;
+                if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
+                    if !job.req.ticket.back() {
+                        let _ = job.req.reply.send(stopped_reply(&job.label, true));
+                        continue;
+                    }
+                    let locale = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
+                    let mut stale_revision = None;
+                    let result = if disabled != &bg.preferences.disabled_plugins
+                        || grants != &bg.preferences.plugin_grants
+                        || *limits != crate::plugins::host_limits(bg.preferences)
+                    {
+                        Err(locale.text("ui.plugin_context_changed").to_string())
+                    } else {
+                        prepared
+                            .try_recv()
+                            .map_err(|_| locale.text("ui.plugin_no_result").to_string())
+                            .and_then(|r| r)
+                            .and_then(|prepared| {
+                                let before = slot.session.doc.clone();
+                                let redo = std::mem::take(&mut slot.session.redo);
+                                let chat_turn = job.req.chat_turn.as_ref();
+                                let replies =
+                                    crate::agent_chat::with_tool_request_on(&mut slot.agent_chat, &mut slot.session, chat_turn, |session| {
+                                        session.accept_commands(prepared)
+                                    });
+                                if replies.is_err() || Arc::ptr_eq(&before, &slot.session.doc) {
+                                    slot.session.redo = redo;
+                                }
+                                replies.map_err(|error| {
+                                    if let Some(solidcraft_engine::plugin::HostError::StaleRevision { expected, actual }) = error.host_error() {
+                                        stale_revision = Some((expected.clone(), actual.clone()));
+                                        error.to_string()
+                                    } else if error.host_error().is_some() {
+                                        error.to_string()
+                                    } else {
+                                        locale.text("ui.plugin_context_changed").to_string()
+                                    }
+                                })
+                            })
+                            .and_then(|replies| {
+                                replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| locale.text("ui.plugin_no_result").to_string())
+                            })
+                    };
+                    slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+                    if let Ok(reply) = &result {
+                        apply_background_plugin_view(&mut slot.session, &mut slot.cam, reply, bg.view_fov);
+                        let label = crate::agent_label::name_in(locale, "plugin.run");
+                        slot.session.echo(tr!(locale, "ui.command_done", command = label.as_str()));
+                    } else if let Err(error) = &result {
+                        slot.session.echo(crate::friendly_error("plugin.run", error));
+                    }
+                    let mut reply = match result {
+                        Ok(result) => json!({"ok":true,"result":result}),
+                        Err(error) => {
+                            let mut reply = json!({"ok":false,"error":error});
+                            if let Some((expected, actual)) = stale_revision {
+                                reply["kind"] = json!("stale_revision");
+                                reply["expected"] = json!(expected);
+                                reply["actual"] = json!(actual);
+                            }
+                            reply
+                        }
+                    };
+                    if let Some(reason) = reply.get("error").and_then(Value::as_str).and_then(solidcraft_engine::plugin::structured_tool_error) {
+                        reply["plugin_error"] = reason;
+                    }
+                    if let Some(level) = level {
+                        reply["param_check"] = json!(level.name());
+                    }
+                    let _ = job.req.reply.send(reply);
+                    continue;
+                }
+                if !job.req.ticket.back() {
+                    let _ = job.req.reply.send(stopped_reply(&job.label, false));
+                    continue;
+                }
+                let Work::Ahead { commands, doc, revision, tries, kept } = job.work else { continue };
+                let same = Arc::ptr_eq(&slot.session.doc, &doc);
+                if !shows_design(&slot.session, &doc) {
+                    let _ = job.req.reply.send(design_replaced(&job.label));
+                    continue;
+                }
+                if (!same || slot.session.revision != revision)
+                    && tries < MAX_TRIES
+                    && let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &job.req, commands, tries + 1)
+                {
+                    job.req.ticket.computing(false);
+                    slot.jobs.chat_jobs.job = Some(ControlJob { work, done: rx, steps: Some(steps), ..job });
+                    need_poll_repaint = true;
+                    continue;
+                }
+                slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+                slot.session.model.keep(Some(kept));
+                let reply = crate::control::handle_background_slot(slot, &mut bg, &job.req);
+                slot.session.model.keep(None);
+                let _ = job.req.reply.send(reply);
+            }
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+        };
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        if need_repaint {
+            ctx.request_repaint();
+        } else if need_poll_repaint {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// Drain queued per-tab chat requests on all background tabs, offloading slow reads/exports
+    /// and `Ahead` modeling commands onto worker threads and executing the rest directly against
+    /// each background `DocSlot`.
+    pub(crate) fn drain_background_chat_jobs(&mut self, ctx: &egui::Context) {
+        const PER_FRAME: usize = 64;
+        if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
+            return;
+        }
+        let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
+        let viewport_dark = self.viewport_dark();
+        let show_grid = self.ui.show_grid;
+        let view_fov = self.view_fov();
+        let has_gpu = self.viewport.gpu.is_some();
+        let custom_titlebar = self.custom_titlebar;
+        let persist_design_present = self.services.persist_design.is_some();
+        let start_page = self.home.open;
+        let quality = crate::prefs::drawn_quality(self);
+        let apply_off_thread = self.apply_off_thread;
+        #[cfg(test)]
+        let apply_gate = self.apply_gate.clone();
+        let mut need_repaint = false;
+        let (saved_events, saved_recent_paths, revoked_plugins) = {
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let mut bg = crate::control::BackgroundContext {
+                preferences,
+                policy,
+                keymap,
+                viewport_dark,
+                show_grid,
+                view_fov,
+                has_gpu,
+                help_gpu: help.gpu.as_deref(),
+                custom_titlebar,
+                persist_design_present,
+                open_documents,
+                active_document_id,
+                start_page,
+                open_paths,
+                inspection_versions: &mut plugins.inspection_versions,
+                saved_events: Vec::new(),
+                saved_recent_paths: Vec::new(),
+                revoked_plugins: Vec::new(),
+            };
+            for slot in docs.background_mut() {
+                for _ in 0..PER_FRAME {
+                    while slot.jobs.chat_jobs.held.front().is_some_and(|r| crate::control::chat_turn_cancelled(r.chat_turn.as_deref())) {
+                        if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
+                            req.refuse_cancelled_chat();
+                        }
+                    }
+                    if slot.jobs.chat_jobs.job.is_some() {
+                        break;
+                    }
+                    let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
+                    if req.refuse_cancelled_chat() {
+                        continue;
+                    }
+                    if let Err(error) = crate::plugins::normalize_request(&slot.session, &req.method, &mut req.params) {
+                        let _ = req.reply.send(json!({"ok": false, "error": error}));
+                        continue;
+                    }
+                    if !req.ticket.take() {
+                        let _ = req.reply.send(cancelled_reply(&req.method));
+                        continue;
+                    }
+                    req.started.store(true, Ordering::Relaxed);
+                    need_repaint = true;
+                    let Some(req) = offload_background_chat_control(
+                        slot,
+                        &mut bg,
+                        req,
+                        apply_off_thread,
+                        quality,
+                        #[cfg(test)]
+                        &apply_gate,
+                    ) else {
+                        continue;
+                    };
+                    let reply = crate::control::handle_background_slot(slot, &mut bg, &req);
+                    let _ = req.reply.send(reply);
+                }
+            }
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+        };
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        if need_repaint {
+            ctx.request_repaint();
+        }
     }
 
     /// Pass the replies of agents' commands that computed off the window thread on to the agent,
@@ -1014,6 +1859,288 @@ impl SolveApp {
             _ => {}
         }
     }
+}
+
+/// An export's or a reading's reply, from its copy, with the echo an export leaves when it runs
+/// on `session`.
+fn answered_on(
+    session: &mut solidcraft_engine::Session,
+    inspection_versions: &mut std::collections::BTreeMap<(u64, String), usize>,
+    preferences: &crate::prefs::Prefs,
+    job: ControlJob,
+    reply: Option<Value>,
+) {
+    // What the copy evaluated to answer is done with: its bodies let go of their kernel
+    // forms now, not at this session's next command (#19629).
+    session.release_left();
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(job.work, Work::FormValidation { replied: true }) {
+        return;
+    }
+    if job.req.refuse_cancelled_chat() {
+        return;
+    }
+    let export = executed(&job.req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id));
+    if !job.req.ticket.back() {
+        let _ = job.req.reply.send(stopped_reply(&job.label, export));
+        return;
+    }
+    let mut reply = reply.unwrap_or_else(|| json!({"ok": false, "error": format!("`{}` ended without a reply", job.label)}));
+    // Inspection runs on a scratch session. Retain its inert registration so namespaced
+    // entries resolve on the live session without loading or executing code on the window.
+    if reply["ok"] == true
+        && let Some((command, params)) = executed(&job.req.params)
+        && spec_id(command) == Some("plugin.inspect")
+        && let (Some(id), Some(path)) = (reply.pointer("/result/manifest/id").and_then(Value::as_str), params.get("path").and_then(Value::as_str))
+    {
+        let current = match job.work {
+            Work::Answer { inspection: Some((uid, version)) } if uid == session.uid => {
+                let key = (uid, id.to_owned());
+                if inspection_versions.get(&key).is_some_and(|latest| *latest > version) {
+                    false
+                } else {
+                    inspection_versions.insert(key, version);
+                    true
+                }
+            }
+            _ => false,
+        };
+        if current {
+            session.plugin_state.packages.insert(id.to_owned(), path.to_owned());
+        } else {
+            let language = solidcraft_ui_text::Locale::for_language(&preferences.language);
+            reply = json!({"ok": false, "error": language.text("ui.plugin_context_changed")});
+        }
+    }
+    if reply["ok"] == true && export {
+        let language = solidcraft_ui_text::Locale::for_language(&preferences.language);
+        session.echo(tr!(language, "ui.command_done", command = job.label.as_str()));
+    }
+    let _ = job.req.reply.send(reply);
+}
+
+/// Apply the last camera/view request from a background tab's plugin run to its stored camera.
+fn apply_background_plugin_view(session: &mut solidcraft_engine::Session, cam: &mut solidcraft_viewport::Camera, reply: &Value, view_fov: f64) {
+    let Some(kind) = reply.get("view").and_then(|view| view.get("kind")).and_then(Value::as_str) else { return };
+    match kind {
+        "fit" => crate::control::fit_background_camera(session, cam, view_fov),
+        "home" => match solidcraft_engine::view::home_view(session) {
+            Some(home) => *cam = home,
+            None => {
+                cam.set_view(solidcraft_viewport::StandardView::Iso);
+                crate::control::fit_background_camera(session, cam, view_fov);
+            }
+        },
+        "camera" => {
+            let Some(value) = reply.pointer("/view/camera").filter(|value| !value.is_null()) else { return };
+            let Ok(mut camera) = serde_json::from_value::<solidcraft_viewport::Camera>(value.clone()) else { return };
+            if camera.is_valid() {
+                camera.up = cam.up;
+                *cam = camera;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Run a read/export command on a copy of a background tab's session off the window thread.
+fn answer_on_a_copy_for(
+    slot: &mut crate::documents::DocSlot,
+    bg: &mut crate::control::BackgroundContext<'_>,
+    req: ControlRequest,
+    id: &'static str,
+    params: Value,
+    apply_off_thread: Option<std::time::Duration>,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<ControlRequest> {
+    let Ok(scope) = crate::control::request_scope_for_session(&slot.session, &req.params) else { return Some(req) };
+    let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+    let mut copy = if id == "drawing.scene" { slot.session.scratch_as_shown() } else { slot.session.scratch() };
+    if let Some(level) = level {
+        copy.param_check = level;
+    }
+    let s = &slot.session;
+    let own = (id == "document.inspect").then(|| (s.undo.len(), s.redo.len(), s.path.clone()));
+    let inspection = (id == "plugin.inspect").then(|| (slot.session.uid, next_plugin_inspection()));
+    #[cfg(test)]
+    let gate = inspection.and(apply_gate.clone());
+    let rx = spawn(scope, progress_of(&req.ticket), move || {
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.lock().ok()?.recv();
+        }
+        let mut reply = match copy.execute(id, &params) {
+            Ok(mut v) => {
+                if let (Some((undo, redo, path)), Some(o)) = (own, v.as_object_mut()) {
+                    o.insert("undo".into(), json!(undo));
+                    o.insert("redo".into(), json!(redo));
+                    o.insert("path".into(), json!(path));
+                }
+                json!({"ok": true, "result": v})
+            }
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        };
+        if let Some(level) = level {
+            reply["param_check"] = json!(level.name());
+        }
+        Some(reply)
+    });
+    let Some(rx) = rx else { return Some(req) };
+    let job = ControlJob {
+        label: label_for(&bg.preferences.language, id),
+        req,
+        work: Work::Answer { inspection },
+        done: rx,
+        started: crate::now_ms(),
+        steps: None,
+    };
+    match within_wait_duration(apply_off_thread, &job.done) {
+        Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
+        None => {
+            job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
+            slot.jobs.chat_jobs.answering.push(job);
+        }
+    }
+    None
+}
+
+/// Offload slow reads, exports, plugins, and `Ahead` modeling commands for a background tab's
+/// per-tab Assistant onto worker threads; returns `Some(req)` when it should run inline now.
+fn offload_background_chat_control(
+    slot: &mut crate::documents::DocSlot,
+    bg: &mut crate::control::BackgroundContext<'_>,
+    req: ControlRequest,
+    apply_off_thread: Option<std::time::Duration>,
+    quality: solidcraft_engine::doc::display_quality::DisplayQuality,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<ControlRequest> {
+    crate::plugins::apply_policy(&mut slot.session, bg.preferences);
+    if cfg!(not(target_arch = "wasm32"))
+        && matches!(req.method.as_str(), "engine.execute" | "command")
+        && let Some((command, params)) = executed(&req.params)
+        && command.eq_ignore_ascii_case("plugin.run")
+    {
+        if slot.jobs.chat_jobs.job.is_some() {
+            slot.jobs.chat_jobs.held.push_back(req);
+            return None;
+        }
+        let scope = match crate::control::request_scope_for_session(&slot.session, &req.params) {
+            Ok(scope) => scope,
+            Err(e) => {
+                let _ = req.reply.send(json!({"ok": false, "error": e}));
+                return None;
+            }
+        };
+        let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        if crate::control_params::parse::<crate::control_params::Execute>(&req.params).is_err() {
+            return Some(req);
+        }
+        solidcraft_engine::plugin::sync_panels(&mut slot.session);
+        let mut copy = slot.session.scratch();
+        if let Some(level) = level {
+            copy.param_check = level;
+        }
+        let (tx, prepared) = std::sync::mpsc::channel();
+        #[cfg(test)]
+        let gate = apply_gate.clone();
+        let progress = progress_of(&req.ticket);
+        let warm_progress = progress.clone();
+        let reported = progress.clone();
+        let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+        let entry = params.get("entry").and_then(Value::as_str).unwrap_or_default();
+        let folder = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let names = (folder, entry.to_string());
+        let Some(done) = spawn(scope, progress, move || {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.lock().ok()?.recv();
+            }
+            let result = copy
+                .compute_commands(&[("plugin.run".into(), params)], None)
+                .and_then(|prepared| {
+                    warm_plugin_display(&prepared, quality, &warm_progress)?;
+                    Ok(prepared)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+            None
+        }) else {
+            let locale = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
+            let _ = req.reply.send(json!({"ok": false, "error": locale.text("ui.plugin_start_failed")}));
+            return None;
+        };
+        req.ticket.computing(true);
+        slot.jobs.chat_jobs.job = Some(ControlJob {
+            label: plugin_label(&names, None),
+            req,
+            work: Work::Plugin {
+                prepared,
+                disabled: bg.preferences.disabled_plugins.clone(),
+                grants: bg.preferences.plugin_grants.clone(),
+                limits: slot.session.plugin_limits,
+                level,
+                progress: reported,
+                names,
+            },
+            done,
+            started: crate::now_ms(),
+            steps: None,
+        });
+        return None;
+    }
+    if apply_off_thread.is_none() {
+        return Some(req);
+    }
+    if slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
+        && let Some((id, params)) = reading(&req)
+        && (id != "drawing.scene"
+            || slot.session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic))
+    {
+        return answer_on_a_copy_for(
+            slot,
+            bg,
+            req,
+            id,
+            params,
+            apply_off_thread,
+            #[cfg(test)]
+            apply_gate,
+        );
+    }
+    if !bg.preferences.agent_off_thread {
+        return Some(req);
+    }
+    if matches!(req.method.as_str(), "engine.execute" | "command")
+        && slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
+        && let Some((command, params)) = executed(&req.params)
+        && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
+    {
+        return answer_on_a_copy_for(
+            slot,
+            bg,
+            req,
+            id,
+            params,
+            apply_off_thread,
+            #[cfg(test)]
+            apply_gate,
+        );
+    }
+    let commands = ahead_commands(&req.method, &req.params);
+    let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
+    let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, 0) else { return Some(req) };
+    let job = ControlJob { label: label_for(&bg.preferences.language, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
+    if within_wait_duration(apply_off_thread, &job.done).is_some() {
+        let Work::Ahead { kept, .. } = job.work else { return Some(job.req) };
+        slot.session.model.keep(Some(kept));
+        let reply = crate::control::handle_background_slot(slot, bg, &job.req);
+        slot.session.model.keep(None);
+        let _ = job.req.reply.send(reply);
+        return None;
+    }
+    job.req.ticket.computing(false);
+    slot.jobs.chat_jobs.job = Some(job);
+    None
 }
 
 #[cfg(test)]
