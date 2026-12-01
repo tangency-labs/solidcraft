@@ -654,15 +654,9 @@ fn lit_by_selection(app: &SolveApp) -> BTreeSet<u64> {
 
 /// Show only matching feature rows, reusing their normal selection and edit behavior.
 fn search_rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path: &[u64], depth: usize, acts: &mut Actions) {
-    let Some(ids) = app.tree.search.hits().and_then(|hits| hits.feature_ids(path)) else { return };
-    let indices: Vec<usize> = app
-        .session
-        .doc
-        .features
-        .iter()
-        .enumerate()
-        .filter_map(|(index, feature)| (feature.component == component && ids.contains(&feature.id)).then_some(index))
-        .collect();
+    if app.tree.search.hits().and_then(|hits| hits.feature_ids(path)).is_none() {
+        return;
+    }
     let scope = if path.is_empty() { format!("c{component}") } else { occurrence_key(path) };
     let key = format!("{scope}/features");
     let open = is_open(app, &key, false);
@@ -677,6 +671,25 @@ fn search_rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path: &[
     if !open {
         return;
     }
+    let Some(ids) = app.tree.search.hits().and_then(|hits| hits.feature_ids(path)) else { return };
+    let features = &app.session.doc.features;
+    // Only an open folder needs its indices. The current model already indexes
+    // the component's non-sketch features in history order.
+    let indices: Vec<usize> = match current_model(app) {
+        Some(model) => model
+            .features
+            .get(&component)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&index| features.get(index).is_some_and(|feature| ids.contains(&feature.id)))
+            .collect(),
+        None => features
+            .iter()
+            .enumerate()
+            .filter_map(|(index, feature)| (feature.component == component && ids.contains(&feature.id)).then_some(index))
+            .collect(),
+    };
     let here = Here { component, path, scope: &scope, body_row: None };
     let mut window = Window::new(rows.ui());
     let mut order_key = String::new();

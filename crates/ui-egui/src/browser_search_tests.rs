@@ -1113,3 +1113,21 @@ fn a_feature_name_finds_and_selects_the_feature_in_both_browser_layouts() {
         h.frames(2);
     }
 }
+
+/// The indexed path must retain a result for every occurrence and respect
+/// the independent search fold of each placement.
+#[test]
+fn feature_search_keeps_repeated_placement_rows_and_search_folds() {
+    let mut h = assembly();
+    search(&mut h, "shape c");
+    assert_eq!((total(&h), count("Shape C")), (6, 6));
+    let bolt = occurrence(&h, 0, "Bolt M20:3");
+    let key = format!("o:{bolt}/features");
+    assert!(crate::browser::is_open(&h.app, &key, false));
+    crate::browser::toggle(&mut h.app, &key, false);
+    h.frames(2);
+    assert_eq!((total(&h), count("Shape C")), (6, 5));
+    crate::browser::toggle(&mut h.app, &key, false);
+    h.frames(2);
+    assert_eq!((total(&h), count("Shape C")), (6, 6));
+}
