@@ -281,18 +281,20 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
             let Some(i) = sp.ids.iter().position(|x| x == id) else {
                 return Ok(Resolution::Lost { reason: format!("feature {} drills no hole at point `{}`", f.id, id.escape_debug()) });
             };
-            let present = |id: &str| has_point(doc, sp.sketch.0, id);
-            if !present(id.as_str()) {
+            let at = |id: &str| point_at(doc, sp.sketch.0, id);
+            let Some(target) = at(id.as_str()) else {
                 return Ok(Resolution::Lost { reason: format!("point `{}` is gone from sketch {}", id.escape_debug(), sp.sketch.0) });
-            }
+            };
             // A Single hole drills at its first point only.
             if sp.single && i != 0 {
                 let first = sp.ids.first().map(|p| p.escape_debug().to_string()).unwrap_or_default();
                 return Ok(Resolution::Lost { reason: format!("feature {} drills only at point `{first}`", f.id) });
             }
-            // The feature drills only the points still in its sketch (#8087), so its hole is this point's
-            // place among those.
-            sp.ids[..i].iter().filter(|x| present(x.as_str())).count()
+            // The feature drills only the points still in its sketch (#8087), each once under its first
+            // id (#24862), so its hole is this point's place among those.
+            let first = sp.ids.iter().position(|x| at(x.as_str()) == Some(target)).unwrap_or(i);
+            let mut drilled = BTreeSet::new();
+            sp.ids[..first].iter().filter_map(|x| at(x.as_str())).filter(|p| drilled.insert(*p)).count()
         }
         (None, Some(_)) => return Err(DocError::Invalid(format!("feature {} is placed by position: it takes no `point`", f.id))),
         (None, None) => 0,
@@ -382,10 +384,13 @@ fn other_item(doc: &Document, id: u64) -> Option<&'static str> {
     .find_map(|(kind, is)| is.then_some(kind))
 }
 
-/// Whether the sketch feature `sketch` has the point `id` names now, as the Hole's evaluation
-/// finds it (#24862); false when it is no sketch.
-fn has_point(doc: &Document, sketch: u64, id: &str) -> bool {
-    matches!(doc.feature(sketch).map(|f| &f.kind), Some(FeatureKind::Sketch { sketch, .. }) if sketch.point_by_ref(id).is_some())
+/// The index of the point `id` names in the sketch feature `sketch` now, as the Hole's evaluation
+/// finds it (#24862); none when it is gone or `sketch` is no sketch.
+fn point_at(doc: &Document, sketch: u64, id: &str) -> Option<usize> {
+    match doc.feature(sketch).map(|f| &f.kind) {
+        Some(FeatureKind::Sketch { sketch, .. }) => sketch.resolve_point(id),
+        _ => None,
+    }
 }
 
 /// Hole `index` of the Hole feature `f`, drilled into `before`, made in `own` (the model just

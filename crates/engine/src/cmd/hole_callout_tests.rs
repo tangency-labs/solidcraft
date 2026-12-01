@@ -242,6 +242,30 @@ fn holes_at_sketch_points_count_and_a_deleted_point_is_lost() {
     assert!(near(&back["callout"]["start"][0], -47.5), "{back}");
 }
 
+/// #24862: a Coincident merges `c1.center` into `l1.end`, and both ids name the one point. A Hole
+/// at `q`, `c1.center` and `l1.end` drills two holes, so each callout counts two, and both ids of
+/// the merged point find its hole at (10, 0).
+#[test]
+fn both_ids_of_a_merged_sketch_point_find_its_one_hole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 5}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+    run(&mut s, "sketch.point", json!({"point": [-10, 0], "id": "q"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": true, "connect": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 2, "construction": true, "connect": false}));
+    let merged = run(&mut s, "sketch.constraint.coincident", json!({"a": "c1.center", "b": "l1.end"}));
+    assert_eq!(merged["point"], "l1.end", "{merged}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["q", "c1.center", "l1.end"], "diameter": 3, "name": "Holes"}));
+    for (id, x) in [("q", -10.0), ("c1.center", 10.0), ("l1.end", 10.0)] {
+        let c = callout_with(&mut s, "Holes", Some(id), json!({}));
+        assert_eq!(c["status"], "resolved", "{id}: {c}");
+        assert_eq!(c["callout"]["count"], 2, "{id}: {c}");
+        assert!(near(&c["callout"]["start"][0], x) && near(&c["callout"]["start"][1], 0.0), "{id}: {c}");
+    }
+    assert!(!solid_at(&s, 10.0, 0.0, 2.5) && !solid_at(&s, -10.0, 0.0, 2.5) && solid_at(&s, 0.0, 0.0, 2.5));
+}
+
 #[test]
 fn suppress_undo_and_parameter_edits_change_the_callout() {
     let mut s = Session::default();

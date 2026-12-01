@@ -7167,8 +7167,10 @@ fn a_deleted_sketch_point_drops_only_its_own_hole() {
 /// #24862: a coincident constraint merges two sketch points into one, and the merged-away point's
 /// id (`c1.center`) still names the merged point through its curve, as the sketch commands read
 /// it. A Hole at that id is drilled there, whether the Hole names it after the merge or the merge
-/// comes later in the sketch. A Ø3 through hole at (10, 0) in a Ø60 disc 5 thick:
-/// π·30²·5 − π·1.5²·5. The disc keeps four faces: top, bottom, rim and bore.
+/// comes later in the sketch, and both ids of the point drill one hole. A Ø3 through hole at
+/// (10, 0) in a Ø60 disc 5 thick: π·30²·5 − π·1.5²·5. The disc keeps four faces: top, bottom, rim
+/// and bore. A Single hole 3 deep there, from the disc's bottom face: π·30²·5 − π·1.5²·3, five
+/// faces with the hole's floor.
 #[test]
 fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
     let want = PI * 900.0 * 5.0 - PI * 2.25 * 5.0;
@@ -7186,7 +7188,7 @@ fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
         assert_eq!(r["point"], "l1.end", "the two points are one, under the line's end's id: {r}");
     };
     let hole = json!({"sketch": "Holes", "points": ["c1.center"], "diameter": 3, "type": "simple", "name": "Hole1"});
-    let drilled = |s: &mut Session| {
+    let drilled = |s: &mut Session, ids: &[&str]| {
         let h = s.model.results.iter().find(|r| r.name == "Hole1").cloned().unwrap();
         assert_eq!((h.error, h.warning), (None, None));
         assert!(rel(volume(s), want) < 1e-9, "{} vs {want}", volume(s));
@@ -7197,7 +7199,7 @@ fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
         assert_eq!(at(10.0), solidcraft_kernel::PointClass::Outside, "the hole is at the merged point");
         assert_eq!(at(0.0), solidcraft_kernel::PointClass::Inside, "and nowhere else");
         let f = s.doc.find_feature("Hole1").unwrap();
-        assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { points: Some(sp), .. } if sp.ids == ["c1.center"]), "{:?}", f.kind);
+        assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { points: Some(sp), .. } if sp.ids == ids), "{:?}", f.kind);
     };
 
     // The issue's script: merged, dimensioned through `c1.center`, then the Hole at `c1.center`.
@@ -7207,18 +7209,34 @@ fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
     run(&mut s, "sketch.dimension", json!({"entities": ["c1.center", "l1.start"], "value": "10", "if_redundant": "driven", "type": "distance"}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.hole", hole.clone());
-    drilled(&mut s);
+    drilled(&mut s, &["c1.center"]);
+    // Both ids of the merged point: one hole, not two at one place.
+    run(&mut s, "edit.undo", json!({}));
+    let mut both = hole.clone();
+    both["points"] = json!(["c1.center", "l1.end"]);
+    run(&mut s, "solid.hole", both);
+    drilled(&mut s, &["c1.center", "l1.end"]);
+    // A Single hole at `c1.center`, 3 deep from the disc's bottom face (z = 0) up.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Holes", "points": ["c1.center"], "single": true, "diameter": 3, "depth": 3, "name": "Single"}));
+    let single = PI * 900.0 * 5.0 - PI * 2.25 * 3.0;
+    assert!(rel(volume(&mut s), single) < 1e-9, "{} vs {single}", volume(&mut s));
+    let st = s.model.state();
+    let [body] = st.bodies.as_slice() else { panic!("one body, got {}", st.bodies.len()) };
+    assert_eq!(body.body.face_count(), 5);
+    let at = |z: f64| body.body.classify_point(solidcore_record::Vec3::new(10.0, 0.0, z)).expect("classify a point in the disc");
+    assert_eq!((at(1.5), at(4.0)), (solidcraft_kernel::PointClass::Outside, solidcraft_kernel::PointClass::Inside));
 
     // The Hole first, at the circle's own centre point; the merge comes later, in the sketch.
     let mut s = Session::default();
     plate(&mut s);
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.hole", hole);
-    drilled(&mut s);
+    drilled(&mut s, &["c1.center"]);
     run(&mut s, "sketch.edit", json!({"sketch": "Holes"}));
     merge(&mut s);
     run(&mut s, "sketch.finish", json!({}));
-    drilled(&mut s);
+    drilled(&mut s, &["c1.center"]);
 }
 
 /// Combine keeps its tools on request and can put its result in a new component.
