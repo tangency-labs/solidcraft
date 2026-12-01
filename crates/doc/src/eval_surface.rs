@@ -91,6 +91,7 @@ pub(super) fn eval_refined_weld(
             || current.source_name.is_some()
             || current.transferred
             || current.source_transform != original.source_transform
+            || current.support_frame() != original.support_frame()
             || !current.body.same(&original.body)
         {
             return Err(invalid("refined Weld source body changed between its Form feature and the seam"));

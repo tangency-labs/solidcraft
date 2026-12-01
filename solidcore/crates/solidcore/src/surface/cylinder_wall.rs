@@ -22,6 +22,10 @@ fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
 /// A unit vector along `a`, or `None` where it is zero or not finite.
 fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
     let n = dot(a, a).sqrt();
@@ -73,10 +77,6 @@ pub fn wall_frame(
         cross(radial, axis)
     };
     Some(WallFrame { radial, tangent })
-}
-
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 fn length(a: [f64; 3]) -> f64 {
@@ -221,6 +221,20 @@ pub fn wave_bounds(xa: f64, xb: f64, r: f64, zc: f64, p: f64, q: f64) -> [f64; 4
 }
 
 #[cfg(test)]
+mod angle_tests {
+    use super::*;
+
+    #[test]
+    fn the_angle_about_an_axis_runs_from_radial_towards_tangent() {
+        let (z, x, y, o) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 3]);
+        assert!(
+            (angle_about([0.0, 2.0, 5.0], o, z, x, y) - std::f64::consts::FRAC_PI_2).abs() < 1e-12
+        );
+        assert!((angle_about([-3.0, 0.0, -1.0], o, z, x, y) - std::f64::consts::PI).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
 mod emboss_wall_tests {
     use super::*;
 
@@ -235,11 +249,8 @@ mod emboss_wall_tests {
     }
 
     #[test]
-    fn the_angle_about_an_axis_runs_from_radial_towards_tangent() {
+    fn the_height_line_and_circle_helpers_follow_the_axis() {
         let (z, x, y, o) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 3]);
-        assert!(
-            (angle_about([0.0, 2.0, 5.0], o, z, x, y) - std::f64::consts::FRAC_PI_2).abs() < 1e-12
-        );
         assert_eq!(height_along([0.0, 2.0, 5.0], o, z), 5.0);
         assert_eq!(
             line_along_axis([1.0, 1.0, 0.0], [1.0, 1.0, 4.0], z, 1e-9),

@@ -247,6 +247,49 @@ fn a_design_saved_before_finds_split_pieces_by_their_former_names() {
     assert_eq!(at(&top, [20., 15., 22.]), Some(disc));
 }
 
+/// A design the 0.49.1 release saved (its document as that build wrote it): a cylinder's side,
+/// slotted by two boxes, split by a tilted plane; the two upper pieces split again by a vertical
+/// plane; then one piece of each of those split by a diagonal one. The last two Split Faces hold
+/// the names 0.49 gave those pieces of pieces (`F1:side#[F1:top,F2:-y,F3:-y]#1`).
+const SPLIT_TWICE_049: &str = r#"{"features":[{"axis":[0.0,0.0,1.0],"base":[0.0,0.0,0.0],"body_names":["C"],"height":"30","id":1,"name":"Cylinder1","operation":"new_body","param_names":["d1","d2"],"radius":"20","suppressed":false,"type":"cylinder"},{"corner":[15.0,-3.0,10.0],"height":"30","id":2,"length":"10","name":"Box1","operation":"cut","param_names":["d3","d4","d5"],"suppressed":false,"type":"box","width":"6"},{"corner":[-25.0,-3.0,10.0],"height":"30","id":3,"length":"10","name":"Box2","operation":"cut","param_names":["d6","d7","d8"],"suppressed":false,"type":"box","width":"6"},{"body":"C","face_names":["F1:side"],"faces":[[0.0,-20.0,5.0]],"id":4,"name":"SplitFace1","plane":{"plane":{"origin":[0.0,0.0,15.0],"x_dir":[1.0,0.0,0.0],"y_dir":[0.0,0.9578262852211514,-0.28734788556634544]},"type":"custom"},"suppressed":false,"type":"split_face"},{"body":"C","face_names":["F1:side#[F1:top,F2:-y,F3:-y]","F1:side#[F1:top,F3:+y]"],"faces":[[0.0,-20.0,25.0],[0.0,20.0,25.0]],"id":5,"name":"SplitFace2","plane":{"plane":{"origin":[0.0,0.0,0.0],"x_dir":[0.0,1.0,0.0],"y_dir":[0.0,0.0,1.0]},"type":"custom"},"suppressed":false,"type":"split_face"},{"body":"C","face_names":["F1:side#[F1:top,F2:-y,F3:-y]#1"],"faces":[[-14.1,-14.1,25.0]],"id":6,"name":"SplitFace3","plane":{"plane":{"origin":[0.0,0.0,0.0],"x_dir":[0.7071067811865476,0.7071067811865476,-0.0],"y_dir":[0.0,0.0,1.0]},"type":"custom"},"suppressed":false,"type":"split_face"},{"body":"C","face_names":["F1:side#[F1:top,F3:+y]#2"],"faces":[[14.1,14.1,25.0]],"id":7,"name":"SplitFace4","plane":{"plane":{"origin":[0.0,0.0,0.0],"x_dir":[0.7071067811865476,0.7071067811865476,-0.0],"y_dir":[0.0,0.0,1.0]},"type":"custom"},"suppressed":false,"type":"split_face"}],"format":"solidcraft/68","name":"v6","next_component_color_index":0,"next_id":8,"params":[],"units":"mm"}"#;
+
+/// The pieces of a piece of a split face answer to the names a design saved before Split Face
+/// named its pieces holds (#24956): the 0.49 design rebuilds as the same features built today do.
+/// The diagonal plane crosses only the piece each name was given to (the other piece of each pair
+/// lies on the other side of x = 0, which the diagonal plane misses), so a name that found the
+/// wrong piece would fail. A name both pieces of a pair answer to still asks for the piece to
+/// be picked again.
+#[test]
+fn a_design_saved_before_finds_pieces_of_split_pieces_by_their_former_names() {
+    let old = solidcraft_doc::Document::from_json(SPLIT_TWICE_049).unwrap();
+    let mut t = Session::new(old.clone());
+    t.refresh();
+    let errors: Vec<_> = t.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "body_name": "C"}));
+    run(&mut s, "solid.box", json!({"corner": [15, -3, 10], "length": 10, "width": 6, "height": 30, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-25, -3, 10], "length": 10, "width": 6, "height": 30, "operation": "cut"}));
+    run(&mut s, "solid.split_face", json!({"faces": [[0, -20, 5]], "body": "C", "plane": {"origin": [0, 0, 15], "normal": [0, 0.3, 1]}}));
+    run(&mut s, "solid.split_face", json!({"faces": [[0, -20, 25], [0, 20, 25]], "body": "C", "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
+    let halves = faces_volume(&mut s, "C").0;
+    run(&mut s, "solid.split_face", json!({"faces": [[-14.1, -14.1, 25]], "body": "C", "plane": {"origin": [0, 0, 0], "normal": [1, -1, 0]}}));
+    run(&mut s, "solid.split_face", json!({"faces": [[14.1, 14.1, 25]], "body": "C", "plane": {"origin": [0, 0, 0], "normal": [1, -1, 0]}}));
+    let (now, volume) = faces_volume(&mut s, "C");
+    assert_eq!(now, halves + 2, "each of the last two Split Faces cuts one piece in two");
+    let (then, v) = faces_volume(&mut t, "C");
+    assert_eq!(then, now);
+    assert!((v - volume).abs() < 1e-9 * volume, "{v} {volume}");
+    // Without its number the name is either piece of the lower half's pair.
+    let k = old.features.iter().position(|f| f.name == "SplitFace3").unwrap();
+    let mut both = old;
+    both.features[k].face_names = vec!["F1:side#[F1:top,F2:-y,F3:-y]".to_string()];
+    let mut u = Session::new(both);
+    u.refresh();
+    let error = u.model.results.get(k).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("reselect"), "{error}");
+}
+
 // Split Face by 3D curves (#22414), on the scratch sheet: a circular arc 40 mm wide with an 8 mm
 // rise (radius 29 mm, centre (20, -21)) in the XY plane, extruded 30 mm along Z. Its area is
 // 29 · 2 asin(20/29) · 30 = 1324.17 mm². Face areas come from meshes, so they are checked to 0.1 %.
