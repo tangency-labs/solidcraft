@@ -3652,7 +3652,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         && k != was_kind
         && s.doc.assembly.studies.iter().any(|m| {
             m.keys.iter().any(|key| {
-                key.has_exprs() && key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
+                (key.has_exprs() || key.has_curves())
+                    && key.joint == id
+                    && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
             })
         })
     {
@@ -3660,6 +3662,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
             for key in &mut study.keys {
                 if key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index)) {
                     key.exprs.clear();
+                    key.curves.clear();
                 }
             }
         }

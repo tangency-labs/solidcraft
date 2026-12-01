@@ -935,7 +935,7 @@ fn move_required(schema: &mut Schema) {
 
 impl MoveParams {
     fn read(p: &Value) -> Read<Self> {
-        let translate = point(p, "translate", "`translate` must be a point [x, y]")?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
         let angle = number(p, "angle", "`angle` must be finite")?;
         let copy = flag(p, "copy")?;
         let rotate_constraints = flag(p, "rotate_constraints")?;
@@ -1047,7 +1047,7 @@ impl TransformParams {
             ),
         };
         let angle = number(p, "angle", "`angle` must be a number (degrees)")?;
-        let translate = point(p, "translate", "`translate` must be a point [x, y]")?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
         let entities = names(p, "entities")?;
         let center = point_or_id(p, "center")?;
         let sketch = sketch_of(p)?;
@@ -1127,7 +1127,17 @@ pub(super) fn alignment_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 fn pattern_forms(circular: bool) -> &'static [&'static [&'static str]] {
-    if circular { &[&["pattern"], &["entities", "center", "count"]] } else { &[&["pattern"], &["entities", "count", "spacing"]] }
+    if circular {
+        &[&["pattern"], &["entities", "center", "count"]]
+    } else {
+        &[
+            &["pattern"],
+            &["entities", "count", "spacing"],
+            &["entities", "count", "distance1", "extent1"],
+            &["entities", "spacing", "distance1", "extent1"],
+            &["entities", "count", "distance1", "spacing_list1"],
+        ]
+    }
 }
 
 /// Make copies of sketch curves and points evenly round a centre, as an associative pattern: the
@@ -1227,12 +1237,12 @@ pub struct RectangularPatternParams {
     #[schemars(with = "StringList")]
     pub entities: Option<Vec<String>>,
     /// How many along the first direction, the original included: a whole number from 1 to 500
-    /// or a unitless expression. Left out only with `pattern`.
+    /// or a unitless expression. Left out only with `pattern`, or when `distance1` works it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "count_schema")]
     pub count: Option<Value>,
     /// The distance between copies along the first direction, in mm: a number or a length
-    /// expression. Left out only with `pattern`.
+    /// expression. Left out only with `pattern`, or when `distance1` works it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "spacing_schema")]
     pub spacing: Option<Value>,
@@ -1277,12 +1287,91 @@ pub struct RectangularPatternParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub reversed2: Option<bool>,
+    /// What sets the copies along the first direction, as a solid Rectangular Pattern's
+    /// distance type does: `count_spacing` (`count` and `spacing`), `count_extent` (`count` copies
+    /// spread evenly over `extent1`), `spacing_extent` (as many copies `spacing` apart as fit in
+    /// `extent1`) or `count_list` (`count` copies with the gaps of `spacing_list1`). The count
+    /// or spacing a type works out is not read. Default: count_spacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "pattern_distance_schema")]
+    pub distance1: Option<String>,
+    /// The distance from the original to the last copy along the first direction, in mm: a number
+    /// or a length expression, greater than zero. Needed by `count_extent` and `spacing_extent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "extent_schema")]
+    pub extent1: Option<String>,
+    /// The gaps between neighbours along the first direction for `count_list`, each in mm (a
+    /// number or a length expression, greater than zero), used in turn and from the start again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "spacing_list_schema")]
+    pub spacing_list1: Option<Vec<String>>,
+    /// With `spacing_extent`: one more copy exactly at the extent's end when the spacing doesn't
+    /// divide it, so only the last gap is shorter. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub copy_at_end1: Option<bool>,
+    /// What sets the copies along the second direction, as a solid Rectangular Pattern's
+    /// distance type does: `count_spacing` (`count2` and `spacing2`), `count_extent` (`count2` copies
+    /// spread evenly over `extent2`), `spacing_extent` (as many copies `spacing2` apart as fit in
+    /// `extent2`) or `count_list` (`count2` copies with the gaps of `spacing_list2`). The count
+    /// or spacing a type works out is not read. Default: count_spacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "pattern_distance_schema")]
+    pub distance2: Option<String>,
+    /// The distance from the original to the last copy along the second direction, in mm: a number
+    /// or a length expression, greater than zero. Needed by `count_extent` and `spacing_extent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "extent_schema")]
+    pub extent2: Option<String>,
+    /// The gaps between neighbours along the second direction for `count_list`, each in mm (a
+    /// number or a length expression, greater than zero), used in turn and from the start again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "spacing_list_schema")]
+    pub spacing_list2: Option<Vec<String>>,
+    /// With `spacing_extent`: one more copy exactly at the extent's end when the spacing doesn't
+    /// divide it, so only the last gap is shorter. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub copy_at_end2: Option<bool>,
     /// The id of an existing rectangular pattern to edit instead of making a new one.
     #[serde(default)]
     pub pattern: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
+}
+
+fn pattern_distance_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "string", "enum": ["count_spacing", "count_extent", "spacing_extent", "count_list"]})
+}
+
+fn extent_schema(_: &mut SchemaGenerator) -> Schema {
+    number_or_expression("A distance in mm greater than zero: a number or a length expression.")
+}
+
+fn spacing_list_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 500,
+        "items": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1e9}, {"type": "string"}]}
+    })
+}
+
+/// Direction `k`'s distance type, extent, spacing list and copy at the end, as the handler reads
+/// them.
+fn pattern_row(p: &Value, k: &str) -> Read<(Option<String>, Option<String>, Option<Vec<String>>, Option<bool>)> {
+    let key = |what: &str| format!("{what}{k}");
+    let distance = crate::cmd::pattern_distance_param(p, &key("distance"), "").map_err(message)?;
+    let extent = crate::cmd::pattern_length_param(p, &key("extent"), "").map_err(message)?;
+    let list = crate::cmd::pattern_spacing_list_param(p, &key("spacing_list"), "").map_err(message)?;
+    let copy_at_end = reversal(p, &key("copy_at_end"))?;
+    Ok((
+        p.get(key("distance").as_str()).filter(|v| !v.is_null()).map(|_| distance.as_str().to_string()),
+        extent,
+        p.get(key("spacing_list").as_str()).filter(|v| !v.is_null()).map(|_| list),
+        copy_at_end,
+    ))
 }
 
 fn spacing_schema(_: &mut SchemaGenerator) -> Schema {
@@ -1308,6 +1397,8 @@ impl RectangularPatternParams {
         let alignment_second = alignment(p, "alignment2")?;
         let reversed = reversal(p, "reversed")?;
         let reversed2 = reversal(p, "reversed2")?;
+        let (distance1, extent1, spacing_list1, copy_at_end1) = pattern_row(p, "1")?;
+        let (distance2, extent2, spacing_list2, copy_at_end2) = pattern_row(p, "2")?;
         let pattern = pattern_id(p);
         let sketch = sketch_of(p)?;
         Ok(RectangularPatternParams {
@@ -1324,6 +1415,14 @@ impl RectangularPatternParams {
             alignment2: alignment_second,
             reversed,
             reversed2,
+            distance1,
+            extent1,
+            spacing_list1,
+            copy_at_end1,
+            distance2,
+            extent2,
+            spacing_list2,
+            copy_at_end2,
             pattern,
             sketch,
         })

@@ -5042,6 +5042,53 @@ fn chamfer_picked_at_a_box_corner_is_still_refused() {
     assert!(err.contains("edges meet"), "{err}");
 }
 
+/// #24659: a pick where a seam splits a rim in two is on one edge (the pieces are one edge to
+/// the user), however coarsely the body's size lets its edges be drawn. A ball (radius 12.5,
+/// revolved, its seam in the +X half of the XZ plane) with a 10 mm slot down from z = 15: the
+/// slot's rim at x = +5 is split where the seam crosses it, at its top, (5, 0, 12.5 + √131.25).
+/// A 2 m bar joined to the ball makes each half of that rim one chord of the coarse polylines,
+/// whose end chords turn 103° apart, so the pick was refused as a point where 2 edges meet.
+#[test]
+fn a_pick_where_a_seam_splits_a_rim_is_on_that_rim_on_a_large_body() {
+    let joint = [5.0, 0.0, 12.5 + 131.25f64.sqrt()];
+    for bar in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 25]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [12.5, 12.5], "end": [0, 25]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Ball"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [5, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 15, "operation": "cut"}));
+        if bar {
+            run(&mut s, "solid.box", json!({"length": 1995, "width": 4, "height": 4, "corner": [-2000, -2, 0], "operation": "join"}));
+        }
+        let pieces = s.model.state().body("Ball").map(|b| b.whole_edge(edge_at(&s, "Ball", joint)));
+        assert_eq!(pieces.map(|p| p.len()), Some(2), "the seam splits the rim in two");
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [joint], "distance": 0.5}));
+        assert!(volume(&mut s) < before, "bar {bar}: the rim is chamfered");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - before).abs() < 1e-9 * before, "bar {bar}: undo takes the chamfer back");
+        run(&mut s, "solid.fillet", json!({"edges": [joint], "radius": 0.5}));
+        assert!(volume(&mut s) < before, "bar {bar}: the rim is rounded");
+    }
+}
+
+/// The index of an edge of `body` that ends at `at`.
+fn edge_at(s: &Session, body: &str, at: [f64; 3]) -> usize {
+    let st = s.model.state();
+    let m = st.body(body).map(|b| b.mesh()).expect("the body");
+    m.edges
+        .iter()
+        .position(|e| {
+            [e.first(), e.last()].into_iter().flatten().any(|p| (p.x - at[0]).abs().max((p.y - at[1]).abs()).max((p.z - at[2]).abs()) < 1e-6)
+        })
+        .expect("an edge ends there")
+}
+
 /// #9969: a cut whose tool lies clear of the body reported "operation complete" and changed
 /// nothing, with no warning. It now says it removed no material; a cut that works says nothing.
 #[test]
