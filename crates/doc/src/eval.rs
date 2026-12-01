@@ -763,6 +763,16 @@ impl ModelBody {
         self.mesh.get().cloned()
     }
 
+    /// The placed display mesh if it has already been computed, without
+    /// forcing a cold tessellation. For a rigidly placed copy this checks
+    /// the shared definition's mesh cache and returns its placement matrix.
+    pub fn cached_mesh_in_place(&self) -> Option<(Arc<Mesh>, crate::Mat)> {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.cached_source_mesh(),
+            None => Some((self.cached_mesh()?, crate::IDENTITY)),
+        }
+    }
+
     /// The mesh a cam's profile is read from: the body's edges at the cam's own tolerance (finer
     /// than the display mesh, as the profile follows the body's outline). The cam reads its
     /// profile from it, and it is kept with the body, so that a solve which works the cam's
@@ -2238,14 +2248,21 @@ impl ModelState {
     /// Prepare reference picking geometry and the GPU plan/highlight mesh at exactly the
     /// requested quality. The first viewport frame then consumes initialized caches only.
     pub fn warm_display_at(&self, quality: crate::display_quality::DisplayQuality, go_on: impl Fn() -> bool + Sync) {
-        let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect();
+        // A rigid occurrence shares its definition's mesh and display-plan cells.
+        // Looking only at the occurrence's own mesh/plan_mesh caches makes a
+        // warm repeated part look cold on every placement and needlessly schedules
+        // the same display work again.
+        let cold: Vec<_> = self
+            .bodies
+            .iter()
+            .filter(|body| body.cached_mesh_in_place().is_none() || !body.plan_mesh_in_place_made(quality))
+            .collect();
         kernel::for_each_on_threads(&cold, 16, |body| {
             if go_on() {
-                let _ = body.mesh();
+                let _ = body.mesh_in_place();
             }
             if go_on() {
-                let _ = body.plan_mesh_at(quality);
+                let _ = body.plan_mesh_in_place_at(quality);
             }
         });
     }
