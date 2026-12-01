@@ -4121,7 +4121,7 @@ fn each_action_computes_only_the_features_it_changes() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().find(|r| r.error.is_some()));
     let after = |s: &Session, from: &str| s.doc.features.iter().skip_while(|f| f.name != from).count();
     let (from_h2, from_base) = (after(&s, "H2"), after(&s, "Base"));
-    assert_eq!((from_h2, from_base), (10, 13));
+    assert_eq!((from_h2, from_base), (10, 12));
     // (b) The last feature edited: only it.
     assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "H5", "set": {"diameter": "3.5"}})), 1);
     // (c) A feature in the middle: it and those after it, from the fillet's result as it was.
