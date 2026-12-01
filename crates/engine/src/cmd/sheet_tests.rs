@@ -3347,6 +3347,58 @@ fn a_tongue_follows_its_hole_and_takes_the_straight_edge_between_rounded_corners
     }
 }
 
+/// A tongue on a hole's edge between two slits run out from the hole's corners, the collar's flat
+/// as #11903's reporter draws it: each slit parts the bend's end from the plate already, so the
+/// tongue gives up no relief width there, and its bend's ends and its sides follow the slits'
+/// inner sides. A 200 x 100 plate (2 mm, K 0.5, R 1) with a 40 x 60 hole (x 80 … 120, y 30 … 90)
+/// and a slit √2 wide from each lower corner, 45° down and out: the bottom edge, x 81 … 119, bent
+/// 90° up, 20 high, inside. The plate gives up what lies between the slits' inner sides from its
+/// tangent line (y 27) to the hole's edge, ∫ (98 − 2y) dy = 123; the zone, from the slits' inner
+/// sides on that line (x 78 … 122) to the flange's tangent line (x 80 … 120), is 42π; the
+/// flange's leg, 17 from 40 wide narrowing by 2 a mm to 6, is 391. K 0.5 keeps the volume as it
+/// folds. Its bend runs between the slits' sides on its anchor (y 28): 42. The plate past each
+/// slit keeps its band, the bend's band ending along the slit, where a square end would cross
+/// it. Set outside, 15 high, the plate gives up nothing: its bend runs on its anchor (y 31) for
+/// 36, the zone from 38 wide at the hole's edge to 34 is 36π, and the leg, 12 from 34 wide to
+/// 10, is 264. The slits' sides meet 20 high: an outside flange that high is refused. Before,
+/// the sew refused it ("ambiguous edge contact": a square relief left a sliver of the zone
+/// beside each slit).
+#[test]
+fn a_tongue_between_slits_at_its_holes_corners_follows_them() {
+    let hole = [
+        [80.0, 90.0],
+        [80.0, 31.0],
+        [70.0, 21.0],
+        [71.0, 20.0],
+        [81.0, 30.0],
+        [119.0, 30.0],
+        [129.0, 20.0],
+        [130.0, 21.0],
+        [120.0, 31.0],
+        [120.0, 90.0],
+    ];
+    for (position, height, bend, area) in [("inside", 20, 42.0, 268.0 + 42.0 * PI), ("outside", 15, 36.0, 264.0 + 36.0 * PI)] {
+        let mut s = Session::default();
+        plate_with_a_hole(&mut s, &hole);
+        let plate = volume(&mut s);
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": height, "angle": 90, "position": position}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{position}: {:?}", s.model.results);
+        let folded = volume(&mut s);
+        assert!((folded - plate - 2.0 * area).abs() < 1e-6, "{position}: grown {} vs {}", folded - plate, 2.0 * area);
+        let f = flat(&mut s);
+        assert_eq!(f["bends"].as_array().map(Vec::len), Some(1), "{position}: {f}");
+        let length = f["bends"][0]["length"].as_f64().unwrap_or(f64::NAN);
+        assert!((length - bend).abs() < 1e-9, "{position}: {length}");
+        run(&mut s, "sheet.unfold", json!({}));
+        assert!(one_valid_shell(&s), "{position}: unfolded in one piece");
+        assert!(rel(volume(&mut s), folded) < 1e-9, "{position}: K 0.5 keeps the volume, {} vs {folded}", volume(&mut s));
+    }
+    let mut s = Session::default();
+    plate_with_a_hole(&mut s, &hole);
+    let e = s.execute("sheet.flange", &json!({"edges": [[100, 30, 2]], "height": 20, "angle": 90, "position": "outside"})).unwrap_err().to_string();
+    assert!(e.contains("the edges beside it close the flange before it reaches its height"), "{e}");
+}
+
 #[test]
 fn edge_flanges_on_either_side_of_a_notch_span_the_side_they_were_picked_on() {
     // A notch 40 wide and 30 deep in the middle of the bottom edge leaves x 0 … 80 and 120 … 200 of
