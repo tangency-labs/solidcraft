@@ -1085,3 +1085,56 @@ fn sections_alike_within_a_millionth_share_their_knots_and_build() {
     // One knot line at each of the five inner fit points, shared by both sections.
     assert_eq!(knot_lines(&b), 5);
 }
+
+/// Two cubics meeting tangent at the origin of a section plane, along the direction `ang` in it,
+/// `la` and `lb` long, bending by `bend` (the design study's shapes).
+fn tangent_cubics(ang: f64, la: f64, lb: f64, bend: f64) -> Vec<Seg2> {
+    let t = Vec2::new(ang.cos(), ang.sin());
+    let n = Vec2::new(-ang.sin(), ang.cos());
+    let a0 = t * -la + n * (bend * la);
+    let b1 = t * lb + n * (bend * lb);
+    vec![
+        Seg2::Cubic { p0: a0, p1: a0 + (t - n * (1.5 * bend)) * (la / 3.0), p2: t * (-la / 3.0), p3: Vec2::ZERO },
+        Seg2::Cubic { p0: Vec2::ZERO, p1: t * (lb / 3.0), p2: b1 - (t + n * (1.5 * bend)) * (lb / 3.0), p3: b1 },
+    ]
+}
+
+/// A line `a` long, a quarter arc of radius `r` and a line `b` long, each drawn on its own,
+/// meeting tangent, turned by `ang` in the section plane.
+fn line_arc_line(ang: f64, a: f64, r: f64, b: f64) -> Vec<Seg2> {
+    let turn = |p: Vec2| Vec2::new(ang.cos() * p.x - ang.sin() * p.y, ang.sin() * p.x + ang.cos() * p.y);
+    let e = Vec2::new(a + r, r);
+    vec![
+        Seg2::Line { a: turn(Vec2::ZERO), b: turn(Vec2::new(a, 0.0)) },
+        Seg2::Arc { center: turn(Vec2::new(a, r)), radius: r, start: ang - std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Line { a: turn(e), b: turn(e + Vec2::new(0.0, b)) },
+    ]
+}
+
+/// Tangent joints between separately drawn curves (#17014, the third part): two cubics turned
+/// another way in each of three sections, and a line, a quarter arc and a line, turned, of other
+/// proportions in each. Each section is tangent at its joints, each with its own speed ratio, so
+/// the walls creased between the sections (some 27° and 25° in the design study). Each run
+/// either side is reparametrised to one ratio (and an arc's weights made stationary at the joint,
+/// without which the second still creases); the walls still meet at an edge there, now without
+/// turning.
+#[test]
+fn tangent_joints_between_drawn_curves_do_not_crease() {
+    let station = |k: f64| Plane { origin: Vec3::new(60.0 * k, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let cubics = [(0.0, 30.0, 20.0, 0.3), (0.5, 15.0, 40.0, 0.2), (-0.4, 25.0, 10.0, 0.4)];
+    let lal = [(0.0, 30.0, 5.0, 20.0), (0.4, 20.0, 15.0, 25.0), (-0.3, 40.0, 2.0, 10.0)];
+    let cases: [Vec<(Plane, Vec<Seg2>)>; 2] = [
+        cubics.iter().enumerate().map(|(k, c)| (station(k as f64), tangent_cubics(c.0, c.1, c.2, c.3))).collect(),
+        lal.iter().enumerate().map(|(k, c)| (station(k as f64), line_arc_line(c.0, c.1, c.2, c.3))).collect(),
+    ];
+    for sections in cases {
+        let joins: Vec<Vec<bool>> = sections.iter().map(|(_, s)| vec![false; s.len()]).collect();
+        let b = crate::loft_sheet_with_rails_joined(&sections, &joins, &[], RailFit::Scale).unwrap();
+        // A wall per drawn curve: the joints stay edges.
+        assert_eq!(b.face_count(), sections[0].1.len());
+        // The crease measure's own floor is some 1e-5° (normals a breath either side of a knot
+        // line, or at a projected point, on a curved wall).
+        let crease = worst_crease(&b);
+        assert!(crease < 1e-3, "the walls crease by {crease}°");
+    }
+}

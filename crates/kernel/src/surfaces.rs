@@ -1824,7 +1824,7 @@ fn closed_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>)
             Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: j.clone() })
         })
         .collect::<Result<Vec<_>>>()?;
-    let runs = solidcore_ops::sweep::loft_runs(&given, true).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))?;
+    let runs = solidcore_ops::sweep::loft_runs(&given, true, true).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))?;
     Ok(matched
         .into_iter()
         .zip(runs)
@@ -1868,7 +1868,7 @@ fn open_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -
             Ok((curves, joined.clone()))
         })
         .collect::<Result<_>>()?;
-    let runs = loft_runs(&pieces)?;
+    let runs = loft_runs(&pieces, joins.is_some())?;
     Ok(given
         .into_iter()
         .zip(runs)
@@ -1889,12 +1889,15 @@ fn reversed_joins(joined: &[bool]) -> Vec<bool> {
 
 /// Open sections' pieces (exact curves, in order, each with whether it comes from the drawn curve
 /// of the piece before it) as solidcore's runs ([`solidcore_ops::sweep::loft_runs`]).
-fn loft_runs(sections: &[(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)]) -> Result<Vec<Vec<solidcore_ops::sweep::LoftRun>>> {
+///
+/// `tangent` (the new rules) also makes the tangent joints between runs tangent across the
+/// sections where their proportions differ.
+fn loft_runs(sections: &[(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)], tangent: bool) -> Result<Vec<Vec<solidcore_ops::sweep::LoftRun>>> {
     let given: Vec<solidcore_ops::sweep::LoftRunSection> = sections
         .iter()
         .map(|(curves, joins)| solidcore_ops::sweep::LoftRunSection { pieces: curves.iter().map(crate::loft_rails::loft_curve).collect(), joins: joins.clone() })
         .collect();
-    solidcore_ops::sweep::loft_runs(&given, false).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))
+    solidcore_ops::sweep::loft_runs(&given, false, tangent).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))
 }
 
 /// Open planar or 3D sketch sections converted to exact homogeneous NURBS curves, each turned so
@@ -1977,7 +1980,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
     }
     let pieces: Vec<(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)> =
         raw.iter().map(|sec| (sec.items.iter().map(|(c, _, _)| c.clone()).collect(), sec.joined.clone())).collect();
-    let runs = loft_runs(&pieces)?;
+    let runs = loft_runs(&pieces, joins.is_some())?;
     Ok(raw
         .into_iter()
         .zip(runs)

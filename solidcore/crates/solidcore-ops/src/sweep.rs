@@ -1728,13 +1728,16 @@ pub use solidcore::sweep::loft_sections::runs::{
 /// a joined run goes on one degree and one knot vector over `[0, 1]`, nearly equal knots of
 /// different sections shared. Open sections with fewer runs have their longest run cut in half
 /// until the counts match; closed sections must have the same number of runs. A section with no
-/// pieces joined gives each piece back as it was (or its half).
+/// pieces joined gives each piece back as it was (or its half). With `tangent_joints`, the joints
+/// between runs where every section is tangent but their proportions differ are first made
+/// tangent across the sections too: each run either side reparametrised exactly, at twice its
+/// degree, to one speed ratio (a joint that cannot be stays as it is).
 ///
 /// # Errors
 /// [`Error::Argument`] for an empty section, a curve that is not a valid clamped NURBS curve, a
 /// run's joint with no speed on one side, or closed sections with different numbers of runs.
-pub fn loft_runs(sections: &[LoftRunSection], closed: bool) -> Result<Vec<Vec<LoftRun>>> {
-    solidcore::sweep::loft_sections::runs::loft_runs(sections, closed).map_err(argument_or_status)
+pub fn loft_runs(sections: &[LoftRunSection], closed: bool, tangent_joints: bool) -> Result<Vec<Vec<LoftRun>>> {
+    solidcore::sweep::loft_sections::runs::loft_runs(sections, closed, tangent_joints).map_err(argument_or_status)
 }
 
 /// Pieces end to end joined into the one B-spline they are, exactly (the kernel's

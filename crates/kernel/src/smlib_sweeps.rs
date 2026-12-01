@@ -2631,7 +2631,8 @@ mod imp {
     fn loft_section_curves(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<Vec<Curve>>> {
         let joins = loft_joins(sections, runs)?;
         let alone = |ps: &[Piece]| -> Vec<Piece> { ps.iter().map(|x| Piece { joins_previous: false, ..x.clone() }).collect() };
-        if !joins.contains(&true) {
+        // Under the new rules a tangent joint between runs may be matched even where no piece joins.
+        if !runs && !joins.contains(&true) {
             return sections.iter().map(|(pl, ps)| curves(pl, &alone(ps))).collect();
         }
         let given = sections
@@ -2644,7 +2645,7 @@ mod imp {
                 Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: joins.clone() })
             })
             .collect::<Result<Vec<_>>>()?;
-        let runs = solidcore_ops::sweep::loft_runs(&given, true).map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))?;
+        let runs = solidcore_ops::sweep::loft_runs(&given, true, runs).map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))?;
         sections
             .iter()
             .zip(runs)

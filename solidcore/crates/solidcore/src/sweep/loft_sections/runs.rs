@@ -42,7 +42,7 @@
 //! Deviations: none. Sizes are bounded by [`MAX_DEGREE`] and [`MAX_SPANS`].
 
 use crate::error::{Result, SolidError};
-use crate::math::{EFF_ZERO_RAD, Vec3};
+use crate::math::{det, EFF_ZERO_RAD, Vec3};
 use crate::nurbs::crv_basic::Curve as NCurve;
 use crate::nurbs::math::{CPoint, NOW};
 
@@ -670,7 +670,11 @@ fn section_chains(section: &RunSection, closed: bool) -> Result<Vec<Chain>> {
 /// [`SolidError::InvalidInput`] for an empty section, a curve that is not a valid clamped NURBS
 /// curve within [`MAX_DEGREE`] and [`MAX_SPANS`], a joint of a run with no speed on one side, or
 /// closed sections with different numbers of runs.
-pub fn loft_runs(sections: &[RunSection], closed: bool) -> Result<Vec<Vec<SectionRun>>> {
+///
+/// With `tangent_joints`, the joints between runs where every section is tangent but the
+/// sections' proportions differ are matched first ([`match_tangent_joints`]), so the walls are
+/// tangent across them between the sections too.
+pub fn loft_runs(sections: &[RunSection], closed: bool, tangent_joints: bool) -> Result<Vec<Vec<SectionRun>>> {
     let mut all: Vec<Vec<Chain>> = sections.iter().map(|s| section_chains(s, closed)).collect::<Result<_>>()?;
     let most = all.iter().map(Vec::len).max().unwrap_or(0);
     if closed && all.iter().any(|s| s.len() != most) {
@@ -685,6 +689,9 @@ pub fn loft_runs(sections: &[RunSection], closed: bool) -> Result<Vec<Vec<Sectio
             let (a, b) = halves(c)?;
             runs.splice(i..=i, [a, b]);
         }
+    }
+    if tangent_joints {
+        match_tangent_joints(&mut all, closed);
     }
     let mut out: Vec<Vec<SectionRun>> = sections.iter().map(|_| Vec::new()).collect();
     for k in 0..most {
@@ -721,6 +728,327 @@ pub fn loft_runs(sections: &[RunSection], closed: bool) -> Result<Vec<Vec<Sectio
         for ((runs, c), curve) in out.iter_mut().zip(&column).zip(curves) {
             let given = if unified { None } else { c.given };
             runs.push(SectionRun { curve, pieces: c.pieces.clone(), given });
+        }
+    }
+    Ok(out)
+}
+
+// --- Tangent joints between runs ----------------------------------------------------------
+
+/// Whether a joint where every section's tangent has one direction and every section's weights
+/// change alike on either side is left as it is (the design's rule B). Such joints do not crease
+/// (a rounded rectangle's, with parallel sides), but leaving them makes the result jump when a
+/// section turns past the angular zero. Off, by the user's decision: a joint is matched wherever
+/// the sections' proportions differ ([`match_tangent_joints`]).
+const KEEP_PARALLEL_JOINTS: bool = false;
+
+/// The highest degree a matched run may reach: twice its own, within NLib's largest degree.
+const MATCHED_MAX_DEGREE: usize = crate::nurbs::knots::MAX_DEGREE;
+
+/// A run's end as the skin sees it: the derivative in space and the weight's relative slope
+/// `w'/w`, both per unit of the run's parameter.
+#[derive(Clone, Copy)]
+struct RunEnd {
+    d: Vec3,
+    slope: f64,
+}
+
+/// The start (or, `at_end`, the end) of a chain as a [`RunEnd`].
+fn run_end(c: &Chain, at_end: bool) -> Option<RunEnd> {
+    let total: f64 = c.widths.iter().sum();
+    let (span, width) = if at_end { (c.spans.last()?, *c.widths.last()?) } else { (c.spans.first()?, *c.widths.first()?) };
+    let p = span.len().checked_sub(1)?;
+    let (h, other) = if at_end { (*span.get(p)?, *span.get(p.checked_sub(1)?)?) } else { (*span.first()?, *span.get(1)?) };
+    // The homogeneous derivative p (H1 - H0) on the span's own width, per unit of the run.
+    let scale = p as f64 * total / width;
+    let hd = if at_end { [h[0] - other[0], h[1] - other[1], h[2] - other[2], h[3] - other[3]] } else { [other[0] - h[0], other[1] - h[1], other[2] - h[2], other[3] - h[3]] };
+    let hd = scaled(hd, scale);
+    let at = point(h);
+    let d = (Vec3::new(hd[0], hd[1], hd[2]) - at * hd[3]) * (1.0 / h[3]);
+    let slope = hd[3] / h[3];
+    (finite3(d) && slope.is_finite()).then_some(RunEnd { d, slope })
+}
+
+/// `n` choose `k`, as `f64` (exact for the degrees NLib has). From raykholo's #16850.
+fn binomial(n: usize, k: usize) -> f64 {
+    let Some(rest) = n.checked_sub(k) else {
+        return 0.0;
+    };
+    let k = k.min(rest);
+    let mut b = 1.0;
+    for i in 0..k {
+        b = b * (n - i) as f64 / (i + 1) as f64;
+    }
+    b
+}
+
+/// The Bernstein coefficients of the product of two polynomials in Bernstein form. From
+/// raykholo's #16850.
+fn bernstein_product(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let (Some(m), Some(n)) = (a.len().checked_sub(1), b.len().checked_sub(1)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for k in 0..=m + n {
+        let mut c = 0.0;
+        for (i, ai) in a.iter().enumerate() {
+            let Some(j) = k.checked_sub(i) else { break };
+            if let Some(bj) = b.get(j) {
+                c += binomial(m, i) * binomial(n, j) * ai * bj;
+            }
+        }
+        out.push(c / binomial(m + n, k));
+    }
+    out
+}
+
+/// The homogeneous control points (degree `2p`) of `D^p · C(N / D)` for the Bézier span `C`
+/// (homogeneous points `span`, degree `p`) and the quadratics `n` and `d` (Bernstein
+/// coefficients): `sum_i C_i · binom(p, i) · N^i · (D − N)^(p − i)`, each product in Bernstein
+/// form. With `d` all 1 it is raykholo's composition of #16850 (`C(g)` with `g = N`). Where `N / D`
+/// rises from 0 to 1 it is the same curve.
+fn compose(span: &[H], n: [f64; 3], d: [f64; 3]) -> Option<Vec<H>> {
+    let p = span.len().checked_sub(1)?;
+    let m = [d[0] - n[0], d[1] - n[1], d[2] - n[2]];
+    let mut n_pow = vec![vec![1.0]];
+    let mut m_pow = vec![vec![1.0]];
+    for i in 0..p {
+        let next_n = bernstein_product(n_pow.get(i)?, &n);
+        let next_m = bernstein_product(m_pow.get(i)?, &m);
+        n_pow.push(next_n);
+        m_pow.push(next_m);
+    }
+    let mut terms = Vec::new();
+    for i in 0..=p {
+        let c = binomial(p, i);
+        terms.push(bernstein_product(n_pow.get(i)?, m_pow.get(p - i)?).into_iter().map(|x| c * x).collect::<Vec<_>>());
+    }
+    (0..=2 * p)
+        .map(|l| {
+            let mut acc = [0.0; 4];
+            for (h, t) in span.iter().zip(&terms) {
+                let w = *t.get(l)?;
+                acc = [acc[0] + w * h[0], acc[1] + w * h[1], acc[2] + w * h[2], acc[3] + w * h[3]];
+            }
+            Some(acc)
+        })
+        .collect()
+}
+
+/// The Bernstein coefficients, piece by piece, of the C1 piecewise quadratic on the breaks `x`
+/// (0, one or two inner breaks, 1) that starts at `v0` with slope `s0`, ends with slope `s1` and
+/// rises by `total` (its slope piecewise linear, constant between two inner breaks), its last
+/// value exactly `v0 + total`.
+fn c1_quadratic(x: &[f64], v0: f64, s0: f64, s1: f64, total: f64) -> Option<Vec<[f64; 3]>> {
+    let w: Vec<f64> = x.windows(2).map(|p| p[1] - p[0]).collect();
+    let slopes: Vec<f64> = match w.as_slice() {
+        [w0, w1] => {
+            let g = (total - s0 * w0 / 2.0 - s1 * w1 / 2.0) / ((w0 + w1) / 2.0);
+            vec![s0, g, s1]
+        }
+        [w0, w1, w2] => {
+            let g = (total - s0 * w0 / 2.0 - s1 * w2 / 2.0) / (w0 / 2.0 + w1 + w2 / 2.0);
+            vec![s0, g, g, s1]
+        }
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    let mut v = v0;
+    for (i, wi) in w.iter().enumerate() {
+        let (a, b) = (*slopes.get(i)?, *slopes.get(i + 1)?);
+        let next = v + (a + b) * wi / 2.0;
+        out.push([v, v + a * wi / 2.0, next]);
+        v = next;
+    }
+    if let Some(last) = out.last_mut() {
+        last[2] = v0 + total;
+    }
+    out.iter().flatten().all(|c| c.is_finite()).then_some(out)
+}
+
+/// The Bézier span `span` cut at the inner breaks `knots` (fractions of it, increasing) and
+/// recomposed ([`compose`]) so that its parameter leaves its start with slope `s0` and reaches
+/// its end with slope `s1`; where `flat0` (`flat1`) its weight is made stationary at that end.
+/// The new spans and their widths as fractions of the span, or `None` where the certificate
+/// fails: a coefficient of `D` not positive, or one of `N'D − ND'` not positive (then `N / D`
+/// might not rise, and the curve would not be the same curve).
+fn recomposed(span: &[H], knots: &[f64], s0: f64, s1: f64, flat0: bool, flat1: bool) -> Option<(Vec<Vec<H>>, Vec<f64>)> {
+    let p = span.len().checked_sub(1)?;
+    let (first, second) = (*span.first()?, *span.get(1)?);
+    let (last, before) = (*span.get(p)?, *span.get(p.checked_sub(1)?)?);
+    // w'/w at the span's ends, on its own parameter.
+    let (om0, om1) = (p as f64 * (second[3] - first[3]) / first[3], p as f64 * (last[3] - before[3]) / last[3]);
+    let d0 = if flat0 { -s0 * om0 / p as f64 } else { 0.0 };
+    let d1 = if flat1 { -s1 * om1 / p as f64 } else { 0.0 };
+    let x: Vec<f64> = std::iter::once(0.0).chain(knots.iter().copied()).chain(std::iter::once(1.0)).collect();
+    // N / D leaves 0 with slope N' and reaches 1 with slope N' − D'.
+    let ns = c1_quadratic(&x, 0.0, s0, s1 + d1, 1.0)?;
+    let ds = if d0 == 0.0 && d1 == 0.0 { vec![[1.0; 3]; ns.len()] } else { c1_quadratic(&x, 1.0, d0, d1, 0.0)? };
+    let mut pieces = Vec::new();
+    for (n, d) in ns.iter().zip(&ds) {
+        let wronskian = [2.0 * (n[1] * d[0] - n[0] * d[1]), n[2] * d[0] - n[0] * d[2], 2.0 * (n[2] * d[1] - n[1] * d[2])];
+        if !(d.iter().all(|c| *c > 0.0) && wronskian.iter().all(|c| *c > 0.0)) {
+            return None;
+        }
+        pieces.push(compose(span, *n, *d)?);
+    }
+    Some((pieces, x.windows(2).map(|w| w[1] - w[0]).collect()))
+}
+
+/// The least distance between neighbouring control points of the spans, in space.
+fn least_gap(spans: &[Vec<H>]) -> f64 {
+    spans.iter().flat_map(|s| s.windows(2).map(|w| point(w[1]).distance(point(w[0])))).fold(f64::INFINITY, f64::min)
+}
+
+/// The joints between the runs (`(left, right)`): each run and the next, and for closed sections
+/// the last and the first (the seam).
+fn joints(n: usize, closed: bool) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = (1..n).map(|k| (k - 1, k)).collect();
+    if closed && n > 0 {
+        out.push((n - 1, 0));
+    }
+    out
+}
+
+/// The slopes a joint asks of every section (`(end of left, start of right)`), or `None` where it
+/// is left as it is: where any section turns a corner there (or has no speed), where the
+/// sections already agree (rule A: every section's speed ratio within [`ONE_DERIVATIVE`] of their
+/// geometric mean, and the same `w'/w(+) − ratio · w'/w(−)`), and, with [`KEEP_PARALLEL_JOINTS`],
+/// where every section's tangent has one direction and the weights change alike.
+fn joint_slopes(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Option<Vec<(f64, f64)>> {
+    let ends: Vec<(RunEnd, RunEnd)> =
+        all.iter().map(|s| Some((run_end(s.get(left)?, true)?, run_end(s.get(right)?, false)?))).collect::<Option<_>>()?;
+    if ends.iter().any(|(l, r)| !smooth(l.d, r.d)) {
+        return None;
+    }
+    let rho: Vec<f64> = ends.iter().map(|(l, r)| r.d.length() / l.d.length()).collect();
+    if rho.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
+        return None;
+    }
+    let mean = det::exp(rho.iter().map(|x| det::ln(*x)).sum::<f64>() / rho.len() as f64);
+    let q: Vec<f64> = rho.iter().map(|x| mean / x).collect();
+    let alike = |v: &[f64]| {
+        let m = v.iter().sum::<f64>() / v.len() as f64;
+        v.iter().all(|x| (x - m).abs() <= ONE_DERIVATIVE)
+    };
+    let kappa: Vec<f64> = ends.iter().zip(&rho).map(|((l, r), k)| r.slope - k * l.slope).collect();
+    if q.iter().all(|x| (x - 1.0).abs() <= ONE_DERIVATIVE) && alike(&kappa) {
+        return None;
+    }
+    if KEEP_PARALLEL_JOINTS {
+        let first = ends.first().map(|(l, _)| l.d)?;
+        let parallel = ends.iter().all(|(l, _)| smooth(first, l.d));
+        let (wl, wr): (Vec<f64>, Vec<f64>) = ends.iter().map(|(l, r)| (l.slope, r.slope)).unzip();
+        if parallel && alike(&wl) && alike(&wr) {
+            return None;
+        }
+    }
+    Some(q.iter().map(|x| (x.recip().min(1.0), x.min(1.0))).collect())
+}
+
+/// Every tangent joint between runs where the sections' proportions differ made tangent across
+/// the sections too (the third part of #17014). At such a joint section k has the speed ratio
+/// `rho_k = |C'(+)| / |C'(−)|`; the skin through the sections is tangent across the joint between
+/// them only where every section has the same ratio and the same `w'/w(+) − rho · w'/w(−)`. Each
+/// section's runs either side are reparametrised, exactly, to the geometric mean `rho` of the
+/// ratios, and their weights made stationary at the joint: with `q_k = rho / rho_k` the run after
+/// the joint leaves it with slope `min(1, q_k)` and the run before reaches it with slope
+/// `min(1, 1 / q_k)`. A run's first (last) span is cut at a break the column shares, half its
+/// shortest first (last) span in any section, and composed with a C1 piecewise quadratic `N / D`
+/// ([`recomposed`]): the same curve, at twice the degree. A joint whose certificate fails in any
+/// section, whose new spans put control points closer than [`MIN_CONTROL_GAP`], or whose runs
+/// cannot take twice their degree, is left as it is, creased as before: nothing is refused. A
+/// column with no matched joint is not touched.
+fn match_tangent_joints(all: &mut [Vec<Chain>], closed: bool) {
+    let n = all.first().map_or(0, Vec::len);
+    if all.len() < 2 || all.iter().any(|s| s.len() != n) {
+        return;
+    }
+    let mut matched: Vec<((usize, usize), Vec<(f64, f64)>)> = joints(n, closed).into_iter().filter_map(|j| Some((j, joint_slopes(all, j)?))).collect();
+    // Each failure leaves out the joints of the run it failed in; at most every joint once.
+    for _ in 0..=matched.len() {
+        if matched.is_empty() {
+            return;
+        }
+        match rebuilt(all, n, &matched) {
+            Ok(new) => {
+                for (s, chains) in all.iter_mut().zip(new) {
+                    *s = chains;
+                }
+                return;
+            }
+            Err(run) => matched.retain(|((l, r), _)| *l != run && *r != run),
+        }
+    }
+}
+
+/// The sections' chains with the `matched` joints' runs recomposed, or the run whose
+/// recomposition failed.
+fn rebuilt(all: &[Vec<Chain>], n: usize, matched: &[((usize, usize), Vec<(f64, f64)>)]) -> std::result::Result<Vec<Vec<Chain>>, usize> {
+    let mut out: Vec<Vec<Chain>> = all.to_vec();
+    for run in 0..n {
+        // The slopes per section at the run's start and end (1 where no joint is matched).
+        let start = matched.iter().find(|((_, r), _)| *r == run).map(|(_, s)| s.iter().map(|x| x.1).collect::<Vec<f64>>());
+        let end = matched.iter().find(|((l, _), _)| *l == run).map(|(_, s)| s.iter().map(|x| x.0).collect::<Vec<f64>>());
+        if start.is_none() && end.is_none() {
+            continue;
+        }
+        let fraction = |c: &Chain, last: bool| {
+            let total: f64 = c.widths.iter().sum();
+            (if last { c.widths.last() } else { c.widths.first() }).map_or(1.0, |w| w / total)
+        };
+        let column: Vec<&Chain> = all.iter().filter_map(|s| s.get(run)).collect();
+        let ms = 0.5 * column.iter().map(|c| fraction(c, false)).fold(f64::INFINITY, f64::min);
+        let me = 1.0 - 0.5 * column.iter().map(|c| fraction(c, true)).fold(f64::INFINITY, f64::min);
+        for (k, c) in column.iter().enumerate() {
+            let p = c.degree;
+            if 2 * p > MATCHED_MAX_DEGREE {
+                return Err(run);
+            }
+            let total: f64 = c.widths.iter().sum();
+            let count = c.spans.len();
+            let (mut spans, mut widths) = (Vec::new(), Vec::new());
+            let mut lo = 0.0;
+            for (i, (span, &w)) in c.spans.iter().zip(&c.widths).enumerate() {
+                let (from, to) = (lo / total, (lo + w) / total);
+                lo += w;
+                let mut knots = Vec::new();
+                if i == 0 && start.is_some() {
+                    knots.push((ms - from) / (to - from));
+                }
+                if i + 1 == count && end.is_some() {
+                    let x = (me - from) / (to - from);
+                    if knots.last().is_none_or(|y| *y != x) {
+                        knots.push(x);
+                    }
+                }
+                if knots.is_empty() || knots.iter().any(|x| !(*x > 0.0 && *x < 1.0)) || knots.windows(2).any(|v| !(v[1] > v[0])) {
+                    if !knots.is_empty() {
+                        return Err(run);
+                    }
+                    let mut s = span.clone();
+                    while s.len() < 2 * p + 1 {
+                        s = elevated(&s);
+                    }
+                    spans.push(s);
+                    widths.push(w);
+                    continue;
+                }
+                let s0 = if i == 0 { start.as_ref().and_then(|v| v.get(k)).copied().unwrap_or(1.0) } else { 1.0 };
+                let s1 = if i + 1 == count { end.as_ref().and_then(|v| v.get(k)).copied().unwrap_or(1.0) } else { 1.0 };
+                let flat0 = i == 0 && start.is_some();
+                let flat1 = i + 1 == count && end.is_some();
+                let (pieces, fractions) = recomposed(span, &knots, s0, s1, flat0, flat1).ok_or(run)?;
+                if least_gap(&pieces) < MIN_CONTROL_GAP {
+                    return Err(run);
+                }
+                spans.extend(pieces);
+                widths.extend(fractions.iter().map(|f| f * w));
+            }
+            let chain = Chain { degree: 2 * p, spans, widths, pieces: c.pieces.clone(), given: None, joined: true };
+            if let Some(slot) = out.get_mut(k).and_then(|s| s.get_mut(run)) {
+                *slot = chain;
+            }
         }
     }
     Ok(out)
@@ -804,7 +1132,7 @@ mod tests {
         let pts = [[0.0, -598.27, 0.0], [677.78, -566.21, 0.0], [1217.13, -396.47, 0.0], [1650.0, 1200.0, 0.0]];
         let pieces = fit(&pts);
         let section = RunSection { pieces: pieces.clone(), joins: vec![true; 3] };
-        let runs = loft_runs(std::slice::from_ref(&section), false).unwrap();
+        let runs = loft_runs(std::slice::from_ref(&section), false, true).unwrap();
         let [run] = runs[0].as_slice() else { panic!("one run: {runs:?}") };
         let c = &run.curve;
         assert_eq!(run.pieces, vec![0, 1, 2]);
@@ -838,7 +1166,7 @@ mod tests {
         let l2 = cubic([[3.0, 0.0, 0.0], [3.0, 1.0, 0.0], [3.0, 2.0, 0.0], [3.0, 3.0, 0.0]]);
         let corner = RunSection { pieces: vec![l1, l2], joins: vec![false, true] };
         let smooth = RunSection { pieces: fit(&[[0.0, 0.0, 4.0], [2.0, 1.0, 4.0], [3.0, 3.0, 4.0]]), joins: vec![false, true] };
-        let runs = loft_runs(&[corner, smooth], false).unwrap();
+        let runs = loft_runs(&[corner, smooth], false, true).unwrap();
         assert_eq!(runs[0].len(), 2);
         assert_eq!(runs[1].len(), 2);
         // The first column holds a joined run, so every run of it is on the column's knots.
@@ -846,5 +1174,203 @@ mod tests {
         assert_eq!(runs[0][0].curve.knots, runs[1][0].curve.knots);
         assert_eq!(runs[1][0].pieces, vec![0, 1]);
         assert_eq!(runs[1][1].pieces, vec![0, 1]);
+    }
+
+    /// `D^p C(N/D)` with `N` the identity and `D = 1` is the span at twice its degree, point for
+    /// point. From raykholo's #16850 (there `compose(bez, [0, 0.5, 1])`).
+    #[test]
+    fn composing_with_the_identity_elevates_the_degree() {
+        let span: Vec<H> = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [3.0, 2.0, 1.0], [4.0, 0.0, 1.0]].iter().map(|q| [q[0], q[1], q[2], 1.0]).collect();
+        let out = compose(&span, [0.0, 0.5, 1.0], [1.0; 3]).unwrap();
+        assert_eq!(out.len(), 7);
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let (a, b) = (split(&out, t).0, split(&span, t).0);
+            assert!(point(*a.last().unwrap()).distance(point(*b.last().unwrap())) < 1e-14, "{t}");
+        }
+    }
+
+    /// A circular arc from `a` to `b` about `c` (under 180°), as a rational quadratic.
+    fn arc(c: [f64; 3], a: [f64; 3], b: [f64; 3]) -> SectionCurve {
+        let v = |p: [f64; 3]| Vec3::new(p[0] - c[0], p[1] - c[1], p[2] - c[2]);
+        let (ua, ub) = (v(a), v(b));
+        let r = ua.length();
+        let w = ((1.0 + ua.dot(ub) / (r * r)) / 2.0).sqrt();
+        let mid = ua + ub;
+        let apex = mid * (r / w / mid.length());
+        SectionCurve {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![[a[0], a[1], a[2], 1.0], [(c[0] + apex.x) * w, (c[1] + apex.y) * w, (c[2] + apex.z) * w, w], [b[0], b[1], b[2], 1.0]],
+        }
+    }
+
+    fn line(a: [f64; 3], b: [f64; 3]) -> SectionCurve {
+        SectionCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[a[0], a[1], a[2], 1.0], [b[0], b[1], b[2], 1.0]] }
+    }
+
+    /// A rounded rectangle `w` by `h` with corners of radius `r` on the plane x = `x`, turned by
+    /// `rot` in it: four lines and four quarter arcs, each drawn on its own.
+    fn rounded_rectangle(x: f64, w: f64, h: f64, r: f64, rot: f64) -> RunSection {
+        let (c, s) = (rot.cos(), rot.sin());
+        let p = |y: f64, z: f64| [x, c * y - s * z, s * y + c * z];
+        let (a, b) = (w / 2.0, h / 2.0);
+        let pieces = vec![
+            line(p(-a + r, -b), p(a - r, -b)),
+            arc(p(a - r, -b + r), p(a - r, -b), p(a, -b + r)),
+            line(p(a, -b + r), p(a, b - r)),
+            arc(p(a - r, b - r), p(a, b - r), p(a - r, b)),
+            line(p(a - r, b), p(-a + r, b)),
+            arc(p(-a + r, b - r), p(-a + r, b), p(-a, b - r)),
+            line(p(-a, b - r), p(-a, -b + r)),
+            arc(p(-a + r, -b + r), p(-a, -b + r), p(-a + r, -b)),
+        ];
+        RunSection { joins: vec![false; pieces.len()], pieces }
+    }
+
+    /// raykholo's `creased_section` of #16850 as loft pieces: a closed curve of six cubics through
+    /// six points of an ellipse with half-axes `a` and `b` on the plane z = `z`, tangent at each
+    /// point, the derivative after joint j `ratio(j)` times the one before (on unit spans), each
+    /// cubic drawn on its own.
+    fn creased_section(a: f64, b: f64, z: f64, ratio: impl Fn(usize) -> f64) -> RunSection {
+        let n = 6;
+        let angle = |j: usize| std::f64::consts::TAU * (j % n) as f64 / n as f64;
+        let pt = |j: usize| Vec3::new(a * angle(j).cos(), b * angle(j).sin(), z);
+        let tangent = |j: usize| {
+            let t = Vec3::new(-a * angle(j).sin(), b * angle(j).cos(), 0.0);
+            t * (1.0 / t.length())
+        };
+        let before = |j: usize| (pt(j) - pt(j + n - 1)).length();
+        let after = |j: usize| ratio(j % n) * before(j);
+        let h = |v: Vec3| [v.x, v.y, v.z, 1.0];
+        let pieces: Vec<SectionCurve> = (0..n)
+            .map(|j| SectionCurve {
+                degree: 3,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: vec![h(pt(j)), h(pt(j) + tangent(j) * (after(j) / 3.0)), h(pt(j + 1) - tangent(j + 1) * (before(j + 1) / 3.0)), h(pt(j + 1))],
+            })
+            .collect();
+        RunSection { joins: vec![false; n], pieces }
+    }
+
+    /// A clamped curve's homogeneous point and derivative at its start or end.
+    fn end_of(c: &SectionCurve, at_end: bool) -> (H, H) {
+        let (p, n) = (c.degree, c.points.len());
+        let (a, b, span) = if at_end {
+            (c.points[n - 2], c.points[n - 1], c.knots[n + p - 1] - c.knots[n - 1])
+        } else {
+            (c.points[0], c.points[1], c.knots[p + 1] - c.knots[1])
+        };
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]];
+        (if at_end { b } else { a }, scaled(d, p as f64 / span))
+    }
+
+    /// The worst disagreement between the sections, at every joint of their runs (the seam too
+    /// when `closed`), of the speed ratio (relative) and of `w'/w(+) − ratio · w'/w(−)`: the
+    /// skin through them is tangent across a joint where both agree.
+    fn joint_disagreement(runs: &[Vec<SectionRun>], closed: bool) -> f64 {
+        let n = runs[0].len();
+        let mut worst = 0.0f64;
+        for (l, r) in joints(n, closed) {
+            let per: Vec<(f64, f64)> = runs
+                .iter()
+                .map(|s| {
+                    let side = |c: &SectionCurve, at_end: bool| {
+                        let (h, d) = end_of(c, at_end);
+                        let p = point(h);
+                        ((Vec3::new(d[0], d[1], d[2]) - p * d[3]) * (1.0 / h[3]), d[3] / h[3])
+                    };
+                    let ((dl, wl), (dr, wr)) = (side(&s[l].curve, true), side(&s[r].curve, false));
+                    let rho = dr.length() / dl.length();
+                    (rho, wr - rho * wl)
+                })
+                .collect();
+            for x in &per {
+                worst = worst.max((x.0 / per[0].0 - 1.0).abs()).max((x.1 - per[0].1).abs());
+            }
+        }
+        worst
+    }
+
+    /// The farthest a run's curve strays from the pieces it covers (sampled, each point to its
+    /// nearest point of them by golden-section search).
+    fn strays(given: &RunSection, run: &SectionRun) -> f64 {
+        let mut worst = 0.0f64;
+        for i in 0..=64 {
+            let q = at(&run.curve, f64::from(i) / 64.0);
+            let near = run
+                .pieces
+                .iter()
+                .map(|&k| {
+                    let piece = &given.pieces[k];
+                    let d = |t: f64| at(piece, t).distance(q);
+                    let j = (0..=256).min_by(|a, b| d(f64::from(*a) / 256.0).total_cmp(&d(f64::from(*b) / 256.0))).unwrap();
+                    let (mut lo, mut hi) = ((f64::from(j) - 1.0).max(0.0) / 256.0, (f64::from(j) + 1.0).min(256.0) / 256.0);
+                    for _ in 0..100 {
+                        let (x, y) = (hi - 0.618 * (hi - lo), lo + 0.618 * (hi - lo));
+                        if d(x) < d(y) {
+                            hi = y;
+                        } else {
+                            lo = x;
+                        }
+                    }
+                    d(0.5 * (lo + hi))
+                })
+                .fold(f64::INFINITY, f64::min);
+            worst = worst.max(near);
+        }
+        worst
+    }
+
+    /// Rounded rectangles of corner radii 5, 20 and 2, the last turned in its plane (#17014, the
+    /// third part): every joint of a line and an arc, the seam too, is tangent in every section
+    /// with its own speed ratio, so the skin creased between the sections. Each run either side
+    /// is reparametrised to one ratio, its weights made stationary at the joint (an arc's change
+    /// along it; speeds alone leave the skin creased), at twice its degree; every section is still
+    /// the same curve. The rectangles' sides need not be parallel for this: with them parallel the
+    /// joints are matched too (the design's rule B is off).
+    #[test]
+    fn rounded_rectangles_of_other_radii_are_made_tangent_across_every_joint() {
+        let sections = [rounded_rectangle(0.0, 60.0, 40.0, 5.0, 0.0), rounded_rectangle(60.0, 50.0, 50.0, 20.0, 0.35), rounded_rectangle(120.0, 80.0, 30.0, 2.0, -0.2)];
+        let before = loft_runs(&sections, true, false).unwrap();
+        assert!(joint_disagreement(&before, true) > 0.1);
+        let runs = loft_runs(&sections, true, true).unwrap();
+        let gap = joint_disagreement(&runs, true);
+        assert!(gap < 1e-9, "{gap}");
+        for (given, runs) in sections.iter().zip(&runs) {
+            assert_eq!(runs.len(), 8);
+            for run in runs {
+                // Twice its degree: a line's 2, an arc's 4.
+                assert_eq!(run.curve.degree, 2 * given.pieces[run.pieces[0]].degree);
+                let off = strays(given, run);
+                assert!(off < 1e-9, "a section moves {off} mm");
+            }
+        }
+    }
+
+    /// Sections whose speed ratios at their joints differ by 1e-7 already agree within
+    /// [`ONE_DERIVATIVE`]: nothing is rebuilt, the output is the input. At 1e-5 the joints are
+    /// matched, on breaks the column shares (half a span from each joint), so no two control
+    /// points come close, though the sections are nearly alike (where #16850's knots nearly met).
+    #[test]
+    fn nearly_equal_ratios_are_left_or_matched_on_shared_breaks() {
+        let pattern = |d: f64| move |j: usize| 1.0 + d * if j % 2 == 0 { 1.0 } else { -0.5 };
+        for (d, matched) in [(1e-7, false), (1e-5, true)] {
+            let sections = [creased_section(15.0, 10.0, 0.0, pattern(0.0)), creased_section(20.0, 12.0, 10.0, pattern(d))];
+            let runs = loft_runs(&sections, true, true).unwrap();
+            let plain = loft_runs(&sections, true, false).unwrap();
+            if !matched {
+                assert_eq!(runs, plain, "{d}");
+                continue;
+            }
+            assert!(runs.iter().flatten().all(|r| r.curve.degree == 6));
+            assert!(joint_disagreement(&runs, true) < 1e-9);
+            let least = runs
+                .iter()
+                .flatten()
+                .flat_map(|r| r.curve.points.windows(2).map(|w| point(w[0]).distance(point(w[1]))))
+                .fold(f64::INFINITY, f64::min);
+            assert!(least > 0.1, "control points {least} mm apart");
+        }
     }
 }
