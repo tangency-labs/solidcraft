@@ -6,21 +6,21 @@
 | Started | 2026-11-30 |
 | Apps | SolidCraft |
 | Discussion | [#21070](https://github.com/tangency-labs/solidcraft/issues/21070) |
-| Related | [#23738](https://github.com/tangency-labs/solidcraft/pull/23738) (RFC 0020, a Manufacture workspace for CAM and powder-bed builds; the boundary is section 2.2), [#24838](https://github.com/tangency-labs/solidcraft/pull/24838) (the first implementation: the intent layer, fabrication mode, show toggle and print bridges), [RFC 0018](0018-send-to-app.md) (handing an export to another program), [RFC 0002](0002-plugins.md) (plugins) |
+| Related | [#23738](https://github.com/tangency-labs/solidcraft/pull/23738) (RFC 0020, a Manufacture workspace for CAM and powder-bed builds; the boundary is section 2.2), [#24838](https://github.com/tangency-labs/solidcraft/pull/24838) (the first implementation: the intent layer, setups, show toggle and print bridges), [RFC 0018](0018-send-to-app.md) (handing an export to another program), [RFC 0002](0002-plugins.md) (plugins) |
 
 ## 1. Summary
 
 **Manufacturing intent lets you add things to the model without changing the model.** A sacrificial floor under a hole, a tapped thread, a heat-set insert bore: each is visible in the model and each is part of how the part gets made, but none of them is in the timeline or the B-rep. A design should be able to say how it is meant to be made, without changing what it is. Intent is a separate layer in the design file, next to the model and never inside it. It follows these rules.
 
 1. **Intent never adds a timeline row and never changes the B-rep.** It is not a feature. It is attached to faces by their exact names, so it follows the design when the design is edited.
-2. **A design-level fabrication mode picks the process.** The mode is none, FDM printing or CNC machining (more are listed under future work). A **Show manufacturing intent** toggle in the viewer toolbar draws the active intent in the model, whatever tool is open. The saved values live in a Manufacturing tab in Document Settings.
-3. **One part, several processes.** An intent item can hold one value per mode. A hole is tapped M3x0.5 under CNC and takes an M3 heat-set insert under FDM. Same part, two ways; the model's hole stays as designed.
-4. **Export applies the active mode on a copy.** FDM 3MF and STL get generated geometry (bridge discs, insert bores). CNC STEP and drawings get thread callouts, not changed geometry. The design file and the model never contain generated geometry.
-5. **Nothing changes until a person picks a mode.** Existing designs have mode None, so their exports are unchanged. Nothing is added unless a person picks a fabrication mode.
+2. **Setups pick the process.** A design has a list of **setups** and one active setup. Each setup names a process (none, FDM printing or CNC machining; more are listed under future work), what it covers (the whole design, a body or a part) and the process settings. A design with one setup behaves like a single design-wide mode. A **Show manufacturing intent** toggle in the viewer toolbar draws the active setup's intent in the model, whatever tool is open. The saved values live in a Manufacturing tab in Document Settings.
+3. **One part, several processes.** An intent item can hold one value per process. A hole is tapped M3x0.5 under CNC and takes an M3 heat-set insert under FDM. Same part, two ways, as two setups; the model's hole stays as designed.
+4. **Export follows where you export from.** File > Export always writes the nominal design, with no intent applied. Exporting from a setup writes that setup's prepared body, on a copy, in any format, STEP included: bridge discs and insert bores for FDM, cosmetic thread callouts for CNC. The design file and the model never contain generated geometry.
+5. **Nothing changes until a person adds a setup.** Existing designs have no setups, so their exports are unchanged.
 
-The core is generic: items attached to exact face names with an automatic, on or off state, a value per fabrication mode, a design-level mode, per-mode settings, one view-only overlay toggle, a saved visibility (eye) per item, generic commands, and an export hook. Each kind of intent (print bridge, hole process) plugs into it as one module and one registry line. Print bridges are the first kind.
+The core is generic: items attached to exact face names (later also to features) with an automatic, on or off state, a value per process, a list of setups with an active one, per-process settings with per-setup overrides, one view-only overlay toggle, a saved visibility (eye) per item, generic commands, and an export-from-a-setup hook. Each kind of intent (print bridge, hole process) plugs into it as one module and one registry line. Print bridges are the first kind.
 
-This RFC defines that model. It is delivered in three pull requests (section 10): this RFC, then the layer with print bridges, then per-process hole intent.
+This RFC defines that model. It is delivered in three pull requests (section 10): this RFC, then the layer with print bridges, then per-process hole intent. A contributor's review on #24838 shaped the setups and export rules below.
 
 ## 2. Motivation
 
@@ -43,7 +43,7 @@ The same issue asks the larger question: where do manufacturing details for ever
 
 Manufacturing intent has three tiers, and each has a clear home.
 
-1. **Core: the intent layer and process-neutral kinds.** The layer (items by exact face name, a value per fabrication mode, the design-level mode, the overlay and the export hook) is core. So are kinds that mean the same thing for every process, such as a hole's fit and tolerance class.
+1. **Core: the intent layer and process-neutral kinds.** The layer (items by exact face name, a value per process, the setups, the overlay and the export hook) is core. So are kinds that mean the same thing for every process, such as a hole's fit and tolerance class.
 2. **Process kinds register through the kinds registry.** Print bridges (floor and criss-cross), heat-set inserts, and hollowing with drain holes for resin are process kinds. They can ship built in or, later, come from plugins, using the same registry (section 4.3a).
 3. **Setup workspaces read the intent; they don't author it.** A 3D-print setup workspace, or CAM (RFC 0020, #23738), reads the design's intent and uses it. Intent is authored on the model, so it stays with the design whatever workspace or tool later consumes it.
 
@@ -54,75 +54,79 @@ Manufacturing intent has three tiers, and each has a clear home.
 - **Here:** small, per-feature statements stored in the design (this hole needs a bridge; this hole is tapped under CNC and takes an insert under FDM), their display, and what an export adds to a copy of the model or writes as a callout.
 - **There:** generating toolpaths, build plates and slices, regeneration jobs and staleness, and the workspace that hosts them.
 
-The two meet at one point. Both need to refer to faces that survive edits, and both use the same exact face names. If RFC 0020 is accepted, its derived items may read intent items and the fabrication mode as inputs; this RFC does not depend on that and does not add anything RFC 0020 would have to replace.
+The two meet at one point. Both need to refer to faces that survive edits, and both use the same exact face names. If RFC 0020 is accepted, its derived items may read intent items and the setups as inputs; this RFC does not depend on that and does not add anything RFC 0020 would have to replace.
 
 ## 3. Goals and non-goals
 
 **Goals**
 - Intent is a layer of the design and never changes a body or the timeline. Deleting every intent item leaves the model and its history byte for byte the same.
 - Intent follows edits, because it is attached to exact face names.
-- One part, several processes: a design-level fabrication mode, and per-mode values on an item.
+- One part, several processes: setups with an active one, and per-process values on an item.
 - Intent is visible in the model through one view toggle, in every tool, not only inside the tool that made it.
-- Export applies the active mode on a copy. The design file never holds generated geometry.
+- Plain File > Export is always the nominal design. Exporting from a setup applies that setup on a copy, in any format. The design file never holds generated geometry.
 - Print bridges: automatic detection, a per-hole override, a clear display, and export discs.
 - Everything is a command with an input and output schema. A programmatic call never opens a dialog.
-- A model general enough that other intents and modes can be added without a new storage design.
+- A model general enough that other intents and processes can be added without a new storage design.
 
 **Non-goals**
 - Toolpaths, slicing, build plates or a Manufacture workspace (RFC 0020).
 - Putting generated geometry (floors, insert bores) in the model, in STEP, or in the saved design.
 - Mesh-based detection. Decisions use exact geometry.
 - Sending the file anywhere (RFC 0018 covers that).
-- Designing the other intents and modes (section 9).
+- Designing the other intents and processes (section 9).
 
 ## 4. Design
 
 ### 4.1 Intent items
 
-An **intent item** has an id, a kind (`print_bridge` and `hole_process` in this RFC), a target (exact face names), a state (**auto**, **on** or **off**), and a value for each fabrication mode it applies to. Items live in a new list in the design, the **intent layer**, outside the timeline. They are not features: they add no row to the history, add no body, do not appear in the model tree's geometry and cannot fail a rebuild.
+An **intent item** has an id, a kind (`print_bridge` and `hole_process` in this RFC), a target (exact face names), a state (**auto**, **on** or **off**), and a value for each process it applies to. Items live in a new list in the design, the **intent layer**, outside the timeline. They are not features: they add no row to the history, add no body, do not appear in the model tree's geometry and cannot fail a rebuild.
 
-When a name stops resolving after an edit (the face is gone, or merged so that the meaning changed), the item is shown as **detached** with a one-line reason and is left out of exports. Nothing is retargeted by guess. A split face resolves to its pieces the same way other face-name users in SolidCraft do.
+When a name stops resolving after an edit (the face is gone, or merged so that the meaning changed), the item is shown as **detached** with a one-line reason and blocks the export of any setup it belongs to (section 4.7). Nothing is retargeted by guess. A split face resolves to its pieces the same way other face-name users in SolidCraft do.
 
-### 4.2 Fabrication mode
+### 4.2 Setups
 
-The design stores one **fabrication mode**: None, FDM printing or CNC machining. The mode is an extensible list; further modes are in section 9. It is a design-level setting, kept in the design file, not a Preferences row. The mode answers "how are we making this copy of the part right now", and it decides which intent applies.
+A **setup** is a saved way of making the part. It has an id, a name, a **process** (None, FDM printing or CNC machining; the list is extensible, see section 9), a **target** (the whole design, a body or a part) and a **profile**, which holds the process settings (for FDM: layer height, print direction, line width and minimum wall). The design stores a list of setups and an **active setup**. A design with one setup behaves exactly as a single design-wide mode did. Setups are saved in the design file, not in Preferences.
 
-- **None** (the default): the layer is stored and editable, nothing is drawn as active, and exports add nothing. A design that never sets a mode behaves exactly as it does today.
-- **FDM**: print bridges and heat-set insert bores apply. Print values (section 4.3) are in use.
-- **CNC**: tapped threads and other machining callouts apply. Print bridges do not.
+The active setup decides what the viewer shows and which intent applies.
 
-The mode is chosen in the **Manufacturing** tab of Document Settings (section 7) and through a command. The **Show manufacturing intent** toggle is separate and sits in the viewer toolbar. Changing the mode changes the display and the next export. It never changes a body.
+- **No setups** (the default): the layer is stored and editable, nothing is drawn as active, and nothing is prepared. A design that never adds a setup behaves exactly as it does today.
+- **FDM setup**: print bridges and heat-set insert bores apply. Print values (section 4.3) are in use.
+- **CNC setup**: tapped threads and other machining callouts apply. Print bridges do not.
 
-### 4.3 Per-mode settings
+Setups are made and chosen in the **Manufacturing** tab of Document Settings (section 7) and through commands. The **Show manufacturing intent** toggle is separate and sits in the viewer toolbar. Changing the active setup changes the display. It never changes a body.
 
-Each mode can hold its own settings in the design. For FDM they are three values, all saved in the design and edited in the Manufacturing tab of Document Settings (the fabrication mode is the first):
+### 4.3 Per-process settings
+
+Each process holds default settings, and a setup can override any of them. For FDM the values are saved in the design and edited in the Manufacturing tab of Document Settings:
 
 - **Print direction**, a vector, default +Z (up in the design's own axes).
 - **Layer height**, default 0.2 mm.
+- **Line width**, the extrusion width, used for the criss-cross default (section 4.5).
+- **Minimum wall**, the thinnest wall the profile allows (section 4.7).
 
-The print bed is the body's lowest point along the print direction, and layer boundaries are multiples of the layer height from it (section 4.5). These sit with the fabrication mode, not in Preferences. A design that never uses FDM stores nothing.
+The print bed is the body's lowest point along the print direction, and layer boundaries are multiples of the layer height from it (section 4.5). These sit with the setups, not in Preferences. A setup stores only the values it overrides, so a design that never uses FDM stores nothing.
 
 ### 4.3a Kinds: the extension point
 
-Each kind of intent is a module in the engine. A kind names the modes it applies to, detects suggestions from the model, draws its overlay shapes, and applies itself to an export copy, returning warnings. Kinds are listed in one registry. Adding a kind is one new module plus one registry line, with no change to the core, the file format, the commands or the export hook.
+Each kind of intent is a module in the engine. A kind names the processes it applies to, detects suggestions from the model, draws its overlay shapes, and applies itself to an export copy, returning warnings. Kinds are listed in one registry. Adding a kind is one new module plus one registry line, with no change to the core, the file format, the commands or the export hook.
 
 The registry is keyed by a kind's string id, and a kind's values are typed but serializable data, so core code never matches on a closed list of kinds. That shape leaves room for a plugin to register a kind later, through a reviewed plugin API of its own. This RFC adds no plugin API: the intent layer is process-neutral core, and the first kinds ship in the engine.
 
 ### 4.4 One part, several processes
 
-An item can hold a value for each mode, and the active mode picks which one applies. Items that only make sense under one mode (a print bridge) hold a single value and are inactive under the others.
+An item can hold a value for each process, and the active setup's process picks which one applies. Items that only make sense under one process (a print bridge) hold a single value and are inactive under the others. Two setups of the same part, one FDM and one CNC, give the two ways at once.
 
 **Example: a threaded hole versus a heat-set insert.** A hole in the model is an ordinary round hole of its nominal diameter. Its `hole_process` item holds:
 
-| Mode | Value | What the person sees and gets |
+| Setup's process | Value | What the person sees and gets |
 |---|---|---|
-| CNC | Tapped M3x0.5 | A thread callout on the hole. STEP and drawings carry a cosmetic thread. |
-| FDM | M3 heat-set insert | An insert bore drawn at the hole, with its diameter and depth taken from an insert preset. The 3MF or STL has the bore cut in on the export copy. |
-| None | Nothing applies | The hole is the model's hole. |
+| CNC | Tapped M3x0.5 | A thread callout on the hole. STEP and drawings exported from the CNC setup carry a cosmetic thread. |
+| FDM | M3 heat-set insert | An insert bore drawn at the hole, with its diameter and depth taken from an insert preset. The 3MF or STL exported from the FDM setup has the bore cut in on the prepared body. |
+| No setup | Nothing applies | The hole is the model's hole. |
 
-Switching the mode switches what is shown and what is exported. The model's nominal hole stays as designed in every mode, so there is one part and one history.
+Switching the active setup switches what is shown, and exporting from a setup exports that setup's way. The model's nominal hole stays as designed in every setup, so there is one part and one history.
 
-**Example: a print bridge.** A `print_bridge` item has a value only under FDM. Under CNC or none it is stored but inactive.
+**Example: a print bridge.** A `print_bridge` item has a value only under FDM. Under CNC or with no setup it is stored but inactive.
 
 ### 4.5 Detection and print bridges
 
@@ -156,7 +160,7 @@ Only On and Off are stored, as intent items keyed by the hole's face names. Ever
 
 ### 4.6 Display
 
-When **Show manufacturing intent** is on, the active mode's intent is drawn in the model as a host overlay, whatever tool is open: each active bridge as a translucent disc at the step plane, each item set to Off as a dashed ring outline, each heat-set insert as its bore outline, each tapped hole as a thread callout. The toggle is global to the view and view-only: it is not saved with the design. Each item also has an eye (visibility), which is saved with the design, like a body's visibility. An item whose eye is off is not drawn, whatever the toggle says. Intent is not shown only inside one tool.
+When **Show manufacturing intent** is on, the active setup's intent is drawn in the model as a host overlay, whatever tool is open: each active bridge as a translucent disc at the step plane, each item set to Off as a dashed ring outline, each heat-set insert as its bore outline, each tapped hole as a thread callout. The toggle is global to the view and view-only: it is not saved with the design. Each item also has an eye (visibility), which is saved with the design, like a body's visibility. An item whose eye is off is not drawn, whatever the toggle says. Intent is not shown only inside one tool.
 
 A bridge floor is drawn as a translucent solid in the intent color: its top, bottom and side faces are all filled, with a darker outline on its edges. It is depth-tested, so it reads as an object sitting in the hole. In a section view its cut face is filled with the intent color too. Both colors are theme tokens with day and night values.
 
@@ -164,33 +168,43 @@ The overlay is drawing only: it is not in the model tree's geometry, is not pick
 
 ### 4.7 Export
 
-Export applies the active fabrication mode **on a copy** of the model, at export time. The design and its bodies are not touched.
+**Export follows where you export from.**
 
-| Export | Under FDM | Under CNC | Under none |
-|---|---|---|---|
-| 3MF, STL | Bridge discs (one to two layers thick, section 4.5) and insert bores, as generated geometry on the export copy | Unchanged | Unchanged |
-| STEP | Unchanged | Cosmetic thread callouts on tapped holes; the geometry is not modified | Unchanged |
-| Drawings | Unchanged | Thread callouts | Unchanged |
-| SolidCraft design file | Never holds generated geometry | Never holds generated geometry | Never holds generated geometry |
+- **File > Export always writes the nominal design**: no intent applied, in every format. When the design has setups, the export dialog shows one hint line: "Export from a setup to include manufacturing intent."
+- **Exporting from a setup** (a UI entry on the setup, and the command `intent.setup.export`) writes that setup's **prepared body** on a copy, in any format, STEP included. The file is named as prepared, for example `<name> (<setup name>).stl`. The design and its bodies are not touched.
 
-- An export option **Apply manufacturing intent** is on by default only when the design's mode is not None, so designs that never pick a mode export exactly as before.
+| Exported from a setup | FDM | CNC |
+|---|---|---|
+| 3MF, STL, STEP | Bridge discs (one to two layers thick, section 4.5) and insert bores, as generated geometry on the copy | Cosmetic thread callouts on tapped holes; the geometry is not modified |
+| Drawings | Unchanged | Thread callouts |
+| SolidCraft design file | Never holds generated geometry | Never holds generated geometry |
+
 - In 3MF the discs are written as part of the same object as the body they sit under, so a slicer prints them as one part.
+- **A detached item blocks the setup's export.** If an item of that setup no longer resolves, `intent.setup.export` stops and returns a report naming the item. The person can fix or delete it, or export anyway (`export_anyway`), which leaves the detached item out.
+- **Per-item refusal.** If applying one item would make the body invalid, or would thin a wall below the profile's minimum wall, that item alone is refused, with a report that names it and the reason. The rest of the setup still applies.
 
 Meshes are used here for output only. Whether a bridge exists is decided from exact geometry (section 4.5).
 
 ## 5. File format
 
-The design gains an optional **intent layer**, an optional `fabrication_mode`, and optional per-mode settings. A design with none of them saves exactly as it does today, and an existing design loads with mode None and no items. Each intent item is:
+The design gains an optional **intent layer**, an optional list of `setups` with an `active_setup`, and optional per-process settings. A design with none of them saves exactly as it does today, and an existing design loads with no setups and no items. Each intent item is:
 
 ```
 { kind: "print_bridge", state: "auto" | "on" | "off", faces: [<exact face names>], note?: string }
 { kind: "hole_process", state: "auto" | "on" | "off", faces: [<exact face names>],
-  per_mode: { "cnc": { thread: "M3x0.5" }, "fdm": { insert: <preset name> } }, note?: string }
+  per_process: { "cnc": { thread: "M3x0.5" }, "fdm": { insert: <preset name> } }, note?: string }
 ```
 
-Other values: `fabrication_mode` (`"none"`, `"fdm"` or `"cnc"`; absent means none), `print_direction` (three numbers) and `layer_height_mm` (a number); absent means the defaults. Each item also has an optional `visible` boolean (absent means visible), saved with the design. The Show toggle is view state and is never saved. The intent layer holds items and values only: no meshes, no solids, no generated geometry.
+Other values:
+- `setups`: a list of `{ id, name, process ("none", "fdm" or "cnc"), target (whole design, a body or a part), profile }`, where the profile holds the process settings, for FDM `layer_height_mm`, `print_direction` (three numbers), `line_width_mm` and `min_wall_mm`.
+- `active_setup`: the id of the active setup. Absent means none.
+- Per-process defaults for those settings, which a setup's profile overrides. Absent means the built-in defaults.
 
-The change goes in one new file in `crates/doc/src/format/pending/`, per the repository's rule, with an older-design test: a design saved before this change opens with no intent, no mode and no change in any body or history row. No default changes for existing designs, so no legacy value is needed. New kinds and new modes are added by name; a reader that does not know a kind or a mode keeps it and writes it back untouched.
+Each item also has an optional `visible` boolean (absent means visible), saved with the design. The Show toggle is view state and is never saved. The intent layer holds items and values only: no meshes, no solids, no generated geometry.
+
+The change goes in one new file in `crates/doc/src/format/pending/`, per the repository's rule, with an older-design test: a design saved before this change opens with no intent, no mode and no change in any body or history row. Existing designs keep their meaning, so no legacy value is needed for the layer itself. New kinds and new processes are added by name; a reader that does not know a kind or a process keeps it and writes it back untouched.
+
+**Migration of the counterbore bridge flag.** Today `HoleKind::Counterbore { bridge }` carries a print-bridge flag inside the feature. That flag moves into the intent layer. In the same format change, a step turns an older file's flag into a `print_bridge` item (state On) on that hole, in an FDM setup the step creates, or in the first FDM setup if the design already has one. The feature no longer carries the flag. Old files open with the same bridges, now as intent, and the model and history are unchanged.
 
 ## 6. Commands
 
@@ -198,22 +212,24 @@ Each has an input and output schema; none opens a dialog when called by a script
 
 | Command | Does |
 |---|---|
-| `intent.mode.set` | Sets the design's fabrication mode (`none`, `fdm`, `cnc`). |
-| `intent.settings.set` | Sets the active mode's settings (for FDM, print direction and layer height). |
-| `intent.list` | Lists intent items, optionally of one kind, with their state, per-mode values and whether each is detached. |
+| `intent.setup.set` | Creates or changes a setup (name, process, target, profile overrides), or deletes it. |
+| `intent.setup.activate` | Chooses the active setup. |
+| `intent.setup.export` | `{setup, path, format, export_anyway?}`. Writes the setup's prepared body in any format, STEP included, named as prepared. Stops with a report when a detached item belongs to the setup, unless `export_anyway` is true. Refuses single items per section 4.7 and reports them. |
+| `intent.settings.set` | Sets per-process default settings (for FDM, print direction, layer height, line width, minimum wall). A setup's own overrides go through `intent.setup.set`. |
+| `intent.list` | Lists intent items, optionally of one kind, with their state, per-process values and whether each is detached. |
 | `intent.detect` | Returns suggestions, optionally for one kind (for print bridges: plane, outline, face names, state). Changes nothing. |
-| `intent.set` | Sets an item, or creates one from a face pick: its state (`auto`, `on`, `off`), its visibility (eye) and its value for a mode. For a bridge set On on a hole detection did not find, it uses the picked circle and returns a warning. Refused with a message where a kind cannot honor the request. |
+| `intent.set` | Sets an item, or creates one from a face pick: its state (`auto`, `on`, `off`), its visibility (eye) and its value for a process. For a bridge set On on a hole detection did not find, it uses the picked circle and returns a warning. Refused with a message where a kind cannot honor the request. |
 | `intent.show` | Turns the **Show manufacturing intent** overlay on or off (view state, not saved). |
 | `tool.manufacturing_intent` | Opens the intent panel for a person. |
 
-The export commands (`file.save_mesh`, the 3MF, STL and STEP exports, and drawing export) gain a boolean parameter `apply_manufacturing_intent`. Its default follows the rule in section 4.7.
+The plain export commands (`file.save_mesh`, the 3MF, STL and STEP exports, and drawing export) always write the nominal design and take no intent parameter. Only `intent.setup.export` applies intent.
 
 ## 7. UI
 
-- A **Manufacturing** tab in Document Settings holds the saved values: the fabrication mode (none, FDM, CNC), and under FDM the layer height and print direction.
+- A **Manufacturing** tab in Document Settings holds the saved values: the list of setups (add, rename, delete, choose the active one), each with its process, its target and its profile, and per-process defaults. Under FDM the profile holds the layer height, print direction, line width and minimum wall.
 - A **Show manufacturing intent** toggle in the viewer toolbar. It is view-only and not saved. This is one place, not one per tool.
-- An intent panel with a list of items (name, kind, state, an eye for visibility, the value for the active mode, suggested or not) and a pick in the viewport that sets an item's state.
-- A line in the 3MF, STL, STEP and drawing export dialogs: **Apply manufacturing intent**, with what it will add (for example "3 bridges, 2 insert bores").
+- An intent panel with a list of items (name, kind, state, an eye for visibility, the value for the active process, suggested or not) and a pick in the viewport that sets an item's state.
+- An **Export** entry on each setup, which writes the prepared body and says what it adds (for example "3 bridges, 2 insert bores"). It shows the detached-item report with an **Export anyway** button. File > Export shows one hint line when the design has setups: "Export from a setup to include manufacturing intent."
 - New strings go in `assets/locales/pending/`; no new Preferences rows; no new icon is required for the first version, and any added icon is original and recorded in ATTRIBUTION.
 - Detached items appear in the list with their reason, and can be deleted there.
 
@@ -222,7 +238,8 @@ The export commands (`file.save_mesh`, the 3MF, STL and STEP exports, and drawin
 - **Model the floor in the CAD.** What people do today. It changes the part, leaks into STEP and drawings, and has to be removed by hand. Rejected: the point is that the model does not change.
 - **Leave it to the slicer.** Slicers add supports or bridge infill, but they do not know that a floor is wanted, cannot be told per hole, and each does it differently. The intent should travel with the design.
 - **A feature in the timeline.** It would be rebuilt and could fail, it would add a history row, and it would add a body. Intent items are references plus values and cannot fail a rebuild.
-- **Two designs or two configurations for CNC and FDM.** Same part two ways would become two parts that drift apart. A mode on one design keeps one model and one history.
+- **Two designs or two configurations for CNC and FDM.** Same part two ways would become two parts that drift apart. Setups on one design keep one model and one history.
+- **One design-wide mode.** This was the first draft. It cannot hold an FDM and a CNC way at once, and a plain export silently changed with it. Setups, and export from a setup, replace it.
 - **Intent shown only inside its own tool.** The person would have to open a tool to see what the export will do. One view toggle shows it in every tool.
 - **Detect on the mesh.** Faster to write, but a decision about which holes need a bridge is a model decision and must use exact geometry (the repository's mesh-decisions rule).
 - **Put it all in a Manufacture workspace.** That is RFC 0020's scope. Per-feature intent is useful without a workspace and should not wait for one.
@@ -231,24 +248,26 @@ The export commands (`file.save_mesh`, the 3MF, STL and STEP exports, and drawin
 ## 9. Future work
 
 Listed, not designed here:
-- More fabrication modes: laser cutting, sheet metal, resin printing, molding, each with its own intent kinds and checks.
+- More processes: laser cutting, sheet metal, resin printing, molding, each as a new process with its own intent kinds and checks.
 - Other FDM intents: seam position, support enforce and block, modifier and infill regions, per-region settings written into 3MF.
 - Other CNC intents: setups, tolerances, and fixture or tab hints.
-- Process-neutral kinds in core: hole fit and tolerance class (a hole says "M3 clearance, normal fit" once, and each mode turns that into its own size or callout).
+- Process-neutral kinds in core: hole fit and tolerance class (a hole says "M3 clearance, normal fit" once, and each process turns that into its own size or callout).
 - Hollowing with drain holes for resin printing, as a process kind.
+- Targets that name a feature ("Hole 3") instead of faces, with faces as the fallback, so an item survives a face rename inside the feature.
+- Store a hole's function once, with per-process recipe defaults, instead of per-item values.
 - Slicer hand-off that passes intent through a slicer's own project format, possibly through RFC 0018 targets.
 
 ## 10. Delivery
 
 1. **PR 1 (this RFC).** Text only, for comment.
-2. **PR 2 ([#24838](https://github.com/tangency-labs/solidcraft/pull/24838)).** The generic layer (items, mode, per-mode settings, kinds registry, commands, overlay toggle, export hook), its file format, and the print bridge kind (detection, per-hole state, overlay, FDM export discs).
-3. **PR 3.** The hole-process kind, which needs no core change: a tapped thread under CNC against a heat-set insert under FDM, with insert presets, the overlay for both, the FDM insert-bore export, and thread callouts in STEP and drawings.
+2. **PR 2 ([#24838](https://github.com/tangency-labs/solidcraft/pull/24838)).** The generic layer (items, setups, per-process settings, kinds registry, commands, overlay toggle, export from a setup), its file format including the counterbore bridge migration, and the print bridge kind (detection, per-hole state, overlay, FDM export discs).
+3. **PR 3.** The hole-process kind, which needs no core change: a tapped thread under CNC against a heat-set insert under FDM, with insert presets, the overlay for both, the FDM insert-bore export from a setup, and thread callouts in STEP and drawings from a CNC setup. Next PRs after that: feature targets and storing the hole function once (section 9).
 
 ## 11. Open questions
 
 1. Where do insert presets live: built into the app, in the design file, or in a user library? We lean to a small built-in set plus a user library, with the design storing the preset's values so it opens the same elsewhere.
-2. How does a design with no mode behave? We lean to: intent is stored and listed, the overlay shows nothing as active, and exports add nothing. Should the overlay instead preview all modes dimmed?
+2. How does a design with no setup behave? We lean to: intent is stored and listed, the overlay shows nothing as active, and nothing is prepared. Should the overlay instead preview all processes dimmed?
 3. How is intent shown in drawings? Thread callouts under CNC seem clear. Should a drawing under FDM show insert bores as notes, or nothing?
 4. A bridge for a hole that is not circular: cover the full inner loop, or only the span? We lean to the full loop.
 5. Should the 3MF discs be a separate object or merged into the body's mesh? A separate object lets a slicer drop them; merged is simpler for every program. We lean to merged.
-6. If RFC 0020 is accepted, should its regeneration read intent items and the fabrication mode directly, or through a small read command?
+6. If RFC 0020 is accepted, should its regeneration read intent items and the setups directly, or through a small read command?
