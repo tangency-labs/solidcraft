@@ -349,12 +349,12 @@ fn refuse_singular_or_folding_offset(
 /// This finds every such pair and the cavity before any offset face is built;
 /// [`MeetingInsets::refuse`] decides once the extinct branches are known (#22783). Its
 /// queries (interior points, classification, the wall room) build trim caches and refit UV
-/// trim curves in place, so they read a copy standing for `original`: the inset never
-/// depends on whether, or when, this check ran ([`settle_planar_trims`] does that work on
-/// `original` itself, explicitly).
+/// trim curves in place, so it runs after [`settle_planar_trims`] has done that work for
+/// the planar faces and before the inset reads them: run after the offset faces were built
+/// (as #23005 had it), it left a closed shell non-manifold (T-2004).
 fn meeting_planar_insets(
     kernel: &mut Kernel,
-    original: &Brep,
+    original: &mut Brep,
     open: &[FaceId],
     wall: f64,
     operation: &'static str,
@@ -370,7 +370,6 @@ fn meeting_planar_insets(
     if !(wall.is_finite() && wall > 0.0 && brep_is_manifold_solid(original)?) {
         return Ok(none);
     }
-    let original = &mut original.clone_standing_for_self_keeping_definitions()?;
     let tolerance = original.tolerance();
     let planar: Vec<_> = planar_walls(kernel, original, open, operation)?
         .into_iter()
@@ -490,9 +489,10 @@ impl MeetingInsets {
 /// whose stored UV trim curves differ from the refitted ones insets to a non-manifold body
 /// without this, and to a valid one with it. Until #23005 the meeting-walls check did this
 /// work before the offset as a side effect, and #23005 moved the check after the offset faces
-/// were built, so the tail's shell was refused. It is now one explicit step, and that check
-/// reads a copy ([`meeting_planar_insets`]). A face whose interior point the query does not
-/// give (an `SM_ERR` status) is left as it is.
+/// were built, so the tail's shell was refused. It is now one explicit step, so the inset no
+/// longer relies on what a refusal check happens to read ([`meeting_planar_insets`] runs
+/// after it). A face whose interior point the query does not give (an `SM_ERR` status) is
+/// left as it is.
 fn settle_planar_trims(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -4293,16 +4293,15 @@ mod tests {
         }
     }
 
-    /// T-2004, #22783: the meeting-walls check reads a copy of the source, so a shell's result
-    /// never depends on whether, or when, the check ran. A 20 x 20 x 10 block with a 2 x 2 x 2
-    /// boss on top, at a wall of 1: the boss's opposite sides are exactly two walls apart, so
-    /// the check finds pairs and runs every query it has (interior points, classification, the
-    /// wall room), and the block keeps a cavity. The source reads the same after the check. The
-    /// same interior-point queries run on the source itself do change it (they build trim
-    /// caches and refit UV trims), which is why the check must not run them there, and why
-    /// [`settle_planar_trims`] does that work explicitly before the inset.
+    /// T-2004, #22783: the trims the inset needs are settled by their own step, not by what
+    /// the meeting-walls check happens to read. A 20 x 20 x 10 block with a 2 x 2 x 2 boss on
+    /// top, at a wall of 1: the boss's opposite sides are exactly two walls apart, so the check
+    /// finds pairs and runs every query it has (interior points, classification, the wall room),
+    /// and the block keeps a cavity. Settling the planar faces' trims changes the fresh block
+    /// (it builds trim caches and refits UV trims in place); after it, the check changes
+    /// nothing more, so the inset reads the same source whether the check found pairs or not.
     #[test]
-    fn the_meeting_walls_check_leaves_the_source_as_it_was() {
+    fn after_the_trims_are_settled_the_meeting_walls_check_changes_nothing() {
         use crate::boolean::api_brep::boolean_union;
         use crate::math::Point3;
         use crate::primitive::api_primitives::create_box;
@@ -4310,15 +4309,26 @@ mod tests {
         let block = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 10.0).unwrap();
         let boss = create_box(&mut k, Point3::new(-1.0, -1.0, 10.0), 2.0, 2.0, 2.0).unwrap();
         let mut part = boolean_union(&mut k, block, boss).unwrap();
-        let before = format!("{part:?}");
-        let meeting = meeting_planar_insets(&mut k, &part, &[], 1.0, OP_EXTENDED).unwrap();
-        assert!(!meeting.pairs.is_empty() && meeting.cavity);
-        assert_eq!(format!("{part:?}"), before, "the check changed the source");
+        let fresh = format!("{part:?}");
         settle_planar_trims(&mut k, &mut part, OP_EXTENDED).unwrap();
+        let settled = format!("{part:?}");
         assert_ne!(
-            format!("{part:?}"),
-            before,
-            "settling the trims left the source as it was"
+            settled, fresh,
+            "settling the trims left the block as it was"
+        );
+        let meeting = meeting_planar_insets(&mut k, &mut part, &[], 1.0, OP_EXTENDED).unwrap();
+        assert!(!meeting.pairs.is_empty() && meeting.cavity);
+        let checked = format!("{part:?}");
+        let at = checked
+            .bytes()
+            .zip(settled.bytes())
+            .position(|(x, y)| x != y)
+            .unwrap_or(checked.len().min(settled.len()));
+        assert!(
+            checked == settled,
+            "the check changed the settled block at byte {at}: {:?} became {:?}",
+            settled.get(at.saturating_sub(300)..(at + 200).min(settled.len())),
+            checked.get(at.saturating_sub(300)..(at + 200).min(checked.len())),
         );
     }
 
