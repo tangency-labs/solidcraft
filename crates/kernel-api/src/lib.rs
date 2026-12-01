@@ -22,6 +22,10 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 use solidcore_record::brep::history::History;
 
+/// The record, the exchange format a body crosses kernels in (`docs/design/kernel-layer.md` §3):
+/// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
+/// dependency of its own on the record's crate.
+pub use solidcore_record as record;
 pub use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 pub mod affine;

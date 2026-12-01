@@ -3932,12 +3932,19 @@ impl Body {
         if let Some((faces, _)) = self.held_answer(|h| h.counts()) {
             return faces;
         }
+        // A kernel that gives no counts is counted by the topology it gives.
+        if let RecordCell::Held(_) = &self.record {
+            return self.topology().face_count();
+        }
         if self.mesh.is_some() { 1 } else { self.record.topology().faces.len() }
     }
     /// B-rep edges (none for a mesh body).
     pub fn edge_count(&self) -> usize {
         if let Some((_, edges)) = self.held_answer(|h| h.counts()) {
             return edges;
+        }
+        if let RecordCell::Held(_) = &self.record {
+            return self.topology().edge_count();
         }
         self.record.topology().edges.len()
     }
