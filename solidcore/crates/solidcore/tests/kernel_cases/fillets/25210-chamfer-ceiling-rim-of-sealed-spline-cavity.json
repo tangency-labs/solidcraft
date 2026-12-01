@@ -85,6 +85,7 @@
     "tolerance": {
       "abs_mm": 0.0043
     },
+    "procedural_chamfers_after_reimport": 1,
     "valid_after_reimport": true,
     "volume_mm3": 801.040020957,
     "what": "A 100 by 20 mm spline plate is 1 mm thick, with a sealed cavity inset 0.24 mm on every side. Chamfer the concave edge where its ceiling meets its side by 0.2 mm. This adds material around the cavity."

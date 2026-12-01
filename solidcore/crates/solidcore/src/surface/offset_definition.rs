@@ -491,9 +491,6 @@ impl OffsetDefinition {
         else {
             return Ok(None);
         };
-        if SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, base, 1.0)?.is_none() {
-            return Ok(None);
-        }
         let base_u = base.degree(SurfParamType::V) == 1;
         let along_u = base_u != self.map.swapped;
         let uv = |s, t| {
@@ -529,13 +526,6 @@ impl OffsetDefinition {
                 .evaluate_normal(k, uv(s, mid), Side::Left, Side::Left)?
                 .unitize()
         };
-        // The section builder identifies its first and last station at its solve
-        // precision (GnSectionFsg::build). Even a smaller gap than the body's zone
-        // can therefore leave the band open.
-        let station_tol = 1.0e-9 * surface.evaluate_point(k, uv(s0, mid))?.length().max(1.0);
-        if normal(s0)?.distance(normal(s1)?) * setback.abs() <= tolerance.min(station_tol) {
-            return Ok(None);
-        }
         let jet = |s, after: bool| -> Result<(Point3, Vec3)> {
             // Evaluate on the piece inside this span, including under a reversed map.
             let [u_scale, v_scale] = self.map.b;
@@ -564,14 +554,28 @@ impl OffsetDefinition {
             };
             Ok((entry(0, 0)?, entry(du, dv)?))
         };
-        let (first, tangent) = jet(s0, true)?;
-        let (last, end_tangent) = jet(s1, false)?;
-        // Only the smooth seam of a closed profile. A crease has two true rail ends.
-        if first.distance(last) > 128.0 * f64::EPSILON * (1.0 + first.length())
-            || tangent.unitize()?.distance(end_tangent.unitize()?) > 128.0 * f64::EPSILON
-        {
+        // Only select a replacement when the exact extrusion has a smooth closed
+        // seam and the fitted wall's different end normals would split its rail.
+        let select_seam = || -> Result<Option<Point3>> {
+            if SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, base, 1.0)?.is_none() {
+                return Ok(None);
+            }
+            // The section builder identifies its first and last station at its solve
+            // precision (GnSectionFsg::build), even within the body's zone.
+            let station_tol = 1.0e-9 * surface.evaluate_point(k, uv(s0, mid))?.length().max(1.0);
+            if normal(s0)?.distance(normal(s1)?) * setback.abs() <= tolerance.min(station_tol) {
+                return Ok(None);
+            }
+            let (first, tangent) = jet(s0, true)?;
+            let (last, end_tangent) = jet(s1, false)?;
+            // A crease has two true rail ends.
+            let closed = first.distance(last) <= 128.0 * f64::EPSILON * (1.0 + first.length())
+                && tangent.unitize()?.distance(end_tangent.unitize()?) <= 128.0 * f64::EPSILON;
+            Ok(closed.then_some(first))
+        };
+        let Some(first) = crate::error::ignored(select_seam())?.flatten() else {
             return Ok(None);
-        }
+        };
         let sweep = self.evaluate_definition(k, uv(s0, t1))? - first;
         let row = |p: Vec3| {
             (0..4)
@@ -583,7 +587,18 @@ impl OffsetDefinition {
         };
         // The sheet certificate already bounded this subdivision. A finer Hermite
         // interpolant may be needed to meet that same bound.
-        while breaks.len() <= crate::offset::construction::sheets::MAX_SPANS + 1 {
+        let initial_stations = breaks.len();
+        let not_certified = |stations: usize| {
+            SolidError::blend(
+                OP,
+                crate::error::blend::BlendFailure::NotCertified {
+                    halvings: stations.saturating_sub(initial_stations),
+                    stations,
+                },
+            )
+        };
+        let max_spans = crate::offset::construction::sheets::MAX_SPANS;
+        while breaks.len() <= max_spans + 1 {
             let mut rows = vec![row(first)];
             let mut knots = vec![s0; 4];
             for pair in breaks.windows(2) {
@@ -606,19 +621,22 @@ impl OffsetDefinition {
                 support.set_offset_definition(self.clone());
                 return Ok(Some(support));
             }
+            if breaks.len() > max_spans / 2 + 1 {
+                break;
+            }
             let mut finer = vec![s0];
             for pair in breaks.windows(2) {
                 if let &[a, b] = pair {
                     let middle = 0.5 * (a + b);
                     if !(middle > a && middle < b) {
-                        return Ok(None);
+                        return Err(not_certified(breaks.len()));
                     }
                     finer.extend([middle, b]);
                 }
             }
             breaks = finer;
         }
-        Ok(None)
+        Err(not_certified(breaks.len()))
     }
 
     /// The net's parameter in `u` (or v) became `w'` with `w = alpha + beta w'` (a reversal

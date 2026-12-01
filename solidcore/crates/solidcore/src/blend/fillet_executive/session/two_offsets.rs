@@ -410,8 +410,9 @@ impl FilletSession<'_> {
             .and_then(Option::as_mut)
             .ok_or_else(|| defect(OP, "the solver was just constructed"))?
             .base_mut();
-        let mut corrected = false;
-        for slot in solver.surfaces.iter_mut().flatten() {
+        let mut replacements = [None, None];
+        for (slot, replacement) in solver.surfaces.iter().zip(&mut replacements) {
+            let Some(slot) = slot else { continue };
             let SurfaceId::Face(face) = slot.surface.base_id else {
                 continue;
             };
@@ -421,16 +422,15 @@ impl FilletSession<'_> {
             let Some(definition) = original.offset_definition() else {
                 continue;
             };
-            let offset = &mut slot.surface.surface;
-            let mut support = match definition.closed_chamfer_support(
+            let offset = &slot.surface.surface;
+            let Some(mut support) = definition.closed_chamfer_support(
                 k,
                 original,
                 offset.offset_distance(),
                 tolerance,
-            ) {
-                Ok(Some(support)) => support,
-                Err(error) if error.is_unported_or_cancelled() => return Err(error),
-                Ok(None) | Err(_) => continue,
+            )?
+            else {
+                continue;
             };
             support.restore_owner_state(original);
             let mut rebuilt = OffsetSurface::new(
@@ -441,10 +441,14 @@ impl FilletSession<'_> {
                 SS_UNKNOWN,
             )?;
             rebuilt.set_allow_extension(offset.allow_extension());
-            *offset = rebuilt;
-            corrected = true;
+            *replacement = Some(rebuilt);
         }
-        if corrected {
+        if replacements.iter().any(Option::is_some) {
+            for (slot, rebuilt) in solver.surfaces.iter_mut().zip(replacements) {
+                if let (Some(slot), Some(rebuilt)) = (slot, rebuilt) {
+                    slot.surface.surface = rebuilt;
+                }
+            }
             // The selected edge's clearance admits its old trim. Fit the new
             // rails and section at the accuracy required of the result body.
             solver.approx_tol_3d = solver.approx_tol_3d.min(tolerance);
