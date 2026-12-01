@@ -1002,10 +1002,11 @@ impl Failure {
         self
     }
 
-    /// The failure's stable [`ErrorKind`]: its class.
+    /// The failure's stable [`ErrorKind`]: its class, a function of the cause alone. The
+    /// status it is recorded with ([`SolidError::sm_status`]) does not change it.
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
-        self.reason.kind_given(self.status)
+        self.reason.kind()
     }
 
     /// The entity a site not yet moved onto [`Failure::site`] names (see
@@ -1206,11 +1207,14 @@ impl Reason {
         }
     }
 
-    /// The reason's stable [`ErrorKind`]; `status` (the failure's comparison status)
-    /// gives the kind of a [`Reason::Failed`].
-    pub(crate) fn kind_given(&self, status: i32) -> ErrorKind {
+    /// The reason's stable [`ErrorKind`]: [`Failure::kind`] of every failure with this
+    /// cause, whatever status it is recorded with. A [`Reason::Failed`] is
+    /// [`ErrorKind::Failed`], the kind of the `SM_ERR` its one library constructor
+    /// ([`SolidError::failed_after`]) records.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Failed(_) => ErrorKind::of_status(status),
+            Self::Failed(_) => ErrorKind::Failed,
             Self::FootPastDomainEnd { .. } => ErrorKind::OutsideDomain,
             Self::EdgeOffItsFaces { .. } => ErrorKind::NotWithinTolerance,
             Self::Offset(o) => o.kind(),
@@ -2181,7 +2185,7 @@ impl SolidError {
 
     /// [`SolidError::Failed`] for an entity a stage needs that is not there, as the phrase
     /// says, with status [`SM_ERR_NULL_POINTER`] (upstream `NER(ptr)` on a `NULL`
-    /// pointer); its kind is [`ErrorKind::Missing`].
+    /// pointer); its kind is [`ErrorKind::Failed`], as every [`Reason::Failed`]'s.
     ///
     /// No library site builds it any more (the last ones went in #19856); the tests
     /// keep it to check the phrase causes still on the wire.
@@ -2565,7 +2569,8 @@ mod tests {
         at.status = SM_ERR_NOT_CONVERGING;
         let at = at.into_error();
         assert_eq!(at.to_string(), "op: the section has no points (edge 12)");
-        assert_eq!(at.kind(), ErrorKind::NotConverged);
+        // the kind is the cause's, whatever status the failure is recorded with
+        assert_eq!(at.kind(), ErrorKind::Failed);
         assert_eq!(at.sm_status(), Some(SM_ERR_NOT_CONVERGING));
         assert_eq!(at.entity(), Some(EntityRef::Edge(EdgeId::from_index(12))));
     }
@@ -2768,7 +2773,7 @@ mod tests {
             (
                 SolidError::entity_missing("boolean::merge::p1", "the shell lies in no region"),
                 "boolean::merge::p1: the shell lies in no region",
-                ErrorKind::Missing,
+                ErrorKind::Failed,
                 SM_ERR_NULL_POINTER,
             ),
         ];
