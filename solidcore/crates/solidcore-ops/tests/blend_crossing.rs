@@ -982,6 +982,7 @@ fn round_off_chamfer_lower_edge(r: f64, length: f64) -> f64 {
 /// reaches the other, so they are built in turns: each takes off its closed form, and both what
 /// the two take off apart.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn rounds_either_side_of_a_notch_in_one_chamfered_edge_build() {
     all_fixes();
     // at R2 the section and each end's give-back, against the quadrature above

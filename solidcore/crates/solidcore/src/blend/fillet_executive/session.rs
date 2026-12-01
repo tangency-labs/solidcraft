@@ -452,6 +452,10 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::bands_crossing_past_ends`]): their target edges, two by two. Set where
     /// those crossings were the check's only refusal; empty otherwise.
     bands_crossing_past_ends: Vec<EdgeId>,
+    /// (not upstream, #24996) The pairs of blends one of whose rails lies on the other's
+    /// run-on past a free end of the other's edge, which the band check passed
+    /// ([`FilletSession::run_ons_along_rails`]): their target edges, two by two.
+    run_ons_along_rails: Vec<EdgeId>,
 }
 
 impl SessionObjects<'_> {
@@ -2090,6 +2094,7 @@ impl<'target> FilletSession<'target> {
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
                 bands_crossing_past_ends: Vec::new(),
+                run_ons_along_rails: Vec::new(),
             },
             _gn_scope: gn_scope,
         })
@@ -3541,13 +3546,22 @@ impl<'target> FilletSession<'target> {
     /// as on the top of a block whose corners a sphere trims), the target edges of each such
     /// pair, two by two in the check's order; empty otherwise. Each pair's blends, built one
     /// after the other, meet where their surfaces cross: the later one runs on into the
-    /// earlier one's face and the two are trimmed at their mitre there. Also (#24996) a pair
-    /// where one blend's rail lies on the other's run-on past a free end of the other's edge
-    /// (two rounds of one radius on collinear edges): one surface there, built one after the
-    /// other.
+    /// earlier one's face and the two are trimmed at their mitre there.
     #[must_use]
     pub fn bands_crossing_past_ends(&self) -> &[EdgeId] {
         &self.objects.bands_crossing_past_ends
+    }
+
+    /// Not upstream (#24996): the pairs of blends, two by two, one of whose rails lies on the
+    /// other's run-on (the part its trace extends past a free end of its edge, for the merge to
+    /// cut), as on collinear edges either side of a notch rounded at one radius: the two blends
+    /// are one surface there. The band check passes them, and most merge as one; where both
+    /// run-ons cut the faces at an end along one curve, the merge cannot relate it twice and
+    /// the session fails. Neither band reaches the other, so built one after the other they
+    /// take off what both together do.
+    #[must_use]
+    pub fn run_ons_along_rails(&self) -> &[EdgeId] {
+        &self.objects.run_ons_along_rails
     }
 
     /// Not upstream (#10876): the session is the blend corner's Roll-over's second pass, the
@@ -7184,12 +7198,15 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         // a band's run: the run's edges with which of their ends are its ends, and its box
         type Run = (Vec<(usize, [bool; 2])>, Option<Extent3d>);
         self.bands_crossing_past_ends.clear();
+        self.run_ons_along_rails.clear();
         let (rails, edges, rolled_off, tol) = band_rails(self, k, solvers)?;
         let apart = 10.0 * tol;
         // Not the fork's (#22798): the pairs whose bands cross only past a free end of the
         // band's own edge (below), two by two; refused only once every other test passed,
         // and noted for the caller, which can build such a pair one blend after the other
         let mut crossing: Vec<EdgeId> = Vec::new();
+        // (#24996) the pairs whose rails lie on each other's run-ons, noted for the caller
+        let mut run_ons: Vec<EdgeId> = Vec::new();
         // Not the fork's (#18823): a band lies beside its edge and, past the edge's ends, beside
         // the edges its edge runs on into tangentially, up to the sections its corners placed.
         // Where a tangent chain's blends meet, their shared section crosses the chain where a
@@ -7639,7 +7656,8 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                 // both cut the faces at `a`'s end along one curve, which the
                                 // merge cannot relate twice. Neither band reaches the other, so
                                 // the two built one after the other take off what both together
-                                // do: noted, as bands crossing past free ends are.
+                                // do: noted for the caller, which builds them so where the merge
+                                // fails; not refused, as most such pairs merge as one.
                                 if past_end.is_some()
                                     && (r - p).length() <= tol
                                     && matches!(
@@ -7654,11 +7672,11 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                     )
                                 {
                                     let pair = [edge_a, edge_b];
-                                    let noted = crossing
+                                    let noted = run_ons
                                         .chunks(2)
                                         .any(|c| c == pair || c == [edge_b, edge_a]);
                                     if !noted {
-                                        crossing.extend(pair);
+                                        run_ons.extend(pair);
                                     }
                                 }
                                 continue; // past the section that ends the band
@@ -7839,6 +7857,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 }
             }
         }
+        self.run_ons_along_rails = run_ons;
         if crossing.is_empty() {
             return Ok(true);
         }
