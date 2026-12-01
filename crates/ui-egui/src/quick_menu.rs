@@ -104,6 +104,7 @@ pub(crate) const EXTRA: &[(&str, &str)] = &[
     ("ui.moveOccurrence", "Move/Copy"),
     ("ui.properties", "Properties"),
     ("ui.export", "Export…"),
+    ("ui.viewOccurrenceMates", "View Mates"),
 ];
 
 /// The commands that take the session's selection, in toolbar order: constraints with the
