@@ -10,8 +10,8 @@ use solidcraft_geom::inertia::{self, Tensor3};
 
 use crate::params::bad;
 use crate::schema::component::{
-    BodyProperties, BoundingBox, InertiaAbout, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties, PropertiesResult,
-    TotalProperties,
+    BodyProperties, BoundingBox, InertiaAbout, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties,
+    PlacementPose, PropertiesResult, TotalProperties,
 };
 use crate::{Result, Session};
 
@@ -97,7 +97,38 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let properties = measure(s, &doc, &path, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
     let name = doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone());
-    super::reply(OccurrencePropertiesResult { occurrence: id, name, properties, param_warnings: Vec::new() })
+    let placement = placement_frames(&doc, &path).map(|(local, world)| OccurrencePlacement { in_parent: pose(&local), world: pose(&world) });
+    super::reply(OccurrencePropertiesResult { occurrence: id, name, properties, placement, param_warnings: Vec::new() })
+}
+
+/// The occurrence's own transform and its world transform, walking `path` on `doc` (pending
+/// moves already applied). `None` when the path does not match the tree.
+fn placement_frames(doc: &Document, path: &[u64]) -> Option<(Mat, Mat)> {
+    if path.is_empty() || path.len() > 64 {
+        return None;
+    }
+    let mut parent = 0u64;
+    let mut world = solidcraft_doc::IDENTITY;
+    let mut local = solidcraft_doc::IDENTITY;
+    for id in path {
+        let occurrence = doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent)?;
+        local = occurrence.transform;
+        world = solidcraft_doc::mat_mul(&world, &local);
+        parent = occurrence.component;
+    }
+    Some((local, world))
+}
+
+/// One pose, in the form `occurrence.move` takes: position in mm, the rotation's axis and
+/// angle, and the row-major 3×4 matrix (translation in the last column).
+fn pose(m: &Mat) -> PlacementPose {
+    let (axis, angle) = super::matrix::axis_angle(m);
+    PlacementPose {
+        position: [m[3][0], m[3][1], m[3][2]],
+        axis: [axis.x, axis.y, axis.z],
+        angle_deg: angle.to_degrees(),
+        matrix: [[m[0][0], m[1][0], m[2][0], m[3][0]], [m[0][1], m[1][1], m[2][1], m[3][1]], [m[0][2], m[1][2], m[2][2], m[3][2]]],
+    }
 }
 
 /// The linear part of `m` is a rotation (no scale, shear or mirror), to rounding.
@@ -117,8 +148,9 @@ fn square_to_axes(m: &Mat) -> bool {
     m.iter().take(3).all(|c| c.iter().take(3).filter(|v| v.abs() > 1e-12).count() == 1)
 }
 
-/// The box around the corners of `b` placed by `m`.
-fn placed_box(m: &Mat, b: &Aabb3) -> Aabb3 {
+/// The box around the corners of `b` placed by `m`. Also for the commands beside this one that
+/// place a body's box (the point a joint reach starts from), so they do not work it out again.
+pub(in crate::cmd) fn placed_box(m: &Mat, b: &Aabb3) -> Aabb3 {
     let mut out = Aabb3::EMPTY;
     if b.is_empty() {
         return out;
@@ -193,6 +225,22 @@ fn measure_placed_body(body: &solidcraft_doc::ModelBody, transform: Mat) -> soli
     })
 }
 
+/// One placed body's base measurement. `pre` is the measurement already made on a worker thread,
+/// if any. An error is the body's own (it could not be measured); the caller leaves the body out.
+/// (A perforation refusal is not measured here: it still fails the command.)
+fn measure_base(body: &solidcraft_doc::ModelBody, transform: Mat, pre: Option<solidcraft_kernel::Result<Placed>>) -> Result<Placed> {
+    match pre {
+        Some(res) => {
+            if !proper_rotation(&transform) {
+                #[cfg(test)]
+                work::count(|w| w.placed_measures += 1);
+            }
+            Ok(res?)
+        }
+        None => measure_placed(body, transform),
+    }
+}
+
 pub(super) const BODY_COLLISION_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyCollisionParams> =
     crate::schema::TypedContract::new();
 
@@ -229,6 +277,47 @@ pub(super) fn body_collision(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"bodies": bodies, "shape": text}))
+}
+
+pub(super) const BODY_EDGE_LINES_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyEdgeLinesParams> =
+    crate::schema::TypedContract::new();
+
+/// Draw bodies with or without their edge lines, whatever the visual style.
+pub(super) fn body_edge_lines(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "body.edge_lines";
+    let bodies: Vec<String> = match (crate::params::str_(p, "body"), p.get("bodies").filter(|v| !v.is_null())) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `body` or `bodies`, not both")),
+        (None, None) => return Err(bad(cmd, "give `body` or `bodies`")),
+        (Some(name), None) => vec![name.to_string()],
+        (None, Some(list)) => {
+            let list = list.as_array().ok_or_else(|| bad(cmd, "`bodies` must be a list of body names"))?;
+            list.iter()
+                .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`bodies` must be a list of body names")))
+                .collect::<Result<_>>()?
+        }
+    };
+    if bodies.is_empty() {
+        return Err(bad(cmd, "`bodies` is empty"));
+    }
+    // One set of the model's names: a Select All can send tens of thousands of bodies.
+    let state = s.model.state();
+    let known: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    let show = match p.get("show").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`show` must be true or false"))?,
+    };
+    let doc = s.doc_mut();
+    for b in &bodies {
+        if show {
+            doc.edgeless_bodies.remove(b);
+        } else {
+            doc.edgeless_bodies.insert(b.clone());
+        }
+    }
+    Ok(json!({"bodies": bodies, "show": show}))
 }
 
 pub(super) const PHYSICAL_OVERRIDE_CONTRACT: crate::schema::TypedContract<crate::schema::component::PhysicalOverrideParams> =
@@ -287,6 +376,11 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     let (mut faces, mut edges, mut vertices) = (0, 0, 0);
     let mut placement_count = 0;
     let mut skipped = 0;
+    let mut warnings: Vec<String> = Vec::new();
+    // Bodies the kernel could not measure: left out, named here and in `warnings`.
+    let mut unmeasured: Vec<String> = Vec::new();
+    // Closed bodies whose inertia is unknown (their mesh does not close): they leave the total's null.
+    let mut inertia_omitted: Vec<String> = Vec::new();
     let selected_placements = if selected.is_empty() {
         subtree(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?
     } else {
@@ -425,15 +519,19 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         }
         done += 1;
         let BodyTask { component, path_index, body_index: index, body, transform } = task;
-        let mut measured = match pre {
-            Some(res) => {
-                if !proper_rotation(&transform) {
-                    #[cfg(test)]
-                    work::count(|w| w.placed_measures += 1);
+        // A body that cannot be measured (a degenerate or zero-volume import: "nonpositive mass
+        // or volume") is left out, as `assembly.mass_properties` leaves it out: it adds nothing
+        // to the totals and does not fail the others' measurement.
+        let mut measured = match measure_base(body, transform, pre) {
+            Ok(measured) => measured,
+            Err(err) => {
+                if watch.as_ref().is_some_and(|w| w.cancelled()) {
+                    return Err(bad(cmd, "cancelled"));
                 }
-                res?
+                unmeasured.push(body.name.to_string());
+                warnings.push(format!("body `{}` could not be measured ({err}): it adds no mass", body.name));
+                continue;
             }
-            None => measure_placed(body, transform)?,
         };
         // The volume the bill of materials weighs too, measured once for the model; the area,
         // the centre, the box and the counts are the placed body's.
@@ -466,6 +564,9 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             mass += body_mass;
             moment += measured.centroid * body_mass;
             parts.push((body_mass, measured.centroid, body_inertia));
+            if body_inertia.is_none() {
+                inertia_omitted.push(body.name.to_string());
+            }
         } else {
             skipped += 1;
         }
@@ -509,6 +610,19 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         })
     });
     let at_centre = at_centre.filter(|i| i.iter().flatten().all(|x| x.is_finite()));
+    // With some closed body's inertia unknown: the tensor of the others about the same centre of
+    // mass (that of all the closed bodies), each moved there by the parallel-axis theorem.
+    let partial_inertia = centroid.filter(|_| !inertia_omitted.is_empty()).and_then(|c| {
+        let mut sum = [[0.0f64; 3]; 3];
+        let mut any = false;
+        for (m, at, i) in &parts {
+            let Some(own) = i else { continue };
+            let moved = inertia::shifted(own, *m, *at - c);
+            sum = [0, 1, 2].map(|r| [0, 1, 2].map(|k| sum[r][k] + moved[r][k]));
+            any = true;
+        }
+        (any && sum.iter().flatten().all(|x| x.is_finite())).then_some(sum)
+    });
     let principal = at_centre.and_then(|i| inertia::principal(&i, EQUAL_MOMENTS));
     let bbox = (!bodies.is_empty()).then_some(BoundingBox { min: bounds.min, max: bounds.max });
     let inertia_about = about.map(|point| {
@@ -523,6 +637,8 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         placement_count,
         body_count: bodies.len(),
         bodies,
+        warnings,
+        unmeasured_bodies: unmeasured,
         total: TotalProperties {
             open_bodies_skipped: skipped,
             volume_mm3: volume,
@@ -531,6 +647,8 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             center_of_mass: centroid,
             first_moment_g_mm: moment,
             inertia_g_mm2: at_centre,
+            partial_inertia_g_mm2: partial_inertia,
+            inertia_omitted_bodies: inertia_omitted,
             principal_moments_g_mm2: principal.map(|(moments, _)| moments),
             principal_axes: principal.map(|(_, axes)| axes),
             bbox,

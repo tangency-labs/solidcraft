@@ -6,7 +6,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 use solidcraft_kernel_api::{OpKind, Queries};
 
-pub use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused};
+pub use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused, SurfacePoint};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -66,6 +66,13 @@ impl<'a> Query<'a> {
         kernel().query_edge_faces(&self.form, e)
     }
 
+    /// Whether edge `e` is a straight line, as the record names its curve (`false` for an edge
+    /// the record does not have).
+    #[must_use]
+    pub fn edge_is_line(&self, e: usize) -> bool {
+        self.record.edges.get(e).is_some_and(|x| matches!(x.curve, solidcore_record::brep::Curve::Line { .. }))
+    }
+
     /// Points of edge `e` from its start to its end, each with its parameter, as many as keep the
     /// curve within `sag` mm of the chords between them (a sample, not a bound).
     #[must_use]
@@ -121,14 +128,55 @@ impl<'a> Query<'a> {
         kernel().query_faces_against(&self.form, normal, samples, accept)
     }
 
-    /// Where the ray from `o` along `d` meets the faces ahead of `o`: each meeting's distance, face
-    /// and point, nearest first; the first face it cannot meet exactly (a torus, a spline, a
-    /// revolution or a blend) as the error.
+    /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
+    /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first;
+    /// the first face it cannot meet exactly (a torus, a spline, a revolution or a blend) and may
+    /// reach as the error.
     ///
     /// # Errors
     /// The kernel's refusal.
-    pub fn ray(&self, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
-        kernel().query_ray(&self.form, o, d, accept)
+    pub fn ray(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        kernel().query_ray(&self.form, o, d, accept, reach)
+    }
+
+    /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
+    /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
+    /// meeting given is certain; the untested face could come before it.
+    #[must_use]
+    pub fn ray_known(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        kernel().query_ray_known(&self.form, o, d, accept, reach)
+    }
+}
+
+/// A body face's exact surface, in the kernel's own form: the point of it nearest a given point.
+#[derive(Debug)]
+pub struct FaceSurface {
+    form: <Solidcore as Queries>::FaceSurface,
+}
+
+impl FaceSurface {
+    /// Face `face` of `record`'s exact surface.
+    ///
+    /// # Errors
+    /// The kernel's refusal, in its words: a face past the record's, a record it cannot convert, a
+    /// face whose (u, v) are not the kernel's, a blend whose definition is not certified.
+    pub fn of(record: &Brep, face: usize) -> Result<FaceSurface, QueryRefused> {
+        Ok(FaceSurface { form: kernel().face_surface(record, face)? })
+    }
+
+    /// The face's parameter box, `[[u0, u1], [v0, v1]]`, in its own (u, v).
+    #[must_use]
+    pub fn domain(&self) -> [[f64; 2]; 2] {
+        kernel().face_surface_domain(&self.form)
+    }
+
+    /// The point of the face's surface nearest `p`, from the guess `guess` (the face's (u, v)),
+    /// within the face's parameter box.
+    ///
+    /// # Errors
+    /// The kernel's refusal: no convergence within its steps, a degenerate point.
+    pub fn closest_point(&self, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused> {
+        kernel().face_surface_closest(&self.form, p, guess)
     }
 }
 
@@ -149,9 +197,30 @@ mod tests {
         }
         let o = Vec3::new(1.0, 1.0, 10.0);
         let d = Vec3::new(0.0, 0.0, -1.0);
-        assert_eq!(routed.ray(o, d, 1e-6), direct.ray(o, d, 1e-6));
+        assert_eq!(routed.ray(o, d, 1e-6, f64::INFINITY), direct.ray(o, d, 1e-6, f64::INFINITY));
         // a refusal carries solidcore's words whole
         let words = direct.outline_stretches(Vec3::new(0.0, 0.0, 2.0), 10.0).unwrap_err().to_string();
         assert_eq!(routed.outline_stretches(Vec3::new(0.0, 0.0, 2.0), 10.0), Err(QueryRefused(words)));
+    }
+
+    #[test]
+    fn a_routed_face_surface_is_solidcores() {
+        use solidcore_ops::face_surface::FaceSurface as Direct;
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        for f in 0..b.record().faces.len() {
+            let (Ok(routed), Ok(direct)) = (FaceSurface::of(b.record(), f), Direct::of(b.record(), f)) else {
+                assert_eq!(FaceSurface::of(b.record(), f).is_ok(), Direct::of(b.record(), f).is_ok());
+                continue;
+            };
+            assert_eq!(routed.domain(), direct.domain());
+            let [[u0, u1], [v0, v1]] = routed.domain();
+            let guess = [(u0 + u1) / 2.0, (v0 + v1) / 2.0];
+            let r = routed.closest_point([1.0, 1.0, 1.0], guess).ok().map(|c| (c.uv, c.point, c.distance));
+            let d = direct.closest_point([1.0, 1.0, 1.0], guess).ok().map(|c| (c.uv, c.point, c.distance));
+            assert_eq!(r, d);
+        }
+        // a refusal carries solidcore's words whole
+        let words = Direct::of(b.record(), 99).unwrap_err().to_string();
+        assert_eq!(FaceSurface::of(b.record(), 99).unwrap_err(), QueryRefused(words));
     }
 }

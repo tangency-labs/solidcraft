@@ -87,6 +87,241 @@ fn model_lists_reply_with_their_schemas() {
     }
 }
 
+/// The faces of `body` as `model.faces` lists them, each checked against the reply schema.
+fn listed_faces(s: &mut Session, body: &str) -> Vec<Value> {
+    let r = s.execute("model.faces", &json!({ "body": body })).unwrap_or_else(|e| panic!("model.faces {body}: {e}"));
+    let schema = output_schema_for::<ModelFaces>();
+    let schema = schema.as_value();
+    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    r["faces"].as_array().cloned().unwrap_or_default()
+}
+
+fn kinds(faces: &[Value]) -> Vec<&str> {
+    let mut kinds: Vec<&str> = faces.iter().map(|f| f["surface_type"].as_str().unwrap_or("missing")).collect();
+    kinds.sort_unstable();
+    kinds
+}
+
+fn triple(v: &Value) -> [f64; 3] {
+    [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(f64::NAN))
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * (1.0 + b.abs())
+}
+
+fn close3(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| close(*x, y))
+}
+
+/// A face carries the data field of its own surface type and of no other (#24340): a
+/// `cylinder` face has `cylinder`, a `cone` face `cone`, and so on; a plane, spline or other
+/// face has none of them.
+fn kind_and_data_agree(f: &Value) {
+    let kind = f["surface_type"].as_str().unwrap_or("missing");
+    for field in ["cylinder", "cone", "sphere", "torus"] {
+        assert_eq!(f.get(field).is_some(), kind == field, "a {kind} face and its `{field}`: {f}");
+    }
+}
+
+fn num(v: &Value) -> f64 {
+    v.as_f64().unwrap_or(f64::NAN)
+}
+
+/// The one face of `faces` whose surface type is `kind`.
+fn the_face<'a>(faces: &'a [Value], kind: &str) -> &'a Value {
+    let found: Vec<&Value> = faces.iter().filter(|f| f["surface_type"] == kind).collect();
+    assert_eq!(found.len(), 1, "one {kind} face: {faces:?}");
+    found[0]
+}
+
+/// #24340: every face of a box, cylinder, cone, sphere and torus says which surface it lies on,
+/// and a cone's, sphere's and torus's data are the primitive's inputs; the fields a caller read
+/// before are unchanged (a plane's `plane_normal`, a cylinder's `cylinder`), and a face carries
+/// only its own kind's data.
+#[test]
+fn model_faces_report_each_primitive_surface_type_and_data() {
+    let mut s = Session::default();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 40, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [100, 0, 0], "body_name": "Shaft"}));
+    run(&mut s, "solid.cone", json!({"radius": 10, "height": 15, "base": [0, 100, 0], "body_name": "Cone"}));
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [1, 2, 300], "body_name": "Ball"}));
+    run(&mut s, "solid.torus", json!({"major": 10, "minor": 2, "center": [0, 0, -200], "body_name": "Ring"}));
+    run(&mut s, "solid.cone", json!({"radius": 10, "top_radius": 4, "height": 12, "base": [0, -100, 0], "body_name": "Frustum"}));
+    run(&mut s, "solid.cone", json!({"radius": 4, "top_radius": 10, "height": 12, "base": [0, -200, 0], "body_name": "Funnel"}));
+
+    let faces = listed_faces(&mut s, "Box");
+    assert_eq!(kinds(&faces), ["plane"; 6], "{faces:?}");
+    for f in &faces {
+        let n = triple(&f["plane_normal"]);
+        let along = n.iter().filter(|c| close(c.abs(), 1.0)).count();
+        assert!(along == 1 && n.iter().filter(|c| close(**c, 0.0)).count() == 2, "an axis normal: {f}");
+        kind_and_data_agree(f);
+    }
+
+    // The cylinder's axis is the line x = 100, y = 0; its sign is not defined (FaceCylinder's
+    // axis is "a unit vector"), so only |z| is pinned, and the origin is a point on the axis.
+    let faces = listed_faces(&mut s, "Shaft");
+    assert_eq!(kinds(&faces), ["cylinder", "plane", "plane"], "{faces:?}");
+    let side = the_face(&faces, "cylinder");
+    assert!(close(num(&side["cylinder"]["radius"]), 4.0), "{side}");
+    let (origin, axis) = (triple(&side["cylinder"]["origin"]), triple(&side["cylinder"]["axis"]));
+    assert!(close(origin[0], 100.0) && close(origin[1], 0.0) && close3(axis.map(f64::abs), [0.0, 0.0, 1.0]), "{side}");
+    assert!(side["plane_normal"].is_null(), "{side}");
+
+    // A cone of base radius 10 and height 15 on Z: its apex 15 above the base's centre, its axis
+    // from the apex down into it, its half-angle atan(10 / 15) = 33.690067525979785°.
+    let faces = listed_faces(&mut s, "Cone");
+    assert_eq!(kinds(&faces), ["cone", "plane"], "{faces:?}");
+    let side = the_face(&faces, "cone");
+    assert!(close3(triple(&side["cone"]["apex"]), [0.0, 100.0, 15.0]), "{side}");
+    assert!(close3(triple(&side["cone"]["axis"]), [0.0, 0.0, -1.0]), "{side}");
+    assert!(close(num(&side["cone"]["half_angle_deg"]), 33.690067525979785), "{side}");
+    assert!(side["plane_normal"].is_null(), "{side}");
+
+    // Frustums of radii 10 and 4, 12 apart, so the radius changes 6 in 12 and the half-angle is
+    // atan(1 / 2) = 26.56505117707799°. Narrowing upwards, the apex is 10 · 2 = 20 above the
+    // base and the axis points down; widening upwards, it is 4 · 2 = 8 below the base and the
+    // axis points up. Both apexes are off the face.
+    for (body, apex, axis) in [("Frustum", [0.0, -100.0, 20.0], [0.0, 0.0, -1.0]), ("Funnel", [0.0, -200.0, -8.0], [0.0, 0.0, 1.0])] {
+        let faces = listed_faces(&mut s, body);
+        assert_eq!(kinds(&faces), ["cone", "plane", "plane"], "{body}: {faces:?}");
+        let side = the_face(&faces, "cone");
+        assert!(close3(triple(&side["cone"]["apex"]), apex) && close3(triple(&side["cone"]["axis"]), axis), "{body}: {side}");
+        assert!(close(num(&side["cone"]["half_angle_deg"]), 26.56505117707799), "{body}: {side}");
+        faces.iter().for_each(kind_and_data_agree);
+    }
+
+    let faces = listed_faces(&mut s, "Ball");
+    assert!(!faces.is_empty() && kinds(&faces).iter().all(|k| *k == "sphere"), "{faces:?}");
+    for f in &faces {
+        assert!(close3(triple(&f["sphere"]["center"]), [1.0, 2.0, 300.0]) && close(num(&f["sphere"]["radius"]), 5.0), "{f}");
+        kind_and_data_agree(f);
+    }
+
+    // A torus's axis sign is not defined (FaceTorus's doc), so only |axis| is pinned.
+    let faces = listed_faces(&mut s, "Ring");
+    assert!(!faces.is_empty() && kinds(&faces).iter().all(|k| *k == "torus"), "{faces:?}");
+    for f in &faces {
+        let t = &f["torus"];
+        assert!(close3(triple(&t["center"]), [0.0, 0.0, -200.0]) && close3(triple(&t["axis"]).map(f64::abs), [0.0, 0.0, 1.0]), "{f}");
+        assert!(close(num(&t["major"]), 10.0) && close(num(&t["minor"]), 2.0), "{f}");
+        kind_and_data_agree(f);
+    }
+    for body in ["Shaft", "Cone"] {
+        listed_faces(&mut s, body).iter().for_each(kind_and_data_agree);
+    }
+}
+
+/// #24340: a hole and a countersink cut into a plate are a `cylinder` and a `cone` read from
+/// the inside: the hole of radius 3 on the line x = 10, y = 10; the countersink cut by a
+/// frustum of radii 10 and 2, 15 apart, along -Z from z = 25, whose radius changes 8 in 15,
+/// so its apex is 10 · 15 / 8 = 18.75 below z = 25 (z = 6.25, below the pit's flat bottom at
+/// z = 10), its axis from there up into it, its half-angle atan(8 / 15) = 28.072486935852954°.
+/// A round of radius 1 on the top rim of a post of radius 4 is a torus of major radius 3 and
+/// minor radius 1 centred 1 below the top, its area a quarter of the tube's outer half,
+/// 2π · 1 · (3 · π/2 + 1) = 3π² + 2π. A mesh body is listed as one face, `other`, with no
+/// data of its own.
+#[test]
+fn model_faces_report_holes_countersinks_rim_rounds_and_mesh_faces() {
+    let mut s = Session::default();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 22, "base": [10, 10, -1], "operation": "cut", "targets": ["Plate"]}));
+    run(
+        &mut s,
+        "solid.cone",
+        json!({"radius": 10, "top_radius": 2, "height": 15, "base": [30, 30, 25], "axis": [0, 0, -1], "operation": "cut", "targets": ["Plate"]}),
+    );
+    let faces = listed_faces(&mut s, "Plate");
+    faces.iter().for_each(kind_and_data_agree);
+    assert_eq!(kinds(&faces), [["cone", "cylinder"].as_slice(), &["plane"; 7]].concat(), "{faces:?}");
+    let hole = the_face(&faces, "cylinder");
+    let (origin, axis) = (triple(&hole["cylinder"]["origin"]), triple(&hole["cylinder"]["axis"]));
+    assert!(close(num(&hole["cylinder"]["radius"]), 3.0) && close(origin[0], 10.0) && close(origin[1], 10.0), "{hole}");
+    assert!(close3(axis.map(f64::abs), [0.0, 0.0, 1.0]), "{hole}");
+    let sink = the_face(&faces, "cone");
+    assert!(close3(triple(&sink["cone"]["apex"]), [30.0, 30.0, 6.25]) && close3(triple(&sink["cone"]["axis"]), [0.0, 0.0, 1.0]), "{sink}");
+    assert!(close(num(&sink["cone"]["half_angle_deg"]), 28.072486935852954), "{sink}");
+
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [0, 200, 0], "body_name": "Post"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[4, 200, 20]], "radius": 1, "body": "Post"}));
+    let faces = listed_faces(&mut s, "Post");
+    faces.iter().for_each(kind_and_data_agree);
+    assert_eq!(kinds(&faces), ["cylinder", "plane", "plane", "torus"], "{faces:?}");
+    let round = the_face(&faces, "torus");
+    let t = &round["torus"];
+    assert!(close3(triple(&t["center"]), [0.0, 200.0, 19.0]) && close3(triple(&t["axis"]).map(f64::abs), [0.0, 0.0, 1.0]), "{round}");
+    assert!(close(num(&t["major"]), 3.0) && close(num(&t["minor"]), 1.0), "{round}");
+    let pi = std::f64::consts::PI;
+    assert!((num(&round["area"]) - (3.0 * pi * pi + 2.0 * pi)).abs() < 1e-6, "{round}");
+
+    // A mesh body is one face: the whole 10 × 20 × 30 box, of area 2 · (200 + 300 + 600).
+    let mut s = mesh_box_session();
+    let faces = listed_faces(&mut s, "Mesh");
+    assert_eq!(kinds(&faces), ["other"], "{faces:?}");
+    kind_and_data_agree(&faces[0]);
+    assert!(faces[0]["plane_normal"].is_null() && (num(&faces[0]["area"]) - 2200.0).abs() < 1e-9, "{faces:?}");
+}
+
+/// A design whose only feature imports the 10 × 20 × 30 mm box from the origin, meshed at a
+/// 0.01 mm chord, as the one mesh body `Mesh`.
+fn mesh_box_session() -> Session {
+    let solid = solidcraft_kernel::box_solid([0.0; 3].into(), [10.0, 20.0, 30.0].into()).unwrap();
+    let mesh = solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = solidcraft_doc::Document::default();
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::MeshImport {
+            file: "box.stl".into(),
+            meshes: vec![solidcraft_doc::MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect::<Vec<f64>>().into(),
+                triangles: mesh.triangles.iter().flatten().copied().collect::<Vec<u32>>().into(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// #24340: a box corner rounded on its three edges with radius 2 has three cylinder faces of
+/// radius 2 and one sphere patch of radius 2 centred 2 in from the corner, whose area is an
+/// eighth of the sphere's, π·2²/2; a loft from a square to a circle reports its four sides
+/// (one from each side of the square) as `spline` and its two flat ends as `plane`.
+#[test]
+fn model_faces_report_rounds_corner_patches_and_spline_faces() {
+    let mut s = Session::default();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 20, 10], [20, 10, 20], [10, 20, 20]], "radius": 2, "body": "Block"}));
+    let faces = listed_faces(&mut s, "Block");
+    assert_eq!(kinds(&faces), [["cylinder"; 3].as_slice(), &["plane"; 6], &["sphere"]].concat(), "{faces:?}");
+    faces.iter().for_each(kind_and_data_agree);
+    for f in faces.iter().filter(|f| f["surface_type"] == "cylinder") {
+        assert!(close(num(&f["cylinder"]["radius"]), 2.0), "{f}");
+    }
+    let corner = the_face(&faces, "sphere");
+    assert!(close3(triple(&corner["sphere"]["center"]), [18.0, 18.0, 18.0]), "{corner}");
+    assert!(close(num(&corner["sphere"]["radius"]), 2.0), "{corner}");
+    // `area` is not new here; it shows the patch is the eighth of the sphere its data says.
+    assert!((num(&corner["area"]) - std::f64::consts::PI * 2.0).abs() < 1e-6, "{corner}");
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [90, -10], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Round"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Square"}, {"sketch": "Round"}], "operation": "new", "body_name": "Transition"}));
+    let faces = listed_faces(&mut s, "Transition");
+    faces.iter().for_each(kind_and_data_agree);
+    assert_eq!(kinds(&faces), [["plane"; 2].as_slice(), &["spline"; 4]].concat(), "{faces:?}");
+}
+
 #[test]
 fn describe_returns_both_schemas() {
     let mut s = Session::default();
@@ -198,8 +433,10 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(issues("inspect.measure", json!({"names_only": "yes"})), ["`names_only` must be true or false"]);
     assert_eq!(issues("inspect.measure", json!({"items": null})), ["`items` must be a list of selections"]);
     assert_eq!(issues("inspect.measure", json!({"items": "x", "bodies": 5})), ["`items` must be a list of selections"]);
-    assert_eq!(issues("inspect.measure", json!({"items": []})), ["measure one or two items"]);
-    assert_eq!(issues("inspect.measure", json!({"items": vec![json!({}); 1001]})), ["measure one or two items"]);
+    assert_eq!(issues("inspect.measure", json!({"items": []})), ["measure one or two items, or three or more round edges or holes"]);
+    // Three or more are taken (round ones measure as a row or a bolt circle, #10170), up to 64.
+    assert_eq!(issues("inspect.measure", json!({"items": vec![pick[0].clone(); 64]})), none);
+    assert_eq!(issues("inspect.measure", json!({"items": vec![json!({}); 65]})), ["measure at most 64 items"]);
     // material.assign.
     assert_eq!(issues("material.assign", json!({"bodies": ["A"], "material": "Steel"})), none);
     assert_eq!(issues("material.assign", json!({"bodies": "A", "material": " steel "})), none);
@@ -1107,4 +1344,39 @@ fn document_inspection_lists_every_body_placement_without_changing_the_design() 
     assert_eq!(moved["timeline"], full["timeline"]);
     assert_eq!(state(&s), before);
     assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+}
+
+/// A measure reply with a body that could not be measured names it (`unmeasured_bodies`) and
+/// warns, and matches the schema; a reply of bodies that all measured has neither key.
+#[test]
+fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
+    use super::{BodyFailure, BodyMeasurement, BodyOutcome, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, UnmeasuredBody};
+    let total = || MeasureTotal { open_bodies_skipped: 0, volume_mm3: 0.0, area_mm2: 0.0, mass_g: 0.0, faces: 0, edges: 0, vertices: 0 };
+    let body = MeasuredBody {
+        measurement: BodyMeasurement {
+            name: "Housing".into(),
+            outcome: BodyOutcome::Failed(BodyFailure { error: "boom".into(), faces: None, edges: None, vertices: None }),
+        },
+        material: "Steel".into(),
+        density_g_cm3: None,
+        mass_g: None,
+        sheet_metal: None,
+    };
+    let reported = MeasuredBodies {
+        body_count: 1,
+        bodies: vec![body],
+        total: total(),
+        unmeasured_bodies: vec![UnmeasuredBody { body: "Housing".into(), reason: "boom".into() }],
+        warnings: vec!["1 of 1 bodies could not be measured".into()],
+    };
+    let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(reported), param_warnings: Vec::new() }).unwrap_or_default();
+    assert_eq!(reply["unmeasured_bodies"], json!([{"body": "Housing", "reason": "boom"}]), "{reply}");
+    assert_eq!(reply["total"]["open_bodies_skipped"], 0, "{reply}");
+    let schema = output_schema_for::<MeasureResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+
+    let plain = MeasuredBodies { body_count: 0, bodies: Vec::new(), total: total(), unmeasured_bodies: Vec::new(), warnings: Vec::new() };
+    let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(plain), param_warnings: Vec::new() }).unwrap_or_default();
+    assert!(reply.get("unmeasured_bodies").is_none() && reply.get("warnings").is_none(), "{reply}");
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
 }

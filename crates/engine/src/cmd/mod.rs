@@ -20,10 +20,14 @@ macro_rules! planned {
     };
 }
 
+pub mod assembly_stability;
 mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+mod cam;
+#[cfg(test)]
+mod cam_tests;
 mod cell_grid;
 pub(crate) mod clearance;
 mod clipboard;
@@ -39,6 +43,7 @@ mod construct;
 mod construct_auto;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
+mod dogbone;
 mod drawing;
 mod drawing_auto_mark;
 mod drawing_balloon;
@@ -63,10 +68,12 @@ mod drawing_view;
 mod edit;
 mod envelopes;
 mod face;
+mod fastener_rationalize;
 mod features;
 mod features_more;
 mod hole_stacks;
 mod join_pieces;
+mod tab_slot;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
@@ -89,15 +96,20 @@ pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
+pub use design_link::component_link_open_warning;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::pending_icon as drawing_pending_icon;
 pub(crate) use edit::pick_mode;
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
+pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub(crate) use features::PLANE_FORMS;
+pub(crate) use features::and_list;
 pub use features::auto_operation;
+#[cfg(test)]
+pub(crate) use features::auto_operation_point_tests;
 pub(crate) use features::axis_dir_form;
 pub(crate) use features::axis_expr_form;
 pub(crate) use features::axis_line_object;
@@ -113,10 +125,12 @@ pub use features::large_thread_size;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;
 pub(crate) use features::profiles as feature_profiles;
-pub(crate) use features::rail_fit_form;
 pub use features::shown_scope;
+pub use features::shown_scope_for;
 pub(crate) use features::sketch_key;
 pub(crate) use features::sweep_orientation;
+pub(crate) use features::transform_face_motion;
+pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
 pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
@@ -134,6 +148,7 @@ pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
 pub use file::runs_plugin_exporter;
 pub use file::runs_plugin_importer;
+pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
@@ -142,9 +157,11 @@ pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
 pub use joints::MAX_REACH_JOINTS;
+pub use joints::drive_preview;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
+pub use parameters::parameter_completions;
 pub use parts::part_length_label;
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
@@ -178,21 +195,28 @@ pub use view_dxf::sketch::exportable as view_dxf_exportable;
 pub(crate) use view_navigation::camera_form;
 pub use view_navigation::standard_view;
 mod component_link;
+pub(crate) use component_link::kept_changed;
 pub use component_link::resolve_design_links;
 mod config;
 mod design_link;
 mod documents;
 mod file;
+#[cfg(test)]
+pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
+mod file_locks;
+mod forms_prototype;
 pub mod frame;
 mod frame_end_cap;
 mod frame_gusset;
 mod frame_rotate_member;
+mod hole_callout;
 pub(crate) mod inspect;
 mod interference;
 pub(crate) mod joints;
 mod libraries;
+mod limit_warnings;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -215,6 +239,7 @@ mod point_cloud_deviation;
 mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
+pub(crate) mod scan_align;
 mod script;
 mod section;
 mod selection;
@@ -255,6 +280,7 @@ mod script_tests;
 mod sheet;
 pub(crate) use sheet::DxfCurves;
 pub(crate) use sheet::DxfText;
+pub(crate) use sheet::DxfUnits;
 pub(crate) use sheet::FlangeType;
 pub(crate) use sheet::ThenStep;
 pub(crate) use sheet::bend_table_format;
@@ -262,6 +288,7 @@ pub(crate) use sheet::dxf_curves;
 pub(crate) use sheet::dxf_layers;
 pub(crate) use sheet::dxf_note_height;
 pub(crate) use sheet::dxf_text;
+pub(crate) use sheet::dxf_units;
 pub(crate) use sheet::flange_edge;
 pub(crate) use sheet::flange_edge_list;
 pub(crate) use sheet::flange_position;
@@ -271,6 +298,7 @@ pub(crate) use sheet::fold_points;
 pub(crate) use sheet::fold_position;
 pub(crate) use sheet::fold_stays;
 pub(crate) use sheet::material_side;
+pub(crate) use sheet::perforation_cut;
 pub(crate) use sheet::perforation_pattern;
 pub(crate) use sheet::sheet_points;
 pub(crate) use sheet::sheet_rule_name;
@@ -306,6 +334,7 @@ mod sketch_inspect;
 mod sketch_links;
 mod sketch_merge_lines;
 mod sketch_modify;
+mod sketch_pierce;
 mod sketch_project;
 pub(crate) use sketch_project::MAX_PROJECTED_ENTITIES;
 pub(crate) use sketch_project::RefForm;
@@ -319,16 +348,40 @@ mod surface;
 mod surface_analysis;
 mod surface_boundary;
 mod surface_match;
+mod surface_morph;
+mod surface_offset_curve;
 mod tab_layouts;
 mod tab_views;
+mod tolerance_stack;
+mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
 mod view_pick;
+mod weld;
+mod where_used;
 
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
+use crate::schema::edit::FailingFeature;
 use crate::{Result, Session};
+
+/// Record only features that actually built, so skipped features and existing errors stay out of edit replies.
+pub(crate) fn working_features(s: &Session) -> BTreeSet<u64> {
+    s.model.results.iter().filter(|r| !r.skipped && r.error.is_none()).map(|r| r.id).collect()
+}
+
+pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec<FailingFeature> {
+    s.model
+        .results
+        .iter()
+        .filter_map(|r| {
+            let error = r.error.as_ref()?;
+            worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
+        })
+        .collect()
+}
 
 pub type Run = fn(&mut Session, &Value) -> Result<Value>;
 /// A command's form for one frame of an interactive gesture: its result and the sketch it
@@ -643,6 +696,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_merge_lines::COMMANDS.iter());
     v.extend(sketch_equation::COMMANDS.iter());
     v.extend(sketch_constraints::COMMANDS.iter());
+    v.extend(sketch_pierce::COMMANDS.iter());
     v.extend(sketch_import::COMMANDS.iter());
     v.extend(sketch_inspect::COMMANDS.iter());
     v.extend(sketch_ends::COMMANDS.iter());
@@ -650,17 +704,25 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(canvas_sketch::COMMANDS.iter());
     v.extend(point_cloud::COMMANDS.iter());
     v.extend(point_cloud_deviation::COMMANDS.iter());
+    v.extend(scan_align::COMMANDS.iter());
     v.extend(sketch_3d::COMMANDS.iter());
+    v.extend(sketch_3d::ink::COMMANDS.iter());
     v.extend(surface_analysis::COMMANDS.iter());
     v.extend(surface_boundary::COMMANDS.iter());
     v.extend(surface::COMMANDS.iter());
     v.extend(surface_match::COMMANDS.iter());
+    v.extend(surface_morph::COMMANDS.iter());
+    v.extend(surface_offset_curve::COMMANDS.iter());
     v.extend(sketch_modify::COMMANDS.iter());
     v.extend(sketch_project::COMMANDS.iter());
     v.extend(sketch_links::COMMANDS.iter());
     v.extend(features::COMMANDS.iter());
+    v.extend(dogbone::COMMANDS.iter());
+    v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
+    v.extend(cam::COMMANDS.iter());
     v.extend(cell_grid::COMMANDS.iter());
+    v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
@@ -669,24 +731,31 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sheet::COMMANDS.iter());
     v.extend(plastic::COMMANDS.iter());
     v.extend(frame::COMMANDS.iter());
+    v.extend(forms_prototype::COMMANDS.iter());
     v.extend(frame_end_cap::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
+    v.extend(weld::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
+    v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
+    v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
+    v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
+    v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());
     v.extend(pulleys::COMMANDS.iter());
     v.extend(shaft_spline::COMMANDS.iter());
     v.extend(bom::COMMANDS.iter());
+    v.extend(assembly_stability::COMMANDS.iter());
     v.extend(mass_properties::COMMANDS.iter());
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
@@ -701,10 +770,12 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(parameter_sweep::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());
     v.extend(file_library::COMMANDS.iter());
+    v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
+    v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
     v.extend(compare_picture::COMMANDS.iter());
     v.extend(silhouette::COMMANDS.iter());
@@ -829,7 +900,7 @@ const MAX_SUGGESTED_NAME_BYTES: usize = 512;
 
 /// "no body `name`", and the closest of `bodies` when it is near enough to be a typo or another
 /// case of the same name (`b` for `B`): `no body `Bdy`; did you mean `Body`?` (#9740).
-pub(crate) fn no_body<'a>(name: &str, bodies: impl IntoIterator<Item = &'a str>) -> String {
+pub fn no_body<'a>(name: &str, bodies: impl IntoIterator<Item = &'a str>) -> String {
     let want = name.to_lowercase();
     let near = (want.chars().count() / 3).max(1);
     let closest = (want.len() <= MAX_SUGGESTED_NAME_BYTES)
@@ -861,6 +932,47 @@ pub(super) fn alignment_param(p: &Value, key: &str, cmd: &str) -> Result<solidcr
     p.get(key).map_or(Ok(solidcraft_sketch::PatternAlignment::default()), |value| {
         serde_json::from_value(value.clone()).map_err(|_| crate::params::bad(cmd, format!("`{key}` must be left, center or right")))
     })
+}
+
+/// A rectangular sketch pattern direction's distance type under `key` (#23878), the words a solid
+/// Rectangular Pattern takes. Left out or `null`: count and spacing.
+pub(super) fn pattern_distance_param(p: &Value, key: &str, cmd: &str) -> Result<solidcraft_sketch::PatternDistance> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(solidcraft_sketch::PatternDistance::default()),
+        Some(value) => value
+            .as_str()
+            .and_then(solidcraft_sketch::PatternDistance::from_word)
+            .ok_or_else(|| crate::params::bad(cmd, format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list"))),
+    }
+}
+
+/// A sketch pattern length under `key` as the expression the pattern keeps: a number is in mm.
+/// Left out or `null`: none.
+pub(super) fn pattern_length_param(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
+    pattern_length(p.get(key)).map_err(|()| crate::params::bad(cmd, format!("`{key}` must be a finite number or a length expression")))
+}
+
+fn pattern_length(value: Option<&Value>) -> std::result::Result<Option<String>, ()> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()).map(|v| Some(format!("{v} mm"))).ok_or(()),
+        Some(Value::String(text)) if !text.trim().is_empty() && text.len() <= 4096 => Ok(Some(text.trim().to_string())),
+        Some(_) => Err(()),
+    }
+}
+
+/// A sketch pattern's spacing list under `key`: numbers (mm) and length expressions. Left out or
+/// `null`: empty.
+pub(super) fn pattern_spacing_list_param(p: &Value, key: &str, cmd: &str) -> Result<Vec<String>> {
+    let malformed =
+        || crate::params::bad(cmd, format!("`{key}` must be a list of at most 500 spacings, each a finite number or a length expression"));
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) if items.len() <= 500 => {
+            items.iter().map(|item| pattern_length(Some(item)).ok().flatten().ok_or_else(malformed)).collect()
+        }
+        Some(_) => Err(malformed()),
+    }
 }
 
 pub(super) fn reversed_param(p: &Value, key: &str, cmd: &str) -> Result<bool> {

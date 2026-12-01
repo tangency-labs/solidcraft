@@ -28,6 +28,7 @@ use super::surface::{Analytic, S3};
 use super::trim::Trim;
 use super::vec::V3;
 use super::CurveAccuracy;
+use crate::math::det;
 use crate::math::Vec3;
 
 const TAU: f64 = std::f64::consts::TAU;
@@ -37,6 +38,118 @@ pub(crate) struct Sil {
     pub acc: CurveAccuracy,
     /// Parameter ranges of `curve` that lie inside the face.
     pub ranges: Vec<[f64; 2]>,
+}
+
+/// A strip of a plane where a straight silhouette is suppressed, for example where a cut
+/// on either side of a section jog hides an apparent contour between the cut faces.
+#[derive(Clone)]
+pub struct SilhouetteClip {
+    pub(super) origin: Vec3,
+    along: Vec3,
+    up: Vec3,
+    normal: Vec3,
+    width: f64,
+    heights: Vec<[f64; 2]>,
+    tolerance: f64,
+}
+
+impl SilhouetteClip {
+    /// The strip spans from `start` to `end` along its base, and across sorted disjoint
+    /// `heights` along `up`. The two directions must be perpendicular.
+    #[must_use]
+    pub fn new(
+        start: Vec3,
+        end: Vec3,
+        up: Vec3,
+        heights: Vec<[f64; 2]>,
+        tolerance: f64,
+    ) -> Option<Self> {
+        let base = end - start;
+        let along = base.normalized()?;
+        let up = up.normalized()?;
+        if along.dot(up).abs() > 1e-9
+            || !(tolerance.is_finite() && tolerance >= 0.0)
+            || !heights
+                .iter()
+                .all(|&[lo, hi]| lo.is_finite() && hi.is_finite() && lo < hi)
+            || !heights
+                .windows(2)
+                .all(|w| matches!(w, [[_, hi], [lo, _]] if hi <= lo))
+        {
+            return None;
+        }
+        Some(Self {
+            origin: start,
+            along,
+            up,
+            normal: along.cross(up),
+            width: base.len(),
+            heights,
+            tolerance,
+        })
+    }
+
+    /// Keep the parts of a line's sorted, disjoint parameter ranges that fall outside the
+    /// strip. Parameters run from 0 at `a` to 1 at `b`, with all ranges inside [0, 1].
+    #[must_use]
+    pub fn remaining(&self, a: Vec3, b: Vec3, ranges: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+        if ranges.is_empty() {
+            return ranges;
+        }
+        let (a, b) = (a - self.origin, b - self.origin);
+        if !(self.normal.dot(a).abs() <= self.tolerance
+            && self.normal.dot(b).abs() <= self.tolerance)
+        {
+            return ranges;
+        }
+        let local = |p: Vec3| Vec3::new(0.0, self.along.dot(p), self.up.dot(p));
+        let (p, d) = (local(a), local(b - a));
+        let len = (b - a).len();
+        if !(len.is_finite() && len > 0.) {
+            return ranges;
+        }
+        let tol = self.tolerance;
+        let mut cuts: Vec<_> = self
+            .heights
+            .iter()
+            .filter_map(|&[lo, hi]| {
+                let low = Vec3::new(0.0, -tol, lo);
+                let high = Vec3::new(0.0, self.width + tol, hi);
+                super::slab(p, d, low, high).filter(|&[lo, hi]| lo < hi)
+            })
+            .collect();
+        if cuts.is_empty() {
+            return ranges;
+        }
+        // The heights map to parameters in reverse order when the silhouette runs down.
+        if d.z < 0.0 {
+            cuts.reverse();
+        }
+        let eps = tol / len;
+        let mut kept = Vec::new();
+        for [lo, hi] in ranges {
+            let first = cuts.partition_point(|&[_, end]| end <= lo);
+            if cuts.get(first).is_none_or(|&[start, _]| start >= hi) {
+                kept.push([lo, hi]);
+                continue;
+            }
+            let mut cursor = lo;
+            for &[a, b] in cuts
+                .iter()
+                .skip(first)
+                .take_while(|&&[start, _]| start < hi)
+            {
+                if a > cursor + eps {
+                    kept.push([cursor, a]);
+                }
+                cursor = cursor.max(b);
+            }
+            if hi > cursor + eps {
+                kept.push([cursor, hi]);
+            }
+        }
+        kept
+    }
 }
 
 fn perp(a: Vec3) -> Vec3 {
@@ -130,19 +243,20 @@ pub(crate) fn silhouettes(
             if rho <= 1e-12 {
                 return;
             }
-            let c = half.tan() * da / rho;
+            let c = det::tan(half) * da / rho;
             if c.abs() > 1. {
                 return;
             }
-            let phid = d2.atan2(d1);
+            let phid = det::atan2(d2, d1);
             let (h0, h1) = extent(parts, apex, a);
-            let (t0, t1) = (h0.max(0.) / half.cos(), h1.max(0.) / half.cos());
+            let (t0, t1) = (h0.max(0.) / det::cos(half), h1.max(0.) / det::cos(half));
             if !(t1 > t0) {
                 return;
             }
             for sign in [1., -1.] {
-                let phi = phid + sign * c.acos();
-                let g = a * half.cos() + (e1 * phi.cos() + e2 * phi.sin()) * half.sin();
+                let phi = phid + sign * det::acos(c);
+                let g =
+                    a * det::cos(half) + (e1 * det::cos(phi) + e2 * det::sin(phi)) * det::sin(half);
                 push(
                     C3::Line {
                         a: apex + g * t0,
@@ -461,7 +575,7 @@ pub(crate) fn closest_param(c: &C3, p: Vec3) -> Option<f64> {
         }
         C3::Arc { o, x, y, r, range } => {
             let w = p - *o;
-            let t = (w.dot(*y) / r[1]).atan2(w.dot(*x) / r[0]);
+            let t = det::atan2(w.dot(*y) / r[1], w.dot(*x) / r[0]);
             // The turn of t that falls in the range, if any.
             let k = ((range[0] - t) / TAU).ceil();
             let t = t + k * TAU;
