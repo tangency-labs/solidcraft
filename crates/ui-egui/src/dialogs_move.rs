@@ -864,17 +864,12 @@ fn bake_turn(app: &SolveApp, d: &mut Dialog) {
     }
 }
 
-/// A number as the text a dialog field shows: four decimals, trailing zeros dropped, so a value
-/// worked out from a snapped ring turn reads "30" rather than "29.999999999999996".
-pub(crate) fn decimals(v: f64) -> String {
-    let s = format!("{v:.4}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" || s.is_empty() { "0" } else { s }.to_owned()
-}
-
-/// An angle in radians as a dialog field shows it, in degrees by [`decimals`].
+/// An angle in radians as the text a dialog field shows: degrees to four decimals, trailing
+/// zeros dropped, so a snapped ring turn reads "30 deg" rather than "29.999999999999996 deg".
 pub(crate) fn deg(v: f64) -> String {
-    format!("{} deg", decimals(v.to_degrees()))
+    let s = format!("{:.4}", v.to_degrees());
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s })
 }
 
 /// The solid.move parameters (bodies, translate, axis, angle): the current type's move after

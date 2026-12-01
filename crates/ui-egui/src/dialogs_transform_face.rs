@@ -231,7 +231,7 @@ impl DragStart {
                         *axis = ring;
                     } else {
                         *axis = 3;
-                        *custom_axis = dir.map(crate::dialogs_move::decimals);
+                        *custom_axis = dir.map(|v| v.to_string());
                     }
                 }
                 *angle = if result.to_degrees().is_finite() { crate::dialogs_move::deg(result) } else { format!("{result} rad") };

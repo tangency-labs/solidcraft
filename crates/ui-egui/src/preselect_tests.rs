@@ -722,15 +722,13 @@ fn transform_face_ring_snaps_write_whole_degrees() {
         ring(&mut d, 0, steps);
         assert_eq!(written(&d), expected);
     }
-    // A turn about another world axis composes into a custom axis; it and its angle are rounded too.
+    // A turn about another world axis composes into a custom axis; its angle is rounded too.
     ring(&mut d, 1, 6.0);
-    let decimals = |t: &str| t.split_once('.').map_or(0, |(_, f)| f.len());
     let text = written(&d);
     let degrees = text.as_str().and_then(|t| t.strip_suffix(" deg")).unwrap_or_else(|| panic!("an angle in degrees: {text}"));
-    assert!(decimals(degrees) <= 4, "{text}");
-    let Kind::TransformFace { axis, custom_axis, .. } = &d.kind else { panic!("expected face form") };
+    assert!(degrees.split_once('.').map_or(0, |(_, f)| f.len()) <= 4, "{text}");
+    let Kind::TransformFace { axis, .. } = &d.kind else { panic!("expected face form") };
     assert_eq!(*axis, 3, "the turn composes into a custom axis");
-    assert!(custom_axis.iter().all(|c| decimals(c) <= 4), "{custom_axis:?}");
 }
 
 #[test]
