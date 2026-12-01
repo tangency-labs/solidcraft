@@ -94,8 +94,8 @@ fn laid_member(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: 
         .ok_or_else(|| DocError::Unknown(format!("line `{line}` of {}", f.name)))?;
     // A butt cut square to the line moves the section's plane to the cut: the member is laid from
     // the line's start, its ends cut where they are.
-    let dir = (*b - *a).normalized().ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
-    let plane = Plane::new(plane.origin - dir * (plane.origin - *a).dot(dir), plane.x, plane.y)
+    let along = Plane::from_normal(*a, *b - *a).ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
+    let plane = Plane::new(plane.origin - along.normal() * along.height(plane.origin), plane.x, plane.y)
         .ok_or_else(|| DocError::Invalid(format!("line `{line}`: no plane square to it")))?;
     // Reuse the PR's exact section-bound query; no sampled mesh decisions.
     let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
