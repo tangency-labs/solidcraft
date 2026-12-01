@@ -2628,7 +2628,7 @@ impl Looks {
     /// The rows as a number ([`kept::number`]): the same in every run of one build, the only build
     /// that reads a file's. None with no rows.
     fn digest(&self) -> Option<u64> {
-        *self.digest.get_or_init(|| self.rows.as_ref().map(|rows| kept::number(rows)))
+        *self.digest.get_or_init(|| self.rows.as_ref().map(kept::number))
     }
 }
 
