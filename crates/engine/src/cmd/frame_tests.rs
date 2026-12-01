@@ -10719,8 +10719,8 @@ fn a_tube_fitted_at_its_end_keeps_its_piece_past_an_earlier_tube_it_crosses() {
 }
 
 /// The same frame with a 120 mm tube, deeper than the 100 mm channels and I-beams it is fitted to:
-/// they can't cut through it, so it is notched over them, and nothing of it is left past their far
-/// sides (the left channel's outer face, x = -25, and the post's, x = 575; 5 mm off each).
+/// they can't cut through it, so it is notched over them, and ends flush with their far sides (the
+/// left channel's outer face, x = -25, and the post's, x = 575), the gap counting only where it meets them.
 #[test]
 fn a_tube_deeper_than_the_tubes_its_ends_fit_stops_at_their_far_sides() {
     let mut s = Session::default();
@@ -10740,9 +10740,9 @@ fn a_tube_deeper_than_the_tubes_its_ends_fit_stops_at_their_far_sides() {
     let bs = bodies(&mut s);
     let tubes: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Tube")).collect();
     assert!(!tubes.is_empty(), "{bs:?}");
-    for t in &tubes {
-        assert!(t.2[0] > -30.0 - 1e-6 && t.3[0] < 580.0 + 1e-6, "{} runs past the frame: {bs:?}", t.0);
-    }
+    let lo = tubes.iter().map(|t| t.2[0]).fold(f64::INFINITY, f64::min);
+    let hi = tubes.iter().map(|t| t.3[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!((lo + 25.0).abs() < 1e-6 && (hi - 575.0).abs() < 1e-6, "not flush with the frame: {bs:?}");
 }
 
 /// A channel leg (Auto, Fit Ends) coming down at a slant from (-300, 0, 1180) onto the corner at the
