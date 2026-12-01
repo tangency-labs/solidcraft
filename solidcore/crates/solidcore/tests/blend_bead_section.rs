@@ -711,6 +711,37 @@ fn a_bead_apart_is_its_own_body_and_leaves_the_corner() {
     }
 }
 
+/// The one entry point (`bead_body`) builds a bead that meets no other, square at both ends
+/// along its whole edge, straight between two planes, as the planar bead: exact, the same
+/// body as [`beads_apart`]'s byte for byte, convex, concave, overhanging its toe and flat, at
+/// 60, 90 and 120 degrees; the corner is left as it was.
+#[test]
+fn a_square_bead_straight_between_planes_is_the_planar_bead() {
+    for (adeg, h) in [
+        (90.0_f64, 1.0),
+        (90.0, -1.0),
+        (90.0, 3.0),
+        (60.0, 0.0),
+        (120.0, 2.6),
+    ] {
+        let mut k = kernel();
+        let (mut b, at) = corner(&mut k, adeg.to_radians());
+        let before = smb(&k, &b);
+        let edge = pick(&k, &b, at);
+        let size = ChamferSize::Distances([SETBACK; 2]);
+        let apart = beads_apart(&mut k, &mut b, &[edge], &[size], h, &[])
+            .unwrap()
+            .remove(0);
+        let body = weld_bead_body(&mut k, &mut b, &[edge], &[size], h, &[], &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{adeg} {h}: {e:?}"));
+        assert!(
+            smb(&k, &body) == smb(&k, &apart),
+            "{adeg} {h}: not the planar bead"
+        );
+        assert!(smb(&k, &b) == before, "{adeg} {h}: the corner changed");
+    }
+}
+
 /// A T-joint: a web 10 wide standing on a base 80 wide and 10 thick, swept `LENGTH` along z.
 /// Its two inside corners are square, along the web's feet at x = -5 and x = 5 (y = 0).
 fn tee(k: &mut Kernel) -> Brep {
