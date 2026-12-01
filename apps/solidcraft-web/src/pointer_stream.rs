@@ -97,12 +97,7 @@ pub fn sample(p: &WebPointer, canvas: Canvas) -> Sample {
         pressure: if source == Source::Mouse { None } else { finite(p.pressure) },
         tangential_pressure: if pen { finite(p.tangential_pressure) } else { None },
         tilt: if pen {
-            Tilt {
-                x: finite(p.tilt_x),
-                y: finite(p.tilt_y),
-                altitude: p.altitude.and_then(finite),
-                azimuth: p.azimuth.and_then(finite),
-            }
+            Tilt { x: finite(p.tilt_x), y: finite(p.tilt_y), altitude: p.altitude.and_then(finite), azimuth: p.azimuth.and_then(finite) }
         } else {
             Tilt::default()
         },

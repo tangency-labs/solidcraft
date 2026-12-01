@@ -13560,7 +13560,10 @@ mod tests {
             h.frame_with_input(vec![touch(7, egui::TouchPhase::Start, palm)], PointerFrame::default());
             let other = palm + egui::vec2(120.0, 0.0);
             if second_finger {
-                h.frame_with_input(vec![touch(8, egui::TouchPhase::Start, other)], stream(vec![PointerEvent::new(Source::Touch, 8, Phase::Down, other, 0.0)]));
+                h.frame_with_input(
+                    vec![touch(8, egui::TouchPhase::Start, other)],
+                    stream(vec![PointerEvent::new(Source::Touch, 8, Phase::Down, other, 0.0)]),
+                );
             }
             let (mut a, mut b) = (palm, other);
             for _ in 0..12 {

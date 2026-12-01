@@ -255,7 +255,16 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
 /// palm is still down makes both fingers: a two-finger gesture still pans and zooms the view
 /// while the pen draws. Returns whether the touch is a palm and is done with.
 #[allow(clippy::too_many_arguments)]
-fn palm(fingers: &mut Fingers, device: egui::TouchDeviceId, id: egui::TouchId, phase: TouchPhase, pos: Pos2, pen_down: bool, in_view: bool, now: f64) -> bool {
+fn palm(
+    fingers: &mut Fingers,
+    device: egui::TouchDeviceId,
+    id: egui::TouchId,
+    phase: TouchPhase,
+    pos: Pos2,
+    pen_down: bool,
+    in_view: bool,
+    now: f64,
+) -> bool {
     if let Some(i) = fingers.palms.iter().position(|(d, t, _)| *d == device && *t == id) {
         match phase {
             TouchPhase::Move => {

@@ -170,10 +170,7 @@ impl Sample {
                 azimuth: self.tilt.azimuth.filter(|a| a.is_finite()).map(|a| a.rem_euclid(tau)),
             },
             twist: self.twist.filter(|t| t.is_finite()).map(|t| t.rem_euclid(360.0)),
-            contact: self
-                .contact
-                .filter(|c| c.is_finite())
-                .map(|c| Vec2::new(c.x.clamp(0.0, MAX_CONTACT), c.y.clamp(0.0, MAX_CONTACT))),
+            contact: self.contact.filter(|c| c.is_finite()).map(|c| Vec2::new(c.x.clamp(0.0, MAX_CONTACT), c.y.clamp(0.0, MAX_CONTACT))),
         })
     }
 }

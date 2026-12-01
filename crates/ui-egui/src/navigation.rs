@@ -5320,9 +5320,23 @@ mod tests {
         let mut time = 0.0;
         let mut touch = super::TouchNavigation::default();
         let palm = [(egui::TouchDeviceId(1), egui::TouchId(1))];
-        touch_motion_frame_with(&mut touch, &ctx, vec![finger(1, Start, 300.0, 300.0)], &mut time, rect, super::TouchSources { ignore: &palm, promote: &[] });
+        touch_motion_frame_with(
+            &mut touch,
+            &ctx,
+            vec![finger(1, Start, 300.0, 300.0)],
+            &mut time,
+            rect,
+            super::TouchSources { ignore: &palm, promote: &[] },
+        );
         let promote = [(egui::TouchDeviceId(1), egui::TouchId(1), egui::pos2(300.0, 300.0))];
-        touch_motion_frame_with(&mut touch, &ctx, vec![finger(2, Start, 400.0, 300.0)], &mut time, rect, super::TouchSources { ignore: &[], promote: &promote });
+        touch_motion_frame_with(
+            &mut touch,
+            &ctx,
+            vec![finger(2, Start, 400.0, 300.0)],
+            &mut time,
+            rect,
+            super::TouchSources { ignore: &[], promote: &promote },
+        );
         assert_eq!(touch.contacts.len(), 2);
         let motion = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 280.0, 310.0), finger(2, Move, 440.0, 310.0)], &mut time, rect);
         assert!(motion.active);
