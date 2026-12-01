@@ -2691,6 +2691,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2751,6 +2752,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2828,6 +2830,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         references: Vec::new(),
         old_surface_start: false,
         hardware: None,
+        far: None,
     }
 }
 
@@ -2835,6 +2838,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
 fn pattern_along_x(feature: u64) -> FeatureKind {
     FeatureKind::Pattern {
         body_name_template: None,
+        body_name_start: None,
         features: vec![FeatureId(feature)],
         pattern: PatternKind::Rectangular {
             dir1: Dir(Vec3::X),
@@ -3378,6 +3382,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         old_surface_start: false,
         auto_thread_diameter: false,
         hardware: None,
+        far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
     assert_eq!(work.cylinder_search, 1, "only the plate is searched");
@@ -3524,6 +3529,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         old_surface_start: false,
         auto_thread_diameter: false,
         hardware: None,
+        far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
     assert_eq!(work.tapped_wall, 3, "Plate, Below and Grazing are read");
@@ -4564,11 +4570,11 @@ fn a_shortened_run_on_checks_its_first_piece() {
     }
     let vals = Default::default();
     let depth = Some("2".into());
-    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, false, &[]).unwrap();
+    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[]).unwrap();
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {
-        let tools = super::hole_tools_reaching(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, &reach).unwrap();
+        let tools = super::hole_tools_reaching(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, &reach).unwrap();
         let volume = kernel::measure(&tools[0].0.body).unwrap().volume;
         let expected = std::f64::consts::PI * 1.5_f64.powi(2) * (2.0 + reach.top);
         assert!((volume - expected).abs() < 1e-6, "{volume}");
@@ -6169,6 +6175,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(thread_b)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6336,6 +6343,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 about: Some(ScaleAbout::Centre),
                 factor: "1.1".into(),
                 factors: None,
+                keeps_thread_records: false,
             },
             Some("ScaleB"),
         )
@@ -6405,6 +6413,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(cut_c)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6529,6 +6538,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
     };
     let rect_pattern = |src: u64| FeatureKind::Pattern {
         body_name_template: None,
+        body_name_start: None,
         features: vec![FeatureId(src)],
         pattern: PatternKind::Rectangular {
             dir1: Dir(Vec3::Y),
@@ -7758,6 +7768,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             about: None,
             factor: "2".into(),
             factors: None,
+            keeps_thread_records: false,
         },
         None,
     )
@@ -9175,6 +9186,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(base_cut)],
                 pattern: serde_json::from_value(serde_json::json!({
                     "type": "rectangular",
@@ -9299,6 +9311,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 references: Vec::new(),
                 old_surface_start: false,
                 hardware: None,
+                far: None,
             },
             Some("ArmHole"),
         )
@@ -9369,6 +9382,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 about: Some(ScaleAbout::Centre),
                 factor: "0.8".into(),
                 factors: None,
+                keeps_thread_records: false,
             },
             Some("ArmScale"),
         )
@@ -9698,6 +9712,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
             .add_feature(
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features: vec![FeatureId(cut_id)],
                     pattern: serde_json::from_value(serde_json::json!({
                         "type": "rectangular",
@@ -10050,8 +10065,8 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
         .add_feature(
             FeatureKind::Loft {
                 sections: vec![
-                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None },
-                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None },
+                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None, tip: Default::default() },
+                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None, tip: Default::default() },
                 ],
                 operation: Operation::NewBody,
                 targets: Vec::new(),
