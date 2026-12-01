@@ -204,6 +204,7 @@ mod tspline;
 mod untouched_faces_tests;
 mod validation;
 mod validity;
+mod vertex_chamfer;
 pub mod watch;
 
 pub use backend::Solidcore;
@@ -708,6 +709,7 @@ pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
 pub use surface_kind::AxialPiece;
+pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
 pub use surface_kind::EdgeCircle;
 pub use surface_kind::FaceLabel;
@@ -723,8 +725,10 @@ pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
 pub use surface_kind::face_surface;
 pub use surface_kind::face_surface_kind;
+pub use surface_kind::faces_about_axis;
 pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;
+pub use surface_kind::points_round_axis;
 pub use surface_kind::revolved_face_section;
 pub use surface_kind::same_exact_surface;
 pub use surface_kind::same_face_record_surface;
@@ -822,6 +826,7 @@ pub use validity::SmlibCheck;
 pub use validity::Validity;
 pub use validity::smlib_dump_dir;
 pub use validity::validity;
+pub use vertex_chamfer::chamfer_vertices;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum KernelError {

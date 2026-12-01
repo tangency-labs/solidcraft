@@ -1485,6 +1485,12 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
     let runtime =
         manifest.runtime.as_ref().ok_or_else(|| HostError::InvalidManifest { field: "runtime".into(), reason: "no executable runtime".into() })?;
     runtime.validate()?;
+    if runtime.screen.is_some() {
+        if bytes.starts_with(&CORE_MODULE_HEADER) {
+            return Err(component_error("this is a core WebAssembly module, not a component"));
+        }
+        return screen::check(manifest, bytes, options);
+    }
     ui::validate_manifest(manifest, runtime)?;
     if bytes.len() > runtime.max_component_bytes() {
         return Err(limit(&format!("component size: {} bytes is over {} MiB", bytes.len(), runtime.max_component_bytes() >> 20)));
@@ -2335,6 +2341,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
     (state.host, outcome.map_err(|error| with_limits(error, limits.deadline_ms)))
 }
 
+pub(crate) mod screen;
 #[cfg(test)]
 mod tests;
 pub(crate) mod ui;

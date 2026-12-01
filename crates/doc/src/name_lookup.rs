@@ -1433,14 +1433,15 @@ impl FaceHit {
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         use solidcraft_kernel::{Members, point_closest};
         let b = st.bodies.get(self.body)?;
-        let record = b.body.record();
+        let topology = b.body.topology();
         let tolerance = on_tolerance(b);
         let nearest = point_closest(p, &b.body, Members::Faces(&[self.face])).ok()??;
         if nearest.distance <= tolerance {
             return Some(p);
         }
-        let edges: Vec<usize> =
-            record.edges.iter().enumerate().filter(|(_, e)| e.uses.iter().any(|u| u.face as usize == self.face)).map(|(i, _)| i).collect();
+        let edges: Vec<usize> = (0..topology.edge_count())
+            .filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == self.face)))
+            .collect();
         let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
         Some(if clear { nearest.to } else { self.pick_point(st, p) })
     }
@@ -1451,7 +1452,7 @@ impl FaceHit {
 /// 1e-7. [`FaceHit::exact_pick`] keeps a pick this near its face and moves one this near an edge of it clear
 /// of the edge; the extrude's edge pick reads a pick this near an edge as on it, so the two agree.
 pub(crate) fn on_tolerance(b: &ModelBody) -> f64 {
-    b.body.record().tolerance.max(1e-7)
+    b.body.tolerance().max(1e-7)
 }
 
 /// The incentre and inradius of triangle abc (`None`: degenerate).
