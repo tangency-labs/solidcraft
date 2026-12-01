@@ -1,7 +1,8 @@
 //! Regression tests: freshly drawn rectangles take every ordinary edit without being reported
 //! over-constrained (dragging, dimensioning, pinning the centre, making them square).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;

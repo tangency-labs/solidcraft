@@ -1,7 +1,8 @@
 use solidcraft_geom::MeshGeom;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::*;
 #[cfg(test)]
@@ -1787,7 +1788,7 @@ fn only_own_ids_name_commands() {
     for old in ["Extrude", "SketchCreate", "FusionFilletEdgesCommand"] {
         assert!(find_command(old).is_none(), "{old}");
         let mut s = Session::default();
-        let err = s.execute(old, &serde_json::json!({})).unwrap_err();
+        let err = s.execute(old, &solidcraft_derive::json!({})).unwrap_err();
         assert!(matches!(err, crate::EngineError::UnknownCommand(_)), "{old}: {err}");
     }
 }
@@ -1797,7 +1798,7 @@ fn only_own_ids_name_commands() {
 #[test]
 fn unknown_commands_suggest_the_closest_ids() {
     let mut s = Session::default();
-    let mut msg = |id: &str| s.execute(id, &serde_json::json!({})).unwrap_err().to_string();
+    let mut msg = |id: &str| s.execute(id, &solidcraft_derive::json!({})).unwrap_err().to_string();
     assert_eq!(msg("file.open"), "unknown command `file.open` (did you mean `doc.open`, `panel.open` or `drawing.open`?)");
     assert!(msg("solid.extrud").starts_with("unknown command `solid.extrud` (did you mean `solid.extrude`"), "{}", msg("solid.extrud"));
     assert!(msg("tab.window.clsoe").starts_with("unknown command `tab.window.clsoe` (did you mean `tab.window.close`"));
@@ -5346,7 +5347,8 @@ fn fillet_follows_its_edge_after_an_upstream_resize() {
 }
 
 mod naming {
-    use serde_json::{Value, json};
+    use serde_json::Value;
+    use solidcraft_derive::json;
     use solidcraft_geom::MeshGeom;
 
     use super::run;

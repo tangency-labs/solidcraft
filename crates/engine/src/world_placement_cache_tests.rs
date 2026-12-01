@@ -1,7 +1,8 @@
 //! Placement-cache changes must retain physical picking, pending positions and named joints.
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 

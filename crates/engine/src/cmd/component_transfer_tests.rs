@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap()
