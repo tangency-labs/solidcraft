@@ -300,11 +300,10 @@ fn a_cone_apex_has_the_limit_normal_of_each_of_its_triangles() {
 
     let (r, h) = (10.0f64, 20.0f64);
     let size = 40.0;
-    let record =
-        match make_cone([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], r, 0.0, h).and_then(|b| b.to_record()) {
-            Ok((record, _)) => record,
-            Err(e) => panic!("{e:?}"),
-        };
+    let record = match make_cone([0.0, 0.0, 0.0], r, 0.0, h).and_then(|b| b.to_record()) {
+        Ok((record, _)) => record,
+        Err(e) => panic!("{e:?}"),
+    };
     let (p, _) = match plan(&record, &MeshTolerance::display_of(size), size) {
         Ok(p) => p,
         Err(e) => panic!("{e}"),
@@ -313,7 +312,7 @@ fn a_cone_apex_has_the_limit_normal_of_each_of_its_triangles() {
     assert!(refused.is_empty(), "{refused:?}");
     let apex = |i: u32| {
         let q = m.positions[i as usize];
-        q.x.hypot(q.y) < 1e-9 && (q.z - h).abs() < 1e-9
+        det::hypot(q.x, q.y) < 1e-9 && (q.z - h).abs() < 1e-9
     };
     let (mut count, mut worst) = (0, 0.0f64);
     for t in m.triangles.iter().filter(|t| t.iter().any(|&i| apex(i))) {
@@ -323,10 +322,13 @@ fn a_cone_apex_has_the_limit_normal_of_each_of_its_triangles() {
             .iter()
             .filter(|&&i| !apex(i))
             .map(|&i| m.positions[i as usize])
-            .map(|q| (q.x / q.x.hypot(q.y), q.y / q.x.hypot(q.y)))
+            .map(|q| (q.x / det::hypot(q.x, q.y), q.y / det::hypot(q.x, q.y)))
             .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-        let (c, s) = (mid.0 / mid.0.hypot(mid.1), mid.1 / mid.0.hypot(mid.1));
-        let exact = [c * h, s * h, r].map(|x| x / h.hypot(r));
+        let (c, s) = (
+            mid.0 / det::hypot(mid.0, mid.1),
+            mid.1 / det::hypot(mid.0, mid.1),
+        );
+        let exact = [c * h, s * h, r].map(|x| x / det::hypot(h, r));
         for &i in t.iter().filter(|&&i| apex(i)) {
             worst = worst.max(angle(m.normals[i as usize], exact));
             count += 1;
