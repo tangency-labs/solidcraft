@@ -9198,3 +9198,120 @@ fn per_tab_mode_refuses_view_tab_cycling_without_stranding_assistant() {
     ended(&script, "");
     poll(&mut app, &ctx);
 }
+
+fn entity_link_pos(h: &crate::scenario::Harness, sentence_substring: &str, target: &str) -> egui::Pos2 {
+    let mut at = None;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape
+                && text.galley.text().contains(sentence_substring)
+                && let Some(byte_start) = text.galley.text().find(target)
+            {
+                let char_start = text.galley.text()[..byte_start].chars().count();
+                let char_mid = char_start + target.chars().count() / 2;
+                let rect = text.galley.pos_from_cursor(egui::text::CCursor::new(char_mid));
+                at = Some(text.pos + rect.center().to_vec2());
+            }
+        });
+    }
+    at.expect("entity link text is visible")
+}
+
+#[test]
+fn assistant_clickable_body_link_hovers_selects_reveals_frames_and_ignores_drag_select() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 20, 0], "body_name": "BracketPlate"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.ui.show_browser = false;
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Check `BracketPlate` next.".into() });
+    h.frames(4);
+
+    let at = entity_link_pos(&h, "Check BracketPlate", "BracketPlate");
+
+    // Hovering populates viewport preview highlight and moving away clears it.
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    assert_eq!(h.app.viewport.hover_bodies, vec!["BracketPlate".to_string()]);
+    h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+    assert!(h.app.viewport.hover_bodies.is_empty());
+
+    // Drag-selecting across the link selects text without navigating.
+    let drag_end = at + egui::vec2(45.0, 0.0);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frame_with(vec![egui::Event::PointerMoved(drag_end)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: drag_end,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection());
+    assert!(h.app.session.selection.is_empty(), "drag-select must not navigate");
+
+    // Clear text selection, then single-click the link to select, reveal, and frame.
+    h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+    h.frames(2);
+    let cam_before = h.app.cam;
+    transcript_click(&mut h, at);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Body { name: "BracketPlate".into() }]);
+    assert!(h.app.ui.show_browser);
+    assert_eq!(h.app.tree.reveal.as_deref(), Some("BracketPlate"));
+    assert!(h.app.cam != cam_before || h.app.cam_anim.is_some(), "clicking body link frames bounds");
+}
+
+#[test]
+fn assistant_clickable_occurrence_link_hovers_selects_reveals_and_frames() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    let occ = h.app.run("component.create", json!({"name": "Cartridge"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [80, 0, 0], "body_name": "Shell"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.ui.show_browser = false;
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Inspect Cartridge for clearance.".into() });
+    h.frames(4);
+
+    let at = entity_link_pos(&h, "Inspect Cartridge", "Cartridge");
+
+    // Hovering an occurrence lights all of its bodies in the viewport.
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    assert_eq!(h.app.viewport.hover_bodies, vec!["Shell".to_string()]);
+    h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+    assert!(h.app.viewport.hover_bodies.is_empty());
+
+    let cam_before = h.app.cam;
+    transcript_click(&mut h, at);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Occurrence { path: vec![occ] }]);
+    assert!(h.app.ui.show_browser);
+    assert_eq!(h.app.tree.reveal_occurrence, Some(vec![occ]));
+    assert!(h.app.cam != cam_before || h.app.cam_anim.is_some(), "clicking occurrence link frames bounds");
+}
+
+#[test]
+fn assistant_clickable_open_tab_fallback_activates_target_tab() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    h.app.session.doc_mut().name = "MainDesign".into();
+    crate::documents::new_tab(&mut h.app);
+    h.app.session.doc_mut().name = "SpareWheel".into();
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 0));
+
+    h.app.agent_chat.open = true;
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Compare against `SpareWheel`.".into() });
+    h.frames(4);
+
+    let at = entity_link_pos(&h, "Compare against SpareWheel", "SpareWheel");
+    transcript_click(&mut h, at);
+    assert_eq!(h.app.docs.active, 1);
+    assert_eq!(h.app.session.doc.name, "SpareWheel");
+}
