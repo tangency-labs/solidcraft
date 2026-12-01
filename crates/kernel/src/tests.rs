@@ -3941,6 +3941,44 @@ fn a_floor_arc_split_by_a_balls_seam_is_one_whole_edge() {
     }
 }
 
+/// The vertices inside an edge are where its pieces run on into each other, as [`whole_edge`]
+/// joins them (#18508): for the slot along y, where the ball's seam ends on the x = +5 arc,
+/// at its top; for the slot along x, where it ends on the +x floor arc and the -x floor arc's
+/// middle, `(±√150, 0, 15)` (the ball's section at z = 15 has radius √(12.5² − 2.5²)). A box
+/// has none. Each piece of the split +5 arc runs on at the seam's end only, its other end the
+/// slot's corner: [`RunningOn`] marks that one end of each.
+#[test]
+fn the_vertices_inside_a_balls_split_arcs_are_where_the_pieces_meet() {
+    let points = |b: &Body| -> Vec<Vec3> {
+        let record = b.record();
+        let mut out: Vec<Vec3> = running_on_vertices(b).into_iter().map(|v| Vec3::from(record.vertices[v as usize].point)).collect();
+        out.sort_by(|p, q| p.x.total_cmp(&q.x));
+        out
+    };
+    let top = 12.5 + (12.5f64 * 12.5 - 25.0).sqrt();
+    let along_y = slotted_ball(true);
+    let got = points(&along_y);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].dist(Vec3::new(5.0, 0.0, top)) < 1e-6, "{got:?}");
+    let floor = 150f64.sqrt();
+    let got = points(&slotted_ball(false));
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].dist(Vec3::new(-floor, 0.0, 15.0)) < 1e-6 && got[1].dist(Vec3::new(floor, 0.0, 15.0)) < 1e-6, "{got:?}");
+    assert!(running_on_vertices(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()).is_empty());
+
+    let ends = RunningOn::of(&along_y);
+    let record = along_y.record();
+    for y in [7.0407, -7.0407] {
+        let piece = edge_near(&along_y, Vec3::new(5.0, y, 21.5376));
+        let at_seam = record.edges[piece].vertices.map(|v| Vec3::from(record.vertices[v as usize].point).dist(Vec3::new(5.0, 0.0, top)) < 1e-6);
+        assert_eq!(at_seam.iter().filter(|x| **x).count(), 1, "y = {y}");
+        assert_eq!([ends.at(piece, 0), ends.at(piece, 1)], at_seam, "y = {y}");
+    }
+    let minus = edge_near(&along_y, Vec3::new(-5.0, 0.0, top));
+    assert_eq!([ends.at(minus, 0), ends.at(minus, 1)], [false, false], "the x = -5 arc ends at the slot's corners");
+    assert!(!ends.at(record.edges.len(), 0));
+}
+
 /// A real corner, two tangent arcs of different radii, and an authored split keep their edges
 /// apart, each stopped by the edge that is not a seam at their vertex (the arcs' by the line
 /// between their two sides); a cylinder's rim, split by the side's seams, is gathered whole and
@@ -3969,6 +4007,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(small, large);
     assert_eq!(whole_edge(&cam, small), vec![small]);
     assert_eq!(whole_edge(&cam, large), vec![large]);
+    // Where they meet stays a vertex: nothing on the cam runs on (#18508).
+    assert_eq!(running_on_vertices(&cam), Vec::<u32>::new());
     // Split Face on the block's +x side along z = 5 divides its vertical edges there.
     let side = block.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_some_and(|n| n.dot(Vec3::X) > 0.99)).unwrap();
     let split = split_faces(&block, &[side], &SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY })).unwrap();
@@ -3976,6 +4016,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(low, high);
     assert_eq!(whole_edge(&split, low), vec![low]);
     assert_eq!(whole_edge(&split, high), vec![high]);
+    // The split's ends on the side's edges stay vertices.
+    assert_eq!(running_on_vertices(&split), Vec::<u32>::new());
     // Split Face across a cylinder's side, through its axis: its rim's pieces stay apart at the
     // authored line, though the side's pieces are one surface.
     let pin = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
@@ -3998,6 +4040,11 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
         let pts: Vec<Vec3> = whole.iter().flat_map(|w| crate::heal::edge_points(cut_pin.record(), *w as u32)).collect();
         assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "rim piece {e} gathers {whole:?} across the split at x = 0");
     }
+    // Where the split line crosses a rim stays a vertex; where a rim's pieces meet at the side's
+    // seam is none.
+    let r = cut_pin.record();
+    let joins: Vec<Vec3> = running_on_vertices(&cut_pin).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
+    assert!(!joins.is_empty() && joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
     // A whole rim is one closed edge, itself alone.
     let whole_rim = rim(&pin);
     assert_eq!(whole_rim.len(), 1);

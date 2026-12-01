@@ -613,10 +613,6 @@ fn load_with(path: &str, check: solidcraft_engine::schema::ParamCheck, validatio
         checks.wait();
     }
     s.settle_import_checks();
-    // A newer SolidCraft's file opens all the same; stderr says so, stdout stays the caller's.
-    for warning in s.doc.newer_file.iter().flat_map(|file| file.warnings()) {
-        solidcraft_engine::note!("{path}: warning: {warning}");
-    }
     Ok(s)
 }
 
@@ -625,6 +621,8 @@ fn read_session(
     check: solidcraft_engine::schema::ParamCheck,
     validation: solidcraft_engine::kernel::Validation,
 ) -> Result<Session, String> {
+    // Designs with a newer format or cyclic links still open. Keep stdout for the caller.
+    let warn = |warning: &str| solidcraft_engine::note!("{path}: warning: {warning}");
     let mut s = Session::default();
     s.param_check = check;
     s.set_validation(validation);
@@ -644,13 +642,21 @@ fn read_session(
         let (doc, saved) = solidcraft_engine::io::read_design_with_model(&bytes).map_err(|e| format!("{path}: {e}"))?;
         // `--profile` (or SOLIDCRAFT_PROFILE) records the evaluation, as before the model was taken.
         let saved = if solidcraft_engine::profile::enabled() { None } else { saved };
+        for warning in
+            solidcraft_engine::cmd::component_link_open_warning(&doc, path).into_iter().chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
+        {
+            warn(&warning);
+        }
         let mut session = Session::opened_at_validating(doc, saved.as_ref(), Some(path), validation);
         session.param_check = check;
         return Ok(session);
     }
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
     if v.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_engine::doc::format::version_of(f).is_some()) {
-        s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        for warning in opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            warn(warning);
+        }
     } else {
         script_path(path)?;
         let script = script_of(v)?;
@@ -1531,10 +1537,31 @@ fn cmd_gpu(args: &[String]) -> Result<(), String> {
 /// picture; under `auto` with no qualifying adapter (or `cpu`), the CPU rasterizer, and the
 /// picture says so. Under `hardware` or `software` with no such adapter a picture fails with an
 /// error that names the policy.
+struct CliSequence(solidcraft_viewport_gpu::capture::CaptureSequence);
+
+impl solidcraft_engine::capture::Sequence for CliSequence {
+    fn render(
+        &mut self,
+        cam: &solidcraft_viewport::Camera,
+        motions: &[solidcraft_engine::capture::SlotMotion],
+    ) -> Result<solidcraft_engine::capture::Picture, String> {
+        let renderer = self.0.renderer();
+        let rgba = self.0.render(cam, motions).map_err(|e| e.to_string())?;
+        if !self.0.is_transparent() && !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0) {
+            return Err("GPU picture was fully transparent".into());
+        }
+        Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+    }
+}
+
 fn install_renderer() {
     solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
         let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
         Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+    }));
+    solidcraft_engine::capture::install_sequence(std::sync::Arc::new(|scene, w, h| {
+        Ok(solidcraft_gpu::env::headless_sequence(scene, w, h)?
+            .map(|seq| Box::new(CliSequence(seq)) as Box<dyn solidcraft_engine::capture::Sequence>))
     }));
 }
 

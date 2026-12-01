@@ -265,9 +265,40 @@ fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
     let e = refused("solid.hole", json!({"position": [50, 30, T], "type": "drilled", "diameter": 4, "depth": 1, "tip_angle": "118 deg"}));
     assert!(e.contains("not square to the sheet"), "{e}");
     let e = refused("solid.chamfer", json!({"edges": [[50, 60, T]], "distance": 0.5}));
-    assert!(e.contains("not square to the sheet"), "{e}");
+    assert!(e.contains("chamfers an edge of the sheet's outline across the thickness"), "{e}");
     let e = refused("solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
     assert!(e.contains("reaches the edge of") && e.contains("across a bend"), "{e}");
+}
+
+/// A round on an edge of the sheet's outline across the thickness (#19688), on a flat sheet,
+/// folded or unfolded, is refused with what to do instead, and the sheet stays as it was. The
+/// corner rounded through the thickness instead folds: away from the flange, it takes the part of
+/// an r × r square outside the quarter circle through the sheet, as on the sheet folded without it.
+#[test]
+fn a_round_on_an_outline_edge_across_the_thickness_says_to_round_the_corner_instead() {
+    for (folded, unfolded) in [(false, false), (true, false), (true, true)] {
+        let mut s = plate();
+        if folded {
+            run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+        }
+        if unfolded {
+            run(&mut s, "sheet.unfold", json!({}));
+        }
+        let v = exact_volume(&s);
+        let e = s.execute("solid.fillet", &json!({"edges": [[50, 60, T]], "radius": 0.3})).err().map(|e| e.to_string()).unwrap_or_default();
+        let case = format!("folded {folded}, unfolded {unfolded}");
+        assert!(e.contains("`Plate`: Fillet1 rounds an edge of the sheet's outline across the thickness"), "{case}: {e}");
+        assert!(e.ends_with("can't be kept in sheet metal yet, so round the corner through the thickness instead"), "{case}: {e}");
+        assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "{case}: the sheet changed");
+    }
+    let r = 3.0;
+    let mut s = plate();
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 60, 1]], "radius": r}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    let mut square = plate();
+    run(&mut square, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    let want = exact_volume(&square) - (1.0 - PI / 4.0) * r * r * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
 /// A hole drilled through a plate at a slant is cut from the flat as its shadow, as a shop cuts
@@ -2072,6 +2103,46 @@ fn a_corner_round_tangent_a_hair_inside_the_edge_cuts_and_takes_a_later_hole() {
         assert!((volume(&mut s) - (round - PI * 9.0 * 1.6)).abs() < 1e-3, "d {d}: {}", volume(&mut s));
         assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(1), "d {d}");
     }
+}
+
+/// #19690: a 1 mm sheet whose outline is a closed spline about 1000 mm across has a notch whose
+/// wall passes 0.00002 mm from the point where the spline closes. The notch leaves an edge of
+/// about 1.8e-5 mm there, finer than the sheet body's own tolerance (its size times 1e-7, about
+/// 7.9e-5 mm). Reading a later cut back onto the panel split that edge off the panel's outline
+/// as a loop of its own, and the planar face builder refused it ("planar regions: solidcore
+/// failed (status 1001)"). The sheet is folded, and three holes 0.4 mm deep, of radius 0.2 mm,
+/// each take a pocket of pi 0.2^2 0.4 from the flat panel; moving the body keeps its volume.
+#[test]
+fn holes_in_a_folded_spline_sheet_with_a_notch_a_hair_from_its_seam_are_cut() {
+    let part = |s: &Session| {
+        let st = s.model.state();
+        st.bodies.iter().find(|b| b.name == "Part").map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume))
+    };
+    let mut s = session();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Stock", "thickness": "1.0 mm", "k_factor": 0.44, "bend_radius": "1.0 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"name": "Base", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    let outline = json!([[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [-0.0, -110.0], [329.0, -65.7]]);
+    run(&mut s, "sketch.spline.fit_point", json!({"periodic": true, "points": outline}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Part"}));
+    // the notch's circle passes 0.00002 mm clear of the spline's seam at (500, 0)
+    let notch = json!({"radius": 0.24, "height": 0.5, "base": [499.97444631152314, 0.2386534453952397, 0.5], "axis": "Z", "operation": "cut", "targets": ["Part"]});
+    run(&mut s, "solid.cylinder", notch);
+    run(&mut s, "sheet.fold", json!({"points": [[200.0, -200.0, 1.0], [200.0, 200.0, 1.0]], "angle": "90 deg", "radius": "1.0 mm"}));
+    let folded = part(&s);
+    let pocket = PI * 0.2 * 0.2 * 0.4;
+    let hole =
+        json!({"radius": 0.2, "height": 0.4, "base": [-300.0, -0.6, 0.6], "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Hole1"});
+    run(&mut s, "solid.cylinder", hole);
+    let one = folded - pocket;
+    assert!((part(&s) - one).abs() < 1e-6, "{} vs {one}", part(&s));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [0.0, 1.0, 0.0], "count1": 3, "spacing1": 0.6}));
+    let three = folded - 3.0 * pocket;
+    assert!((part(&s) - three).abs() < 1e-6, "{} vs {three}", part(&s));
+    run(&mut s, "solid.move", json!({"bodies": ["Part"], "axis": [1.0, 0.0, 0.0], "angle": "17 deg", "origin": [0.0, 0.0, 0.0]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Part"], "axis": [0.0, 0.0, 1.0], "angle": "31 deg", "origin": [0.0, 0.0, 0.0]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Part"], "translate": [10000.0, 0.0, 0.0]}));
+    assert!((part(&s) - three).abs() < 1e-6, "moved: {} vs {three}", part(&s));
 }
 
 /// #22817: a small blind hole drilled into a flat 60 x 40 x 1.5 sheet is a pocket of its flat.

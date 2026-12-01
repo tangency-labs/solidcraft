@@ -1627,3 +1627,36 @@ fn nested_loops_of_nearly_one_size_are_told_apart_whatever_their_parameterisatio
     // Two loops the bounds can't tell apart leave the choice to the file.
     assert_eq!(largest_loop(&[Some((100.0, 1.0)), Some((100.5, 1.0))]), None);
 }
+
+/// A flat C-shaped ring thinner than the sag of the chords that sample its long outer arc: arcs
+/// of radius 8.72 and 8.69 over 323 degrees, the outer one edge and the inner one four. Sixteen
+/// chords on the outer arc fall inside the inner circle, so a polygon of the loop runs the other
+/// way round; the loop as written runs counter-clockwise about the plane's normal.
+#[test]
+fn a_thin_ring_with_one_long_outer_arc_is_not_turned_over() {
+    let (inner, outer) = (8.6866, 8.7187);
+    let (from, to) = (108.4_f64.to_radians(), 431.6_f64.to_radians());
+    let at = |r: f64, a: f64| {
+        let (sin, cos) = det::sin_cos(a);
+        [r * cos, r * sin, 0.0]
+    };
+    let circle = |radius: f64| BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius };
+    let mut asm = Assembly::new(1e-5, None);
+    let o0 = asm.add_vertex(at(outer, from)).unwrap();
+    let o1 = asm.add_vertex(at(outer, to)).unwrap();
+    let angles: Vec<f64> = (0..=4).map(|k| from + (to - from) * f64::from(k) / 4.0).collect();
+    let on_inner: Vec<u32> = angles.iter().map(|&a| asm.add_vertex(at(inner, a)).unwrap()).collect();
+    let line = |a: [f64; 3], b: [f64; 3]| BCurve::Line { start: a, end: b };
+    let mut uses = vec![(asm.add_edge(1, circle(outer), [from, to], [o0, o1]).unwrap().0, true)];
+    uses.push((asm.add_edge(2, line(at(outer, to), at(inner, to)), [0.0, 1.0], [o1, on_inner[4]]).unwrap().0, true));
+    for k in (0..4).rev() {
+        let arc = asm.add_edge(3 + k as u64, circle(inner), [angles[k], angles[k + 1]], [on_inner[k], on_inner[k + 1]]).unwrap().0;
+        uses.push((arc, false));
+    }
+    uses.push((asm.add_edge(7, line(at(inner, from), at(outer, from)), [0.0, 1.0], [on_inner[0], o0]).unwrap().0, true));
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let face = asm.add_face(1, plane, vec![Bound::Edges(uses)], Some(0), true).unwrap();
+    let solid = asm.finish(0, "ring".into(), vec![vec![(face, true)]], Kind::Open { voids: false, outer: true }).unwrap();
+    assert_eq!(solid.brep.faces.len(), 1);
+    assert!(solid.turned.is_empty(), "the face keeps its side: {:?}", solid.turned);
+}

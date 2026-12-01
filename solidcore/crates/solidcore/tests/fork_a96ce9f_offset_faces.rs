@@ -548,3 +548,41 @@ fn a_small_hole_into_the_rim_round_follows_the_top_up() {
     let got = volume(&k, &mut b);
     assert!(near(got, want, 1e-9), "volume {got}, want {want}");
 }
+
+/// #18277's script as SolidCraft runs it: the same part, but the hole off the cylinder's
+/// seam. SolidCraft starts a cylinder's circle 0.6131 rad round from +X and puts the hole at
+/// +X; here the seam stays at +X and the hole goes round by -0.6131 rad (and to two more
+/// places), and its tool stops at the top (z 2 to 3) as the script's does. The round's
+/// seam then stays in the face, and splits each of its rails into two edges at the seam's
+/// ends: one contact line in two pieces, which the face move took for a blend it could not
+/// put back. The part is the one above turned about the axis, so its volume is the same:
+/// the rounded cylinder 3.8 high less the hole, 1.8 deep but where the round dips under
+/// the top.
+#[test]
+fn a_small_hole_into_the_rim_round_off_its_seam_follows_the_top_up() {
+    let (c, h) = (0.85, 0.12);
+    let gap = round_gap(1.0, 0.1, 0.9, c + h, |rho| {
+        2.0 * det::acos(((rho * rho + c * c - h * h) / (2.0 * c * rho)).clamp(-1.0, 1.0))
+    });
+    let want = rim_rounded_volume(1.0, 3.8, 0.1) - (PI * h * h * 1.8 - gap);
+    for at in [-0.6131, PI / 2.0, PI] {
+        let mut k = Kernel::default();
+        let part = rim_rounded(&mut k, 1.0, 3.0, 0.1);
+        let centre = Point3::new(c * det::cos(at), c * det::sin(at), 2.0);
+        let tool = create_cylinder(&mut k, centre, h, 1.0).unwrap();
+        let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, part, tool).unwrap();
+        let top = top_at(&b, 3.0);
+        let mut ex = OffsetFacesExecutive::new();
+        let r = ex.offset_faces(&mut k, &mut b, &[top], 0.8);
+        assert!(
+            r.is_ok(),
+            "at {at}: {r:?}: {:?} {}",
+            ex.refusal(),
+            ex.reason()
+        );
+        assert_eq!(ex.followed_blends(), 1, "at {at}");
+        assert!(brep_is_manifold_solid(&b).unwrap(), "at {at}");
+        let got = volume(&k, &mut b);
+        assert!(near(got, want, 1e-9), "at {at}: volume {got}, want {want}");
+    }
+}

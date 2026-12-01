@@ -947,6 +947,14 @@ impl Body {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
+    /// [`Body::from_record`] as solidcore holds it, whatever kernel the build holds the bodies
+    /// solidcore makes with: a solidcore body's file read back as it was written
+    /// ([`crate::decode_native_body`]), and what the loopback kernel holds
+    /// ([`crate::loopback::restore`]).
+    pub(crate) fn from_record_unheld(record: Brep) -> Result<Body> {
+        Ok(Body::bare(solid_record(record)?, None))
+    }
+
     /// The body of SMLib's export of a B-rep (its record, in canonical order). The SMLib body
     /// the export came from is not kept: the export is not exact to the bit (its parameters,
     /// radians, pcurves), so that body measures and operates a little differently from the
@@ -1040,6 +1048,242 @@ impl Body {
             RecordCell::Held(h) => Some(&*h.body),
             RecordCell::Ready(_) | RecordCell::Moved(_) => None,
         }
+    }
+
+    /// What its kernel answers about face `face` (canonical index) with `ask`, when another kernel
+    /// holds the body and answers; `past` for a face past the body's faces (no record is read to
+    /// say there is none). `None` when no other kernel holds it, its kernel gives no topology to
+    /// find the face's id by or gives no answer, or the answer is an error or a panic (logged):
+    /// the caller reads the record then.
+    fn held_face_answer<T>(
+        &self,
+        what: &str,
+        face: usize,
+        past: T,
+        ask: impl FnOnce(&dyn solidcraft_kernel_api::HeldBody, u64) -> Option<std::result::Result<T, solidcraft_kernel_api::BackendError>>,
+    ) -> Option<T> {
+        self.held_item_answer(what, face, crate::topology::Numbering::face_id, ask).unwrap_or(Some(past))
+    }
+
+    /// Where vertex `vertex` (canonical index) is; `None` past the body's vertices. A body
+    /// another kernel holds asks its kernel ([`solidcraft_kernel_api::HeldBody::vertex_point`]),
+    /// finding the vertex's id through its topology, and reads its record (counted here) only
+    /// when its kernel gives no topology or no answer (an error or a panic is logged).
+    #[track_caller]
+    pub fn vertex_point(&self, vertex: usize) -> Option<Vec3> {
+        match self.held_item_answer("vertex point", vertex, crate::topology::Numbering::vertex_id, |b, id| b.vertex_point(id)) {
+            Err(()) => None,
+            Ok(Some(p)) => Some(Vec3::from(p)),
+            Ok(None) => self.record().vertices.get(vertex).map(|v| Vec3::from(v.point)),
+        }
+    }
+
+    /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
+    /// body's numbering, when another kernel holds the body: `Ok(Some(_))` its answer, `Ok(None)`
+    /// no answer (no other kernel holds it, its kernel gives no topology or no answer, or the
+    /// answer is an error or a panic, logged), `Err(())` past the body's items (no record is read
+    /// to say there is none).
+    fn held_item_answer<T>(
+        &self,
+        what: &str,
+        index: usize,
+        id_of: impl FnOnce(&crate::topology::Numbering, usize) -> Option<u64>,
+        ask: impl FnOnce(&dyn solidcraft_kernel_api::HeldBody, u64) -> Option<std::result::Result<T, solidcraft_kernel_api::BackendError>>,
+    ) -> std::result::Result<Option<T>, ()> {
+        let RecordCell::Held(cell) = &self.record else { return Ok(None) };
+        let Some(numbering) = cell.numbering() else { return Ok(None) };
+        let id = id_of(numbering, index).ok_or(())?;
+        match crate::guard(what, || ask(&*cell.body, id).transpose().map_err(KernelError::from)) {
+            Ok(given) => Ok(given),
+            Err(e) => {
+                log::warn!("the body {} holds gives no {what} for {index} ({e}); its record answers", cell.body.backend());
+                Ok(None)
+            }
+        }
+    }
+
+    /// The curve edge `edge` (canonical index) runs on, over the edge ([`EdgeCurve`]); `None`
+    /// past the body's edges, or for a curve that does not evaluate. A body another kernel holds
+    /// asks its kernel ([`solidcraft_kernel_api::HeldBody::edge_curve`]), finding the edge's id
+    /// through its topology, and reads its record (counted here) only when its kernel gives no
+    /// topology or no answer (an error or a panic is logged).
+    #[track_caller]
+    pub fn edge_curve(&self, edge: usize) -> Option<EdgeCurve> {
+        match self.held_item_answer("edge curve", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_curve(id)) {
+            Err(()) => return None,
+            Ok(Some(curve)) => return Some(EdgeCurve(EdgeCurveForm::Held(curve))),
+            Ok(None) => {}
+        }
+        let record = self.record.arc();
+        let e = record.edges.get(edge)?;
+        let curve = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
+        Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval, record: record.clone(), edge }))
+    }
+
+    /// Edge `edge`'s curve exactly (canonical index), in the exchange form
+    /// ([`solidcraft_kernel_api::EdgeExact`]): what reading the edge exactly in a plane takes.
+    /// `None` past the body's edges. A body another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldCurve::exact`]) and reads its record (counted here) only
+    /// when its kernel gives no topology, no curve or no exact form of it.
+    #[track_caller]
+    pub fn edge_exact(&self, edge: usize) -> Option<solidcraft_kernel_api::EdgeExact> {
+        let given = match self.held_item_answer("edge curve", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_curve(id)) {
+            Err(()) => return None,
+            Ok(curve) => curve.and_then(|c| EdgeCurve(EdgeCurveForm::Held(c)).exact()),
+        };
+        given.or_else(|| self.record().edges.get(edge).map(edge_exact_of))
+    }
+
+    /// Face `face`'s surface exactly (canonical index), in the exchange form
+    /// ([`solidcraft_kernel_api::FaceExact`]): what comparing a free-form face with another
+    /// takes. `None` past the body's faces. A body another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::face_exact`]) and reads its record (counted here) only
+    /// when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn face_exact(&self, face: usize) -> Option<solidcraft_kernel_api::FaceExact> {
+        match self.held_item_answer("face exact", face, crate::topology::Numbering::face_id, |b, id| b.face_exact(id)) {
+            Err(()) => None,
+            Ok(Some(exact)) => Some(exact),
+            Ok(None) => self.record().faces.get(face).map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.clone() }),
+        }
+    }
+
+    /// The record to read edge `edge` (canonical index) exactly in a plane from, and the edge's
+    /// index in it: the body's own record for a body solidcore holds. For a body another kernel
+    /// holds, a record of that edge alone, made from the exact curve, vertices, tolerance and
+    /// face surfaces its kernel gives ([`Body::edge_exact`], [`Body::vertex_point`]), when its
+    /// kernel names the surface of every face the edge bounds. Its record (counted here)
+    /// otherwise.
+    #[track_caller]
+    fn projection_record(&self, edge: usize) -> (std::sync::Arc<Brep>, usize) {
+        if let Some(alone) = self.held_edge_record(edge) {
+            return (std::sync::Arc::new(alone), 0);
+        }
+        // An edge past a held body's edges is in no record: an empty one says so, unread.
+        if let RecordCell::Held(cell) = &self.record
+            && cell.topology().is_some_and(|t| edge >= t.edges.len())
+        {
+            return (std::sync::Arc::new(empty_record()), edge);
+        }
+        (self.record.arc().clone(), edge)
+    }
+
+    /// A record of edge `edge` of a body another kernel holds alone ([`Body::projection_record`]):
+    /// the edge's vertices (one for a closed edge), the edge on its exact curve, and the
+    /// cylinders it bounds as faces with no loops, which the edge uses: an edge of a cylinder is
+    /// read along the cylinder's axis by that face ([`Body::cylinder_edge_projection`]). The
+    /// other faces it bounds are left out (only a cylinder is read). `None` when no other kernel
+    /// holds the body, or its kernel does not give all of it.
+    fn held_edge_record(&self, edge: usize) -> Option<Brep> {
+        use solidcraft_kernel_api::HeldSurface;
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let topology = crate::topology::BodyTopology::Held(cell.topology()?);
+        let mut faces = Vec::new();
+        let mut uses = Vec::new();
+        for face in topology.edge_faces(edge) {
+            match self.held_face_surface(face)? {
+                HeldSurface::Plane { .. }
+                | HeldSurface::Cone { .. }
+                | HeldSurface::Sphere { .. }
+                | HeldSurface::Torus { .. }
+                | HeldSurface::Spline => {}
+                HeldSurface::Cylinder { origin, axis, radius } => {
+                    // Only the axis (x × y) and a point on it are read of the frame.
+                    let [x_axis, y_axis] = solidcore_ops::affine::frame_axes(axis, [1.0, 0.0, 0.0])
+                        .or_else(|_| solidcore_ops::affine::frame_axes(axis, [0.0, 1.0, 0.0]))
+                        .ok()?;
+                    uses.push(brep::EdgeUseRef { face: u32::try_from(faces.len()).ok()?, r#loop: 0, position: 0, upper: false });
+                    faces.push(brep::Face {
+                        surface: Surface::Cylinder { frame: brep::Frame { origin, x_axis, y_axis }, radius },
+                        nurbs: None,
+                        domain: [[0.0, std::f64::consts::TAU], [0.0, 0.0]],
+                        loops: Vec::new(),
+                    });
+                }
+                HeldSurface::Other => return None,
+            }
+        }
+        let [v0, v1] = topology.edge_vertices(edge)?;
+        let exact = match self.held_item_answer("edge curve", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_curve(id)) {
+            Ok(Some(curve)) => EdgeCurve(EdgeCurveForm::Held(curve)).exact()?,
+            Ok(None) | Err(()) => return None,
+        };
+        let tolerance = cell.body.tolerance()?;
+        let point =
+            |v: u32| match self.held_item_answer("vertex point", v as usize, crate::topology::Numbering::vertex_id, |b, id| b.vertex_point(id)) {
+                Ok(Some(p)) => Some(brep::Vertex { point: p, tolerance }),
+                Ok(None) | Err(()) => None,
+            };
+        let mut vertices = vec![point(v0)?];
+        if v1 != v0 {
+            vertices.push(point(v1)?);
+        }
+        let ends = [0, u32::from(v1 != v0)];
+        let solidcraft_kernel_api::EdgeExact { curve, form, interval } = exact;
+        Some(Brep {
+            version: brep::VERSION,
+            tolerance,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces,
+            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses }],
+            vertices,
+        })
+    }
+
+    /// Edge `edge`'s tolerance (mm, canonical index); `None` past the body's edges. A body
+    /// another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::edge_tolerance`]) and reads its record (counted here)
+    /// only when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn edge_tolerance(&self, edge: usize) -> Option<f64> {
+        match self.held_item_answer("edge tolerance", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_tolerance(id)) {
+            Err(()) => None,
+            Ok(Some(t)) => Some(t),
+            Ok(None) => self.record().edges.get(edge).map(|e| e.tolerance),
+        }
+    }
+
+    /// Vertex `vertex`'s tolerance (mm, canonical index); `None` past the body's vertices. A body
+    /// another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::vertex_tolerance`]) and reads its record (counted here)
+    /// only when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn vertex_tolerance(&self, vertex: usize) -> Option<f64> {
+        match self.held_item_answer("vertex tolerance", vertex, crate::topology::Numbering::vertex_id, |b, id| b.vertex_tolerance(id)) {
+            Err(()) => None,
+            Ok(Some(t)) => Some(t),
+            Ok(None) => self.record().vertices.get(vertex).map(|v| v.tolerance),
+        }
+    }
+
+    /// What its kernel says face `face` (canonical index) lies on, when another kernel holds the
+    /// body and answers ([`solidcraft_kernel_api::HeldBody::face_surface`]); `None`: the caller
+    /// reads the record ([`Body::held_face_answer`]).
+    pub(crate) fn held_face_surface(&self, face: usize) -> Option<solidcraft_kernel_api::HeldSurface> {
+        self.held_face_answer("face surface", face, solidcraft_kernel_api::HeldSurface::Other, |b, id| b.face_surface(id))
+    }
+
+    /// The body's tolerance (mm): how far apart two of its points may be and still be one. A
+    /// body another kernel holds gives its own ([`solidcraft_kernel_api::HeldBody::tolerance`])
+    /// and reads its record (counted here) only when its kernel gives none.
+    #[track_caller]
+    pub fn tolerance(&self) -> f64 {
+        match &self.record {
+            RecordCell::Held(h) => match h.body.tolerance() {
+                Some(t) => t,
+                None => h.record(std::panic::Location::caller()).tolerance,
+            },
+            RecordCell::Ready(_) | RecordCell::Moved(_) => self.record.arc().tolerance,
+        }
+    }
+
+    /// How many bounded material regions (lumps) the body has, from its topology
+    /// ([`Body::topology`]): no record read for a body another kernel holds that gives its
+    /// topology.
+    #[track_caller]
+    pub fn material_region_count(&self) -> usize {
+        self.topology().material_region_count()
     }
 
     /// The body's topology, no geometry: faces, edges, vertices and how they bound each other,
@@ -1398,6 +1642,9 @@ impl Body {
     /// face's plane as the face faces (out of the material in a closed shell). A plane surface,
     /// or a B-spline face the kernel finds flat ([`Body::flat_spline_face`], #14346).
     pub fn planar_face(&self, index: usize) -> Option<solidcore_record::Plane> {
+        if let Some(given) = self.held_face_answer("face plane", index, None, |b, id| b.face_plane(id)) {
+            return given.map(|p| solidcore_record::Plane { origin: Vec3::from(p.origin), x: Vec3::from(p.x), y: Vec3::from(p.y) });
+        }
         let face = self.record.faces.get(index)?;
         let (o, u, v) = match &face.surface {
             Surface::Plane { origin, u_axis, v_axis } => (v3(*origin), v3(*u_axis), v3(*v_axis)),
@@ -1865,6 +2112,43 @@ impl Body {
         }
     }
 
+    /// Error for queries that need a B-rep and that a body another kernel holds answers itself
+    /// (an edge's curve, say): as [`Body::require_brep`], but its record is not made to check
+    /// that it can be. A held body whose record was made and failed is refused with why; one
+    /// whose record was never made answers from its kernel. Run the query through
+    /// [`Body::brep_query`], which also refuses with why when a part of the query its kernel did
+    /// not answer read the record and the record could not be made (an empty one stands in,
+    /// which would find nothing).
+    pub(crate) fn require_brep_query(&self, what: &str) -> Result<()> {
+        self.record_failed(what)?;
+        if self.is_mesh() {
+            Err(KernelError::Invalid(format!("{what} needs a solid body; mesh bodies can only be moved, measured and exported")))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `query`'s answer, checked as [`Body::require_brep_query`] checks before it and again
+    /// after it: a held body whose record a fallback read made and failed is refused with why,
+    /// not answered from the empty record that stood in.
+    pub(crate) fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.require_brep_query(what)?;
+        let answer = query()?;
+        self.record_failed(what)?;
+        Ok(answer)
+    }
+
+    /// Why a held body's record could not be made, when it was made and failed.
+    fn record_failed(&self, what: &str) -> Result<()> {
+        match &self.record {
+            RecordCell::Held(h) => match h.failure() {
+                Some(why) => Err(KernelError::Failed(format!("{what}: {why}"))),
+                None => Ok(()),
+            },
+            RecordCell::Ready(_) | RecordCell::Moved(_) => Ok(()),
+        }
+    }
+
     /// Display colour from an imported file.
     pub fn color(&self) -> Option<[f32; 3]> {
         self.color
@@ -2160,7 +2444,9 @@ impl Body {
     }
 
     /// Rough heap footprint, for the evaluation cache's byte budget: the B-rep topology is what
-    /// makes a kept timeline snapshot expensive, so it dominates the estimate.
+    /// makes a kept timeline snapshot expensive, so it dominates the estimate. A body another
+    /// kernel holds is counted by the topology its kernel gives ([`Body::topology`]), with no
+    /// record made for it.
     pub fn retained_bytes(&self) -> usize {
         if let Some(m) = &self.mesh {
             return m
@@ -2170,8 +2456,8 @@ impl Body {
                 .saturating_add(m.triangles.len().saturating_mul(12))
                 .saturating_add(m.corner_normals.len().saturating_mul(72));
         }
-        let uses: usize = self.record.faces.iter().flat_map(|f| &f.loops).map(|l| if let Loop::Edges { edges } = l { edges.len() } else { 1 }).sum();
-        self.record.faces.len() * 2048 + uses * (512 + 96)
+        let topology = self.topology();
+        topology.face_count() * 2048 + topology.loop_places() * (512 + 96)
     }
 
     /// The body's triangles, `t` from its exact surfaces: SolidCraft's one mesher (the planner,
@@ -2484,6 +2770,15 @@ impl Body {
         Ok(m)
     }
 
+    /// Whether [`Body::mesh`] gives this body's mesh with its edges flagged by
+    /// [`Body::flag_mesh_edges`] for this body itself: a B-rep body solidcore meshes through
+    /// the recent meshes ([`crate::mesh_cache`], found by this record, split lines and size,
+    /// all the flags read). Not a placed copy (flagged for its original), a body keeping its
+    /// own meshes (kept by record only), a body another kernel holds or a mesh body.
+    pub(crate) fn mesh_flagged_for_itself(&self) -> bool {
+        !self.is_mesh() && self.held_body().is_none() && self.display_of.is_none() && self.memo().filter(|memo| memo.meshes).is_none()
+    }
+
     /// Classify display edges from polylines and face adjacency in this body's coordinates and
     /// record order. This does not require a triangle mesh.
     pub fn flag_mesh_edges(&self, mesh: &mut Mesh) {
@@ -2536,14 +2831,44 @@ impl Body {
         let tol = self.planar_edges_tolerance();
         indices
             .iter()
-            .map(|i| {
-                if solidcore_ops::spline_projection::has_parallel_projection(&self.record, plane, *i, tol) {
-                    solidcore_ops::spline_projection::project_edges(&self.record, plane, &[*i], tol).pop().flatten()
+            .map(|&i| {
+                let (record, index) = self.projection_record(i);
+                if solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, tol) {
+                    solidcore_ops::spline_projection::project_edges(&record, plane, &[index], tol).pop().flatten()
                 } else {
-                    self.cylinder_edge_projection(plane, *i)
+                    self.cylinder_projection_in(&record, plane, index, tol)
                 }
             })
             .collect()
+    }
+
+    /// Edge `edge` (canonical index) projected into `plane` exactly as sketch geometry: a
+    /// cylinder's rim read along its axis ([`Body::cylinder_edge_projection`]), else the
+    /// router's projection of the edge's exact curve ([`crate::projection::projected_edge`]).
+    /// `Ok(None)` for a mesh body, and where the edge is not projected exactly. A body another
+    /// kernel holds reads its record (counted) only for an edge its kernel does not give all of
+    /// ([`Body::projection_record`]).
+    pub fn projected_edge(
+        &self,
+        plane: &solidcore_record::Plane,
+        edge: usize,
+        limit: usize,
+        max_coord: f64,
+    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+        if self.is_mesh() {
+            return Ok(None);
+        }
+        let tol = self.planar_edges_tolerance();
+        let (record, index) = self.projection_record(edge);
+        let cylinder = if solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, tol) {
+            solidcore_ops::spline_projection::cylinder_edge_projection(&record, plane, index, tol)
+        } else {
+            self.cylinder_projection_in(&record, plane, index, tol)
+        };
+        match cylinder {
+            Some(pieces) => crate::projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some),
+            None => crate::projection::projected_edge(&record, plane, index, tol, limit, max_coord),
+        }
     }
 
     /// The circle or arc of a cylinder bounded by this edge, viewed along its axis.
@@ -2554,16 +2879,22 @@ impl Body {
             return None;
         }
         let tol = self.planar_edges_tolerance();
-        if !solidcore_ops::spline_projection::has_parallel_projection(&self.record, plane, edge, tol) {
-            // An edge on a cylinder whose axis is the view, such as an intersection curve held
-            // only approximately: its image is that cylinder's circle (sampled, then proved by
-            // the turn).
-            let faces = crate::history::faces_of(self.record.edges.get(edge)?);
-            return self.projected_on_cylinder(plane, edge, &faces, tol).map(|segs| segs.into_iter().map(crate::PlanarPiece::Seg).collect());
+        let (record, index) = self.projection_record(edge);
+        if !solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, tol) {
+            return self.cylinder_projection_in(&record, plane, index, tol);
         }
         // A planar rim readable in the view: the kernel's certified circular reading of the
         // complete native curve, which finds a shelled wall's marched rim as its circle (#20280).
-        solidcore_ops::spline_projection::cylinder_edge_projection(&self.record, plane, edge, tol)
+        solidcore_ops::spline_projection::cylinder_edge_projection(&record, plane, index, tol)
+    }
+
+    /// Edge `index` of `record` ([`Body::projection_record`]), which is not read in a plane
+    /// parallel to `plane`, as the arc of a cylinder whose axis is the view: an edge on such a
+    /// cylinder, such as an intersection curve held only approximately, has that cylinder's
+    /// circle as its image (sampled, then proved by the turn; [`Body::projected_on_cylinder`]).
+    fn cylinder_projection_in(&self, record: &Brep, plane: &solidcore_record::Plane, index: usize, tol: f64) -> Option<Vec<crate::PlanarPiece>> {
+        let faces = crate::history::faces_of(record.edges.get(index)?);
+        self.projected_on_cylinder(record, plane, index, &faces, tol).map(|segs| segs.into_iter().map(crate::PlanarPiece::Seg).collect())
     }
 
     /// Edge `edge` projected on `plane` as the arc it covers of the circle of a cylinder it
@@ -2574,17 +2905,24 @@ impl Body {
     /// is one arc right round, which a sketch takes as the circle, as it took the rim fitted.
     /// `None` when no such cylinder holds the edge within `tol`, or the edge turns back round
     /// the axis.
-    fn projected_on_cylinder(&self, plane: &solidcore_record::Plane, edge: usize, faces: &[usize], tol: f64) -> Option<Vec<solidcore_record::Seg2>> {
+    fn projected_on_cylinder(
+        &self,
+        record: &Brep,
+        plane: &solidcore_record::Plane,
+        edge: usize,
+        faces: &[usize],
+        tol: f64,
+    ) -> Option<Vec<solidcore_record::Seg2>> {
         use solidcraft_geom::brep::eval::CurveEval;
         const SAMPLES: u16 = 32;
-        let e = self.record.edges.get(edge)?;
+        let e = record.edges.get(edge)?;
         let curve = CurveEval::new(e.parameters()).ok()?;
         let [t0, t1] = e.interval;
         let pts: Vec<Vec3> = (0..=SAMPLES).map(|k| curve.point(t0 + (t1 - t0) * f64::from(k) / f64::from(SAMPLES))).collect::<Option<_>>()?;
         let n = plane.normal();
         let size = self.size().max(1.0);
         faces.iter().find_map(|&f| {
-            let Some(crate::FaceSurface::Cylinder { origin, axis, radius }) = crate::surface_kind::surface_of(&self.record, f) else { return None };
+            let Some(crate::FaceSurface::Cylinder { origin, axis, radius }) = crate::surface_kind::surface_of(record, f) else { return None };
             let axis = Vec3::from(axis);
             // The axis off the normal by an angle moves the edge's projection by that angle
             // times its distance along the axis, at most the body's size.
@@ -2630,7 +2968,7 @@ impl Body {
             }
             // The arc runs from the start vertex to the end vertex that way round (a closed
             // edge all the way round).
-            let at = |v: u32| self.record.vertices.get(v as usize).map(|x| (plane.to_local(Vec3::from(x.point)) - center).angle());
+            let at = |v: u32| record.vertices.get(v as usize).map(|x| (plane.to_local(Vec3::from(x.point)) - center).angle());
             let [v0, v1] = e.vertices;
             let start = at(v0)?;
             let sweep = if v0 == v1 {
@@ -3403,9 +3741,11 @@ impl Body {
         out
     }
 
-    /// Face shells (a mesh body is one).
+    /// Face shells (a mesh body is one), from its topology ([`Body::topology`]): no record read
+    /// for a body another kernel holds that gives its topology.
+    #[track_caller]
     pub fn shell_count(&self) -> usize {
-        if self.mesh.is_some() { 1 } else { self.record.shells.iter().filter(|s| matches!(s, Shell::Faces { .. })).count() }
+        if self.mesh.is_some() { 1 } else { self.topology().face_shell_count() }
     }
 
     /// The separate pieces of a body: each material region with the voids inside it, read from
@@ -3413,10 +3753,11 @@ impl Body {
     /// several carry their history over `[self]` (their faces and edges are its own), so
     /// whoever names them can follow it.
     pub fn lumps(&self) -> Result<Vec<Body>> {
-        let regions = self.record.material_regions();
-        if self.is_mesh() || regions.len() < 2 {
+        // A body in one piece is itself, with no record read when its topology says so.
+        if self.is_mesh() || self.material_region_count() < 2 {
             return Ok(vec![self.clone()]);
         }
+        let regions = self.record.material_regions();
         self.parts(&(0..regions.len()).map(|k| vec![k]).collect::<Vec<_>>())
     }
 
@@ -3510,7 +3851,7 @@ impl Body {
 /// cannot meet within `gap` without meshing either. Checks cheap inner boxes first so overlapping
 /// bodies skip measuring `exact_bounds`.
 fn exact_boxes_separate(a: &Body, b: &Body, gap: f64, tol: f64) -> bool {
-    let margin = gap + 2.0 * tol + a.record().tolerance + b.record().tolerance;
+    let margin = gap + 2.0 * tol + a.tolerance() + b.tolerance();
     if !margin.is_finite() {
         return false;
     }
@@ -3559,6 +3900,191 @@ impl EdgeLines {
             .map(|(i, pts)| (pts.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min), *i))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, i)| i)
+    }
+}
+
+/// The curve an edge runs on, over the edge ([`Body::edge_curve`]): its parameter range from
+/// the edge's start vertex to its end vertex, and the curve's points and tangents in it. The
+/// parameter is the holding kernel's own; compare points, not parameters, across bodies.
+#[derive(Debug)]
+pub struct EdgeCurve(EdgeCurveForm);
+
+#[derive(Debug)]
+enum EdgeCurveForm {
+    /// The record's curve, evaluated here: edge `edge` of `record`.
+    Record { curve: solidcraft_geom::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
+    /// The curve the holding kernel gives.
+    Held(Box<dyn solidcraft_kernel_api::HeldCurve>),
+}
+
+impl EdgeCurve {
+    /// The edge's parameter range, from its start vertex to its end vertex.
+    pub fn interval(&self) -> [f64; 2] {
+        match &self.0 {
+            EdgeCurveForm::Record { interval, .. } => *interval,
+            EdgeCurveForm::Held(c) => c.interval(),
+        }
+    }
+
+    /// The curve's point at `t`; `None` where it has none, or the holding kernel panics (logged).
+    pub fn point(&self, t: f64) -> Option<Vec3> {
+        match &self.0 {
+            EdgeCurveForm::Record { curve, .. } => curve.point(t),
+            EdgeCurveForm::Held(c) => Self::held("edge point", || c.point(t)),
+        }
+    }
+
+    /// The curve's unit tangent at `t`; `None` where it has none (it stops there, or a value is
+    /// not finite), or the holding kernel panics (logged).
+    pub fn tangent(&self, t: f64) -> Option<Vec3> {
+        match &self.0 {
+            EdgeCurveForm::Record { curve, .. } => curve.jet(t).map(|j| j.tangent),
+            EdgeCurveForm::Held(c) => Self::held("edge tangent", || c.tangent(t)),
+        }
+    }
+
+    /// What kind of curve it is ([`EdgeCurveKind`]): the record's label for the edge's curve, or
+    /// the kind the holding kernel gives (a panic is logged and gives [`EdgeCurveKind::Other`]).
+    pub fn kind(&self) -> EdgeCurveKind {
+        match &self.0 {
+            EdgeCurveForm::Record { record, edge, .. } => record.edges.get(*edge).map_or(EdgeCurveKind::Other, EdgeCurveKind::of_record),
+            EdgeCurveForm::Held(c) => match guard("edge curve kind", || Ok(c.kind())) {
+                Ok(k) => EdgeCurveKind::of_held(k),
+                Err(e) => {
+                    log::warn!("a held edge curve gives no kind ({e})");
+                    EdgeCurveKind::Other
+                }
+            },
+        }
+    }
+
+    /// The curve exactly, in the exchange form ([`solidcraft_kernel_api::EdgeExact`]): the
+    /// record's curve, its NURBS form and the edge's interval, or what the holding kernel gives
+    /// (`None` when it gives none; a panic is logged and gives none).
+    pub fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+        match &self.0 {
+            EdgeCurveForm::Record { record, edge, .. } => record.edges.get(*edge).map(edge_exact_of),
+            EdgeCurveForm::Held(c) => match guard("edge exact curve", || Ok(c.exact())) {
+                Ok(exact) => exact,
+                Err(e) => {
+                    log::warn!("a held edge curve gives no exact curve ({e})");
+                    None
+                }
+            },
+        }
+    }
+
+    /// A held curve's answer, guarded; a panic is logged and gives none.
+    fn held(what: &str, ask: impl FnOnce() -> Option<[f64; 3]>) -> Option<Vec3> {
+        match guard(what, || Ok(ask())) {
+            Ok(p) => p.map(Vec3::from),
+            Err(e) => {
+                log::warn!("a held edge curve gives no {what} ({e})");
+                None
+            }
+        }
+    }
+}
+
+/// Record edge `e`'s curve exactly, in the exchange form.
+fn edge_exact_of(e: &brep::Edge) -> solidcraft_kernel_api::EdgeExact {
+    solidcraft_kernel_api::EdgeExact { curve: e.curve.clone(), form: e.nurbs.clone(), interval: e.interval }
+}
+
+/// What kind of curve an edge runs on ([`EdgeCurve::kind`]): the kind its kernel holds it as,
+/// not its shape (a straight B-spline is a spline), with the defining numbers of a circle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EdgeCurveKind {
+    /// A straight line.
+    Line,
+    /// Straight pieces end to end.
+    Polyline,
+    /// A circle, or an arc of one: its centre, the axis the edge turns counter-clockwise about
+    /// from its start to its end, its radius, and the angle the edge spans (radians, a full turn
+    /// for a closed edge).
+    Circle { center: Vec3, axis: solidcraft_geom::UnitVec3, radius: f64, span: f64 },
+    /// An ellipse, or an arc of one.
+    Ellipse,
+    /// A B-spline or NURBS curve.
+    Spline,
+    /// Any other curve (a traced intersection of two surfaces), a circle whose numbers do not
+    /// read (an axis with no length, a radius not more than 0, a span not in (0, 2π]), or one
+    /// whose kind is not given.
+    Other,
+}
+
+impl EdgeCurveKind {
+    /// The kind of record edge `e`, by its curve's label.
+    fn of_record(e: &brep::Edge) -> EdgeCurveKind {
+        match &e.curve {
+            Curve::Line { .. } => EdgeCurveKind::Line,
+            Curve::Polyline { .. } => EdgeCurveKind::Polyline,
+            Curve::Circle { .. } => {
+                // The edge runs counter-clockwise about the circle's normal (its frame's z) from
+                // its start to its end, over the angles of its interval on the circle itself (a
+                // NURBS form is parameterised otherwise). The kernel reads the circle.
+                let Ok(circle) = solidcore_ops::datum::curve_circle(&e.curve) else { return EdgeCurveKind::Other };
+                let Some(axis) = solidcraft_geom::UnitVec3::from_unit(Vec3::from(circle.axis)) else { return EdgeCurveKind::Other };
+                let span = if e.vertices[0] == e.vertices[1] {
+                    std::f64::consts::TAU
+                } else {
+                    match solidcore_ops::label::edge_curve_interval(e) {
+                        Some([a0, a1]) => (a1 - a0).min(std::f64::consts::TAU),
+                        None => return EdgeCurveKind::Other,
+                    }
+                };
+                EdgeCurveKind::Circle { center: Vec3::from(circle.centre), axis, radius: circle.radius, span }.checked()
+            }
+            Curve::Ellipse { .. } => EdgeCurveKind::Ellipse,
+            Curve::Spline { .. } | Curve::RationalSpline { .. } => EdgeCurveKind::Spline,
+            Curve::SurfaceIntersection { .. } => EdgeCurveKind::Other,
+        }
+    }
+
+    /// The kind a held body's kernel gives.
+    fn of_held(k: solidcraft_kernel_api::HeldCurveKind) -> EdgeCurveKind {
+        use solidcraft_kernel_api::HeldCurveKind as H;
+        match k {
+            H::Line => EdgeCurveKind::Line,
+            H::Polyline => EdgeCurveKind::Polyline,
+            H::Circle { center, axis, radius, span } => match solidcraft_geom::UnitVec3::from_unit(Vec3::from(axis)) {
+                Some(axis) => EdgeCurveKind::Circle { center: Vec3::from(center), axis, radius, span }.checked(),
+                None => EdgeCurveKind::Other,
+            },
+            H::Ellipse => EdgeCurveKind::Ellipse,
+            H::Spline => EdgeCurveKind::Spline,
+            H::Other => EdgeCurveKind::Other,
+        }
+    }
+
+    /// The kind as a held body's kernel gives it, for the loopback kernel.
+    #[cfg(any(test, feature = "backend-loopback"))]
+    pub(crate) fn to_held(self) -> solidcraft_kernel_api::HeldCurveKind {
+        use solidcraft_kernel_api::HeldCurveKind as H;
+        match self {
+            EdgeCurveKind::Line => H::Line,
+            EdgeCurveKind::Polyline => H::Polyline,
+            EdgeCurveKind::Circle { center, axis, radius, span } => {
+                let axis = axis.vec();
+                H::Circle { center: [center.x, center.y, center.z], axis: [axis.x, axis.y, axis.z], radius, span }
+            }
+            EdgeCurveKind::Ellipse => H::Ellipse,
+            EdgeCurveKind::Spline => H::Spline,
+            EdgeCurveKind::Other => H::Other,
+        }
+    }
+
+    /// A circle whose numbers read (every one finite, a radius more than 0, a span in (0, 2π]);
+    /// [`EdgeCurveKind::Other`] for one that does not.
+    fn checked(self) -> EdgeCurveKind {
+        match self {
+            EdgeCurveKind::Circle { center, radius, span, .. }
+                if !(center.is_finite() && radius.is_finite() && radius > 0.0 && span > 0.0 && span <= std::f64::consts::TAU) =>
+            {
+                EdgeCurveKind::Other
+            }
+            k => k,
+        }
     }
 }
 
