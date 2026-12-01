@@ -688,13 +688,14 @@ fn resolve_overlaps(
         // A piece wholly past its line's start or end that an earlier tube split off is what a corner or a fit
         // built on through that tube and out of it: it sticks out of the frame, and is gone as one wholly inside is.
         if pieces.len() > 1 && by.iter().any(|c| matches!(c, Cutter::Earlier(_))) {
-            // Wholly before the line's start, or wholly past its end: its reach along the line, from its start.
-            let length = d.len();
+            // Wholly before the line's start, or wholly past its end: nothing of it past the start towards the end,
+            // or past the end back towards the start.
             let beyond = |t: &Traced| {
                 let _span = solidcraft_profile::span("doc", "piece_beyond");
-                Plane::from_normal(*a, d)
-                    .and_then(|pl| kernel::levels_along(&t.body, &pl).ok())
-                    .is_some_and(|[lo, hi]| hi <= 1e-6 || lo >= length - 1e-6)
+                let behind = |at: Vec3, inward: Vec3| {
+                    Plane::from_normal(at, inward).is_some_and(|pl| matches!(kernel::reaches_past_plane(&t.body, &pl, 1e-6), Ok(false)))
+                };
+                behind(*a, d) || behind(*b, -d)
             };
             let (gone, kept): (Vec<_>, Vec<_>) = pieces.into_iter().partition(|(_, t)| beyond(t));
             pieces = if kept.is_empty() { gone } else { kept };

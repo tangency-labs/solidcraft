@@ -332,8 +332,24 @@ fn fitted(
         // ponytail: sides passed over leave what reaches past them; report it if one shows.
         // Only the sides something of it lies past (by more than a micron, read from its mesh): a side it lies
         // flush with would leave edges barely apart, which later booleans can't imprint.
-        let points = mesh_points(&kept.body)?;
-        let sides: Vec<Plane> = sides.into_iter().filter(|side| points.iter().any(|p| (*p - side.origin).dot(side.normal()) > 1e-3)).collect();
+        // Its box or vertices tell for most sides; its mesh, made once, for the rest.
+        let mut points: Option<Vec<Vec3>> = None;
+        let mut past = Vec::with_capacity(sides.len());
+        for side in sides {
+            let reaches = match kernel::past_plane_by_box_or_vertex(&kept.body, &side, 1e-3)? {
+                Some(reaches) => reaches,
+                None => {
+                    if points.is_none() {
+                        points = Some(mesh_points(&kept.body)?);
+                    }
+                    points.as_deref().unwrap_or_default().iter().any(|p| (*p - side.origin).dot(side.normal()) > 1e-3)
+                }
+            };
+            if reaches {
+                past.push(side);
+            }
+        }
+        let sides = past;
         let further: Vec<Plane> = sides.iter().map(|side| side.offset(1e-4)).collect();
         if sides.is_empty() {
         } else if let Ok((part, region)) = kernel::behind_planes(&kept.body, &sides).or_else(|_| kernel::behind_planes(&kept.body, &further)) {
