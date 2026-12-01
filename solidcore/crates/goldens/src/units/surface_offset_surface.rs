@@ -2903,8 +2903,8 @@ mod wr458_moved_rows {
             }
             let growths = watch.growths + copies.growths;
             eprintln!("{}: {growths} extensions", c.name);
-            if WRAPPED.contains(&c.name.as_str()) {
-                // (certified by its closed form, below)
+            if WRAPPED.contains(&c.name.as_str()) || SWAP_WRAPPED.contains(&c.name.as_str()) {
+                // (certified by its closed form, below, or by issue_15559's test)
                 assert_eq!(growths, 0, "{}: a wrapped row extends", c.name);
             } else {
                 assert!(growths > 0, "{}: no extension made", c.name);
@@ -2918,6 +2918,15 @@ mod wr458_moved_rows {
     /// arcs continue on their circles), which the offset now evaluates on the base itself
     /// where main extended it by G1R.
     const WRAPPED: [&str; 1] = ["gen0655"];
+
+    /// The moved rows that grow no extension since `swap_uv` swaps the offset's periodic
+    /// flags (WR-15666): gen0354, a full turn of a surface of revolution, swapped, then
+    /// asked at angle parameter 4.5695, past its swapped periodic direction. The offset now
+    /// wraps that parameter to its periodic image 0.5695 instead of extending the closed
+    /// direction; `tests/issue_15559_offset_swap_uv_periodic_wrap.rs` checks the wrapped
+    /// point against the surface's closed form (offset distance from the generator, angle of
+    /// the rational circle at the wrapped fraction).
+    const SWAP_WRAPPED: [&str; 1] = ["gen0354"];
 
     /// gen0655: the offset of a full turn of a circle (centre `c`, radius `r`, in the
     /// plane z = 0) about the x axis is the surface of revolution of the circle of radius
