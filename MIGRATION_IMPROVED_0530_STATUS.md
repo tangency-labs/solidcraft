@@ -221,8 +221,9 @@ The IO crate now pins `parasolid-core` v0.4.0 at immutable upstream commit `e388
 - Header inspection without parsing the body.
 - Full raw-stream parsing and source B-rep mapping when a reviewed built-in exact/family profile exists.
 - An explicit `sch_*.sch_txt` catalog path for schemas outside the built-in profile set; the catalog ID must exactly match the transmit stream's provider-schema ID.
-- A summary with body/face/edge/vertex counts, assembly/instance counts, topology validity, completeness and diagnostic count.
-- An opt-in ignored real-file test plus `scripts/parasolid-preflight.ps1`; the script locates the local `sch_100040.sch_txt` catalog or accepts an explicit path, then prints the source mapper's report.
+- A summary with body/face/edge/vertex counts, assembly/instance counts, topology validity, completeness, diagnostic count and the schema basis used.
+- An exact external-catalog route and a separately labelled experimental V10/13006 route for key `SCH_1000000_100040`.
+- Unit tests for the two V10 field-layout differences, plus opt-in ignored real-file tests for catalog and experimental paths; `scripts/parasolid-preflight.ps1` selects the catalog if available or falls back to the experimental path.
 
 The parsed model remains a Parasolid source model. It is not yet converted to `solidcore_record::brep::Brep` or `ImportRecords`. The adapter deliberately does not insert geometry into an active design, advertise the file in the Open dialog, infer source units, or convert assembly transforms.
 
@@ -233,7 +234,7 @@ The archived fixture `TOOLS TEST-1.x_t` has a common header identifying SolidWor
 There are now two explicit ways to investigate it:
 
 1. **Preferred / exact:** supply `sch_100040.sch_txt` from the local licensed SolidWorks/Parasolid installation. The catalog route validates that its numeric schema ID is exactly `100040` before parsing. The catalog itself is not copied into this repository.
-2. **Experimental / no catalog:** `parse_parasolid_experimental_v10_100040` builds an in-memory provider from the reviewed 13006 SolidWorks definitions and applies the two V10 differences documented by an independent parser: FIN has no leading attributes pointer; ATTRIB_DEF has no field-label pointer and has 13 rather than 14 legal owners. This evidence was reported against a separate SolidWorks V10 part with 10 faces, not against our multi-body assembly. The API therefore marks its result as `ExperimentalV10Standard13006`; it is not a built-in profile and must not be treated as a generally supported 100040 schema.
+2. **Experimental / no catalog:** `parse_parasolid_experimental_v10_100040` builds an in-memory provider from the compiled SolidWorks 13006 definitions and applies the two V10 differences documented by an independent parser: FIN has no leading attributes pointer; ATTRIB_DEF has no field-label pointer and has 13 rather than 14 legal owners. This evidence was reported against a separate SolidWorks V10 part with 10 faces, not against our multi-body assembly. The API therefore marks its result as `ExperimentalV10Standard13006`; it is not a built-in profile and must not be treated as a generally supported 100040 schema. Reference note: https://github.com/omerbasavul/cadconvert/blob/main/docs/parasolid-xt-notes.md.
 
 Both routes only return a Parasolid source model. Even if parsing and topological mapping succeed, completeness, diagnostics, geometry fidelity, units and instance transforms must still be checked before a SolidCraft record adapter is written.
 
@@ -243,7 +244,7 @@ Changed files for this step:
 - `Cargo.lock` — locked exact Git revision
 - `crates/io/Cargo.toml` — IO dependency
 - `crates/io/src/lib.rs` — public module
-- `crates/io/src/parasolid.rs` — source inspection, parsing, summary API, schema basis tracking, and optional real-fixture tests (catalog and experimental V10)
+- `crates/io/src/parasolid.rs` — source inspection, parsing, summary API, schema-basis tracking, an experimental V10 provider and optional real-fixture tests (catalog and experimental V10)
 - `scripts/parasolid-preflight.ps1` — Windows local-fixture preflight
 - `.github/workflows/parasolid-preflight.yml` — branch-scoped IO compile/test workflow
 
