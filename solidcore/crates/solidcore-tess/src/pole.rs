@@ -1,5 +1,8 @@
-//! Display normals at a pole of higher order: a boundary node where the kernel's evaluator has
-//! no normal ([`EvalError::Degenerate`]: `S_u × S_v` and its first-order limit vanish there).
+//! Display normals at a pole with no one normal: a boundary node where the kernel's evaluator
+//! has no normal ([`EvalError::Degenerate`]: `S_u × S_v` and its first-order limit vanish
+//! there, a pole of higher order), or a collapsed side whose limit normal turns with the
+//! direction into it (a cone's apex), where the one normal the evaluator gives is right along
+//! one direction only.
 //!
 //! The planner's layout is kept as it is. The plan names each such node ([`PoleNode`]) with the
 //! normal it gets:
@@ -14,6 +17,8 @@
 //!   node is named in [`crate::PlanStats::averaged_poles`] with the kernel's reason.
 //!
 //! Either is a display normal and decides nothing a model depends on.
+
+use std::collections::BTreeMap;
 
 use solidcore::eval::{EvalError, EvalSurface};
 use solidcore_record::Vec3;
@@ -129,10 +134,52 @@ pub(crate) fn limit_normal(
 }
 
 /// The pole nodes of face `fi`'s plan `f` on `s`, with `reach` the face's: its boundary nodes
-/// where the evaluator has no normal, each with the limit rule where the kernel gives every
+/// where the evaluator has no normal, or at a point where its normal is not the limit of
+/// every incident triangle ([`turning`]), each with the limit rule where the kernel gives every
 /// incident triangle its limit normal, else the averaged one, named with the kernel's reason.
 /// A boundary node the evaluator refuses otherwise is left to [`crate::TessPlan::evaluate`],
 /// which refuses the face there.
+/// How far (rad, as the length of the difference of two unit normals) a limit normal is from
+/// the node's own before it is another normal: well above the rounding of either, well below
+/// what shading shows.
+const TURN: f64 = 1e-6;
+
+/// The boundary nodes of `f` at a collapsed side where the evaluator gives a normal, at those
+/// points where some incident triangle's limit normal is another one: every node of the face
+/// at such a point. A collapsed side has a node at each of its ends, so only nodes sharing
+/// their point with another are classified. A point the classifier or the limit refuses keeps
+/// the evaluator's normals.
+fn turning(s: &EvalSurface, f: &FacePlan, reach: f64) -> Vec<u32> {
+    let key = |p: &Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+    let mut shared = BTreeMap::<[u64; 3], Vec<u32>>::new();
+    for (k, p) in (0u32..).zip(&f.fixed) {
+        shared.entry(key(p)).or_default().push(k);
+    }
+    let mut out = Vec::new();
+    for nodes in shared.values().filter(|n| n.len() > 1) {
+        let at: Vec<(u32, usize, Vec3)> = nodes
+            .iter()
+            .filter_map(|&k| {
+                let q = *f.uv.get(k as usize)?;
+                let along = pole_dir(s, q, reach).ok().flatten()?;
+                let (_, n) = s.eval(q[0], q[1]).ok()?;
+                Some((k, along, solidcore_convert::record_vec3(n)))
+            })
+            .collect();
+        let names: Vec<u32> = at.iter().map(|(k, ..)| *k).collect();
+        let turns = at.iter().any(|&(k, along, n)| {
+            f.triangles.iter().filter(|t| t.contains(&k)).any(|t| {
+                limit_normal(s, f, k, t, along, &names, reach)
+                    .is_ok_and(|limit| (limit - n).len() > TURN)
+            })
+        });
+        if turns {
+            out.extend(names);
+        }
+    }
+    out
+}
+
 /// The first direction (u, then v) `s` is collapsed along at `q` to within `reach`, as the
 /// kernel's classifier says; its refusal as its message.
 fn pole_dir(s: &EvalSurface, q: [f64; 2], reach: f64) -> Result<Option<usize>, String> {
@@ -156,6 +203,7 @@ pub(crate) fn plan_poles(
             found.push(k);
         }
     }
+    found.extend(turning(s, f, reach));
     let mut poles = Vec::new();
     let mut averaged = Vec::new();
     for &k in &found {

@@ -290,6 +290,69 @@ fn a_pole_across_a_closed_spline_s_end_has_the_limit_normal_between_its_corners(
     assert!(worst < 1e-12, "{worst:e} rad off the limit");
 }
 
+/// An ordinary cone (#24803): the evaluator gives its apex a normal, but the normal there turns
+/// with the direction into it, so every triangle at the apex has its own: the cone's closed-form
+/// normal midway between the triangle's other corners. A sphere's poles, whose limit is one
+/// normal from every direction, keep their layout.
+#[test]
+fn a_cone_apex_has_the_limit_normal_of_each_of_its_triangles() {
+    use solidcore_ops::{make_cone, make_sphere};
+
+    let (r, h) = (10.0f64, 20.0f64);
+    let size = 40.0;
+    let record =
+        match make_cone([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], r, 0.0, h).and_then(|b| b.to_record()) {
+            Ok((record, _)) => record,
+            Err(e) => panic!("{e:?}"),
+        };
+    let (p, _) = match plan(&record, &MeshTolerance::display_of(size), size) {
+        Ok(p) => p,
+        Err(e) => panic!("{e}"),
+    };
+    let (m, refused) = p.evaluate();
+    assert!(refused.is_empty(), "{refused:?}");
+    let apex = |i: u32| {
+        let q = m.positions[i as usize];
+        q.x.hypot(q.y) < 1e-9 && (q.z - h).abs() < 1e-9
+    };
+    let (mut count, mut worst) = (0, 0.0f64);
+    for t in m.triangles.iter().filter(|t| t.iter().any(|&i| apex(i))) {
+        // The normal midway round the axis between the two other corners, which lie on one
+        // generator each.
+        let mid = t
+            .iter()
+            .filter(|&&i| !apex(i))
+            .map(|&i| m.positions[i as usize])
+            .map(|q| (q.x / q.x.hypot(q.y), q.y / q.x.hypot(q.y)))
+            .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let (c, s) = (mid.0 / mid.0.hypot(mid.1), mid.1 / mid.0.hypot(mid.1));
+        let exact = [c * h, s * h, r].map(|x| x / h.hypot(r));
+        for &i in t.iter().filter(|&&i| apex(i)) {
+            worst = worst.max(angle(m.normals[i as usize], exact));
+            count += 1;
+        }
+    }
+    assert!(count > 8, "{count} corners at the apex");
+    // The surface's turn is not even in its parameter, so "midway" differs by a little.
+    assert!(
+        worst < 0.5f64.to_radians(),
+        "{worst:e} rad off the cone's normal"
+    );
+
+    let record = match make_sphere([0.0, 0.0, 0.0], 10.0).and_then(|b| b.to_record()) {
+        Ok((record, _)) => record,
+        Err(e) => panic!("{e:?}"),
+    };
+    let (p, _) = match plan(&record, &MeshTolerance::display_of(size), size) {
+        Ok(p) => p,
+        Err(e) => panic!("{e}"),
+    };
+    assert!(
+        p.faces.iter().all(|f| f.poles.is_empty()),
+        "a sphere's pole split"
+    );
+}
+
 /// Display mesh of `TightCorner` faces (#17346 concave pocket and convex rounded box):
 /// the singular apex `P` on the base plane must mesh cleanly with zero unmeshed/refused
 /// faces, exact limit normal at `P`, no flipped normals, no degenerate/sliver triangles near
