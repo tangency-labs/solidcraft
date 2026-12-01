@@ -151,6 +151,41 @@ fn label_kind(surface: &Surface) -> FaceSurfaceKind {
     }
 }
 
+/// What kind of surface a face is held as, by its kernel's own label ([`face_label`]): a face
+/// labelled a plane, a B-spline or NURBS surface, or anything else. Unlike [`face_surface_kind`]
+/// no surface is recognised in another (a flat spline is a spline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceLabel {
+    /// A plane whose outward side the kernel reads.
+    Plane,
+    /// A B-spline or NURBS surface.
+    Spline,
+    /// Any other surface, a face of a mesh body, or an index past the body's faces.
+    Other,
+}
+
+/// The label of face `face` of `b` ([`FaceLabel`]). A body another kernel holds gives it
+/// ([`solidcraft_kernel_api::HeldBody::face_surface`]) with no record read when its kernel
+/// answers; a body solidcore holds reads its record's label (a plane given by a frame or by
+/// three points).
+pub fn face_label(b: &Body, face: usize) -> FaceLabel {
+    if b.is_mesh() {
+        return FaceLabel::Other;
+    }
+    if let Some(held) = b.held_face_surface(face) {
+        return match held {
+            HeldSurface::Plane { .. } => FaceLabel::Plane,
+            HeldSurface::Spline => FaceLabel::Spline,
+            _ => FaceLabel::Other,
+        };
+    }
+    match b.record().faces.get(face).map(|f| &f.surface) {
+        Some(Surface::Plane { .. } | Surface::PlaneThrough { .. }) => FaceLabel::Plane,
+        Some(Surface::Spline { .. } | Surface::RationalSpline { .. }) => FaceLabel::Spline,
+        _ => FaceLabel::Other,
+    }
+}
+
 /// Whether every number of `s` is finite and in its range: a radius more than 0, a cone's
 /// half-angle more than 0 and less than a right angle. A record is not checked for these, and a
 /// number that is not finite would be written as `null` where a reply promises a number.
