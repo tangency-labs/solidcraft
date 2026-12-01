@@ -8,7 +8,7 @@ description: "Use when changing geometry, the kernel or solidcore, or any test o
 The kernel is `solidcore/`. Where code goes is in `.agents/skills/solidcraft-layers/SKILL.md`; these are the rules for changing it.
 
 ## One implementation
-- Every kernel job (an intersection, a fit, a mesh, a STEP reader, a blend) has exactly one implementation, in solidcore. Two implementations of one job is a bug. One feature's math (a cam profile, a flat pattern, spline teeth) is not a kernel job: it goes in a SolidCraft feature crate and calls the kernel through `kernel-api` (`.agents/skills/solidcraft-layers/SKILL.md`).
+- Every kernel job (an intersection, a fit, a mesh, a STEP reader, a blend) has exactly one implementation, in solidcore. Two implementations of one job is a bug. One feature's math (a cam profile, a flat pattern, shaft spline teeth) is not a kernel job: it goes in a SolidCraft feature crate and calls the kernel through `kernel-api` (`.agents/skills/solidcraft-layers/SKILL.md`).
 - Before you write one, search solidcore for the existing one and improve it. Don't add a parallel version beside it.
 - When two versions exist, the one that stays is chosen by measurement (results, accuracy, speed), keeping the best parts of each. The other is deleted in the same series.
 

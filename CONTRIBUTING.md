@@ -30,7 +30,8 @@ go in it. The test: **would any CAD app need this operation, or is it one SolidC
 
 - **Kernel operations go in solidcore:** B-rep, curves and surfaces, evaluation and measurement,
   intersections, booleans, blends, shells and offsets, sweeps and lofts, sewing and healing,
-  tessellation, import and export.
+  tessellation, import and export. B-spline and NURBS curves and surfaces are kernel too, including
+  the fitting and evaluation of sketch splines: they stay in solidcore.
 - **Feature and product math goes in SolidCraft crates:** a cam profile, dogbone reliefs, weld
   symbol marks, shaft spline teeth, a sheet-metal flat pattern, gear and thread tables, and the like.
   It lives in a SolidCraft crate named for the feature (sheet metal in `crates/develop`, for

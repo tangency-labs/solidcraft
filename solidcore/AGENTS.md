@@ -307,7 +307,7 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 
 ## 5. Where things go
 
-- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, record, ops, tess, or the applications. The kernel computes; ops decides and sequences, and never computes a geometric quantity itself. Two implementations of one job are a bug. Only kernel operations belong here: a job one application's feature needs and no other CAD app would (a cam profile, a flat pattern, spline teeth) stays in that application (layers.md, "Kernel operations, not features").
+- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, record, ops, tess, or the applications. The kernel computes; ops decides and sequences, and never computes a geometric quantity itself. Two implementations of one job are a bug. Only kernel operations belong here: a job one application's feature needs and no other CAD app would (a cam profile, a flat pattern, shaft spline teeth) stays in that application (layers.md, "Kernel operations, not features").
 - `crates/solidcore/tests/kernel_cases/<area>/<case>.json`: a kernel-operation case (an entry, its operand records and exact expected values), one file per case; new ones come here, not to SolidCraft's rig (its README, "Adding a case").
 - `plan/units/<id>.toml`: one unit's plan entry (status, claims, notes). Edit only
   your unit's file. Every tool reads them through `harness/plan/units.py` (Rust:
