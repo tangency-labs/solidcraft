@@ -2429,6 +2429,8 @@ struct BodyDraw {
     /// Drawn without its edge lines in every style (`body.edge_lines`): an overlay body such as
     /// a thin label keeps no outline while the others keep theirs.
     no_edges: bool,
+    /// Ordinary edges would cover this body's shaded faces at the current zoom.
+    thin: bool,
     /// The edge ends that are no vertex ([`solidcraft_engine::doc::ModelBody::running_on`]),
     /// which its vertex markers leave out; none unless markers are drawn.
     running_on: std::sync::Arc<solidcraft_engine::kernel::RunningOn>,
@@ -2457,6 +2459,7 @@ impl BodyDraw {
         )
             .hash(&mut h);
         self.no_edges.hash(&mut h);
+        self.thin.hash(&mut h);
         // The block holds the slot its box is tested under: another slot is another block.
         self.motion.hash(&mut h);
         h.finish()
@@ -2465,6 +2468,8 @@ impl BodyDraw {
     fn build(&self, out: &mut crate::gpu::BlockBuilder, shaded: bool, edges: bool, hidden_edges: bool, markers: bool) {
         // A body drawn as its edges: no faces, and every edge, as the wireframe style draws.
         let (shaded, edges) = if self.wire { (false, true) } else { (shaded, edges && !self.no_edges) };
+        let markers = markers && edges;
+        let edges = edges && !self.thin;
         let m = &self.mesh;
         let color = |ti: usize| m.tri_face.get(ti).and_then(|f| self.face_colors.get(*f as usize)).copied().unwrap_or(self.body_color);
         let class = |ti: usize| {
@@ -2522,7 +2527,7 @@ impl BodyDraw {
         out.end_edges();
         // Vertex markers follow the edges: drawn where they are, faint behind the model where
         // hidden edges are, and not in plain shaded (#7834).
-        if edges && markers {
+        if markers {
             for p in vertex_markers(m, &self.running_on) {
                 let p = at(p);
                 out.marker(p, self.edge, VERTEX_MARKER_PX, false);
@@ -3386,7 +3391,9 @@ const THIN_BODY_PX: f32 = 2.0;
 
 #[derive(Default)]
 struct ThinEdges {
-    view: Option<(u64, usize)>,
+    world: Option<std::sync::Arc<solidcraft_engine::doc::ModelState>>,
+    bounds: Vec<(String, solidcraft_viewport::vec::Bounds, Mat4)>,
+    view: Option<u64>,
     mask_key: u64,
     bodies: std::sync::Arc<std::collections::BTreeSet<String>>,
 }
@@ -3403,12 +3410,49 @@ fn thin_edges(app: &SolveApp) -> (u64, std::sync::Arc<std::collections::BTreeSet
     let proj = Proj { cam, vp, rect, bounds: None };
     let pixels_per_point = app.viewport.pixels_per_point().max(1e-3);
     let world = crate::open_meshing::shown_world(app);
-    let key = (crate::sketch_display::projection_key(&proj, pixels_per_point), std::sync::Arc::as_ptr(&world) as usize);
+    let key = crate::sketch_display::projection_key(&proj, pixels_per_point);
     let Ok(mut cache) = app.viewport.thin_edges.lock() else { return (0, Default::default()) };
+    if !cache.world.as_ref().is_some_and(|cached| std::sync::Arc::ptr_eq(cached, &world)) {
+        cache.bounds = world
+            .bodies
+            .iter()
+            .map(|body| {
+                if body.source_transform == solidcraft_engine::doc::IDENTITY && body.placed_definition().is_none() {
+                    return (body.name.clone(), solidcraft_engine::render::view_bounds(&body.mesh_bounds()), Mat4::IDENTITY);
+                }
+                let (mesh, placement) = body.mesh_in_place();
+                let (bounds, frame) = if placement == body.source_transform {
+                    (solidcraft_engine::render::view_bounds(&mesh.bounds()), placement)
+                } else if let Some(inverse) = solidcraft_engine::doc::mat_inverse(&body.source_transform) {
+                    // A solid Move can bake its turn into the mesh. Bound that mesh in the body's
+                    // definition frame, before a world-axis box widens a diagonal stroke.
+                    let to_source = solidcraft_engine::doc::mat_mul(&inverse, &placement);
+                    let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
+                    for &point in &mesh.positions {
+                        bounds.add(solidcraft_engine::doc::apply_point(&to_source, point));
+                    }
+                    (bounds, body.source_transform)
+                } else {
+                    (solidcraft_engine::render::view_bounds(&mesh.bounds()), placement)
+                };
+                (body.name.clone(), bounds, Mat4(frame))
+            })
+            .collect();
+        cache.world = Some(world);
+        cache.view = None;
+    }
     if cache.view != Some(key) {
-        let limit = THIN_BODY_PX / pixels_per_point;
-        let bodies: std::collections::BTreeSet<String> =
-            body_bounds(app, &world).iter().filter(|(_, bounds)| screen_box_is_thin(&proj, bounds, limit)).map(|(name, _)| name.clone()).collect();
+        let limit = f64::from(THIN_BODY_PX / pixels_per_point);
+        let screen = Vec2::new(f64::from(rect.width()), f64::from(rect.height()));
+        let bodies: std::collections::BTreeSet<String> = cache
+            .bounds
+            .iter()
+            .filter(|(_, bounds, frame)| {
+                let projected = if *frame == Mat4::IDENTITY { vp } else { vp.mul(frame) };
+                projected.projects_box_within_strip(*bounds, screen, limit)
+            })
+            .map(|(name, _, _)| name.clone())
+            .collect();
         if bodies != *cache.bodies {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             bodies.hash(&mut hasher);
@@ -3418,45 +3462,6 @@ fn thin_edges(app: &SolveApp) -> (u64, std::sync::Arc<std::collections::BTreeSet
         cache.view = Some(key);
     }
     (cache.mask_key, cache.bodies.clone())
-}
-
-/// The box encloses the body in screen space. Checking spans normal to its
-/// projected edges catches diagonal strokes. A box crossing the eye plane
-/// keeps its edges because its projected corners cannot bound the image.
-fn screen_box_is_thin(proj: &Proj, bounds: &solidcraft_engine::geom::Aabb3, limit: f32) -> bool {
-    if bounds.is_empty() {
-        return false;
-    }
-    let mut corners = [Pos2::ZERO; 8];
-    let mut rect = Rect::NOTHING;
-    for (i, corner) in corners.iter_mut().enumerate() {
-        let [lo, hi] = [bounds.min, bounds.max];
-        let point = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
-        let Some(p) = proj.to_screen(point).filter(|p| p.is_finite()) else { return false };
-        *corner = p;
-        rect.extend_with(p);
-    }
-    if rect.width().min(rect.height()) <= limit {
-        return true;
-    }
-    let starts = if proj.cam.fov > 0.0 { 8 } else { 1 };
-    (0..3).any(|axis| {
-        let bit = 1 << axis;
-        (0..starts).filter(|i| i & bit == 0).any(|i| {
-            let origin = corners[i];
-            let edge = corners[i | bit] - origin;
-            let length = edge.length_sq();
-            if !length.is_finite() || length <= 1e-6 {
-                return false;
-            }
-            let normal = vec2(-edge.y, edge.x);
-            let (lo, hi) = corners
-                .iter()
-                .map(|&corner| normal.dot(corner - origin))
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
-            hi - lo <= limit * length.sqrt()
-        })
-    })
 }
 
 /// The scene of the shown bodies of `st` that `takes` (by their place in it) and nothing else,
@@ -3762,7 +3767,8 @@ fn body_scene(
                 simplified: app.viewport.simplified_edges.clone(),
                 edges_shared,
                 wire,
-                no_edges: no_edges || thin,
+                no_edges,
+                thin,
                 running_on: running_on.clone(),
             },
             None => BodyDraw {
@@ -3784,7 +3790,8 @@ fn body_scene(
                 simplified: app.viewport.simplified_edges.clone(),
                 edges_shared: false,
                 wire,
-                no_edges: no_edges || thin,
+                no_edges,
+                thin,
                 running_on,
             },
         };
@@ -16340,6 +16347,7 @@ mod tests {
             edges_shared: false,
             wire: false,
             no_edges: false,
+            thin: false,
             running_on: Default::default(),
         };
         let lines = |d: &BodyDraw| {

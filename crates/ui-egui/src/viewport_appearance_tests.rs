@@ -1242,7 +1242,14 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     app.cam.target = Vec3::new(25.0, 12.05, 1.61);
     app.cam.pitch = std::f64::consts::FRAC_PI_2;
     app.cam.roll = std::f64::consts::FRAC_PI_4;
-    for (distance, style, scale, ink_edge) in [(75.0, 0, 1.0, false), (7.5, 0, 1.0, true), (75.0, 2, 1.0, true), (75.0, 0, 2.0, true)] {
+    for (distance, style, scale, ink_edge, markers) in [
+        (75.0, 0, 1.0, false, false),
+        (7.5, 0, 1.0, true, false),
+        (75.0, 2, 1.0, true, false),
+        (75.0, 0, 2.0, true, false),
+        (75.0, 0, 1.0, false, true),
+    ] {
+        app.preferences.vertex_markers = markers;
         app.cam.distance = distance;
         app.ui.visual_style = style;
         app.viewport.set_pixels_per_point(scale);
@@ -1256,13 +1263,29 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
         };
         assert!(lines.iter().any(|line| !ink(line) && line_color(&scene, line)[3] != 0), "the board keeps its edges");
         assert_eq!(
-            lines.iter().any(|line| ink(line) && line_color(&scene, line)[3] != 0),
+            lines.iter().any(|line| ink(line) && line[..12] != line[12..24] && line_color(&scene, line)[3] != 0),
             ink_edge,
             "distance {distance}, style {style}, scale {scale}"
+        );
+        assert_eq!(
+            lines.iter().any(|line| ink(line) && line[..12] == line[12..24] && line_color(&scene, line)[3] != 0),
+            markers,
+            "vertex markers follow their setting even when a body's ordinary edges are suppressed"
         );
         if style == 0 {
             let vertices = scene.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>().0;
             assert!(vertices.iter().any(|vertex| vertex_color(&scene, vertex) == [255; 4]), "the stroke keeps its white faces");
         }
     }
+    app.cam.roll = 0.0;
+    app.run(
+        "solid.move",
+        json!({
+            "bodies": ["Ink"], "axis": [0,0,1], "origin": [25,12.05,0], "angle": "45 deg"
+        }),
+    )
+    .unwrap();
+    let (_, masked) = super::thin_edges(&app);
+    assert!(masked.contains("Ink"), "a model-space turn keeps the stroke thin");
+    assert!(!masked.contains("Board"), "the board keeps its edges");
 }
