@@ -11264,7 +11264,6 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
 /// count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
 fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Vec3 {
-    use solidcore_record::brep::Surface;
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let tol = size * 1e-5;
     // Fast path without tessellating display meshes: if `p` already lies on an exact planar face
@@ -11274,8 +11273,8 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> 
         if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(p) {
             continue;
         }
-        for (face, rec) in b.body.record().faces.iter().enumerate() {
-            if !matches!(rec.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
+        for face in 0..b.body.face_count() {
+            if kernel::face_label(&b.body, face) != kernel::FaceLabel::Plane {
                 continue;
             }
             let Some(face_plane) = b.body.planar_face(face) else { continue };
@@ -13501,7 +13500,6 @@ fn spline_hull_contains(surface: &solidcore_record::brep::Surface, p: Vec3, tol:
 /// directly on the B-rep's planar and flat-spline faces ([`solidcraft_kernel::Body::planar_face`]
 /// and [`solidcraft_kernel::Body::point_lies_on_face`]) without tessellating display meshes.
 fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) -> f64 {
-    use solidcore_record::brep::Surface;
     let n = plane.normal();
     let mut best = 0.0_f64;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
@@ -13510,9 +13508,9 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
         if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(*position) {
             continue;
         }
-        for (face, rec) in b.body.record().faces.iter().enumerate() {
-            match &rec.surface {
-                Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+        for face in 0..b.body.face_count() {
+            match kernel::face_label(&b.body, face) {
+                kernel::FaceLabel::Plane => {
                     let Some(face_plane) = b.body.planar_face(face) else { continue };
                     let c = face_plane.normal().dot(n);
                     if !(c > 0.1) {
@@ -13529,8 +13527,9 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
                         best = rise;
                     }
                 }
-                Surface::Spline { .. } | Surface::RationalSpline { .. } => {
-                    if !spline_hull_contains(&rec.surface, *position, tol) {
+                kernel::FaceLabel::Spline => {
+                    // The spline's control hull, a quick reject read from the record.
+                    if !b.body.record().faces.get(face).is_some_and(|rec| spline_hull_contains(&rec.surface, *position, tol)) {
                         continue;
                     }
                     if matches!(b.body.point_lies_on_face(face, *position, tol), Ok(Some(_)))
@@ -13545,7 +13544,7 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
                         }
                     }
                 }
-                _ => {}
+                kernel::FaceLabel::Other => {}
             }
         }
     }
