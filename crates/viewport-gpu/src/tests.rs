@@ -26,6 +26,61 @@ fn ok<T, E: std::fmt::Debug>(r: std::result::Result<T, E>) -> T {
     }
 }
 
+/// Several scopes catch errors: running out of memory is reported in preference to the validation
+/// errors a refused buffer causes (#4791), and `buffer_init` pads like `create_buffer_init`.
+#[test]
+fn out_of_memory_is_reported_before_secondary_validation_errors() {
+    let validation = || wgpu::Error::Validation { source: "invalid buffer".into(), description: "invalid buffer".into() };
+    let oom = || wgpu::Error::OutOfMemory { source: "refused".into() };
+    let picked = preferred_error([validation(), oom()]).map(|e| describe_error(&e));
+    assert_eq!(picked.as_deref(), Some("GPU out of memory"));
+    let picked = preferred_error([validation()]).map(|e| describe_error(&e));
+    assert!(picked.is_some_and(|m| m.contains("invalid buffer")));
+    assert!(preferred_error([]).is_none());
+    let Ok((_, device, _)) = open_headless(test_env::policy()) else { return };
+    let buffer = buffer_init(&device, "test", &[1, 2, 3], wgpu::BufferUsages::VERTEX);
+    assert_eq!(buffer.map(|b| b.size()).map_err(|e| e.to_string()), Ok(wgpu::COPY_BUFFER_ALIGNMENT));
+}
+
+/// [`buffer_write`]'s buffer holds what it was given, padded with zeros to whole words as
+/// [`buffer_init`]'s is, in the command buffers submitted after it.
+#[test]
+fn a_buffer_written_through_the_queue_holds_its_contents_padded() {
+    let Ok((_, device, queue)) = open_headless(test_env::policy()) else { return };
+    for contents in [&[][..], &[7][..], &[1, 2, 3, 4][..], &[1, 2, 3, 4, 5, 6][..]] {
+        let buffer = ok(buffer_write(&device, &queue, "test", contents, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC));
+        let mut want = contents.to_vec();
+        want.resize(contents.len().div_ceil(4).max(1) * 4, 0);
+        assert_eq!(buffer.size(), want.len() as u64);
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: buffer.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&buffer, 0, &read, 0, buffer.size());
+        queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(ok(read.slice(..).get_mapped_range()).to_vec(), want, "{contents:?}");
+    }
+}
+
+/// A buffer the device does not make is an error, as [`buffer_init`]'s is, whatever it was to hold:
+/// the scene upload then keeps the previous picture.
+#[test]
+fn a_buffer_the_device_refuses_is_an_error_when_written() {
+    let Ok((_, device, queue)) = open_headless(test_env::policy()) else { return };
+    let limit = device.limits().max_buffer_size;
+    // Only where asking for too much takes little memory here.
+    let Some(size) = usize::try_from(limit).ok().filter(|l| *l <= 512 << 20).and_then(|l| l.checked_add(4)) else { return };
+    let contents = vec![0; size];
+    assert!(buffer_write(&device, &queue, "test", &contents, wgpu::BufferUsages::VERTEX).is_err());
+    // The device goes on making buffers.
+    assert!(buffer_write(&device, &queue, "test", &[1, 2, 3, 4], wgpu::BufferUsages::VERTEX).is_ok());
+}
+
 #[test]
 fn the_hlsl_for_fxc_has_no_arrays_fxc_must_unroll_loops_for() {
     use naga::back::hlsl;
@@ -97,4 +152,113 @@ fn tessellation_without_vertices_does_not_dispatch() {
 fn tessellation_without_surfaces_does_not_dispatch() {
     let Some(gpu) = gpu() else { return };
     check_empty_tessellation(&gpu, &TessPlan::default());
+}
+
+#[test]
+fn a_regular_nurbs_patch_keeps_its_normal_with_nearly_parallel_tangents() {
+    let Some(gpu) = gpu() else { return };
+    let mut plan = TessPlan::default();
+    for rise in [5e-7, 1e-24] {
+        let surface = plan.surfaces.len() as u32;
+        plan.surfaces.push(EvalSurface::nurbs(
+            [1, 1],
+            [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            [2, 2],
+            vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, rise, 1.0], [2.0, 0.0, rise, 1.0]],
+        ));
+        plan.faces.push(solidcore_tess::FacePlan {
+            face: surface,
+            surface: Some(surface),
+            uv: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
+            ..Default::default()
+        });
+    }
+    let mesh = ok(gpu.evaluate(&plan));
+    assert_eq!(mesh.normals.len(), 6);
+    for normal in mesh.normals {
+        assert!(normal.x.abs() < 1e-5 && (normal.y + 1.0).abs() < 1e-5 && normal.z.abs() < 1e-5, "{normal:?}");
+    }
+}
+
+#[test]
+fn a_regular_boundary_normal_survives_large_inward_spacing() {
+    let Some(gpu) = gpu() else { return };
+    let mut plan = TessPlan::default();
+    for offset in [0.0, 1e6] {
+        let id = plan.surfaces.len() as u32;
+        plan.surfaces.push(EvalSurface::nurbs(
+            [1, 1],
+            [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            [2, 2],
+            vec![[offset, 0.0, 0.0, 1.0], [offset + 1.0, 0.0, 0.0, 1.0], [offset, 1.0, 0.0, 1.0], [offset + 1.0, 1.0, 1e6, 1.0]],
+        ));
+        plan.faces.push(solidcore_tess::FacePlan { face: id, surface: Some(id), uv: vec![[0.0, 0.0]], ..Default::default() });
+    }
+    let mesh = ok(gpu.evaluate(&plan));
+    assert_eq!(mesh.normals.len(), 2);
+    for normal in mesh.normals {
+        assert!(normal.x.abs() < 1e-6 && normal.y.abs() < 1e-6 && (normal.z - 1.0).abs() < 1e-6, "{normal:?}");
+    }
+}
+
+#[test]
+fn plan_validation_matches_the_packing_refusals() {
+    let plan = TessPlan {
+        surfaces: vec![EvalSurface::Plane {
+            origin: solidcore_tess::vec3(Vec3::ZERO),
+            du: solidcore_tess::vec3(Vec3::X),
+            dv: solidcore_tess::vec3(Vec3::Y),
+        }],
+        faces: vec![solidcore_tess::FacePlan { face: 7, surface: Some(0), ..Default::default() }],
+        ..Default::default()
+    };
+    assert!(validate_plan(&plan).is_ok());
+    assert!(PackedPlans::of(&[&plan]).is_ok());
+    for reason in ["pole", "fixed", "missing surface"] {
+        let mut refused = plan.clone();
+        let face = &mut refused.faces[0];
+        match reason {
+            "pole" => face.poles.push(solidcore_tess::PoleNode { node: 0, rule: solidcore_tess::PoleRule::Averaged }),
+            "fixed" => face.surface = None,
+            _ => face.surface = Some(1),
+        }
+        let check = validate_plan(&refused).unwrap_err();
+        let packed = PackedPlans::of(&[&refused]).unwrap_err();
+        assert_eq!(check.to_string(), packed.to_string(), "{reason}");
+        match reason {
+            "pole" => assert!(matches!(check, GpuError::PoleNodes { face: 7 })),
+            "fixed" => assert!(matches!(check, GpuError::Unsupported(_))),
+            _ => assert!(matches!(check, GpuError::Failed(_))),
+        }
+    }
+}
+
+/// The window device's request (`window_device_request`) on top of egui-wgpu's stock one: an
+/// adapter that meets the stock limits gets them unchanged, the request never asks for more than
+/// the adapter offers, and the device opens with it.
+#[test]
+fn the_window_device_request_fits_the_adapter_and_opens() {
+    let Ok((adapter, _, _)) = open_headless(test_env::policy()) else { return };
+    let offered = adapter.limits();
+    // egui-wgpu 0.37's own default request for this adapter.
+    let base_limits =
+        if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
+    let stock = wgpu::Limits { max_texture_dimension_2d: 8192, ..base_limits };
+    let base = wgpu::DeviceDescriptor { label: Some("egui wgpu device"), required_limits: stock.clone(), ..Default::default() };
+    let request = window_device_request(&adapter, base);
+    assert!(request.required_limits.check_limits(&offered), "asks for no more than the adapter offers");
+    if stock.check_limits(&offered) {
+        assert_eq!(request.required_limits, stock, "an adapter that meets the stock limits gets them as they are");
+    }
+    assert_eq!(
+        request.required_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
+        adapter.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    );
+    assert_eq!(request.required_features.contains(FLOAT_DEPTH_STENCIL), adapter.features().contains(FLOAT_DEPTH_STENCIL));
+    let (device, _) = ok(pollster::block_on(adapter.request_device(&request)));
+    if adapter.features().contains(FLOAT_DEPTH_STENCIL) {
+        let depth = depth_format(&device, true);
+        assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
+        assert!(view::reversed_depth(Some(depth)));
+    }
 }

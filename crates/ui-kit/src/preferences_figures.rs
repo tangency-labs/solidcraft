@@ -135,7 +135,7 @@ fn orientation_axes(y_up: bool) -> [(f32, f32, usize, &'static str); 3] {
 }
 
 /// Orientation uses the same 30-degree ground plane as the model cards, with unmistakable
-/// axis arrows and readable labels rather than an unrelated generic cube.
+/// axis arrows and readable labels rather than an unrelated generic box.
 pub fn paint_orientation(p: &Painter, rect: Rect, y_up: bool) {
     let t = Tokens::get();
     let c = Canvas { rect };
@@ -196,22 +196,18 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
     t.container_rect(&p, outer, t.radius_lg, t.control_fill, t.dialog_rule);
     let r = outer.shrink(t.space_8);
     let c = Canvas { rect: r };
-    p.rect(r, t.control_radius, t.viewport_top, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
+    // The view's own background, gradient and middle colour included (#9230), not just its top.
+    paint_view_background(&p, r, f32::from(t.control_radius), [t.viewport_top, t.viewport_bottom], t.viewport_middle);
+    p.rect_stroke(r, t.control_radius, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
     let inset = if state.compact { 0.0 } else { 4.0 };
     let gap = if state.compact { 0.0 } else { 3.0 };
     let ribbon_height = if state.labels { 16.0 } else { 10.0 };
     let top = inset + ribbon_height + gap;
     let bottom = 80.0 - inset;
-    let left_history = if state.history == 1 { 10.0 + gap } else { 0.0 };
-    let bx = inset + left_history;
+    let bx = inset;
     let bw = 30.0;
-    let browser_height = if state.history == 2 {
-        (bottom - top - gap) * 0.5
-    } else if state.history == 0 {
-        bottom - top - 10.0 - gap
-    } else {
-        bottom - top
-    };
+    let viewport_bottom = if state.history_in_browser { bottom } else { bottom - 10.0 - gap };
+    let browser_height = viewport_bottom - top;
     let panel = |x: f32, y: f32, w: f32, h: f32, label: &str, fill: Color32| {
         let rect = Rect::from_min_max(c.at(x, y), c.at(x + w, y + h));
         p.rect(rect, if state.compact { 0 } else { t.radius_sm }, fill, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
@@ -228,8 +224,7 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
         rect
     };
     panel(inset, inset, 120.0 - inset * 2.0, ribbon_height, "", t.toolbar);
-    let browser =
-        panel(bx, top, bw, browser_height, "Browser", if state.translucent && !state.compact { t.panel.gamma_multiply(0.60) } else { t.panel });
+    let browser = panel(bx, top, bw, browser_height, "Browser", t.panel);
     solidcraft_ui_registry::publish_rect("prefs:layout_preview:browser", browser);
     // A full row of quiet tool symbols, with label marks only when labels are enabled.
     let quiet = t.form_dim.lerp_to_gamma(t.viewport_top, 0.55);
@@ -249,39 +244,62 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
         }
     }
     let viewport_left = bx + bw + gap;
-    let viewport_bottom = if state.history == 0 { bottom - 10.0 - gap } else { bottom };
     let object_centre = c.at((viewport_left + 120.0 - inset) * 0.5, (top + viewport_bottom) * 0.5);
     crate::icons::glyphs::brand_mark_silhouette(&p, object_centre, c.width(22.0), quiet);
     p.circle_filled(c.at(110.0 - inset, top + 7.0), c.width(3.5), quiet);
-    let history = match state.history {
-        1 => Some(panel(inset, top, 10.0, bottom - top, "", t.selected_bg)),
-        2 => Some(panel(bx, top + browser_height + gap, bw, bottom - top - browser_height - gap, "History", t.selected_bg)),
-        // In the browser: no history panel of its own.
-        3 => None,
-        _ => Some(panel(inset, bottom - 10.0, 120.0 - inset * 2.0, 10.0, "History", t.selected_bg)),
-    };
-    if let Some(history) = history {
+    if !state.history_in_browser {
+        let history = panel(inset, bottom - 10.0, 120.0 - inset * 2.0, 10.0, "History", t.selected_bg);
         solidcraft_ui_registry::publish_rect("prefs:layout_preview:history", history);
     }
-    if let Some(history) = history.filter(|_| state.history == 1) {
-        // A single vertical mark reads as the narrow icon-only history rail.
-        p.line_segment(
-            [history.center_top() + vec2(0.0, t.space_8), history.center_bottom() - vec2(0.0, t.space_8)],
-            Stroke::new(2.0, t.form_primary),
-        );
-    }
-    // An open command dialog demonstrates its placement without another UI host.
-    // The left-column dialog stays below the Browser caption and above any History sharing
-    // that column. Its bounds belong to the Browser region, never to the full column height.
-    let (dialog_x, dialog_top, dialog_height) = if state.dialog_left {
-        (bx, top + 12.0, (browser_height - 12.0 - gap).max(0.0))
-    } else {
-        (120.0 - inset - bw, top, (viewport_bottom - top) * 0.65)
-    };
-    let dialog = panel(dialog_x, dialog_top, bw, dialog_height, "Dialogs", t.dialog_footer);
+    let dialog = panel(120.0 - inset - bw, top, bw, (viewport_bottom - top) * 0.65, "Dialogs", t.dialog_footer);
     solidcraft_ui_registry::publish_rect("prefs:layout_preview:dialog", dialog);
     solidcraft_ui_registry::publish_rect("prefs:layout_preview", outer);
     ui.interact(outer, ui.make_persistent_id("layout_preview_help"), egui::Sense::hover()).backing_on_hover_text(note);
+}
+
+/// A rounded `rect` filled the way the 3D view fills its background: `top` at the top edge,
+/// `bottom` at the bottom edge, through `middle` halfway down when given. One strip per row of
+/// the rounded outline (and one at the middle), so the colour is exact at every row.
+fn paint_view_background(p: &Painter, rect: Rect, radius: f32, [top, bottom]: [Color32; 2], middle: Option<Color32>) {
+    if !(rect.is_finite() && rect.width() > 0.0 && rect.height() > 0.0) {
+        return;
+    }
+    let radius = radius.clamp(0.0, rect.width().min(rect.height()) / 2.0);
+    let colour = |y: f32| {
+        let f = ((y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        match middle {
+            Some(m) if f <= 0.5 => top.lerp_to_gamma(m, f * 2.0),
+            Some(m) => m.lerp_to_gamma(bottom, f * 2.0 - 1.0),
+            None => top.lerp_to_gamma(bottom, f),
+        }
+    };
+    // How far the outline sits in from the sides at height `y`.
+    let inset = |y: f32| {
+        let d = (rect.top() + radius - y).max(y - (rect.bottom() - radius)).max(0.0);
+        radius - (radius * radius - d * d).max(0.0).sqrt()
+    };
+    const ARC: usize = 6;
+    let mut rows: Vec<f32> = (0..=ARC)
+        .flat_map(|i| {
+            let d = radius * (1.0 - (i as f32 / ARC as f32 * std::f32::consts::FRAC_PI_2).sin());
+            [rect.top() + radius - d, rect.bottom() - radius + d]
+        })
+        .chain([rect.top(), rect.center().y, rect.bottom()])
+        .collect();
+    rows.sort_by(f32::total_cmp);
+    rows.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    let mut mesh = egui::Mesh::default();
+    for (i, &y) in rows.iter().enumerate() {
+        let (x, c) = (inset(y), colour(y));
+        mesh.colored_vertex(egui::pos2(rect.left() + x, y), c);
+        mesh.colored_vertex(egui::pos2(rect.right() - x, y), c);
+        if i > 0 {
+            let n = 2 * i as u32;
+            mesh.add_triangle(n - 2, n - 1, n + 1);
+            mesh.add_triangle(n - 2, n + 1, n);
+        }
+    }
+    p.add(Shape::mesh(mesh));
 }
 
 #[allow(unused_imports, reason = "painted by the Preferences pages of #9875 to #9883")]
@@ -308,7 +326,7 @@ mod tests {
     fn live_layout_preview_follows_each_choice_in_both_themes() {
         use crate::LayoutPreview;
         let previous = solidcraft_theme::is_dark();
-        let baseline = LayoutPreview { compact: false, labels: true, history: 0, translucent: false, dialog_left: false };
+        let baseline = LayoutPreview { compact: false, labels: true, history_in_browser: false };
         for dark in [false, true] {
             solidcraft_theme::set_dark(dark);
             let draw = |state| {
@@ -324,21 +342,53 @@ mod tests {
             for state in [
                 LayoutPreview { compact: true, ..baseline },
                 LayoutPreview { labels: false, ..baseline },
-                LayoutPreview { history: 1, ..baseline },
-                LayoutPreview { history: 2, ..baseline },
-                LayoutPreview { history: 3, ..baseline },
-                LayoutPreview { translucent: true, ..baseline },
-                LayoutPreview { dialog_left: true, ..baseline },
+                LayoutPreview { history_in_browser: true, ..baseline },
             ] {
                 assert_ne!(original, draw(state), "each actual choice changes the schematic");
             }
-            let _ = draw(LayoutPreview { compact: false, labels: false, history: 2, translucent: true, dialog_left: true });
+            let _ = draw(baseline);
             let browser = solidcraft_ui_registry::rect_of("prefs:layout_preview:browser").unwrap();
             let history = solidcraft_ui_registry::rect_of("prefs:layout_preview:history").unwrap();
             let dialog = solidcraft_ui_registry::rect_of("prefs:layout_preview:dialog").unwrap();
-            assert!(browser.contains_rect(dialog), "the left-column dialog remains inside the Browser region");
-            assert!(!dialog.intersects(history), "the dialog cannot cover the Under browser History caption");
+            assert!(dialog.left() > browser.right(), "the floating editor opens at the right edge");
+            assert!(dialog.bottom() < history.top(), "the editor leaves the History strip visible");
         }
+        solidcraft_theme::set_dark(previous);
+    }
+
+    /// The layout preview shows the view's background as the view paints it (#9230): with a
+    /// gradient of the user's, its top, middle and bottom colours, the middle one halfway down,
+    /// in both themes.
+    #[test]
+    fn layout_preview_shows_the_views_own_gradient() {
+        use crate::LayoutPreview;
+        use egui::Color32;
+        let previous = solidcraft_theme::is_dark();
+        let (top, middle, bottom) = ([250, 200, 120], [90, 160, 60], [20, 40, 90]);
+        solidcraft_theme::set_viewport_background(Some(solidcraft_theme::ViewBackground { top, middle: Some(middle), bottom }));
+        for dark in [false, true] {
+            solidcraft_theme::set_dark(dark);
+            let ctx = crate::test_support::context();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(262.0);
+                super::paint_layout(ui, LayoutPreview { compact: false, labels: true, history_in_browser: false }, "Where the panels go");
+            });
+            output.textures_delta.clear();
+            let background = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == Color32::from_rgb(90, 160, 60)) => Some(mesh.clone()),
+                    _ => None,
+                })
+                .expect("the middle colour is painted");
+            let (high, low) = background.vertices.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v.pos.y), b.max(v.pos.y)));
+            let at = |y: f32| background.vertices.iter().filter(|v| (v.pos.y - y).abs() < 0.01).map(|v| v.color).collect::<Vec<_>>();
+            assert_eq!(at(high), vec![Color32::from_rgb(250, 200, 120); 2], "dark {dark}: the top colour at the top");
+            assert_eq!(at(low), vec![Color32::from_rgb(20, 40, 90); 2], "dark {dark}: the bottom colour at the bottom");
+            assert_eq!(at((high + low) / 2.0), vec![Color32::from_rgb(90, 160, 60); 2], "dark {dark}: the middle colour halfway down");
+        }
+        solidcraft_theme::set_viewport_background(None);
         solidcraft_theme::set_dark(previous);
     }
 

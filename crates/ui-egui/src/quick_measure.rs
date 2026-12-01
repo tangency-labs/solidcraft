@@ -5,11 +5,14 @@
 //! area.
 //! Computed off the window thread from a copy of the session ([`Session::measure_items`]) whenever
 //! the selection or the design changes; nothing shows while it computes, or for a selection with
-//! nothing to measure. A click copies the readout.
+//! nothing to measure. A click copies the readout; on two items' distance it also opens or closes
+//! their X, Y and Z distances (#24308), the Measure tool's ΔX, ΔY and ΔZ, drawn in the view as the
+//! Measure tool draws them.
 
 use crate::ui_kit::BackingTooltipExt as _;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_ui_text::tr_by_id;
 
 use crate::SolveApp;
 
@@ -23,6 +26,10 @@ pub struct QuickMeasure {
     key: Option<Key>,
     job: Option<std::sync::mpsc::Receiver<Option<Value>>>,
     result: Option<Value>,
+    /// The X, Y and Z distances are open (a click on the readout of a distance opens them).
+    details: bool,
+    /// Where the open X, Y and Z labels in the view were dragged, as the Measure tool's are.
+    pub(crate) labels: crate::canvas::MeasureLabels,
 }
 
 #[derive(Clone, PartialEq)]
@@ -35,8 +42,31 @@ struct Key {
 impl QuickMeasure {
     /// The readout as shown: each line a label and its value.
     pub(crate) fn lines(&self, app: &SolveApp) -> Vec<(String, String)> {
-        self.result.as_ref().map(|r| lines(app, r)).unwrap_or_default()
+        let Some(r) = &self.result else { return Vec::new() };
+        let mut rows = lines(app, r);
+        if self.details
+            && let Some((a, b)) = ends(r)
+        {
+            for (label, value) in crate::dialogs::AXIS_OFFSETS.into_iter().zip(crate::dialogs::axis_offsets(a, b)) {
+                rows.push((label.to_string(), crate::prefs::show_mm(app, value, 1)));
+            }
+        }
+        rows
     }
+
+    /// The measurement whose X, Y and Z distances are open, for the view to draw them.
+    pub(crate) fn details(&self) -> Option<&Value> {
+        self.result.as_ref().filter(|r| self.details && ends(r).is_some())
+    }
+}
+
+/// The two ends of a measured pair's distance, as the Measure tool shows it first; none for one
+/// item or a total.
+fn ends(r: &Value) -> Option<(solidcraft_kernel::api::Vec3, solidcraft_kernel::api::Vec3)> {
+    if r["items"].as_array().is_none_or(|items| items.len() != 2) {
+        return None;
+    }
+    crate::dialogs::shown_distance(r, None).map(|(_, _, a, b)| (a, b))
 }
 
 /// Is the readout wanted at all: the preference, a design shown, no Measure tool saying the same.
@@ -71,7 +101,7 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let key = Key { selection, doc: std::sync::Arc::as_ptr(&app.session.doc) as usize, revision: app.session.revision };
     if app.quick_measure.key.as_ref() != Some(&key) {
-        app.quick_measure = QuickMeasure { job: start(app, &key.selection), key: Some(key), result: None };
+        app.quick_measure = QuickMeasure { job: start(app, &key.selection), key: Some(key), ..QuickMeasure::default() };
     }
     if let Some(job) = &app.quick_measure.job {
         match job.try_recv() {
@@ -131,54 +161,59 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
 /// circumference, or an arc's length and angle), a slot's sizes, a straight edge's length, a face's
 /// area and perimeter, a point's position. The Measure tool lists the same.
 pub(crate) fn item_lines(app: &SolveApp, it: &Value) -> Vec<String> {
-    let tr = solidcraft_ui_text::tr;
-    let mm = |v: &Value| v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_default();
+    item_lines_with_units(app, it, false)
+}
+
+/// Measure can add a second unit to each dimensional item value.
+pub(crate) fn item_lines_with_units(app: &SolveApp, it: &Value, dual: bool) -> Vec<String> {
+    let mm = |v: &Value| v.as_f64().map(|x| crate::prefs::show_measure(app, x, 1, dual)).unwrap_or_default();
+    let component = |v: &Value| v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_default();
     let mut lines: Vec<String> = Vec::new();
     if it.get("diameter").is_some() {
         lines.push(format!("Ø  {}", mm(&it["diameter"])));
         lines.push(format!("R  {}", mm(&it["radius"])));
         if it.get("circumference").is_some() {
-            lines.push(format!("{}  {}", tr("Circumference"), mm(&it["circumference"])));
+            lines.push(format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])));
         } else if let Some(a) = it["angle_deg"].as_f64() {
-            lines.push(format!("{}  {}", tr("Arc length"), mm(&it["arc_length"])));
+            lines.push(format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])));
             lines.push(format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")));
         }
     }
     if let Some(sl) = it.get("slot") {
-        lines.push(format!("{}  {}", tr("Slot width"), mm(&sl["width"])));
-        lines.push(format!("{}  {}", tr("Centre to centre"), mm(&sl["center_distance"])));
-        lines.push(format!("{}  {}", tr("Overall length"), mm(&sl["overall_length"])));
+        lines.push(format!("{}  {}", tr!("Slot width"), mm(&sl["width"])));
+        lines.push(format!("{}  {}", tr!("Centre to centre"), mm(&sl["center_distance"])));
+        lines.push(format!("{}  {}", tr!("Overall length"), mm(&sl["overall_length"])));
     }
     let round = it.get("diameter").is_some();
     match it["type"].as_str() {
-        Some("edge" | "sketch_curve") if !round => lines.push(format!("{}  {}", tr("Length"), mm(&it["length_mm"]))),
+        Some("edge" | "sketch_curve") if !round => lines.push(format!("{}  {}", tr!("Length"), mm(&it["length_mm"]))),
         Some("face" | "profile") => {
-            lines.push(format!("{}  {}", tr("Area"), crate::prefs::show_mm(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2)));
+            lines.push(format!("{}  {}", tr_by_id("Area"), crate::prefs::show_measure(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2, dual)));
             for (id, key) in [
                 ("measure.perimeter", "perimeter_mm"),
                 ("measure.perimeter_outer", "outer_perimeter_mm"),
                 ("measure.perimeter_inner", "inner_perimeter_mm"),
             ] {
                 if it.get(key).is_some() {
-                    lines.push(format!("{}  {}", tr(id), mm(&it[key])));
+                    lines.push(format!("{}  {}", tr_by_id(id), mm(&it[key])));
                 }
             }
         }
         Some("vertex" | "sketch_point" | "point") => {
             let p = &it["position"];
-            lines.push(format!("{}  {}, {}, {}", tr("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
         }
         Some("plane") => {
             let p = &it["point"];
-            lines.push(format!("{}  {}, {}, {}", tr("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
             let n = &it["normal"];
-            lines.push(format!("Normal  {}, {}, {}", mm(&n[0]), mm(&n[1]), mm(&n[2])));
+            lines.push(format!("Normal  {}, {}, {}", component(&n[0]), component(&n[1]), component(&n[2])));
         }
         Some("axis") => {
             let p = &it["origin"];
-            lines.push(format!("{}  {}, {}, {}", tr("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
             let d = &it["direction"];
-            lines.push(format!("Direction  {}, {}, {}", mm(&d[0]), mm(&d[1]), mm(&d[2])));
+            lines.push(format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])));
         }
         _ => {}
     }
@@ -191,8 +226,8 @@ pub(crate) fn centre_distance_label(r: &Value) -> &'static str {
     let is_circle = |item: &Value| item.get("round").and_then(Value::as_str) == Some("circle");
     let is_line = |item: &Value| matches!(item.get("type").and_then(Value::as_str), Some("edge" | "sketch_curve")) && item.get("round").is_none();
     match r["items"].as_array().map(Vec::as_slice) {
-        Some([a, b]) if (is_circle(a) && is_line(b)) || (is_circle(b) && is_line(a)) => solidcraft_ui_text::tr("measure.line_to_centre"),
-        _ => solidcraft_ui_text::tr("Centre to centre"),
+        Some([a, b]) if (is_circle(a) && is_line(b)) || (is_circle(b) && is_line(a)) => tr!("measure.line_to_centre"),
+        _ => tr!("Centre to centre"),
     }
 }
 
@@ -205,8 +240,8 @@ fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
     if let Some(n) = r["count"].as_u64() {
         let n = n.to_string();
         return match (r["total_length_mm"].as_f64(), r["total_area_mm2"].as_f64()) {
-            (Some(l), _) => vec![(solidcraft_ui_text::format("measure.quick_edges", &[("count", &n)]), crate::prefs::show_mm(app, l, 1))],
-            (_, Some(a)) => vec![(solidcraft_ui_text::format("measure.quick_faces", &[("count", &n)]), crate::prefs::show_mm(app, a, 2))],
+            (Some(l), _) => vec![(tr!("measure.quick_edges", count = &n), crate::prefs::show_mm(app, l, 1))],
+            (_, Some(a)) => vec![(tr!("measure.quick_faces", count = &n), crate::prefs::show_mm(app, a, 2))],
             _ => Vec::new(),
         };
     }
@@ -240,10 +275,20 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
     let font = egui::FontId::proportional(t.font_label);
     let pad = egui::vec2(t.space_8, t.space_4);
     let gap = t.space_8;
+    // The X, Y and Z rows in the colours of their paths in the view.
+    let axes = [t.axis_x, t.axis_y, t.axis_z];
+    let label_color = |label: &str| {
+        crate::dialogs::AXIS_OFFSETS
+            .iter()
+            .position(|axis| *axis == label)
+            .and_then(|i| axes.get(i))
+            .map_or(t.text_dim, |c| c.lerp_to_gamma(t.text, 0.25))
+    };
     let galleys: Vec<_> = rows
         .iter()
         .map(|(label, value)| {
-            (painter.layout_no_wrap(label.clone(), font.clone(), t.text_dim), painter.layout_no_wrap(value.clone(), font.clone(), t.text))
+            let color = label_color(label);
+            (painter.layout_no_wrap(label.clone(), font.clone(), color), painter.layout_no_wrap(value.clone(), font.clone(), t.text))
         })
         .collect();
     let label_w = galleys.iter().map(|(l, _)| l.size().x).fold(0.0, f32::max);
@@ -263,9 +308,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
     if !view.contains_rect(r) {
         return None;
     }
-    let response = ui
-        .interact(r, egui::Id::unique("sc_quick_measure"), egui::Sense::click())
-        .backing_on_hover_text(solidcraft_ui_text::tr("measure.quick_copy"));
+    let pair = app.quick_measure.result.as_ref().and_then(ends).is_some();
+    let tip = if pair { tr!("measure.quick_copy_xyz") } else { tr!("measure.quick_copy") };
+    let response = ui.interact(r, egui::Id::unique("sc_quick_measure"), egui::Sense::click()).backing_on_hover_text(tip);
     crate::scenario::publish_rect("measure:quick", r);
     painter.rect_filled(r, t.radius_sm, if response.hovered() { t.hover } else { t.overlay });
     painter.rect_stroke(r, t.radius_sm, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
@@ -275,13 +320,19 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
         painter.galley(egui::pos2(r.right() - pad.x - value.size().x, y), value, t.text);
     }
     if response.clicked() {
-        let text = rows
+        if pair {
+            app.quick_measure.details = !app.quick_measure.details;
+            app.quick_measure.labels = Default::default();
+        }
+        let text = app
+            .quick_measure
+            .lines(app)
             .iter()
             .map(|(label, value)| if label.is_empty() { value.clone() } else { format!("{label} {value}") })
             .collect::<Vec<_>>()
             .join("\n");
         ui.ctx().copy_text(text);
-        app.set_status(solidcraft_ui_text::tr("measure.quick_copied"), false);
+        app.set_status(tr!("measure.quick_copied"), false);
     }
     Some(r)
 }

@@ -9,8 +9,11 @@
 //! lints, profiles, patches (made absolute) and external dependencies but none of its path
 //! dependencies except the copied shared crates and the vendored solidcore kernel's crates (under
 //! `solidcore/`, made absolute: shared crates may depend on solidcore, which is published on its
-//! own), and runs `cargo test --workspace` there with the repository's Cargo.lock. A dependency on
-//! any other workspace crate is then simply missing, so the build fails, which is the point.
+//! own), and runs `cargo test --profile ci -p <crate>` there with the repository's Cargo.lock. A
+//! dependency on any other workspace crate is then simply missing, so the build fails, which is
+//! the point. Only the crate itself is tested there, since each shared crate copied along with it
+//! is tested in a scratch workspace of its own, and with the `ci` profile, the one the rest of
+//! `cargo xtask ci` and GitHub CI build tests with.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -67,13 +70,17 @@ pub fn run(root: &Path) -> Result<(), String> {
         let manifest = scratch_manifest(root, &root_manifest, &members, &shared_dirs)?;
         let text = toml::to_string(&manifest).map_err(|e| format!("{name}: scratch Cargo.toml: {e}"))?;
         write(&scratch.join("Cargo.toml"), &text)?;
+        // The scratch manifest is made from the root one: it is as new as that, so a build kept in
+        // the target directory (CI's target/ disk) stays fresh while the root manifest is unchanged.
+        same_time(&root.join("Cargo.toml"), &scratch.join("Cargo.toml"))?;
         let lock = root.join("Cargo.lock");
         if lock.is_file() {
             std::fs::copy(&lock, scratch.join("Cargo.lock")).map_err(|e| format!("{}: {e}", lock.display()))?;
+            same_time(&lock, &scratch.join("Cargo.lock"))?;
         }
         let mut c = crate::cargo();
-        c.current_dir(&scratch).env("CARGO_TARGET_DIR", root.join(SCRATCH_TARGET)).args(["test", "--workspace"]);
-        crate::run(c, &format!("cargo test --workspace (shared crate {name} on its own: {})", members.join(", ")))
+        c.current_dir(&scratch).env("CARGO_TARGET_DIR", root.join(SCRATCH_TARGET)).args(["test", "--profile", "ci", "-p", name]);
+        crate::run(c, &format!("cargo test --profile ci -p {name} (shared crate {name} on its own: {})", members.join(", ")))
             .map_err(|e| format!("shared crate {name} does not build and test on its own: {e}"))?;
     }
     println!("shared: {} shared crate(s) build and test on their own", shared.len());
@@ -330,9 +337,19 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
             }
         } else {
             std::fs::copy(&src, &dest).map_err(|e| format!("{} -> {}: {e}", src.display(), dest.display()))?;
+            same_time(&src, &dest)?;
         }
     }
     Ok(())
+}
+
+/// Give `dest` the modification time of `src`. Cargo decides what to rebuild by comparing a
+/// source's time with its artefact's, and a copy is new: without this every scratch workspace was
+/// compiled from scratch on every run, even over a target directory that held the same build.
+fn same_time(src: &Path, dest: &Path) -> Result<(), String> {
+    let modified = std::fs::metadata(src).and_then(|m| m.modified()).map_err(|e| format!("{}: {e}", src.display()))?;
+    let file = std::fs::OpenOptions::new().write(true).open(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    file.set_modified(modified).map_err(|e| format!("{}: {e}", dest.display()))
 }
 
 fn read_toml(path: &Path) -> Result<toml::Table, String> {
@@ -428,7 +445,8 @@ mod tests {
         assert!(deps.contains_key("serde") && !deps.contains_key("solidcraft-engine"));
         assert_eq!(path_of(&deps["solidcraft-ui-registry"]), Some("ui-registry"));
         let tess = path_of(&deps["solidcore-tess"]).unwrap();
-        assert!(Path::new(tess).is_absolute() && tess.ends_with("solidcore/crates/solidcore-tess"), "{tess}");
+        // By components: on Windows the path reads `\?\C:\...\solidcore\crates\solidcore-tess`.
+        assert!(Path::new(tess).is_absolute() && Path::new(tess).ends_with("solidcore/crates/solidcore-tess"), "{tess}");
         assert!(ws.contains_key("package") && ws.contains_key("lints") && m.contains_key("profile"));
         let winit = path_of(&m["patch"]["crates-io"]["winit"]).unwrap();
         assert!(Path::new(winit).is_absolute() && winit.ends_with("vendor/winit"));

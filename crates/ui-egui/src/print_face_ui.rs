@@ -57,7 +57,7 @@ pub(crate) fn toggle(app: &mut SolveApp) {
         _ => None,
     };
     let Some((face, body, index)) = picked else {
-        app.set_status(solidcraft_ui_text::tr("ui.print_face_pick"), true);
+        app.set_status(tr!("ui.print_face_pick"), true);
         return;
     };
     let clear = is_print_face(app, &body, index);
@@ -218,7 +218,7 @@ mod tests {
         app.start("body.print_face");
         // The design's text with its print face, as an older version or a kept save wrote it.
         assert!(app.session.doc.print_faces.contains_key("Block"));
-        let text = String::from_utf8(solidcraft_engine::io::write_design(&app.session.doc)).unwrap();
+        let text = String::from_utf8(solidcraft_engine::io::write_design(&app.session.doc).unwrap()).unwrap();
         crate::documents::import(&mut app, &json!({"text": text})).unwrap();
         assert!(app.session.doc.print_faces.is_empty(), "imported without its print face");
         assert!(!app.session.is_dirty(), "dropping it is not an unsaved change");

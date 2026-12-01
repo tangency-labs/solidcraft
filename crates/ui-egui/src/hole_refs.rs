@@ -9,13 +9,19 @@
 //! part changes; Edit Feature picks the edges again where they are now. A Cylinder takes the same
 //! references for its base centre (#6380): its window picks the face it stands on (or takes the
 //! one selected before it opened), then the edges.
+//!
+//! A circle or arc edge picked as Reference 1 (#18047) places the hole on its centre instead:
+//! Distance 1 and Reference 2 make way for Offset X and Y (both 0 when it is picked, so the hole
+//! jumps onto the centre), measured in the circle's frame
+//! ([`solidcraft_engine::doc::hole_reference::circle_frame`]). Typing an offset moves the hole;
+//! moving the hole measures the offsets again. OK sends it as `{circle, offset}`.
 
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::doc::HoleReference;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::hole_reference::{ReferenceFrame, on_reference_face, reference_frame};
+use solidcraft_engine::doc::hole_reference::{CircleFrame, ReferenceFrame, circle_frame, on_reference_face, reference_frame};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
 
@@ -30,6 +36,8 @@ use solidcraft_theme::Tokens;
 pub(crate) const REFERENCES: [&str; 2] = ["Reference 1", "Reference 2"];
 /// Each reference edge's distance row (and its box on the canvas).
 pub(crate) const DISTANCES: [&str; 2] = ["Distance 1", "Distance 2"];
+/// A reference circle's offset rows (#18047).
+pub(crate) const OFFSETS: [&str; 2] = ["Offset X", "Offset Y"];
 
 /// The distances typed for the reference edges, what they were last worked out for, the face's
 /// frame for the picked edges, and the distance whose canvas box takes the keyboard next (a
@@ -45,6 +53,32 @@ pub struct Refs {
     seen: Option<Seen>,
     frame: Option<Framed>,
     focus: Option<usize>,
+    /// With a circle or arc as Reference 1 (#18047): the place's offset from its centre, X and Y.
+    pub offset: [String; 2],
+    /// The model-space text each offset was measured or saved as, while its field still shows
+    /// the rounded form in `offset_shown`, as for the distances.
+    offset_exact: [Option<String>; 2],
+    offset_shown: [Option<String>; 2],
+    circled: Option<Circled>,
+    seen_circle: Option<SeenCircle>,
+}
+
+/// The circle frame found for Reference 1 (none when it is not a circle), and what it was found
+/// for: the design's revision, the place and the edge.
+#[derive(Clone, Debug, PartialEq)]
+struct Circled {
+    revision: u64,
+    place: Vec3,
+    edge: Vec3,
+    frame: Option<CircleFrame>,
+}
+
+/// The place, circle and offsets the dialog last had in step.
+#[derive(Clone, Debug, PartialEq)]
+struct SeenCircle {
+    place: Vec3,
+    edge: Vec3,
+    offset: [String; 2],
 }
 
 /// The text that drives the model for reference `k`: the exact measured value while the field
@@ -53,6 +87,25 @@ fn model_text(refs: &Refs, k: usize) -> Option<&str> {
     match (refs.exact.get(k).and_then(Option::as_deref), refs.shown.get(k).and_then(Option::as_deref)) {
         (Some(exact), Some(shown)) if refs.distance.get(k).is_some_and(|d| d == shown) => Some(exact),
         _ => refs.distance.get(k).map(String::as_str),
+    }
+}
+
+/// The text that drives the model for offset `k`: as [`model_text`] for the distances.
+fn offset_text(refs: &Refs, k: usize) -> &str {
+    let typed = refs.offset.get(k).map_or("", |t| t.trim());
+    match (refs.offset_exact.get(k).and_then(Option::as_deref), refs.offset_shown.get(k).and_then(Option::as_deref)) {
+        (Some(exact), Some(shown)) if typed == shown.trim() => exact,
+        _ => typed,
+    }
+}
+
+/// Offset `k` shown at the document's precision, its exact model text kept until it is edited.
+fn set_offset(s: &Session, refs: &mut Refs, k: usize, exact: String, value: f64, decimals: u8) {
+    let shown = crate::prefs::format_length(value, &s.doc.units, decimals);
+    if let (Some(slot), Some(e), Some(sh)) = (refs.offset.get_mut(k), refs.offset_exact.get_mut(k), refs.offset_shown.get_mut(k)) {
+        *slot = shown.clone();
+        *e = Some(exact);
+        *sh = Some(shown);
     }
 }
 
@@ -158,20 +211,16 @@ fn edges(d: &Dialog) -> [Option<Vec3>; 2] {
     })
 }
 
-/// A point `[x, y, z]` of a dialog's stored parameters.
-fn vec3(v: &Value) -> Option<Vec3> {
-    let a = v.as_array()?;
-    let c = |i: usize| a.get(i).and_then(Value::as_f64).filter(|x| x.is_finite());
-    (a.len() == 3).then(|| Some(Vec3::new(c(0)?, c(1)?, c(2)?))).flatten()
-}
-
 /// The way the hole drills at `at`: as it was made (editing), else into the face there. A
 /// cylinder's: into the face it stands on, against its axis.
 fn direction(s: &Session, d: &Dialog, at: Vec3) -> Option<Vec3> {
     if let Kind::Primitive { at: Some((_, normal)), .. } = &d.kind {
         return normal.map(|n| -n);
     }
-    d.extra.get("direction").and_then(vec3).or_else(|| solidcraft_engine::doc::hole_direction_at(&crate::open_meshing::session_world(s), at, &[]))
+    d.extra
+        .get("direction")
+        .and_then(|v| crate::dialogs::axis_now(s, v))
+        .or_else(|| solidcraft_engine::doc::hole_direction_at(&crate::open_meshing::session_world(s), at, &[]))
 }
 
 /// The face's frame at the place for the picked edges (and which reference inputs they are), found
@@ -205,6 +254,92 @@ fn framed(s: &Session, d: &Dialog, at: Vec3, edges: [Option<Vec3>; 2]) -> Option
     })
 }
 
+/// The frame of the circle or arc picked as Reference 1 (#18047), found again only when the
+/// design, the place or the edge change; `None` when Reference 1 is not a circle the hole can sit
+/// on.
+pub(crate) fn circle(s: &Session, d: &mut Dialog) -> Option<CircleFrame> {
+    if !takes(d) {
+        return None;
+    }
+    let at = place(d)?;
+    let edge = edges(d)[0]?;
+    if let Some(c) = &refs(d)?.circled
+        && c.revision == s.revision
+        && c.place == at
+        && c.edge == edge
+    {
+        return c.frame.clone();
+    }
+    let found = direction(s, d, at).and_then(|dir| circle_frame(&crate::open_meshing::session_world(s), at, dir, (edge, None), true).ok());
+    if let Some(refs) = refs_mut(d) {
+        refs.circled = Some(Circled { revision: s.revision, place: at, edge, frame: found.clone() });
+    }
+    found
+}
+
+/// Whether Reference 1 was a circle when the dialog last checked (see [`circle`], which `sync`
+/// runs before the commands are made).
+fn circled(d: &Dialog) -> bool {
+    let edge = edges(d)[0];
+    refs(d).and_then(|r| r.circled.as_ref()).is_some_and(|c| c.frame.is_some() && Some(c.edge) == edge)
+}
+
+/// The offsets typed, each as a length the model reads (an empty box is 0).
+fn offset_values(s: &Session, refs: &Refs) -> Option<[f64; 2]> {
+    let mut out = [0.0; 2];
+    for (k, v) in out.iter_mut().enumerate() {
+        let t = offset_text(refs, k);
+        *v = if t.is_empty() { 0.0 } else { s.doc.eval(t, ValueKind::Length).ok()? };
+    }
+    Some(out)
+}
+
+/// Keep a reference circle's offsets and the place in step: a new circle puts the place on its
+/// centre (offsets 0), a typed offset moves the place there, a moved place is measured.
+fn sync_circle(s: &Session, d: &mut Dialog, c: &CircleFrame, at: Vec3, decimals: u8) {
+    // A circle is the only reference: Reference 2 is hidden, so a pick that would go there (the
+    // dialog moves on to it after Reference 1) goes to Reference 1 instead.
+    if let Some(second) = d.inputs.iter().position(|i| i.label == REFERENCES[1]) {
+        d.inputs[second].items.clear();
+        if d.active == second
+            && let Some(first) = d.inputs.iter().position(|i| i.label == REFERENCES[0])
+        {
+            d.active = first;
+        }
+    }
+    let Some(edge) = edges(d)[0] else { return };
+    let Some(refs) = refs_mut(d) else { return };
+    let mut to = at;
+    match refs.seen_circle.as_ref() {
+        Some(sn) if sn.edge == edge && sn.place == at => {
+            if sn.offset != refs.offset
+                && let Some(p) = offset_values(s, refs).and_then(|o| c.place(o).ok())
+            {
+                to = p;
+            }
+        }
+        Some(sn) if sn.edge == edge => {
+            // The fields show the document's precision; the model keeps the measured offsets
+            // until the user edits a field.
+            for (k, v) in c.offset_of(at).into_iter().enumerate() {
+                let v = if v.abs() < 1e-9 { 0.0 } else { v };
+                set_offset(s, refs, k, crate::length_input::model(&s.doc, v), v, decimals);
+            }
+        }
+        // A new circle: on its centre.
+        _ => {
+            refs.offset = std::array::from_fn(|_| crate::prefs::format_length(0.0, &s.doc.units, decimals));
+            refs.offset_exact = [None, None];
+            refs.offset_shown = [None, None];
+            to = c.centre;
+        }
+    }
+    refs.seen_circle = Some(SeenCircle { place: to, edge, offset: refs.offset.clone() });
+    if to != at {
+        set_place(d, to);
+    }
+}
+
 /// Let go of the reference edges the place cannot be measured from any more (after a move to
 /// another body, say), as the command would refuse them; the others are kept and measured again.
 pub(crate) fn keep_reachable(s: &Session, d: &mut Dialog) {
@@ -213,7 +348,7 @@ pub(crate) fn keep_reachable(s: &Session, d: &mut Dialog) {
     let world = crate::open_meshing::session_world(s);
     for (k, edge) in edges(d).into_iter().enumerate() {
         let Some(p) = edge else { continue };
-        if reference_frame(&world, at, dir, &[(p, None)], true).is_ok() {
+        if reference_frame(&world, at, dir, &[(p, None)], true).is_ok() || (k == 0 && circle_frame(&world, at, dir, (p, None), true).is_ok()) {
             continue;
         }
         if let Some(inp) = REFERENCES.get(k).and_then(|label| d.inputs.iter_mut().find(|i| i.label == *label)) {
@@ -303,13 +438,21 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog, decimals: u8) {
         return;
     }
     cylinder_place(s, d);
-    let edges = edges(d);
     let Some(at) = place(d) else {
         if let Some(refs) = refs_mut(d) {
             refs.seen = None;
+            refs.seen_circle = None;
         }
         return;
     };
+    if let Some(c) = circle(s, d) {
+        sync_circle(s, d, &c, at, decimals);
+        return;
+    }
+    if let Some(refs) = refs_mut(d) {
+        refs.seen_circle = None;
+    }
+    let edges = edges(d);
     let framed = frame(s, d);
     let Some(refs) = refs_mut(d) else { return };
     let mut to = at;
@@ -360,11 +503,30 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog, decimals: u8) {
 /// the row below it once it is picked. Whether Enter was pressed in a distance.
 pub(crate) fn input_rows(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: crate::prefs::OriginPlaneNames, decimals: u8) -> bool {
     let mut enter = false;
+    let on_circle = circle(s, d).is_some();
     for i in 0..d.inputs.len() {
+        // A circle is the only reference: no Reference 2 beside it.
+        if on_circle && d.inputs.get(i).is_some_and(|inp| inp.label == REFERENCES[1]) {
+            continue;
+        }
         crate::dialogs::input_rows_range(d, ui, s, names, i..i + 1);
         let Some(k) = d.inputs.get(i).filter(|inp| !inp.items.is_empty()).and_then(|inp| REFERENCES.iter().position(|l| *l == inp.label)) else {
             continue;
         };
+        if on_circle {
+            if let Some(refs) = refs_mut(d) {
+                for (k, label) in OFFSETS.iter().enumerate() {
+                    enter |= crate::ui_kit::expr_row(ui, label, &mut refs.offset[k]);
+                    // The field no longer shows the saved or measured value: the user now owns
+                    // what drives it, also when it is typed back to the rounded form.
+                    if refs.offset_shown[k].as_deref().is_some_and(|shown| shown != refs.offset[k].as_str()) {
+                        refs.offset_exact[k] = None;
+                        refs.offset_shown[k] = None;
+                    }
+                }
+            }
+            continue;
+        }
         let mut keyboard = None;
         if let Some(refs) = refs_mut(d)
             && let (Some(label), Some(value)) = (DISTANCES.get(k), refs.distance.get_mut(k))
@@ -393,11 +555,19 @@ pub(crate) fn input_rows(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: 
 /// The `references` OK sends: each picked edge (a point on it) with its distance.
 pub(crate) fn params(d: &Dialog) -> Vec<Value> {
     let Some(refs) = refs(d).filter(|_| takes(d)) else { return Vec::new() };
+    if circled(d)
+        && let Some(p) = edges(d)[0]
+    {
+        let offset: Vec<&str> = (0..2).map(|k| offset_text(refs, k)).map(|t| if t.is_empty() { "0" } else { t }).collect();
+        return vec![json!({"circle": [p.x, p.y, p.z], "offset": offset})];
+    }
     edges(d)
         .iter()
         .enumerate()
         .filter_map(|(k, e)| {
-            let distance = model_text(refs, k)?;
+            // An edge with no distance (a circular edge has no line to measure from) places
+            // nothing; sending its empty box would make the command refuse the whole hole.
+            let distance = model_text(refs, k).filter(|t| !t.trim().is_empty())?;
             e.map(|p| json!({"edge": [p.x, p.y, p.z], "distance": distance.trim()}))
         })
         .collect()
@@ -410,6 +580,12 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference],
         return;
     }
     let Some(at) = place(d) else { return };
+    if let [r] = references
+        && let Some(o) = &r.circle
+    {
+        restore_circle(s, d, r.edge.0, o, names.first().map(String::as_str), decimals);
+        return;
+    }
     let st = crate::open_meshing::session_world(s);
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(k, r)| (r.edge.0, names.get(k).map(String::as_str))).collect();
     let found = direction(s, d, at).and_then(|dir| reference_frame(&st, at, dir, &edges, false).ok());
@@ -466,6 +642,49 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference],
     }
 }
 
+/// Editing a hole (or a cylinder) on a reference circle (#18047): the circle picked again where it
+/// is now, its offsets, and the place where they put it now.
+fn restore_circle(s: &Session, d: &mut Dialog, edge: Vec3, offset: &solidcraft_engine::doc::CircleOffset, name: Option<&str>, decimals: u8) {
+    let Some(at) = place(d) else { return };
+    let st = crate::open_meshing::session_world(s);
+    let found = direction(s, d, at).and_then(|dir| circle_frame(&st, at, dir, (edge, name), false).ok());
+    let sel = found.as_ref().and_then(|c| {
+        let m = st.body(&c.body)?.mesh();
+        let point = crate::selection::polyline_mid(m.edges.get(c.edge)?);
+        Some(Sel::Edge { body: c.body.clone(), index: c.edge, point })
+    });
+    let sel = sel.or_else(|| nearest_edge(s, at, edge));
+    let picked = match &sel {
+        Some(Sel::Edge { point, .. }) => Some(*point),
+        _ => None,
+    };
+    if let Some(sel) = sel
+        && let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == REFERENCES[0])
+    {
+        inp.items = vec![sel];
+    }
+    let Some(refs) = refs_mut(d) else { return };
+    // A literal offset shows at the document's precision; its exact value stays for the model.
+    // An expression stays as written, since rounding it would break its parameters.
+    for (k, e) in [&offset.x, &offset.y].into_iter().enumerate() {
+        let t = e.to_string();
+        match solidcraft_engine::doc::expr::is_literal(&t).then(|| s.doc.eval(&t, ValueKind::Length).ok()).flatten() {
+            Some(v) => set_offset(s, refs, k, t, v, decimals),
+            None => {
+                refs.offset[k] = t;
+                refs.offset_exact[k] = None;
+                refs.offset_shown[k] = None;
+            }
+        }
+    }
+    let to = found.as_ref().and_then(|c| offset_values(s, refs).and_then(|o| c.place(o).ok())).unwrap_or(at);
+    if let Some(edge) = picked {
+        refs.circled = None;
+        refs.seen_circle = Some(SeenCircle { place: to, edge, offset: refs.offset.clone() });
+    }
+    set_place(d, to);
+}
+
 /// The edge of the body under `at` nearest `p`, picked at `p` (a reference edge that is not
 /// found as it was made: OK then reports why).
 fn nearest_edge(s: &Session, at: Vec3, p: Vec3) -> Option<Sel> {
@@ -480,15 +699,35 @@ fn nearest_edge(s: &Session, at: Vec3, p: Vec3) -> Option<Sel> {
 /// The reference distances on the canvas: a dimension from each edge to the hole's centre, and a
 /// box beside it to type the distance in. Whether a box took the keyboard (a newly picked edge's),
 /// which the dialog's main value then leaves to it.
-pub(crate) fn canvas(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> bool {
+pub(crate) fn canvas(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    d: &mut Dialog,
+    box_place: crate::canvas::BoxPlace<'_>,
+) -> bool {
     if !takes(d) {
         return false;
     }
     let Some(at) = place(d) else { return false };
-    let Some((f, picked)) = frame(&app.session, d) else { return false };
-    let mut took = false;
     let t = Tokens::get();
     let px = 2.0 * app.cam.half_height() / f64::from(proj.rect.height().max(1.0));
+    // A reference circle: a mark on its centre, and a dimension to the hole when it is offset.
+    if let Some(c) = circle(&app.session, d) {
+        if let Some(m) = proj.to_screen(c.centre) {
+            let arm = 7.0;
+            painter.line_segment([m - vec2(arm, 0.0), m + vec2(arm, 0.0)], Stroke::new(1.2, t.dimension));
+            painter.line_segment([m - vec2(0.0, arm), m + vec2(0.0, arm)], Stroke::new(1.2, t.dimension));
+            // Drawn once the hole is two pixels off the centre on screen.
+            if let Some(b) = proj.to_screen(at).filter(|b| (*b - m).length() > 2.0) {
+                dimension(painter, m, b, t.dimension);
+            }
+        }
+        return false;
+    }
+    let Some((f, picked)) = frame(&app.session, d) else { return false };
+    let mut took = false;
     let centre = f.onto_plane(at);
     for (line, k) in f.lines.iter().zip(&picked) {
         let foot = line.foot(centre);
@@ -507,17 +746,13 @@ pub(crate) fn canvas(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter,
             took = true;
         }
         let Some(value) = refs.distance.get_mut(*k) else { continue };
-        let at = box_beyond(a, b);
-        let r = crate::canvas::value_box_in(
-            ui,
-            (egui::Id::unique(("sc_hole_ref_area", *k)), egui::Id::unique(("sc_hole_ref", *k))),
-            label,
-            value,
-            at,
-            focus,
-            false,
-            crate::canvas::box_place(app, proj),
-        );
+        let ids = (egui::Id::unique(("sc_hole_ref_area", *k)), egui::Id::unique(("sc_hole_ref", *k)));
+        let (at, pivot) = box_beyond(a, b);
+        let size = crate::canvas::box_size(ui, ids.0, label, None);
+        let offset = pivot.pos_in_rect(&egui::Rect::from_min_size(Pos2::ZERO, size)).to_vec2();
+        let rect = egui::Rect::from_min_size(at - offset, size);
+        let rect = crate::place_gizmo::yield_box_in(ui, ids.0, b, rect);
+        let r = crate::canvas::value_box_in(ui, ids, label, value, (rect.min + offset, pivot), focus, false, box_place);
         if let Some(r) = r {
             crate::scenario::publish_handle(&format!("canvas:{label}"), r.center());
         }

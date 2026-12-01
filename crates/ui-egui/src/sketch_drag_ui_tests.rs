@@ -79,6 +79,7 @@ fn elsewhere_a_drag_from_empty_space_draws_a_selection_box() {
     for selected in [true, false] {
         let (mut h, gap) = two_letters(selected);
         let from = if selected { gap + Vec2::new(12.0, 0.0) } else { gap };
+        h.call("ui.camera", json!({"target":[from.x,from.y,0.0],"distance":55}));
         let a = screen(&mut h, from.x, from.y);
         let b = screen(&mut h, from.x + 3.0, from.y + 2.0);
         let mut path = vec![a];
@@ -575,4 +576,43 @@ fn a_shown_tangent_handle_is_stored_and_turned_by_a_drag() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for storing and turning");
     run(&mut h, "edit.undo", json!({}));
     assert!(stored(&h).is_empty(), "undo gives back the spline without handles");
+}
+
+/// #23697: while dragging sketch geometry, viewport hover picking and hover highlights stay off
+/// even as the pointer crosses other curves, points, constraints, or dimensions, then resume
+/// after release.
+#[test]
+fn dragging_sketch_geometry_suppresses_hover_highlights() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "sketch.create", json!({"plane": "XY"}));
+    run(&mut h, "sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false}));
+    run(&mut h, "sketch.line", json!({"points": [[0, 15], [20, 15]], "infer": false}));
+    run(&mut h, "sketch.constraint.horizontal_vertical", json!({"line": "l2"}));
+    run(&mut h, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 80.0;
+    h.settle();
+
+    let start = screen(&mut h, 20.0, 0.0);
+    let over_l2 = screen(&mut h, 10.0, 15.0);
+    // Hovering l2 before dragging populates viewport.hover.
+    h.app.synthetic.push(egui::Event::PointerMoved(over_l2));
+    play(&mut h);
+    assert!(h.app.viewport.hover.is_some(), "hover should work before dragging");
+
+    // Drag l1.end across l2: hover must stay cleared while sketch_dragging is active.
+    let mut path = vec![start];
+    path.extend(steps(start, over_l2, 6));
+    press_and_move(&mut h, &path);
+    assert!(h.app.viewport.point_drag.is_some(), "drag should be active");
+    assert!(crate::viewport::sketch_dragging(&h.app));
+    assert!(h.app.viewport.hover.is_none(), "hover must be suppressed during drag, got {:?}", h.app.viewport.hover);
+
+    // After release, hovering l2 works again.
+    release(&mut h, over_l2);
+    assert!(!crate::viewport::sketch_dragging(&h.app));
+    h.app.synthetic.push(egui::Event::PointerMoved(over_l2));
+    play(&mut h);
+    assert!(h.app.viewport.hover.is_some(), "hover should resume after drag release");
 }

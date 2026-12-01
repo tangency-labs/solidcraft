@@ -49,13 +49,13 @@ fn circle_angle(f: f64) -> f64 {
         x += c * px;
         y += c * py;
     }
-    quarter * core::f64::consts::FRAC_PI_2 + (y / den).atan2(x / den)
+    quarter * core::f64::consts::FRAC_PI_2 + solidcore::math::det::atan2(y / den, x / den)
 }
 
 /// The distance of `(r, z)` from the generator's line in the xz-plane.
 fn from_generator(r: f64, z: f64) -> f64 {
     let (dx, dz) = (B[0] - A[0], B[1] - A[1]);
-    ((r - A[0]) * dz - (z - A[1]) * dx).abs() / dx.hypot(dz)
+    ((r - A[0]) * dz - (z - A[1]) * dx).abs() / solidcore::math::det::hypot(dx, dz)
 }
 
 fn swapped_offset(k: &Kernel) -> OffsetSurface {
@@ -105,7 +105,7 @@ fn issue_15559_past_the_angle_domain_is_the_periodic_image() {
         "past {p_past:?}, periodic image {p_in:?}"
     );
     // on the offset surface: (r, z) at the offset distance from the generator's line
-    let r = p_past.x.hypot(p_past.y);
+    let r = solidcore::math::det::hypot(p_past.x, p_past.y);
     assert!(
         (from_generator(r, p_past.z) - D).abs() <= 1e-12 * scale,
         "(r, z) = ({r}, {}) is {} from the generator",
@@ -113,7 +113,7 @@ fn issue_15559_past_the_angle_domain_is_the_periodic_image() {
         from_generator(r, p_past.z)
     );
     // at the wrapped angle (about 204 degrees), not at the seam
-    let angle = p_past.y.atan2(p_past.x).rem_euclid(core::f64::consts::TAU);
+    let angle = solidcore::math::det::atan2(p_past.y, p_past.x).rem_euclid(core::f64::consts::TAU);
     let want = circle_angle(f);
     assert!(
         (angle - want).abs() <= 1e-12,

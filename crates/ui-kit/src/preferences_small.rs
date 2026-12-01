@@ -123,7 +123,7 @@ pub fn settings_state_badge(ui: &mut Ui, label: &str, tone: SettingsBadgeTone) -
     if clipped {
         super::text::paint_text(ui, rect.shrink2(vec2(t.space_8.min(width / 2.0), 0.0)), label, crate::type_face::semibold(t.font_small), ink, false);
     } else {
-        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
+        ui.painter().galley(crate::text::centred_in(ui.painter(), &galley, rect.center()), galley, ink);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
     if clipped { response.backing_on_hover_text(label) } else { response }
@@ -253,6 +253,10 @@ pub fn settings_block_body<R>(ui: &mut Ui, label: &str, hint: Option<&str>, labe
         let control_width = (width - label_width - t.space_14).max(0.0);
         ui.scope_builder(
             egui::UiBuilder::new()
+                // Two blocks with the same internal layout would otherwise share their controls'
+                // ids, so a later block's segmented control could stop an earlier one from taking
+                // clicks (#14121).
+                .id_salt(("settings_block", label))
                 .max_rect(Rect::from_min_size(ui.next_widget_position(), vec2(control_width, 0.0)))
                 .layout(Layout::top_down(Align::Min))
                 .ui_stack_info(egui::UiStackInfo::default().with_tag_value(super::layout::LABEL, label.to_string())),
@@ -354,4 +358,43 @@ pub fn settings_precision_sample(ui: &mut Ui, text: &str) {
     let (r, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
     ui.painter().galley(r.min, galley, t.form_dim);
+}
+
+/// The note beside or under a setting an organization's policy sets ("Set by your organization").
+fn locked_note() -> &'static str {
+    solidcraft_ui_text::tr_by_id("policy.set_by_organization")
+}
+
+/// `add`, disabled and followed by "Set by your organization" while a mandatory value sets the
+/// setting (`locked`). The note keeps its room on the control's line: a full-width control or a
+/// fixed-height row would otherwise push it onto a second line that nobody sees.
+pub fn settings_locked_row<R>(ui: &mut Ui, locked: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if !locked {
+        return add(ui);
+    }
+    let room = settings_locked_note_width(ui);
+    ui.horizontal(|ui| {
+        let control = vec2((ui.available_width() - room).max(0.0), ui.available_height());
+        let inner = ui.allocate_ui(control, |ui| ui.add_enabled_ui(false, add).inner).inner;
+        super::settings_inline_note(ui, locked_note());
+        inner
+    })
+    .inner
+}
+
+/// [`settings_locked_row`] for a narrow panel or a block of several rows: the note goes on its own
+/// line under the controls, so they keep their width.
+pub fn settings_locked_below<R>(ui: &mut Ui, locked: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if !locked {
+        return add(ui);
+    }
+    let inner = ui.add_enabled_ui(false, add).inner;
+    super::settings_inline_note(ui, locked_note());
+    inner
+}
+
+/// The width "Set by your organization" takes beside a locked control, with the gap before it.
+pub fn settings_locked_note_width(ui: &Ui) -> f32 {
+    let t = Tokens::get();
+    ui.painter().layout_no_wrap(locked_note().to_owned(), FontId::proportional(t.font_body), t.form_dim).size().x.ceil() + ui.spacing().item_spacing.x
 }

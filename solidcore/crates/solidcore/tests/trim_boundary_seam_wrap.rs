@@ -22,6 +22,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{
     brep_area, brep_properties, brep_volume, MassPropertyBehavior, PropertyAttributes,
 };
+use solidcore::math::det;
 use solidcore::math::{Point3, PI};
 use solidcore::primitive::api_primitives::create_cone;
 use solidcore::topology::trimming_tools::clear_uv_trim_curves;
@@ -50,8 +51,8 @@ fn frustum(k: &mut Kernel, offset: f64) -> Brep {
         let angle = offset / BASE;
         let turn = |p: Point3| {
             Point3::new(
-                p.x * angle.cos() - p.y * angle.sin(),
-                p.x * angle.sin() + p.y * angle.cos(),
+                p.x * det::cos(angle) - p.y * det::sin(angle),
+                p.x * det::sin(angle) + p.y * det::cos(angle),
                 p.z,
             )
         };
@@ -214,7 +215,6 @@ fn i1437_pole_gaps_are_not_seam_crossings() {
 fn i1437_sphere_properties_with_the_fix() {
     const R: f64 = 7.0;
     let mut k = Kernel::default();
-    k.fixes.precise_properties_body_length_scale = true;
     let mut b = create_sphere(&mut k, Point3::new(1.0, -2.0, 3.0), R).unwrap();
     let store = AttributeStore::default();
     let attrs = PropertyAttributes {

@@ -11,6 +11,11 @@ use solidcraft_engine::kernel::Continuity;
 use solidcraft_theme::Tokens;
 
 const APP_ELEMENTS: &[Element] = &[
+    element!("navigation_mapping", |ui, _| {
+        let app = crate::test_support::sample_app();
+        let rows = crate::prefs::navigation::mapping_rows(&app);
+        settings_mouse_mapping(ui, &rows, |_| {});
+    }),
     element!("history_icons", |ui, _| history_example(ui, false)),
     element!("history_names", |ui, _| history_example(ui, true)),
     element!("radial_menu", |ui, _| {
@@ -22,7 +27,8 @@ const APP_ELEMENTS: &[Element] = &[
     }),
     element!("workspace_menu", |ui, _| {
         let app = crate::test_support::sample_app();
-        crate::context_menu::workspace_menu(ui, &crate::context_menu::items(&app, &crate::context_menu::Target::Workspace), None, 550.0);
+        let id = ui.scope_id().with("workspace-menu");
+        Menu::items(ui, id, &crate::context_menu::items(&app, &crate::context_menu::Target::Workspace), false);
     }),
     element!("continuity_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
         let mut order = Continuity::G1;
@@ -55,6 +61,22 @@ const APP_ELEMENTS: &[Element] = &[
         row(ui, "Gallery", |ui| ui.label(tip));
     }),
 ];
+
+#[test]
+fn navigation_mapping_fixture_uses_the_real_default_rows_and_headerless_columns() {
+    let fixture = APP_ELEMENTS.iter().find(|element| element.name == "navigation_mapping").unwrap();
+    check_elements(std::slice::from_ref(fixture), crate::fonts::test_context);
+    let app = crate::test_support::sample_app();
+    let rows = crate::prefs::navigation::mapping_rows(&app);
+    assert!(rows.len() >= 3);
+    for index in 0..rows.len() {
+        assert!(crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:{index}")).is_some());
+    }
+    for column in ["input", "action"] {
+        assert!(crate::scenario::rect_of(&format!("dialog:column:mouse_mapping:{column}")).is_none());
+        assert!(crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:0:cell:{column}")).is_some());
+    }
+}
 
 #[test]
 fn app_elements_have_geometry_and_stay_in_their_allocation_in_both_themes() {
@@ -110,90 +132,13 @@ fn history_example(ui: &mut Ui, names: bool) {
     app.run("timeline.roll_to", serde_json::json!({"position":3})).unwrap();
     let feature = app.session.doc.features.get(2).unwrap().id;
     app.run("select.set", serde_json::json!({"items":[{"type":"feature","id":feature}]})).unwrap();
-    let width = crate::timeline_left::strip_width(&app);
+    let width = crate::ui_kit::history_width(names);
     let rect = ui.allocate_space(vec2(width, 650.0)).1;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(5.0)), |ui| {
         let frame = Container::new(ui.ctx(), Surface::Panel).frame(ui.ctx(), Tokens::get().panel, crate::frame::Side::Left);
         Container::paint_frame(ui.painter(), frame, rect);
-        crate::timeline_left::left_timeline(&mut app, ui);
+        crate::timeline_left::panel_contents(&mut app, ui);
     });
-}
-
-/// CPU captures of the actual vertical strip and browser, in both themes and widths.
-#[test]
-fn history_board_in_both_themes_and_widths() {
-    use crate::ui_kit::{test_raster as raster, test_textures_update as textures_update};
-    use std::collections::HashMap;
-    let previous = solidcraft_theme::is_dark();
-    for dark in [false, true] {
-        for names in [false, true] {
-            for collapsed in [false, true] {
-                for state in [HistoryHandleState::Rest, HistoryHandleState::Hover, HistoryHandleState::Drag] {
-                    solidcraft_theme::set_dark(dark);
-                    let ctx = crate::fonts::test_context();
-                    ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-                    ctx.global_style_mut(|style| style.animation_time = 0.0);
-                    let mut app = crate::test_support::sample_app();
-                    app.preferences.timeline_left = true;
-                    app.preferences.timeline_left_width = crate::ui_kit::history_width(names);
-                    app.preferences.timeline_left_browser_collapsed = collapsed;
-                    app.run("timeline.roll_to", serde_json::json!({"position":3})).unwrap();
-                    let feature = app.session.doc.features.get(2).unwrap().id;
-                    app.run("select.set", serde_json::json!({"items":[{"type":"feature","id":feature}]})).unwrap();
-                    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 680.0));
-                    let mut textures = HashMap::new();
-                    let mut image = None;
-                    let mut drag_start = None;
-                    for pass in 0..9 {
-                        let mut events = vec![];
-                        if pass >= 2 {
-                            let card = app.shell.history.unwrap();
-                            if state == HistoryHandleState::Hover {
-                                events.push(egui::Event::PointerMoved(card.right_center()));
-                            } else if state == HistoryHandleState::Drag {
-                                let start = *drag_start.get_or_insert(egui::pos2(card.right() - 4.0, card.top() + 12.0));
-                                if pass == 2 {
-                                    events = crate::test_support::pointer(start, true);
-                                } else if pass == 3 {
-                                    events.push(egui::Event::PointerMoved(start + vec2(112.0 - history_width(names), 0.0)));
-                                }
-                            }
-                        }
-                        let mut output = ctx.run_ui(
-                            egui::RawInput { screen_rect: Some(bounds), time: Some(pass as f64 * 0.2), focused: true, events, ..Default::default() },
-                            |ui| {
-                                ui.painter().rect_filled(bounds, 0.0, Tokens::get().viewport_top);
-                                crate::timeline_left::left_panel(&mut app, ui);
-                                crate::browser::browser(&mut app, ui);
-                            },
-                        );
-                        textures_update(&mut textures, &output.textures_delta);
-                        output.textures_delta.clear();
-                        image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
-                    }
-                    if state == HistoryHandleState::Drag {
-                        assert_eq!(app.shell.history_drag_width, Some(112.0));
-                        assert_eq!(app.shell.history.unwrap().width(), 112.0);
-                    }
-                    assert!(app.shell.history.unwrap().right() < app.shell.browser.unwrap().left());
-                    if let Ok(dir) = std::env::var("SOLIDCRAFT_HISTORY_EVIDENCE") {
-                        std::fs::create_dir_all(&dir).unwrap();
-                        image
-                            .unwrap()
-                            .save(std::path::Path::new(&dir).join(format!(
-                                "history-{}-{}-{}-{:?}.png",
-                                if names { "names" } else { "icons" },
-                                if collapsed { "rail" } else { "browser" },
-                                if dark { "dark" } else { "light" },
-                                state
-                            )))
-                            .unwrap();
-                    }
-                }
-            }
-        }
-    }
-    solidcraft_theme::set_dark(previous);
 }
 
 /// Render actual egui geometry without a desktop window. Opt-in PNGs are reviewer evidence.
@@ -583,8 +528,10 @@ fn file_view_application_evidence_in_both_themes_and_widths() {
             app.home.show(0);
             app.home.add_recent(&fixture);
             app.session.path = Some(fixture.clone());
-            let preview = image::load_from_memory(include_bytes!("../../../assets/samples/exports/0.png")).unwrap().to_rgba8();
+            let preview =
+                image::load_from_memory(include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/0.png"))).unwrap().to_rgba8();
             let preview = egui::ColorImage::from_rgba_unmultiplied([preview.width() as usize, preview.height() as usize], preview.as_raw());
+            let preview = crate::ui_kit::PreviewImage { picture: preview, shadow: None };
             crate::home::install(&mut app.home, &ctx, &fixture, Some(preview));
             app.preferences.theme = if dark { "dark" } else { "light" }.into();
             app.ui.dark = dark;

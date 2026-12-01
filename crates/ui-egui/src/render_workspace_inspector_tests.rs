@@ -15,24 +15,27 @@ fn fixture() -> Harness {
 fn reveal_inspector_target(h: &mut Harness, target: &str) -> egui::Rect {
     for _ in 0..8 {
         let rect = crate::scenario::rect_of(target).unwrap();
-        let inspector = crate::scenario::rect_of("render:inspector").unwrap();
-        let top = crate::scenario::rect_of("render:inspector:header").unwrap().bottom() + Tokens::get().space_8;
-        let bottom = inspector.bottom() - Tokens::get().space_8;
-        if rect.top() >= top && rect.bottom() <= bottom {
+        let panel = super::super::test_panel(&h.app, "render-inspector").unwrap();
+        let body = crate::panel_runtime::egui_rect(panel.body.unwrap());
+        if body.expand(0.5).contains_rect(rect) {
             return rect;
         }
-        let at = rect.center();
-        let delta = at.y.clamp(top + rect.height() / 2.0, bottom - rect.height() / 2.0) - at.y;
-        h.call("ui.scroll", json!({"x":inspector.center().x,"y":(top+bottom)/2.0,"delta":delta}));
+        let delta = body.center().y - rect.center().y;
+        h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":delta}));
         h.frames(20);
     }
     panic!("inspector target {target} is still clipped");
 }
 
+fn click_host_control(h: &mut Harness, bounds: solidcraft_engine::panels::LogicalRect) {
+    let at = crate::panel_runtime::egui_rect(bounds).center();
+    h.step(&json!({"click":[at.x, at.y]})).unwrap();
+}
+
 fn ordered_sections(keys: &[&str], app: &SolveApp) {
     let mut bottom = f32::NEG_INFINITY;
     for key in keys {
-        let rect = crate::scenario::rect_of(&format!("dialog:section:{}", app.tr(key))).unwrap();
+        let rect = crate::scenario::rect_of(&format!("dialog:section:{}", app.tr_by_id(key))).unwrap();
         assert!(rect.top() >= bottom, "{key} must follow the previous section");
         bottom = rect.bottom();
     }
@@ -91,7 +94,7 @@ fn render_workspace_shot_and_scene_widgets_fit_inspector_content_width() {
                 output.textures_delta.clear();
                 for shape in &output.shapes {
                     if let egui::Shape::Text(text) = &shape.shape
-                        && [h.app.tr("render.perspective"), h.app.tr("render.stage_orthographic"), h.app.tr("render.shot_distance")]
+                        && [h.app.tr_by_id("render.perspective"), h.app.tr_by_id("render.stage_orthographic"), h.app.tr_by_id("render.shot_distance")]
                             .contains(&text.galley.text())
                     {
                         assert!(!text.galley.elided, "{editor} at {width} pt: {} is truncated", text.galley.text());
@@ -119,7 +122,7 @@ fn render_workspace_shot_and_scene_widgets_fit_inspector_content_width() {
                 );
             }
             if editor != "scene" {
-                let cells = crate::scenario::rects(&format!("dialog:widget:{}", h.app.tr("render.shot_target")));
+                let cells = crate::scenario::rects(&format!("dialog:widget:{}", h.app.tr_by_id("render.shot_target")));
                 assert_eq!(cells.len(), 3);
                 assert!(cells.windows(2).all(|pair| (pair[0].1.width() - pair[1].1.width()).abs() < 0.5));
             }
@@ -180,9 +183,9 @@ fn render_workspace_shot_e7_order_disabled_reasons_output_link_and_confirm_remov
     h.frames(3);
     assert_eq!(selected_editor(&h.app), Editor::Camera);
     assert!(crate::scenario::rect_of("render:job-footer").is_none(), "Shot owns its actions");
-    assert!(crate::scenario::rect_of("dialog:editor_footer").is_none(), "Appearance footer stays in Appearance");
+    assert!(crate::scenario::rect_of("render:appearance-footer").is_none(), "Appearance footer stays in Appearance");
     let inspector = crate::scenario::rect_of("render:inspector").unwrap();
-    let header = crate::scenario::rect_of("render:inspector:header").unwrap();
+    let header = super::super::test_panel_header(&h.app, "render-inspector");
     assert!(inspector.contains_rect(header));
     assert!(h.widget(&name).is_some(), "selected Shot names the inspector");
     ordered_sections(&["render.page_camera", "render.shot_lens", "render.shot_exposure_section", "render.stage_frame"], &h.app);
@@ -240,7 +243,7 @@ fn render_workspace_shot_lens_saves_only_lens_and_orthographic_keeps_faded_contr
     let before = h.app.session.doc.render.setups[name].clone();
     let undo = h.app.session.undo.len();
     h.frames(3);
-    h.step(&json!({"widget":h.app.tr("render.shot_dof")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.shot_dof")})).unwrap();
     let mut expected = before.clone();
     if let Some(RenderJob::GpuPath { options, .. }) = &mut expected.job {
         options.lens = Some(h.app.render_workspace.view.studio.lens);
@@ -306,8 +309,8 @@ fn inspector_dispatch_has_one_editor_per_selection_independent_of_every_stage() 
                     assert!(crate::scenario::rect_of("render:setups").is_none());
                     assert!(crate::scenario::rect_of("render:setup-name").is_none());
                     assert_eq!(crate::scenario::rect_of("render:output-footer").is_some(), kind == "output");
-                    assert_eq!(crate::scenario::rect_of("dialog:editor_footer").is_some(), kind == "appearance");
-                    assert!(h.widget(h.app.tr("render.studio_title")).is_none());
+                    assert_eq!(crate::scenario::rect_of("render:appearance-footer").is_some(), kind == "appearance");
+                    assert!(h.widget(h.app.tr_by_id("render.studio_title")).is_none());
                     assert_eq!(h.app.render_workspace.view.method, ImageMethod::CpuRaytrace);
                     assert_eq!(h.app.session.doc.to_json(), before);
                     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
@@ -355,7 +358,7 @@ fn numerical_editor_saves_before_switch_and_keeps_navigation_camera_explicit() {
     assert!(confirmation_open(&h.app), "persisting width must not silently discard the camera draft");
     assert_eq!(h.app.render_workspace.view.name, "A");
     h.frames(3);
-    h.step(&json!({"widget":h.app.tr("render.discard_continue")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.discard_continue")})).unwrap();
     assert_eq!(h.app.render_workspace.view.name, "B");
     assert_eq!(h.app.render_workspace.view.selection, super::super::RenderSelection::Shot("B".into()));
     assert_eq!(h.app.render_workspace.view.draft.width, 321);
@@ -400,7 +403,7 @@ fn legacy_shot_switch_confirms_transient_inputs_and_current_shot_focus_preserves
         h.frames(3);
         assert!(confirmation_open(&h.app), "unsaved {kind} must be reviewed");
         assert_eq!(h.app.render_workspace.view.name, "A");
-        h.step(&json!({"widget":h.app.tr("render.keep_editing")})).unwrap();
+        h.step(&json!({"widget":h.app.tr_by_id("render.keep_editing")})).unwrap();
         assert!(!confirmation_open(&h.app));
         assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
         assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
@@ -409,7 +412,7 @@ fn legacy_shot_switch_confirms_transient_inputs_and_current_shot_focus_preserves
         assert_eq!(h.app.cam, camera);
         switch_shot(&mut h.app, "B".into());
         h.frames(3);
-        h.step(&json!({"widget":h.app.tr("render.discard_continue")})).unwrap();
+        h.step(&json!({"widget":h.app.tr_by_id("render.discard_continue")})).unwrap();
         assert_eq!(h.app.render_workspace.view.name, "B");
         assert_eq!(h.app.render_workspace.view.draft.width, 321);
         assert_eq!(h.app.cam, camera, "legacy shot activation keeps the navigation camera after discarding {kind}");
@@ -486,7 +489,10 @@ fn surface_stage_contains_preview_target_plane_repeat_angle_and_method_reason_in
     let repeat = crate::scenario::rect_of("render:surface:repeat").unwrap();
     let angle = crate::scenario::rect_of("render:surface:grain-angle").unwrap();
     let reason = crate::scenario::rect_of("dialog:note:surface:gpu:reason").unwrap();
-    assert!(note.bottom() < target.top());
+    let panel_rect = |instance| crate::panel_runtime::egui_rect(super::super::test_panel(&h.app, instance).unwrap().outer);
+    assert!(panel_rect("render-library").contains_rect(note));
+    assert!(panel_rect("render-inspector").contains_rect(target));
+    assert!(!note.intersect(target).is_positive());
     assert!(target.bottom() <= plane.top());
     assert!(plane.bottom() <= repeat.top());
     assert!(repeat.bottom() <= angle.top());
@@ -514,17 +520,12 @@ fn stage_catalogs_fill_a_290_by_530_panel_and_keep_two_line_labels_inside_tiles(
             h.ctx = crate::fonts::test_context();
             solidcraft_theme::set_dark(dark);
             h.ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-            // A resizable 290 pt card needs the floating, wide-screen policy.
-            h.app.ui.layout = crate::ui_kit::LayoutMode::Floating;
-            h.app.preferences.render_browser_width = 290.0;
-            h.app.preferences.render_browser_side = "left".into();
             super::super::select_image_method(&mut h.app, method);
             library::open_category(&mut h.app, kind);
             h.app.publish_tab_accent(&h.ctx);
             let document = h.app.session.doc.to_json();
             let history = (h.app.session.undo.len(), h.app.session.redo.len());
-            // Panel::workspace reserves an 8 pt bottom gap in these bounds.
-            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 538.0));
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(290.0, 530.0));
             let mut textures = std::collections::HashMap::new();
             let mut output = None;
             let mut unselected_height = 0.0;
@@ -539,19 +540,18 @@ fn stage_catalogs_fill_a_290_by_530_panel_and_keep_two_line_labels_inside_tiles(
                 }
                 let mut frame = h.ctx.run_ui(RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
                     scenario::clear_handles();
-                    library::card(&mut h.app, ui, bounds);
+                    library::shared_library(&mut h.app, ui);
                 });
                 ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
                 frame.textures_delta.clear();
                 output = Some(frame);
             }
-            let panel = h.app.shell.workspace_panels.get("render:appearances").unwrap().0;
-            assert!((panel.width() - 290.0).abs() < 2.0 && (panel.height() - 530.0).abs() < 2.0, "{panel:?}");
+            let panel = bounds;
             let content = scenario::rect_of(&format!("{key}:content")).unwrap();
             let body = scenario::rect_of(&format!("{key}:body")).unwrap();
             let footer = scenario::rect_of(&format!("{key}:footer")).unwrap();
             assert!(body.height() >= 0.7 * (content.height() - footer.height()), "{kind} {selected:?}: {content:?} {body:?} {footer:?}");
-            assert!(panel.contains_rect(body) && panel.contains_rect(footer), "{kind}: {panel:?} {body:?} {footer:?}");
+            assert!(panel.expand(0.5).contains_rect(body) && panel.expand(0.5).contains_rect(footer), "{kind}: {panel:?} {body:?} {footer:?}");
             assert!(body.bottom() <= footer.top() + 0.1, "{kind}: overlapping body and footer");
             assert!((content.bottom() - footer.bottom()).abs() <= 1.0, "{kind}: footer is not at the bottom");
             if key == "render:surface:catalog" {
@@ -573,7 +573,8 @@ fn stage_catalogs_fill_a_290_by_530_panel_and_keep_two_line_labels_inside_tiles(
                 let captions: Vec<_> = crate::test_support::text_shapes(frame).filter(|text| text.galley.job.wrap.max_rows == 2).collect();
                 assert!(captions.iter().any(|text| text.galley.rows.len() == 2), "{kind}: exercise a two-line caption");
                 assert!(captions.iter().all(|text| text.galley.rows.len() <= 2 && !text.galley.job.wrap.break_anywhere));
-                let note = h.app.tr(if kind == "appearances" { "render.stage_layout.appearance_note" } else { "render.stage_layout.studio_note" });
+                let note =
+                    h.app.tr_by_id(if kind == "appearances" { "render.stage_layout.appearance_note" } else { "render.stage_layout.studio_note" });
                 let note = crate::test_support::text_shapes(frame).find(|text| text.galley.job.text == note).unwrap();
                 assert_eq!(note.galley.rows.len(), 1, "catalog notes must stay on one line");
             }
@@ -793,7 +794,7 @@ fn surface_target_dropdown_keeps_the_chosen_body_through_review() {
     h.step(&json!({"click":{"handle":"render:surface:target"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:list:Other"}})).unwrap();
     h.frames(3);
-    h.step(&json!({"widget":h.app.tr("render.stage_panels.use_uniform")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.stage_panels.use_uniform")})).unwrap();
     h.step(&json!({"click":{"handle":"render:review:acknowledge"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     assert!(h.app.session.doc.appearances.bodies.contains_key("Other"));
@@ -812,7 +813,7 @@ fn unsupported_output_is_visible_and_never_fakes_export_or_clamps_intent() {
     assert_eq!(h.app.render_workspace.view.samples, 37);
     assert!(super::super::image_request(&h.app).is_err());
     assert!(h.app.render_workspace.view.completed.is_none());
-    assert!(h.app.tr("render.output_format_status").contains("EXR"));
+    assert!(h.app.tr_by_id("render.output_format_status").contains("EXR"));
 }
 
 #[test]
@@ -939,7 +940,13 @@ fn native_cpu_legacy_dimensions_remain_checkable_renderable_and_saveable_with_bo
     for (width, height, progressive, identity_output) in [(16384, 1, false, false), (1, 16384, true, true), (8192, 8192, true, false)] {
         let mut h = fixture();
         h.app.render_workspace.view.live_paused = true;
-        h.app.session.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+        let host = CpuHost::for_platform().unwrap();
+        h.app.session.set_render_job_host(Some(host.clone())).unwrap();
+        h.app.render_workspace.image_host = Some(host);
+        if super::super::image_host(&h.app, ImageMethod::CpuRaytrace).is_err() {
+            eprintln!("legacy native dimension test requires raytrace-cpu");
+            return;
+        }
         let mut options = json!({"budget":"workstation","threads":1});
         if progressive {
             options["progressive"] = json!({"samples_per_pixel":32,"seed":81});
@@ -1131,7 +1138,7 @@ fn native_composition_review_actions_are_visible_before_auxiliary_resource_detai
         let before = h.app.session.doc.to_json();
         let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
         h.step(&json!({"click":{"handle":"render:light:NATIVE-STUDIO-002"}})).unwrap();
-        let library = h.app.shell.workspace_panels.get("render:appearances").unwrap().0;
+        let library = crate::panel_runtime::egui_rect(super::super::test_panel(&h.app, "render-library").unwrap().outer);
         let review = crate::scenario::rect_of("render:light:review").unwrap();
         let note = crate::scenario::rect_of("catalog:footer").unwrap();
         assert!(library.contains_rect(review), "the review action must remain inside the library card: {library:?} {review:?}");
@@ -1450,7 +1457,7 @@ fn aging_tab_adds_reorders_disables_and_persists_layers_without_engineering_edit
 fn wear_selection_precedes_output_page_and_appearance_selection_chrome() {
     fn assert_header(h: &Harness, title: &str) {
         let inspector = crate::scenario::rect_of("render:inspector").unwrap();
-        let header = crate::scenario::rect_of("render:inspector:header").unwrap();
+        let header = super::super::test_panel_header(&h.app, "render-inspector");
         assert!(inspector.contains_rect(header));
         let tree = h.output.accesskit_update.as_ref().unwrap();
         let context = format!(
@@ -1459,10 +1466,9 @@ fn wear_selection_precedes_output_page_and_appearance_selection_chrome() {
             selected_editor(&h.app),
             h.ctx.pixels_per_point(),
         );
-        // egui stores Role::Label text in value(), not label(). Each pass supplies the
-        // title node; its bounds are UI points (the root carries the pixel-scale transform).
+        // The shared draggable title is a button with the current selection as its accessible name.
         let titles: Vec<_> =
-            tree.nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::Label && node.value() == Some(title)).collect();
+            tree.nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some(title)).collect();
         assert!(!titles.is_empty(), "missing inspector title: {context}");
         let bounds: Vec<_> = titles.iter().map(|(id, node)| (id, node.bounds())).collect();
         eprintln!(
@@ -1500,10 +1506,9 @@ fn wear_selection_precedes_output_page_and_appearance_selection_chrome() {
         for stage in super::super::Stage::ALL {
             h.app.run("view.render_stage", json!({"stage":stage.key()})).unwrap();
             h.frames(3);
-            assert_header(&h, h.app.tr("render.wear_title"));
+            assert_header(&h, h.app.tr_by_id("render.wear_title"));
             assert!(crate::scenario::rect_of("render:wear:controls").is_some());
-            assert!(crate::scenario::rect_of("render:appearance:close").is_none());
-            assert!(crate::scenario::rect_of("dialog:editor_footer").is_none());
+            assert!(crate::scenario::rect_of("render:appearance-footer").is_none());
             assert!(crate::scenario::rect_of("render:job-footer").is_none());
             assert_eq!(h.app.session.doc.to_json(), before);
             assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), wear_history);
@@ -1513,10 +1518,9 @@ fn wear_selection_precedes_output_page_and_appearance_selection_chrome() {
         let output_history = wear_history;
         assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), output_history);
         h.frames(3);
-        assert_header(&h, h.app.tr("render.page_output"));
+        assert_header(&h, h.app.tr_by_id("render.page_output"));
         assert!(crate::scenario::rect_of("render:wear:controls").is_none());
         assert!(crate::scenario::rect_of("render:job-footer").is_none());
-        assert!(crate::scenario::rect_of("render:appearance:close").is_none());
         h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
         // Clearing semantic focus opens Scene; choose Appearance to test its header recovery.
         assert_eq!(selected_editor(&h.app), Editor::Scene);
@@ -1528,9 +1532,10 @@ fn wear_selection_precedes_output_page_and_appearance_selection_chrome() {
         h.frames(3);
         assert_header(&h, "Subject");
         let inspector = crate::scenario::rect_of("render:inspector").unwrap();
-        let header = crate::scenario::rect_of("render:inspector:header").unwrap();
-        assert!(header.contains_rect(crate::scenario::rect_of("render:appearance:close").unwrap()));
-        assert!(inspector.contains_rect(crate::scenario::rect_of("dialog:editor_footer").unwrap()));
+        let header = super::super::test_panel_header(&h.app, "render-inspector");
+        let menu = super::super::test_panel(&h.app, "render-inspector").unwrap().menu;
+        assert!(header.contains_rect(crate::panel_runtime::egui_rect(menu)));
+        assert!(inspector.contains_rect(crate::scenario::rect_of("render:appearance-footer").unwrap()));
         assert_eq!(h.app.session.doc.to_json(), before);
         assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), output_history);
     }
@@ -1562,8 +1567,8 @@ fn wear_selection_shows_disabled_controls_with_reason_and_never_changes_method()
         assert!(crate::scenario::rect_of("render:aging-enabled").is_some());
         assert!(crate::scenario::rect_of("render:aging-target").is_some());
         assert!(crate::scenario::rect_of("render:page:aging").is_none(), "Wear has no master page switcher");
-        assert!(h.shapes.iter().any(|s| text_color(&s.shape, h.app.tr("render.aging_raytrace_help")).is_some()));
-        colours.push(h.shapes.iter().find_map(|s| text_color(&s.shape, h.app.tr("render.wear_layers"))).unwrap());
+        assert!(h.shapes.iter().any(|s| text_color(&s.shape, h.app.tr_by_id("render.aging_raytrace_help")).is_some()));
+        colours.push(h.shapes.iter().find_map(|s| text_color(&s.shape, h.app.tr_by_id("render.wear_layers"))).unwrap());
         if method == ImageMethod::Raster {
             for handle in ["render:aging-add", "render:aging-enabled", "render:aging-layer:0:enabled", "render:aging-remove"] {
                 h.step(&json!({"click":{"handle":handle}})).unwrap();
@@ -1580,7 +1585,7 @@ fn wear_selection_shows_disabled_controls_with_reason_and_never_changes_method()
     h.frames(3);
     assert_eq!(h.app.render_workspace.view.selection, super::super::RenderSelection::Wear);
     assert!(crate::scenario::rect_of("render:wear:controls").is_some());
-    assert!(h.shapes.iter().all(|s| text_color(&s.shape, h.app.tr("render.aging_airborne")).is_none()));
+    assert!(h.shapes.iter().all(|s| text_color(&s.shape, h.app.tr_by_id("render.aging_airborne")).is_none()));
 }
 
 #[test]
@@ -1793,8 +1798,8 @@ fn output_sections_bloom_tone_and_grading_save_one_command_per_edit_without_star
     h.frames(24);
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!(undo, h.app.session.undo.len());
-    let tone = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr("render.children.tone"))).unwrap();
-    let grading = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr("render.children.finishing"))).unwrap();
+    let tone = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id("render.children.tone"))).unwrap();
+    let grading = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id("render.children.finishing"))).unwrap();
     let bloom = crate::scenario::rect_of("render:bloom-enable").unwrap();
     let reset = crate::scenario::rect_of("render:post-reset").unwrap();
     assert!(tone.bottom() <= grading.top());
@@ -1832,7 +1837,7 @@ fn output_sections_check_report_copies_success_staleness_and_errors_through_plat
     let state = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.is_dirty());
     super::super::ribbon::perform_job(&mut h.app, "render.preflight").unwrap();
     let report = check_report(&h.app).unwrap();
-    assert!(report.contains(h.app.tr("render.output_ready")));
+    assert!(report.contains(h.app.tr_by_id("render.output_ready")));
     assert!(report.contains("cpu-raster"));
     h.app.run("render.preflight.copy", json!({"text":report})).unwrap();
     assert_eq!(h.app.render_workspace.clipboard_text.as_deref(), Some(report.as_str()));
@@ -1847,7 +1852,7 @@ fn output_sections_check_report_copies_success_staleness_and_errors_through_plat
     let lines = check_lines(&h.app);
     assert_eq!(lines[0].key, "stale");
     assert_eq!(lines[0].status, ui_kit::CheckStatus::Warning);
-    assert!(check_report(&h.app).unwrap().contains(h.app.tr("render.review_stale")));
+    assert!(check_report(&h.app).unwrap().contains(h.app.tr_by_id("render.review_stale")));
     let request = super::super::image_params(&h.app).unwrap();
     record_check(&mut h.app, &request, &json!({"error":"host refused the request"}));
     let lines = check_lines(&h.app);
@@ -1858,7 +1863,7 @@ fn output_sections_check_report_copies_success_staleness_and_errors_through_plat
     let quality = json!({"name":"Quality report regression", "gpu_options":{"samples":128}});
     library::review::open(&mut h.app, "quality", "Quality".into(), quality.clone(), library::review::Apply::Quality(quality.clone())).unwrap();
     let report = check_report(&h.app).unwrap();
-    assert!(report.contains(h.app.tr("render.quality_review")));
+    assert!(report.contains(h.app.tr_by_id("render.quality_review")));
     assert!(report.contains(&quality.to_string()));
     h.app.run("render.preflight.copy", json!({"text":report})).unwrap();
     assert_eq!(h.app.render_workspace.clipboard_text.as_deref(), Some(report.as_str()));
@@ -2006,6 +2011,44 @@ fn a_size_the_cpu_profile_refuses_names_the_profile_that_renders_it() {
     cpu::validate_progressive_image(&h.app).unwrap();
 }
 
+/// #23754: the workspace refuses a fixed CPU draft that asks for more camera samples than its
+/// profile publishes, in the very words the engine refuses with, and the size lists mark the
+/// presets those samples cannot render. Neither the profile nor the samples are switched.
+#[test]
+fn samples_over_the_cpu_camera_envelope_are_refused_in_the_words_the_engine_uses() {
+    use solidcraft_engine::render::job::CpuBudget;
+    let mut h = fixture();
+    h.app.preferences.render_legacy_image_defaults = true;
+    super::super::select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    h.frames(3);
+    h.app.render_workspace.view.draft.width = 2400;
+    h.app.render_workspace.view.draft.height = 1600;
+    h.app.render_workspace.view.raytrace.primary_samples = 16;
+    h.frames(3);
+    let reason = cpu::validate_progressive_image(&h.app).unwrap_err();
+    assert_eq!(reason, CpuBudget::Compact.validate_camera_sample_total(2400, 1600, 16).unwrap_err().to_string());
+    assert!(reason.contains("admits at most 16777216 camera samples: width x height x primary samples is 61440000"), "{reason}");
+    assert!(reason.contains("choose the Studio CPU resource profile, fewer samples or a smaller image"), "{reason}");
+    // The size lists agree: a preset the chosen samples cannot render names the profile that can.
+    assert_eq!(size_mark(&h.app, "1080p", Some((1920, 1080))).as_deref(), Some("1080p · needs Studio"));
+    assert_eq!(cpu::profile_for_size(&h.app, 2400, 1600), Some(CpuBudget::Studio));
+    assert_eq!(h.app.render_workspace.view.raytrace.budget, CpuBudget::Compact, "a hint does not change the profile");
+    assert_eq!(h.app.render_workspace.view.raytrace.primary_samples, 16, "nothing is resampled");
+    assert_eq!((h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height), (2400, 1600));
+
+    // The profile that admits the draft renders it without a word, and the lists stop marking.
+    h.app.render_workspace.view.raytrace.budget = CpuBudget::Studio;
+    h.frames(3);
+    cpu::validate_progressive_image(&h.app).unwrap();
+    assert_eq!(size_mark(&h.app, "1080p", Some((1920, 1080))), None);
+    // So does the same size back inside the envelope on the compact profile.
+    h.app.render_workspace.view.raytrace.budget = CpuBudget::Compact;
+    h.app.render_workspace.view.raytrace.primary_samples = 4;
+    h.frames(3);
+    cpu::validate_progressive_image(&h.app).unwrap();
+    assert_eq!(size_mark(&h.app, "1080p", Some((1920, 1080))), None);
+}
+
 #[test]
 fn shots_strip_render_submits_the_current_job_request() {
     let mut h = fixture();
@@ -2122,7 +2165,7 @@ fn appearance_inspector_all_users_replaces_exact_look_once_without_changing_mass
     h.step(&json!({"click":{"handle":"render:stage:look"}})).unwrap();
     assert_eq!(selected_editor(&h.app), Editor::Appearance);
     let undo = h.app.session.undo.len();
-    h.step(&json!({"click":{"handle":format!("dialog:{}:{}", h.app.tr("render.inspector_applies_to"), solidcraft_ui_text::format("render.inspector_all_users", &[("count", "2")]))}}))
+    h.step(&json!({"click":{"handle":format!("dialog:{}:{}", h.app.tr_by_id("render.inspector_applies_to"), tr!("render.inspector_all_users", count = "2"))}}))
         .unwrap();
     h.step(&json!({"click":{"handle":"render:appearance:preview:replace"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog: search"}})).unwrap();
@@ -2134,7 +2177,8 @@ fn appearance_inspector_all_users_replaces_exact_look_once_without_changing_mass
         assert_eq!(h.app.session.doc.appearances.bodies[name].name, "ABS - Blue");
     }
     let undo = h.app.session.undo.len();
-    h.step(&json!({"click":{"handle":format!("dialog:{}:{}",h.app.tr("render.inspector_finish"),h.app.tr("render.inspector_matte"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:{}:{}",h.app.tr_by_id("render.inspector_finish"),h.app.tr_by_id("render.inspector_matte"))}}))
+        .unwrap();
     assert_eq!(h.app.session.undo.len(), undo + 1, "an all-users field edit is one replacement command");
     for name in ["Subject", "Other"] {
         assert_eq!(h.app.session.doc.appearances.bodies[name].pbr.unwrap().roughness(), 0.85);
@@ -2163,7 +2207,7 @@ fn appearance_inspector_finish_presets_mixed_set_all_and_clear_use_existing_assi
     h.frames(2);
     h.step(&json!({"click":{"handle":"render:stage:look"}})).unwrap();
     assert_eq!(selected_editor(&h.app), Editor::Appearance);
-    assert!(h.widget(h.app.tr("render.tree_mixed")).is_some());
+    assert!(h.widget(h.app.tr_by_id("render.tree_mixed")).is_some());
     appearance_inspector_capture(&mut h, "mixed");
     let mass = h.app.run("component.properties", json!({})).unwrap();
     let mut to = Look::custom([40, 50, 60], 0.5);
@@ -2211,24 +2255,25 @@ fn appearance_inspector_real_controls_switch_targets_inspect_chain_and_edit_fini
     appearance_inspector_capture(&mut h, "face");
     h.frames(3);
     let undo = h.app.session.undo.len();
-    h.step(&json!({"click":{"handle":format!("dialog:{}:{}",h.app.tr("render.inspector_finish"),h.app.tr("render.inspector_metal"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:{}:{}",h.app.tr_by_id("render.inspector_finish"),h.app.tr_by_id("render.inspector_metal"))}}))
+        .unwrap();
     assert_eq!(h.app.session.undo.len(), undo + 1);
     assert_eq!(h.app.session.doc.appearances.bodies["Subject"].pbr.unwrap().metallic(), 1.0);
-    let roughness = crate::scenario::rect_of(&format!("dialog:scalar:{}", h.app.tr("appearance.roughness"))).unwrap().center();
+    let roughness = crate::scenario::rect_of(&format!("dialog:scalar:{}", h.app.tr_by_id("appearance.roughness"))).unwrap().center();
     let drag_undo = h.app.session.undo.len();
     h.step(&json!({"drag":[[roughness.x,roughness.y],[roughness.x+20.0,roughness.y]],"steps":12})).unwrap();
     assert_eq!(h.app.session.undo.len(), drag_undo + 1, "a multi-frame field edit is one undo step");
     assert_ne!(h.app.session.doc.appearances.bodies["Subject"].pbr.unwrap().roughness(), 0.32);
     let edited_undo = h.app.session.undo.len();
-    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr("render.pick_body"))}})).unwrap();
-    assert!(h.app.ui.pick_bodies);
+    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr_by_id("render.pick_body"))}})).unwrap();
+    assert!(h.app.picks_bodies());
     assert_eq!(h.app.session.undo.len(), edited_undo);
-    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr("render.pick_component"))}})).unwrap();
-    assert!(h.app.ui.pick_components);
-    assert!(h.widget(h.app.tr("render.inspector_pick_target")).is_some(), "root bodies have no component override target");
-    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr("render.pick_face"))}})).unwrap();
-    assert!(!h.app.ui.pick_components && !h.app.ui.pick_bodies);
-    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr("render.pick_body"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr_by_id("render.pick_component"))}})).unwrap();
+    assert!(h.app.picks_components());
+    assert!(h.widget(h.app.tr_by_id("render.inspector_pick_target")).is_some(), "root bodies have no component override target");
+    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr_by_id("render.pick_face"))}})).unwrap();
+    assert!(!h.app.picks_components() && !h.app.picks_bodies());
+    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr_by_id("render.pick_body"))}})).unwrap();
     assert_eq!(h.app.session.undo.len(), edited_undo);
     appearance_inspector_capture(&mut h, "body");
     h.app.run("select.clear", json!({})).unwrap();
@@ -2255,7 +2300,7 @@ fn appearance_inspector_mixed_fields_are_inert_until_edited_and_accept_the_first
     assert_eq!(selected_editor(&h.app), Editor::Appearance);
     let before = h.app.session.doc.to_json();
     let undo = h.app.session.undo.len();
-    let field = format!("dialog:scalar:{}", h.app.tr("render.inspector_opacity"));
+    let field = format!("dialog:scalar:{}", h.app.tr_by_id("render.inspector_opacity"));
     h.step(&json!({"click":{"handle":field}})).unwrap();
     h.step(&json!({"key":"Tab"})).unwrap();
     assert_eq!(h.app.session.doc.to_json(), before, "leaving Mixed without editing must be inert");
@@ -2299,7 +2344,7 @@ fn appearance_inspector_optical_colour_and_opacity_edits_commit_once_with_shared
     let mass = h.app.run("component.properties", json!({})).unwrap();
     for (key, text) in [("appearance.metallic", "2"), ("appearance.roughness", "0"), ("render.inspector_opacity", "0.25")] {
         let undo = h.app.session.undo.len();
-        h.step(&json!({"click":{"handle":format!("dialog:scalar:{}",h.app.tr(key))}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:scalar:{}",h.app.tr_by_id(key))}})).unwrap();
         h.step(&json!({"text":text})).unwrap();
         assert_eq!(h.app.session.undo.len(), undo);
         h.step(&json!({"key":"Enter"})).unwrap();
@@ -2312,13 +2357,13 @@ fn appearance_inspector_optical_colour_and_opacity_edits_commit_once_with_shared
         }
     }
     let undo = h.app.session.undo.len();
-    h.step(&json!({"click":{"handle":format!("dialog:scalar:{}",h.app.tr("render.appearance_editor.ior"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:scalar:{}",h.app.tr_by_id("render.appearance_editor.ior"))}})).unwrap();
     h.step(&json!({"text":"3.5"})).unwrap();
     h.step(&json!({"key":"Enter"})).unwrap();
     assert_eq!(h.app.session.undo.len(), undo + 1);
     let look = &h.app.session.doc.appearances.bodies["Subject"];
     assert_eq!((look.pbr.unwrap().dielectric_ior(), look.opacity), (3.0, 1.0));
-    h.step(&json!({"click":{"handle":format!("dialog:color:{}",h.app.tr("render.inspector_colour"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:color:{}",h.app.tr_by_id("render.inspector_colour"))}})).unwrap();
     let undo = h.app.session.undo.len();
     h.step(&json!({"click":{"handle":"color:channel:R"}})).unwrap();
     h.step(&json!({"text":"200"})).unwrap();
@@ -2376,7 +2421,7 @@ fn appearance_inspector_hex_edits_validate_and_commit_once() {
 }
 
 fn appearance_picker_open(h: &mut Harness) {
-    h.step(&json!({"click":{"handle":format!("dialog:color:{}", h.app.tr("render.inspector_colour"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:color:{}", h.app.tr_by_id("render.inspector_colour"))}})).unwrap();
     h.frames(2);
     h.step(&json!({"click":{"handle":"color:format:Hex"}})).unwrap();
 }
@@ -2488,7 +2533,7 @@ fn appearance_inspector_shared_picker_has_no_outer_hex_editor_and_keeps_mixed_va
     }
     h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
     h.frames(3);
-    let outer = format!("dialog:color_hex:{}", h.app.tr("render.inspector_colour"));
+    let outer = format!("dialog:color_hex:{}", h.app.tr_by_id("render.inspector_colour"));
     assert!(crate::scenario::handle_at(&outer).is_none(), "Hex editing belongs only inside the shared picker");
     assert!(crate::scenario::rect_of("dialog:note:color:mixed").is_some(), "mixed colour remains visibly labelled beside the swatch");
     let before = h.app.session.doc.to_json();
@@ -2546,17 +2591,20 @@ fn appearance_inspector_component_and_face_overrides_remove_to_material_from_rea
         assert!(h.widget(name).is_some(), "inspecting {step} must show {name}");
         assert_eq!(h.app.session.doc.to_json(), before);
     }
-    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr("render.pick_component"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr_by_id("render.pick_component"))}})).unwrap();
     appearance_inspector_capture(&mut h, "component");
     h.frames(3);
     for step in ["component", "body", "face"] {
-        h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr(match step {
+        h.step(&json!({"click":{"handle":format!("dialog::{}",h.app.tr_by_id(match step {
             "component" => "render.pick_component", "body" => "render.pick_body", _ => "render.pick_face",
         }))}}))
         .unwrap();
+        h.frames(3);
         let undo = h.app.session.undo.len();
-        h.step(&json!({"widget":"…"})).unwrap();
-        h.step(&json!({"widget":h.app.tr("render.inspector_remove")})).unwrap();
+        let panel = super::super::test_panel(&h.app, "render-inspector").unwrap();
+        let remove = panel.actions.iter().find(|(id, _)| id.0 == "remove").unwrap().1;
+        click_host_control(&mut h, remove);
+        h.frames(3);
         assert_eq!(h.app.session.undo.len(), undo + 1, "clearing {step}: {:?}", h.app.render_workspace.view.inspector.selection_appearance);
     }
     assert!(h.app.session.doc.appearances.is_empty());
@@ -2571,7 +2619,6 @@ fn appearance_inspector_capture(h: &mut Harness, name: &str) {
     for dark in [false, true] {
         h.app.preferences.theme = if dark { "dark" } else { "light" }.into();
         h.app.ui.dark = dark;
-        h.app.preferences.render_inspector_width = 305.0;
         // Texture handles belong to the Harness context. Keep that context and
         // reupload cached artwork so this CPU renderer has the complete images,
         // including textures uploaded before evidence recording began.
@@ -2623,7 +2670,6 @@ fn appearance_inspector_approved_layout_is_305_wide_and_preserves_stage_bounds()
         let selection = super::super::object_selection(&h.app);
         super::super::selection_editor(&mut h.app, &selection);
     }
-    h.app.preferences.render_inspector_width = 305.0;
     h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
     h.frames(3);
     let before = h.app.session.doc.to_json();
@@ -2631,22 +2677,31 @@ fn appearance_inspector_approved_layout_is_305_wide_and_preserves_stage_bounds()
     appearance_inspector_capture(&mut h, "approved");
     h.frames(3);
     let inspector = crate::scenario::rect_of("render:inspector").unwrap();
-    let browser = crate::scenario::rect_of("browser:card").unwrap();
+    let browser = crate::panel_runtime::egui_rect(super::super::test_panel(&h.app, "render-browser").unwrap().outer);
     let shots = crate::scenario::rect_of("render:shots_strip").unwrap();
     assert!((inspector.width() - 305.0).abs() <= 1.0, "{inspector:?}");
     assert!((inspector.top() - browser.top()).abs() <= 1.0);
     assert!(inspector.bottom() < shots.top());
-    assert!(h.widget(&solidcraft_ui_text::format("render.inspector_all_users", &[("count", "2")])).is_some());
-    assert!(h.widget(h.app.tr("render.inspector_save_library")).is_some());
+    assert!(h.widget(&tr!("render.inspector_all_users", count = "2")).is_some());
+    assert!(h.widget(h.app.tr_by_id("render.inspector_save_library")).is_some());
     assert_eq!(h.app.session.doc.to_json(), before);
     assert_eq!(h.app.session.undo.len(), undo);
-    h.step(&json!({"click":{"handle":"render:appearance:close"}})).unwrap();
+    use crate::panel_runtime::{HostControlTarget, HostSharedAction};
+    let menu = super::super::test_panel(&h.app, "render-inspector").unwrap().menu;
+    click_host_control(&mut h, menu);
+    h.frames(3);
+    let close = h.app.universal_panel_frame().unwrap().controls.iter().find(|control| {
+        matches!(&control.target, HostControlTarget::Shared { instance, action: HostSharedAction::Close } if instance.0 == "render-inspector")
+    }).unwrap().bounds;
+    click_host_control(&mut h, close);
+    h.frames(3);
     assert!(h.app.render_workspace.view.inspector.hidden);
     h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
     h.frames(3);
     assert!(!h.app.render_workspace.view.inspector.hidden);
-    h.step(&json!({"click":{"handle":format!("dialog:{}:{}",h.app.tr("render.inspector_finish"),h.app.tr("render.inspector_matte"))}})).unwrap();
-    h.step(&json!({"click":{"handle":format!("dialog:action:{}", h.app.tr("render.inspector_reset"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:{}:{}",h.app.tr_by_id("render.inspector_finish"),h.app.tr_by_id("render.inspector_matte"))}}))
+        .unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:action:{}", h.app.tr_by_id("render.inspector_reset"))}})).unwrap();
     assert_eq!(h.app.session.doc.appearances.bodies.get("Boss"), h.app.session.doc.appearances.bodies.get("Subject"));
     assert!(h.app.session.doc.appearances.bodies.contains_key("Subject"));
     assert_eq!(h.app.session.undo.len(), undo + 2);
@@ -2657,7 +2712,7 @@ fn appearance_editor_e2_sections_are_ordered_collapsed_and_expand_for_each_metho
     use solidcraft_engine::Sel;
     let mut h = fixture();
     h.call("ui.resize", json!({"width":1440,"height":4000}));
-    h.app.preferences.render_inspector_width = 308.0;
+    super::super::resize_test_panel(&mut h, "render-inspector", 308.0);
     h.app.session.selection = vec![Sel::Body { name: "Subject".into() }];
     {
         let selection = super::super::object_selection(&h.app);
@@ -2676,14 +2731,14 @@ fn appearance_editor_e2_sections_are_ordered_collapsed_and_expand_for_each_metho
     let before = h.app.session.doc.to_json();
     let mut last = 0.0;
     for title in titles {
-        let rect = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr(title))).unwrap();
+        let rect = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(title))).unwrap();
         assert!(rect.top() > last, "{title} follows the preceding design section");
         last = rect.bottom();
     }
-    assert!(h.widget(h.app.tr("render.appearance_editor.glass_enable")).is_none(), "optics default to collapsed");
-    assert!(h.widget(h.app.tr("render.appearance_editor.gpu_reason")).is_some());
+    assert!(h.widget(h.app.tr_by_id("render.appearance_editor.glass_enable")).is_none(), "optics default to collapsed");
+    assert!(h.widget(h.app.tr_by_id("render.appearance_editor.gpu_reason")).is_some());
     for title in titles.into_iter().skip(1) {
-        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr(title))}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id(title))}})).unwrap();
     }
     fn painted_reason(shape: &egui::Shape, expected: &str, scope: egui::Rect, clip: egui::Rect) -> bool {
         match shape {
@@ -2696,10 +2751,10 @@ fn appearance_editor_e2_sections_are_ordered_collapsed_and_expand_for_each_metho
         }
     }
     let glass_has_reason = |h: &Harness, key: &str| {
-        let glass = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr("render.appearance_editor.glass"))).unwrap();
-        let coat = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr("render.appearance_editor.coat"))).unwrap();
+        let glass = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id("render.appearance_editor.glass"))).unwrap();
+        let coat = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id("render.appearance_editor.coat"))).unwrap();
         let scope = egui::Rect::from_min_max(egui::pos2(glass.left(), glass.bottom()), egui::pos2(glass.right(), coat.top()));
-        let expected = h.app.tr(key);
+        let expected = h.app.tr_by_id(key);
         let accessible = h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, node)| {
             node.role() == egui::accesskit::Role::Label
                 && node.value() == Some(expected)
@@ -2742,15 +2797,15 @@ fn appearance_editor_e2_sections_are_ordered_collapsed_and_expand_for_each_metho
             "render.cpu_reflection_mirror",
             "render.cpu_reflection_rough",
         ] {
-            assert!(h.widget(h.app.tr(key)).is_some(), "expanded E2 is missing {key} for {method:?}");
+            assert!(h.widget(h.app.tr_by_id(key)).is_some(), "expanded E2 is missing {key} for {method:?}");
         }
-        let absorption = h.app.tr("render.appearance_editor.absorption");
+        let absorption = h.app.tr_by_id("render.appearance_editor.absorption");
         for (axis, channel) in ["R", "G", "B"].into_iter().enumerate() {
             assert!(h.widget(&format!("{absorption} {channel}")).is_some(), "expanded E2 is missing absorption{channel} for {method:?}");
             assert!(crate::scenario::rect_of(&format!("dialog:vector:{absorption}:{axis}")).is_some(), "absorption{channel} keeps its vector handle");
         }
         let tree = h.output.accesskit_update.as_ref().unwrap();
-        let glass = tree.nodes.iter().find(|(_, n)| n.label() == Some(h.app.tr("render.appearance_editor.glass_enable"))).unwrap();
+        let glass = tree.nodes.iter().find(|(_, n)| n.label() == Some(h.app.tr_by_id("render.appearance_editor.glass_enable"))).unwrap();
         assert_eq!(glass.1.is_disabled(), method == ImageMethod::Raster);
         assert_eq!(glass_has_reason(&h, "render.material_raytrace_required"), method == ImageMethod::Raster);
         assert!(!glass_has_reason(&h, "render.appearance_editor.gpu_reason"), "Glass is shared by CPU and GPU; Maps keeps its own GPU reason");
@@ -2765,13 +2820,13 @@ fn appearance_editor_e2_sections_are_ordered_collapsed_and_expand_for_each_metho
             super::super::selection_editor(&mut h.app, &selection);
         }
         if matches!(h.app.session.selection.first(), Some(Sel::Body { .. })) {
-            h.app.ui.pick_components = true;
+            h.app.ui.render_pick = "component".into();
         }
         h.frames(3);
-        assert!(h.widget(h.app.tr("render.appearance_editor.body_reason")).is_some());
+        assert!(h.widget(h.app.tr_by_id("render.appearance_editor.body_reason")).is_some());
         assert!(glass_has_reason(&h, "render.appearance_editor.body_reason"), "unsupported selections retain the whole-body reason for Glass");
         for title in titles.into_iter().skip(1) {
-            assert!(crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr(title))).is_some());
+            assert!(crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(title))).is_some());
         }
     }
 }
@@ -2821,12 +2876,12 @@ fn output_children_select_their_editor_with_all_sections_in_design_order() {
             // The capped Browser can publish rows below its clip after Lights adds more entries.
             // Reveal the Output group before exercising each real child-row click.
             h.frames(3);
-            let browser = crate::scenario::rect_of("browser:card").unwrap();
-            let header = crate::scenario::rect_of("render:browser:header").unwrap();
+            let browser = crate::panel_runtime::egui_rect(super::super::test_panel(&h.app, "render-browser").unwrap().outer);
+            let header = super::super::test_panel_header(&h.app, "render-browser");
             h.call("ui.scroll", json!({"x":browser.center().x,"y":(header.bottom()+browser.bottom())/2.0,"delta":-2000}));
             h.frames(20);
-            let browser = crate::scenario::rect_of("browser:card").unwrap();
-            let header = crate::scenario::rect_of("render:browser:header").unwrap();
+            let browser = crate::panel_runtime::egui_rect(super::super::test_panel(&h.app, "render-browser").unwrap().outer);
+            let header = super::super::test_panel_header(&h.app, "render-browser");
             let target = crate::scenario::handle_at(&handle).unwrap();
             assert!(browser.shrink(Tokens::get().space_8).contains(target) && target.y > header.bottom(), "{handle} is outside the visible Browser");
             h.step(&json!({"click":{"handle":handle}})).unwrap();
@@ -2835,7 +2890,7 @@ fn output_children_select_their_editor_with_all_sections_in_design_order() {
             assert_eq!(selected_editor(&h.app), page);
             let mut bottom = 0.0;
             for key in sections {
-                let rect = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr(key)))
+                let rect = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(key)))
                     .unwrap_or_else(|| panic!("missing {key} for {method:?}/{kind}"));
                 assert!(rect.top() >= bottom, "section order for {method:?}/{kind}/{key}");
                 bottom = rect.bottom();
@@ -2904,11 +2959,11 @@ fn appearance_editor_saved_optics_removal_confirms_and_preserves_other_drafts() 
     }
     h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
     h.frames(3);
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.appearance_editor.saved"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.appearance_editor.saved"))}})).unwrap();
     let before = h.app.session.doc.to_json();
     h.step(&json!({"click":{"handle":"render:optics-remove"}})).unwrap();
     assert!(materials::confirmation_open(&h.app));
-    assert!(h.widget(h.app.tr("render.appearance_editor.remove_title")).is_some());
+    assert!(h.widget(h.app.tr_by_id("render.appearance_editor.remove_title")).is_some());
     assert_eq!(h.app.session.doc.to_json(), before);
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     assert!(!materials::confirmation_open(&h.app));
@@ -2947,10 +3002,10 @@ fn appearance_editor_save_optics_keeps_other_temporary_bindings() {
     }
     h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
     h.frames(3);
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.appearance_editor.glass"))}})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.material_custom")})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.appearance_editor.glass"))}})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.material_custom")})).unwrap();
     h.step(&json!({"click":{"handle":"render:glass:starter.glass.amber-tint"}})).unwrap();
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.appearance_editor.saved"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.appearance_editor.saved"))}})).unwrap();
     let geometry = h.app.run("component.properties", json!({})).unwrap();
     let undo = h.app.session.undo.len();
     h.step(&json!({"click":{"handle":"render:optics-save"}})).unwrap();
@@ -2977,9 +3032,9 @@ fn output_children_unsupported_controls_stay_visible_with_reason_and_cannot_edit
     let doc = h.app.session.doc.clone();
     h.app.run("view.render_select", json!({"kind":"sampling"})).unwrap();
     h.frames(3);
-    assert!(h.shapes.iter().any(|s| has_text(&s.shape, h.app.tr("render.effects_gpu_only"))));
-    assert!(h.shapes.iter().any(|s| has_text(&s.shape, h.app.tr("render.children.needs_cpu"))));
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr("render.children.adaptive"))}})).unwrap();
+    assert!(h.shapes.iter().any(|s| has_text(&s.shape, h.app.tr_by_id("render.effects_gpu_only"))));
+    assert!(h.shapes.iter().any(|s| has_text(&s.shape, h.app.tr_by_id("render.children.needs_cpu"))));
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr_by_id("render.children.adaptive"))}})).unwrap();
     h.frames(3);
     let before = h.app.render_workspace.view.studio.clone();
     let point = reveal_inspector_target(&mut h, "render:adaptive-enable").center();
@@ -2987,7 +3042,7 @@ fn output_children_unsupported_controls_stay_visible_with_reason_and_cannot_edit
     assert_eq!(h.app.render_workspace.view.studio.adaptive, before.adaptive);
     h.app.run("view.render_select", json!({"kind":"effects"})).unwrap();
     h.frames(3);
-    assert!(h.shapes.iter().any(|s| has_text(&s.shape, h.app.tr("render.presentation_banner"))));
+    assert!(h.shapes.iter().any(|s| has_text(&s.shape, h.app.tr_by_id("render.presentation_banner"))));
     let point = reveal_inspector_target(&mut h, "render:bloom-enable").center();
     h.step(&json!({"click":[point.x,point.y]})).unwrap();
     assert_eq!(h.app.render_workspace.view.studio.finishing, before.finishing);
@@ -3025,13 +3080,13 @@ fn output_children_check_diagnostics_are_collapsed_and_copy_the_current_request(
     h.app.cancel_view_animation();
     h.app.run("view.render_select", json!({"kind":"check"})).unwrap();
     h.frames(3);
-    assert!(h.widget(h.app.tr("render.children.copy_request")).is_none());
+    assert!(h.widget(h.app.tr_by_id("render.children.copy_request")).is_none());
     h.step(&json!({"click":{"handle":"render:check"}})).unwrap();
     assert!(h.app.render_workspace.view.inspector.checked.is_some());
     assert!(h.app.render_workspace.view.job.is_none());
     let request = super::super::image_request(&h.app).unwrap();
     let expected = serde_json::to_string_pretty(&request).unwrap();
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.under_hood"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.under_hood"))}})).unwrap();
     h.frames(3);
     let button = crate::scenario::rect_of("render:check:copy-request").unwrap();
     assert!(crate::scenario::rect_of("render:inspector").unwrap().contains_rect(button));
@@ -3376,10 +3431,10 @@ fn explicit_shot_thumbnail_restores_saved_cameras_and_keeps_dirty_current_shot_c
     h.step(&json!({"click":{"handle":"render:shots:setup:A"}})).unwrap();
     assert!(confirmation_open(&h.app));
     assert_eq!(h.app.cam, navigated);
-    h.step(&json!({"widget":h.app.tr("render.keep_editing")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.keep_editing")})).unwrap();
     assert_eq!(h.app.cam, navigated);
     h.step(&json!({"click":{"handle":"render:shots:setup:A"}})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.discard_continue")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.discard_continue")})).unwrap();
     assert_eq!(h.app.cam, saved_a, "even the already-active thumbnail can restore its complete saved camera");
     assert!(!h.app.render_workspace.view.dirty);
     assert!(!confirmation_open(&h.app));
@@ -3529,7 +3584,9 @@ fn scene_all_shots_readiness_uses_saved_shot_and_limit_reasons_without_starting_
     h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
     h.frames(3);
     assert!(h.app.session.doc.render.setups.is_empty());
-    assert!(h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr("render.batch_empty"))));
+    assert!(
+        h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr_by_id("render.batch_empty")))
+    );
     let document = h.app.session.doc.clone();
     let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
     h.step(&json!({"click":{"handle":"render:scene:all-shots"}})).unwrap();
@@ -3568,8 +3625,10 @@ fn scene_all_shots_readiness_uses_saved_shot_and_limit_reasons_without_starting_
     let document = h.app.session.doc.clone();
     h.frames(3);
     assert_eq!(h.app.session.doc.render.setups.len(), 33);
-    assert_eq!(super::super::ribbon::action_ready(&h.app, "render.batch").unwrap_err(), h.app.tr("render.batch_limit"));
-    assert!(h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr("render.batch_limit"))));
+    assert_eq!(super::super::ribbon::action_ready(&h.app, "render.batch").unwrap_err(), h.app.tr_by_id("render.batch_limit"));
+    assert!(
+        h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr_by_id("render.batch_limit")))
+    );
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
     assert_eq!(host.admitted_bytes(), 0);
@@ -3793,12 +3852,12 @@ mod cpu_quality_button_contract {
         let document = h.app.session.doc.clone();
         let history = (h.app.session.revision, h.app.session.undo.len());
         assert!(h.app.render_workspace.view.raytrace.progressive.is_none());
-        assert!(quality_reason(&h.app, 0).unwrap().contains(h.app.tr("render.cpu_quality_progressive_required")));
+        assert!(quality_reason(&h.app, 0).unwrap().contains(h.app.tr_by_id("render.cpu_quality_progressive_required")));
         h.step(&json!({"click":{"handle":"render:quality:draft"}})).unwrap();
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         assert_eq!(history, (h.app.session.revision, h.app.session.undo.len()));
         if crate::scenario::rect_of("render:cpu-adopt-progressive").is_none() {
-            h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.cpu"))}})).unwrap();
+            h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.cpu"))}})).unwrap();
         }
         h.frames(3);
         let adopt = reveal_inspector_target(&mut h, "render:cpu-adopt-progressive");
@@ -3911,12 +3970,12 @@ fn cpu_glass_transport_offers_explicit_path_adoption_and_never_shows_gpu_strata_
         let camera = h.app.cam;
         let mut expected = setups::snapshot(&h.app).unwrap();
         expected.camera = doc.render.setups.get(&h.app.render_workspace.view.name).map_or_else(Default::default, |setup| setup.camera);
-        let glass = h.app.tr("render.children.glass").to_string();
+        let glass = h.app.tr_by_id("render.children.glass").to_string();
         let glass_section = format!("dialog:section:{glass}");
         reveal_inspector_target(&mut h, &glass_section);
         h.step(&json!({"click":{"handle":glass_section}})).unwrap();
         h.frames(2);
-        assert!(h.widget(h.app.tr("render.children.fresnel")).is_none());
+        assert!(h.widget(h.app.tr_by_id("render.children.fresnel")).is_none());
         assert!(crate::scenario::rect_of("render:nested-enable").is_none(), "CPU has no GPU-only nested flag");
         assert!(h.app.render_workspace.view.raytrace.progressive.is_none());
         assert_eq!(h.app.render_workspace.view.raytrace.primary_samples, 4);
@@ -4020,7 +4079,7 @@ mod saved_clear_coat_contract {
         h.frames(3);
     }
     fn reveal_coat(h: &mut Harness) {
-        let handle = format!("dialog:section:{}", h.app.tr("render.appearance_editor.coat"));
+        let handle = format!("dialog:section:{}", h.app.tr_by_id("render.appearance_editor.coat"));
         click(h, &handle);
         assert!(crate::scenario::rect_of("render:coat:enable").is_some());
     }
@@ -4053,7 +4112,7 @@ mod saved_clear_coat_contract {
             scalar(&mut h, "render:coat:weight", "0.63", true);
             scalar(&mut h, "render:coat:roughness", "0.61", true);
             scalar(&mut h, "render:coat:ior-field", "1.7", false);
-            let expected = CoatMaterial { weight: 0.63, roughness: 0.61, ior: 1.7 };
+            let expected = CoatMaterial { weight: 0.63, roughness: 0.61, ior: 1.7, flakes: None };
             let request = super::super::super::image_request(&h.app).unwrap();
             assert!(setups::has_runtime_inputs(&h.app), "portable coat drafts remain unsaved for review/navigation");
             assert!(!setups::requires_runtime_request(&h.app), "stable coat preview does not require ordinal override capture");
@@ -4094,6 +4153,30 @@ mod saved_clear_coat_contract {
         }
     }
     #[test]
+    fn actual_flake_controls_save_their_numbers_with_the_coat_and_reopen_hydrated() {
+        for gpu in [false, true] {
+            let mut h = body_editor(gpu, false);
+            reveal_coat(&mut h);
+            click(&mut h, "render:coat:enable");
+            assert!(crate::scenario::rect_of("render:flakes:enable").is_some());
+            click(&mut h, "render:flakes:enable");
+            scalar(&mut h, "render:flakes:coverage", "0.55", true);
+            scalar(&mut h, "render:flakes:spread", "0.7", true);
+            scalar(&mut h, "render:flakes:size", "0.2", false);
+            let flakes = solidcraft_engine::doc::render_coat::FlakeMaterial { coverage: 0.55, spread: 0.7, size_mm: 0.2, ..Default::default() };
+            let expected = CoatMaterial { flakes: Some(flakes), ..Default::default() };
+            assert_eq!(super::super::super::image_request(&h.app).unwrap()["settings"]["coats"][0]["coat"], json!(expected));
+            click(&mut h, "render:coat:save");
+            assert_eq!(authored(&h), expected);
+            let saved = h.app.session.doc.clone();
+            let loaded = solidcraft_engine::io::read_design(&solidcraft_engine::io::write_design_container(&saved).unwrap()).unwrap();
+            h.app.session = solidcraft_engine::Session::new(loaded);
+            setups::load(&mut h.app);
+            h.frames(5);
+            assert_eq!(super::super::super::image_request(&h.app).unwrap()["settings"]["coats"][0]["coat"], json!(expected));
+        }
+    }
+    #[test]
     fn actual_saved_coat_numeric_replacement_requires_consent_and_removal_confirms_with_one_undo() {
         let mut h = body_editor(false, false);
         reveal_coat(&mut h);
@@ -4121,7 +4204,7 @@ mod saved_clear_coat_contract {
         assert!(Arc::ptr_eq(&saved, &h.app.session.doc));
         click(&mut h, "render:coat:remove");
         assert!(materials::confirmation_open(&h.app));
-        assert!(h.widget(h.app.tr("render.coat_remove_title")).is_some());
+        assert!(h.widget(h.app.tr_by_id("render.coat_remove_title")).is_some());
         assert!(Arc::ptr_eq(&saved, &h.app.session.doc));
         h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
         h.frames(3);
@@ -4292,7 +4375,7 @@ mod saved_clear_coat_contract {
             let camera = h.app.cam;
             let selection = h.app.session.selection.clone();
             h.frames(3);
-            let header = format!("dialog:section:{}", h.app.tr("render.appearance_editor.maps"));
+            let header = format!("dialog:section:{}", h.app.tr_by_id("render.appearance_editor.maps"));
             click(&mut h, &header);
             assert_eq!(
                 h.app.render_workspace.view.materials.bindings[0].maps, maps,
@@ -4303,7 +4386,7 @@ mod saved_clear_coat_contract {
             assert_eq!(h.app.render_workspace.view.materials.bindings[0].maps, maps);
             // Edit a different, real visible control. Only that field may change
             // in the runtime request; origin and both repeat vectors stay exact.
-            let label = h.app.tr("render.appearance_editor.v_up");
+            let label = h.app.tr_by_id("render.appearance_editor.v_up");
             let tree = h.output.accesskit_update.as_ref().unwrap();
             let node = tree
                 .nodes
@@ -4317,7 +4400,7 @@ mod saved_clear_coat_contract {
             let bounds = node.bounds().unwrap();
             let flip = egui::Rect::from_min_max(egui::pos2(bounds.x0 as f32, bounds.y0 as f32), egui::pos2(bounds.x1 as f32, bounds.y1 as f32));
             assert!(crate::scenario::rect_of("render:inspector").unwrap().contains_rect(flip));
-            assert!(flip.top() > crate::scenario::rect_of("render:inspector:header").unwrap().bottom());
+            assert!(flip.top() > super::super::super::test_panel_header(&h.app, "render-inspector").bottom());
             h.step(&json!({"click":[flip.center().x,flip.center().y]})).unwrap();
             h.frames(3);
             let mut expected_maps = maps.clone();
@@ -4370,14 +4453,14 @@ fn gpu_check_keeps_pending_setup_distinct_from_a_failed_device_without_starting_
     }
     for phase in [SetupPhase::NotStarted, SetupPhase::Preparing, SetupPhase::Failed] {
         let (host, label, phase) = match phase {
-            SetupPhase::NotStarted => (super::super::PathHost::NotStarted, h.app.tr("render.gpu_path_not_started").to_string(), "not_started"),
+            SetupPhase::NotStarted => (super::super::PathHost::NotStarted, h.app.tr_by_id("render.gpu_path_not_started").to_string(), "not_started"),
             SetupPhase::Preparing => (
                 super::super::PathHost::Preparing(receiver.take().unwrap(), std::time::Instant::now()),
-                h.app.tr("render.gpu_path_preparing").to_string(),
+                h.app.tr_by_id("render.gpu_path_preparing").to_string(),
                 "preparing",
             ),
             SetupPhase::Failed => {
-                (super::super::PathHost::Failed(failure.into()), format!("{}: {failure}", h.app.tr("render.gpu_path_failed")), "failed")
+                (super::super::PathHost::Failed(failure.into()), format!("{}: {failure}", h.app.tr_by_id("render.gpu_path_failed")), "failed")
             }
         };
         h.app.render_workspace.path_host = host;
@@ -4390,7 +4473,7 @@ fn gpu_check_keeps_pending_setup_distinct_from_a_failed_device_without_starting_
         let report = check_report(&h.app).unwrap();
         let marker = if phase == "failed" { "×" } else { "!" };
         assert!(report.contains(&format!("{marker} {label}")));
-        assert!(!report.contains(h.app.tr("render.gpu_unavailable")), "pending/failed setup must keep its precise lifecycle reason");
+        assert!(!report.contains(h.app.tr_by_id("render.gpu_unavailable")), "pending/failed setup must keep its precise lifecycle reason");
         for action in ["render.preflight", "render.start"] {
             assert_eq!(super::super::ribbon::action_ready(&h.app, action).unwrap_err(), label);
             assert!(!super::super::interactive_command_info(&h.app, solidcraft_engine::find_command(action).unwrap()).enabled);
@@ -4451,7 +4534,7 @@ fn check_capability_notes_are_method_specific_painted_accessible_and_read_only()
         let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
         let request = super::super::image_request(&h.app).unwrap();
         let raytrace = h.app.render_workspace.view.raytrace.clone();
-        let under_hood = format!("dialog:section:{}", h.app.tr("render.children.under_hood"));
+        let under_hood = format!("dialog:section:{}", h.app.tr_by_id("render.children.under_hood"));
         reveal_inspector_target(&mut h, &under_hood);
         h.step(&json!({"click":{"handle":under_hood}})).unwrap();
         h.frames(3);
@@ -4466,16 +4549,16 @@ fn check_capability_notes_are_method_specific_painted_accessible_and_read_only()
         }
         for key in expected {
             reveal_inspector_target(&mut h, &format!("dialog:note:{key}"));
-            let value = h.app.tr(key);
+            let value = h.app.tr_by_id(key);
             assert!(painted(&h, value), "the visible Check panel must paint the complete {key} note");
             assert!(accessible(&h, value), "the same {key} note must be available through accessibility");
         }
         for key in ["render.transmission_scope", "render.advanced_material_scope"] {
-            assert!(!accessible(&h, h.app.tr(key)), "obsolete blanket capability copy must not remain in Check");
+            assert!(!accessible(&h, h.app.tr_by_id(key)), "obsolete blanket capability copy must not remain in Check");
         }
         for (key, owner) in [("render.check_glass_cpu", ImageMethod::CpuRaytrace), ("render.check_glass_gpu", ImageMethod::GpuRaytrace)] {
             if method != owner {
-                assert!(!accessible(&h, h.app.tr(key)), "a method must not display the other method's Glass contract");
+                assert!(!accessible(&h, h.app.tr_by_id(key)), "a method must not display the other method's Glass contract");
             }
         }
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
@@ -4528,7 +4611,7 @@ fn gpu_environment_browser_labels_explicit_constants_including_black_without_pai
         let selection = h.app.session.selection.clone();
         let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
         let request = super::super::image_request(&h.app);
-        let expected = h.app.tr(key).to_owned();
+        let expected = h.app.tr_by_id(key).to_owned();
         let (actual, detail) = super::super::scene::environment(&h.app);
         assert_eq!(actual, expected);
         if environment == studio::Environment::None && explicit {

@@ -6,29 +6,28 @@
 //! others: several constraints between one pair add up, and b keeps every motion they leave free.
 
 use serde_json::{Map, Value, json};
-use solidcraft_doc::joints::{Constraint, Joint, JointKind, JointOrigin, Snap};
+use solidcraft_doc::joints::{Constraint, Fit, Joint, JointKind, JointOrigin, RefShape, Snap};
 
 use super::{CommandSpec, add_joint, joint_id, new_joint, origin_param, value};
 use crate::params::{bad, bool_, str_};
-use crate::schema::joints::{CreateConstraintParams, EditConstraintParams, EditJointResult, JointAddedResult};
+use crate::schema::joints::{CONSTRAINT_MESSAGE, CreateConstraintParams, EditConstraintParams, EditJointResult, JointAddedResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
 const CREATE_CONTRACT: TypedContract<CreateConstraintParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<EditConstraintParams> = TypedContract::new();
 
-const TYPE_MESSAGE: &str = "`type` must be mate, flush, distance, concentric, insert, parallel, perpendicular, angle, tangent or point_on_axis";
-
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("assembly.constraint.create", "Constrain", crate::checked!("assembly.constraint.create", create))
-        .icon("joint")
+        .at("SOLID", "ASSEMBLE")
+        .icon("constrain")
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<JointAddedResult>)
         .params(
-            "type: mate|flush|distance|concentric|insert|parallel|perpendicular|angle|tangent|point_on_axis; a, b: references, as joint.create's \
-         origins (a face or a datum plane for a plane, a circle or an axis for an axis, a point; b moves); offset?: the gap (mm or an expression; needed for distance); \
+            "type: mate|flush|distance|concentric|insert|parallel|perpendicular|angle|tangent|point_on_axis|center (a between-faces reference midway between two faces); a, b: references, as joint.create's \
+         origins (a planar face or a datum plane for a plane, a round face, circle or axis for an axis, a point; b moves); offset?: the gap (mm or an expression; needed for distance); \
          angle?: deg or an expression (needed for angle); flip?: turn b over; name? (default: the rule and a number, Mate1); quiet?. \
-         Kept as a joint of the kind the rule needs (mate and flush planar, distance planar or point on plane, concentric cylindrical, \
+         Kept as a joint of the kind the rule needs (mate, flush and center planar, distance planar or point on plane, concentric cylindrical, \
          insert revolute, tangent line on plane, point on axis point on line), made where the parts are, so b moves no further than the \
          rule needs → joint, name, dof, conflicts, fixed as joint.create",
         ),
@@ -45,67 +44,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
 ];
 
-/// What a reference is, for the rules that need one kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
-    /// A planar face or a frame: its plane and normal.
-    Plane,
-    /// A round face's or edge's centre and axis.
-    Round,
-    /// A point (a vertex, an edge, a sketch point): its position.
-    Point,
-    /// A datum or construction axis: a line, with no rim or radius.
-    Axis,
-}
-
-fn shape(o: &JointOrigin) -> Shape {
-    match o.snap {
-        Snap::FaceCenter { .. } | Snap::Frame { .. } | Snap::Plane { .. } => Shape::Plane,
-        Snap::Axis { .. } => Shape::Axis,
-        Snap::CircleCenter { .. } => Shape::Round,
-        Snap::Point { .. } | Snap::Edge { .. } => Shape::Point,
+/// How rule `c` is kept between these references, or why it is refused.
+fn kept(c: Constraint, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<Fit> {
+    if c == Constraint::Center && !matches!((&a.snap, &b.snap), (Snap::BetweenFaces { .. }, _) | (_, Snap::BetweenFaces { .. })) {
+        return Err(bad(cmd, "center takes a between-faces reference: two faces of one part, as `faces`"));
     }
+    c.fit(RefShape::of(&a.snap), RefShape::of(&b.snap)).ok_or_else(|| bad(cmd, format!("{} needs {}", c.name(), needs(c))))
 }
 
-/// How a rule is kept: the joint's kind, whether b is turned to face along a (`flip`), and whether
-/// the two references were given the other way round (the plane or axis goes on side a).
-struct Kept {
-    kind: JointKind,
-    /// `Some` where the rule fixes the facing; `None` keeps the parts' facing now.
-    flip: Option<bool>,
-    swap: bool,
-}
-
-fn kept(c: Constraint, a: Shape, b: Shape, cmd: &str) -> Result<Kept> {
-    use Shape::*;
-    let fixed = |kind, flip| Ok(Kept { kind, flip: Some(flip), swap: false });
-    let facing = |kind| Ok(Kept { kind, flip: None, swap: false });
-    // A line: a round face's or edge's axis, or an axis itself.
-    let axial = |s: Shape| matches!(s, Round | Axis);
-    // A rule between one plane or axis and something else: the plane or axis on side a.
-    let onto = |kind, want: &dyn Fn(Shape) -> bool, other_ok: &dyn Fn(Shape) -> bool| {
-        if want(a) && other_ok(b) {
-            Ok(Kept { kind, flip: Some(false), swap: false })
-        } else if want(b) && other_ok(a) {
-            Ok(Kept { kind, flip: Some(false), swap: true })
-        } else {
-            Err(bad(cmd, format!("{} needs {}", c.name(), needs(c))))
-        }
-    };
-    match (c, a, b) {
-        (Constraint::Mate, Plane, Plane) => fixed(JointKind::Planar, false),
-        (Constraint::Flush, Plane, Plane) => fixed(JointKind::Planar, true),
-        (Constraint::Distance, Plane, Plane) => facing(JointKind::Planar),
-        (Constraint::Distance, ..) => onto(JointKind::PointOnPlane, &|s| s == Plane, &|s| matches!(s, Round | Point)),
-        (Constraint::Concentric, ..) if axial(a) && axial(b) => facing(JointKind::Cylindrical),
-        (Constraint::Insert, Round, Round) => facing(JointKind::Revolute),
-        (Constraint::Parallel, ..) => facing(JointKind::Parallel),
-        (Constraint::Perpendicular, ..) => fixed(JointKind::Perpendicular, false),
-        (Constraint::Angle, ..) => fixed(JointKind::Angle, false),
-        (Constraint::Tangent, ..) => onto(JointKind::LineOnPlane, &|s| s == Plane, &|s| s == Round),
-        (Constraint::PointOnAxis, ..) => onto(JointKind::PointOnLine, &axial, &|s| s == Point),
-        _ => Err(bad(cmd, format!("{} needs {}", c.name(), needs(c)))),
-    }
+/// A plain joint edit that keeps the Center tag must also keep valid Center references.
+pub(super) fn check_center_sides(a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<()> {
+    kept(Constraint::Center, a, b, cmd).map(|_| ())
 }
 
 /// The references a rule takes, for its refusal.
@@ -115,9 +64,10 @@ fn needs(c: Constraint) -> &'static str {
         Constraint::Distance => "two planar faces, or a planar face and a point",
         Constraint::Concentric => "two round faces, round edges or axes",
         Constraint::Insert => "two round edges",
-        Constraint::Parallel | Constraint::Perpendicular | Constraint::Angle => "two faces or axes",
+        Constraint::Parallel | Constraint::Perpendicular | Constraint::Angle => "two faces, edges or axes (a point has no direction)",
         Constraint::Tangent => "a planar face and a round face",
         Constraint::PointOnAxis => "a round face or edge (its axis) or an axis, and a point",
+        Constraint::Center => "a between-faces reference (two faces of one part, as `faces`) and a plane",
     }
 }
 
@@ -131,7 +81,7 @@ fn along(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<boo
 
 /// The joint's `flip` for a rule: the way the rule fixes (a mate against, a flush along), or for a
 /// rule that fixes neither, the way the parts face now, so b is not turned over; `turn` turns it.
-fn facing(s: &Session, rule: &Kept, a: &JointOrigin, b: &JointOrigin, turn: bool, cmd: &str) -> Result<bool> {
+fn facing(s: &Session, rule: &Fit, a: &JointOrigin, b: &JointOrigin, turn: bool, cmd: &str) -> Result<bool> {
     let f = match rule.flip {
         Some(f) => f,
         None => along(s, a, b, cmd)?,
@@ -169,7 +119,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("{} was made as a joint, not as a constraint: change it with joint.edit", j.name)));
     };
     let c = match str_(p, "type") {
-        Some(t) => Some(Constraint::parse(t).ok_or_else(|| bad(cmd, TYPE_MESSAGE))?),
+        Some(t) => Some(Constraint::parse(t).ok_or_else(|| bad(cmd, CONSTRAINT_MESSAGE))?),
         None => None,
     };
     for (key, angle) in [("offset", false), ("angle", true)] {
@@ -188,7 +138,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let turn = bool_(p, "flip") == Some(true);
     let mut swap = false;
     if let Some(c) = c {
-        let rule = kept(c, shape(&j.a), shape(&j.b), cmd)?;
+        let rule = kept(c, &j.a, &j.b, cmd)?;
         let (a, b) = if rule.swap { (&j.b, &j.a) } else { (&j.a, &j.b) };
         if c == Constraint::Angle && p.get("angle").is_none() && j.kind != JointKind::Angle {
             return Err(bad(cmd, "angle needs `angle`"));
@@ -217,6 +167,108 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     super::edit_joint(s, &Value::Object(q), false)
 }
 
+/// Constraints one Combine placement takes at most (#23542).
+pub(crate) const MAX_COMBINE_PLACEMENT: usize = 32;
+
+/// A Combine's `placement` (#23542): its rules between a reference on the target (`target`, side a
+/// as `assembly.constraint.create` takes it) and one on the tool (`tool`, side b, which moves),
+/// checked and faced as `create` checks and faces a constraint. Each joint's facing is kept as
+/// `create` keeps it: the rule's (a mate against, a flush along) or the way the references face now,
+/// turned over by `flip`. `None` when no placement is given.
+pub(crate) fn combine_placement(s: &Session, p: &Value, target: &str, tools: &[String], cmd: &str) -> Result<Vec<solidcraft_doc::CombineConstraint>> {
+    let Some(v) = p.get("placement").filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let items = v
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= MAX_COMBINE_PLACEMENT)
+        .ok_or_else(|| bad(cmd, format!("`placement` must list 1…{MAX_COMBINE_PLACEMENT} constraints")))?;
+    let [tool_body] = tools else {
+        return Err(bad(cmd, format!("`placement` places one tool, and `tools` lists {}: combine each tool on its own", tools.len())));
+    };
+    let state = s.model.state();
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let at = |e: String| bad(cmd, format!("placement {}: {e}", i + 1));
+        if !item.is_object() {
+            return Err(at("a constraint must be an object".into()));
+        }
+        let c = str_(item, "type").and_then(Constraint::parse).ok_or_else(|| at(CONSTRAINT_MESSAGE.into()))?;
+        // A saved reference (`{occurrence, inside?, snap}`, as the feature saves it: a Redefine
+        // sends its placement back) is taken as it is; a pick is read as `joint.create` reads it.
+        // Each is told apart on its own: a between-faces pick has `faces`, and can have a `snap`.
+        let reference = |key: &str| -> Result<JointOrigin> {
+            let r = item.get(key);
+            let o = match r {
+                Some(r) if saved_reference(r) => saved_origin(s, r).map_err(|e| at(format!("`{key}`: {e}")))?,
+                r => origin_param(s, r, cmd).map_err(|e| at(e.to_string()))?,
+            };
+            // A reference on a body's face must be on the body it is named for: one picked on a
+            // third body would place the tool against that body instead.
+            let body = if key == "target" { target } else { tool_body.as_str() };
+            if let Some(other) = state.origin_bodies(&o).into_iter().find(|b| *b != body) {
+                return Err(at(format!("`{key}` is on the body `{other}`, not on the {key} body `{body}`")));
+            }
+            Ok(o)
+        };
+        let saved = ["target", "tool"].iter().all(|k| item.get(*k).is_some_and(saved_reference));
+        let (target, tool) = (reference("target")?, reference("tool")?);
+        let rule = kept(c, &target, &tool, cmd).map_err(|e| at(e.to_string()))?;
+        if c == Constraint::Distance && item.get("offset").is_none_or(Value::is_null) {
+            return Err(at("distance needs `offset`".into()));
+        }
+        if c == Constraint::Angle && item.get("angle").is_none_or(Value::is_null) {
+            return Err(at("angle needs `angle`".into()));
+        }
+        // An expression is kept as it was typed; a number as its text, which the feature reads as
+        // its other lengths are (in the design's unit), and an angle in degrees.
+        let typed = |key: &str, angle: bool| -> Result<Option<solidcraft_doc::Expr>> {
+            match item.get(key).filter(|v| !v.is_null()) {
+                None => Ok(None),
+                Some(v) => {
+                    value(s, v, angle, cmd).map_err(|e| at(e.to_string()))?;
+                    Ok(Some(match v {
+                        Value::String(t) => t.trim().into(),
+                        Value::Number(n) if !angle => crate::params::number_text(n).unwrap_or_else(|| n.to_string()).into(),
+                        n => format!("{n} deg").into(),
+                    }))
+                }
+            }
+        };
+        let (offset, angle) = (typed("offset", false)?, typed("angle", true)?);
+        let flip = match item.get("flip") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(at("`flip` must be true or false".into())),
+        };
+        let (a, b) = if rule.swap { (&tool, &target) } else { (&target, &tool) };
+        check_round(s, c, b, cmd).map_err(|e| at(e.to_string()))?;
+        // A saved rule keeps the facing it was saved with.
+        let flip = if saved { flip } else { facing(s, &rule, a, b, flip, cmd).map_err(|e| at(e.to_string()))? };
+        out.push(solidcraft_doc::CombineConstraint { rule: c, target: Box::new(target), tool: Box::new(tool), offset, angle, flip });
+    }
+    Ok(out)
+}
+
+/// Whether a placement reference is one the feature saved (`{occurrence, inside?, snap}` with an
+/// object `snap`) rather than a pick: a between-faces pick names its `faces`, and its `snap`, when
+/// it has one, is the point it centres.
+pub(crate) fn saved_reference(v: &Value) -> bool {
+    v.get("faces").is_none() && v.get("snap").is_some_and(Value::is_object)
+}
+
+/// A reference as a Combine's placement saves it: on an occurrence the design has (0, the root),
+/// its snap finite and its `inside` path no longer than the design is deep.
+fn saved_origin(s: &Session, v: &Value) -> std::result::Result<JointOrigin, String> {
+    let o: JointOrigin = serde_json::from_value(v.clone()).map_err(|e| format!("not a saved reference ({e})"))?;
+    let known = |occ: u64| occ == 0 || s.doc.occurrences.iter().any(|x| x.id == occ);
+    if !o.occurrences().all(known) {
+        return Err("its occurrence is not in the design".into());
+    }
+    if !o.snap.is_finite() || o.inside.len() > s.doc.occurrences.len() {
+        return Err("a saved reference needs a finite snap".into());
+    }
+    Ok(o)
+}
+
 /// The rule's default name: `Mate1`, `Point on axis2`…, the first number no joint's name has.
 fn default_name(s: &Session, c: Constraint) -> String {
     let word = c.name().replace('_', " ");
@@ -231,7 +283,7 @@ fn default_name(s: &Session, c: Constraint) -> String {
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.constraint.create";
-    let c = str_(p, "type").and_then(Constraint::parse).ok_or_else(|| bad(cmd, TYPE_MESSAGE))?;
+    let c = str_(p, "type").and_then(Constraint::parse).ok_or_else(|| bad(cmd, CONSTRAINT_MESSAGE))?;
     let a = origin_param(s, p.get("a"), cmd)?;
     let b = origin_param(s, p.get("b"), cmd)?;
     // The numbers are read before the references are checked, in the order the contract reads them.
@@ -240,7 +292,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             value(s, v, angle, cmd)?;
         }
     }
-    let rule = kept(c, shape(&a), shape(&b), cmd)?;
+    let rule = kept(c, &a, &b, cmd)?;
     let (a, b) = if rule.swap { (b, a) } else { (a, b) };
     if c == Constraint::Distance && p.get("offset").is_none() {
         return Err(bad(cmd, "distance needs `offset`"));
@@ -258,6 +310,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         m.remove("values");
         m.remove("value");
         m.remove("limits");
+        m.remove("offset_x");
+        m.remove("offset_y");
         m.insert("flip".into(), Value::Bool(flip));
         // No name, `null` or blank text: the rule's own name (`Mate1`), not a joint's.
         if !m.get("name").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty()) {

@@ -1,10 +1,10 @@
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::EvaluateMesh as _;
 use solidcraft_kernel::{Body, BoolOp};
+use solidcraft_kernel_api::Vec3;
 
-use solidcore_tess::EvalSurface;
-use solidcore_tess::TessPlan;
+use solidcraft_kernel::services::tess::EvalSurface;
+use solidcraft_kernel::services::tess::TessPlan;
 use solidcraft_viewport_gpu::{GpuError, PackedPlans, SHADER, TessGpu, VERTEX_STRIDE, open_headless};
 
 /// The adapter policy this crate's GPU tests run under: the host's, from its environment.
@@ -37,6 +37,126 @@ fn gpu() -> Option<TessGpu> {
             None
         }
     }
+}
+
+/// Native teardown can fail after the test body returns, so verify a fresh process's exit too.
+#[test]
+fn fresh_headless_devices_finish_and_their_process_exits() {
+    const CHILD: &str = "SOLIDCRAFT_GPU_LIFETIME_TEST_CHILD";
+    const COMPLETE: &str = "headless GPU lifetimes completed: 10";
+    const UNAVAILABLE: &str = "headless GPU lifetimes unavailable";
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let made = std::thread::scope(|scope| {
+            let create = || {
+                let mut made = 0;
+                for _ in 0..5 {
+                    let Some(device) = gpu() else { return made };
+                    assert!(!device.adapter_name().is_empty());
+                    drop(device);
+                    made += 1;
+                }
+                made
+            };
+            let first = scope.spawn(create);
+            let second = scope.spawn(create);
+            [ok(first.join()), ok(second.join())]
+        });
+        if made == [0, 0] && std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() {
+            println!("{UNAVAILABLE}");
+            return;
+        }
+        assert_eq!(made, [5, 5], "both workers must finish every actual GPU lifetime");
+        println!("{COMPLETE}");
+        return;
+    }
+    let mut child = ok(std::process::Command::new(ok(std::env::current_exe()))
+        .args(["--exact", "tests::fresh_headless_devices_finish_and_their_process_exits", "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn());
+    // This bounds a stuck native destructor; it is not a performance expectation.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let stdout_pipe = ok(child.stdout.take().ok_or("missing child stdout pipe"));
+    let stderr_pipe = ok(child.stderr.take().ok_or("missing child stderr pipe"));
+    fn drain(mut pipe: impl std::io::Read) -> (Vec<u8>, std::io::Result<usize>, bool) {
+        const CAPTURE_LIMIT: usize = 4 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 8192];
+        let mut total = 0_usize;
+        let mut truncated = false;
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) => return (bytes, Ok(total), truncated),
+                Ok(count) => {
+                    total = total.saturating_add(count);
+                    let keep = count.min(CAPTURE_LIMIT.saturating_sub(bytes.len()));
+                    bytes.extend_from_slice(&buffer[..keep]);
+                    truncated |= keep < count;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return (bytes, Err(error), truncated),
+            }
+        }
+    }
+    let (timed_out, poll_error, kill_error, status, stdout, stderr) = std::thread::scope(|scope| {
+        let stdout = match std::thread::Builder::new().name("gpu-test-stdout".into()).spawn_scoped(scope, move || drain(stdout_pipe)) {
+            Ok(reader) => reader,
+            Err(error) => {
+                let kill = child.kill();
+                let status = child.wait();
+                panic!("could not start GPU child stdout reader: {error}; kill={kill:?}, status={status:?}");
+            }
+        };
+        let stderr = match std::thread::Builder::new().name("gpu-test-stderr".into()).spawn_scoped(scope, move || drain(stderr_pipe)) {
+            Ok(reader) => reader,
+            Err(error) => {
+                let kill = child.kill();
+                let status = child.wait();
+                let drained = stdout.join();
+                panic!("could not start GPU child stderr reader: {error}; kill={kill:?}, status={status:?}, stdout={drained:?}");
+            }
+        };
+        let mut poll_error = None;
+        let mut kill_error = None;
+        let timed_out = loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break false,
+                Ok(None) => {}
+                Err(error) => {
+                    poll_error = Some(error);
+                    kill_error = child.kill().err();
+                    break false;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                kill_error = child.kill().err();
+                break true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let status = child.wait();
+        (timed_out, poll_error, kill_error, status, ok(stdout.join()), ok(stderr.join()))
+    });
+    let (stdout_bytes, stdout_read, stdout_truncated) = stdout;
+    let (stderr_bytes, stderr_read, stderr_truncated) = stderr;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    assert!(
+        !timed_out
+            && poll_error.is_none()
+            && status.as_ref().is_ok_and(|status| status.success())
+            && stdout_read.is_ok()
+            && stderr_read.is_ok()
+            && !stdout_truncated
+            && !stderr_truncated,
+        "native GPU child timed_out={timed_out}, status={status:?}, poll={poll_error:?}, kill={kill_error:?}, stdout={stdout_read:?}, stderr={stderr_read:?}, truncated=({stdout_truncated},{stderr_truncated}):\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains(COMPLETE) || (std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() && stdout.contains(UNAVAILABLE)),
+        "the child must execute the scoped GPU lifetimes: {stdout}\n{stderr}"
+    );
 }
 
 /// A shader the device rejects when the pipeline is created (its binding 1 is writable, the
@@ -88,6 +208,30 @@ fn a_pipeline_the_device_rejects_is_an_error_not_a_crash() {
 fn the_shader_takes_every_degree_the_cpu_evaluator_does() {
     let slots = format!("const W: u32 = {}u;", solidcraft_geom::bspline::MAX_SPLINE_DEGREE + 1);
     assert!(SHADER.contains(&slots), "tess.wgsl must declare `{slots}`");
+}
+
+/// Older NVIDIA Vulkan drivers (a Kepler GeForce GT 730 on 456.71) misread an array value indexed
+/// by a loop counter: with the NURBS basis held in `let`, a third of a model's vertices came out
+/// millimetres off and the view showed stretched wedges, while D3D12 on the same card was right
+/// (#18685). The same arrays held in `var` are read right, so the shader indexes arrays only
+/// through a variable.
+#[test]
+fn the_shader_indexes_arrays_only_through_variables() {
+    let module = ok(naga::front::wgsl::parse_str(SHADER));
+    let info = ok(naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module));
+    let functions = module.functions.iter().map(|(handle, function)| (function, &info[handle]));
+    let entries = module.entry_points.iter().enumerate().map(|(i, entry)| (&entry.function, info.get_entry_point(i)));
+    for (function, function_info) in functions.chain(entries) {
+        for (handle, expression) in function.expressions.iter() {
+            let naga::Expression::Access { base, .. } = expression else { continue };
+            let base_type = function_info[*base].ty.inner_with(&module.types);
+            assert!(
+                !matches!(base_type, naga::TypeInner::Array { .. }),
+                "{:?} indexes an array value by a run-time index ({handle:?}): hold the array in a `var`",
+                function.name
+            );
+        }
+    }
 }
 
 /// Browsers compile WGSL with Tint, which keeps a rule of the WGSL grammar that naga doesn't: a
@@ -200,6 +344,7 @@ fn bodies() -> Vec<(&'static str, Body)> {
         ("cross hole", cut(&pin, &cross)),
         ("torus", ok(solidcraft_kernel::torus(Vec3::ZERO, 6.0, 1.5))),
         ("fillets", ok(solidcraft_kernel::fillet(&bx, &edges, 1.5))),
+        ("sphere", ok(solidcraft_kernel::sphere(Vec3::ZERO, 12.0))),
         (
             "mirrored",
             ok(solidcraft_kernel::transform_matrix(&pin, [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [3.0, 0.0, 1.0, 1.0]])),
@@ -207,6 +352,86 @@ fn bodies() -> Vec<(&'static str, Body)> {
     ]
 }
 
+#[test]
+fn higher_order_rational_pole_normals_match_their_exact_plane_on_the_gpu() {
+    let Some(gpu) = gpu() else { return };
+    let mut plan = solidcraft_geom::tess::TessPlan::default();
+    let mut expected_normals = Vec::new();
+
+    for degree in [2, 6, solidcraft_geom::bspline::MAX_SPLINE_DEGREE] {
+        for scale in [1e-7, 1.0, 1e7] {
+            for rational in [false, true] {
+                for reverse in [false, true] {
+                    for swap in [false, true] {
+                        let degrees = if swap { [1, degree] } else { [degree, 1] };
+                        let counts = degrees.map(|d| d + 1);
+                        let knots = degrees.map(|d| std::iter::repeat_n(0.0, d + 1).chain(std::iter::repeat_n(1.0, d + 1)).collect());
+                        let mut controls = Vec::new();
+                        for j in 0..counts[1] {
+                            for i in 0..counts[0] {
+                                let (r, t) = if swap { (j, i) } else { (i, j) };
+                                let r = if reverse { degree - r } else { r };
+                                let x = r as f64 / degree as f64;
+                                let z = (r * r.saturating_sub(1)) as f64 / (degree * (degree - 1)) as f64 * t as f64;
+                                let w = if rational { 1.0 + 0.1 * (r % 3) as f64 } else { 1.0 };
+                                controls.push([scale * (7.0 + x) * w, scale * 2.0 * w, scale * (5.0 + z) * w, w]);
+                            }
+                        }
+                        // The entire rational surface is in y=2*scale; its
+                        // positive-r side has outward normal -Y. At r=0 the
+                        // cross product vanishes quadratically, not linearly.
+                        let surface = EvalSurface::nurbs(degrees, knots, counts, controls);
+                        let expected = Vec3::Y * if reverse != swap { 1.0 } else { -1.0 };
+                        for t in [0.0, 0.37, 1.0] {
+                            let pole = if reverse { 1.0 } else { 0.0 };
+                            let uv = if swap { [t, pole] } else { [pole, t] };
+                            let surface_id = plan.surfaces.len() as u32;
+                            plan.surfaces.push(surface.clone());
+                            plan.faces.push(solidcraft_geom::tess::FacePlan {
+                                face: surface_id,
+                                surface: Some(surface_id),
+                                uv: vec![uv],
+                                ..Default::default()
+                            });
+                            expected_normals.push(expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let got = ok(gpu.evaluate(&plan));
+    assert_eq!(got.normals.len(), expected_normals.len());
+    for (i, (normal, expected)) in got.normals.iter().zip(&expected_normals).enumerate() {
+        assert!(normal.dist(*expected) < 2e-3, "pole {i}: {normal:?}, exact {expected:?}");
+    }
+}
+
+/// Different weights on a collapsed rational boundary must not turn placement
+/// roundoff into a new pole normal. Keep the CPU rigid-placement contract as
+/// strict as the document's placed-plan test, and compare the GPU too.
+#[test]
+fn rational_sphere_pole_normals_follow_rigid_placements_on_cpu_and_gpu() {
+    let Some(gpu) = gpu() else { return };
+    let body = ok(solidcraft_kernel::sphere(Vec3::new(0.0, 1.0, 2.0), 3.0));
+    let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: (body.size() * 1e-3).max(1e-3), angle: Some(20f64.to_radians()) }));
+    let local = plan.evaluate_mesh();
+    for matrix in [
+        solidcraft_engine::doc::rigid(Vec3::new(10.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.7),
+        solidcraft_engine::doc::rigid(Vec3::new(-4.0, 5.0, 1.0), Vec3::new(1.0, 1.0, 0.0), Vec3::X, 1.1),
+    ] {
+        let placed = plan.transformed(&matrix);
+        let cpu = placed.evaluate_mesh();
+        let gpu = ok(gpu.evaluate(&gpu_form(&placed)));
+        assert_eq!(cpu.normals.len(), local.normals.len());
+        assert_eq!(gpu.normals.len(), local.normals.len());
+        for (index, ((local, cpu), gpu)) in local.normals.iter().zip(&cpu.normals).zip(&gpu.normals).enumerate() {
+            let expected = solidcraft_engine::doc::apply_vector(&matrix, *local);
+            assert!(expected.dist(*cpu) < 1e-9, "CPU pole placement vertex{index}: expected{expected:?}, actual{cpu:?}");
+            assert!(expected.dist(*gpu) < 2e-3, "GPU pole placement vertex{index}: expected{expected:?}, actual{gpu:?}");
+        }
+    }
+}
 #[test]
 fn gpu_evaluation_matches_the_cpu() {
     let Some(gpu) = gpu() else { return };
@@ -233,6 +458,27 @@ fn gpu_evaluation_matches_the_cpu() {
             k += f.uv.len();
         }
     }
+}
+
+/// A sphere's pole has no cross product to give its normal: the shader takes it from a step
+/// inside, and that step must stay in the surface's parameter range. Stepping out of it gave a
+/// normal from the other side of the sphere, the dark quarter-disc at a fillet's corner patch
+/// (#14889).
+#[test]
+fn a_spheres_pole_normal_is_the_surfaces_normal_on_the_gpu() {
+    let Some(gpu) = gpu() else { return };
+    let body = ok(solidcraft_kernel::sphere(Vec3::ZERO, 12.0));
+    let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(0.01)));
+    let got = ok(gpu.evaluate(&gpu_form(&plan)));
+    let mut poles = 0;
+    for (p, n) in got.positions.iter().zip(&got.normals) {
+        let Some(radial) = p.normalized() else { continue };
+        if radial.z.abs() > 0.999 {
+            poles += 1;
+            assert!(n.dist(radial) < 2e-3, "pole normal {n:?} is not {radial:?}");
+        }
+    }
+    assert!(poles >= 2, "both poles are vertices");
 }
 
 /// A plan drawn straight from the GPU: `prepare` and `record` into an encoder, as the viewport
@@ -323,7 +569,7 @@ fn a_scene_in_one_dispatch_matches_each_body_on_the_cpu() {
 #[test]
 #[ignore]
 fn bench_plate() {
-    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use solidcraft_kernel_api::{Loop2, Plane, Region2, Seg2, Vec2};
     let rect = |w: f64| Loop2 {
         segs: vec![
             Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(w, 0.0) },
@@ -474,7 +720,7 @@ fn plans_pack_to_the_same_bytes() {
 fn a_plan_with_pole_nodes_is_refused_by_name() {
     let mut plan = gpu_form(&synthetic_plans()[0]);
     let face = plan.faces.get_mut(1).map(|f| {
-        f.poles.push(solidcore_tess::PoleNode { node: 0, rule: solidcore_tess::PoleRule::Averaged });
+        f.poles.push(solidcraft_kernel::services::tess::PoleNode { node: 0, rule: solidcraft_kernel::services::tess::PoleRule::Averaged });
         f.face
     });
     assert_eq!(face, Some(1));

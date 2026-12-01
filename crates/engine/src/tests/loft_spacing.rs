@@ -75,3 +75,120 @@ fn a_hollow_elbow_is_cut_for_any_number_of_sections() {
         assert!(rel(got, want) < 3e-3, "{degrees} degrees, {sections} sections: {got} vs {want}");
     }
 }
+
+/// #15263: both ends of this arch are separate regions of one XY sketch. Measuring the
+/// loft used to fail with "no mass", even though all six faces had been built.
+#[test]
+fn a_loft_returning_to_its_start_plane_has_mass_properties() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ends"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [15, 0, 5], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Middle"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.loft",
+        json!({"sections": [
+            {"sketch": "Ends", "profiles": [{"point": [5, 5]}]},
+            {"sketch": "Middle"},
+            {"sketch": "Ends", "profiles": [{"point": [25, 5]}]}
+        ], "operation": "new", "body_name": "Arch"}),
+    );
+
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(!body.is_surface());
+    assert_eq!(body.shell_count(), 1);
+    assert_eq!(body.face_count(), 6);
+
+    let faces = run(&mut s, "model.faces", json!({"body": "Arch"}));
+    let cap_normals: Vec<_> = faces["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["plane_normal"].as_array())
+        .filter(|n| n[2].as_f64().unwrap().abs() > 0.999999)
+        .collect();
+    assert_eq!(cap_normals.len(), 2, "{faces}");
+    assert!(cap_normals.iter().all(|n| n[2].as_f64().unwrap() < -0.999999), "{faces}");
+
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Arch"]}));
+    assert_eq!(measured["body_count"], 1, "{measured}");
+    let arch = &measured["bodies"][0];
+    eprintln!("returning loft mass properties: {arch}");
+    assert_eq!(arch["closed"], true, "{measured}");
+    for property in ["volume_mm3", "area_mm2", "mass_g"] {
+        let value = arch[property].as_f64().unwrap_or_else(|| panic!("missing {property}: {measured}"));
+        assert!(value.is_finite() && value > 0.0, "{property}: {measured}");
+    }
+    // Exact area between the untwisted quadratic arch boundaries, times width 10.
+    let volume = arch["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 8000.0 / 3.0).abs() < 1e-5, "{measured}");
+    assert!(
+        arch["center_of_mass"].as_array().is_some_and(|p| p.len() == 3 && p.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))),
+        "{measured}"
+    );
+}
+
+/// Six elliptic spline sections on parallel planes, the first a small loop only 0.5 mm before the
+/// next (#15863). With that loop centred on the others the loft builds. Moved 3 mm or more off
+/// their centre line, it used to build a closed body of the wrong shape: its surface swung out
+/// far past every section (to z = -3.2 and y = 21.7 for 4 mm) and its volume fell by a fifth,
+/// to the same 13122.84 mm³ for every such offset. Moved off centre, the loft now either stays
+/// within its sections, near the centred loft's volume, or is refused; it never builds a body
+/// past them.
+#[test]
+fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() {
+    // (x of the plane, half-width along y, half-height along z, centre z)
+    let loft = |first_centre: f64| {
+        let sections = [
+            (-30.0, 2.5, 1.25, first_centre),
+            (-29.5, 7.0, 3.5, 20.0),
+            (-27.8, 12.0, 6.0, 20.0),
+            (-24.5, 16.0, 8.0, 20.0),
+            (-15.0, 19.0, 10.0, 20.0),
+            (0.0, 20.0, 12.0, 20.0),
+        ];
+        let mut s = Session::default();
+        let mut list = Vec::new();
+        for (i, (x, a, b, c)) in sections.into_iter().enumerate() {
+            let name = format!("Sec{i}");
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": x, "name": name}));
+            let points: Vec<[f64; 2]> = (0..12)
+                .map(|k| {
+                    let t = PI * k as f64 / 6.0;
+                    [a * t.sin(), c - b * t.cos()]
+                })
+                .collect();
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            list.push(json!({"sketch": name}));
+        }
+        let built = s.execute("solid.loft", &json!({"sections": list, "operation": "new", "name": "Loft", "body_name": "Body"}));
+        (s, built)
+    };
+    let (mut centred, built) = loft(20.0);
+    built.unwrap_or_else(|e| panic!("centred: {e}"));
+    let want = volume(&mut centred);
+    for first_centre in [17.0, 16.0, 15.0] {
+        let (mut moved, built) = loft(first_centre);
+        match built {
+            Ok(_) => {}
+            // the one refusal expected: the kernel check finds the skin off its edges (today
+            // at centre 17, where the chord-length skin dips behind its first plane)
+            Err(crate::EngineError::Other(e)) if e.contains("check refuses the result") && e.contains("Bad Gap") => continue,
+            Err(e) => panic!("centre {first_centre}: refused for another reason: {e:?}"),
+        }
+        let (lo, hi) = bounds(&mut moved, "Body");
+        assert!(
+            lo[1] > -20.0 - 0.05 && hi[1] < 20.0 + 0.05 && lo[2] > 8.0 - 0.05 && hi[2] < 32.0 + 0.05,
+            "centre {first_centre}: from {lo:?} to {hi:?}"
+        );
+        let got = volume(&mut moved);
+        assert!(rel(got, want) < 1e-2, "centre {first_centre}: {got} vs {want}");
+    }
+}
