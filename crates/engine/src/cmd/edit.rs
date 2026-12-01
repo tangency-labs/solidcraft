@@ -1695,12 +1695,16 @@ fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, cmd: &st
     }
 }
 
-/// Large payloads that timeline.edit cannot change, left out of a feature's definition: (field,
-/// what it holds).
+/// Payloads and source fields that timeline.edit cannot change, left out of a feature's
+/// definition: (field, what it holds).
 fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
     match kind {
         FeatureKind::Sketch { .. } => &[("sketch", "the sketch geometry (sketch.inspect; edit it with the sketch commands)")],
-        FeatureKind::Import { .. } => &[("step", "the imported STEP text"), ("components", "the imported product tree")],
+        FeatureKind::Import { .. } => &[
+            ("step", "the imported STEP text"),
+            ("components", "the imported product tree"),
+            ("body_index", "the selected STEP body (choose it when importing)"),
+        ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
     }
@@ -1783,12 +1787,16 @@ fn hole_position_expressions(mut set: Value, kind: &FeatureKind) -> Value {
     set
 }
 
-/// A Rotate step turns one member: an edit (`timeline.edit` or `timeline.redefine`) changes its
-/// angle, never which member it turns.
-fn keeps_member(old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
+/// An edit (`timeline.edit` or `timeline.redefine`) keeps what a feature was made from: a Rotate
+/// step changes its angle, never which member it turns, and an Import keeps the STEP body it
+/// selected.
+fn keeps_source(old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
     match (old, new) {
         (FeatureKind::FrameMemberTurn { member: before, .. }, FeatureKind::FrameMemberTurn { member: after, .. }) if before != after => {
             Err(bad(cmd, "A Rotate step keeps its member"))
+        }
+        (FeatureKind::Import { body_index: before, .. }, FeatureKind::Import { body_index: after, .. }) if before != after => {
+            Err(bad(cmd, "An Import keeps its `body_index`. Import the STEP file again to choose another body"))
         }
         _ => Ok(()),
     }
@@ -1864,7 +1872,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if std::mem::discriminant(&nf.kind) != std::mem::discriminant(&f.kind) {
         return Err(bad(cmd, "the feature type cannot change"));
     }
-    keeps_member(&f.kind, &nf.kind, cmd)?;
+    keeps_source(&f.kind, &nf.kind, cmd)?;
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -2057,6 +2065,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !sets_path(set, "extent.from_curved_level") {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
+    }
+    keep_scale_thread_records(&f, &mut nf);
+    if !sets_path(set, "extent.pick_clamped") {
+        keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
     if !sets_path(set, "extent.to_snapped_face") {
         keep_to_snapped_face_on_the_same_pick(&f, &mut nf);
@@ -3293,6 +3305,25 @@ fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after:
     }
 }
 
+/// A Scale keeps its thread-record marker through an edit or a redefine, in both directions: the
+/// format step sets it on a Scale saved before scaled bodies dropped their thread records, and no
+/// command sets or clears it.
+fn keep_scale_thread_records(before: &Feature, after: &mut Feature) {
+    if let (FeatureKind::Scale { keeps_thread_records: was, .. }, FeatureKind::Scale { keeps_thread_records, .. }) = (&before.kind, &mut after.kind) {
+        *keeps_thread_records = *was;
+    }
+}
+
+/// An old design's To, From and To2 picks keep their older reading (`pick_clamped`: moved clear of the
+/// face's edges) through an edit or a redefine that keeps every one of them as it was; a pick made again
+/// is a new pick, kept exactly where it was made, as a new extrude's is.
+fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
+    let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
+    if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
+        extent.pick_clamped = was.pick_clamped && extent.to == was.to && extent.from == was.from && extent.to2 == was.to2;
+    }
+}
+
 /// Is `id` a pair id Frame Member `old` gave and has since taken out (below its `next_pair`, and
 /// none of its pairs' now)? Stored references to that tube must not find another one.
 fn removed_pair_id(old: &FeatureKind, id: &str) -> bool {
@@ -3710,8 +3741,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *after = *before;
     }
+    // A Pattern on Path saved before its copies were measured from where the bodies sit keeps
+    // that through an edit (#22097). One made now keeps measuring from the bodies.
+    if let (
+        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed: before, .. }, .. },
+        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed: after, .. }, .. },
+    ) = (&old.kind, &mut new.kind)
+    {
+        *after = *before;
+    }
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
+    keep_scale_thread_records(&old, &mut new);
+    keep_pick_clamped_for_the_same_picks(&old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
     // An old design's Through All keeps the side Direction names through an edit that stays
@@ -3730,7 +3772,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if std::mem::discriminant(&new.kind) != std::mem::discriminant(&old.kind) && !(boundary(&new.kind) && boundary(&old.kind)) {
         return Err(bad(cmd, format!("{} is not a {} feature", old.name, cid)));
     }
-    keeps_member(&old.kind, &new.kind, cmd)?;
+    keeps_source(&old.kind, &new.kind, cmd)?;
     // The trial still holds the old feature, so a plane offset from its own name was made there,
     // and once swapped in it would be built on itself (#3567).
     if new.kind.names_feature(old.id, &old.name) {
@@ -3990,8 +4032,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
-    let warning =
-        if rolled_back { r.get("warning").and_then(Value::as_str).map(str::to_string) } else { s.model.result(id).and_then(|r| r.warning.clone()) };
+    // A legacy Scale keeps its thread records, but the trial built it with the marker off and
+    // its warning says they were dropped; the warning comes from a build with the marker back on.
+    let legacy_scale = rolled_back && matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Scale { keeps_thread_records: true, .. }));
+    let warning = if legacy_scale {
+        let mut built = s.scratch();
+        built.doc_mut().marker = None;
+        built.refresh();
+        built.model.result(id).and_then(|r| r.warning.clone())
+    } else if rolled_back {
+        r.get("warning").and_then(Value::as_str).map(str::to_string)
+    } else {
+        s.model.result(id).and_then(|r| r.warning.clone())
+    };
     // Report the trial's rebuild, plus anything the session still had to compute itself (a kept
     // result its budget dropped); `s.model`'s own counters would only report the reuse (#5694).
     let note = rolled_back.then(|| {

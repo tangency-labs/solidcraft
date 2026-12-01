@@ -153,6 +153,28 @@ impl crate::Document {
         Ok(Plane::new(crate::apply_point(&m, p.origin), crate::apply_vector(&m, p.x), crate::apply_vector(&m, p.y)).unwrap_or(p))
     }
 
+    /// Point the canvases on the faces of body `old` (as it is in `state`) at its new name. A piece
+    /// split off the body may have taken the face with it ([`Document::anchored_body`]). A piece a
+    /// join split off is named after the body, so its canvas is renamed too; a piece another
+    /// feature made (a cut's) keeps its name, and its canvas stays as it was.
+    pub fn rename_canvas_body(&mut self, old: &str, new: &str, state: &crate::ModelState) {
+        let Some(own) = state.body(old) else { return };
+        let renamed: Vec<Option<PlaneRef>> = self
+            .canvases
+            .iter()
+            .map(|c| {
+                let plane = crate::clipboard::renamed_face_plane(&c.plane, old, new)?;
+                let anchor = crate::face_anchor::plane_face_anchor(&c.plane)?;
+                self.anchored_body(state, &anchor.target).is_some_and(|body| body.feature == own.feature).then_some(plane)
+            })
+            .collect();
+        for (c, plane) in self.canvases.iter_mut().zip(renamed) {
+            if let Some(plane) = plane {
+                c.plane = plane;
+            }
+        }
+    }
+
     /// Whether `c` follows a sketch the timeline is rolled back past (#24326): the canvas takes
     /// its place in history from that sketch, so it is not shown until the sketch is.
     pub fn canvas_rolled_back(&self, c: &Canvas) -> bool {

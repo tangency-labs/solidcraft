@@ -23,7 +23,8 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 
 use super::CommandSpec;
 use super::design_link::{
-    LinkState, absolute, inside_design_folder, link_presence, link_target, read_linked_file, real_file, resolve, same_file, stored,
+    LinkState, absolute, check_component_cycles, component_cycle_error, inside_design_folder, link_presence, link_target, read_linked_file,
+    real_file, resolve, same_file, stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -39,6 +40,9 @@ mod extract;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
+
+#[path = "robot_links.rs"]
+pub(super) mod robot_links;
 
 #[cfg(test)]
 #[path = "component_relink_tests.rs"]
@@ -305,7 +309,7 @@ fn link_file_problem(doc: &Document, comp: u64, link: &DesignLink, from: Option<
     let Some(kept) = link.file_sha256.as_ref() else {
         return Some(format!("this design has no record of which {} it read; run Update Links, then save again", file.display()));
     };
-    (file_sha256(&file, from, link.importer.is_some()).as_ref() != Some(kept))
+    (file_sha256_against(&file, from, link.importer.is_some(), kept).as_deref() != Some(kept.as_str()))
         .then(|| format!("{} changed since this design read it; run Update Links, then save again", file.display()))
 }
 
@@ -337,7 +341,7 @@ type ReadOnce = std::result::Result<
         Vec<String>,
         std::sync::Arc<solidcraft_kernel::StepImport>,
         Vec<Vec<String>>,
-        String,
+        FileDigests,
         Vec<MeshData>,
         Vec<String>,
     ),
@@ -346,8 +350,10 @@ type ReadOnce = std::result::Result<
 
 /// What one linked STEP file gave when it was read for a link saved without bodies: the parts of
 /// its Import feature and its file's digest, or why it could not be read.
-type StepReadOnce =
-    std::result::Result<(String, FeatureKind, Vec<String>, Vec<bool>, Vec<String>, std::sync::Arc<solidcraft_kernel::StepImport>, String), String>;
+type StepReadOnce = std::result::Result<
+    (String, FeatureKind, Vec<String>, Vec<bool>, Vec<String>, std::sync::Arc<solidcraft_kernel::StepImport>, FileDigests),
+    String,
+>;
 
 /// What [`left_out_bodies`] gives for one link: its Import feature as the file gives it now,
 /// the face names, whether the file changed since the link read it, and the mesh bodies of a
@@ -1078,7 +1084,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
         }
         let read_result = if let Some(step_res) = prefetched_steps.remove(&link_idx) {
             step_res.map_err(EngineError::Other).map(|(n, kind, body_names, invisible, w, import, digest)| {
-                let changed = link.file_sha256.as_deref().is_some_and(|kept| kept != digest);
+                let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest.matches(kept));
                 (
                     solidcraft_io::StepFeature { name: n, kind, body_names, invisible, warnings: w, import },
                     Vec::new(),
@@ -1089,7 +1095,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
             })
         } else if let Some(design_res) = prefetched_designs.remove(&link_idx) {
             design_res.map_err(EngineError::Other).map(|(n, kind, body_names, invisible, w, import, faces, digest, meshes, repair_notes)| {
-                let changed = link.file_sha256.as_deref().is_some_and(|kept| kept != digest);
+                let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest.matches(kept));
                 (solidcraft_io::StepFeature { name: n, kind, body_names, invisible, warnings: w, import }, faces, changed, meshes, repair_notes)
             })
         } else {
@@ -1247,7 +1253,7 @@ fn left_out_bodies(link: &DesignLink, from: Option<&str>, flat: bool, validation
         }
     };
     let (name, kind, body_names, invisible, warnings, import, faces, digest, meshes, repair_notes) = read.map_err(EngineError::Other)?;
-    let changed = link.file_sha256.as_deref().is_some_and(|kept| kept != digest);
+    let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest.matches(kept));
     Ok((solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import }, faces, changed, meshes, repair_notes))
 }
 
@@ -1257,7 +1263,7 @@ fn read_step_once(file: &Path, from: Option<&str>, step_names: &str, flat: bool,
     let probe = DesignLink { step_names: Some(step_names.to_string()), ..Default::default() };
     let ((_, feature, ..), _, _) = source_bodies(file, &bytes, &probe, flat, validation, false, false).map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
-    Ok((name, kind, body_names, invisible, warnings, import, DesignLink::file_digest(&bytes)))
+    Ok((name, kind, body_names, invisible, warnings, import, FileDigests::of(&bytes, false)))
 }
 
 /// [`left_out_bodies`] for a linked STEP file at `file`: read again as Update Links reads it
@@ -1274,7 +1280,7 @@ fn left_out_step(link: &DesignLink, file: &Path, from: Option<&str>, flat: bool,
         }
     };
     let (name, kind, body_names, invisible, warnings, import, digest) = read.map_err(EngineError::Other)?;
-    let changed = link.file_sha256.as_deref().is_some_and(|kept| kept != digest);
+    let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest.matches(kept));
     Ok((solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import }, Vec::new(), changed, Vec::new(), Vec::new()))
 }
 
@@ -1284,7 +1290,7 @@ fn read_once(file: &Path, from: Option<&str>, configuration: Option<SelectedConf
     let ((_, feature, faces, _, _, meshes, repair_notes), _, _) =
         design_bodies_reusing(&Source::File(file.to_path_buf()), &bytes, configuration, validation, false, false, true).map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
-    Ok((name, kind, body_names, invisible, warnings, import, faces, DesignLink::file_digest(&bytes), meshes, repair_notes))
+    Ok((name, kind, body_names, invisible, warnings, import, faces, FileDigests::of(&bytes, false), meshes, repair_notes))
 }
 
 /// The bodies of a linked design: its name, the Import feature that holds its solids and the
@@ -1507,10 +1513,37 @@ fn read_link(file: &Path, own: Option<&str>, any: bool) -> Result<Vec<u8>> {
     // connects to the host), so a refused path skips the self-link check, which resolves it, and
     // `read_linked_file` says why it is refused.
     let reachable = solidcraft_io::vfs::design_path_refusal(&shown, own).is_none();
-    if reachable && own.is_some_and(|o| same_file(Path::new(o), file)) {
-        return Err(EngineError::Other(format!("{shown}: a design can't be linked into itself")));
+    if reachable && let Some(own) = own.filter(|o| same_file(Path::new(o), file)) {
+        return Err(component_cycle_error([absolute(Path::new(own)), file.to_path_buf()]));
     }
     read_linked_file(file, own, any).map_err(|e| EngineError::Other(e.reason))
+}
+
+/// [`read_link`] of a design, which must not link back to the design saved at `own` through
+/// any chain of links. The walk reads only the link lists of the designs it visits.
+fn read_link_checked(file: &Path, own: Option<&str>) -> Result<Vec<u8>> {
+    let bytes = read_link(file, own, false)?;
+    // Linking is refused only for a proven loop; an unfinished check is reported where it matters.
+    let _ = check_link_candidate(file, own, &bytes)?;
+    Ok(bytes)
+}
+
+/// A failed read as a [`LinkFailure`] reports it: the words, and the cycle when it is one.
+fn link_failure(e: EngineError) -> (String, Option<Vec<String>>) {
+    let cycle = match &e {
+        EngineError::LinkCycle { paths } => Some(paths.clone()),
+        _ => None,
+    };
+    (e.to_string(), cycle)
+}
+
+/// Whether the check finished (`false`: it stopped at a limit, so no loop was ruled out).
+fn check_link_candidate(file: &Path, own: Option<&str>, bytes: &[u8]) -> Result<bool> {
+    // A source that can't be read gets its usual detailed error when it is imported.
+    match solidcraft_io::read_design_link_paths_bytes(bytes) {
+        Ok(paths) => check_component_cycles(own, file, paths),
+        Err(_) => Ok(true),
+    }
 }
 
 /// Read a configuration selector before any I/O. An explicit null follows the saved state.
@@ -1532,6 +1565,45 @@ fn configuration_id(bytes: &[u8], key: Option<RowKey<'_>>) -> Result<Option<Sele
         .ok_or_else(|| EngineError::Other(format!("configuration `{key}` does not exist in the source design")))
 }
 
+const CONTENT_DIGEST_PREFIX: &str = "content-v1:";
+
+/// A design's content fingerprint: a SHA-256 of its authored parts, which a save that only
+/// changes caches, signatures or container metadata leaves as it was. `None` when the bytes
+/// are not a design that can be read.
+fn content_fingerprint(bytes: &[u8]) -> Option<String> {
+    solidcraft_io::design_content_sha256(bytes).ok().map(|digest| format!("{CONTENT_DIGEST_PREFIX}{digest}"))
+}
+
+/// What a linked file's bytes say of it now. A link keeps one of the two, by the version it was
+/// saved with: older links keep the whole file's digest, newer ones the content fingerprint.
+#[derive(Clone, Debug, PartialEq)]
+struct FileDigests {
+    /// `None` for an importer's file, a STEP file, or a design that can't be read.
+    content: Option<String>,
+    whole: String,
+}
+
+impl FileDigests {
+    /// The digests of `bytes`; `any`: an importer's file, which has no content fingerprint.
+    fn of(bytes: &[u8], any: bool) -> Self {
+        FileDigests { content: if any { None } else { content_fingerprint(bytes) }, whole: DesignLink::file_digest(bytes) }
+    }
+
+    /// What a link made now keeps.
+    fn current(&self) -> &str {
+        self.content.as_deref().unwrap_or(&self.whole)
+    }
+
+    /// The digest of the version `kept` was saved with, to compare it with.
+    fn against(&self, kept: &str) -> &str {
+        if kept.starts_with(CONTENT_DIGEST_PREFIX) { self.current() } else { &self.whole }
+    }
+
+    fn matches(&self, kept: &str) -> bool {
+        self.against(kept) == kept
+    }
+}
+
 /// The solid bodies of the design at `file`, in `configuration`, evaluated under `validation`, as an Import feature, with the design's
 /// structure when `structure` asks for it ([`session_bodies`]) and the digest of the bytes read, which the link keeps
 /// ([`DesignLink::file_sha256`], #9739).
@@ -1545,7 +1617,7 @@ fn linked_bodies_read(
 ) -> Result<(Linked, tree::SourceTree, String)> {
     let bytes = read_link(file, own, false)?;
     let (linked, source, _images) = design_bodies(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, joints)?;
-    Ok((linked, source, DesignLink::file_digest(&bytes)))
+    Ok((linked, source, FileDigests::of(&bytes, false).current().to_string()))
 }
 
 /// How a command's `structure` and `flexible` say a link keeps its design: `default` for what
@@ -1564,59 +1636,71 @@ fn keep_param(p: &Value, default: tree::Keep, cmd: &str) -> Result<tree::Keep> {
     }
 }
 
-/// Linked files' digests as [`file_sha256`] last worked them out, by file, with the time and
-/// size the file had then, paired with a generation bumped on every save invalidation so an
-/// overlapping read cannot repopulate a stale entry. Bounded, oldest first out.
-static DIGESTS: Mutex<(u64, Vec<(PathBuf, (std::time::SystemTime, u64), String)>)> = Mutex::new((0, Vec::new()));
+/// Linked files' digests as [`file_digests`] last worked them out, by file and whether it is an
+/// importer's, with the time and size the file had then, paired with a generation bumped on every
+/// save invalidation so an overlapping read cannot repopulate a stale entry. Bounded, oldest first
+/// out.
+type DigestEntry = (PathBuf, bool, (std::time::SystemTime, u64), FileDigests);
+static DIGESTS: Mutex<(u64, Vec<DigestEntry>)> = Mutex::new((0, Vec::new()));
 const DIGESTS_SIZE: usize = 256;
 
 enum DigestLookup {
-    Hit(String),
+    Hit(FileDigests),
     Miss { generation: u64, stamp: Option<(std::time::SystemTime, u64)> },
 }
 
-fn lookup_cached_sha256(file: &Path, own: Option<&str>) -> Option<DigestLookup> {
+fn lookup_cached_sha256(file: &Path, own: Option<&str>, any: bool) -> Option<DigestLookup> {
     let digests = DIGESTS.lock().ok()?;
     let generation = digests.0;
     let stamp = solidcraft_io::vfs::design_path_stamp(&file.to_string_lossy(), own);
     if let Some(stamp) = stamp
-        && let Some(known) = digests.1.iter().find(|(f, s, _)| *f == file && *s == stamp).map(|(_, _, d)| d.clone())
+        && let Some(known) = digests.1.iter().find(|(f, a, s, _)| *f == file && *a == any && *s == stamp).map(|(_, _, _, d)| d.clone())
     {
         return Some(DigestLookup::Hit(known));
     }
     Some(DigestLookup::Miss { generation, stamp })
 }
 
-fn store_cached_sha256(file: PathBuf, generation: u64, stamp: Option<(std::time::SystemTime, u64)>, digest: &str) {
+fn store_cached_sha256(file: PathBuf, any: bool, generation: u64, stamp: Option<(std::time::SystemTime, u64)>, digest: &FileDigests) {
     if let (Some(stamp), Ok(mut digests)) = (stamp, DIGESTS.lock())
         && digests.0 == generation
     {
-        digests.1.retain(|(f, _, _)| *f != file);
+        digests.1.retain(|(f, a, _, _)| !(*f == file && *a == any));
         if digests.1.len() >= DIGESTS_SIZE {
             digests.1.remove(0);
         }
-        digests.1.push((file, stamp, digest.to_string()));
+        digests.1.push((file, any, stamp, digest.clone()));
     }
 }
 
-fn compute_file_sha256(file: &Path, own: Option<&str>, any: bool) -> Option<String> {
+fn compute_file_sha256(file: &Path, own: Option<&str>, any: bool) -> Option<FileDigests> {
     #[cfg(test)]
     FILE_HASH_COMPUTED.with(|n| n.set(n.get() + 1));
-    Some(DesignLink::file_digest(&read_link(file, own, any).ok()?))
+    Some(FileDigests::of(&read_link(file, own, any).ok()?, any))
 }
 
-/// The digest of the design file at `file` now ([`DesignLink::file_digest`]), `None` when it
-/// can't be read. `component.links` asks each time a tab is shown, so a file is read again only
-/// when its time or size changed since; the browser build keeps no times and reads it each time.
-pub(super) fn file_sha256(file: &Path, own: Option<&str>, any: bool) -> Option<String> {
+/// The digests of the file at `file` now, `None` when it can't be read. `component.links` asks
+/// each time a tab is shown, so a file is read again only when its time or size changed since;
+/// the browser build keeps no times and reads it each time.
+fn file_digests(file: &Path, own: Option<&str>, any: bool) -> Option<FileDigests> {
     let file = absolute(file);
-    let (generation, stamp) = match lookup_cached_sha256(&file, own)? {
+    let (generation, stamp) = match lookup_cached_sha256(&file, own, any)? {
         DigestLookup::Hit(known) => return Some(known),
         DigestLookup::Miss { generation, stamp } => (generation, stamp),
     };
-    let digest = compute_file_sha256(&file, own, any)?;
-    store_cached_sha256(file, generation, stamp, &digest);
-    Some(digest)
+    let digests = compute_file_sha256(&file, own, any)?;
+    store_cached_sha256(file, any, generation, stamp, &digests);
+    Some(digests)
+}
+
+/// What a link made from the file at `file` now keeps as its digest, `None` when it can't be read.
+pub(super) fn file_sha256(file: &Path, own: Option<&str>, any: bool) -> Option<String> {
+    file_digests(file, own, any).map(|d| d.current().to_string())
+}
+
+/// The digest of the file at `file` now in the version `kept` was saved with, to compare with it.
+pub(super) fn file_sha256_against(file: &Path, own: Option<&str>, any: bool, kept: &str) -> Option<String> {
+    file_digests(file, own, any).map(|d| d.against(kept).to_string())
 }
 
 #[cfg(test)]
@@ -2088,7 +2172,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             continue;
         }
         let source_faces = solidcraft_doc::naming::face_names(body);
-        let multi_lump = painted_b.body.record().material_regions().len() >= 2;
+        let multi_lump = painted_b.body.material_region_count() >= 2;
         let lumps = if multi_lump { painted_b.body.lumps().map_err(|e| EngineError::Other(format!("{shown}: {e}")))? } else { Vec::new() };
         if lumps.len() <= 1 {
             record_bodies.push((body.name.clone(), painted_b.body.clone()));
@@ -2813,10 +2897,27 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         // One of the two is always there: the pair comes from the match above.
         (_, _) => return Err(bad(cmd, "`path` or `document` is required")),
     };
+    // A design file's links must not lead back to this design, whether the definition is
+    // reused or new. A source that can't be read is told of when it is imported (or reused as is).
+    let mut check_incomplete = false;
+    let mut preread = match (&source, &importer) {
+        (Source::File(file), None) => match read_link(file, s.path.as_deref(), false) {
+            Ok(bytes) => {
+                check_incomplete = !check_link_candidate(file, s.path.as_deref(), &bytes)?;
+                Some(bytes)
+            }
+            Err(e @ EngineError::LinkCycle { .. }) => return Err(e),
+            Err(_) => None,
+        },
+        _ => None,
+    };
     // Named selections must be resolved against the source before deciding which definition
     // to reuse. Keep the same bytes for evaluation, so the selection and bodies agree.
     let selected_bytes = match selection {
-        Some(_) => Some(source.bytes(s.path.as_deref())?),
+        Some(_) => Some(match preread.clone() {
+            Some(bytes) => bytes,
+            None => source.bytes(s.path.as_deref())?,
+        }),
         None => None,
     };
     let configuration = match &selected_bytes {
@@ -2885,8 +2986,8 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                 // reading: a design changed since the link last read it would change every other
                 // occurrence of it too, which only Update Links does.
                 let file = resolve(s.path.as_deref(), &link.path);
-                let now = DesignLink::file_digest(&read_link(&file, s.path.as_deref(), false)?);
-                if link.file_sha256.as_deref().is_some_and(|read| read != now) {
+                let now = FileDigests::of(&read_link(&file, s.path.as_deref(), false)?, false);
+                if link.file_sha256.as_deref().is_some_and(|kept| !now.matches(kept)) {
                     return Err(bad(
                         cmd,
                         "the linked design has changed since this design last read it: Update Links (component.update_links) first, then insert the flexible occurrence",
@@ -2904,7 +3005,7 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
             );
         }
     }
-    let bytes = match selected_bytes {
+    let bytes = match selected_bytes.or_else(|| preread.take()) {
         Some(bytes) => bytes,
         None => match (&importer, source.file()) {
             (Some(_), Some(file)) => read_link(file, s.path.as_deref(), true)?,
@@ -2954,7 +3055,11 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     }
     sf.warnings.extend(repair_notes);
     sf.warnings.extend(image_warnings);
-    let read = DesignLink::file_digest(&bytes);
+    if check_incomplete {
+        let shown = source.file().and_then(|f| f.file_name()).and_then(|n| n.to_str()).unwrap_or("the design");
+        sf.warnings.push(solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", shown)]));
+    }
+    let read = FileDigests::of(&bytes, importer.is_some()).current().to_string();
     let name = str_(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or(design_name);
     let mut create = json!({"name": name, "activate": false});
     // Clipboard insertion uses reuse even for the first paste, which must stay movable.
@@ -3598,16 +3703,17 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let read_results = map_link_work(&file_jobs, |(_, file)| {
-        let bytes = read_link(file, own.as_deref(), false).map_err(|e| e.to_string())?;
-        let sha256 = DesignLink::file_digest(&bytes);
+        // A design's links must not lead back to this design: the link then keeps its bodies.
+        let bytes = read_link_checked(file, own.as_deref()).map_err(link_failure)?;
+        let sha256 = FileDigests::of(&bytes, false);
         let bytes_hash = digest(bytes.as_slice());
-        Ok::<_, String>((std::sync::Arc::new(bytes), sha256, bytes_hash))
+        Ok::<_, (String, Option<Vec<String>>)>((std::sync::Arc::new(bytes), sha256, bytes_hash))
     });
-    type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, String, u64), String>;
+    type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests, u64), (String, Option<Vec<String>>)>;
     let mut file_reads: std::collections::HashMap<(PathBuf, Option<std::ffi::OsString>), FileReadResult> =
         std::collections::HashMap::with_capacity(file_jobs.len());
     for ((key, _), result) in file_jobs.into_iter().zip(read_results) {
-        let entry = result.unwrap_or_else(|| Err("linked file read failed".to_string()));
+        let entry = result.unwrap_or_else(|| Err(("linked file read failed".to_string(), None)));
         file_reads.insert(key, entry);
     }
 
@@ -3625,7 +3731,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         // has not recorded the properties it inherited (made before they were) is read again too.
         let keep = tree::Keep::of(link.tree.as_ref());
         let structured = keep.structure();
-        let same_bytes = link.file_sha256.as_deref() == Some(sha256.as_str());
+        let same_bytes = link.file_sha256.as_deref().is_some_and(|kept| sha256.matches(kept));
         let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some()));
         let kept_faces = s.doc.feature(link.feature).filter(|_| cacheable && (!structured || same_bytes)).map(|f| digest(f.link_faces.as_slice()));
         if let Some(known) = kept_faces.and_then(|faces| {
@@ -3796,7 +3902,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             }
             TargetLink::Failed { comp, cname, error } => {
                 solidcraft_doc::progress::item(Some((&cname, slot, count)));
-                failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone() });
+                failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone(), cycle: None });
                 link_warnings[slot].push(format!("{cname} keeps its bodies: {error}"));
             }
             TargetLink::Kicad { comp, cname, link, importer } => {
@@ -3812,7 +3918,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         read_components.push(comp);
                     }
                     Err(e) if go_on => {
-                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone() });
+                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: None });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
                     }
                     Err(e) => return Err(bad(cmd, format!("{cname}: {e}"))),
@@ -3824,7 +3930,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     Ok(bytes) => bytes,
                     Err(e) if go_on => {
                         let error = e.to_string();
-                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone() });
+                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone(), cycle: None });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {error}"));
                         continue;
                     }
@@ -3873,7 +3979,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     Ok((read_linked, source, _)) => (read_linked, source),
                     Err(e) if go_on => {
                         let error = e.to_string();
-                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone() });
+                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone(), cycle: None });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {error}"));
                         continue;
                     }
@@ -3916,30 +4022,32 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     if !go_on {
                         return Err(bad(cmd, format!("{cname}: {error}")));
                     }
-                    failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone() });
+                    failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone(), cycle: None });
                     link_warnings[slot].push(format!("{cname} keeps its bodies: {error}"));
                     continue;
                 }
                 let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
                 let (sha256, bytes_hash) = match file_reads.get(&read_key) {
-                    Some(Ok((_, sha256, bytes_hash))) => (sha256.clone(), *bytes_hash),
-                    Some(Err(e)) if go_on => {
-                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone() });
+                    Some(Ok((_, sha256, bytes_hash))) => (sha256.current().to_string(), *bytes_hash),
+                    Some(Err((e, cycle))) if go_on => {
+                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: cycle.clone() });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
                         continue;
                     }
-                    Some(Err(e)) => return Err(bad(cmd, format!("{cname}: {e}"))),
+                    Some(Err((_, Some(paths)))) => return Err(EngineError::LinkCycle { paths: paths.clone() }),
+                    Some(Err((e, None))) => return Err(bad(cmd, format!("{cname}: {e}"))),
                     None => {
                         let error = "linked file read failed".to_string();
                         if go_on {
-                            failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone() });
+                            failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone(), cycle: None });
                             link_warnings[slot].push(format!("{cname} keeps its bodies: {error}"));
                             continue;
                         }
                         return Err(bad(cmd, format!("{cname}: {error}")));
                     }
                 };
-                let same_bytes = link.file_sha256.as_deref() == Some(sha256.as_str());
+                // A legacy whole-file digest is rewritten as the content fingerprint, even unchanged.
+                let same_bytes = link.file_sha256.as_deref() == Some(sha256.as_str()) && sha256.starts_with(CONTENT_DIGEST_PREFIX);
                 if let Some((known, properties, metadata)) = native_cached[slot].take() {
                     if !same_bytes && let Some(kept) = s.doc_mut().links.get_mut(&comp) {
                         kept.file_sha256 = Some(sha256);
@@ -3971,7 +4079,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                 let (eval_file, eval) = match evaluated.get(&source_key) {
                     Some(Ok((eval_file, eval))) => (eval_file, eval.clone()),
                     Some(Err(e)) if go_on => {
-                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone() });
+                        failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: None });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
                         continue;
                     }
@@ -3979,7 +4087,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     None => {
                         let error = "linked source evaluation failed".to_string();
                         if go_on {
-                            failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone() });
+                            failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone(), cycle: None });
                             link_warnings[slot].push(format!("{cname} keeps its bodies: {error}"));
                             continue;
                         }
@@ -4022,6 +4130,9 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     solidcraft_doc::progress::item(None);
     // None could be read: nothing to take back either.
     if post_entries.is_empty() && !failed.is_empty() {
+        if let Some(paths) = failed[0].cycle.clone() {
+            return Err(EngineError::LinkCycle { paths });
+        }
         return Err(bad(cmd, format!("{}: {}", failed[0].name, failed[0].error)));
     }
 
@@ -4544,14 +4655,14 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A network or device path is judged from its text before the disk is asked anything.
     link_refused(s.path.as_deref(), given).map_err(|e| bad(cmd, e.to_string()))?;
-    // The same path, or on native hosts an alias of this assembly (a symlink or a path with
-    // different case): the one self-link rule Insert Design and Update Links use too.
-    if s.path.as_deref().is_some_and(|own| same_file(Path::new(own), &file)) {
-        return Err(bad(cmd, "a design can't be linked into itself"));
-    }
     let same_source = same_link_source(s, &link, &file);
     let selection = configuration_key(p, if same_source { link.configuration } else { None }, cmd)?;
-    let bytes = read_link(&file, s.path.as_deref(), false).map_err(|e| bad(cmd, e.to_string()))?;
+    // The same path, an alias of this assembly, or a design that links back to it by any chain
+    // is refused: the one cycle rule Insert Design and Update Links use too.
+    let bytes = read_link_checked(&file, s.path.as_deref()).map_err(|e| match e {
+        EngineError::LinkCycle { .. } => e,
+        _ => bad(cmd, e.to_string()),
+    })?;
     let configuration = configuration_id(&bytes, selection).map_err(|e| bad(cmd, e.to_string()))?;
     if same_source && p.get("configuration").is_none() && configuration != selected_configuration(&link) {
         return Err(bad(cmd, "the selected configuration was replaced; select a configuration again"));
@@ -5644,7 +5755,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
 
     // Deduplicate SHA-256 checks per unique resolved `(absolute_path, any)` and hash uncached files in parallel.
     let mut seen_digests = std::collections::HashSet::new();
-    let mut digests_map: std::collections::HashMap<(PathBuf, bool), Option<String>> = std::collections::HashMap::new();
+    let mut digests_map: std::collections::HashMap<(PathBuf, bool), Option<FileDigests>> = std::collections::HashMap::new();
     let mut uncached: Vec<(PathBuf, bool, u64, Option<(std::time::SystemTime, u64)>)> = Vec::new();
     for entry in &entries {
         let ListEntry::LookUp { shown, abs, any, kept_sha256, .. } = entry else { continue };
@@ -5654,7 +5765,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
         if !seen_digests.insert((abs.clone(), *any)) {
             continue;
         }
-        match lookup_cached_sha256(abs, own) {
+        match lookup_cached_sha256(abs, own, *any) {
             Some(DigestLookup::Hit(known)) => {
                 digests_map.insert((abs.clone(), *any), Some(known));
             }
@@ -5671,7 +5782,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
         for ((abs, any, generation, stamp), digest) in uncached.into_iter().zip(computed) {
             let digest = digest.flatten();
             if let Some(d) = &digest {
-                store_cached_sha256(abs.clone(), generation, stamp, d);
+                store_cached_sha256(abs.clone(), any, generation, stamp, d);
             }
             digests_map.insert((abs, any), digest);
         }
@@ -5742,7 +5853,10 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                 let (found, presence) = statuses.get(&shown).cloned().unwrap_or((None, None));
                 // Whether the file is no longer what this design last read (#9739): `null`
                 // when it isn't found, or the link keeps no digest (made before they were).
-                let current = kept_sha256.as_ref().filter(|_| found == Some(true)).and_then(|_| digests_map.get(&(abs, any)).cloned().flatten());
+                let current = kept_sha256
+                    .as_ref()
+                    .filter(|_| found == Some(true))
+                    .and_then(|kept| digests_map.get(&(abs, any)).cloned().flatten().map(|d| d.against(kept).to_string()));
                 let changed = current.as_ref().zip(kept_sha256.as_ref()).map(|(now, kept)| now != kept);
                 // A link opened without its bodies has read nothing of its file yet.
                 let changed = if found == Some(true) && is_left_out { Some(true) } else { changed };

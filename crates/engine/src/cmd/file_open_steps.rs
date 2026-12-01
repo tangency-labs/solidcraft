@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_doc::{Document, FeatureKind, Model, Visibility};
 
-use super::{opened_design, read_design};
+use super::{OpenChecks, opened_design, read_design};
 use crate::params::bool_;
 use crate::{Result, Session};
 
@@ -30,11 +30,8 @@ pub struct OpenSteps {
     stop: usize,
     /// The model came from the file and needs no evaluation.
     adopted: bool,
-    /// The signature check's result when one was asked for, made on the worker so landing the
-    /// design does not hash its payloads on the window thread.
-    checked: Option<Option<solidcraft_io::ProvenanceReport>>,
-    /// The file's provenance records, read with the design.
-    chain: Option<solidcraft_io::ProvenanceChain>,
+    /// Signature and link checks run on the open worker.
+    checked: OpenChecks,
     /// What reading the bodies of linked designs said, of a design saved without them.
     linked: Vec<String>,
     /// Whether the design's saves keep the bodies of linked designs ([`Session::linked_bodies`]).
@@ -54,7 +51,7 @@ impl OpenSteps {
             || solidcraft_io::is_mesh_path(path)
             || solidcraft_io::is_point_cloud_path(path)
             || super::super::drawing_import_command(path).is_some()
-            || ["names", "up"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+            || ["body_index", "names", "up"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
         if other || path.trim().is_empty() || path.len() >= 4096 {
             return Ok(None);
         }
@@ -69,7 +66,11 @@ impl OpenSteps {
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
         let signed = file.signed;
-        let checked = verify.then_some(file.report);
+        let checked = OpenChecks {
+            report: if verify { file.report } else { None },
+            chain: chain.clone(),
+            link_warning: super::super::design_link::component_link_open_warning(&doc, path),
+        };
         super::super::component_link::resolve_design_links(&mut doc, Some(path));
         let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
         let linked = super::super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, which);
@@ -103,7 +104,6 @@ impl OpenSteps {
             adopted: adopted.is_some(),
             model: adopted.unwrap_or_else(|| under(validation)),
             checked,
-            chain,
             linked,
             linked_bodies,
             provisional,
@@ -132,14 +132,20 @@ impl OpenSteps {
         self.next >= self.stop
     }
 
-    /// The STEP text the next feature imports, when it is an import that is not suppressed: a
-    /// caller can read it in parts first (`kernel::StepReading`), and while it holds that
-    /// reading's result the step finds the file read.
+    /// The STEP text of the next feature when it imports the whole file and is not suppressed.
     pub fn next_import(&self) -> Option<Arc<str>> {
+        self.next_import_selection().and_then(|(text, index)| index.is_none().then_some(text))
+    }
+
+    /// The STEP text the next feature imports, when it is an import that is not suppressed, with
+    /// the body occurrence it selects: a caller can read it in parts first
+    /// (`kernel::StepReading::new_selection`), and while it holds that reading's result the step
+    /// finds the file read.
+    pub fn next_import_selection(&self) -> Option<(Arc<str>, Option<usize>)> {
         let f = self.doc.features.get(self.next).filter(|_| !self.done())?;
         match &f.kind {
             // An import kept as records has no STEP text to read first.
-            FeatureKind::Import { step, records: None, .. } if !f.suppressed => Some(step.clone()),
+            FeatureKind::Import { step, records: None, body_index, .. } if !f.suppressed => Some((step.clone(), *body_index)),
             _ => None,
         }
     }
@@ -170,8 +176,8 @@ impl OpenSteps {
             self.model.evaluate_shared(&self.doc);
         }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
-            .located_with(Some(&self.path), self.chain.clone());
-        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.chain, self.linked)
+            .located_with(Some(&self.path), self.checked.chain.clone());
+        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked)
     }
 }
 

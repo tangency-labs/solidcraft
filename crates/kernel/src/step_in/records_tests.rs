@@ -508,7 +508,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     records.system = "FreeCAD".into();
 
     let text = records_text(&records).unwrap();
-    let (want_hash, want_len) = super::super::text_key(&text);
+    let (want_hash, want_len, _) = super::super::text_key(&text, None);
     let want_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
 
     let first = records.digest().unwrap();
@@ -522,7 +522,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     cloned.warnings.push("clone note".into());
     let cloned_text = records_text(&cloned).unwrap();
     let cloned_digest = cloned.digest().unwrap();
-    assert_eq!((cloned_digest.hash, cloned_digest.bytes), super::super::text_key(&cloned_text));
+    assert_eq!((cloned_digest.hash, cloned_digest.bytes, None), super::super::text_key(&cloned_text, None));
     assert_eq!(cloned_digest.sha256, format!("{:x}", Sha256::digest(cloned_text.as_bytes())));
     assert_ne!(cloned_digest.sha256, want_sha);
 
@@ -531,7 +531,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     records.invalidate_digest();
     let mutated_text = records_text(&records).unwrap();
     let mutated_digest = records.digest().unwrap();
-    assert_eq!((mutated_digest.hash, mutated_digest.bytes), super::super::text_key(&mutated_text));
+    assert_eq!((mutated_digest.hash, mutated_digest.bytes, None), super::super::text_key(&mutated_text, None));
     assert_eq!(mutated_digest.sha256, format!("{:x}", Sha256::digest(mutated_text.as_bytes())));
 }
 
