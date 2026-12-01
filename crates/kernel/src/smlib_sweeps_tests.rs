@@ -949,6 +949,40 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
     }
 }
 
+/// A piece that goes to SMLib in halves keeps them where its tangent joint is matched. Each
+/// section is a rectangle whose bottom steps up by 0.2 mm along an S cubic, (0, 0), (10, 0),
+/// (0, 0.2), (10, 0.2), after a line tangent to it, 10 mm long in the first section and 20 mm in
+/// the second, and before a corner. The cubic's control polygon turns back by 178.9°, past 160°,
+/// so it goes in as its halves. Its speed ratio to the line (30 to 10, then 30 to 20) differs, so
+/// the joint is matched and the cubic recomposed with its far end free: one Bézier at degree 6.
+/// In the second section that is the cubic raised to degree 6, control points (0, 0), (5, 0),
+/// (6, 0.04), (5, 0.1), (4, 0.16), (5, 0.2), (10, 0.2), whose polygon turns back by 174.3°, past
+/// SMLib's 170°. The column goes in as given instead: no curve turns back past 160°, and the loft
+/// is the one its pieces alone give.
+#[test]
+fn a_piece_in_halves_stays_in_halves_at_a_matched_tangent_joint() {
+    let section = |k: usize, lead: f64| {
+        let p = Vec2::new;
+        let segs = vec![
+            Seg2::Line { a: p(-lead, 0.0), b: p(0.0, 0.0) },
+            Seg2::Cubic { p0: p(0.0, 0.0), p1: p(10.0, 0.0), p2: p(0.0, 0.2), p3: p(10.0, 0.2) },
+            Seg2::Line { a: p(10.0, 0.2), b: p(10.0, 5.0) },
+            Seg2::Line { a: p(10.0, 5.0), b: p(-lead, 5.0) },
+            Seg2::Line { a: p(-lead, 5.0), b: p(-lead, 0.0) },
+        ];
+        (Plane::XY.offset(10.0 * k as f64), pieces_of(&region(Loop2 { segs })))
+    };
+    let sections = [section(0, 10.0), section(1, 20.0)];
+    assert!(!smlib_sweeps::loft_joined_turns_back(&sections).unwrap(), "a curve for the skin turns back past 160°");
+    let joined = smlib_sweeps::loft_joined(&sections, 0).unwrap();
+    let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
+    assert!(joined.validity().is_empty(), "{:?}", joined.validity());
+    assert_eq!(joined.face_count(), alone.face_count());
+    let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
+    close(a.volume, b.volume, 1e-9, "volume");
+    close(a.area, b.area, 1e-9, "area");
+}
+
 #[test]
 fn fast_torus_matches_revolve_geometry_and_history() {
     for (name, center, major, minor) in

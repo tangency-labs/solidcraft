@@ -78,8 +78,6 @@ pub(crate) struct Draft {
     pub corner: crate::DraftCorner,
 }
 
-#[cfg(test)]
-pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_joined,
     loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves,
@@ -90,6 +88,8 @@ pub(crate) use imp::{
     cylinder_circle, extrusion_curves, loft_curves_of, name_cylinder, name_extrusion, name_loft, name_loft_to_point, name_revolution,
     name_revolved_primitive, revolution_curves, section_curves,
 };
+#[cfg(test)]
+pub(crate) use imp::{loft_joined_turns_back, loft_piece_by_piece};
 
 /// `parts` joined in order in a balanced tree: each part with its neighbour, then each pair with
 /// the next pair, and so on, a part left over at the end of a level carried up as it is. Every
@@ -2610,19 +2610,37 @@ mod imp {
     /// section's run joined at the speed its pieces meet with, the tangent joints between runs
     /// made tangent across the sections, and the runs of a column on one knot vector, knots that
     /// nearly agree shared. A run of one piece left as given is as [`curves`] makes it.
+    ///
+    /// What is SMLib's stays here too: a column of single pieces made tangent at a joint (its
+    /// pieces at twice their degree) whose control polygon in any section still turns back by
+    /// more than [`UNFOLD_TURN`] goes in as given, each piece as [`curves`] makes it (in halves,
+    /// [`unfolded`]), and its joint stays as the pieces meet. A piece that goes in as its halves
+    /// is a column of its own ([`loft_joins`]), and recomposed with one end free it is one Bézier
+    /// at twice its degree, whose control polygon can turn back past SMLib's 170°.
     fn loft_section_curves(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<Vec<Curve>>> {
         let alone = |ps: &[Piece]| -> Vec<Piece> { ps.iter().map(|x| Piece { joins_previous: false, ..x.clone() }).collect() };
         if !runs {
             return sections.iter().map(|(pl, ps)| curves(pl, &alone(ps))).collect();
         }
         let runs = section_runs(sections)?;
+        let folds = |r: &solidcore_ops::sweep::LoftRun| {
+            r.given.is_none() && matches!(ops_nurbs(r.curve.clone()), Curve::Nurbs { points, .. } if turns_back(&points))
+        };
+        let columns = runs.first().map_or(0, Vec::len);
+        let as_given: Vec<bool> = (0..columns)
+            .map(|k| {
+                let column: Vec<&solidcore_ops::sweep::LoftRun> = runs.iter().filter_map(|s| s.get(k)).collect();
+                column.iter().all(|r| r.pieces.len() == 1) && column.iter().any(|r| folds(r))
+            })
+            .collect();
         sections
             .iter()
             .zip(runs)
             .map(|((pl, ps), runs)| {
                 let mut out = Vec::with_capacity(runs.len());
-                for r in runs {
-                    match r.given.and_then(|i| ps.get(i)) {
+                for (k, r) in runs.into_iter().enumerate() {
+                    let given = r.given.or_else(|| r.pieces.first().copied().filter(|_| as_given.get(k).copied().unwrap_or(false)));
+                    match given.and_then(|i| ps.get(i)) {
                         Some(x) => out.extend(curves(pl, &alone(std::slice::from_ref(x)))?),
                         None => out.push(ops_nurbs(r.curve)),
                     }
@@ -2705,6 +2723,13 @@ mod imp {
     #[cfg(test)]
     pub(crate) fn loft_piece_by_piece(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
         loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()))
+    }
+
+    /// Whether a curve [`loft_joined`] gives the skin for `sections` has a control polygon that
+    /// turns back by more than [`UNFOLD_TURN`].
+    #[cfg(test)]
+    pub(crate) fn loft_joined_turns_back(sections: &[(Plane, Vec<Piece>)]) -> Result<bool> {
+        Ok(loft_section_curves(sections, true)?.iter().flatten().any(|c| matches!(c, Curve::Nurbs { points, .. } if turns_back(points))))
     }
 
     /// The loft skinned through `curves` (the sections', or with stations between them), `degree`
