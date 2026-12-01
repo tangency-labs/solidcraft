@@ -4068,7 +4068,7 @@ fn own_process_second_neighbour_does_not_grow() {
 }
 
 /// A ring that carries four diagonal ribs joins a tube with four diagonal ribs of the same
-/// thickness, one of whose roots (the side face meeting the bore) is rounded 0.5 mm. The ribs' sides
+/// thickness. One side of one tube rib is rounded 0.5 mm where it meets the bore. The ribs' sides
 /// coincide at z = -60 and z = -40. The control cases have no round, ring ribs 3.5 mm thick, or the
 /// ring at z = -120, where the ribs do not meet.
 #[test]
@@ -4265,7 +4265,8 @@ fn rib_root_round_volume(r: f64, z: f64, tr: f64) -> f64 {
 /// (`TR >= 3`), so the shared section is `area(22, 19.5, 1.5)`. Ring ribs occupy [Z-20, Z-14]
 /// and tube ribs [-80, 0]; that overlap has length Lz (6 at Z = -60 and Z = -40, 0 at Z = -120).
 /// `V = V_ann + V_tube_ribs + V_ring + V_rr - ring_in_ring - ring_in_wall - 4*Lz*area(22, 19.5, 1.5)`.
-/// Integration tolerance is 0.05 mm³; one missing rib is hundreds of mm³.
+/// Integration tolerance is 0.05 mm³. One missing tube rib changes the volume by hundreds of mm³;
+/// a missing ring rib that a tube rib covers changes it by the least, 0.35 mm³ (`TR = 3`).
 fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
     let area = |r: f64, xin: f64, half: f64| half * (r * r - half * half).sqrt() + r * r * (half / r).asin() - xin * (2.0 * half);
     let pi = std::f64::consts::PI;
