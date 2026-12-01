@@ -253,9 +253,12 @@ external CDN scripts, fonts, or build step:
 - **Center 3D viewport**:
   - **WebGL2 Mesh (primary)**: interactive shaded triangle mesh + sharp edge wireframe renderer
     with Blinn-Phong lighting, adaptive Z-up ground grid and XYZ origin axes, orientation triad,
-    quick top-right camera preset bar (**Iso**, **Front**, **Top**, **Right**, **Fit**), smooth
-    orbit (left drag), pan (right/middle/Shift+left drag), zoom (wheel), auto-fit on first load,
-    and HTTP `ETag` caching on `/api/v1/scene`.
+    quick top-right camera preset bar (**Iso**, **Front**, **Top**, **Right**, **Fit**), Mac
+    trackpad & Fusion-style navigation (2-finger pan, Shift+2-finger orbit, pinch/wheel zoom to
+    cursor, middle-drag pan, Shift+middle/right-drag/Alt+left-drag orbit, middle double-click
+    Fit All), left-drag on bodies to move (`occurrence.drag` / `solid.move`), left-drag on empty
+    space for marquee box selection (blue window L→R, green crossing R→L), double-click focus
+    ghosting, auto-fit on first load, and HTTP `ETag` caching on `/api/v1/scene`.
   - **Server Snapshot (fallback / toggle)**: automatically activated if WebGL2 is unavailable, or
     selected manually at any time. Fetches host-rendered PNG frames via `fetch()` with the
     `Authorization` header and renders them via Blob object URLs so tokens never appear in URLs.

@@ -1251,6 +1251,52 @@ button.badge:hover:not(:disabled) {
   background: radial-gradient(circle at 50% 40%, #262c38 0%, #191d24 100%);
   overflow: hidden;
   user-select: none;
+  touch-action: none;
+  overscroll-behavior: none;
+}
+
+.viewport-boxsel {
+  position: absolute;
+  pointer-events: none;
+  display: none;
+  z-index: 8;
+  box-sizing: border-box;
+}
+
+.viewport-boxsel.window {
+  border: 1.5px solid #4a9eff;
+  background: rgba(74, 158, 255, 0.12);
+}
+
+.viewport-boxsel.crossing {
+  border: 1.5px dashed #3fb950;
+  background: rgba(63, 185, 80, 0.12);
+}
+
+.viewport-move-badge {
+  position: absolute;
+  left: 50%;
+  bottom: 48px;
+  transform: translateX(-50%);
+  z-index: 12;
+  background: rgba(24, 34, 52, 0.92);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: #edf4fd;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(5px);
+  white-space: nowrap;
+}
+
+.viewport-move-badge.visible {
+  display: inline-flex;
 }
 
 #gl-canvas, #snapshot-img {
@@ -2775,12 +2821,14 @@ button.badge:hover:not(:disabled) {
         <div class="empty-viewport-hint" id="empty-viewport-hint">
           No solid bodies yet. Use the Ribbon toolbar above, press Ctrl+K, or use Agent Chat on the right to model a part.
         </div>
+        <div class="viewport-boxsel" id="viewport-boxsel"></div>
+        <div class="viewport-move-badge" id="viewport-move-badge"></div>
         <div class="viewport-hud" id="viewport-hud">
           <span id="hud-mode">WebGL2</span>
           <span>·</span>
           <span id="hud-stats">0 bodies</span>
           <span>·</span>
-          <span>Click: Select · Double-click: Focus · Drag: Orbit · Right/Shift+Drag: Pan · Wheel: Zoom</span>
+          <span>2-finger: Pan · Shift+2-finger: Orbit · Pinch: Zoom · Drag body: Move · Drag empty: Box select · Dbl-click: Focus</span>
         </div>
       </section>
       <div class="timeline-bar" id="timeline-bar" aria-label="Feature Timeline">
@@ -3097,7 +3145,10 @@ button.badge:hover:not(:disabled) {
     eyeDrag: { active: false, targetVisible: true, visited: new Set() },
     bodyToNodeId: new Map(),
     bodyToComponentId: new Map(),
+    bodyToOccChain: new Map(),
     nodeById: new Map(),
+    bodyDrag: null,
+    cancelActiveViewportDrag: null,
     editingTreeParam: null,
     paramsFooterOpen: true,
     commands: [],
@@ -3203,6 +3254,8 @@ button.badge:hover:not(:disabled) {
     timelineCount: document.getElementById("timeline-count"),
     contextMenu: document.getElementById("context-menu"),
     viewportBanner: document.getElementById("viewport-banner"),
+    viewportBoxsel: document.getElementById("viewport-boxsel"),
+    viewportMoveBadge: document.getElementById("viewport-move-badge"),
     emptyViewportHint: document.getElementById("empty-viewport-hint"),
     hudMode: document.getElementById("hud-mode"),
     hudStats: document.getElementById("hud-stats"),
@@ -5249,9 +5302,10 @@ button.badge:hover:not(:disabled) {
   function rebuildBrowserIndex() {
     appState.bodyToNodeId.clear();
     appState.bodyToComponentId.clear();
+    appState.bodyToOccChain.clear();
     appState.nodeById.clear();
 
-    function walk(node, currentCompId) {
+    function walk(node, currentCompId, occChain) {
       if (!node) return;
       if (node.id) {
         appState.nodeById.set(node.id, node);
@@ -5259,17 +5313,76 @@ button.badge:hover:not(:disabled) {
       const nextComp = (node.kind === "root" || node.kind === "component") && typeof node.component_id === "number"
         ? node.component_id
         : currentCompId;
+      let nextChain = occChain;
+      if (node.kind === "root") {
+        nextChain = [];
+      } else if (node.kind === "component") {
+        nextChain = occChain.concat([node]);
+      }
       if (node.kind === "body" && node.vis_key) {
         appState.bodyToNodeId.set(node.vis_key, node.id);
         appState.bodyToComponentId.set(node.vis_key, nextComp);
+        appState.bodyToOccChain.set(node.vis_key, nextChain);
       }
       const ch = Array.isArray(node.children) ? node.children : [];
       for (let i = 0; i < ch.length; i++) {
-        walk(ch[i], nextComp);
+        walk(ch[i], nextComp, nextChain);
       }
     }
 
-    walk(appState.browserTree, 0);
+    walk(appState.browserTree, 0, []);
+  }
+
+  function getImmediateOccurrenceForBody(bodyName) {
+    const chain = appState.bodyToOccChain.get(bodyName);
+    if (!chain || chain.length === 0) return null;
+    if (appState.activeComponent === 0) {
+      return chain[0];
+    }
+    for (let i = 0; i < chain.length; i++) {
+      if (chain[i].component_id === appState.activeComponent) {
+        return i + 1 < chain.length ? chain[i + 1] : null;
+      }
+    }
+    return chain[0];
+  }
+
+  function resolveBodyDragTarget(bodyName) {
+    const occNode = getImmediateOccurrenceForBody(bodyName);
+    if (occNode) {
+      const occPath = parseOccurrencePath(occNode.vis_key || occNode.id);
+      if (occPath.length > 0) {
+        const bodySet = new Set();
+        collectBodyNamesUnderNode(occNode, bodySet);
+        if (bodySet.size === 0) bodySet.add(bodyName);
+        return {
+          kind: "occurrence",
+          occPath: occPath,
+          label: occNode.label || bodyName,
+          bodyNames: bodySet
+        };
+      }
+    }
+    const bodySet = new Set([bodyName]);
+    if (appState.selectedBodies.has(bodyName) && appState.selectedBodies.size > 1) {
+      let allDirectBodies = true;
+      appState.selectedBodies.forEach(function (name) {
+        if (getImmediateOccurrenceForBody(name)) {
+          allDirectBodies = false;
+        }
+      });
+      if (allDirectBodies) {
+        appState.selectedBodies.forEach(function (name) {
+          bodySet.add(name);
+        });
+      }
+    }
+    return {
+      kind: "bodies",
+      occPath: null,
+      label: bodySet.size > 1 ? (bodySet.size + " bodies") : bodyName,
+      bodyNames: bodySet
+    };
   }
 
   function pruneSelectionAndFocus() {
@@ -6692,10 +6805,56 @@ button.badge:hover:not(:disabled) {
     onCameraChanged();
   }
 
-  function zoomCamera(deltaY) {
-    const factor = Math.exp(deltaY * 0.0012);
-    camera.distance = Math.max(0.5, Math.min(1e6, camera.distance * factor));
+  function zoomCameraAt(factor, clientX, clientY) {
+    const f = Number.isFinite(factor) ? Math.max(0.05, Math.min(20.0, factor)) : 1.0;
+    const prevDist = camera.distance;
+    const nextDist = Math.max(0.5, Math.min(1e6, prevDist * f));
+    if (typeof clientX === "number" && typeof clientY === "number" && prevDist > 1e-9) {
+      let anchor = null;
+      if (appState.renderMode === "webgl" && glState.bodyDraws.length > 0) {
+        let totalTris = 0;
+        for (let i = 0; i < glState.bodyDraws.length; i++) {
+          totalTris += Math.floor((glState.bodyDraws[i].idxCount || 0) / 3);
+        }
+        if (totalTris <= 120000) {
+          const hit = pickBodyAtClient(clientX, clientY);
+          if (hit && hit.point) anchor = hit.point;
+        }
+      }
+      if (!anchor) {
+        const ray = screenRayAt(clientX, clientY);
+        if (ray) {
+          const b = cameraBasis();
+          const den = ray.dir[0] * b.back[0] + ray.dir[1] * b.back[1] + ray.dir[2] * b.back[2];
+          if (Math.abs(den) > 1e-9) {
+            const t = (
+              (camera.target[0] - ray.origin[0]) * b.back[0] +
+              (camera.target[1] - ray.origin[1]) * b.back[1] +
+              (camera.target[2] - ray.origin[2]) * b.back[2]
+            ) / den;
+            if (Number.isFinite(t) && t >= 0) {
+              anchor = [
+                ray.origin[0] + ray.dir[0] * t,
+                ray.origin[1] + ray.dir[1] * t,
+                ray.origin[2] + ray.dir[2] * t
+              ];
+            }
+          }
+        }
+      }
+      if (anchor) {
+        const ratio = nextDist / prevDist;
+        camera.target[0] = anchor[0] + (camera.target[0] - anchor[0]) * ratio;
+        camera.target[1] = anchor[1] + (camera.target[1] - anchor[1]) * ratio;
+        camera.target[2] = anchor[2] + (camera.target[2] - anchor[2]) * ratio;
+      }
+    }
+    camera.distance = nextDist;
     onCameraChanged();
+  }
+
+  function zoomCamera(deltaY, clientX, clientY) {
+    zoomCameraAt(Math.exp(deltaY * 0.0012), clientX, clientY);
   }
 
   function drawTriad() {
@@ -6799,11 +6958,12 @@ button.badge:hover:not(:disabled) {
       layout(location = 1) in vec3 aNormal;
       uniform mat4 uView;
       uniform mat4 uProj;
+      uniform vec3 uOffset;
       out vec3 vPosView;
       out vec3 vNormalView;
       out vec3 vNormalWorld;
       void main() {
-        vec4 pv = uView * vec4(aPos, 1.0);
+        vec4 pv = uView * vec4(aPos + uOffset, 1.0);
         vPosView = pv.xyz;
         vNormalView = mat3(uView) * aNormal;
         vNormalWorld = aNormal;
@@ -6862,12 +7022,13 @@ button.badge:hover:not(:disabled) {
       layout(location = 1) in vec3 aColor;
       uniform mat4 uView;
       uniform mat4 uProj;
+      uniform vec3 uOffset;
       uniform int uUseAttrColor;
       uniform vec4 uFlatColor;
       out vec4 vColor;
       void main() {
         vColor = uUseAttrColor != 0 ? vec4(aColor, 1.0) : uFlatColor;
-        gl_Position = uProj * uView * vec4(aPos, 1.0);
+        gl_Position = uProj * uView * vec4(aPos + uOffset, 1.0);
       }
     `;
 
@@ -6892,6 +7053,7 @@ button.badge:hover:not(:disabled) {
     glState.meshLocs = {
       uView: gl.getUniformLocation(glState.meshProg, "uView"),
       uProj: gl.getUniformLocation(glState.meshProg, "uProj"),
+      uOffset: gl.getUniformLocation(glState.meshProg, "uOffset"),
       uColor: gl.getUniformLocation(glState.meshProg, "uColor"),
       uTintColor: gl.getUniformLocation(glState.meshProg, "uTintColor"),
       uTintAmount: gl.getUniformLocation(glState.meshProg, "uTintAmount"),
@@ -6902,6 +7064,7 @@ button.badge:hover:not(:disabled) {
     glState.lineLocs = {
       uView: gl.getUniformLocation(glState.lineProg, "uView"),
       uProj: gl.getUniformLocation(glState.lineProg, "uProj"),
+      uOffset: gl.getUniformLocation(glState.lineProg, "uOffset"),
       uUseAttrColor: gl.getUniformLocation(glState.lineProg, "uUseAttrColor"),
       uFlatColor: gl.getUniformLocation(glState.lineProg, "uFlatColor")
     };
@@ -6927,6 +7090,9 @@ button.badge:hover:not(:disabled) {
   function uploadSceneToWebGL(scene) {
     const gl = glState.gl;
     if (!gl) return;
+    if (appState.bodyDrag && appState.bodyDrag.committing) {
+      appState.bodyDrag = null;
+    }
     disposeBodyDraws();
 
     const bodies = Array.isArray(scene && scene.bodies) ? scene.bodies : [];
@@ -7159,6 +7325,13 @@ button.badge:hover:not(:disabled) {
     };
   }
 
+  function getBodyDragOffset(bodyName) {
+    if (appState.bodyDrag && appState.bodyDrag.bodyNames && appState.bodyDrag.bodyNames.has(bodyName)) {
+      return appState.bodyDrag.offset;
+    }
+    return [0, 0, 0];
+  }
+
   function renderWebGL() {
     if (appState.renderMode !== "webgl" || !glState.gl) return;
     if (!glState.needsRedraw) return;
@@ -7197,6 +7370,7 @@ button.badge:hover:not(:disabled) {
       gl.useProgram(glState.lineProg);
       gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
       gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
+      gl.uniform3f(glState.lineLocs.uOffset, 0, 0, 0);
       gl.uniform1i(glState.lineLocs.uUseAttrColor, 1);
       gl.bindVertexArray(glState.gridDraw.vao);
       gl.drawArrays(gl.LINES, 0, glState.gridDraw.vertCount);
@@ -7227,6 +7401,8 @@ button.badge:hover:not(:disabled) {
       const body = glState.bodyDraws[i];
       const vis = visuals[i];
       if (!vis || !body.triVao || vis.opacity < 0.999) continue;
+      const off = getBodyDragOffset(body.name);
+      gl.uniform3f(glState.meshLocs.uOffset, off[0], off[1], off[2]);
       gl.uniform3fv(glState.meshLocs.uColor, body.color);
       gl.uniform3fv(glState.meshLocs.uTintColor, vis.tintColor);
       gl.uniform1f(glState.meshLocs.uTintAmount, vis.tintAmount);
@@ -7247,6 +7423,8 @@ button.badge:hover:not(:disabled) {
       const body = glState.bodyDraws[i];
       const vis = visuals[i];
       if (!vis || !body.edgeVao || vis.opacity < 0.999) continue;
+      const off = getBodyDragOffset(body.name);
+      gl.uniform3f(glState.lineLocs.uOffset, off[0], off[1], off[2]);
       if (vis.isFocused) {
         gl.uniform4f(glState.lineLocs.uFlatColor, 0.56, 0.84, 1.0, 1.0);
       } else if (vis.isSelected) {
@@ -7268,6 +7446,8 @@ button.badge:hover:not(:disabled) {
       const body = glState.bodyDraws[i];
       const vis = visuals[i];
       if (!vis || !body.edgeVao || vis.opacity >= 0.999) continue;
+      const off = getBodyDragOffset(body.name);
+      gl.uniform3f(glState.lineLocs.uOffset, off[0], off[1], off[2]);
       if (vis.isSelected || vis.isHovered) {
         gl.uniform4f(glState.lineLocs.uFlatColor, 0.45, 0.76, 1.0, 0.62);
       } else {
@@ -7285,6 +7465,8 @@ button.badge:hover:not(:disabled) {
       const body = glState.bodyDraws[i];
       const vis = visuals[i];
       if (!vis || !body.triVao || vis.opacity >= 0.999) continue;
+      const off = getBodyDragOffset(body.name);
+      gl.uniform3f(glState.meshLocs.uOffset, off[0], off[1], off[2]);
       gl.uniform3fv(glState.meshLocs.uColor, body.color);
       gl.uniform3fv(glState.meshLocs.uTintColor, vis.tintColor);
       gl.uniform1f(glState.meshLocs.uTintAmount, vis.tintAmount);
@@ -7564,52 +7746,333 @@ button.badge:hover:not(:disabled) {
     return Boolean(target && target.closest && target.closest(".viewport-cam-bar, .viewport-status-pill"));
   }
 
+  function multiplyMat4(a, b) {
+    const out = new Float32Array(16);
+    for (let col = 0; col < 4; col++) {
+      const b0 = b[col * 4];
+      const b1 = b[col * 4 + 1];
+      const b2 = b[col * 4 + 2];
+      const b3 = b[col * 4 + 3];
+      for (let row = 0; row < 4; row++) {
+        out[col * 4 + row] = a[row] * b0 + a[4 + row] * b1 + a[8 + row] * b2 + a[12 + row] * b3;
+      }
+    }
+    return out;
+  }
+
+  function getBodyProjectedScreenRect(bounds, vp, stageW, stageH) {
+    if (!bounds || !bounds.min || !bounds.max) return null;
+    const x0 = bounds.min[0], y0 = bounds.min[1], z0 = bounds.min[2];
+    const x1 = bounds.max[0], y1 = bounds.max[1], z1 = bounds.max[2];
+    const corners = [
+      [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+      [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]
+    ];
+    const clip = new Array(8);
+    let inFrontCount = 0;
+    for (let i = 0; i < 8; i++) {
+      const p = corners[i];
+      const cx = vp[0] * p[0] + vp[4] * p[1] + vp[8] * p[2] + vp[12];
+      const cy = vp[1] * p[0] + vp[5] * p[1] + vp[9] * p[2] + vp[13];
+      const cw = vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15];
+      clip[i] = { x: cx, y: cy, w: cw };
+      if (cw > 1e-5) inFrontCount++;
+    }
+    if (inFrontCount === 0) return null;
+
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    function pushClip(cx, cy, cw) {
+      const sx = ((cx / cw) * 0.5 + 0.5) * stageW;
+      const sy = (0.5 - (cy / cw) * 0.5) * stageH;
+      if (sx < minX) minX = sx;
+      if (sx > maxX) maxX = sx;
+      if (sy < minY) minY = sy;
+      if (sy > maxY) maxY = sy;
+    }
+
+    for (let i = 0; i < 8; i++) {
+      if (clip[i].w > 1e-5) {
+        pushClip(clip[i].x, clip[i].y, clip[i].w);
+      }
+    }
+    if (inFrontCount < 8) {
+      const edges = [
+        [0, 1], [1, 2], [2, 3], [3, 0],
+        [4, 5], [5, 6], [6, 7], [7, 4],
+        [0, 4], [1, 5], [2, 6], [3, 7]
+      ];
+      for (let e = 0; e < edges.length; e++) {
+        const a = clip[edges[e][0]];
+        const b = clip[edges[e][1]];
+        const aIn = a.w > 1e-5;
+        const bIn = b.w > 1e-5;
+        if (aIn !== bIn) {
+          const t = (1e-5 - a.w) / (b.w - a.w);
+          pushClip(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, 1e-5);
+        }
+      }
+    }
+    if (!Number.isFinite(minX)) return null;
+    return {
+      allInFront: inFrontCount === 8,
+      minX: minX,
+      minY: minY,
+      maxX: maxX,
+      maxY: maxY
+    };
+  }
+
+  function applyBoxSelection(boxLeft, boxTop, boxRight, boxBottom, crossing, additive) {
+    const rect = el.viewportStage.getBoundingClientRect();
+    const stageW = Math.max(rect.width, 1);
+    const stageH = Math.max(rect.height, 1);
+    const b = cameraBasis();
+    const view = buildViewMatrix(b);
+    const bounds = computeSceneBounds();
+    const sceneRadius = Math.max(
+      0.5 * Math.hypot(
+        bounds.max[0] - bounds.min[0],
+        bounds.max[1] - bounds.min[1],
+        bounds.max[2] - bounds.min[2]
+      ),
+      1.0
+    );
+    const near = Math.max(camera.distance * 0.002, sceneRadius * 0.001, 0.02);
+    const far = Math.max(camera.distance * 24.0, camera.distance + sceneRadius * 12.0, 2000.0);
+    const proj = buildProjMatrix(camera.fov, stageW / stageH, near, far);
+    const vp = multiplyMat4(proj, view);
+
+    const sourceBodies = glState.bodyDraws.length > 0 ? glState.bodyDraws : appState.bodies;
+    const matched = [];
+    for (let i = 0; i < sourceBodies.length; i++) {
+      const body = sourceBodies[i];
+      if (!isBodyVisible(body.name) || !body.bounds) continue;
+      const screenBox = getBodyProjectedScreenRect(body.bounds, vp, stageW, stageH);
+      if (!screenBox) continue;
+      if (crossing) {
+        if (screenBox.maxX >= boxLeft && screenBox.minX <= boxRight && screenBox.maxY >= boxTop && screenBox.minY <= boxBottom) {
+          matched.push(body.name);
+        }
+      } else {
+        if (screenBox.allInFront && screenBox.minX >= boxLeft && screenBox.maxX <= boxRight && screenBox.minY >= boxTop && screenBox.maxY <= boxBottom) {
+          matched.push(body.name);
+        }
+      }
+    }
+
+    if (!additive) {
+      appState.selectedBodies.clear();
+      appState.selectedNodeIds.clear();
+      appState.selectedFeatureId = null;
+    }
+    for (let i = 0; i < matched.length; i++) {
+      const name = matched[i];
+      appState.selectedBodies.add(name);
+      const nid = appState.bodyToNodeId.get(name) || ("b:" + name);
+      if (nid) appState.selectedNodeIds.add(nid);
+    }
+    syncBrowserHighlightClasses();
+    renderTimelineBar();
+    glState.needsRedraw = true;
+  }
+
   function bindViewportControls() {
-    let dragMode = null; // "orbit" | "pan"
+    let dragMode = null; // "orbit" | "pan" | "move" | "boxsel"
     let downButton = -1;
     let downX = 0;
     let downY = 0;
     let lastX = 0;
     let lastY = 0;
     let dragMoved = false;
+    let activePointerId = null;
+    let rightDown = false;
     let lastRightDragMoved = false;
+    let pendingMacContextMenu = null;
+    let lastMiddleClickTime = 0;
+    let lastMiddleClickX = 0;
+    let lastMiddleClickY = 0;
+    let pendingMove = null;
+    let boxSelRect = null;
     let pinchDist = 0;
+    let safariGestureScale = 1;
+
+    // Mac trackpad swipe & coast guard (matching navigation.rs TrackpadCoast & WebWheelGestures)
+    const trackpadState = {
+      active: false,
+      lastTime: 0,
+      idleTimer: null,
+      startedWithShift: null,
+      coastStopped: false
+    };
+
+    function endTrackpadGesture() {
+      if (trackpadState.idleTimer) {
+        clearTimeout(trackpadState.idleTimer);
+        trackpadState.idleTimer = null;
+      }
+      trackpadState.active = false;
+      trackpadState.lastTime = 0;
+      trackpadState.startedWithShift = null;
+      trackpadState.coastStopped = false;
+    }
+
+    function scheduleTrackpadIdleEnd() {
+      if (trackpadState.idleTimer) {
+        clearTimeout(trackpadState.idleTimer);
+      }
+      trackpadState.idleTimer = setTimeout(function () {
+        trackpadState.idleTimer = null;
+        trackpadState.active = false;
+        trackpadState.lastTime = 0;
+        trackpadState.startedWithShift = null;
+        trackpadState.coastStopped = false;
+      }, 220);
+    }
+
+    function hideMoveBadge() {
+      if (el.viewportMoveBadge) {
+        el.viewportMoveBadge.classList.remove("visible");
+        el.viewportMoveBadge.textContent = "";
+      }
+    }
+
+    function formatSignedMm(v) {
+      const clean = Math.abs(v) < 0.005 ? 0 : v;
+      const s = clean.toFixed(2);
+      return clean >= 0 ? ("+" + s) : s;
+    }
+
+    function showMoveBadge(dx, dy, dz) {
+      if (!el.viewportMoveBadge) return;
+      el.viewportMoveBadge.textContent =
+        "Move: " + formatSignedMm(dx) + ", " + formatSignedMm(dy) + ", " + formatSignedMm(dz) + " mm · Esc to cancel";
+      el.viewportMoveBadge.classList.add("visible");
+    }
+
+    function hideBoxSel() {
+      boxSelRect = null;
+      if (el.viewportBoxsel) {
+        el.viewportBoxsel.style.display = "none";
+      }
+    }
+
+    function updateBoxSelOverlay(curX, curY) {
+      if (!el.viewportBoxsel) return;
+      const rect = el.viewportStage.getBoundingClientRect();
+      const x0 = Math.max(0, Math.min(rect.width, downX - rect.left));
+      const y0 = Math.max(0, Math.min(rect.height, downY - rect.top));
+      const x1 = Math.max(0, Math.min(rect.width, curX - rect.left));
+      const y1 = Math.max(0, Math.min(rect.height, curY - rect.top));
+      const left = Math.min(x0, x1);
+      const top = Math.min(y0, y1);
+      const right = Math.max(x0, x1);
+      const bottom = Math.max(y0, y1);
+      const crossing = curX < downX;
+      boxSelRect = { left: left, top: top, right: right, bottom: bottom, crossing: crossing };
+      el.viewportBoxsel.style.left = left + "px";
+      el.viewportBoxsel.style.top = top + "px";
+      el.viewportBoxsel.style.width = Math.max(1, right - left) + "px";
+      el.viewportBoxsel.style.height = Math.max(1, bottom - top) + "px";
+      el.viewportBoxsel.className = "viewport-boxsel " + (crossing ? "crossing" : "window");
+      el.viewportBoxsel.style.display = "block";
+    }
+
+    function cancelActiveDrag() {
+      if (!dragMode || (dragMode !== "move" && dragMode !== "boxsel")) {
+        return false;
+      }
+      if (activePointerId !== null && el.viewportStage.hasPointerCapture(activePointerId)) {
+        el.viewportStage.releasePointerCapture(activePointerId);
+      }
+      dragMode = null;
+      downButton = -1;
+      dragMoved = false;
+      activePointerId = null;
+      pendingMove = null;
+      appState.bodyDrag = null;
+      hideMoveBadge();
+      hideBoxSel();
+      el.viewportStage.style.cursor = "";
+      glState.needsRedraw = true;
+      return true;
+    }
+    appState.cancelActiveViewportDrag = cancelActiveDrag;
+
+    function openContextMenuAt(clientX, clientY) {
+      const hit = pickBodyAtClient(clientX, clientY);
+      if (hit) {
+        selectBody(hit.bodyDraw.name, false);
+        openContextMenuForBody(clientX, clientY, hit.bodyDraw.name, hit.bodyDraw.name);
+      } else {
+        openContextMenuForViewport(clientX, clientY);
+      }
+    }
+
+    el.viewportStage.addEventListener("auxclick", function (ev) {
+      if (ev.button === 1) {
+        ev.preventDefault();
+      }
+    });
 
     el.viewportStage.addEventListener("contextmenu", function (ev) {
       ev.preventDefault();
       if (isViewportControlTarget(ev.target)) return;
+      if (rightDown) {
+        pendingMacContextMenu = { x: ev.clientX, y: ev.clientY };
+        return;
+      }
       if (lastRightDragMoved) {
         lastRightDragMoved = false;
         return;
       }
-      const hit = pickBodyAtClient(ev.clientX, ev.clientY);
-      if (hit) {
-        selectBody(hit.bodyDraw.name, false);
-        openContextMenuForBody(ev.clientX, ev.clientY, hit.bodyDraw.name, hit.bodyDraw.name);
-      } else {
-        openContextMenuForViewport(ev.clientX, ev.clientY);
-      }
+      openContextMenuAt(ev.clientX, ev.clientY);
     });
 
     el.viewportStage.addEventListener("pointerdown", function (ev) {
       if (isViewportControlTarget(ev.target)) return;
       closeContextMenu();
-      if (ev.button === 0 && !ev.shiftKey) {
+      endTrackpadGesture();
+      pendingMove = null;
+      hideBoxSel();
+
+      if (ev.button === 0) {
+        if (ev.altKey) {
+          dragMode = "orbit";
+        } else if (!ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+          const hit = pickBodyAtClient(ev.clientX, ev.clientY);
+          if (hit) {
+            dragMode = "move";
+            pendingMove = {
+              target: resolveBodyDragTarget(hit.bodyDraw.name),
+              origin: hit.point,
+              planeNormal: cameraBasis().back,
+              bodyName: hit.bodyDraw.name
+            };
+          } else {
+            dragMode = "boxsel";
+          }
+        } else {
+          dragMode = "boxsel";
+        }
+      } else if (ev.button === 1) {
+        ev.preventDefault();
+        dragMode = ev.shiftKey ? "orbit" : "pan";
+      } else if (ev.button === 2) {
         dragMode = "orbit";
-      } else if (ev.button === 1 || ev.button === 2 || (ev.button === 0 && ev.shiftKey)) {
-        dragMode = "pan";
+        rightDown = true;
+        lastRightDragMoved = false;
+        pendingMacContextMenu = null;
       } else {
         return;
       }
+
       downButton = ev.button;
       downX = ev.clientX;
       downY = ev.clientY;
       lastX = ev.clientX;
       lastY = ev.clientY;
       dragMoved = false;
-      if (ev.button === 2) {
-        lastRightDragMoved = false;
-      }
+      activePointerId = ev.pointerId;
       el.viewportStage.setPointerCapture(ev.pointerId);
     });
 
@@ -7638,10 +8101,15 @@ button.badge:hover:not(:disabled) {
         return;
       }
 
-      if (!dragMoved && Math.hypot(ev.clientX - downX, ev.clientY - downY) > 4) {
+      const threshold = downButton === 2 ? 5 : 4;
+      if (!dragMoved && Math.hypot(ev.clientX - downX, ev.clientY - downY) > threshold) {
         dragMoved = true;
+        if (downButton === 2) {
+          pendingMacContextMenu = null;
+        }
       }
       if (!dragMoved) return;
+
       const dx = ev.clientX - lastX;
       const dy = ev.clientY - lastY;
       lastX = ev.clientX;
@@ -7650,6 +8118,37 @@ button.badge:hover:not(:disabled) {
         orbitCamera(dx, dy);
       } else if (dragMode === "pan") {
         panCamera(dx, dy);
+      } else if (dragMode === "move" && pendingMove) {
+        const ray = screenRayAt(ev.clientX, ev.clientY);
+        if (ray) {
+          const n = pendingMove.planeNormal;
+          const o = pendingMove.origin;
+          const denom = ray.dir[0] * n[0] + ray.dir[1] * n[1] + ray.dir[2] * n[2];
+          if (Math.abs(denom) > 1e-6) {
+            const t = (
+              (o[0] - ray.origin[0]) * n[0] +
+              (o[1] - ray.origin[1]) * n[1] +
+              (o[2] - ray.origin[2]) * n[2]
+            ) / denom;
+            if (Number.isFinite(t) && t > 0) {
+              const mx = ray.origin[0] + ray.dir[0] * t - o[0];
+              const my = ray.origin[1] + ray.dir[1] * t - o[1];
+              const mz = ray.origin[2] + ray.dir[2] * t - o[2];
+              appState.bodyDrag = {
+                target: pendingMove.target,
+                origin: o,
+                bodyNames: pendingMove.target.bodyNames,
+                offset: [mx, my, mz],
+                committing: false
+              };
+              el.viewportStage.style.cursor = "grabbing";
+              showMoveBadge(mx, my, mz);
+              glState.needsRedraw = true;
+            }
+          }
+        }
+      } else if (dragMode === "boxsel") {
+        updateBoxSelOverlay(ev.clientX, ev.clientY);
       }
     });
 
@@ -7667,24 +8166,100 @@ button.badge:hover:not(:disabled) {
 
     function endDrag(ev) {
       if (!dragMode) return;
+      const mode = dragMode;
       const wasMoved = dragMoved;
       const btn = downButton;
+      const moveMeta = pendingMove;
+      const activeBox = boxSelRect;
+      const macMenu = pendingMacContextMenu;
+
       dragMode = null;
       downButton = -1;
+      activePointerId = null;
+      pendingMove = null;
+      pendingMacContextMenu = null;
+      el.viewportStage.style.cursor = "";
+      hideMoveBadge();
+      hideBoxSel();
+
       if (btn === 2) {
+        rightDown = false;
         lastRightDragMoved = wasMoved;
       }
       if (el.viewportStage.hasPointerCapture(ev.pointerId)) {
         el.viewportStage.releasePointerCapture(ev.pointerId);
       }
-      if (!wasMoved && btn === 0 && !isViewportControlTarget(ev.target)) {
+
+      if (btn === 1 && !wasMoved && ev.type === "pointerup" && !isViewportControlTarget(ev.target)) {
+        const now = performance.now();
+        if (now - lastMiddleClickTime < 350 && Math.hypot(ev.clientX - lastMiddleClickX, ev.clientY - lastMiddleClickY) <= 8) {
+          lastMiddleClickTime = 0;
+          fitCameraToScene(false);
+        } else {
+          lastMiddleClickTime = now;
+          lastMiddleClickX = ev.clientX;
+          lastMiddleClickY = ev.clientY;
+        }
+        return;
+      }
+
+      if (btn === 2 && !wasMoved && macMenu && ev.type === "pointerup") {
+        openContextMenuAt(macMenu.x, macMenu.y);
+        return;
+      }
+
+      if (mode === "move" && wasMoved && ev.type === "pointerup" && moveMeta && appState.bodyDrag) {
+        const off = appState.bodyDrag.offset;
+        const dist = Math.hypot(off[0], off[1], off[2]);
+        if (dist > 1e-4) {
+          const dragRef = appState.bodyDrag;
+          dragRef.committing = true;
+          const cmd = moveMeta.target.kind === "occurrence" ? "occurrence.drag" : "solid.move";
+          const params = moveMeta.target.kind === "occurrence"
+            ? {
+                path: moveMeta.target.occPath,
+                at: moveMeta.origin,
+                point: [moveMeta.origin[0] + off[0], moveMeta.origin[1] + off[1], moveMeta.origin[2] + off[2]]
+              }
+            : {
+                bodies: Array.from(moveMeta.target.bodyNames),
+                translate: [off[0], off[1], off[2]]
+              };
+          executeCommand(cmd, params)
+            .catch(function (err) {
+              showToast("Move failed: " + err.message, "err");
+            })
+            .finally(function () {
+              if (appState.bodyDrag === dragRef) {
+                appState.bodyDrag = null;
+                glState.needsRedraw = true;
+              }
+            });
+          return;
+        }
+        appState.bodyDrag = null;
+        glState.needsRedraw = true;
+        return;
+      }
+
+      if (appState.bodyDrag && !appState.bodyDrag.committing) {
+        appState.bodyDrag = null;
+        glState.needsRedraw = true;
+      }
+
+      if (mode === "boxsel" && wasMoved && ev.type === "pointerup" && activeBox) {
+        applyBoxSelection(activeBox.left, activeBox.top, activeBox.right, activeBox.bottom, activeBox.crossing, ev.shiftKey);
+        return;
+      }
+
+      if (!wasMoved && btn === 0 && !ev.altKey && ev.type === "pointerup" && !isViewportControlTarget(ev.target)) {
         const hit = pickBodyAtClient(ev.clientX, ev.clientY);
         if (hit) {
           selectBody(hit.bodyDraw.name, ev.ctrlKey || ev.metaKey || ev.shiftKey);
         } else if (!(ev.ctrlKey || ev.metaKey || ev.shiftKey)) {
           clearSelection();
         }
-      } else if (wasMoved && appState.renderMode === "snapshot") {
+      } else if (wasMoved && (mode === "orbit" || mode === "pan") && appState.renderMode === "snapshot") {
         scheduleSnapshotFetch(20);
       }
     }
@@ -7693,7 +8268,7 @@ button.badge:hover:not(:disabled) {
     el.viewportStage.addEventListener("pointercancel", endDrag);
 
     el.viewportStage.addEventListener("dblclick", function (ev) {
-      if (isViewportControlTarget(ev.target)) return;
+      if (ev.button !== 0 || isViewportControlTarget(ev.target)) return;
       const hit = pickBodyAtClient(ev.clientX, ev.clientY);
       if (hit) {
         focusOnBody(hit.bodyDraw.name, hit.bodyDraw.name);
@@ -7706,7 +8281,88 @@ button.badge:hover:not(:disabled) {
 
     el.viewportStage.addEventListener("wheel", function (ev) {
       ev.preventDefault();
-      zoomCamera(ev.deltaY);
+      if (isViewportControlTarget(ev.target)) return;
+
+      const now = performance.now();
+
+      // Pinch-to-zoom (Ctrl+wheel in Chromium/Firefox/Edge/Safari)
+      if (ev.ctrlKey) {
+        endTrackpadGesture();
+        let dy = ev.deltaY;
+        if (ev.deltaMode === 1) dy *= 16;
+        else if (ev.deltaMode === 2) dy *= Math.max(el.viewportStage.clientHeight, 400);
+        zoomCameraAt(Math.exp(dy * 0.01), ev.clientX, ev.clientY);
+        return;
+      }
+
+      const shiftOnly = ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+      const bareMods = !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+      const withinActiveWindow = trackpadState.active && (now - trackpadState.lastTime) <= 300;
+      const isDiscreteLineOrPage = ev.deltaMode === 1 || ev.deltaMode === 2;
+      const isBareVerticalJump = bareMods && ev.deltaMode === 0 && ev.deltaX === 0 && Math.abs(ev.deltaY) >= 48;
+
+      // Discrete external mouse wheel notch -> Zoom
+      if (isDiscreteLineOrPage || (isBareVerticalJump && !withinActiveWindow)) {
+        endTrackpadGesture();
+        let dy = ev.deltaY;
+        if (ev.deltaMode === 1) dy *= 24;
+        else if (ev.deltaMode === 2) dy *= Math.max(el.viewportStage.clientHeight, 400);
+        zoomCameraAt(Math.exp(dy * 0.0012), ev.clientX, ev.clientY);
+        return;
+      }
+
+      // Mac trackpad two-finger swipe (Shift -> Orbit, Bare -> Pan) with TrackpadCoast guard
+      if (ev.deltaMode === 0 && (shiftOnly || bareMods)) {
+        const isShiftOrbit = shiftOnly;
+        if (!withinActiveWindow) {
+          trackpadState.active = true;
+          trackpadState.startedWithShift = isShiftOrbit;
+          trackpadState.coastStopped = false;
+        } else if (isShiftOrbit !== trackpadState.startedWithShift) {
+          trackpadState.coastStopped = true;
+        }
+        trackpadState.lastTime = now;
+        scheduleTrackpadIdleEnd();
+
+        if (trackpadState.coastStopped) {
+          return;
+        }
+
+        if (isShiftOrbit) {
+          orbitCamera(-ev.deltaX, -ev.deltaY);
+        } else {
+          panCamera(-ev.deltaX, -ev.deltaY);
+        }
+        return;
+      }
+
+      // Fallback for any remaining wheel combinations
+      let dy = ev.deltaY;
+      if (ev.deltaMode === 1) dy *= 24;
+      else if (ev.deltaMode === 2) dy *= Math.max(el.viewportStage.clientHeight, 400);
+      zoomCameraAt(Math.exp(dy * 0.0012), ev.clientX, ev.clientY);
+    }, { passive: false });
+
+    // Safari trackpad pinch gestures
+    el.viewportStage.addEventListener("gesturestart", function (ev) {
+      ev.preventDefault();
+      endTrackpadGesture();
+      safariGestureScale = typeof ev.scale === "number" && ev.scale > 0 ? ev.scale : 1;
+    }, { passive: false });
+
+    el.viewportStage.addEventListener("gesturechange", function (ev) {
+      ev.preventDefault();
+      if (typeof ev.scale !== "number" || ev.scale <= 0) return;
+      const factor = safariGestureScale / ev.scale;
+      safariGestureScale = ev.scale;
+      if (Number.isFinite(factor) && factor > 0) {
+        zoomCameraAt(factor, ev.clientX, ev.clientY);
+      }
+    }, { passive: false });
+
+    el.viewportStage.addEventListener("gestureend", function (ev) {
+      ev.preventDefault();
+      safariGestureScale = 1;
     }, { passive: false });
 
     el.viewportStage.addEventListener("touchstart", function (ev) {
@@ -7726,7 +8382,9 @@ button.badge:hover:not(:disabled) {
         );
         const delta = pinchDist - nextDist;
         pinchDist = nextDist;
-        zoomCamera(delta * 3.0);
+        const cx = 0.5 * (ev.touches[0].clientX + ev.touches[1].clientX);
+        const cy = 0.5 * (ev.touches[0].clientY + ev.touches[1].clientY);
+        zoomCamera(delta * 3.0, cx, cy);
       }
     }, { passive: true });
   }
@@ -9106,6 +9764,10 @@ button.badge:hover:not(:disabled) {
         }
         if (el.authModal.classList.contains("open")) {
           closeAuthModal();
+          return;
+        }
+        if (appState.cancelActiveViewportDrag && appState.cancelActiveViewportDrag()) {
+          ev.preventDefault();
           return;
         }
         if (!isEditingText) {
