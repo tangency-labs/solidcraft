@@ -2393,8 +2393,9 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
 
     /// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)` (the fork's, 49f393d and
     /// 5e8c9c1) on this solver: the largest size at which its rails stay on its faces
-    /// (`only`: that face's boundary only), with what it sizes; `None` where nothing bounds
-    /// it, and from the adapter over [`ExecutiveAccess`], which holds no solvers.
+    /// (`only`: that face's boundary only), with what it sizes and (not the fork's, #24997)
+    /// the face and its boundary point that bound it; `None` where nothing bounds it, and
+    /// from the adapter over [`ExecutiveAccess`], which holds no solvers.
     ///
     /// # Errors
     /// The search's own errors.
@@ -2403,7 +2404,7 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         k: &mut Kernel,
         solver: O,
         only: Option<O>,
-    ) -> Result<Option<(f64, FitKind)>>;
+    ) -> Result<Option<FaceFit<O>>>;
 
     /// Not the fork's (#20314): the radius at which the corner `corner` of the constant balls
     /// of solvers `a` and `b`, which roll on one face, leaves that face
@@ -2543,6 +2544,20 @@ pub struct BandFit<O> {
     pub at: Option<Point3>,
 }
 
+/// The largest size at which a blend's rails stay on its faces
+/// ([`BrepCreationAccess::creation_largest_size_on_its_faces`]), and where its bound is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceFit<O> {
+    /// The size.
+    pub size: f64,
+    /// What `size` measures.
+    pub kind: FitKind,
+    /// The face whose boundary bounds it, when named.
+    pub face: Option<O>,
+    /// The point of that face's boundary the blend's rail reaches at `size`, when named.
+    pub at: Option<Point3>,
+}
+
 /// Where a solver's convex blend would cut the part
 /// ([`BrepCreationAccess::creation_band_cuts_the_part`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2630,7 +2645,7 @@ where
         _k: &mut Kernel,
         _solver: O,
         _only: Option<O>,
-    ) -> Result<Option<(f64, FitKind)>> {
+    ) -> Result<Option<FaceFit<O>>> {
         Ok(None)
     }
 
@@ -3586,6 +3601,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 // the fork's 49f393d (WR-696): the largest radius at which the overflowing
                 // blends' rails stay on their faces (where a boundary of a face first meets a
                 // rail): open, so less the fit margin (NoteOpenFit)
+                let mut site: Option<(O, FaceFit<O>)> = None;
                 for &edge in &overflowing {
                     let mut index = 0;
                     while let Some(solver) = self.solvers.get(index).copied() {
@@ -3593,10 +3609,35 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                         if access.geometry_overflow_edge(solver)? != Some(edge) {
                             continue;
                         }
-                        self.note_fit_on_its_faces(k, access, solver)?;
+                        if let Some(fit) = self.note_fit_on_its_faces(k, access, solver)? {
+                            if site.as_ref().is_none_or(|(_, s)| fit.size < s.size) {
+                                site = Some((edge, fit));
+                            }
+                        }
                     }
                 }
-                return self.record_no_room(reason, why);
+                let refused = self.record_no_room(reason, why);
+                // not the fork's (#24997): the refusal names where the least bound is, the
+                // face the rail runs off and the point of its boundary the rail reaches,
+                // not only the edge (whose middle, on a closed edge, can be the far side of
+                // the part)
+                if let Some((
+                    edge,
+                    FaceFit {
+                        face: Some(face),
+                        at: Some(at),
+                        ..
+                    },
+                )) = site
+                {
+                    self.error.edge = Some(edge);
+                    self.error.vertex = None;
+                    self.error.end_face = None;
+                    self.error.side_face = Some(face);
+                    self.error.location = Some(at);
+                    self.error.no_room_without_site = false;
+                }
+                return refused;
             }
             self.cliff_overflow = true;
         }
@@ -3730,10 +3771,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         k: &mut Kernel,
         access: &mut impl BrepCreationAccess<O>,
         solver: O,
-    ) -> Result<()> {
+    ) -> Result<Option<FaceFit<O>>> {
         let size = access.creation_largest_size_on_its_faces(k, solver, None)?;
-        let (limit, kind) = size.unwrap_or((0.0, FitKind::Radius));
-        self.note_open_fit(access, size.is_some(), limit, kind, solver)
+        let (limit, kind) = size.map_or((0.0, FitKind::Radius), |f| (f.size, f.kind));
+        self.note_open_fit(access, size.is_some(), limit, kind, solver)?;
+        Ok(size)
     }
 
     /// Not the fork's (#20359): two constant rounds that roll on one face and meet at a corner
@@ -3953,8 +3995,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let Some([d0, d1]) = fit.offsets else {
                 break;
             };
-            let Some((limit, FitKind::Radius)) =
-                access.creation_largest_size_on_its_faces(k, solver, None)?
+            let Some(FaceFit {
+                size: limit,
+                kind: FitKind::Radius,
+                ..
+            }) = access.creation_largest_size_on_its_faces(k, solver, None)?
             else {
                 break;
             };
@@ -4501,7 +4546,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         while let Some(solver) = self.solvers.get(index).copied() {
             index += 1;
             let size = access.creation_largest_size_on_its_faces(k, solver, Some(face))?;
-            let (limit, kind) = size.unwrap_or((0.0, FitKind::Radius));
+            let (limit, kind) = size.map_or((0.0, FitKind::Radius), |f| (f.size, f.kind));
             self.note_open_fit(access, size.is_some(), limit, kind, solver)?;
         }
         Ok(())

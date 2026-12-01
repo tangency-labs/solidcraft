@@ -24,8 +24,8 @@ use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigi
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind, HeldEdge,
-    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody, UnitNormal,
-    Validity,
+    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive,
+    StoredBody, UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -288,8 +288,35 @@ impl HeldBody for ProbeBox {
         Some(Ok(Validity::Valid))
     }
 
+    fn mass(&self) -> Option<Result<HeldMass, BackendError>> {
+        let [dx, dy, dz] = [0, 1, 2].map(|k| self.max[k] - self.min[k]);
+        let centroid = [0, 1, 2].map(|k| (self.min[k] + self.max[k]) / 2.0);
+        Some(Ok(HeldMass { volume: dx * dy * dz, area: 2.0 * (dx * dy + dy * dz + dz * dx), centroid }))
+    }
+
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
         self.history.clone().map(Ok)
+    }
+
+    fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+        // Two triangles a face, faces and edges named by the probe's own ids, its edges listed
+        // in its own order (last first).
+        let mut m = HeldMesh::default();
+        for f in 0..6 {
+            let (k, s) = axis_side(f);
+            let c = face_corners(f).map(|v| self.corner(v));
+            let base = u32::try_from(m.positions.len()).ok()?;
+            m.positions.extend(c);
+            m.normals.extend([axis(k, if s == 1 { 1.0 } else { -1.0 }); 4]);
+            m.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+            m.tri_face.extend([face_id(f); 2]);
+        }
+        for (e, &[p, q]) in edges().iter().enumerate().rev() {
+            m.edges.push(vec![self.corner(p), self.corner(q)]);
+            m.edge_faces.push(edge_faces(e).into_iter().map(face_id).collect());
+            m.edge_ids.push(edge_id(e));
+        }
+        Some(Ok(m))
     }
 
     fn ray(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<Result<Vec<FaceHit>, BackendError>> {
@@ -404,6 +431,18 @@ impl HeldKernel for ProbeKernel {
                 .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>)
                 .ok_or_else(|| BackendError::Invalid("a box needs finite corners apart on every axis".into())),
         )
+    }
+
+    fn restore(&self, stored: &StoredBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        if stored.version != VERSION {
+            return Some(Err(BackendError::Invalid(format!("a body of {}, not {VERSION}", stored.version))));
+        }
+        let values: Vec<f64> = stored.bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
+        let body = match values[..] {
+            [a, b, c, d, e, f] if stored.bytes.len() == 48 => ProbeBox::new([a, b, c], [d, e, f]),
+            _ => None,
+        };
+        Some(body.map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>).ok_or_else(|| BackendError::Invalid("not a probe box".into())))
     }
 
     fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: BoolOp) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {

@@ -13,8 +13,8 @@ pub fn view_bounds(b: &Aabb3) -> Bounds {
 
 #[cfg(test)]
 mod tests {
-    use solidcore_record::Vec3;
     use solidcraft_geom::Aabb3;
+    use solidcraft_kernel_api::record::Vec3;
 
     #[test]
     fn a_model_box_keeps_its_corners_and_an_empty_one_stays_empty() {

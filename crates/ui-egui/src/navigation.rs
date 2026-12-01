@@ -5817,6 +5817,42 @@ mod tests {
         assert_eq!(app.cam, before);
     }
 
+    /// A touchscreen that measures no force, in a browser that reports NaN for it (Chrome on Linux
+    /// does). A finger drag there, frame by frame as the web app hands it on (eframe's press for the
+    /// finger's `pointerdown` first; then the earlier press let go far away, the touch's own press
+    /// and its start), still moves the view: the touch keeps its place without the force.
+    #[test]
+    fn touchscreen_finger_without_force_moves_the_view() {
+        use egui::TouchPhase::{End, Move, Start};
+        let nan = |phase, at: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(0),
+            phase,
+            pos: at,
+            force: Some(f32::NAN),
+        };
+        let button =
+            |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.run("solid.box", serde_json::json!({"length":80,"width":50,"height":20})).unwrap();
+        h.app.fit_view();
+        h.frames(2);
+        let at = h.app.viewport.rect.unwrap().center();
+        let away = at + egui::vec2(1000.0, 1000.0);
+        let before = h.app.cam;
+        h.frame_with(vec![button(at, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(away), button(away, false), egui::Event::PointerMoved(at), button(at, true), nan(Start, at)]);
+        assert!(h.app.viewport.touch.owned, "touchscreen navigation took the finger");
+        for step in 1..=5 {
+            let to = at + egui::vec2(20.0 * step as f32, 8.0 * step as f32);
+            h.frame_with(vec![egui::Event::PointerMoved(to), nan(Move, to)]);
+        }
+        assert_ne!(h.app.cam, before, "the finger moved the view");
+        let end = at + egui::vec2(100.0, 40.0);
+        h.frame_with(vec![button(end, false), egui::Event::PointerGone, nan(End, end)]);
+    }
+
     #[test]
     fn touchscreen_tap_selects_and_drag_navigates_through_the_real_viewport() {
         use egui::TouchPhase::{End, Move, Start};

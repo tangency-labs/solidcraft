@@ -14,8 +14,8 @@
 //! analysis runs only on what remains.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::decompose::Budget;
 use crate::linalg::{Mat, Reduced, solve as lin_solve, solve_unless};
@@ -467,7 +467,7 @@ impl State<'_> {
                     let pieces = crate::nurbs::closed_control_beziers(&p, *degree).unwrap_or_default();
                     pieces.iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()
                 } else if *control {
-                    let k = (*degree as usize).min(solidcore_record::MAX_BEZIER_DEGREE).min(p.len().saturating_sub(1)).max(1);
+                    let k = (*degree as usize).min(solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).min(p.len().saturating_sub(1)).max(1);
                     crate::curves::bspline_beziers(&p, k).iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()
                 } else if !handles.is_empty() {
                     let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
@@ -2846,12 +2846,19 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         .chain(radii.iter().map(|(_, a, b)| (b - a).abs()))
         .fold(0.0_f64, f64::max);
     let target = sk.clone();
-    // The walk's sketch at `t` of the way: the moved points there, every other point where the
-    // last solved step left it.
-    let at = |t: f64, solved: &[Vec2]| -> Sketch {
+    // The walk's sketch at `t` of the way: the moved points and linked radii there, every other
+    // point and every other circle's radius where the last solved step left them (a circle held
+    // a distance from a linked circle that grows past it follows it, rather than starting each
+    // step from where it was stored, on the other side or right on it).
+    let at = |t: f64, solved: &Walked| -> Sketch {
         let mut step = target.clone();
-        for (p, s) in step.points.iter_mut().zip(solved) {
+        for (p, s) in step.points.iter_mut().zip(&solved.0) {
             p.pos = *s;
+        }
+        for (c, r) in step.curves.iter_mut().zip(&solved.1) {
+            if let (CurveKind::Circle { r: radius, .. } | CurveKind::Ellipse { r: radius, .. }, Some(r)) = (&mut c.kind, r) {
+                *radius = *r;
+            }
         }
         for &i in &moving {
             if let (Some(p), Some(a), Some(b)) = (step.points.get_mut(i), from.get(i), to.get(i)) {
@@ -2866,18 +2873,18 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         step
     };
     // The new values where the links were stored (a value edit, continued as `solve_after_edit` does).
-    let mut first = at(0.0, &from);
+    let mut first = at(0.0, &walked(stored));
     if !solve_after_edit_with_analysis(&mut first, old, None, Analysis::StatusOnly).keeps_orientation() {
         return None;
     }
-    let mut solved: Vec<Vec2> = first.points.iter().map(|p| p.pos).collect();
+    let mut solved = walked(&first);
     let values = target.driving_values();
     // Predictor and corrector: each step starts from the last two solutions carried on along
     // their secant (a tangent to a moving circle moves with it instead of hopping to the
     // circle's other side) and is solved from there. A tiny first step gives the secant; a
     // step grows while it solves, and stays below one that failed (a failed solve costs the
     // iteration's whole budget) until a run of solved steps lets it grow again.
-    let mut prev: Option<(usize, Vec<Vec2>)> = None;
+    let mut prev: Option<(usize, Walked)> = None;
     let (mut t, mut h, mut cap, mut run, mut spent) = (0usize, LINK_FIRST_STEP, LINK_STEPS, 0usize, 0usize);
     while t < LINK_STEPS {
         if spent >= LINK_STEP_SOLVES {
@@ -2885,10 +2892,13 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         }
         spent += 1;
         let next = (t + h).min(LINK_STEPS);
-        let start: Vec<Vec2> = match &prev {
+        let start: Walked = match &prev {
             Some((tp, pp)) if *tp < t => {
                 let k = (next - t) as f64 / (t - tp) as f64;
-                solved.iter().zip(pp).map(|(s, p)| *s + (*s - *p) * k).collect()
+                (
+                    solved.0.iter().zip(&pp.0).map(|(s, p)| *s + (*s - *p) * k).collect(),
+                    solved.1.iter().zip(&pp.1).map(|(s, p)| s.zip(*p).map(|(s, p)| s + (s - p) * k).or(*s)).collect(),
+                )
             }
             _ => solved.clone(),
         };
@@ -2901,7 +2911,7 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         if solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly).keeps_orientation()
             && flips(&step, &last, Turned::Both, reach).is_empty()
         {
-            prev = Some((t, std::mem::replace(&mut solved, step.points.iter().map(|p| p.pos).collect())));
+            prev = Some((t, std::mem::replace(&mut solved, walked(&step))));
             t = next;
             run += 1;
             if run >= 3 {
@@ -2915,12 +2925,9 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
             return None;
         }
     }
-    let mut done = target;
-    for (p, s) in done.points.iter_mut().zip(&solved) {
-        p.pos = *s;
-    }
+    let mut done = at(1.0, &solved);
     let end = done.clone();
-    let report = solve_with(&mut done, &Hold::default(), Some(&solved), analysis, None);
+    let report = solve_with(&mut done, &Hold::default(), Some(&solved.0), analysis, None);
     // Sides and turns are the stored sketch's (the value edit kept them); the senses of parallel
     // and perpendicular lines are the walk's end's: each step kept the last one's, from the
     // value edit's (which keeps none) on, except where the links ran a line through zero length.
@@ -2930,6 +2937,18 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
             report
         },
     )
+}
+
+/// Where a walk ([`solve_after_link_move`]) has a sketch: its points, and each circle's and
+/// ellipse's radius (`None` for other curves).
+type Walked = (Vec<Vec2>, Vec<Option<f64>>);
+
+fn walked(sk: &Sketch) -> Walked {
+    let radius = |c: &crate::model::Curve| match c.kind {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => Some(r),
+        _ => None,
+    };
+    (sk.points.iter().map(|p| p.pos).collect(), sk.curves.iter().map(radius).collect())
 }
 
 impl Sketch {

@@ -42,8 +42,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::decompose::{Budget, Decomposition, enqueue};
 use crate::group::GroupScale;

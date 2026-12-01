@@ -1201,10 +1201,11 @@ fn scene_key(app: &SolveApp) -> u64 {
 /// blocks whose bodies' edges changed ([`patch_edge_steps`]) instead of building itself again.
 fn scene_key_base(app: &SolveApp) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
     // Not the session revision: selection and view-only commands bump it without changing the
     // model. The document identity catches edits, including appearance-only ones (whose world
     // state may be the same Arc).
-    (std::sync::Arc::as_ptr(&app.session.doc) as usize).hash(&mut h);
+    (std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize).hash(&mut h);
     app.session.colored_components.hash(&mut h);
     (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
     base_scene_key(app).hash(&mut h);
@@ -2077,7 +2078,9 @@ fn look_key(
 /// and each face's (a face with a look of its own takes that), opaque: how a Move's preview draws
 /// the bodies it moves, so they keep their look while they move.
 pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> ([u8; 4], Vec<[u8; 4]>) {
-    let resolved = resolve_appearance(app, b);
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
+    let resolved = resolve_appearance(app, doc, b);
     let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
     let faces = (0..b.body.face_count())
         .map(|f| c4(resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]))))
@@ -2085,15 +2088,15 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
     (c4(base), faces)
 }
 
-fn resolve_appearance(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
+fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     let s = &app.session;
     ResolvedAppearance {
         component: solidcraft_engine::view::component_color(s, b.component).map(|[r, g, b]| Color32::from_rgb(r, g, b)),
-        body: body_color(&s.doc, b),
-        opacity: s.doc.model_body_opacity(b),
+        body: body_color(doc, b),
+        opacity: doc.model_body_opacity(b),
         display: app.display_opacity(&b.name),
-        face_looks: if s.colored_components.is_none() { s.doc.face_colors(b).into_iter().collect() } else { Default::default() },
-        pbr: s.doc.model_body_look(b).and_then(|l| l.pbr),
+        face_looks: if s.colored_components.is_none() { doc.face_colors(b).into_iter().collect() } else { Default::default() },
+        pbr: doc.model_body_look(b).and_then(|l| l.pbr),
     }
 }
 
@@ -2119,7 +2122,9 @@ fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bo
     if frame_ghosted(app, b) {
         return vec![crate::gpu::TriClass::Glass; b.body.face_count()];
     }
-    let resolved = resolve_appearance(app, b);
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
+    let resolved = resolve_appearance(app, doc, b);
     (0..b.body.face_count())
         .map(|f| {
             let opacity = resolved.face_looks.get(&f).map_or(resolved.opacity, |l| l.opacity);
@@ -3410,11 +3415,13 @@ fn body_scene(
     // Resolve looks once per body and appearance state: a theme, visibility or LOD rebuild does
     // not scan the whole design's face appearances again.
     let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
-    let doc = std::sync::Arc::as_ptr(&s.doc) as usize;
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let scene_doc = preview_doc.as_deref().unwrap_or(&s.doc);
+    let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&s.doc)) as usize;
     let colored = s.colored_components.is_some();
     if appearance.doc != Some((doc, colored)) {
         appearance.doc = Some((doc, colored));
-        appearance.faces = face_appearance_hashes(&s.doc);
+        appearance.faces = face_appearance_hashes(scene_doc);
         // A design or colouring edit can key any body differently; the resolved looks whose
         // key comes back unchanged are still reused.
         appearance.keys.clear();
@@ -3435,7 +3442,7 @@ fn body_scene(
             let identity = match appearance.keys.get(&b.name).copied() {
                 Some(key) => key,
                 None => {
-                    let key = body_appearance_key(&s.doc, b, &appearance.faces, colored);
+                    let key = body_appearance_key(scene_doc, b, &appearance.faces, colored);
                     appearance.keys.insert(b.name.clone(), key);
                     key
                 }
@@ -3446,7 +3453,7 @@ fn body_scene(
                 // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
                 // its face slots: shared, they would name no motion, and a joint drag would leave it.
                 .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
-                .map(|definition| (definition, at_display_key(look_key(&s.doc, b, &appearance.faces, colored), display)));
+                .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
             let slots = match copy {
                 Some((definition, look)) => {
                     let key = copy_keys.entry((definition, look, faded)).or_insert_with(|| format!("\u{0}placed {definition:x} {look:x} {faded}"));
@@ -3482,7 +3489,7 @@ fn body_scene(
         let resolved = match appearance.bodies.get(&b.name) {
             Some((key, resolved)) if *key == identity => resolved.clone(),
             _ => {
-                let resolved = std::sync::Arc::new(resolve_appearance(app, b));
+                let resolved = std::sync::Arc::new(resolve_appearance(app, scene_doc, b));
                 appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
                 #[cfg(test)]
                 {
@@ -8005,7 +8012,8 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
     if crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
         return false;
     }
-    let doc = &app.session.doc;
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
     let faces_opaque = app.ui.visual_style == 2 || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
     !body_faded(app, b, active_bodies)
         && !app.session.body_disabled(&b.name)
@@ -9131,7 +9139,9 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                     let lit = shown(b);
                     // Otherwise it is lit in the colour the model draws it in: its own look, else the
                     // component's colour when colouring by component, else the body's.
-                    let resolved = resolve_appearance(app, b);
+                    let preview_doc = crate::dialogs_motion::preview_doc(app);
+                    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
+                    let resolved = resolve_appearance(app, doc, b);
                     let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
                     for &f in patch.iter().filter(|f| !face_selected(**f)) {
                         match own {
