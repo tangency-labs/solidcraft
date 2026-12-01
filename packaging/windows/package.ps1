@@ -128,7 +128,8 @@ function Get-DllImports([string] $Path) {
   $objdump = Get-Command llvm-objdump -ErrorAction SilentlyContinue
   if ($objdump) {
     $lines = & $objdump.Source -p $Path
-    $cut = @($lines | Select-String -SimpleMatch 'Delay Import' | Select-Object -First 1)
+    # "Delay Import Table(s)", not the header's "Delay Import Directory" data-directory line.
+    $cut = @($lines | Select-String 'Delay Import Table' | Select-Object -First 1)
     if ($cut.Count -gt 0) { $lines = $lines[0..($cut[0].LineNumber - 2)] }
     return $lines | Select-String '^\s*DLL Name:\s*(\S+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
   }
