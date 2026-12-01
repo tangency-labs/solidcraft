@@ -102,8 +102,9 @@
 //!   [`BlendFailure::Defect`] whose reason (one of the named `const`s at the end of the
 //!   file) says why, built where it happens (its origin is that file and line) and keeping
 //!   upstream's status for the goldens: `SM_ERR_NULL_POINTER` for a `NER`, `SM_ERR`
-//!   otherwise. A curved support at a bevel's split end, which is cut by a plane, is a
-//!   refusal at the face ([`BlendFailure::SplitEndSupportNotPlanar`],
+//!   otherwise. A bevel's split end on a curved support is cut by that face's own
+//!   surface; a side edge with one end off that face is a refusal at the face
+//!   ([`BlendFailure::SplitEndSupportNotPlanar`],
 //!   [`crate::error::ErrorKind::SplitEndNotPlanar`]). A kind of the body's geometry the
 //!   routine cannot handle is an unsupported kind at that face or edge
 //!   ([`crate::error::ErrorKind::Unsupported`]): an extended edge's face whose surface has no
@@ -864,33 +865,19 @@ impl FilletBrep {
         self.set_edgeuse_uv_curve(eu, curve, false, true)
     }
 
-    /// The remaining rail of a split bevel end, and its geometry. The side-gap cut
-    /// uses the plane through the corner, its side edge and this rail end, so the
-    /// support must be planar for that cut to remain exactly on the support.
-    fn planar_split_end_rail(
-        &self,
-        k: &Kernel,
-        v: VertexId,
-        target: &Brep,
-    ) -> Result<(EdgeId, FilletGeomId)> {
+    /// The remaining rail of a split bevel end, and its geometry. The end sits on a
+    /// support face; the side cut stays on that face whether it is planar (the plane
+    /// through the corner) or curved (the face's own surface, see
+    /// [`FilletBrep::curved_split_end_support`]).
+    fn split_end_rail(&self, v: VertexId, target: &Brep) -> Result<(EdgeId, FilletGeomId)> {
         let Some(EntityRef::Face(face)) = self.fillet_vertex(v)?.point_class_object() else {
             return Err(broken_link(OP_INT_FILLET, SPLIT_END_OFF_FACE));
         };
-        let support = target
+        target
             .face(face)?
             .surface
             .as_ref()
             .ok_or_else(|| broken_link(OP_INT_FILLET, SUPPORT_NO_SURFACE))?;
-        if crate::blend::fillet_cliff_overflow::plane_of(k, support)?.is_none() {
-            // the split end's cut is a plane through the corner, which stays on the support
-            // only where the support is that plane: a fact of the body's support face
-            return Err(Failure::new(
-                OP_INT_FILLET,
-                BlendFailure::SplitEndSupportNotPlanar { face },
-            )
-            .at(EntityRef::Face(face))
-            .into_error());
-        }
         let mut rail = None;
         for incident in vertex::edges(self.brep(), v, None)? {
             if self.fillet_edge(incident)?.fillet_edge_type() == FilletEdgeType::Rail
@@ -906,6 +893,49 @@ impl FilletBrep {
             .or(self.eu_geom(mate)?)
             .ok_or_else(|| broken_link(OP_INT_FILLET, EU_NO_GEOM))?;
         Ok((rail, own))
+    }
+
+    /// The curved face a split end of a side edge sits on: the face the side curve
+    /// must stay on (#23831). None where no end is classified on a curved face (the
+    /// plane through the corner then holds the curve).
+    ///
+    /// # Errors
+    ///
+    /// A refusal at the face ([`BlendFailure::SplitEndSupportNotPlanar`]) when an end
+    /// of the edge is off that curved face; those of the face queries.
+    fn curved_split_end_support(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        ends: [VertexId; 2],
+        tol: f64,
+    ) -> Result<Option<FaceId>> {
+        for v in ends {
+            let Some(EntityRef::Face(face)) = self.fillet_vertex(v)?.point_class_object() else {
+                continue;
+            };
+            let Some(surface) = target.face(face)?.surface.as_ref() else {
+                continue;
+            };
+            if crate::blend::fillet_cliff_overflow::plane_of(k, surface)?.is_some() {
+                continue;
+            }
+            for end in ends {
+                let point = self.vertex_point(end)?;
+                if crate::query::face::p1::point_on_face(k, target, face, point, tol)?.is_none() {
+                    // neither the plane through the corner nor the face's own surface
+                    // holds the side curve: a fact of the body's support face
+                    return Err(Failure::new(
+                        OP_SIDE,
+                        BlendFailure::SplitEndSupportNotPlanar { face },
+                    )
+                    .at(EntityRef::Face(face))
+                    .into_error());
+                }
+            }
+            return Ok(Some(face));
+        }
+        Ok(None)
     }
 
     /// A bevel whose two side-edge rail crossings both split has no known end of its
@@ -950,7 +980,7 @@ impl FilletBrep {
         let angle_tol = smin(fs1.ang_tol_rad, fs2.ang_tol_rad);
         let mut points = [self.vertex_point(start)?, self.vertex_point(end)?];
         for (v, point) in [start, end].into_iter().zip(points.iter_mut()) {
-            let (rail, own) = self.planar_split_end_rail(k, v, target)?;
+            let (rail, own) = self.split_end_rail(v, target)?;
             let opposite = if own == g1 {
                 &s2
             } else if own == g2 {
@@ -1800,6 +1830,26 @@ impl FilletBrep {
                             });
                         (orig, id)
                     }
+                } else if let Some(face) =
+                    self.curved_split_end_support(k, target, [start_fv, end_fv], approx_tol)?
+                {
+                    // Not upstream (#23831): a split end on a curved support face. The
+                    // plane through the corner leaves that face between the edge's ends,
+                    // so the side curve is the fillet's crossing with the face's own
+                    // surface, which both ends lie on
+                    let own = target
+                        .face(face)?
+                        .surface
+                        .as_ref()
+                        .map(exact_surface)
+                        .transpose()?;
+                    let id = own
+                        .as_ref()
+                        .map(|_| ExecutiveErrorObject::TargetFaceSurface {
+                            face,
+                            extended: false,
+                        });
+                    (own, id)
                 } else {
                     // endFace->Surface = plane through corner->OriginalVertex,
                     // edge->EndPoints
@@ -3329,10 +3379,18 @@ impl FilletBrep {
                 // a closed edge at v, or one not at v
                 _ => continue,
             };
+            // (the move judged on the use's face's surface too, #21226)
+            let surface = crate::topology::face::p2::edgeuse_surface_copy(self.brep(), eu)?;
             let Some(curve) = self.brep_mut().edgeuse_mut(eu)?.uv_trim_curve.as_mut() else {
                 continue;
             };
-            crate::topology::face::p2::edit_uv_end_point(k, curve, uv, edit_start)?;
+            crate::topology::face::p2::edit_uv_end_point(
+                k,
+                curve,
+                uv,
+                edit_start,
+                surface.as_ref(),
+            )?;
         }
         Ok(())
     }
@@ -4253,12 +4311,13 @@ mod tests {
             .unwrap()
     }
 
-    /// A bevel's split end on a support that is not planar: the split end is cut by a plane,
-    /// so the construction is not built there. A refusal at the support face, no size
-    /// deciding it, keeping upstream's `SM_ERR`; a planar support passes the check (and
-    /// then fails on the missing rail, a defect).
+    /// A split end on a curved support is cut by that face's surface, so a side edge
+    /// whose other end is off the face cannot be built there: a refusal at the support
+    /// face, no size deciding it, keeping upstream's `SM_ERR`. A planar support keeps
+    /// the plane through the corner (and the rail search then fails on the missing
+    /// rail, a defect).
     #[test]
-    fn a_split_end_on_a_curved_support_is_refused_at_the_face() {
+    fn a_side_edge_leaving_a_curved_split_end_support_is_refused_at_the_face() {
         use crate::intersect::point_class::PointClassType;
         use crate::nurbs::b_spline_surface::BSplineSurface;
         let k = kernel();
@@ -4280,11 +4339,14 @@ mod tests {
         )
         .unwrap();
         let planar = face_with(&mut target, Surface::from(flat));
-        let (mut fb, v) = fb_with_points(&k, &[Point3::ZERO]);
+        // one end on the twisted face, the other far above it
+        let (mut fb, v) = fb_with_points(&k, &[Point3::ZERO, p(0.5, 0.5, 3.0)]);
         fb.fillet_vertex_mut(v[0])
             .unwrap()
             .set_point_class(PointClassType::Face, Some(EntityRef::Face(curved)));
-        let err = fb.planar_split_end_rail(&k, v[0], &target).unwrap_err();
+        let err = fb
+            .curved_split_end_support(&k, &mut target, [v[0], v[1]], 1e-3)
+            .unwrap_err();
         assert_eq!(
             err.blend_failure(),
             Some(&BlendFailure::SplitEndSupportNotPlanar { face: curved }),
@@ -4295,10 +4357,16 @@ mod tests {
         assert_eq!(err.upstream_status(), Some(SM_ERR));
         assert_eq!(err.entity(), Some(EntityRef::Face(curved)));
 
+        // a planar support keeps the plane through the corner
         fb.fillet_vertex_mut(v[0])
             .unwrap()
             .set_point_class(PointClassType::Face, Some(EntityRef::Face(planar)));
-        let err = fb.planar_split_end_rail(&k, v[0], &target).unwrap_err();
+        assert_eq!(
+            fb.curved_split_end_support(&k, &mut target, [v[0], v[1]], 1e-3)
+                .unwrap(),
+            None
+        );
+        let err = fb.split_end_rail(v[0], &target).unwrap_err();
         assert_eq!(
             failure(&err),
             (

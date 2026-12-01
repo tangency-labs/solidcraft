@@ -197,6 +197,7 @@ const ANSWERING: &[&str] = &[
     "face_points",
     "trim_by_dropped_curves",
     "stitch",
+    "stitch_uncovered",
     "offset_sheet",
     "classify_point",
     "classify_points",
@@ -231,8 +232,11 @@ const ANSWERING: &[&str] = &[
     "loft",
     "sweep_stations",
     "loft_to_point",
+    "loft_to_point_tangent",
     "loft_to_point_through",
     "screw_sweep",
+    "screw_sweep_faces",
+    "screw_section_holds_axis",
     "screw_sweep_radial",
     "screw_sweep_with_options",
 ];
@@ -352,6 +356,7 @@ fn every_entry_point_answers() {
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("offset_sheet", sheet.offset_sheet(1.0));
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
@@ -390,9 +395,12 @@ fn every_entry_point_answers() {
     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
+    says("loft_to_point_tangent", Brep::loft_to_point_tangent(&lines, p(5.0, 5.0, 12.0)));
     // The base twice, at one height: its own refusal.
     says("loft_to_point_through", Brep::loft_to_point_through(&[lines.clone(), lines.clone()], p(5.0, 5.0, 12.0), &[0.0, 0.5, 1.0]));
     says("screw_sweep", Brep::screw_sweep(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_sweep_faces", Brep::screw_sweep_faces(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_section_holds_axis", Brep::screw_section_holds_axis(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0)));
     says("screw_sweep_radial", Brep::screw_sweep_radial(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, &[(0.0, 0.0), (1.0, 0.0)], 0.01));
     says(
         "screw_sweep_with_options",
@@ -897,7 +905,7 @@ fn every_call_starts_clean_on_any_kernel() {
 /// `#[cfg(test)]` item of another kind, or a `mod name;` declaration, hides no code).
 #[test]
 fn status_sites_only_shrink() {
-    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/offset.rs", 5), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
+    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
     /// The lines of `text` outside its top-level inline test modules (rustfmt closes one with a
     /// `}` alone at the start of a line).
     fn code_lines(text: &str) -> Vec<&str> {

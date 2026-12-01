@@ -368,7 +368,7 @@ pub fn rotation(centre: Point3, axis: Vec3, angle: f64) -> Axis2Placement {
 /// entries within `64 e`, so the point within `3 * 64 e |w|` (`sqrt 3 < 2`, three
 /// entries a coordinate), counted as `256 e |w|`; the move to and from the centre
 /// rounds once each, `2 gamma_1 (|centre| + |w|)` over the vector.
-fn rotation_error(centre: Point3, w: f64) -> f64 {
+pub(crate) fn rotation_error(centre: Point3, w: f64) -> f64 {
     256.0 * unit_error() * w + 4.0 * gamma(1) * (centre.length() + w)
 }
 

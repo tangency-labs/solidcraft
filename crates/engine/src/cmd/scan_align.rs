@@ -14,7 +14,7 @@ use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::services::scan_align::{DEFAULT_TOL, DirectionInput, Frame3D, PlaneInput, compose_column_major, solve_alignment};
 
 use super::CommandSpec;
-use crate::params::{bad, vec3};
+use crate::params::{bad, direction3, vec3};
 use crate::schema::scan_align::{ScanAlignParams, ScanAlignResult, ScanFrameInfo, ScanOriginInfo, ScanPlaneFitInfo};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -108,7 +108,7 @@ fn resolve_plane(s: &Session, v: &Value, cmd: &str) -> Result<ResolvedPlane> {
                 .ok_or_else(|| bad(cmd, "`plane.origin` must be finite [x, y, z]"))?;
             let normal = obj
                 .get("normal")
-                .and_then(vec3)
+                .and_then(direction3)
                 .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
                 .ok_or_else(|| bad(cmd, "`plane.normal` must be finite [x, y, z]"))?;
             return Ok(ResolvedPlane::Explicit { origin: to_arr(origin), normal: to_arr(normal) });
@@ -149,7 +149,7 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
             return Ok(DirectionInput::Points { from: parse_point(from, "direction.from", cmd)?, to: parse_point(to, "direction.to", cmd)? });
         }
         if let Some(vec_val) = obj.get("vector") {
-            let d = vec3(vec_val)
+            let d = direction3(vec_val)
                 .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
                 .ok_or_else(|| bad(cmd, "`direction.vector` must be finite [x, y, z]"))?;
             return Ok(DirectionInput::Vector(to_arr(d)));
@@ -202,12 +202,12 @@ fn resolve_target_frame(s: &Session, v: Option<&Value>, tol: f64, cmd: &str) -> 
         let origin = obj.get("origin").map(|x| parse_point(x, "target.origin", cmd)).transpose()?.unwrap_or([0.0, 0.0, 0.0]);
         let x_axis = obj
             .get("x_axis")
-            .and_then(vec3)
+            .and_then(direction3)
             .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
             .ok_or_else(|| bad(cmd, "`target.x_axis` must be finite [x, y, z]"))?;
         let z_axis = obj
             .get("z_axis")
-            .and_then(vec3)
+            .and_then(direction3)
             .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
             .ok_or_else(|| bad(cmd, "`target.z_axis` must be finite [x, y, z]"))?;
         let (frame, _) = solidcraft_kernel::services::scan_align::build_frame(origin, to_arr(z_axis), to_arr(x_axis), origin, false, false, tol)

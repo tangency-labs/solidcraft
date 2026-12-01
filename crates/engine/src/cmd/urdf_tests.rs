@@ -841,7 +841,7 @@ pub(super) fn fan(kinds: &[&str]) -> Session {
 pub(super) fn link(s: &mut Session, a: &str, b: &str, ratio: f64, offset: f64) {
     let id = |s: &Session, n: &str| s.doc.assembly.joints.iter().find(|j| j.name == n).map_or(0, |j| j.id);
     let (a, b) = (id(s, a), id(s, b));
-    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new() });
+    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false });
 }
 
 fn mimic_package(s: &Session) -> UrdfPackage {
@@ -961,7 +961,17 @@ fn a_driver_that_closes_a_loop_leaves_the_follower_free_and_warns() {
     );
     let id = s.doc.assembly.joints.iter().find(|j| j.name == "Closing").map_or(0, |j| j.id);
     let j1 = s.doc.assembly.joints.iter().find(|j| j.name == "J1").map_or(0, |j| j.id);
-    s.doc_mut().assembly.links.push(joints::MotionLink { a: id, ia: 0, b: j1, ib: 0, ratio: 2.0, offset: 0.0, coupling: None, lift: Vec::new() });
+    s.doc_mut().assembly.links.push(joints::MotionLink {
+        a: id,
+        ia: 0,
+        b: j1,
+        ib: 0,
+        ratio: 2.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
     let p = mimic_package(&s);
     assert!(!p.xml.contains("<mimic"), "{}", p.xml);
     assert!(p.warnings.iter().any(|w| w.contains("J1") && w.contains("free")), "{:?}", p.warnings);
@@ -1138,6 +1148,28 @@ fn a_frame_on_a_component_placed_twice_appears_once() {
 fn inertial_of(p: &UrdfPackage, link: &str) -> solidcraft_io::urdf::Inertial {
     let l = p.model.links.iter().find(|l| l.name == link).unwrap_or_else(|| panic!("{}", p.xml));
     l.inertial.unwrap_or_else(|| panic!("{} has no inertial", l.name))
+}
+
+#[test]
+fn curved_body_mass_is_independent_of_export_quality() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 90, "body_name": "Shaft"}));
+    let state = s.doc.painted(&s.model.state());
+    let want = std::f64::consts::PI * 16.0 * 90.0 * s.doc.density("Shaft") * 1e-6;
+    let mut first = None;
+    for quality in [solidcraft_io::MeshQuality::Chord(1.0), solidcraft_io::MeshQuality::Fine] {
+        let p = solidcraft_io::urdf(&s.doc, &state, "shaft", &UrdfOptions { quality, ..Default::default() }).unwrap();
+        let actual = inertial_of(&p, "base_link");
+        assert!((actual.mass - want).abs() < want * 1e-6, "{actual:?}, {want}");
+        assert!((actual.com.z - 45.0).abs() < 1e-6, "{actual:?}");
+        if let Some(previous) = first {
+            let previous: solidcraft_io::urdf::Inertial = previous;
+            assert_eq!(actual.mass, previous.mass);
+            assert_eq!(actual.com, previous.com);
+            assert_eq!(actual.inertia, previous.inertia);
+        }
+        first = Some(actual);
+    }
 }
 
 #[test]

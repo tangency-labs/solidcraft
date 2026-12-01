@@ -567,6 +567,14 @@ pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
     loft_to_point_with_rails(plane, lp, apex, &[], RailFit::Scale)
 }
 
+/// [`loft_to_point`] with a tangent tip: the solid closes in a dome instead of a point, its walls
+/// reaching the apex tangent to the plane through it parallel to `plane`.
+pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
+    match which(OpKind::Loft) {
+        Which::Solidcore => Solidcore.loft_to_point_tangent(plane, lp, apex),
+    }
+}
+
 /// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),
 /// `fit` saying how they reshape the section on the way. Without rails, the plain loft to a point.
 pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {

@@ -38,17 +38,108 @@ pub struct ContactSet {
     pub suppressed: bool,
 }
 
-/// One joint value along a motion study: (step, value) points, values in internal units
-/// (radians, mm), linear in between and held before the first and after the last.
+/// Easing shape across a segment `points[i]..=points[i + 1]` in a [`StudyKey`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyEasing {
+    #[default]
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    Step,
+}
+
+impl StudyEasing {
+    pub fn is_linear(self) -> bool {
+        self == StudyEasing::Linear
+    }
+
+    pub fn apply(self, t: f64) -> f64 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            StudyEasing::Linear => t,
+            StudyEasing::EaseIn => t * t,
+            StudyEasing::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+            StudyEasing::EaseInOut => t * t * (3.0 - 2.0 * t),
+            StudyEasing::Step => {
+                if t >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// One joint value along a motion study: `(step, value)` points, values in internal units
+/// (radians, mm), interpolated per segment by `easings` / `curves` and held outside endpoints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StudyKey {
     pub joint: u64,
     #[serde(default)]
     pub index: usize,
     pub points: Vec<(f64, f64)>,
+    /// Expressions each point's value follows (over the design's parameters), parallel to `points`
+    /// (`None` for a plain number, omitted when no point follows an expression).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exprs: Vec<Option<String>>,
+    /// Per-segment easing (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `step`), parallel to
+    /// `points.windows(2)` and omitted when every segment is `linear`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub easings: Vec<StudyEasing>,
+    /// Continuous per-segment formula expressions evaluated with local `step` and normalized `t`
+    /// (`0..=1`), parallel to `points.windows(2)` and omitted when no segment uses a formula.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curves: Vec<Option<String>>,
 }
 
 impl StudyKey {
+    pub fn expr(&self, i: usize) -> Option<&str> {
+        self.exprs.get(i).and_then(Option::as_deref)
+    }
+
+    pub fn has_exprs(&self) -> bool {
+        self.exprs.iter().any(Option::is_some)
+    }
+
+    pub fn normalize_exprs(&mut self) {
+        self.exprs.truncate(self.points.len());
+        while self.exprs.last().is_some_and(Option::is_none) {
+            self.exprs.pop();
+        }
+        self.normalize_segments();
+    }
+
+    pub fn easing(&self, seg: usize) -> StudyEasing {
+        self.easings.get(seg).copied().unwrap_or_default()
+    }
+
+    pub fn curve(&self, seg: usize) -> Option<&str> {
+        self.curves.get(seg).and_then(Option::as_deref)
+    }
+
+    pub fn has_curves(&self) -> bool {
+        self.curves.iter().any(Option::is_some)
+    }
+
+    pub fn has_non_linear_easings(&self) -> bool {
+        self.easings.iter().any(|e| !e.is_linear())
+    }
+
+    pub fn normalize_segments(&mut self) {
+        let segs = self.points.len().saturating_sub(1);
+        self.easings.truncate(segs);
+        while self.easings.last().is_some_and(|e| e.is_linear()) {
+            self.easings.pop();
+        }
+        self.curves.truncate(segs);
+        while self.curves.last().is_some_and(Option::is_none) {
+            self.curves.pop();
+        }
+    }
+
     pub fn value_at(&self, step: f64) -> Option<f64> {
         let first = self.points.first()?;
         let last = self.points.last()?;
@@ -58,11 +149,180 @@ impl StudyKey {
         if step >= last.0 {
             return Some(last.1);
         }
-        self.points.windows(2).find_map(|w| {
+        self.points.windows(2).enumerate().find_map(|(i, w)| {
             let (a, b) = (w.first()?, w.get(1)?);
-            (step >= a.0 && step <= b.0).then(|| if b.0 - a.0 < 1e-12 { b.1 } else { a.1 + (b.1 - a.1) * (step - a.0) / (b.0 - a.0) })
+            (step >= a.0 && step <= b.0).then(|| {
+                if b.0 - a.0 < 1e-12 {
+                    b.1
+                } else {
+                    let u = (step - a.0) / (b.0 - a.0);
+                    a.1 + (b.1 - a.1) * self.easing(i).apply(u)
+                }
+            })
         })
     }
+
+    /// Evaluate the key's value at `step`, evaluating continuous `curves` formulas with local `step`
+    /// and normalized `t` (`0..=1`) against `params`.
+    pub fn value_at_with(
+        &self,
+        step: f64,
+        params: &crate::joints::Params,
+        kind: crate::expr::Kind,
+        study_name: &str,
+        joint_name: &str,
+    ) -> crate::Result<Option<f64>> {
+        if !self.has_curves() {
+            return Ok(self.value_at(step));
+        }
+        let Some(first) = self.points.first() else {
+            return Ok(None);
+        };
+        let Some(last) = self.points.last() else {
+            return Ok(None);
+        };
+        if step < first.0 || self.points.len() < 2 {
+            return Ok(Some(first.1));
+        }
+        if step > last.0 {
+            return Ok(Some(last.1));
+        }
+        let total_segs = self.points.len() - 1;
+        let seg = self
+            .points
+            .windows(2)
+            .enumerate()
+            .find(|(i, w)| {
+                let (Some(a), Some(b)) = (w.first(), w.get(1)) else { return false };
+                step >= a.0 && (step < b.0 || (*i + 1 == total_segs && step <= b.0))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(total_segs - 1);
+        let Some((a, b)) = self.points.get(seg).zip(self.points.get(seg + 1)) else {
+            return Ok(Some(last.1));
+        };
+        let t = if b.0 - a.0 < 1e-12 { 1.0 } else { ((step - a.0) / (b.0 - a.0)).clamp(0.0, 1.0) };
+        if let Some(expr) = self.curve(seg) {
+            return Ok(Some(eval_curve(params, study_name, joint_name, kind, step, t, expr)?));
+        }
+        Ok(Some(if b.0 - a.0 < 1e-12 { b.1 } else { a.1 + (b.1 - a.1) * self.easing(seg).apply(t) }))
+    }
+}
+
+fn eval_curve(
+    params: &crate::joints::Params,
+    study_name: &str,
+    joint_name: &str,
+    kind: crate::expr::Kind,
+    step: f64,
+    t: f64,
+    e: &str,
+) -> crate::Result<f64> {
+    let vars = [("step", crate::expr::Value::num(step)), ("t", crate::expr::Value::num(t))];
+    let v = params
+        .eval_with_vars(e, kind, &vars)
+        .map_err(|err| crate::DocError::Invalid(format!("motion study {study_name}: joint {joint_name} step {step} `{e}`: {err}")))?;
+    if v.is_finite() && v.abs() < crate::joints::MAX_EXPR_VALUE {
+        Ok(v)
+    } else {
+        Err(crate::DocError::Invalid(format!("motion study {study_name}: joint {joint_name} step {step} `{e}` gives {v}")))
+    }
+}
+
+/// Validates all segment `curves` formulas of `study` against `params` (testing segment midpoints).
+pub fn study_curve_errors(params: &crate::joints::Params, doc: &crate::Document, study: &MotionStudy) -> Vec<String> {
+    let mut errors = Vec::new();
+    for key in &study.keys {
+        if !key.has_curves() {
+            continue;
+        }
+        let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == key.joint).filter(|j| key.index < j.kind.dofs().len()) else {
+            continue;
+        };
+        let kind = if joint.kind.is_angle(key.index) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+        for (i, w) in key.points.windows(2).enumerate() {
+            let Some(expr) = key.curve(i) else { continue };
+            let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+            let mid = 0.5 * (a.0 + b.0);
+            if let Err(err) = eval_curve(params, &study.name, &joint.name, kind, mid, 0.5, expr) {
+                errors.push(err.to_string());
+            }
+        }
+    }
+    errors
+}
+
+fn eval_point(params: &crate::joints::Params, study_name: &str, joint_name: &str, kind: crate::expr::Kind, step: f64, e: &str) -> crate::Result<f64> {
+    let v = params
+        .eval(e, kind)
+        .map_err(|err| crate::DocError::Invalid(format!("motion study {study_name}: joint {joint_name} step {step} `{e}`: {err}")))?;
+    if v.is_finite() && v.abs() < crate::joints::MAX_EXPR_VALUE {
+        Ok(v)
+    } else {
+        Err(crate::DocError::Invalid(format!("motion study {study_name}: joint {joint_name} step {step} `{e}` gives {v}")))
+    }
+}
+
+/// Evaluates `key`'s expressions against `params`, failing on the first invalid expression.
+pub fn expressed_key_points(
+    params: &crate::joints::Params,
+    study_name: &str,
+    key: &StudyKey,
+    joint: Option<&crate::joints::Joint>,
+) -> crate::Result<Vec<(f64, f64)>> {
+    let Some(j) = joint.filter(|j| key.has_exprs() && key.index < j.kind.dofs().len()) else {
+        return Ok(key.points.clone());
+    };
+    let kind = if j.kind.is_angle(key.index) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+    key.points
+        .iter()
+        .enumerate()
+        .map(|(i, &(step, val))| match key.expr(i) {
+            Some(e) => Ok((step, eval_point(params, study_name, &j.name, kind, step, e)?)),
+            None => Ok((step, val)),
+        })
+        .collect()
+}
+
+/// Evaluates `key`'s expressions against `params`, keeping the stored fallback value and recording
+/// an error message for each expression that fails.
+pub fn expressed_key_points_lenient(
+    params: &crate::joints::Params,
+    study_name: &str,
+    key: &StudyKey,
+    joint: Option<&crate::joints::Joint>,
+) -> (Vec<(f64, f64)>, Vec<String>) {
+    let Some(j) = joint.filter(|j| key.has_exprs() && key.index < j.kind.dofs().len()) else {
+        return (key.points.clone(), Vec::new());
+    };
+    let kind = if j.kind.is_angle(key.index) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+    let mut errors = Vec::new();
+    let points = key
+        .points
+        .iter()
+        .enumerate()
+        .map(|(i, &(step, val))| match key.expr(i) {
+            Some(e) => match eval_point(params, study_name, &j.name, kind, step, e) {
+                Ok(v) => (step, v),
+                Err(err) => {
+                    errors.push(err.to_string());
+                    (step, val)
+                }
+            },
+            None => (step, val),
+        })
+        .collect();
+    (points, errors)
+}
+
+/// Returns a copy of `study` with every key's point values evaluated against `params`.
+pub fn expressed_study(params: &crate::joints::Params, doc: &crate::Document, study: &MotionStudy) -> crate::Result<MotionStudy> {
+    let mut out = study.clone();
+    for key in &mut out.keys {
+        let joint = doc.assembly.joints.iter().find(|j| j.id == key.joint);
+        key.points = expressed_key_points(params, &study.name, key, joint)?;
+    }
+    Ok(out)
 }
 
 /// A motion study: a timeline of `steps` steps along which joints follow their keys.
@@ -89,11 +349,115 @@ mod tests {
 
     #[test]
     fn keys_interpolate_and_hold() {
-        let k = StudyKey { joint: 1, index: 0, points: vec![(0.0, 0.0), (10.0, 1.0), (20.0, -1.0)] };
+        let k = StudyKey {
+            joint: 1,
+            index: 0,
+            points: vec![(0.0, 0.0), (10.0, 1.0), (20.0, -1.0)],
+            exprs: Vec::new(),
+            easings: Vec::new(),
+            curves: Vec::new(),
+        };
         assert_eq!(k.value_at(-5.0), Some(0.0));
         assert_eq!(k.value_at(5.0), Some(0.5));
         assert_eq!(k.value_at(15.0), Some(0.0));
         assert_eq!(k.value_at(99.0), Some(-1.0));
-        assert_eq!(StudyKey { joint: 1, index: 0, points: vec![] }.value_at(1.0), None);
+        assert_eq!(StudyKey { joint: 1, index: 0, points: vec![], exprs: Vec::new(), easings: Vec::new(), curves: Vec::new() }.value_at(1.0), None);
+    }
+
+    #[test]
+    fn study_key_exprs_round_trip_and_normalize() {
+        let mut plain = StudyKey {
+            joint: 1,
+            index: 0,
+            points: vec![(0.0, 0.0), (10.0, 5.0)],
+            exprs: vec![None, None, Some("extra".into())],
+            easings: vec![StudyEasing::Linear, StudyEasing::EaseIn],
+            curves: vec![None, Some("extra".into())],
+        };
+        plain.normalize_exprs();
+        assert!(!plain.has_exprs());
+        assert!(plain.exprs.is_empty());
+        assert!(plain.easings.is_empty());
+        assert!(plain.curves.is_empty());
+        let saved_plain = serde_json::to_value(&plain).unwrap_or_default();
+        assert!(saved_plain.get("exprs").is_none(), "{saved_plain}");
+        assert!(saved_plain.get("easings").is_none(), "{saved_plain}");
+        assert!(saved_plain.get("curves").is_none(), "{saved_plain}");
+
+        let legacy = serde_json::json!({"joint": 1, "index": 0, "points": [[0.0, 0.0], [10.0, 5.0]]});
+        let back_legacy: StudyKey = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back_legacy, plain);
+
+        let mut expr_key = StudyKey {
+            joint: 1,
+            index: 0,
+            points: vec![(0.0, 0.0), (10.0, 5.0), (20.0, 10.0)],
+            exprs: vec![None, Some("stroke".into()), None],
+            easings: vec![StudyEasing::EaseInOut, StudyEasing::Linear],
+            curves: vec![None, Some("stroke * t".into())],
+        };
+        expr_key.normalize_exprs();
+        assert_eq!(expr_key.exprs, vec![None, Some("stroke".into())]);
+        assert_eq!(expr_key.easings, vec![StudyEasing::EaseInOut]);
+        assert_eq!(expr_key.curves, vec![None, Some("stroke * t".into())]);
+        assert!(expr_key.has_exprs());
+        assert!(expr_key.has_curves());
+        assert_eq!(expr_key.expr(0), None);
+        assert_eq!(expr_key.expr(1), Some("stroke"));
+        assert_eq!(expr_key.expr(2), None);
+        let saved_expr = serde_json::to_value(&expr_key).unwrap_or_default();
+        assert_eq!(saved_expr["exprs"], serde_json::json!([null, "stroke"]));
+        assert_eq!(saved_expr["easings"], serde_json::json!(["ease_in_out"]));
+        assert_eq!(saved_expr["curves"], serde_json::json!([null, "stroke * t"]));
+        let back_expr: StudyKey = serde_json::from_value(saved_expr).unwrap();
+        assert_eq!(back_expr, expr_key);
+    }
+
+    #[test]
+    fn easings_and_step_t_curves_evaluate_segments_and_protect_local_vars() {
+        let k = StudyKey {
+            joint: 1,
+            index: 0,
+            points: vec![(0.0, 0.0), (10.0, 100.0), (20.0, 0.0)],
+            exprs: Vec::new(),
+            easings: vec![StudyEasing::EaseIn, StudyEasing::Step],
+            curves: Vec::new(),
+        };
+        assert!((k.value_at(5.0).unwrap() - 25.0).abs() < 1e-9);
+        assert_eq!(k.value_at(10.0), Some(100.0));
+        assert_eq!(k.value_at(15.0), Some(100.0));
+        assert_eq!(k.value_at(20.0), Some(0.0));
+
+        let mut doc = crate::Document::new("test");
+        doc.set_param("stroke", "40", Some("mm"), None).unwrap();
+        doc.set_param("t", "999", Some("mm"), None).unwrap();
+        let params = crate::joints::Params::new(&doc);
+        let curve_key = StudyKey {
+            joint: 1,
+            index: 0,
+            points: vec![(0.0, 0.0), (10.0, 40.0)],
+            exprs: Vec::new(),
+            easings: Vec::new(),
+            curves: vec![Some("stroke * t^2 + step".into())],
+        };
+        // Local `t` (0.5) shadows document parameter `t` (999).
+        let mid = curve_key.value_at_with(5.0, &params, crate::expr::Kind::Length, "S", "J").unwrap().unwrap();
+        assert!((mid - (40.0 * 0.25 + 5.0)).abs() < 1e-9, "{mid}");
+        let end = curve_key.value_at_with(10.0, &params, crate::expr::Kind::Length, "S", "J").unwrap().unwrap();
+        assert!((end - (40.0 * 1.0 + 10.0)).abs() < 1e-9, "{end}");
+
+        // Adding the study referencing `stroke` and local `t`: `used_params` includes `stroke` (via curve_exprs)
+        // and parameter renaming skips local `t` on curves, while blocking renames to `t`/`step` when referenced.
+        doc.assembly.studies.push(MotionStudy { id: 1, name: "S".into(), steps: 10, keys: vec![curve_key] });
+        assert!(doc.rename_param("t", "thick").is_ok());
+        assert_eq!(doc.assembly.studies[0].keys[0].curve(0), Some("stroke * t^2 + step"));
+        assert!(doc.rename_param("stroke", "travel").is_ok());
+        assert_eq!(doc.assembly.studies[0].keys[0].curve(0), Some("travel * t^2 + step"));
+        assert!(doc.rename_param("travel", "t").is_err(), "cannot shadow local `t` in study curve");
+        assert!(doc.rename_param("travel", "step").is_err(), "cannot shadow local `step` in study curve");
+        doc.set_param("unused", "1", Some("mm"), None).unwrap();
+        assert!(doc.rename_param("unused", "t").is_ok());
+        assert!(doc.rename_param("t", "step").is_ok());
+        assert!(doc.remove_param("travel").is_err(), "study curve still references `travel`");
     }
 }

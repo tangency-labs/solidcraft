@@ -1,0 +1,188 @@
+{
+ "description": "A drafted iso-grid joint for Midsurface: a floor 100 x 100 x 4 (z 0 to 4) with two ribs crossing at its centre, along x and along y, 20 tall (z 4 to 24, sketched from z 2 inside the floor). Each rib's two sides are drafted 3 degrees, so the rib tapers: half-width 1.5 + tan 3 (14 - z), 3.0 at mid-height z = 14, 4.048 at the floor and 1.952 at the top, its mid-plane the vertical plane x = 0 or y = 0. Sharp, without fillets (the part a fillet heal gives back). Joined volume 51812.6758: 40000 + 2 x 100 x 20 x 3 - (20 x 9 + (8000 / 3) tan^2 3). Expected: 4 floor pairs 4 thick and 4 drafted rib pairs at 6 degrees, 1.952 to 4.048 thick (3.0 at z = 14), on x = 0 and y = 0.",
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 100,
+    "width": 100,
+    "height": 4,
+    "corner": [
+     -50,
+     -50,
+     0
+    ],
+    "body_name": "Part"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      -50,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      1,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "SRibX"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -2.1288933514,
+      2
+     ],
+     [
+      2.1288933514,
+      2
+     ],
+     [
+      0.9759222072,
+      24
+     ],
+     [
+      -0.9759222072,
+      24
+     ],
+     [
+      -2.1288933514,
+      2
+     ]
+    ]
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "SRibX",
+    "distance": 100,
+    "operation": "new",
+    "body_name": "RibX"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      -50,
+      0
+     ],
+     "x_dir": [
+      0,
+      0,
+      1
+     ],
+     "y_dir": [
+      1,
+      0,
+      0
+     ]
+    },
+    "name": "SRibY"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      2,
+      -2.1288933514
+     ],
+     [
+      2,
+      2.1288933514
+     ],
+     [
+      24,
+      0.9759222072
+     ],
+     [
+      24,
+      -0.9759222072
+     ],
+     [
+      2,
+      -2.1288933514
+     ]
+    ]
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "SRibY",
+    "distance": 100,
+    "operation": "new",
+    "body_name": "RibY"
+   }
+  },
+  {
+   "command": "solid.combine",
+   "params": {
+    "target": "Part",
+    "tools": [
+     "RibX",
+     "RibY"
+    ],
+    "operation": "join"
+   }
+  },
+  {
+   "command": "inspect.measure",
+   "params": {
+    "bodies": [
+     "Part"
+    ]
+   }
+  }
+ ]
+}

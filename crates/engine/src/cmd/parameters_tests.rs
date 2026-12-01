@@ -452,6 +452,13 @@ fn completion_matches_parameters_anywhere_in_their_name() {
     // Functions keep matching from the start: `in` is not `sin(`.
     let c = run(&mut s, "parameters.complete", json!({"prefix": "in"}));
     assert!(!c["suggestions"].as_array().unwrap().iter().any(|x| x["text"] == "sin("), "{c}");
+
+    // The expression boxes ask for several prefixes at once, with the parameters listed once
+    // for them all: each answer is the command's for that prefix.
+    let prefixes: Vec<String> = ["", "2 * side", "THICK", "id", "in", "m", "xyz"].iter().map(|p| p.to_string()).collect();
+    let each = crate::parameter_completions(&s, &prefixes);
+    let asked: Vec<Value> = prefixes.iter().map(|p| run(&mut s, "parameters.complete", json!({"prefix": p}))).collect();
+    assert_eq!(each, asked);
 }
 
 #[test]
@@ -1686,6 +1693,26 @@ fn exports_round_reported_numbers() {
     assert_eq!(vals, vec![30.0, 30.48, 0.3], "{json_text}");
 }
 
+#[test]
+fn rebuild_diagnostics_include_failed_sketch_solves() {
+    use crate::schema::parameters::FailedFeature;
+    use std::sync::Arc;
+
+    let mut s = Session::default();
+    block(&mut s);
+    let mut results = s.model.results.clone();
+    let r = results.iter_mut().find(|r| r.state.sketch(r.id).is_some()).unwrap();
+    r.warning = Some("sketch solve failed".into());
+    r.error = None;
+    assert!(FailedFeature::message(r).is_none(), "a warning alone is not a failed rebuild");
+    let state = Arc::make_mut(&mut r.state);
+    let sketch = state.sketches.iter_mut().find(|sk| sk.feature == r.id).unwrap();
+    Arc::make_mut(sketch).report.status = solidcraft_sketch::SolveStatus::Failed;
+    assert_eq!(FailedFeature::message(r).as_deref(), Some("sketch solve failed"));
+    let name = r.name.clone();
+    assert!(FailedFeature::of(&results).iter().any(|f| f.feature == name && f.error == "sketch solve failed"));
+}
+
 /// #14426: a named driven sketch dimension appears as a read-only parameter in `parameters.list`,
 /// drives downstream features and later sketches, updates automatically when upstream geometry
 /// changes, and follows `parameters.rename`.
@@ -1763,12 +1790,29 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "h"}));
     run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
 
-    // Direct self-reference in the same sketch is rejected.
+    // Another dimension of the same sketch may use it when it doesn't move what `diag` measures
+    // (#11138): a line apart from the rectangle takes its 50 mm diagonal.
     let extra = run(&mut s, "sketch.line", json!({"points": [[80, 0], [100, 0]]}));
     let extra_line = extra["curve"].as_str().unwrap_or("l5").to_string();
-    let self_err = err(&mut s, "sketch.dimension", json!({"entities": [extra_line], "value": "diag"}));
-    assert!(self_err.contains("circular reference"), "{self_err}");
+    let span = run(&mut s, "sketch.dimension", json!({"entities": [extra_line], "value": "diag"}))["param"].as_str().unwrap().to_string();
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert!((row(&list, &span)["value"].as_f64().unwrap_or_default() - 50.0).abs() < 1e-6, "{list}");
+    // One that moves it is refused: the rectangle's height would depend on itself.
+    let height = run(&mut s, "parameters.list", json!({}))["parameters"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["expression"] == "h"))
+        .and_then(|r| r["name"].as_str())
+        .map(str::to_string)
+        .expect("the height's dimension parameter");
+    let loop_err = err(&mut s, "parameters.change", json!({"name": height, "expression": "diag * 0.8"}));
+    assert!(loop_err.contains("circular reference"), "{loop_err}");
     run(&mut s, "sketch.finish", json!({}));
+    // `w` follows: 60 makes the diagonal 72.11, and the line takes it in the same rebuild.
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    let diag = (60.0_f64.powi(2) + 40.0_f64.powi(2)).sqrt();
+    assert!((row(&list, &span)["value"].as_f64().unwrap_or_default() - diag).abs() < 1e-6, "{list}");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
 
     // Indirect self-reference via an upstream driving parameter is rejected.
     let cycle_err = err(&mut s, "parameters.change", json!({"name": "w", "expression": "diag"}));

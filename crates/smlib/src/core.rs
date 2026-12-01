@@ -74,12 +74,12 @@ pub(crate) fn fixes() -> UpstreamFixes {
     UpstreamFixes::all()
 }
 
-/// A new kernel, with this backend's fixes and the shared recertify memo ([`start`] sets it).
+/// A new kernel, with this backend's fixes and the shared memos ([`start`] sets them).
 fn fresh() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = fixes();
-    if let Some(m) = SHARED_RECERTIFY_MEMO.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-        k.recertify_memo = std::sync::Arc::clone(m);
+    if let Some(m) = SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        k.share_memos(m);
     }
     k
 }
@@ -128,11 +128,14 @@ const MOST_RUNNING: usize = 256;
 
 static POOL: Mutex<Pool<Kernel>> = Mutex::new(Pool { idle: Vec::new(), running: 0, most_idle: 8, most_running: MOST_RUNNING });
 
-/// The recertify memo every kernel of this pool shares with solidcore-ops' session's
-/// ([`start`] names it there): a certificate one kernel finished serves the next, whatever
-/// pool made it (a hit returns what recertifying the same blend again returns, so sharing
-/// changes no answer, only the work).
-static SHARED_RECERTIFY_MEMO: Mutex<Option<std::sync::Arc<std::sync::Mutex<solidcore_ops::session::RecertifyMemo>>>> = Mutex::new(None);
+/// The memos every kernel of this pool shares with solidcore-ops' session's ([`start`] names
+/// them there: `SharedMemos`, the blends recertified, the loop area signs certified and the
+/// neighbourhoods a check found clean): what one kernel worked out serves the next, whatever
+/// pool made it (a hit returns what working it out again returns, so sharing changes no
+/// answer, only the work). A feature's operations run on this pool and the check of its
+/// bodies on the session's, so without them the check met almost none of what the
+/// operations and the checks before it had seen.
+static SHARED_MEMOS: Mutex<Option<solidcore_ops::session::SharedMemos>> = Mutex::new(None);
 
 /// Names this crate's fixes ([`fixes`]) to solidcore-ops' session, once: the kernels of its
 /// calls then run with the fixes this crate's own kernels run with ([`fresh`]). Without it
@@ -146,12 +149,11 @@ pub(crate) fn start() {
         if let Err(e) = solidcore_ops::session::set_fixes(on) {
             log::warn!(target: "smlib", "solidcore-ops' session did not take the fixes: {e}");
         }
-        // every kernel this backend's pool and solidcore-ops' session make shares one
-        // recertify memo: a certificate finished once serves the next kernel, whichever
-        // pool made it
-        let memo = std::sync::Arc::new(std::sync::Mutex::new(solidcore_ops::session::RecertifyMemo::default()));
-        *SHARED_RECERTIFY_MEMO.lock().unwrap_or_else(PoisonError::into_inner) = Some(std::sync::Arc::clone(&memo));
-        solidcore_ops::session::set_recertify_memo(memo);
+        // every kernel this backend's pool and solidcore-ops' session make shares one set of
+        // memos: what one kernel worked out serves the next, whichever pool made it
+        let memos = solidcore_ops::session::SharedMemos::default();
+        *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(memos.clone());
+        solidcore_ops::session::set_shared_memos(memos);
     });
 }
 

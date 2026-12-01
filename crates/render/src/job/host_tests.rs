@@ -421,6 +421,23 @@ fn queue_is_bounded_and_cancelled_entries_release_their_reservations() {
 }
 
 #[test]
+fn prepared_replacement_reaps_cancelled_cooperative_queue() {
+    let host = CpuHost::cooperative();
+    let a = host.submit(id(1, 1), 100, empty(), request()).unwrap();
+    let b = host.submit(id(1, 2), 200, empty(), request()).unwrap();
+    let prepared = host.prepare_submission(empty(), request(), JobOptions::default(), None, CancelToken::default()).unwrap();
+    // The replacement is captured before the old jobs are cancelled.
+    assert_eq!(a.cancel().unwrap().progress.phase, Phase::Cancelled);
+    assert_eq!(b.cancel().unwrap().progress.phase, Phase::Cancelled);
+    let c = host.submit_prepared(id(1, 3), 300, prepared).unwrap();
+    assert!(a.work_released());
+    assert!(b.work_released());
+    drain(&host);
+    assert_eq!(c.status().unwrap().progress.phase, Phase::Completed);
+    assert!(c.frame().unwrap().is_some());
+}
+
+#[test]
 fn cancellation_while_encoding_cannot_publish_a_late_frame() {
     let host = CpuHost::cooperative();
     let job = host.submit(id(1, 1), 8, empty(), request()).unwrap();

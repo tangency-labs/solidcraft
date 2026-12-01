@@ -96,6 +96,49 @@ pub fn pierce_point_world(plane: &Plane, curve: &[Vec3]) -> Option<Vec2> {
     pierce_points_world(plane, curve).into_iter().next()
 }
 
+/// The curve's points (`curve`, in world
+/// coordinates, in the curve's order: its display polyline) with the exact crossings `hits`
+/// (where the exact curve meets `plane`, in this sketch's coordinates, in the order the curve
+/// meets the plane) laid into it, each between the two points whose segment comes nearest it.
+/// The polyline's points lie on the curve, so a chord changes side only where the curve
+/// crosses between its ends: with the exact crossing laid in there, [`pierce_point_world`]
+/// gives the exact crossing, not the chord's. Crossings within one segment keep their order
+/// along it. A curve with fewer than two points comes back as it is.
+pub fn with_exact_crossings(plane: &Plane, curve: &[Vec3], hits: &[Vec2]) -> Vec<Vec3> {
+    if curve.len() < 2 || hits.is_empty() {
+        return curve.to_vec();
+    }
+    // (segment, share along it, the crossing in world coordinates)
+    let mut placed: Vec<(usize, f64, Vec3)> = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let x = plane.to_world(*hit);
+        let mut best: Option<(usize, f64, f64)> = None;
+        for (i, w) in curve.windows(2).enumerate() {
+            let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+            let ab = *b - *a;
+            let len2 = ab.len() * ab.len();
+            let t = if len2 > 0.0 { (((x - *a).x * ab.x + (x - *a).y * ab.y + (x - *a).z * ab.z) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            let d = (a.lerp(*b, t) - x).len();
+            if best.is_none_or(|(_, _, e)| d < e) {
+                best = Some((i, t, d));
+            }
+        }
+        if let Some((i, t, _)) = best {
+            placed.push((i, t, x));
+        }
+    }
+    placed.sort_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
+    let mut out = Vec::with_capacity(curve.len() + placed.len());
+    let mut next = placed.iter().peekable();
+    for (i, p) in curve.iter().enumerate() {
+        out.push(*p);
+        while let Some((_, _, x)) = next.next_if(|(s, ..)| *s == i) {
+            out.push(*x);
+        }
+    }
+    out
+}
+
 /// How close to the plane a point counts as lying on it.
 fn tolerance(plane: &Plane, curve: &[Vec3]) -> f64 {
     let reach = curve.iter().fold(0.0_f64, |m, p| m.max((*p - plane.origin).len()));

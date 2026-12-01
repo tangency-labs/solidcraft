@@ -266,11 +266,18 @@ fn axis(s: &BSurface) -> Option<Axis> {
 /// parameter's ends collapse to (a pole), if they do.
 fn spline_axis(s: &BSurface, eval: &SurfaceEval) -> Option<Axis> {
     let dom = eval.domain();
-    let (dir, period) = match (dom.period[0], dom.period[1]) {
-        (Some(p), None) => (0, p),
-        (None, Some(p)) => (1, p),
+    let dir = match dom.period {
+        [Some(_), None] => 0,
+        [None, Some(_)] => 1,
         _ => return None,
     };
+    spline_axis_in(s, eval, dir)
+}
+
+/// The spline's seam frame for a loop winding in `dir`.
+fn spline_axis_in(s: &BSurface, eval: &SurfaceEval, dir: usize) -> Option<Axis> {
+    let dom = eval.domain();
+    let period = dom.period.get(dir).copied().flatten()?;
     let ((s0, s1), (o0, o1)) = if dir == 0 { (dom.range[0]?, dom.range[1]?) } else { (dom.range[1]?, dom.range[0]?) };
     // The control points at the start of the closed parameter, the knots clamped: the first
     // column (u index 0) or the first entry of every row (v index 0).
@@ -495,17 +502,37 @@ impl Assembly<'_> {
             if periods.iter().all(Option::is_none) {
                 continue;
             }
-            let found = axis(&surface).or_else(|| spline_axis(&surface, &eval));
+            let mut found = axis(&surface).or_else(|| spline_axis(&surface, &eval));
             let poles: Vec<Vec3> = found.iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
             let mut up = Vec::new();
             let mut down = Vec::new();
             // On a torus a face may wind round its tube instead, and on a spline closed in v it
             // can only wind that way: its loops turn in v, not u. Counted as turns about the frame.
-            let v_turns = matches!(surface, BSurface::Torus { .. }) || found.as_ref().is_some_and(|ax| ax.kind.winds_in() == 1);
             let mut tube = false;
             for (li, l) in face.loops.iter().enumerate() {
                 let Bound::Edges(es) = l else { continue };
                 let mut w = self.winding(&eval, es, periods, &poles)?;
+                // A spline closed in both directions has two possible seam curves. The rims of
+                // the band tell us which parameter wraps. Both rims must wrap the same way.
+                if dom.iter().all(Option::is_some)
+                    && face.loops.len() == 2
+                    && matches!(surface, BSurface::Spline { .. } | BSurface::RationalSpline { .. })
+                {
+                    let dir = match w {
+                        [1 | -1, 0] => Some(0),
+                        [0, 1 | -1] => Some(1),
+                        _ => None,
+                    };
+                    if let Some(dir) = dir {
+                        if found.as_ref().is_some_and(|ax| ax.kind.winds_in() != dir) {
+                            return Err(format!("face #{}: {}", face.origin, unsupported("bounds winding in different spline parameters")));
+                        }
+                        if found.is_none() {
+                            found = spline_axis_in(&surface, &eval, dir);
+                        }
+                    }
+                }
+                let v_turns = matches!(surface, BSurface::Torus { .. }) || found.as_ref().is_some_and(|ax| ax.kind.winds_in() == 1);
                 if v_turns && w[0] == 0 && w[1].abs() == 1 {
                     tube = true;
                     w = [w[1], 0];
@@ -774,8 +801,7 @@ impl Assembly<'_> {
                 (BCurve::Circle { frame: Frame { origin: arr(centre), x_axis: arr(x), y_axis: arr(y) }, radius: r }, [-back, 0.0], false)
             }
             Kind::Iso { line, dir, .. } => {
-                // Each vertex's parameter along the line, the one the surface is not closed in
-                // (a pole's from its end of that range).
+                // Each vertex's parameter along the seam (a pole's from its end of that range).
                 let across = 1 - dir;
                 let Some((v0, v1)) = eval.domain().range.get(across).copied().flatten() else {
                     return Err("a closed spline with no range across it".into());
@@ -787,7 +813,28 @@ impl Assembly<'_> {
                         _ => eval.project(p, None, f64::INFINITY).and_then(|q| q.get(across).copied()).ok_or("a seam vertex off its surface")?,
                     })
                 };
-                let (va, vb) = (v_of(pa)?, v_of(pb)?);
+                let (mut va, mut vb) = (v_of(pa)?, v_of(pb)?);
+                if eval.domain().period.get(across).is_some_and(Option::is_some) {
+                    // The face is on the left of the positive rim: increasing v for a rim in
+                    // +u, decreasing u for one in +v. At the end of the knot range the same
+                    // vertex has two parameters. Use the one on the band's side.
+                    if *dir == 0 && va > vb {
+                        if va == v1 {
+                            va = v0;
+                        } else if vb == v0 {
+                            vb = v1;
+                        }
+                    } else if *dir == 1 && va < vb {
+                        if va == v0 {
+                            va = v1;
+                        } else if vb == v1 {
+                            vb = v0;
+                        }
+                    }
+                    if (va < vb) != (*dir == 0) || va == vb {
+                        return Err(unsupported("a spline band whose seam crosses its knot range"));
+                    }
+                }
                 let along = va < vb;
                 (line.clone(), if along { [va, vb] } else { [vb, va] }, along)
             }
@@ -2000,7 +2047,12 @@ impl Assembly<'_> {
         if let Some((i, j)) = pair {
             if ax.kind == Kind::Ruled {
                 let (va, vb) = (self.start(*a_es.get(i).ok_or("loop reference")?)?, self.start(*b_es.get(j).ok_or("loop reference")?)?);
-                self.seat_on_ruling(va, vb, d, eval)?;
+                let off_quarter = |u: f64| (u - (u / FRAC_PI_2).round() * FRAC_PI_2).abs();
+                if off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?) {
+                    self.seat_on_ruling(vb, va, d, eval)?;
+                } else {
+                    self.seat_on_ruling(va, vb, d, eval)?;
+                }
             }
             return self.join_by_seam(fi, la, lb, i, j, ax, eval);
         }

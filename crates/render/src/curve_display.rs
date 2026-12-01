@@ -169,6 +169,15 @@ fn controls(segment: &Seg2, plane: &Plane) -> Option<(Vec<Hull>, H)> {
     spans.iter().flat_map(Hull::points).all(|p| p.iter().all(|x| x.is_finite()) && p[3] > 0.0).then_some((spans, terms))
 }
 
+/// Where a dash pattern stands at the first point of `piece`, a drawn piece of `segment`: for a
+/// straight segment, the signed distance along the piece from the segment's start, so a line cut
+/// to the view keeps its dashes in place on the line as the view pans; 0 for a curved one, which
+/// starts its dashes where its piece starts.
+pub fn dash_phase(segment: &Seg2, plane: &Plane, piece: &[Vec3]) -> f64 {
+    let (Seg2::Line { a, .. }, [first, second, ..]) = (segment, piece) else { return 0.0 };
+    (*second - *first).normalized().map_or(0.0, |dir| (*first - plane.to_world(*a)).dot(dir))
+}
+
 /// Samples one exact segment to a conservative 0.5 physical-pixel control-hull
 /// bound. Clipped gaps remain separate parts. Budget-limited paths may omit unresolved
 /// portions; callers must not treat their quality as an accuracy certificate.

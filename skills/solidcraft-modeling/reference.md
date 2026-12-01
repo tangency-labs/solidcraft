@@ -30,6 +30,8 @@ These are the shapes of the commands a part build needs, so an agent rarely has 
 - **Curves:** `l1`, `c1`, `a1`.
 - **Points:** `p1`, `l1.start`, `l1.end`, `c1.center`, `a1.center`, and the sketch origin `"origin"`.
 - **Rectangles:** `sketch.rectangle.*` also returns `sides {bottom,right,top,left}` and `corners {bottom_left,...}`.
+  - `sketch.rectangle.two_point`, `sketch.rectangle.center`, `sketch.rectangle.three_point` and `sketch.rectangle.rounded` accept `equal: true` (default false). This creates a square with an Equal constraint between adjacent straight sides. Two-point and rounded squares use the larger cursor extent; center squares use twice the larger center-to-corner offset. Three-point squares keep the first edge and choose the perpendicular side from the third point. For example, `{p0:[0,0],p1:[20,10],equal:true}` draws a 20 × 20 two-point square. Rounded squares apply the radius after squaring. Referenced points and expression coordinates remain constrained.
+  - Two-point and center rectangles accept `rotatable: true` independently of `equal`, keeping one Horizontal constraint on the bottom side. Set both to keep the sides equal, then delete that Horizontal constraint to let the square turn.
   - `rectangle.center` adds 2 construction diagonals, so each corner joins 3 lines. With `center` and `corner` given as coordinates its centre point is `p5` (the fifth point it makes).
   - `rectangle.two_point` (`p0`, `p1`) and `rectangle.center` (`center`, `corner`) also take a snap that holds the point: `"mid:<line>"`, `"on:<curve>:x,y"`, `"x:<a>+<b>:x,y"`, `"vertex:x,y,z"`, `{vertex: [x,y,z]}` or `{on_edge: [x,y,z]}`. The snap's point is made before the rectangle's own, so do not count ids then: read the corners from `corners` and all new points from `created.points`. A `center` snapped onto a curve, a midpoint or a crossing is the first point in `created.points`.
   - `sketch.fillet {point}` therefore fails on its corners. Use `{a:"l1", b:"l4", radius}` or the 3D `solid.fillet`.
@@ -40,6 +42,7 @@ These are the shapes of the commands a part build needs, so an agent rarely has 
 - **Circles:** `sketch.circle.center` creates `c1` and `c1.center`, and no `p` point.
 - **Dimensions** share the `k` counter with constraints.
 - **Constraints can add curves:** a constraint about an axis, such as `sketch.constraint.symmetry` with `line:"y"`, adds a construction line and so takes the next `l` id. Read `created` before you count further.
+- **Symmetry of two lines:** pass `mode:"lines"` to mirror the lines while letting their endpoints slide. Pass `mode:"endpoints"` or omit `mode` to mirror the endpoints in pairs.
 - **Over-constraining** is refused with `that conflicts with the sketch: neither entity can move to satisfy it`. For example, symmetry already makes two circles equal.
 
 ## Dimensions

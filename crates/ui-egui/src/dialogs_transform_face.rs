@@ -1,6 +1,6 @@
 //! Transform Face is authored in the selected body's world frame. Its default pivot is the
 //! actual pick, so a name's representative point is not a substitute for the viewport hit.
-use super::{Dialog, FACES, Kind, Sel, SelInput, Session, Value, ValueKind, Vec3, json, length_default, pt, shown_expr, tr};
+use super::{Dialog, FACES, Kind, Sel, SelInput, Session, Value, ValueKind, Vec3, json, length_default, pt, shown_expr};
 use crate::SolveApp;
 use crate::gizmo::{self, Change};
 use solidcraft_engine::doc::{Feature, FeatureKind, ModelState, apply_point, apply_vector, is_identity, map_point_expr, map_vector_expr, naming};
@@ -62,7 +62,7 @@ pub(super) fn take_pivot(s: &Session, d: &mut Dialog, sel: &Sel) -> bool {
             set_pivot_mode(d, 1);
             d.focus = true;
         } else {
-            d.error = Some(tr("ui.transform_face.length_range").into());
+            d.error = Some(tr!("ui.transform_face.length_range").into());
         }
     }
     true
@@ -141,11 +141,11 @@ pub(super) fn motion(
     for e in translate.iter().chain(origin.into_iter().flatten()) {
         let length = s.doc.eval(e, ValueKind::Length).map_err(|err| err.to_string())?;
         if !valid_length(length) {
-            return Err(tr("ui.transform_face.length_range").to_owned());
+            return Err(tr!("ui.transform_face.length_range").to_owned());
         }
     }
     s.doc.eval(angle, ValueKind::Angle).map_err(|err| err.to_string())?;
-    let dir = direction(axis, custom).ok_or_else(|| tr("ui.transform_face.invalid_axis").to_owned())?;
+    let dir = direction(axis, custom).ok_or_else(|| tr!("ui.transform_face.invalid_axis").to_owned())?;
     let mut p = json!({"translate": translate, "axis": pt(dir), "angle": angle});
     if let Some(origin) = origin {
         p["origin"] = json!(origin);

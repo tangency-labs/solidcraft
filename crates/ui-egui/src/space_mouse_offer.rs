@@ -651,7 +651,7 @@ mod preferences_tests {
         let mut h = spacenavd_harness();
         run(&mut h, 3.0);
         assert!(card_up(&h));
-        h.app.status = Some(("Done".into(), crate::now_ms(), false));
+        h.app.status = Some(("Done".into(), h.app.status_now_ms(), false));
         run(&mut h, 1.0);
         assert!(!card_up(&h), "the offer went");
         assert!(h.app.preferences.space_mouse_offered.is_empty() && !h.app.preferences.space_mouse_offer_never, "nothing recorded");
@@ -662,7 +662,7 @@ mod preferences_tests {
         // A status already up when the offer would first show keeps it away too.
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.status = Some(("Opened".into(), crate::now_ms(), false));
+        h.app.status = Some(("Opened".into(), h.app.status_now_ms(), false));
         h.app.space_mouse.device = Some("hid 046d:c62b".into());
         run(&mut h, 3.0);
         assert!(!card_up(&h));
@@ -686,7 +686,7 @@ mod preferences_tests {
             let (card, picture) = (rect("toast:space_mouse_offer"), rect("space_mouse:corner"));
             eprintln!("RECTS {width} {position:?} card {card:?} picture {picture:?}");
             assert!(!card.intersects(picture), "{position:?}: the picture {picture:?} overlaps the card {card:?}");
-            h.app.status = Some(("Done".into(), crate::now_ms(), false));
+            h.app.status = Some(("Done".into(), h.app.status_now_ms(), false));
             run(&mut h, 1.0);
             assert!(!card_up(&h), "{position:?}: the offer went");
             assert!(crate::scenario::rect_of("toast:space_mouse_offer").is_none());
@@ -780,7 +780,7 @@ mod preferences_tests {
                 ("the device went", |h| h.app.space_mouse.device = None),
                 ("an issue report took the input", |_| crate::ui_kit::set_input_blocked(true)),
                 ("Preferences opened", |h| h.app.prefs_window.shell.open = true),
-                ("a status toast is up", |h| h.app.status = Some(("Done".into(), crate::now_ms(), false))),
+                ("a status toast is up", |h| h.app.status = Some(("Done".into(), h.app.status_now_ms(), false))),
                 ("the device was dismissed elsewhere", |h| {
                     h.app.preferences.space_mouse_offered.insert("spacenavd".into());
                 }),
@@ -859,7 +859,7 @@ mod preferences_tests {
         assert!(card_up(&h), "the first record shows the offer");
         assert!(h.widget("Use Direct Driver").is_some(), "with a direct device there, Swap shows");
         // Hidden for the run (a status toast), it stays hidden when the device is seen again.
-        h.app.status = Some(("Done".into(), crate::now_ms(), false));
+        h.app.status = Some(("Done".into(), h.app.status_now_ms(), false));
         run(&mut h, 1.0);
         h.app.status = None;
         h.app.space_mouse.device = None;

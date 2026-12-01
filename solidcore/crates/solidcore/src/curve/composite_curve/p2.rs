@@ -714,6 +714,58 @@ fn add_corner(
     Ok(())
 }
 
+/// Witness an out-of-range point of a non-rational clamped B-spline before
+/// the composite offset algorithm uses its distances. A large control point
+/// alone is not sufficient: a spline can stay inside its control hull. The
+/// existing point-error certificate bounds a sampled point, and the clamped
+/// endpoints are exact. An inconclusive check leaves the old path alone.
+fn offset_curve_has_outside_point(curve: &Curve) -> bool {
+    use crate::limits::MAX_COORDINATE_MAGNITUDE as LIMIT;
+    use crate::nurbs::math::{CPoint, NOW, NOZ};
+    use crate::nurbs::nurbs_crv::crv_point_error;
+
+    let CurveKind::BSpline(spline) = curve.kind() else {
+        return false;
+    };
+    let Some(nurb) = spline.gw_nurb() else {
+        return false;
+    };
+    let coords = |p: &CPoint| [p.x, p.y, if p.z == NOZ { 0.0 } else { p.z }];
+    let outside = |p: &CPoint| {
+        coords(p)
+            .into_iter()
+            .any(|x| x.is_finite() && x.abs() > LIMIT)
+    };
+    if !nurb.cpts().iter().any(outside)
+        || !nurb
+            .cpts()
+            .iter()
+            .all(|p| p.w == NOW && coords(p).into_iter().all(f64::is_finite))
+        || nurb.counts_are_valid().is_err()
+    {
+        return false;
+    }
+    // This certificate also checks that the knot vector is continuous,
+    // finite, non-decreasing and clamped at both ends.
+    let Some(error) = crv_point_error(nurb) else {
+        return false;
+    };
+    if nurb.cpts().first().is_some_and(outside) || nurb.cpts().last().is_some_and(outside) {
+        return true;
+    }
+    let (lo, hi) = nurb.param_bounds();
+    let mid = 0.5 * lo + 0.5 * hi;
+    if !(lo < mid && mid < hi) {
+        return false;
+    }
+    let Ok(point) = spline.evaluate_point(mid) else {
+        return false;
+    };
+    [point.x, point.y, point.z]
+        .into_iter()
+        .any(|x| x.is_finite() && crate::geom::certified::next_down(x.abs() - error) > LIMIT)
+}
+
 /// The raw offset of `base` over `ivl` at `signed_distance` with its attribute, or
 /// `None` when it is degenerate and degenerate offsets are discarded.
 #[allow(clippy::too_many_arguments)]
@@ -1043,6 +1095,14 @@ impl CompositeCurve {
             let n = comp.segments.len();
             let mut start_pt = Vec3::UNDEF;
             for (jj, seg) in comp.segments.iter().enumerate() {
+                // Refuse a demonstrably out-of-range input point before offsetting.
+                // Do not impose a coordinate limit on internal NURB storage.
+                if offset_curve_has_outside_point(&seg.curve) {
+                    return Err(SolidError::curve(
+                        OP_OFFSETS,
+                        CurveFailure::OffsetCurveOutsideModel,
+                    ));
+                }
                 // copy of segment base curve with a positive parameter direction
                 // (upstream ignores the copy's status and uses the NULL copy)
                 let mut parent_copy = seg.curve.copy(k)?;
@@ -1645,6 +1705,53 @@ mod tests {
             CompositeCurve::create_offsets_of_many_curves(&k, &[&sq], &[], &p),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn composite_offset_refuses_certified_outside_points_not_large_control_storage() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let p = OffsetParams {
+            xsect_tol_3d: 1e-3,
+            approx_tol_3d: 1e-3,
+            plane_normal: Vec3::new(0.0, 0.0, 1.0),
+            corner: OffsetCornerType::LinearExtension,
+            trim_results: false,
+            offset_distance: 0.1,
+            match_parameterization: false,
+        };
+        let spline = |y: f64, end: f64| {
+            let points = vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, y, 0.0, NOW),
+                CPoint::new(2.0, end, 0.0, NOW),
+            ];
+            let nurb = NurbCurve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nurb, 3, false))
+        };
+        // The quadratic has y(1/2) = y_control / 2 + end / 4.
+        // A control value of 1.5e150 is outside the ceiling, but its
+        // entire curve stays within it (maximum 7.5e149).
+        let within = spline(1.5e150, 0.0);
+        assert!(!offset_curve_has_outside_point(&within));
+        assert_eq!(within.evaluate_point(&k, 0.5).unwrap().y, 7.5e149);
+        for curve in [
+            spline(1e300, 0.0),
+            spline(0.0, 1e300),
+            line([0.0, 0.0, -1e300], [1.0, 0.0, 0.0]),
+        ] {
+            assert!(offset_curve_has_outside_point(&curve));
+            let comp = CompositeCurve::with_curves(3, vec![curve], false, None, None).unwrap();
+            let error = comp
+                .create_trimmed_offsets(&k, OffsetDirection::RightHandSide, &p)
+                .unwrap_err();
+            assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.curve_failure(),
+                Some(&CurveFailure::OffsetCurveOutsideModel)
+            );
+        }
     }
 
     #[test]

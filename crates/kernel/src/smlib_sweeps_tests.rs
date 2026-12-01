@@ -77,6 +77,22 @@ fn an_extrusion_names_its_caps_and_walls_and_keeps_their_sources() {
 }
 
 #[test]
+fn a_screw_whose_turns_overlap_names_every_trimmed_wall_by_its_profile_segment() {
+    // The issue's cut: a trapezoid 0.6 mm wide at radius 8 and 1.7 mm wide at radius 6, so its
+    // turns (pitch 1.6, eight of them) overlap in the bore. The walls of the middle turns are
+    // trimmed by their neighbours: each keeps the segment it comes from, and no wall is generated.
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = region(Loop2::polygon(&[Vec2::new(8.0, -0.3), Vec2::new(8.0, 0.3), Vec2::new(6.0, 0.85), Vec2::new(6.0, -0.85)]));
+    let b = smlib_sweeps::screw(&xz, &pieces_of(&section), Vec3::ZERO, Vec3::Z, 1.6, 8.0).unwrap();
+    let mut want = vec![cap(false), cap(true)];
+    want.extend((0..4).map(profile));
+    want.sort();
+    let mut got = origins(&b);
+    got.dedup();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn an_extrusion_of_one_curve_drawn_in_many_pieces_names_every_piece_on_its_wall() {
     // An ellipse in 256 cubic pieces, tangent through each joint, extruded as the one B-spline
     // they are: its one wall comes from every piece, each found on the wall's edge in the sketch
@@ -251,6 +267,38 @@ fn a_loft_to_a_point_is_a_pyramid() {
     let mut want = vec![cap(false), profile(0), profile(1), profile(2), profile(3)];
     want.sort();
     assert_eq!(origins(&b), want);
+}
+
+/// #12195: a loft to a point with a tangent tip is a dome. Over the square of half side 10 to
+/// the point 15 above its centre, the wall on the edge y = -10 is
+/// (x cos t, -10 cos t, 15 sin t), a quarter ellipse from each point of the edge, so the dome's
+/// volume is 2/3 x 400 x 15 = 4000 and the wall's outward normal runs along
+/// (0, -15 cos t, 10 sin t): square to the base's plane at the base, and along +z at the tip.
+/// Its faces are named as the pyramid's. A circle of radius 10 to the point 10 above its centre
+/// is the hemisphere: volume 2/3 pi 10^3, area 3 pi 10^2 with its base.
+#[test]
+fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
+    let sq = Loop2::polygon(&[Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 10.0), Vec2::new(-10.0, 10.0)]);
+    let b = crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(0.0, 0.0, 15.0)).unwrap();
+    close(volume(&b), 4000.0, 1e-7, "dome");
+    let mut want = vec![cap(false), profile(0), profile(1), profile(2), profile(3)];
+    want.sort();
+    assert_eq!(origins(&b), want);
+    for t in [0.2, FRAC_PI_2 / 2.0, 1.5, FRAC_PI_2 - 1e-3] {
+        let at = Vec3::new(3.0 * t.cos(), -10.0 * t.cos(), 15.0 * t.sin());
+        let got = (0..b.face_count()).find_map(|f| b.face_normal_at(f, at).ok().flatten()).unwrap_or_else(|| panic!("no face at t = {t}"));
+        let len = (15.0 * t.cos()).hypot(10.0 * t.sin());
+        let want = Vec3::new(0.0, -15.0 * t.cos() / len, 10.0 * t.sin() / len);
+        assert!((got - want).len() < 1e-9, "normal at t = {t}: {got:?} vs {want:?}");
+    }
+    // Below the base and off its centre: the same volume, the base's area times 2/3 of the height.
+    let b = crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(4.0, -7.0, -15.0)).unwrap();
+    close(volume(&b), 4000.0, 1e-7, "dome below, off centre");
+    let b = crate::loft_to_point_tangent(&Plane::XY, &Loop2::circle(Vec2::ZERO, 10.0), Vec3::new(0.0, 0.0, 10.0)).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, 2000.0 * PI / 3.0, 1e-7, "hemisphere");
+    close(m.area, 300.0 * PI, 1e-7, "hemisphere and its base");
+    assert!(crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(1.0, 1.0, 0.0)).is_err(), "a point in the base's plane");
 }
 
 #[test]

@@ -129,3 +129,42 @@ fn render_settings_reply_with_their_schemas() {
         assert!(error.contains("nmae"), "{level:?}: {error}");
     }
 }
+
+#[test]
+fn saved_job_schema_describes_methods_and_fixed_camera_sampling() {
+    let schema = super::setup_patch_schema("test");
+    let root = schema.as_value();
+    let job = &root["properties"]["job"];
+    for value in [
+        json!(null),
+        json!({"method":"raster"}),
+        json!({"method":"cpu_raytrace"}),
+        json!({"method":"cpu_raytrace","options":{"primary_samples":4}}),
+        json!({"method":"gpu_path","options":{}}),
+    ] {
+        assert!(conforms(root, job, &value), "{value}");
+    }
+    for value in [
+        json!({"integrator":"raytrace"}),
+        json!({"method":"raytrace"}),
+        json!({"method":"raster","options":{}}),
+        json!({"method":"cpu_raytrace","options":{"primary_samples":3}}),
+    ] {
+        assert!(!conforms(root, job, &value), "{value}");
+    }
+    assert_eq!(job["anyOf"][2]["properties"]["options"]["properties"]["primary_samples"]["default"], 1);
+}
+
+#[test]
+fn a_saved_job_without_method_names_the_supported_choices() {
+    for (command, params) in [
+        ("render.settings.set", json!({"name":"Studio","set":{"job":{"integrator":"raytrace"}}})),
+        ("render.library.environment.apply", json!({"id":"HDR-002","name":"Studio","set":{"job":{"integrator":"raytrace"}}})),
+    ] {
+        let mut s = Session::default();
+        let before = s.doc.to_json();
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("job needs method: raster, cpu_raytrace or gpu_path"), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}

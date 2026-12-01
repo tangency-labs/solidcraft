@@ -160,7 +160,7 @@ fn vertical_marker(app: &mut SolveApp, ui: &mut egui::Ui, drag: &mut Option<Drag
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    response.backing_on_hover_text(solidcraft_ui_text::tr("ui.history_marker_tip"));
+    response.backing_on_hover_text(tr!("ui.history_marker_tip"));
     rect.center().y
 }
 
@@ -330,7 +330,7 @@ pub(crate) fn selection_items(app: &SolveApp, groups: &[solidcraft_engine::doc::
             items.push(Item::sep());
         }
         let mut remove = Item::action("ui.history.deleteFolders", "Delete Selected Folders", "delete").with(json!({"groups":selected_groups}));
-        remove.tip = Some(solidcraft_ui_text::tr("timeline.delete_folders_tip").to_string());
+        remove.tip = Some(tr!("timeline.delete_folders_tip").to_string());
         items.push(remove);
         let contents = folder_features(app, &selected_groups);
         let joints = folder_joints(app, &selected_groups);
@@ -345,11 +345,11 @@ pub(crate) fn selection_items(app: &SolveApp, groups: &[solidcraft_engine::doc::
         )
         .on_if(has_contents)
         .with(json!({"groups":selected_groups,"suppressed":!all_suppressed}));
-        suppress.tip = Some(solidcraft_ui_text::tr("timeline.suppress_folders_tip").to_string());
+        suppress.tip = Some(tr!("timeline.suppress_folders_tip").to_string());
         items.push(suppress);
         let mut delete = Item::action("ui.history.deleteFoldersWithFeatures", "Delete Folders and Features…", "delete")
             .with(json!({"groups":selected_groups,"features":contents}));
-        delete.tip = Some(solidcraft_ui_text::tr("timeline.delete_folders_with_features_tip").to_string());
+        delete.tip = Some(tr!("timeline.delete_folders_with_features_tip").to_string());
         items.push(delete);
     }
     if !features.is_empty() && !feature_menu {
@@ -1248,7 +1248,7 @@ fn feature_row_body(
         crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
-            let listed = solidcraft_ui_text::format("ui.history_sketch_listed_under", &[("feature", host)]);
+            let listed = tr!("ui.history_sketch_listed_under", feature = host);
             crate::ui_kit::text(ui, &listed, crate::ui_kit::Text::Value("history_listed_under", false));
         }
     });
@@ -1256,8 +1256,13 @@ fn feature_row_body(
         if let Some((key, default)) = fold {
             crate::browser::toggle_fold(app, key, *default);
         }
-    } else if response.clicked() && !crate::timeline::pick_feature_into_dialog(app, id, ui.input(|i| i.modifiers)) {
-        select_item(app, ui, TimelineItem::Feature(id), order);
+    } else if response.clicked() {
+        let modifiers = ui.input(|i| i.modifiers);
+        // A plain click on a sketch gives an open Extrude, Revolve or Emboss its profiles, as
+        // the bottom History and the Browser's Sketches folder do (#23872).
+        if !crate::timeline::pick_feature_into_dialog(app, id, modifiers) && !(!modifiers.any() && crate::browser::pick_sketch_into_dialog(app, id)) {
+            select_item(app, ui, TimelineItem::Feature(id), order);
+        }
     }
     if response.double_clicked() && !on_fold {
         rows.edit = Some(id);
@@ -2213,6 +2218,29 @@ mod tests {
         let mut restored = Harness::new();
         restored.app.load_prefs(&h.app.prefs());
         assert!(restored.app.tree.expanded.contains(&sketches_key(block)));
+    }
+
+    #[test]
+    fn a_sketch_clicked_in_the_history_rows_fills_an_open_extrude() {
+        let mut h = nested_history();
+        let profile = square(&mut h, "Profile", 0.0);
+        extrude(&mut h, "Profile", "Block", "new");
+        extrude(&mut h, "Profile", "Copy", "new");
+        h.settle();
+        h.step(&json!({"click": {"handle": "timeline-sketches-fold:Block"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline-sketches-fold:Copy"}})).unwrap();
+        h.settle();
+        for row in ["timeline:Profile", "timeline-reference:Copy:Profile"] {
+            h.app.run("select.clear", json!({})).unwrap();
+            h.app.start("solid.extrude");
+            h.frames(2);
+            h.step(&json!({"click": {"handle": row}})).unwrap();
+            h.frames(2);
+            let dialog = h.app.dialog.take().unwrap();
+            let picked = dialog.inputs.iter().any(|input| !input.items.is_empty());
+            assert!(picked, "{row} gives Extrude the profiles of sketch {profile}");
+            assert!(!h.app.session.has_selection(), "{row} is a pick, not a selection");
+        }
     }
 
     #[test]

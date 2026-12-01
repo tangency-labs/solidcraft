@@ -1048,3 +1048,21 @@ fn renamed_occurrences_refuse_and_odd_identification_colours_are_listed() {
     let r = run(&mut s, "timeline.export_script", json!({}));
     assert!(r["omitted"].to_string().contains("identification colour"), "{r}");
 }
+
+#[test]
+fn explicit_body_requests_and_unnamed_pins_survive_script_replay() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"name": "First", "body_name": "Nut", "length": 10, "width": 10, "height": 10, "operation": "new"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "Second", "body_name": "Nut", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
+    );
+    run(&mut s, "solid.box", json!({"name": "Unnamed", "corner": [40, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}));
+    assert_eq!(s.doc.find_feature("Second").unwrap().requested_body_names, vec!["Nut"]);
+    assert!(s.doc.find_feature("Unnamed").unwrap().requested_body_names.is_empty());
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let mut t = replay(&exported["script"]);
+    assert_eq!(s.doc.features, t.doc.features);
+    same(&mut s, &mut t);
+}

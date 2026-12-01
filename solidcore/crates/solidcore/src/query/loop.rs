@@ -43,6 +43,11 @@
 //!   reaches it. `DropPoint` failures are "no answer" (it resets its success flag first
 //!   upstream). [`SolidError::Unported`] from any callee is returned.
 //! - `dTol3d` is unused upstream and is kept as `_tol_3d`.
+//! - **On an edge curve.** Not upstream: the point is on an edge when it lies within the
+//!   edge's tolerance of the curve, read at the tolerance or a rounding of the copies past
+//!   it ([`zone_reach_3d`]), as the contact and coincidence rules read a distance
+//!   (docs/booleans.md §5, "The coincidence rule"); upstream's drop takes only a point
+//!   closer than the tolerance.
 //! - **Winding hulls.** Not upstream: `WindingHull` bounds every UV point the walk can
 //!   evaluate on a loop, so a caller that only asks whether a point is inside can leave
 //!   out the walk for a point outside it (`SmFace::AssertValid` test 37, which tests every
@@ -62,6 +67,7 @@ use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::point_set::PointContainment;
 use crate::geom::solution_array::Solution;
+use crate::geom::tol::zone_reach_3d;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -501,14 +507,19 @@ pub(crate) fn contains_uv_point_with_topology(
                 .curve
                 .as_ref()
                 .ok_or_else(|| null("ContainsUVPoint: edge without curve"))?;
-            if curve_box_reaches(k, curve, &edge.interval, point_3d, edge.tolerance) {
+            // (not upstream, #18235) the point is on the edge within the edge's tolerance
+            // read at the tolerance or a rounding of the copies past it, as the contact
+            // and coincidence rules read a distance (`zone_reach_3d`); upstream's drop
+            // takes only a point closer than the tolerance
+            let reach = zone_reach_3d(edge.tolerance, point_3d.max_dimension());
+            if curve_box_reaches(k, curve, &edge.interval, point_3d, reach) {
                 k.work_counters.add_containment_edge_drop();
                 // the drop builds the edge curve's cache at the edge's tolerance
                 // (SmTol::GetApproxTol3d(&m_crCurve) reads pEdge->GetTolerance() through the
                 // owner)
                 let mut curve = curve.clone_for_evaluation()?;
                 curve.set_owner_zone_tol_3d(Some(edge.tolerance));
-                drop_on_edge(k, &curve, &edge.interval, point_3d, edge.tolerance)?
+                drop_on_edge(k, &curve, &edge.interval, point_3d, reach)?
             } else {
                 None
             }

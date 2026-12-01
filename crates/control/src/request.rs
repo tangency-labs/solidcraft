@@ -19,6 +19,10 @@ pub struct ControlRequest {
     /// Chat requests already admitted by the gate may outlive a tab switch. This turn's
     /// validity follows them through queues, computation and cursor animation.
     pub chat_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Sent for a model that reaches files only through the app (an endpoint's model in the agent
+    /// chat, not an agent program or an MCP client, which have the machine already): a design it
+    /// opens keeps its folder limits for the linked designs it reads again later by itself.
+    pub app_only: bool,
     /// Identity of the authenticated TCP connection, if any. The server holds the only strong
     /// reference. Compare with `ptr_eq` and check `strong_count` without upgrading it.
     pub connection: Option<std::sync::Weak<()>>,
@@ -41,6 +45,7 @@ impl ControlRequest {
                 reply: tx,
                 started: Default::default(),
                 chat_turn: None,
+                app_only: false,
                 connection: None,
                 ticket: Default::default(),
                 serial,

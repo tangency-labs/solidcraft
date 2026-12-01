@@ -2659,7 +2659,7 @@ fn text_takes_a_font_and_edit_text_keeps_or_changes_it() {
     // The repository's second font is BIZ UDPGothic. Its "I" is a polygon of two 606 x 145 bars and a 188 x 1369
     // stem in font units, with a capital height of 1567 units, so at 10 mm its area is
     // (2 x 606 x 145 + 188 x 1369) x (10 / 1567)^2 = 17.6385 mm². The built-in Liberation Sans "I" is 13.5557 mm².
-    let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+    let font = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
     let near = |s: &Session, want: f64| {
         let a = profiles(s);
         assert!(a.len() == 1 && (a[0] - want).abs() < 1e-3, "{a:?} against {want}");
@@ -2698,7 +2698,7 @@ fn text_takes_a_font_and_edit_text_keeps_or_changes_it() {
 #[test]
 fn a_relative_font_path_is_read_from_the_design_folder_not_the_working_folder() {
     // The repository's BIZ UDPGothic "I" is 17.6385 mm² at 10 mm; the built-in "I" is 13.5557 mm² (see the font test above).
-    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+    let source = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
     let dir = std::env::temp_dir().join(format!("solidcraft-text-font-folder-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("fonts")).unwrap();
@@ -5589,6 +5589,59 @@ fn mirror_origin_axes_keep_symmetry_and_fully_constrained_sources_driving_copies
     }
 }
 
+/// The minor radius of ellipse `id`.
+fn minor_radius(s: &Session, id: &str) -> f64 {
+    let sk = sketch(s);
+    match sk.curves[sk.curve_index(id).unwrap()].kind {
+        CurveKind::Ellipse { r, .. } => r,
+        ref other => panic!("{id} is not an ellipse: {other:?}"),
+    }
+}
+
+/// #24228: a mirrored ellipse keeps the minor radius of its source. Mirror tied only the centre and
+/// the major-axis end, so the copy's minor radius stayed where it was drawn, a free value.
+#[test]
+fn a_mirrored_ellipse_follows_the_minor_radius_of_its_source() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "minor", "expression": "4 mm"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [20, 10], "major": [30, 10], "minor_radius": "minor", "axes": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let before = run(&mut s, "sketch.inspect", json!({}))["dof"].clone();
+    let out = run(&mut s, "sketch.mirror", json!({"entities": ["e1"], "line": "ax"}));
+    assert_eq!(out["sketch"]["dof"], before, "the copy adds nothing free");
+    let copy = out["curves"][0].as_str().unwrap().to_string();
+    let sk = sketch(&s);
+    let equal = sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { a, b } if sk.curves[a].id == "e1" && sk.curves[b].id == copy));
+    assert!(equal, "the copy is equal to its source: {:?}", sk.constraints);
+    run(&mut s, "parameters.change", json!({"name": "minor", "expression": "6 mm"}));
+    assert!((minor_radius(&s, "e1") - 6.0).abs() < 1e-6);
+    assert!((minor_radius(&s, &copy) - 6.0).abs() < 1e-6, "the copy follows: {}", minor_radius(&s, &copy));
+    let sk = sketch(&s);
+    let centre = |id: &str| sk.point(sk.resolve_point(&format!("{id}.center")).unwrap()).unwrap();
+    assert!(centre(&copy).dist(Vec2::new(-20.0, 10.0)) < 1e-6, "still mirrored: {:?}", centre(&copy));
+}
+
+/// #24228: a curve listed twice is mirrored once, and each copy is tied to its own source. The
+/// copies came one per curve but were paired with the list by position, so with `e1` twice the
+/// circle's copy was made equal to the ellipse.
+#[test]
+fn a_curve_listed_twice_is_mirrored_once_and_each_copy_follows_its_own_source() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.ellipse", json!({"center": [20, 10], "major": [30, 10], "minor_radius": 4, "axes": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 30], "radius": 3, "id": "c1"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let out = run(&mut s, "sketch.mirror", json!({"entities": ["e1", "e1", "c1"], "line": "ax"}));
+    let copies = ids(&out["curves"]);
+    assert_eq!(copies.len(), 2, "one copy each: {out}");
+    let sk = sketch(&s);
+    let curve = |id: &str| sk.curve_index(id).unwrap();
+    let equal = |a: usize, b: usize| sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { a: x, b: y } if (x, y) == (a, b)));
+    assert!(equal(curve("e1"), curve(&copies[0])), "the ellipse's copy: {:?}", sk.constraints);
+    assert!(equal(curve("c1"), curve(&copies[1])), "the circle's copy: {:?}", sk.constraints);
+    assert!(!equal(curve("e1"), curve(&copies[1])), "the ellipse and the circle's copy aren't tied");
+    assert!((sk.radius(curve(&copies[1])).unwrap() - 3.0).abs() < 1e-6, "the circle's copy keeps its radius");
+}
+
 #[test]
 fn mirror_origin_axis_in_rotated_plane_reuses_projection_and_rejects_invalid_lines() {
     let mut s = Session::default();
@@ -5960,6 +6013,23 @@ fn move_copy_drawn_arc_keeps_exact_geometry_and_original() {
     assert_eq!(s.doc.to_json(), after);
     let reopened = solidcraft_doc::format::read(&after).unwrap();
     assert_eq!(reopened.sketch(id).unwrap().wires, s.doc.sketch(id).unwrap().wires);
+}
+
+#[test]
+fn move_copy_joins_ordinary_drawn_ends_without_joining_ink() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let line = ids(&run(&mut s, "sketch.line3d", json!({"points":[[0,0,3],[10,0,3]]}))["curves"])[0].clone();
+    let ink = ids(&run(&mut s, "sketch.brush_3d", json!({"points":[[10,0,3],[20,0,3]],"diameter":2}))["curves"])[0].clone();
+    let ink_copy = ids(&run(&mut s, "sketch.move", json!({"entities":[ink],"translate":[-20,0],"copy":true}))["curves"])[0].clone();
+    let sketch = s.active_sketch.unwrap();
+    assert!(s.doc.sketch(sketch).unwrap().wire_constraints.is_empty());
+    let line_copy = ids(&run(&mut s, "sketch.move", json!({"entities":[line],"translate":[10,0],"copy":true}))["curves"])[0].clone();
+    let sk = s.doc.sketch(sketch).unwrap();
+    assert_eq!(sk.wires[sk.wire_index(&ink_copy).unwrap()].ink_diameter, Some(2.0));
+    assert_eq!(sk.wire_constraints.len(), 1);
+    let joined = sk.wire_constraints[0].kind.wires();
+    assert!(joined.contains(&line.as_str()) && joined.contains(&line_copy.as_str()));
 }
 
 #[test]
@@ -7005,6 +7075,36 @@ fn a_fillet_reaches_the_mirrored_corner_of_a_mirrored_copy() {
     assert!(close(area[0], 300.0 - cut) && close(area[1], 300.0 - cut), "{area:?}");
 }
 
+/// A second mirror of the original and its copy produces four symmetric corners.
+#[test]
+fn corner_tools_follow_two_successive_mirrors() {
+    for (command, size, cut) in
+        [("sketch.fillet", "radius", 9.0 * (1.0 - std::f64::consts::PI / 4.0)), ("sketch.chamfer.equal_distance", "distance", 4.5)]
+    {
+        let mut s = new_sketch();
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"closed": true, "points": [[-20, 5], [-20, 20], [-5, 20], [-5, 5]], "ids": ["left", "top", "right", "bottom"]}),
+        );
+        let mut curves = vec!["left".to_string(), "top".into(), "right".into(), "bottom".into()];
+        let first = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": "y"}));
+        curves.extend(ids(&first["curves"]));
+        assert_eq!(curves.len(), 8);
+        let second = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": "x"}));
+        assert_eq!(ids(&second["curves"]).len(), 8);
+        let mut params = json!({"point": "left.start"});
+        params[size] = json!(3);
+        let result = run(&mut s, command, params);
+        assert_eq!(result["sketch"]["solved"], true, "{result}");
+        assert_eq!(ids(&result["virtual_corners"]).len(), 4, "{result}");
+        assert_eq!(ids(&result["curves"]).len(), 4, "{result}");
+        let areas = profiles(&s);
+        assert_eq!(areas.len(), 4, "{areas:?}");
+        assert!(areas.iter().all(|&a| close(a, 225.0 - cut)), "{areas:?}");
+    }
+}
+
 /// #18075: a chamfer reaches the corner symmetric to the one it cuts, and keeps the distances it
 /// measures along the mirrored sides.
 #[test]
@@ -7172,4 +7272,36 @@ fn offset_negative_user_param_symmetric_ladder_and_refusal() {
     assert!(e_shrink.contains("the values were not changed"), "{e_shrink}");
     assert_eq!(s.doc.to_json(), before);
     assert!(s.world_state().unwrap().sketch(1).is_some());
+}
+
+#[test]
+fn break_refuses_drawn_3d_curves_with_a_specific_message() {
+    let mut s = new_sketch();
+    let made = run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0]]}));
+    let line = ids(&made["curves"])[0].clone();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.move", json!({"entities": [format!("{line}.start")], "z": 60}));
+    let wire = sketch(&s).wires[0].id.clone();
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for p in [json!({"curve": wire, "at": [150, 0]}), json!({"curve": wire, "points": [[150, 0]]})] {
+        let error = s.execute("sketch.break", &p).unwrap_err().to_string();
+        assert!(error.contains("Break supports curves in the sketch plane") && error.contains(&wire), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    let planar = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 20], [200, 20]], "infer": false}))["curves"])[0].clone();
+    let result = run(&mut s, "sketch.break", json!({"curve": planar, "points": [[150, 20]]}));
+    assert_eq!(ids(&result["curves"]).len(), 2);
+}
+
+/// `translate` is how far to move, not a place, so a bad one is called a move (#23215).
+#[test]
+fn a_bad_translate_is_named_as_a_move_not_a_point() {
+    for cmd in ["sketch.move", "sketch.transform"] {
+        let mut s = new_sketch();
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "connect": false}))["curves"])[0].clone();
+        let e = s.execute(cmd, &json!({"entities": [line], "translate": "far"})).expect_err("a bad translate is refused").to_string();
+        assert!(e.contains("`translate` must be a move [x, y]"), "{cmd}: {e}");
+    }
 }

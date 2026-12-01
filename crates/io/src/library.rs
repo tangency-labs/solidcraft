@@ -24,7 +24,7 @@ const FORMAT_FAMILY: &str = "solidcraft-library-folder/";
 /// The id of the built-in library.
 pub const BUILT_IN_ID: &str = "solidcraft.builtin";
 /// Where the built-in library's 14 old materials come from: doc's `MATERIALS` table.
-const OLD_MATERIALS: &str = "assets/materials/library.rs";
+const OLD_MATERIALS: &str = "crates/doc/embedded/assets/materials/library.rs";
 
 /// How much one scan reads, at most. A limit reached is a [`Reason::OverLimit`], never a
 /// shorter list.
@@ -942,8 +942,8 @@ fn built_in() -> Library {
         .collect();
     let looks = appearance::LIBRARY
         .iter()
-        .map(|(name, ..)| (*name, "assets/appearances/library.rs"))
-        .chain(appearance::OPAQUE_FINISHES.iter().map(|(name, ..)| (*name, "assets/appearances/opaque_finishes.rs")));
+        .map(|(name, ..)| (*name, "crates/doc/embedded/assets/appearances/library.rs"))
+        .chain(appearance::OPAQUE_FINISHES.iter().map(|(name, ..)| (*name, "crates/doc/embedded/assets/appearances/opaque_finishes.rs")));
     entries.extend(looks.map(|(name, source)| {
         let definition = appearance::library(name)
             .ok_or_else(|| crate::IoError::Invalid(format!("no built-in appearance {name}")))
@@ -961,7 +961,7 @@ fn built_in() -> Library {
     }));
     // After the tables, so every id above keeps its place.
     let curated: Vec<Listed> =
-        curated::CURATED.iter().map(|(file, json)| curated_entry(file, json, &entries, from(&format!("assets/materials/curated/{file}")))).collect();
+        curated::CURATED.iter().map(|(file, json)| curated_entry(file, json, &entries, from(&format!("crates/io/inputs/assets/materials/curated/{file}")))).collect();
     entries.extend(curated);
     refuse_duplicate_entries(&mut entries);
     let provenance = Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: None };
@@ -975,7 +975,7 @@ fn built_in() -> Library {
     }
 }
 
-#[path = "../../../assets/materials/curated.rs"]
+#[path = "../inputs/assets/materials/curated.rs"]
 mod curated;
 
 /// A curated file: its entry id, the local id of the built-in appearance it looks like, and its card.

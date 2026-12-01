@@ -458,9 +458,14 @@ fn the_built_in_library_has_fixed_ids_and_todays_values() {
     // Each entry names its table, with the licence ATTRIBUTION.md gives that table.
     assert!(usable.iter().all(|e| e.provenance.license == "MIT OR Apache-2.0"));
     let from = |source: &str| usable.iter().filter(|e| e.provenance.source_url.as_deref() == Some(source)).count();
-    let starters = from("assets/appearances/starter_pack.rs");
+    let starters = from("crates/doc/embedded/assets/appearances/starter_pack.rs");
     assert_eq!(
-        [from("assets/materials/library.rs"), from("assets/appearances/library.rs"), from("assets/appearances/opaque_finishes.rs"), starters],
+        [
+            from("crates/doc/embedded/assets/materials/library.rs"),
+            from("crates/doc/embedded/assets/appearances/library.rs"),
+            from("crates/doc/embedded/assets/appearances/opaque_finishes.rs"),
+            starters,
+        ],
         [14, solidcraft_doc::appearance::LIBRARY.len(), solidcraft_doc::appearance::OPAQUE_FINISHES.len(), 34]
     );
     // Written out, not read from the starter pack: renaming a preset there must fail here. The pack's usable presets
@@ -558,7 +563,7 @@ fn the_built_in_library_has_fixed_ids_and_todays_values() {
     // Today's values for the 14 old names, exactly.
     let materials: Vec<(&str, f64, Option<([u8; 3], f64)>)> = usable
         .iter()
-        .filter(|e| e.provenance.source_url.as_deref() == Some("assets/materials/library.rs"))
+        .filter(|e| e.provenance.source_url.as_deref() == Some(OLD_MATERIALS))
         .filter_map(|e| match &e.definition {
             Definition::Material(m) => Some((m.name.as_str(), m.density_g_cm3, m.appearance.as_ref().map(|a| (a.color, a.opacity)))),
             Definition::Appearance(_) => None,
@@ -733,7 +738,7 @@ fn the_old_built_in_materials_keep_their_bytes_and_no_curated_name_takes_one() {
         .entries()
         .iter()
         .filter_map(|l| l.entry().ok())
-        .filter(|e| e.provenance.source_url.as_deref() == Some("assets/materials/library.rs"))
+        .filter(|e| e.provenance.source_url.as_deref() == Some(OLD_MATERIALS))
         .map(|e| (e.id.as_str(), e.revision.as_str()))
         .collect();
     assert_eq!(old, OLD_REVISIONS);
@@ -914,12 +919,12 @@ fn a_card_quotes_its_source_only_in_short_passages() {
     }
 }
 
-/// The list and the folder agree: each file in `assets/materials/curated/` is listed once, in
+/// The list and the folder agree: each file in `crates/io/inputs/assets/materials/curated/` is listed once, in
 /// order, under its own id, with its own contents.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_curated_list_names_every_file_in_its_folder() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials/curated");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("inputs/assets/materials/curated");
     let mut files: Vec<String> =
         std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |d| d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect());
     files.sort_unstable();

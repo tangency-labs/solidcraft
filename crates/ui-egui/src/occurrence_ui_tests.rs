@@ -24,7 +24,7 @@ fn unground_joint_issues_reach_status_and_messages_in_the_saved_language() {
         let locale = solidcraft_ui_text::Locale::for_language(language);
         let expected: Vec<String> = [("Foot joint", "the face no longer exists"), ("Brace joint", "the other joints give a different placement")]
             .iter()
-            .map(|(joint, reason)| locale.format("joint.unground_issue", &[("occurrence", "Part:1"), ("joint", joint), ("reason", reason)]))
+            .map(|(joint, reason)| tr!(locale, "joint.unground_issue", occurrence = "Part:1", joint = joint, reason = reason))
             .collect();
         assert_eq!(h.app.session.log.iter().skip(1).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
         assert_eq!(h.app.messages.iter().map(|m| (&m.text, m.error)).collect::<Vec<_>>(), expected.iter().map(|m| (m, false)).collect::<Vec<_>>());
@@ -216,8 +216,8 @@ fn component_origin_datums_are_drawn_like_the_design_origin() {
     h.step(&json!({"click":{"handle":format!("fold:occurrence:{occurrence}")}})).unwrap();
     h.step(&json!({"click":{"handle":format!("fold:o:{occurrence}/origin")}})).unwrap();
     h.step(&json!({"click":{"handle":format!("eye:o:{occurrence}/origin")}})).unwrap();
-    let size = crate::selection::origin_size(h.app.cam.half_height());
     let at = Vec3::new(20., 30., 40.);
+    let size = crate::viewport::origin_axis_size_at(&h.app, at);
     for (name, _, q) in crate::viewport::construction_quads(&h.app) {
         assert!(q[0].dist(at) < 1e-8, "{name} starts at the placement's origin, not a square around it");
         assert!((q[1].dist(at) - size).abs() < 1e-8, "{name} spans one origin size along its own axis");
@@ -1011,7 +1011,7 @@ fn dragging_a_sketch_onto_a_part_moves_it_when_another_is_named_like_its_id() {
     let other = h.app.run("sketch.create", json!({"name":"Other","plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.finish_sketch();
     h.app.run("timeline.rename", json!({"feature": other, "name": dragged.to_string()})).unwrap();
-    super::apply_drop(&mut h.app, super::DropAction::Component { to: component, folder: "sketches", keys: vec![dragged.to_string()] });
+    super::apply_drop(&mut h.app, super::DropAction::Component { to: component, folder: "sketches", keys: vec![dragged.to_string()], path: None });
     assert_eq!(h.app.session.doc.feature(dragged).unwrap().component, component);
     assert_eq!(h.app.session.doc.feature(other).unwrap().component, 0);
 }

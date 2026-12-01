@@ -104,6 +104,30 @@ pub enum TrimTarget<'a> {
     },
     /// A plane.
     Plane(&'a Plane),
+    /// A point: the end cut square to the member through it.
+    Point(Vec3),
+    /// A line through `at` along `along`: the end cut in the plane through it nearest square to
+    /// the member ([`MemberRefusal::RunsAlong`] when it runs along the member).
+    Line {
+        /// A point on the line.
+        at: Vec3,
+        /// Its direction (any length).
+        along: Vec3,
+    },
+}
+
+/// Where a member is run on to be coped to a body ([`Frames::member_run_on`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunOn {
+    /// The end (0 the start, 1 the end) run on.
+    pub which: usize,
+    /// Its square cut past the body's box, its normal out of the member.
+    pub cut: Cut,
+    /// A point of the member's material to keep: the piece holding it is the member coped.
+    pub keep: Vec3,
+    /// A point of the run-on material past the box: a cope that left it in the kept piece did
+    /// not cut across the member.
+    pub past: Vec3,
 }
 
 /// A gusset's support or plate refused with the kernel's reason, or the kernel's own error.
@@ -168,6 +192,22 @@ pub trait Frames: Backend {
         targets: &[TrimTarget<'_>],
         gap: f64,
     ) -> Result<[Option<Cut>; 2], TrimRefusal>;
+    /// The end of `member` (now cut at `ends`) run on past a body whose box runs `lo` to `hi`,
+    /// to be coped to it: the end nearer the box, or the one `end` asks for, a section's reach
+    /// past it. `inside` is a point of the section's material, in its own coordinates.
+    fn member_run_on(
+        &self,
+        member: &MemberData,
+        ends: &[Option<Plane>; 2],
+        end: End,
+        lo: Vec3,
+        hi: Vec3,
+        inside: Vec2,
+    ) -> Result<RunOn, MemberRefusal>;
+
+    /// How far to move copies of a target a member is coped to, so that together they stand
+    /// `gap` off its flat faces (unit outward `normals`) and fill the corners between them.
+    fn cope_gap_moves(&self, normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]>;
 
     /// The plane a gusset support's faces share: `candidate` when it is the first, else `first`
     /// when `candidate` lies on it (within `tolerance`, for a body of `size`).

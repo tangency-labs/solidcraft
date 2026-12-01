@@ -576,6 +576,20 @@ fn the_status_names_what_fell_back_and_looks_for_nothing() {
     );
 }
 
+#[test]
+fn hole_callout_symbols_are_searchable_paper_text_without_installed_fonts() {
+    let callout = "⌴ Ø12 ↧ 4\n⌵ Ø10 × 90°";
+    let style = TextStyle::default();
+    let (runs, fonts) = mixed(paper_text_in(&[], callout, None, "", AT, 5.0, 0.0, &style).unwrap().unwrap());
+    let symbols = fonts.iter().find(|font| font.postscript_name == "SolidCraftDrawingSymbols").unwrap();
+    assert_eq!(symbols.embed, Embed::Subset);
+    assert_eq!(symbols.glyphs.len(), 3);
+    assert!(symbols.glyphs.values().all(|glyph| !glyph.outline.is_empty()));
+    let text: String = runs.iter().filter(|run| run.font == symbols.id).map(|run| run.text.as_str()).collect();
+    assert_eq!(text, "⌴↧⌵");
+    assert!(fonts.iter().any(|font| font.family == "Liberation Sans"));
+}
+
 /// No font folders, as in the browser: each script the web covers waits for its own font, is set by
 /// it once it comes, and is refused by name while its fetch has failed. Han takes the font of whose
 /// Han the text wants, as on the desktop. A text in two scripts waits for both. The one test, as the

@@ -70,7 +70,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MidpointParams>(), &["a", "b", "if_redundant", "line", "point", "sketch"]);
     assert_keys(input_schema_for::<ParallelParams>(), &["a", "b", "if_redundant", "sketch"]);
     assert_keys(input_schema_for::<PerpendicularParams>(), &["a", "b", "if_redundant", "sketch"]);
-    assert_keys(input_schema_for::<SymmetryParams>(), &["a", "b", "line", "point", "sketch"]);
+    assert_keys(input_schema_for::<SymmetryParams>(), &["a", "b", "line", "mode", "point", "sketch"]);
     assert_keys(input_schema_for::<TangentParams>(), &["a", "b", "if_redundant", "sketch"]);
 }
 
@@ -234,11 +234,11 @@ fn the_types_read_each_key_as_the_handlers_do() {
     assert_eq!((p.curves.map(|c| c.0), p.a, p.b, p.if_redundant), (Some(vec!["c1".into(), "c2".into()]), None, None, None));
     assert_eq!(
         whole_message(parse::<EqualParams>(json!({"curves": ["c1"]})).map(|_| ()).unwrap_err()),
-        "`curves` must list 2 to 200 lines or circles/arcs"
+        "`curves` must list 2 to 200 lines, circles/arcs or ellipses"
     );
     assert_eq!(
         whole_message(parse::<EqualParams>(json!({"curves": null, "a": "l1", "b": "l2"})).map(|_| ()).unwrap_err()),
-        "`curves` must list 2 to 200 lines or circles/arcs"
+        "`curves` must list 2 to 200 lines, circles/arcs or ellipses"
     );
     assert_eq!(
         whole_message(parse::<EqualParams>(json!({"curves": ["c1", 7]})).map(|_| ()).unwrap_err()),

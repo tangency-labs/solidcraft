@@ -272,23 +272,17 @@ fn read_line(r: &mut impl BufRead, max: usize) -> std::io::Result<Option<Vec<u8>
             if available.is_empty() {
                 return Ok((!line.is_empty()).then_some(line));
             }
-            match available.iter().position(|b| *b == b'\n') {
-                Some(i) => {
-                    line.extend_from_slice(available.get(..i).unwrap_or(&[]));
-                    (true, i + 1)
-                }
-                None => {
-                    line.extend_from_slice(available);
-                    (false, available.len())
-                }
+            let newline = available.iter().position(|b| *b == b'\n');
+            let len = newline.unwrap_or(available.len());
+            if len > max.saturating_sub(line.len()) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request too large"));
             }
+            line.extend_from_slice(&available[..len]);
+            (newline.is_some(), len + usize::from(newline.is_some()))
         };
         r.consume(used);
         if done {
             return Ok(Some(line));
-        }
-        if line.len() > max {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request too large"));
         }
     }
 }
@@ -1743,6 +1737,22 @@ mod tests {
         let e = read_line(&mut r, MAX_LINE).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(e.to_string().contains("request too large"), "{e}");
+    }
+
+    #[test]
+    fn newline_terminated_lines_obey_the_cap() {
+        for capacity in [4, 8, 32] {
+            for (line, accepted) in [("12345678", true), ("123456789", false)] {
+                let input = format!("{line}\n");
+                let mut reader = BufReader::with_capacity(capacity, input.as_bytes());
+                let result = read_line(&mut reader, 8);
+                if accepted {
+                    assert_eq!(result.unwrap().unwrap(), line.as_bytes());
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+                }
+            }
+        }
     }
 
     /// Ordinary framing: lines split on newlines, blank lines kept, no trailing newline needed.

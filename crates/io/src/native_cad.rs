@@ -655,7 +655,7 @@ fn traced_records(
     } else {
         assembly::placed(ir, product, unplaced, &layers, &mut warnings)
     };
-    (ImportRecords { bodies, tree, warnings, system: system.to_string() }, origins)
+    (ImportRecords::new(bodies, tree, warnings, system.to_string()), origins)
 }
 
 /// `records` with each B-rep the kernel cannot build replaced by the mesh the file shows it with,
@@ -676,6 +676,7 @@ fn meshes_for_refused(
         .filter(|i| i.kind == solidcraft_kernel::IssueKind::NotImported)
         .filter_map(|i| Some((usize::try_from(i.item?).ok()?, i.detail.clone())))
         .collect();
+    let mut changed = false;
     for (k, why) in refused {
         let (Some(r), Some(origin)) = (records.bodies.get_mut(k), origins.get(k)) else { continue };
         if r.copy_of.is_some() || r.brep.is_none() {
@@ -693,6 +694,10 @@ fn meshes_for_refused(
         r.sheet = false;
         r.paint = r.paint.take().map(|p| solidcraft_kernel::Paint { faces: Vec::new(), ..p });
         records.warnings.push(format!("{why}; it came in as the mesh the file shows it with"));
+        changed = true;
+    }
+    if changed {
+        records.invalidate_digest();
     }
     records
 }
@@ -1195,6 +1200,161 @@ mod convert {
         }
     }
 
+    /// Restate in `ir` the surfaces of extrusion and of revolution cadmpeg's FreeCAD reader keeps
+    /// in their source form, which its STEP writer has no entity for (it samples them as B-splines
+    /// or, where it cannot, leaves their faces out), as the linear sweep and the axis revolution it
+    /// writes exactly: an extrusion whose directrix runs its own way, and a whole turn whose angle
+    /// is its first parameter. Others stay as they are.
+    pub(super) fn restate_swept_surfaces(ir: &mut CadIr) {
+        use cadmpeg_ir::geometry::ProceduralSurfaceDefinition as D;
+        use cadmpeg_ir::geometry::surface_payloads::{AxisRevolutionSurfaceConstruction, LinearSweepSurfaceConstruction};
+        for surface in &mut ir.model.procedural_surfaces {
+            let restated = match surface.definition() {
+                D::Extrusion(c) if !c.revision_form().and_then(|f| f.flags.first().copied()).unwrap_or(false) => {
+                    LinearSweepSurfaceConstruction::try_new(c.directrix().clone(), c.direction().get()).ok().map(D::LinearSweep)
+                }
+                D::Revolution(c)
+                    if *c.transposed()
+                        && c.angular_parameter_interval().is_none()
+                        && c.revision_form().is_none()
+                        && c.angular_interval().lower().abs() <= 1e-12
+                        && (c.angular_interval().upper() - std::f64::consts::TAU).abs() <= 1e-12 =>
+                {
+                    Some(D::AxisRevolution(AxisRevolutionSurfaceConstruction::from_parts(c.directrix().clone(), c.axis_origin(), c.axis_direction())))
+                }
+                _ => None,
+            };
+            if let Some(d) = restated {
+                surface.edit_definition(|old| *old = d);
+            }
+        }
+    }
+
+    /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
+    /// own conversion does, adding its findings to `warnings`. A model that fails only for the
+    /// loose edges and points a body with faces also lists (a FreeCAD compound that holds a solid
+    /// and, again, some of the solid's own edges) has those left out, with a warning: the solids
+    /// are what is imported. Otherwise an invalid model is refused, naming its errors.
+    pub(super) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], warnings: &mut Vec<String>) -> Result<(), String> {
+        let check = |ir: &CadIr| -> Result<cadmpeg_ir::report::check::ValidationReport, String> {
+            let policy = policy();
+            let arena = DecodeArena::new();
+            let ctx = DecodeContext::for_loaded_input(&arena, &policy, bytes.len() as u64).map_err(|e| e.to_string())?;
+            let validation = validate_neutral_for_decode(&ctx, ir, Vec::new()).map_err(|e| e.to_string())?;
+            ctx.finish_session().map_err(|e| e.to_string())?;
+            Ok(validation)
+        };
+        let mut validation = check(ir)?;
+        if !validation.is_ok() {
+            let left_out = drop_loose_shells(ir);
+            if !left_out.is_empty() {
+                let retry = check(ir)?;
+                if retry.is_ok() {
+                    warnings.extend(left_out.iter().map(|(body, n)| {
+                        let body = body.as_deref().map_or_else(|| "a body".to_string(), |b| format!("body '{b}'"));
+                        format!("{name}: {n} loose edges and points of {body} left out; the file lists them beside the body's faces, and only its solids are imported")
+                    }));
+                }
+                validation = retry;
+            }
+        }
+        warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
+        if !validation.is_ok() {
+            let mut errors: Vec<&str> = Vec::new();
+            for f in validation.findings.iter().filter(|f| f.severity >= cadmpeg_ir::report::Severity::Error) {
+                if !errors.contains(&f.message.as_str()) {
+                    errors.push(&f.message);
+                }
+            }
+            return Err(format!("{name}: the {format} model is invalid ({} errors: {})", validation.error_count(), errors.join("; ")));
+        }
+        Ok(())
+    }
+
+    /// Leave out of `ir` the shells without faces (wire edges and free vertices) of each body that
+    /// also has shells with faces, with the edges and points only they held, and the regions left
+    /// with no shell, and say what each body touched is then: for each, its name and how many loose
+    /// edges and points went.
+    fn drop_loose_shells(ir: &mut CadIr) -> Vec<(Option<String>, usize)> {
+        use std::collections::HashSet;
+        let faced: HashSet<&str> = ir.model.shells.iter().filter(|s| !s.faces().is_empty()).map(|s| s.region.as_str()).collect();
+        let solid_bodies: HashSet<String> =
+            ir.model.regions.iter().filter(|r| faced.contains(r.id.as_str())).map(|r| r.body.as_str().to_string()).collect();
+        let in_solid_body: HashSet<String> =
+            ir.model.regions.iter().filter(|r| solid_bodies.contains(r.body.as_str())).map(|r| r.id.as_str().to_string()).collect();
+        let loose = |s: &cadmpeg_ir::topology::Shell| s.faces().is_empty() && in_solid_body.contains(s.region.as_str());
+        let gone: HashSet<String> = ir.model.shells.iter().filter(|s| loose(s)).map(|s| s.id.as_str().to_string()).collect();
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        let members: std::collections::HashMap<&str, usize> = ir
+            .model
+            .shells
+            .iter()
+            .filter(|s| gone.contains(s.id.as_str()))
+            .map(|s| (s.id.as_str(), s.wire_edges().len() + s.free_vertices().len()))
+            .collect();
+        let mut per_body: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for r in ir.model.regions.iter().filter(|r| r.shells.iter().any(|s| gone.contains(s.as_str()))) {
+            *per_body.entry(r.body.as_str().to_string()).or_default() += r.shells.iter().filter_map(|s| members.get(s.as_str())).sum::<usize>();
+        }
+        let gone_shells = ir.model.shells.iter().filter(|s| gone.contains(s.id.as_str()));
+        let wire_edges: HashSet<String> = gone_shells.clone().flat_map(|s| s.wire_edges()).map(|e| e.as_str().to_string()).collect();
+        let mut points: HashSet<String> = gone_shells.flat_map(|s| s.free_vertices()).map(|v| v.as_str().to_string()).collect();
+        ir.model.shells.retain(|s| !gone.contains(s.id.as_str()));
+        // What only those shells held: their edges no face runs along, and the points no edge,
+        // face or other shell still uses.
+        let faced_edges: HashSet<&str> = ir.model.coedges.iter().map(|c| c.edge.as_str()).collect();
+        let lone = |e: &cadmpeg_ir::topology::Edge| wire_edges.contains(e.id.as_str()) && !faced_edges.contains(e.id.as_str());
+        points.extend(ir.model.edges.iter().filter(|e| lone(e)).flat_map(|e| [e.start.as_str().to_string(), e.end.as_str().to_string()]));
+        let lone_edges: HashSet<String> = ir.model.edges.iter().filter(|e| lone(e)).map(|e| e.id.as_str().to_string()).collect();
+        ir.model.edges.retain(|e| !lone_edges.contains(e.id.as_str()));
+        let used: HashSet<&str> = ir
+            .model
+            .edges
+            .iter()
+            .flat_map(|e| [e.start.as_str(), e.end.as_str()])
+            .chain(ir.model.loops.iter().flat_map(|l| l.vertices().map(|v| v.as_str())))
+            .chain(ir.model.shells.iter().flat_map(|s| s.free_vertices().iter().map(|v| v.as_str())))
+            .collect();
+        let lone_points: HashSet<String> = points.into_iter().filter(|v| !used.contains(v.as_str())).collect();
+        ir.model.vertices.retain(|v| !lone_points.contains(v.id.as_str()));
+        for r in &mut ir.model.regions {
+            r.shells.retain(|s| !gone.contains(s.as_str()));
+        }
+        let empty: HashSet<String> = ir.model.regions.iter().filter(|r| r.shells.is_empty()).map(|r| r.id.as_str().to_string()).collect();
+        ir.model.regions.retain(|r| !r.shells.is_empty());
+        for b in &mut ir.model.bodies {
+            b.regions.retain(|r| !empty.contains(r.as_str()));
+        }
+        // What the body is without them: a solid where each shell it keeps is closed, every edge
+        // with a curve used twice in it, else a sheet.
+        let closed = |shell: &str| {
+            let faces: HashSet<&str> = ir.model.faces.iter().filter(|f| f.shell.as_str() == shell).map(|f| f.id.as_str()).collect();
+            let loops: HashSet<&str> = ir.model.loops.iter().filter(|l| faces.contains(l.face.as_str())).map(|l| l.id.as_str()).collect();
+            let mut uses: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            for c in ir.model.coedges.iter().filter(|c| loops.contains(c.owner_loop.as_str())) {
+                *uses.entry(c.edge.as_str()).or_default() += 1;
+            }
+            let curved = |e: &str| ir.model.edges.iter().find(|x| x.id.as_str() == e).is_some_and(|x| x.carrier.curve().is_some());
+            !uses.is_empty() && uses.iter().all(|(e, n)| *n == 2 || !curved(e))
+        };
+        let kinds: Vec<(String, cadmpeg_ir::topology::BodyKind)> = per_body
+            .keys()
+            .map(|b| {
+                let solid = ir.model.regions.iter().filter(|r| r.body.as_str() == b).flat_map(|r| r.shells.iter()).all(|s| closed(s.as_str()));
+                (b.clone(), if solid { cadmpeg_ir::topology::BodyKind::Solid } else { cadmpeg_ir::topology::BodyKind::Sheet })
+            })
+            .collect();
+        for (b, kind) in kinds {
+            if let Some(body) = ir.model.bodies.iter_mut().find(|x| x.id.as_str() == b) {
+                body.kind = kind;
+            }
+        }
+        let name = |id: &str| ir.model.bodies.iter().find(|b| b.id.as_str() == id).and_then(|b| b.name.clone());
+        per_body.into_iter().map(|(b, n)| (name(&b), n)).collect()
+    }
+
     /// Curve evaluation steps spent placing fillet and chamfer edges, at most.
     const EDGE_WORK: usize = 1 << 22;
 
@@ -1274,22 +1434,13 @@ mod convert {
         report: &cadmpeg_ir::report::decode::DecodeReport,
         bytes: &[u8],
     ) -> Result<super::RecordsRead, String> {
-        let policy = policy();
         hide_body_members(&mut ir);
         if !report.geometry_transferred() {
             return Err(format!("{name}: no geometry could be read from this {format} file"));
         }
         let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
 
-        // Validate the neutral model, as cadmpeg's own conversion does.
-        let arena = DecodeArena::new();
-        let ctx = DecodeContext::for_loaded_input(&arena, &policy, bytes.len() as u64).map_err(|e| e.to_string())?;
-        let validation = validate_neutral_for_decode(&ctx, &ir, Vec::new()).map_err(|e| e.to_string())?;
-        ctx.finish_session().map_err(|e| e.to_string())?;
-        warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
-        if !validation.is_ok() {
-            return Err(format!("{name}: the {format} model is invalid ({} errors)", validation.error_count()));
-        }
+        validated(name, format, &mut ir, bytes, &mut warnings)?;
 
         let product = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
         // The program that wrote the file, named as SolidCraft's own reader names it.
@@ -1360,7 +1511,7 @@ mod convert {
             global.extend_from_slice(&line);
             global.push(b'\n');
         }
-        solidcraft_kernel::iges_native_system(&crate::step_text(&global))
+        solidcraft_kernel::iges_native_system_bytes(&global, &crate::iges_decoder(&global))
     }
 
     /// Bytes written as two hexadecimal digits each (cadmpeg's native byte payloads).

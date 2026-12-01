@@ -4,7 +4,8 @@
 //! [`Error`]s. The parts are never changed or merged into.
 //!
 //! So far a joint is a straight edge between two planes in an inside corner of one body, sized
-//! by its two legs; one sagitta gives every bead of a call its profile (one call, one weld).
+//! by its two legs, on a solid or a sheet; one sagitta gives every bead of a call its profile
+//! (one call, one weld).
 
 use solidcore::blend::weld_bead::beads_apart;
 use solidcore::error::{FitMeasure, TargetEdge};
@@ -21,10 +22,13 @@ use crate::{Error, FitKind, Result};
 #[non_exhaustive]
 pub enum Joint {
     /// Edge `edge` (its index in the body's native edge list) of `bodies[body]`: straight,
-    /// between two planes, in an inside corner. `legs` run from the edge to the bead's toes,
-    /// the first along face `along` (its index in the body's native face list, one of the
-    /// edge's two faces) when given, else along the face the kernel takes first. Each joint's
-    /// `along` is its own: it never orders another joint's legs.
+    /// between two planes, in an inside corner. The bead lies between the two faces `faces`
+    /// (their indices in the body's native face list, two different faces of the edge) when
+    /// given, else between the edge's two faces, in the angle under 180 degrees between them
+    /// (on a sheet as on a solid). `legs` run from the edge to the bead's toes, the first
+    /// along the first face (with no `faces`, along the face the kernel takes first). An edge
+    /// with more than two faces (a T of sheets) needs `faces`. Each joint's `faces` are its
+    /// own: they never order another joint's legs.
     Edge {
         /// The body's index in the call's `bodies`.
         body: usize,
@@ -32,8 +36,8 @@ pub enum Joint {
         edge: usize,
         /// The legs, each finite, positive and at most [`MAX_SIZE`].
         legs: [f64; 2],
-        /// The face the first leg runs along.
-        along: Option<usize>,
+        /// The two faces the bead lies between, the first leg's first.
+        faces: Option<[usize; 2]>,
     },
 }
 
@@ -54,8 +58,10 @@ pub enum Joint {
 /// (none at or above the body's resolution, eight times its tolerance);
 /// [`Error::BlendFailed`] with the kernel's statement for joints it does not build yet (two
 /// beads meeting at a vertex, an edge not straight between two planes, an obtuse toe) and a
-/// leg below the body's resolution; [`Error::Refused`] for an edge listed twice or not in an
-/// inside corner and an `along` that is not one of its edge's faces; the kernel's other errors.
+/// leg below the body's resolution; [`Error::Refused`] for an edge listed twice, `faces` that
+/// are not two different faces of the edge, no `faces` on an edge with more than two, an edge
+/// not in an inside corner between its two faces and another face standing in their corner;
+/// the kernel's other errors.
 pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Body>> {
     let leg_ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let distinct = bodies
@@ -118,14 +124,11 @@ fn on_body(
     on: &[(usize, Joint)],
     sagitta: f64,
 ) -> solidcore::Result<Result<Vec<Body>>> {
-    let (mut edges, mut sizes, mut along) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut edges, mut sizes, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
     for &(
         _,
         Joint::Edge {
-            edge,
-            legs,
-            along: face,
-            ..
+            edge, legs, faces, ..
         },
     ) in on
     {
@@ -134,15 +137,15 @@ fn on_body(
         };
         edges.push(e);
         sizes.push(ChamferSize::Distances(legs));
-        along.push(match face {
-            Some(f) => match b.face_list().get(f) {
-                Some(&f) => Some(f),
-                None => return Ok(Err(Error::Argument)),
+        pairs.push(match faces {
+            Some([f, g]) => match (b.face_list().get(f), b.face_list().get(g)) {
+                (Some(&f), Some(&g)) => Some([f, g]),
+                _ => return Ok(Err(Error::Argument)),
             },
             None => None,
         });
     }
-    let beads = match beads_apart(k, b, &edges, &sizes, sagitta, &along) {
+    let beads = match beads_apart(k, b, &edges, &sizes, sagitta, &pairs) {
         Ok(beads) => beads,
         Err(e) => return refused(k, b, e).map(Err),
     };

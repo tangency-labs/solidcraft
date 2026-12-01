@@ -1,4 +1,5 @@
 [package]
+include = ["**"]
 name = "solidcraft-kernel"
 description = "SolidCraft B-rep kernel boundary: solids, extrude/revolve/booleans/fillets, meshes, measures and STEP, behind our own API (implemented with solidcore)"
 version.workspace = true
@@ -9,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-kernel-services = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-ops = { workspace = true }
 solidcore-tess = { workspace = true }
@@ -23,6 +25,7 @@ solidcore-cadir = { workspace = true }
 cadmpeg-ir = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 spade = { workspace = true }
@@ -52,3 +55,8 @@ solidcore-profile = ["solidcraft-smlib/solidcore-profile"]
 # (docs/kernel-support.md): the operations it takes go to it, the rest stay on solidcore.
 # Off by default; no build we ship, no release and no CI job turns it on.
 backend-occt = ["dep:occt-capi"]
+# solidcore held as if it were another kernel, for measurement only (docs/design/kernel-layer.md
+# §12): with SOLIDCRAFT_KERNEL=loopback every solid body solidcore makes is held behind the
+# held-body handle, its record made only when read, and every read counted. Without the
+# variable it changes nothing. Off by default; no build we ship turns it on.
+backend-loopback = []

@@ -32,7 +32,7 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<SplitFaceParams>(),
-        &["body", "body_name", "body_names", "faces", "loops", "name", "participants", "plane", "sketch", "tool"],
+        &["body", "body_name", "body_names", "direction", "faces", "loops", "name", "participants", "plane", "sketch", "tool", "wires"],
     );
 }
 

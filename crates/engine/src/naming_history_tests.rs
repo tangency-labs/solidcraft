@@ -167,6 +167,57 @@ fn edges_numbered_between_two_faces_are_not_all_taken_for_the_one_left_there() {
     assert_eq!(chamfered(&s), [true; 3]);
 }
 
+/// The design of [`edges_numbered_between_two_faces_are_not_all_taken_for_the_one_left_there`]
+/// (its channel joining the pockets' floors) with its chamfer on one edge only, stored as
+/// `edge_name` and picked at `pick`, opened again.
+fn pocket_chamfer_reopened(edge_name: &str, pick: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, -5], "p1": [9, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PocketSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 12, "name": "Row"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ChannelSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, 3], "p1": [33, 9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "ChannelSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Channel"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[18, 0, 5]], "distance": 1, "name": "Chamfer"}));
+    let (block, pocket) = (id(&s, "Block"), id(&s, "Pocket"));
+    let edge_name = edge_name.replace("{block}", &block.to_string()).replace("{pocket}", &pocket.to_string());
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let chamfer = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Chamfer").expect("the chamfer");
+    chamfer["edge_names"] = json!([edge_name]);
+    chamfer["edges"] = json!([pick]);
+    Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+}
+
+/// A design saved before #22623 can number pieces of an edge past the last one a build makes
+/// now: where a boolean left a counterbore's rim in fifteen pieces, each named for the top and
+/// the counterbore's wall and told apart only by a number along where they lie, the boolean now
+/// merges what it cut apart and leaves fewer, and a chamfer saved on piece 14 found no edge.
+/// Three pocket edges between the block's front wall and the floor a channel joins stand in for
+/// the rim's pieces here: a chamfer saved on edge `~7` of them, picked partway along the middle
+/// pocket's edge, chamfers that edge, the one its pick lies on, and no other. A pick on none of
+/// them, or on an edge between other faces, says nothing, and the chamfer asks for its edge again.
+#[test]
+fn a_numbered_edge_past_the_last_piece_is_the_piece_its_pick_lies_on() {
+    let chamfered = |s: &Session| [6.0, 17.0, 30.0].map(|x| !solid_at(s, [x, 0.2, 4.8]));
+    let saved = "F{block}:side:l1|F{pocket}:top~7";
+
+    let s = pocket_chamfer_reopened(saved, [17.0, 0.0, 5.0]);
+    assert_eq!(error(&s, "Chamfer"), None);
+    assert_eq!(chamfered(&s), [false, true, false]);
+
+    // Between the pockets, on the front wall's top edge (another pair of faces), and in the
+    // middle of the front wall (on no edge): nothing tells which piece was meant.
+    for pick in [[12.0, 0.0, 10.0], [12.0, 0.0, 7.0]] {
+        let s = pocket_chamfer_reopened(saved, pick);
+        assert!(reselect(&s, "Chamfer").is_some_and(|name| name.ends_with("~7")), "{pick:?}: {:?}", error(&s, "Chamfer"));
+        assert_eq!(chamfered(&s), [false; 3], "{pick:?}");
+    }
+}
+
 #[test]
 fn a_blend_follows_its_named_edge_to_a_moved_lid_instead_of_the_body_below() {
     for (command, size, removed) in [("solid.fillet", "radius", (4.0 - std::f64::consts::PI) * 5.0), ("solid.chamfer", "distance", 2.0 * 5.0)] {
@@ -1032,6 +1083,55 @@ fn a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on(
     let (com, cylinders) = lid_rounds(&turned, &[]);
     assert!((com - 20.453).abs() < 1e-3, "centre of mass z {com}");
     assert!(at_z(&cylinders, 18.59), "{cylinders:?}");
+}
+
+/// #23819: a placement of another body cannot change which saved lid edge is rounded.
+#[test]
+fn an_unrelated_body_mirror_does_not_disable_a_saved_rounds_repick() {
+    let base: Value = serde_json::from_str(include_str!("../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
+    let (expected, _) = lid_rounds(&base, &[]);
+    for before in [44, 45] {
+        let mut script = base.clone();
+        let commands = script["commands"].as_array_mut().unwrap();
+        let at = commands.iter().position(|c| c["params"]["feature"]["id"] == before).unwrap();
+        commands.insert(
+            at,
+            json!({"command": "timeline.add", "params": {"feature": {
+            "centred": true, "corner": [200.0, 0.0, 5.0], "height": "10", "id": 90,
+            "length": "10", "name": "Dummy", "operation": "new_body", "body_names": ["Dummy"],
+            "suppressed": false, "type": "box", "width": "10"}}}),
+        );
+        commands.insert(
+            at + 1,
+            json!({"command": "timeline.add", "params": {"feature": {
+            "bodies": ["Dummy"], "body_names": ["Dummy (2)"], "features": [], "id": 91,
+            "name": "DummyMirror", "plane": {"name": "YZ", "type": "origin"}, "suppressed": false, "type": "mirror"}}}),
+        );
+        let (actual, _) = lid_rounds(&script, &[]);
+        // The disjoint dummy and its copy contribute no material to Lid: its exact mass
+        // moment and volume, hence their ratio, must equal the run without those bodies.
+        assert!((actual - expected).abs() < 1e-9, "before {before}: {actual} != {expected}");
+    }
+}
+
+/// A placement of the picked body still overrides a saved box that happens not to change.
+#[test]
+fn the_lids_own_move_still_disables_a_saved_rounds_repick() {
+    let base: Value = serde_json::from_str(include_str!("../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
+    let (expected, _) = lid_rounds(&base, &[]);
+    let mut turned = lid_round_at(&base, "F44:side:l1|F44:top#2", [0.0, -37.1, 23.4]);
+    let commands = turned["commands"].as_array_mut().unwrap();
+    let at = commands.iter().position(|c| c["params"]["feature"]["id"] == 45).unwrap();
+    commands.insert(
+        at,
+        json!({"command": "timeline.add", "params": {"feature": {
+        "bodies": ["Lid"], "id": 50, "name": "TurnLid", "translate": ["0", "0", "0"], "rotate_axis": [0.0, 1.0, 0.0],
+        "origin": ["0", "0", "20.4 mm"], "angle": "180 deg", "suppressed": false, "type": "move"}}}),
+    );
+    let (actual, _) = lid_rounds(&turned, &[]);
+    // Rotation about z=20.4 maps each mass element's z to 40.8-z, so its centroid
+    // is the reflection of the base run's top round when the stored name follows the body.
+    assert!((actual - (40.8 - expected)).abs() < 1e-9, "{actual} != {}", 40.8 - expected);
 }
 
 /// A rod (radius 3 about y 15, z 10, from x 10 to 30) through a plate joined over it, from z 8 to

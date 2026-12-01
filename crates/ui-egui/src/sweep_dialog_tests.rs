@@ -231,7 +231,7 @@ fn a_sweep_path_curve_deleted_from_its_sketch_can_be_picked_again() {
     // The user opens the sweep and picks the guide curve again, in R.
     h.step(&json!({"call":"ui.editFeature","params":{"feature":"Swept"}})).unwrap();
     h.frames(8);
-    let hit = Hit::SketchCurve { sketch: other, id: "l1".into(), straight: true, point: Vec3::ZERO };
+    let hit = Hit::SketchCurve { sketch: other, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None };
     let d = h.app.dialog.as_mut().unwrap();
     d.active = 1;
     let pick = d.candidate_on(&h.app.session, &hit, None).expect("the line of R is a valid path pick");
@@ -487,6 +487,34 @@ fn edge_chain_inputs_offer_tangent_chain() {
             let want = if labels.contains(&inp.label) { Some(false) } else { None };
             assert_eq!(inp.chain, want, "{command}: {}", inp.label);
         }
+        h.app.dialog = None;
+    }
+}
+
+#[test]
+fn double_click_selects_connected_sweep_path_curves() {
+    let mut h = Harness::new();
+    let profile = setup(&mut h);
+    h.app.run("sketch.create", json!({"plane":"XZ","name":"Chain"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[0,-20],[10,-40]],"ids":["seg1","seg2"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[60,0],[60,10]],"ids":["lone"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Chain").unwrap().id;
+    assert!(h.app.session.active_sketch.is_none());
+    for command in ["solid.sweep", "surface.sweep"] {
+        h.step(&json!({"call":"ui.start","params":{"command":command}})).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Profile { sketch: profile, index: 0 }];
+        d.active = 1;
+        h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "seg1".into(), straight: true, point: Vec3::ZERO, ink_frame: None });
+        assert!(crate::sketch_modify_ui::double_click_entities(&mut h.app), "{command}");
+        let items = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        assert_eq!(items.len(), 2);
+        for id in ["seg1", "seg2"] {
+            assert!(items.contains(&crate::selection::curve_pick(id, sketch, h.app.session.active_sketch)));
+        }
+        assert!(crate::sketch_modify_ui::double_click_entities(&mut h.app));
+        assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty());
         h.app.dialog = None;
     }
 }

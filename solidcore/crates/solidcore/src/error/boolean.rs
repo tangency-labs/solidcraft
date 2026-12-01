@@ -344,6 +344,38 @@ pub enum BooleanFailure {
         /// The code.
         code: i64,
     },
+    /// In a two-B-rep boolean, an intersection curve classified as running along an edge lies
+    /// so far from it that covering the gap would give the edge a tolerance at or past
+    /// [`crate::geom::tol::LARGE_SMALL_SIZE_RATIO`] times the result's body tolerance, the edge
+    /// tolerance pointer test 59 refuses (`docs/validity-and-tolerances.md` §5.1). The curve does
+    /// not run along the edge; growing the edge would close the intersection loop there across a
+    /// gap and classify faces across it, so the merge is refused instead. The values stay in
+    /// the fields; the message carries none, and is the one [`Self::LOOP_LEFT_OPEN`] of both
+    /// refusals of an open loop, so it reads the same on every platform. Class `failed`.
+    EdgeMergeOverreaches {
+        /// The tolerance covering the gap would need.
+        needed: f64,
+        /// The check's limit it reaches.
+        limit: f64,
+    },
+    /// The intersection loop is left open, and a face of one operand, classified at one
+    /// common edge with the faces flooded from it, has a point on the other side of the other
+    /// operand's boundary, found off another common edge, `edge`, where its radial sector
+    /// gives the other class
+    /// (`docs/booleans.md` §8, "an intersection loop stays open across a cut"): the flood
+    /// crossed a gap in the cut, so its class is wrong for part of the set. The face and edge
+    /// stay in the fields; the message names neither, and is the one [`Self::LOOP_LEFT_OPEN`] of
+    /// both refusals of an open loop, so it reads the same however the B-rep's arenas are
+    /// numbered and whichever refusal a platform reaches first. Class `failed`.
+    LoopLeftOpenAcrossCut {
+        /// The face, of the operand the B-rep the operation edits stands for when `in_other`
+        /// is false, else of the other operand.
+        face: FaceId,
+        /// The common edge, of the same operand, whose sector disagrees.
+        edge: crate::topology::EdgeId,
+        /// Whether the face and edge are the other operand's.
+        in_other: bool,
+    },
     /// A shell vertex of one operand classifies to no region of the other: it lies on the
     /// other's boundary (a face, an edge or a vertex) or the classification found nothing.
     VertexInNoRegion,
@@ -358,6 +390,16 @@ pub enum BooleanFailure {
 }
 
 impl BooleanFailure {
+    /// Not upstream (#23570): the one message of both refusals of a loop left open across the
+    /// cut ([`Self::EdgeMergeOverreaches`], [`Self::LoopLeftOpenAcrossCut`]). Which of the two
+    /// a cut reaches first can hang on a discrete decision of the merge that platforms' maths
+    /// libraries take differently (whether one interval is classified along an edge), while
+    /// both refuse the same wrong result; so the message is one, and the variants and their
+    /// fields tell them apart.
+    pub const LOOP_LEFT_OPEN: &'static str = "the intersection loop is left open across the \
+        cut: the curves where the two bodies meet do not close within a tolerance the result \
+        can carry, so the faces on either side of the gap cannot take one class";
+
     /// The entity the failure names, if any.
     #[must_use]
     pub fn entity(&self) -> Option<EntityRef> {
@@ -380,6 +422,8 @@ impl BooleanFailure {
             | Self::NoSurfacesToMerge
             | Self::SliceNeedsSheet
             | Self::EdgeNotSplit
+            | Self::EdgeMergeOverreaches { .. }
+            | Self::LoopLeftOpenAcrossCut { .. }
             | Self::TreeBooleanFailed
             | Self::FaceInNoRegion
             | Self::VertexInNoRegion
@@ -419,12 +463,14 @@ impl BooleanFailure {
             | Self::Defect { .. }
             | Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
+            | Self::EdgeMergeOverreaches { .. }
             | Self::EdgeNotSplit
             | Self::EdgeRelationNotRepaired
             | Self::EmptyResult
             | Self::ExistingRelationBetter
             | Self::FaceInNoRegion
             | Self::FaceListLimit { .. }
+            | Self::LoopLeftOpenAcrossCut { .. }
             | Self::IntersectionCurveNotCopyable
             | Self::MergedVertexReaches { .. }
             | Self::NoCommonSubinterval
@@ -468,11 +514,13 @@ impl BooleanFailure {
             | Self::CoincidentEdgeCollapsed
             | Self::CoincidentEdgeEndMatesConflict
             | Self::CoincidentEdgeEndsDiffer
+            | Self::EdgeMergeOverreaches { .. }
             | Self::EdgeNotSplit
             | Self::EdgeRelationNotRepaired
             | Self::EmptyResult
             | Self::ExistingRelationBetter
             | Self::FaceInNoRegion
+            | Self::LoopLeftOpenAcrossCut { .. }
             | Self::LoopVertexUnrelated
             | Self::MergedVertexReaches { .. }
             | Self::NoCommonSubinterval
@@ -551,6 +599,9 @@ impl core::fmt::Display for BooleanFailure {
                 f,
                 "the edges split off exceed the bound of {limit} edges on an edge list"
             ),
+            Self::EdgeMergeOverreaches { .. } | Self::LoopLeftOpenAcrossCut { .. } => {
+                f.write_str(Self::LOOP_LEFT_OPEN)
+            }
             Self::EdgeNotSplit => f.write_str(
                 "the edge was not split at the parameter the intersector picked: the split \
                  finds it at an end of the edge",
@@ -688,6 +739,29 @@ impl core::fmt::Display for BooleanFailure {
 }
 
 impl crate::SolidError {
+    /// The Boolean failure this error reports, if it is one.
+    #[must_use]
+    pub fn boolean_failure(&self) -> Option<&BooleanFailure> {
+        match self {
+            Self::Failed(f) => match &f.reason {
+                super::Reason::Boolean(b) => Some(b),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// True for [`BooleanFailure::EdgeMergeOverreaches`]: the merge refused a tolerance past
+    /// the kernel's own check. Every filter that passes a cancellation on passes this on too:
+    /// a body the check refuses never becomes a result.
+    #[must_use]
+    pub fn is_edge_merge_overreach(&self) -> bool {
+        matches!(
+            self.boolean_failure(),
+            Some(BooleanFailure::EdgeMergeOverreaches { .. })
+        )
+    }
+
     /// [`crate::SolidError::Failed`] for `failure`, with its status.
     #[track_caller]
     pub(crate) fn boolean(operation: &'static str, failure: BooleanFailure) -> Self {

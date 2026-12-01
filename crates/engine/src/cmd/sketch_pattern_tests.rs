@@ -880,3 +880,228 @@ fn circular_pattern_expressions_validate_inputs_and_keep_numeric_compatibility()
         assert!(a.id == b.id && a.pos.dist(b.pos) < 1e-9, "{} moved", a.id);
     }
 }
+
+/// Where a pattern's copies stand, in slot order: the centre of each instance's first curve.
+fn copy_centres(sk: &solidcraft_sketch::Sketch) -> Vec<Vec2> {
+    sk.patterns[0].instances.iter().map(|instance| point(sk, &format!("{}.center", instance.curves[0]))).collect()
+}
+
+fn assert_centres(sk: &solidcraft_sketch::Sketch, expected: &[[f64; 2]]) {
+    let got = copy_centres(sk);
+    assert_eq!(got.len(), expected.len(), "{got:?}");
+    for (at, [x, y]) in got.iter().zip(expected) {
+        assert!(at.dist(Vec2::new(*x, *y)) < 1e-6, "{got:?} is not {expected:?}");
+    }
+}
+
+/// #23878: a sketch Rectangular Pattern direction set by Quantity and Extent, as the solid
+/// pattern's: 5 copies over 80 mm stand 20 mm apart, the extent follows a parameter, and a
+/// pattern set by Quantity and Spacing saves as it always did.
+#[test]
+fn rectangular_count_extent_spreads_copies_over_the_extent() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name":"w","expression":"100","unit":"mm"}));
+    run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[0,0],"radius":1}));
+    let plain = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":5,"spacing":10}));
+    assert!(!s.doc.to_json().contains("\"row"), "a count and spacing pattern saves nothing new");
+    let copies = ids(&plain["curves"]);
+    // The same pattern, now by its extent: the copies keep their ids and spread over 80 mm.
+    // The spacing it had is not read.
+    let out = run(&mut s, "sketch.pattern.rectangular", json!({"pattern":plain["pattern"],"distance1":"count_extent","extent1":80,"spacing":3}));
+    assert_eq!(ids(&out["curves"]), copies);
+    assert_centres(&sketch(&s), &[[20., 0.], [40., 0.], [60., 0.], [80., 0.]]);
+    check_relations(&s);
+    // An edit that leaves the type out keeps it, and the extent takes an expression.
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":out["pattern"],"extent1":"w"}));
+    assert_centres(&sketch(&s), &[[25., 0.], [50., 0.], [75., 0.], [100., 0.]]);
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":out["pattern"],"count":3}));
+    assert_centres(&sketch(&s), &[[50., 0.], [100., 0.]]);
+    assert!(!s.doc.param_users("w").is_empty());
+    let before = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    assert_centres(&sketch(&s), &[[25., 0.], [50., 0.], [75., 0.], [100., 0.]]);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.finish", json!({}));
+    // Saved and read again, the extent still follows its parameter.
+    let mut s = Session { doc: solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into(), ..Default::default() };
+    s.refresh();
+    let kind = serde_json::to_value(&s.doc.sketch(1).unwrap().patterns[0].kind).unwrap();
+    assert_eq!(kind["row"], json!({"distance":"count_extent","extent":"w"}));
+    assert!(kind.get("row2").is_none());
+    run(&mut s, "parameters.change", json!({"name":"w","expression":"120"}));
+    assert_centres(&s.world_state().unwrap().sketch(1).unwrap().sketch, &[[60., 0.], [120., 0.]]);
+    assert!(s.execute("parameters.change", &json!({"name":"w","expression":"-5"})).is_err(), "an extent below zero is refused");
+    run(&mut s, "parameters.change", json!({"name":"w","new_name":"span"}));
+    assert_eq!(serde_json::to_value(&s.doc.sketch(1).unwrap().patterns[0].kind).unwrap()["row"]["extent"], "span");
+    assert!(s.execute("parameters.change", &json!({"delete":"span"})).is_err());
+    // Back to Quantity and Spacing with no spacing given: the copies stay where the extent put
+    // them, and the spacing is what it came to.
+    run(&mut s, "sketch.edit", json!({"sketch":"Sketch1"}));
+    let pattern = sketch(&s).patterns[0].id.clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":pattern,"distance1":"count_spacing"}));
+    assert_centres(&sketch(&s), &[[60., 0.], [120., 0.]]);
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":pattern,"count":5,"spacing":10}));
+    assert_centres(&sketch(&s), &[[10., 0.], [20., 0.], [30., 0.], [40., 0.]]);
+    // One instance has no gap to spread: no copies, and no refusal.
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":pattern,"distance1":"count_extent","count":1,"extent1":80}));
+    assert!(sketch(&s).patterns[0].instances.is_empty());
+}
+
+/// #23878: the other distance types of a sketch Rectangular Pattern direction place the copies
+/// where a solid Rectangular Pattern's do: as many spacings as fit in the extent, a last copy at
+/// its end, a list of gaps used in turn, each with the alignment and Flip, and per direction.
+#[test]
+fn rectangular_spacing_extent_and_list_place_copies_by_their_gaps() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[0,0],"radius":1}));
+    let out = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"distance1":"spacing_extent","spacing":30,"extent1":80}));
+    let edit = |s: &mut Session, extra: Value| {
+        let mut params = json!({"pattern":out["pattern"]});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(s, "sketch.pattern.rectangular", params)
+    };
+    assert_centres(&sketch(&s), &[[30., 0.], [60., 0.]]);
+    let first = ids(&out["curves"]);
+    let ended = edit(&mut s, json!({"copy_at_end1":true}));
+    assert_eq!(ids(&ended["curves"])[..2], first[..]);
+    assert_centres(&sketch(&s), &[[30., 0.], [60., 0.], [80., 0.]]);
+    check_relations(&s);
+    // The spacing divides the extent: nothing to add at its end.
+    edit(&mut s, json!({"extent1":"90 mm"}));
+    assert_centres(&sketch(&s), &[[30., 0.], [60., 0.], [90., 0.]]);
+    // A list of gaps, used in turn and from the start again. The copy at the end goes with its type.
+    edit(&mut s, json!({"distance1":"count_list","count":5,"spacing_list1":[10,"20 mm",30]}));
+    assert_centres(&sketch(&s), &[[10., 0.], [30., 0.], [60., 0.], [70., 0.]]);
+    assert!(serde_json::to_value(&sketch(&s).patterns[0].kind).unwrap()["row"].get("copy_at_end").is_none());
+    check_relations(&s);
+    // Centred, the list runs out from the original the same way on both sides; flipped, the
+    // other side comes first.
+    edit(&mut s, json!({"alignment":"center"}));
+    assert_centres(&sketch(&s), &[[10., 0.], [-10., 0.], [30., 0.], [-30., 0.]]);
+    edit(&mut s, json!({"reversed":true}));
+    assert_centres(&sketch(&s), &[[-10., 0.], [10., 0.], [-30., 0.], [30., 0.]]);
+    edit(&mut s, json!({"distance1":"count_extent","extent1":80,"reversed":false}));
+    assert_centres(&sketch(&s), &[[20., 0.], [-20., 0.], [40., 0.], [-40., 0.]]);
+    edit(&mut s, json!({"alignment":"left"}));
+    assert_centres(&sketch(&s), &[[-20., 0.], [-40., 0.], [-60., 0.], [-80., 0.]]);
+    // Each direction has its own type; Spacing 2 left out is still the first direction's.
+    edit(&mut s, json!({"distance1":"count_spacing","alignment":"right","count":2,"spacing":10,"count2":3,"distance2":"count_extent","extent2":40}));
+    assert_centres(&sketch(&s), &[[0., 20.], [0., 40.], [10., 0.], [10., 20.], [10., 40.]]);
+    edit(&mut s, json!({"distance1":"count_extent","extent1":15,"distance2":"count_spacing"}));
+    assert_centres(&sketch(&s), &[[0., 20.], [0., 40.], [15., 0.], [15., 20.], [15., 40.]]);
+    let made = run(&mut s, "sketch.circle.center", json!({"id":"other","center":[0,-50],"radius":1}));
+    assert_eq!(made["curves"], json!(["other"]));
+    let follows =
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities":["other"],"count":3,"distance1":"count_extent","extent1":30,"count2":2}));
+    let sk = sketch(&s);
+    let last = ids(&follows["curves"]).last().unwrap().clone();
+    assert!(point(&sk, &format!("{last}.center")).dist(Vec2::new(30., -35.)) < 1e-6, "Spacing 2 left out is what direction 1 came to");
+    // Along a picked line the gaps are measured along it, and the copies follow a dragged
+    // original at those gaps.
+    run(&mut s, "sketch.line", json!({"points":[[0,-100],[30,-60]],"ids":["guide"]}));
+    run(&mut s, "sketch.circle.center", json!({"id":"third","center":[50,-50],"radius":1}));
+    let along = run(
+        &mut s,
+        "sketch.pattern.rectangular",
+        json!({"entities":["third"],"direction":"guide","dir":[0.6,0.8],"count":3,"distance1":"count_list","spacing_list1":[5,10]}),
+    );
+    let places = |s: &Session| -> Vec<Vec2> { ids(&along["curves"]).iter().map(|id| point(&sketch(s), &format!("{id}.center"))).collect() };
+    assert!(places(&s)[0].dist(Vec2::new(53., -46.)) < 1e-6 && places(&s)[1].dist(Vec2::new(59., -38.)) < 1e-6, "{:?}", places(&s));
+    run(&mut s, "sketch.drag", json!({"entity":"third.center","from":[50,-50],"to":[52,-49]}));
+    check_relations(&s);
+    let seed = point(&sketch(&s), "third.center");
+    assert!(seed.dist(Vec2::new(50., -50.)) > 0.5, "the original moved");
+    // The free guide line may turn with the drag: the gaps along it stay 5 and 10.
+    assert!(
+        close(places(&s)[0].dist(seed), 5.) && close(places(&s)[1].dist(seed), 15.) && close(places(&s)[0].dist(places(&s)[1]), 10.),
+        "{:?}",
+        places(&s)
+    );
+    // Saved and read again, the gaps are where they were.
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(reopened.to_json(), saved);
+    edit(&mut s, json!({"distance1":"spacing_extent","spacing":4,"extent1":10,"copy_at_end1":true,"count2":1}));
+    assert_centres(&sketch(&s), &[[4., 0.], [8., 0.], [10., 0.]]);
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(saved["features"][0]["sketch"]["patterns"][0]["kind"]["row"]["offsets"], json!([0.0, 4.0, 8.0, 10.0]));
+    assert!(solidcraft_doc::format::read(&saved.to_string()).is_ok());
+    for offsets in [json!([0, 4, 8]), json!([0, 4, 8, 1e308]), json!([1, 4, 8, 10])] {
+        let mut broken = saved.clone();
+        broken["features"][0]["sketch"]["patterns"][0]["kind"]["row"]["offsets"] = offsets.clone();
+        assert!(solidcraft_doc::format::read(&broken.to_string()).is_err(), "{offsets}");
+    }
+}
+
+/// #23878: hostile distance type inputs are refused with nothing changed, never a panic.
+#[test]
+fn malformed_rectangular_distance_types_roll_back() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[0,0],"radius":1}));
+    let before = s.doc.to_json();
+    for (extra, message) in [
+        (json!({"distance1":"bogus"}), "distance1"),
+        (json!({"distance2":42}), "distance2"),
+        (json!({"distance1":"count_extent"}), "extent1"),
+        (json!({"distance1":"count_extent","extent1":-5}), "extent"),
+        (json!({"distance1":"count_extent","extent1":0}), "extent"),
+        (json!({"distance1":"count_extent","extent1":1e9}), "extent"),
+        (json!({"distance1":"count_extent","extent1":"nope + 1"}), "nope"),
+        (json!({"distance1":"count_extent","extent1":[80]}), "extent1"),
+        (json!({"distance1":"count_extent","extent1":"30 deg"}), ""),
+        (json!({"distance1":"count_list"}), "spacing_list1"),
+        (json!({"distance1":"count_list","spacing_list1":[]}), "spacing_list1"),
+        (json!({"distance1":"count_list","spacing_list1":"10"}), "spacing_list1"),
+        (json!({"distance1":"count_list","spacing_list1":[10,null]}), "spacing_list1"),
+        (json!({"distance1":"count_list","spacing_list1":[10,-1]}), "spacing"),
+        (json!({"distance1":"count_list","spacing_list1":vec![1; 501]}), "spacing_list1"),
+        (json!({"distance1":"spacing_extent","extent1":80,"spacing":-10}), "spacing"),
+        (json!({"distance1":"spacing_extent","extent1":10,"spacing":30}), "longer"),
+        (json!({"distance1":"spacing_extent","extent1":1e8,"spacing":0.001}), "count"),
+        (json!({"distance1":"spacing_extent","extent1":400,"spacing":1,"count2":2}), "too many"),
+        (json!({"distance1":"spacing_extent","extent1":80,"spacing":30,"copy_at_end1":"yes"}), "copy_at_end1"),
+        (json!({"distance1":"count_extent","extent1":80,"spacing":null,"distance2":"spacing_extent","extent2":50}), "spacing2"),
+        (json!({"count2":2,"distance2":"count_extent","extent2":"1e400"}), ""),
+    ] {
+        let mut params = json!({"entities":["seed"],"count":2,"spacing":10});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        if params["spacing"].is_null() {
+            params.as_object_mut().unwrap().remove("spacing");
+        }
+        let error = s.execute("sketch.pattern.rectangular", &params).unwrap_err().to_string();
+        assert!(error.contains(message), "{extra}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{extra}");
+    }
+}
+
+/// #23878 (review): a row's bare number is millimetres whichever values the caller has, so an
+/// inch design's extent `pitch + 1` comes to the same gap from the command, a parameter edit and
+/// the feature evaluation's values; and a row's gap is among the values a parameter edit is
+/// checked by.
+#[test]
+fn rectangular_row_lengths_read_alike_everywhere_and_row_values_are_snapshotted() {
+    let mut s = new_sketch();
+    run(&mut s, "document.units", json!({"units":"in"}));
+    run(&mut s, "parameters.add", json!({"name":"pitch","expression":"25.4","unit":"mm"}));
+    run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[5,5],"radius":1}));
+    let out = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"distance1":"count_extent","extent1":"pitch + 1"}));
+    let copy = ids(&out["curves"])[0].clone();
+    assert!(point(&sketch(&s), &format!("{copy}.center")).dist(Vec2::new(31.4, 5.)) < 1e-6);
+    let pattern = sketch(&s).patterns[0].clone();
+    for vals in [s.doc.evaluation_values(), s.doc.param_values().0] {
+        let mut kind = pattern.kind.clone();
+        solidcraft_doc::resolve_sketch_pattern_rows(&vals, &mut kind, &pattern.expressions).unwrap();
+        assert_eq!(kind, pattern.kind, "the row comes to the same gap with either map");
+    }
+    // What a value edit compares before and after: the row's gap is in it, so an edit that
+    // only moves the row reaches the checks that refuse a sketch that stops solving.
+    let before = crate::own_values(&sketch(&s));
+    assert_eq!(before.get(&format!("{}.row.spacing", pattern.id)), Some(&26.4));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name":"pitch","expression":"50.8"}));
+    let state = s.world_state().unwrap();
+    let after = &state.sketch(1).unwrap().sketch;
+    assert!(point(after, &format!("{copy}.center")).dist(Vec2::new(56.8, 5.)) < 1e-6);
+    assert_ne!(crate::own_values(after), before);
+}

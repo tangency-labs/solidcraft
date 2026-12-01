@@ -638,3 +638,23 @@ pub fn record_bead_outline(o: &k::BeadOutline) -> r::BeadOutline {
         note_side: record_vec2(o.note_side),
     }
 }
+
+/// The record's panel a perforation hole may lie on, as the kernel's.
+#[must_use]
+pub fn hole_panel(p: &r::HolePanel) -> k::HolePanel {
+    k::HolePanel {
+        planar: p.planar,
+        place: p.place.map(|(frame, flat)| (rigid3(&frame), rigid2(&flat))),
+    }
+}
+
+/// The kernel's mass of a perforation hole, as the record's.
+#[must_use]
+pub fn record_hole_mass(m: &k::HoleMass) -> r::HoleMass {
+    r::HoleMass {
+        volume: m.volume,
+        area: m.area,
+        centroid: record_vec3(m.centroid),
+        inertia: m.inertia,
+    }
+}

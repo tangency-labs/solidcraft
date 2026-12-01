@@ -3,10 +3,11 @@
 //! stored picks checked against their face or edge, and flush contacts between bodies.
 
 use solidcore_record::brep::Brep;
+use solidcore_record::{Plane, Vec3};
 use solidcraft_kernel_api::{OpKind, Points};
 
 pub use solidcraft_kernel_api::points::{
-    ClassifiedPoint, Distance, HoleSpacing, PitchCircle, PointNormalFace, PointSetSummary, PointsRefused, SpacingPattern, UnitNormal,
+    ClassifiedPoint, Distance, EdgeEnd, HoleSpacing, PitchCircle, PointNormalFace, PointSetSummary, PointsRefused, SpacingPattern, UnitNormal,
 };
 
 use super::{Which, which};
@@ -29,6 +30,27 @@ pub fn hole_spacing(items: &[([f64; 3], [f64; 3])]) -> Result<HoleSpacing, Point
 pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefused> {
     match which(OpKind::Points) {
         Which::Solidcore => Solidcore.point_distance(a, b),
+    }
+}
+
+/// The centre of the tight 3D box around the finite input points.
+pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.point_bounds_center(points),
+    }
+}
+
+/// The finite point where the line meets a plane.
+pub fn line_plane_point(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<Vec3> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.line_plane_point(plane, origin, direction),
+    }
+}
+
+/// Approximate a polyline within the given tolerance and merge points closer than `min_step`.
+pub fn simplify_polyline(points: &[Vec3], tolerance: f64, min_step: f64) -> Vec<Vec3> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.simplify_polyline(points, tolerance, min_step),
     }
 }
 
@@ -61,6 +83,13 @@ pub fn polyline_2d_closest_point(point: [f64; 2], points: &[[f64; 2]]) -> Result
     }
 }
 
+/// A point of the trace within the axis's linearly varying radius.
+pub fn segment_band_contact(trace: [[f64; 2]; 2], axis: [[f64; 2]; 2], radii: [f64; 2]) -> Option<[f64; 2]> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.segment_band_contact(trace, axis, radii),
+    }
+}
+
 /// Whether `point` still lies on face `face` of `record`, on its surface and within its trims,
 /// to a thousandth of the body's box diagonal.
 pub fn stored_face(record: &Brep, face: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
@@ -74,6 +103,19 @@ pub fn stored_face(record: &Brep, face: usize, point: [f64; 3]) -> Result<bool, 
 pub fn stored_edge(record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
     match which(OpKind::Points) {
         Which::Solidcore => Solidcore.stored_edge(record, edge, point),
+    }
+}
+
+/// What `point`, picked for the end of an extrusion along `direction`, stands for when it lies
+/// within `tolerance` of an edge of `record`: the one face at the edge that can end the
+/// extrusion, both of two flat faces at an angle (a ridge or a valley), or no edge pick.
+///
+/// # Errors
+/// The kernel's refusal, in its words: a coordinate not finite, a direction of no length, a
+/// tolerance not positive, a record it cannot read.
+pub fn edge_end(record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.edge_end(record, point, direction, tolerance),
     }
 }
 
