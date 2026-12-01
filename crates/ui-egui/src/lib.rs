@@ -1208,6 +1208,10 @@ pub struct SolveApp {
     /// Pen-tip release positions from the platform, for this frame and for a held click.
     pen_release: Option<egui::Pos2>,
     held_pen_release: Option<egui::Pos2>,
+    /// A bare pen tip's press goes on from the last frame (`Pointers::bare_tip_press`).
+    tip_pressing: bool,
+    /// egui's click distance before a pen press widened it, to put back when the press ends.
+    click_dist_before_pen: Option<f32>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -1533,6 +1537,8 @@ impl SolveApp {
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
             pointers: input_sources::Pointers::default(),
+            tip_pressing: false,
+            click_dist_before_pen: None,
             pen_release: None,
             held_pen_release: None,
             synthetic_press: false,
@@ -5375,6 +5381,22 @@ impl SolveApp {
     /// for navigation and tools. The web app calls this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         let taps = self.pointers.begin_frame(input, &raw.events);
+        // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
+        // to the frame it lifts in; then the old distance comes back. egui uses the same distance
+        // for a double click's nearness, so a pen's double tap gets the room too.
+        let (pressing, after) = self.pointers.bare_tip_press(self.tip_pressing);
+        self.tip_pressing = after;
+        match (pressing, self.click_dist_before_pen) {
+            (true, None) => {
+                self.click_dist_before_pen = Some(ctx.options(|o| o.input_options.max_click_dist));
+                ctx.options_mut(|o| o.input_options.max_click_dist = input_sources::PEN_CLICK_DIST);
+            }
+            (false, Some(before)) => {
+                self.click_dist_before_pen = None;
+                ctx.options_mut(|o| o.input_options.max_click_dist = before);
+            }
+            _ => {}
+        }
         self.raw_input_hook_with_taps(ctx, raw, taps);
     }
 
