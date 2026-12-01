@@ -23,9 +23,10 @@ use super::record::{
     ClassInputsRecord, CornerRecord, DraftRecord, EndCornerRecord, ExactClassRecord,
     ExactNetKindRecord, ExactNetRecord, ExactRoundDefinition, ExactRoundRecord, FaceDefinition,
     LeaderMapRecord, MixedCornerRecord, MixedSideRecord, NurbsCurveRecord, NurbsSurfaceRecord,
-    ParameterMapRecord, PlaneRecord, PlaneSupportRecord, ProceduralBlendRecord, QuadricKindRecord,
-    QuadricRecord, RadiusRecord, RevolutionRecord, SetbackCornerRecord, SetbackRoundRecord,
-    SupportKindRecord, SupportRecord, SweptCornerRecord, TightCornerRecord,
+    OffsetDefinitionRecord, ParameterMapRecord, PlaneRecord, PlaneSupportRecord,
+    ProceduralBlendRecord, QuadricKindRecord, QuadricRecord, RadiusRecord, RevolutionRecord,
+    SetbackCornerRecord, SetbackRoundRecord, SupportKindRecord, SupportRecord, SweptCornerRecord,
+    TightCornerRecord,
 };
 use super::{BlendDefinitionInput, BlendRef, ProceduralBlend, BLEND_MAX_DEPTH};
 use crate::blend::blend_corner::mixed::algebra::{Crv, Side};
@@ -945,8 +946,10 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
     if let (Some(offset), SurfaceKind::BSpline(net)) = (surface.offset_definition(), surface.kind())
     {
         // the bound written is the one proved from the numbers written, so a reader proves the same
+        // (and, on this kernel, finds that proof kept: [`definition_surface`])
         let mut record = offset.to_record(k)?;
-        record.bound = offset.recertify(k, net)?;
+        let keyed = offset_proof_record(&record, &surface_record(net)?);
+        record.bound = proved_remembered(k, PROOF_OFFSET, &keyed, || offset.recertify(k, net))?;
         return Ok(Some(FaceDefinition::Offset(Box::new(record))));
     }
     let unrecorded = |e: SolidError| match e {
@@ -955,7 +958,15 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
     };
     if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
         return match to_record(k, pb) {
-            Ok(rec) => Ok(Some(FaceDefinition::Procedural(Box::new(rec.definition)))),
+            Ok(rec) => {
+                // a blend on a face is certified within its bound (docs/definitions-and-certificates.md
+                // §7 inv. 1), and its record rebuilds bit for bit (inv. 9): the proof a reader of this
+                // record would run again on this kernel is kept as finished
+                if let Some(key) = proof_key(k, PROOF_PROCEDURAL, &rec) {
+                    remember_proof(k, key, pb.def.bound);
+                }
+                Ok(Some(FaceDefinition::Procedural(Box::new(rec.definition))))
+            }
             Err(e) => unrecorded(e),
         };
     }
@@ -972,6 +983,11 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
         Ok(rec) => rec,
         Err(e) => return unrecorded(e),
     };
+    // certified on its face (§7 inv. 1; an exact round's bound is 0), so kept as a reader's proof
+    // of the same record would be ([`definition_surface`])
+    if let Some(key) = proof_key(k, PROOF_EXACT, &rec) {
+        remember_proof(k, key, 0.0);
+    }
     Ok(Some(FaceDefinition::ExactRound(Box::new(
         ExactRoundDefinition {
             class: rec.class,
@@ -1040,7 +1056,10 @@ pub fn definition_surface(
             };
             let made = exact_from_record(k, &rec)?;
             let proved = match made.procedural_blend() {
-                Some(blend) => certified(blend.recertify(k), 0.0)?,
+                Some(blend) => certified(
+                    proved_remembered(k, PROOF_EXACT, &rec, || blend.recertify(k)),
+                    0.0,
+                )?,
                 None => Ok(()),
             };
             proved.map(|()| made)
@@ -1050,7 +1069,9 @@ pub fn definition_surface(
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
             // proved past the stored bound is not certified within it
-            let proved = definition.recertify(k, &sheet)?;
+            let keyed = offset_proof_record(d, &net);
+            let proved =
+                proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, &sheet))?;
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
             if !(proved <= d.bound) {
                 return Ok(Err(proved));
@@ -1073,15 +1094,23 @@ pub fn definition_surface(
 /// as text), so the cap holds about 180 of them.
 const RECERTIFY_MEMO_BYTES: usize = 8 << 20;
 
-/// The memo of the procedural blends a kernel recertified as it gave a record's faces their
-/// definitions back (not upstream): the bound [`ProceduralBlend::recertify`] proved for each,
-/// by every bit of the blend's record (its definition and its net, by their debug text,
-/// which writes each double so that it reads back exactly) and of the kernel's tolerances
-/// and fixes. The certificate reads nothing else, so a hit returns what recertifying the
-/// blend again returns. A body that goes through one boolean after another comes back from
-/// each as a record, and its blends unchanged by the boolean are certified once, not again
-/// at every import. Only a certificate that finished is kept, not a refusal or a cancel.
-/// [`Kernel::memoize_curve_caches`] turns it off, with the curve cache memo.
+/// The memo of the certificates a kernel holds for the blend and offset faces of a record (not
+/// upstream): the bound proved for each by [`ProceduralBlend::recertify`], an exact round's
+/// recertify or [`OffsetDefinition::recertify`], by what was proved and every bit of the face's
+/// record (its definition and its net, by their debug text, which writes each double so that it
+/// reads back exactly) and of the kernel's tolerances and fixes ([`proof_key`]). The certificate
+/// reads nothing else, so a hit stands for the proof run again.
+///
+/// It is filled where a face's certificate is known to hold: when a reader's proof finishes, and
+/// when a body is written to its record ([`face_definition`]), since every blend face of a body is
+/// certified within its bound (docs/definitions-and-certificates.md §7 inv. 1) and its record
+/// rebuilds bit for bit (inv. 9). An offset sheet's bound is proved once for its writer and kept
+/// for its reader. A body that goes through one operation after another comes back from each as
+/// a record, and its blends are certified once where they are made, not again at every import.
+/// A procedural blend's entry written that way is its stated bound, at least what the proof
+/// gives; the reader asks only whether the net is certified within it. Only a certificate that
+/// finished is kept, not a refusal or a cancel. [`Kernel::memoize_curve_caches`] turns it off,
+/// with the curve cache memo.
 #[derive(Debug, Default)]
 pub struct RecertifyMemo {
     bounds: std::collections::HashMap<Box<str>, f64>,
@@ -1118,25 +1147,37 @@ impl RecertifyMemo {
     }
 }
 
-/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's [`RecertifyMemo`] when it
-/// recertified the same `record` (the one `pb` was made from) before.
-fn recertify_remembered(
-    k: &Kernel,
-    pb: &ProceduralBlend,
-    record: &ProceduralBlendRecord,
-) -> Result<f64> {
+/// The key a proof of `record` is kept under in [`RecertifyMemo`]: what is proved (`kind`), every
+/// bit of the record (its debug text, which writes each double so that it reads back exactly), and
+/// the kernel's tolerances and fixes. `None` when the kernel keeps no memo
+/// ([`Kernel::memoize_curve_caches`] off).
+fn proof_key(k: &Kernel, kind: &str, record: &dyn std::fmt::Debug) -> Option<String> {
     use std::fmt::Write as _;
     if !k.memoize_curve_caches {
-        k.work_counters.add_blend_recertified();
-        return pb.recertify(k);
+        return None;
     }
-    let mut key = format!("{:?}", k.tolerances);
+    let mut key = format!("{kind}\n{:?}", k.tolerances);
     for (name, on) in k.fixes.flags() {
         key.push_str(if on { "+" } else { "-" });
         key.push_str(name);
     }
     // (writing to a `String` never fails)
     let _ = write!(key, "\n{record:?}");
+    Some(key)
+}
+
+/// The proof `prove` gives for `record` (`kind` says what it proves; [`proof_key`]), from the
+/// kernel's [`RecertifyMemo`] when it finished that proof before, else proved now and kept. Only
+/// a proof that finished is kept, never a refusal or a cancel.
+fn proved_remembered(
+    k: &Kernel,
+    kind: &str,
+    record: &dyn std::fmt::Debug,
+    prove: impl FnOnce() -> Result<f64>,
+) -> Result<f64> {
+    let Some(key) = proof_key(k, kind, record) else {
+        return prove();
+    };
     if let Some(&hit) = k
         .recertify_memo
         .lock()
@@ -1146,13 +1187,77 @@ fn recertify_remembered(
     {
         return Ok(hit);
     }
-    k.work_counters.add_blend_recertified();
-    let bound = pb.recertify(k)?;
+    let bound = prove()?;
+    remember_proof(k, key, bound);
+    Ok(bound)
+}
+
+/// Keeps `bound` as the proof of `key` in the kernel's [`RecertifyMemo`].
+fn remember_proof(k: &Kernel, key: String, bound: f64) {
     k.recertify_memo
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remember(key, bound, RECERTIFY_MEMO_BYTES);
-    Ok(bound)
+}
+
+/// What [`proved_remembered`] proves for a procedural blend's record.
+const PROOF_PROCEDURAL: &str = "procedural blend";
+/// What it proves for an exact round's record.
+const PROOF_EXACT: &str = "exact round";
+/// What it proves for an offset sheet: its definition's record with the bound left out (the bound
+/// is what the proof gives), and its net.
+const PROOF_OFFSET: &str = "offset sheet";
+
+/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's [`RecertifyMemo`] when it
+/// recertified the same `record` (the one `pb` was made from) before.
+fn recertify_remembered(
+    k: &Kernel,
+    pb: &ProceduralBlend,
+    record: &ProceduralBlendRecord,
+) -> Result<f64> {
+    proved_remembered(k, PROOF_PROCEDURAL, record, || {
+        k.work_counters.add_blend_recertified();
+        pb.recertify(k)
+    })
+}
+
+/// Keeps `bound`, the bound a certified offset sheet was built with ([`sheet_bound`] of its
+/// definition's base, distance and map on `net`), as the proof of its record: the one its writer
+/// ([`face_definition`]) and a reader ([`definition_surface`]) would run, on the same numbers. A
+/// thickened body's sheets are then proved once, where they are made, not again when the body is
+/// written. A sheet whose record cannot be written keeps nothing (its writer then says why).
+///
+/// [`sheet_bound`]: crate::surface::offset_definition::sheet_bound
+pub(crate) fn remember_offset_sheet_proof(
+    k: &Kernel,
+    definition: &OffsetDefinition,
+    net: &BSplineSurface,
+    bound: f64,
+) {
+    if !k.memoize_curve_caches {
+        return;
+    }
+    let (Ok(record), Ok(net)) = (definition.to_record(k), surface_record(net)) else {
+        return;
+    };
+    if let Some(key) = proof_key(k, PROOF_OFFSET, &offset_proof_record(&record, &net)) {
+        remember_proof(k, key, bound);
+    }
+}
+
+/// An offset sheet's definition record and net as [`PROOF_OFFSET`] keys them: the record's bound
+/// set to 0, since the proof reads every field but that one.
+fn offset_proof_record(
+    d: &OffsetDefinitionRecord,
+    net: &NurbsSurfaceRecord,
+) -> (OffsetDefinitionRecord, NurbsSurfaceRecord) {
+    (
+        OffsetDefinitionRecord {
+            bound: 0.0,
+            ..d.clone()
+        },
+        net.clone(),
+    )
 }
 
 /// Give each face of `faces` its definition back: its net is the face's surface as it was

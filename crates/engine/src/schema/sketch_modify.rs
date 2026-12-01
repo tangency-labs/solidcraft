@@ -928,7 +928,7 @@ fn move_required(schema: &mut Schema) {
 
 impl MoveParams {
     fn read(p: &Value) -> Read<Self> {
-        let translate = point(p, "translate", "`translate` must be a point [x, y]")?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
         let angle = number(p, "angle", "`angle` must be finite")?;
         let copy = flag(p, "copy")?;
         let rotate_constraints = flag(p, "rotate_constraints")?;
@@ -1028,7 +1028,7 @@ impl TransformParams {
             Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
         };
         let angle = number(p, "angle", "`angle` must be a number (degrees)")?;
-        let translate = point(p, "translate", "`translate` must be a point [x, y]")?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
         let entities = names(p, "entities")?;
         let center = point_or_id(p, "center")?;
         let sketch = sketch_of(p)?;

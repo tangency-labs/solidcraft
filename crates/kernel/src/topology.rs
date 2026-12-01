@@ -207,15 +207,15 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
     }
 
     // Each shell once: one shell bounds the regions on both its sides, so it is listed in each,
-    // and is told by the first face, edge or vertex it holds (a face, an edge or a vertex
-    // belongs to one shell).
+    // and is told by the least face, edge or vertex id it holds, whatever order each listing
+    // gives them in (a face, an edge or a vertex belongs to one shell).
     let shells: std::collections::HashSet<(u8, Option<u64>)> = t
         .regions
         .iter()
         .flat_map(|r| &r.shells)
         .map(|s| match s {
-            HeldShell::Faces { faces, wires } => (0, faces.first().map(|f| f.0).or_else(|| wires.first().copied())),
-            HeldShell::Wire { edges } => (1, edges.first().copied()),
+            HeldShell::Faces { faces, wires } => (0, faces.iter().map(|f| f.0).min().or_else(|| wires.iter().copied().min())),
+            HeldShell::Wire { edges } => (1, edges.iter().copied().min()),
             HeldShell::Vertex { vertex } => (2, Some(*vertex)),
         })
         .collect();
