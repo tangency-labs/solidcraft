@@ -51,6 +51,19 @@
     "ui.tab_slot.relief_tip": "継手の内角に丸い逃げを付け、角形のタブがルーターで切ったスロットに入るようにします。なし: レーザー用の継手",
     "ui.tab_slot.summary_relief": "{diameter} のビット用の{relief}の逃げ"
   },
+  "nb": {
+    "ui.tab_slot.bit_diameter": "Fresdiameter",
+    "ui.tab_slot.bit_diameter_tip": "Fresens diameter; hvert innvendig hjørne får en rund avlastning i denne størrelsen",
+    "ui.tab_slot.relief": "Fresavlastninger",
+    "ui.tab_slot.relief_dogbone": "Hundebein",
+    "ui.tab_slot.relief_none": "Ingen",
+    "ui.tab_slot.relief_side": "T-beinside",
+    "ui.tab_slot.relief_side_tip": "Veggen hver T-beinavlastning skjærer inn i",
+    "ui.tab_slot.relief_tab_roots": "Avlast også tapprøttene på tapp-platen",
+    "ui.tab_slot.relief_tab_roots_tip": "Runde avlastninger der hver tapp møter tapp-platen, så platen ligger flatt mot spor-platen",
+    "ui.tab_slot.relief_tip": "Runde avlastninger i skjøtens innvendige hjørner, så den firkantede tappen passer i et frest spor. Ingen: en laserskjøt",
+    "ui.tab_slot.summary_relief": "{relief}-avlastninger for en {diameter} fres"
+  },
   "vi": {
     "ui.tab_slot.bit_diameter": "Đường kính mũi",
     "ui.tab_slot.bit_diameter_tip": "Đường kính mũi phay router; mỗi góc trong có một hốc thoát tròn cỡ này",
