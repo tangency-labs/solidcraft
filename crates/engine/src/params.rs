@@ -383,11 +383,22 @@ fn plain_number(cmd: &str, p: &Value, k: &str, optional: bool) -> Result<Option<
     }
 }
 
+/// A list or an object given for the number `k` was given and cannot be used: refused naming the
+/// key, never read as left out (which would default it). A key left out or `null` is fine. A flag
+/// stays read as left out, which designs and tests that pin it rely on.
+pub fn refuse_list_or_object(cmd: &str, p: &Value, k: &str) -> Result<()> {
+    match p.get(k) {
+        Some(v @ (Value::Array(_) | Value::Object(_))) => Err(bad(cmd, format!("`{k}` must be a number, not {}", json_brief(v)))),
+        _ => Ok(()),
+    }
+}
+
 /// An optional number that must be greater than 0 (a tolerance, a radius): `Ok(None)` when left
 /// out, the number when it is positive, and a refusal naming the command and the key for a
 /// number of 0 or less, which was given and cannot be used, so it is never replaced by the
 /// default.
 pub fn opt_positive(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
+    refuse_list_or_object(cmd, p, k)?;
     match opt_num(cmd, p, k)? {
         Some(x) if x <= 0.0 => Err(bad(cmd, format!("`{k}` must be greater than 0 ({x} was given)"))),
         other => Ok(other),
@@ -396,6 +407,7 @@ pub fn opt_positive(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
 
 /// An optional number that must be 0 or more (a distance 0 leaves off).
 pub fn opt_non_negative(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
+    refuse_list_or_object(cmd, p, k)?;
     match opt_num(cmd, p, k)? {
         Some(x) if x < 0.0 => Err(bad(cmd, format!("`{k}` must be 0 or more ({x} was given)"))),
         other => Ok(other),

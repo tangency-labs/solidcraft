@@ -4684,6 +4684,11 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     // not silently become an omitted value and drive the current measurement.
     let value =
         if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { opt_expr(cmd, p, "value")? };
+    // A list or an object was given and is no value: refused, not read as left out (which keeps the
+    // current value). A flag stays read as left out, as a design saved from it may rely on.
+    if p.get("value").is_some_and(|v| v.is_array() || v.is_object()) {
+        return Err(bad(cmd, format!("`value` must be a number or an expression, not {}", crate::params::json_brief(&p["value"]))));
+    }
     // NaN, infinity and a number out of range given as text are refused as what they are, on `value`.
     if let Some(Value::String(text)) = p.get("value")
         && let Some(e) = crate::params::text_number_problem(cmd, "value", text, s.doc.param(text.trim()).is_some())

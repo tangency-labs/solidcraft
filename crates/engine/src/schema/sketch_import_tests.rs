@@ -701,3 +701,24 @@ fn a_tolerance_of_zero_or_less_and_a_negative_simplify_are_refused_naming_the_ke
         put(&mut s, id, json!({"text": text, "simplify": 0}));
     }
 }
+
+/// A list or an object given for `tolerance` or `simplify` was given and cannot be used:
+/// refused naming the command and the key at every check level, never read as left out.
+#[test]
+fn a_list_or_an_object_for_a_tolerance_or_simplify_is_refused_naming_the_key() {
+    for (id, text) in [("sketch.insert_dxf", DXF), ("sketch.insert_svg", SVG)] {
+        for key in ["tolerance", "simplify"] {
+            for given in [json!([1]), json!([]), json!({"v": 1})] {
+                for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+                    let (mut s, sketch) = editing();
+                    s.param_check = level;
+                    let mut p = json!({"text": text});
+                    p[key] = given.clone();
+                    let error = refused(&mut s, id, &p);
+                    assert!(error.contains(&format!("`{key}`")) && error.contains(id), "{level:?} {id} {p}: {error}");
+                    assert!(placed(&mut s, sketch).is_none(), "{level:?} {id} {p}");
+                }
+            }
+        }
+    }
+}

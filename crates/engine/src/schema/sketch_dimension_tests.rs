@@ -433,3 +433,19 @@ fn the_reply_leaves_out_what_is_absent() {
     let defined = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": "d = 12"}));
     assert_eq!(keys(&defined), "created,defined,expression,measured,param,sketch,type,unit", "{defined}");
 }
+
+/// A list or an object given for `value` was given and cannot be used: refused naming the command
+/// and the key at every check level, never read as left out (which keeps the current value).
+#[test]
+fn a_list_or_an_object_for_a_value_is_refused_naming_its_key_at_every_level() {
+    for given in [json!([5]), json!([]), json!({"v": 5}), json!({})] {
+        let p = json!({"entities": ["l1"], "value": given.clone()});
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let mut s = editing(level);
+            let before = s.doc.to_json();
+            let e = s.execute("sketch.dimension", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("sketch.dimension") && e.contains("`value`"), "{level:?} {p}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{level:?} {p} changed the design");
+        }
+    }
+}

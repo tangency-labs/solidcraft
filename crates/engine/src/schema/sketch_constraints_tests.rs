@@ -507,3 +507,30 @@ fn replies_match_the_output_schema() {
     let e = s.execute("sketch.snap", &json!({"at": [1, 1], "radious": 2})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("`radious`") && e.contains("`radius`"), "{e}");
 }
+
+/// A list or an object given for a tolerance or a radius was given and cannot be used:
+/// refused naming the command and the key at every check level, never read as left out.
+#[test]
+fn a_list_or_an_object_for_a_tolerance_or_a_radius_is_refused_naming_the_key_at_every_level() {
+    for (id, key, base) in [
+        ("sketch.auto_constrain", "tolerance", json!({})),
+        ("sketch.auto_constrain", "angle_tolerance", json!({})),
+        ("sketch.finish_auto_constrain", "tolerance", json!({})),
+        ("sketch.finish_auto_constrain", "angle_tolerance", json!({})),
+        ("sketch.auto_constrain_from_datum", "tolerance", json!({})),
+        ("sketch.auto_constrain_from_datum", "angle_tolerance", json!({})),
+        ("sketch.snap", "radius", json!({"at": [1, 1]})),
+    ] {
+        for given in [json!([1]), json!([]), json!({"v": 1})] {
+            let mut p = base.clone();
+            p[key] = given.clone();
+            for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+                let mut s = editing(level);
+                let before = s.doc.to_json();
+                let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(e.contains(&format!("`{key}`")) && e.contains(id), "{level:?} {id} {p}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{level:?} {id} {p} changed the design");
+            }
+        }
+    }
+}
