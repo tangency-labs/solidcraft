@@ -123,7 +123,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MotionStudySaved>)
         .params(
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys: [{joint, index?, points: [[step, value], …], expressions?}] \
-         (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change)",
+         (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change) \
+         → study, name, steps, keys, warnings?: [string] (one for each key that asks a joint value for more than its limits allow: motion.play holds the value at the limit)",
         ),
     CommandSpec::new("motion.play", "Play Motion Study", crate::checked!("motion.play", play))
         .icon("play")
@@ -1042,6 +1043,8 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             keys.push(key);
         }
     }
+    // Keys that ask for a value beyond its joint's limits: motion.play holds the value at the limit (#24243).
+    let warnings = study_limit_warnings(s, &keys);
     let doc = s.doc_mut();
     let id = match existing {
         Some(i) => doc.assembly.studies.get(i).ok_or_else(|| bad(cmd, "no such motion study"))?.id,
@@ -1076,7 +1079,36 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             m
         }
     };
-    typed_reply(cmd, MotionStudySaved { study: out.id, name: out.name, steps: out.steps, keys: out.keys.len(), param_warnings: Vec::new() })
+    typed_reply(cmd, MotionStudySaved { study: out.id, name: out.name, steps: out.steps, keys: out.keys.len(), warnings, param_warnings: Vec::new() })
+}
+
+/// One warning for each key of a study that asks a joint value for more than its limits allow:
+/// how many of its points do, and the worst. (The values a key holds are radians and mm.)
+fn study_limit_warnings(s: &Session, keys: &[StudyKey]) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in keys {
+        let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == key.joint) else { continue };
+        let mut worst: Option<(f64, f64, super::limit_warnings::Beyond)> = None;
+        let mut count = 0;
+        for (step, value) in &key.points {
+            let Some(past) = super::limit_warnings::beyond(joint, key.index, *value) else { continue };
+            count += 1;
+            let excess = (past.requested - past.limit).abs();
+            if worst.as_ref().is_none_or(|(_, e, _)| excess > *e) {
+                worst = Some((*step, excess, past));
+            }
+        }
+        if let Some((step, _, past)) = worst {
+            out.push(format!(
+                "key on joint `{}` ({}): {count} of its {} points ask for a value beyond the joint's limits, the furthest at step {step}: {}; motion.play holds the value at the limit",
+                joint.name,
+                past.name,
+                key.points.len(),
+                past.phrase()
+            ));
+        }
+    }
+    out
 }
 
 /// Resolves any parametric expressions in `m` against `s`'s current parameters and validates

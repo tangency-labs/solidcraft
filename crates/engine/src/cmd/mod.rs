@@ -212,6 +212,7 @@ pub(crate) mod inspect;
 mod interference;
 pub(crate) mod joints;
 mod libraries;
+mod limit_warnings;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -740,6 +741,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
+    v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());
