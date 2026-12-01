@@ -104,7 +104,8 @@ impl Buckets {
         } else {
             root
         }
-        .clamp(1, MAX_SLABS);
+        .max(1)
+        .min(MAX_SLABS);
         let width = (hi - lo) / want as f64;
         // a mesh flat along the axis (or empty) gets one slab
         let (count, width) = if width > 0.0 && width.is_finite() {
@@ -148,7 +149,7 @@ impl Buckets {
     fn slab(&self, c: f64) -> usize {
         let last = self.count.saturating_sub(1) as f64;
         // float to int `as` saturates and maps NaN to 0, it never panics
-        ((c - self.lo) / self.width).floor().clamp(0.0, last) as usize
+        ((c - self.lo) / self.width).floor().max(0.0).min(last) as usize
     }
 
     /// The triangles whose extent along the axis holds `plane` (`min <= plane <= max`),
