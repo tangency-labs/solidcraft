@@ -745,7 +745,7 @@ impl JointKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Constraint {
-    /// Two planes against each other (planar), `offset` apart.
+    /// Coincident planes, a point on a plane, or two coincident points.
     Mate,
     /// Two planes facing the same way (planar, flipped), `offset` apart.
     Flush,
@@ -829,6 +829,8 @@ impl Constraint {
         };
         match (self, a, b) {
             (Constraint::Mate, Plane, Plane) => fixed(JointKind::Planar, false),
+            (Constraint::Mate, Point, Point) => fixed(JointKind::Ball, false),
+            (Constraint::Mate, ..) => onto(JointKind::PointOnPlane, &|s| s == Plane, &|s| s == Point),
             (Constraint::Center, Plane, Plane) => facing(JointKind::Planar),
             (Constraint::Flush, Plane, Plane) => fixed(JointKind::Planar, true),
             (Constraint::Distance, Plane, Plane) => facing(JointKind::Planar),
@@ -884,6 +886,7 @@ impl RefShape {
             Snap::FaceCenter { .. } | Snap::Frame { .. } | Snap::Plane { .. } | Snap::BetweenFaces { .. } => RefShape::Plane,
             Snap::Axis { .. } => RefShape::Axis,
             Snap::CircleCenter { .. } => RefShape::Round,
+            Snap::Edge { corner: Some(_), .. } => RefShape::Point,
             Snap::Edge { .. } => RefShape::Edge,
             Snap::Point { .. } | Snap::SketchPoint { .. } => RefShape::Point,
         }
