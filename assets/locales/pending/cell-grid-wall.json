@@ -27,6 +27,13 @@
     "error.cell_grid_wall": "1つのボディの円形の壁(円柱面)を選択してください",
     "error.cell_grid_wall_sketch": "プロファイルか壁のどちらか一方を選択してください"
   },
+  "nb": {
+    "ui.cell_grid.wall": "Vegg",
+    "ui.cell_grid.wall_tip": "En rund vegg (rør eller stang) å legge gitteret rundt, i stedet for profiler. Cellene skjæres gjennom veggen, eller til dybden.",
+    "ui.cell_grid.wall_web_note": "På en vegg er størrelsen cellens bredde rundt veggen; steget er ribben mellom cellene. Gitteret må gå opp rundt veggen.",
+    "error.cell_grid_wall": "Velg en rund vegg (en sylinderflate) på én kropp",
+    "error.cell_grid_wall_sketch": "Velg enten profiler eller en vegg, ikke begge"
+  },
   "vi": {
     "ui.cell_grid.wall": "Thành",
     "ui.cell_grid.wall_tip": "Một thành tròn (ống hoặc thanh) để quấn lưới quanh, thay cho các biên dạng. Các ô được cắt xuyên qua thành hoặc đến độ sâu đã chọn.",
