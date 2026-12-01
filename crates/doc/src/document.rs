@@ -1650,6 +1650,10 @@ pub enum FeatureKind {
         /// Hole keeps it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         old_surface_start: bool,
+        /// Where `depth` and a counterbore's `cb_depth` are measured from: the entry face (the
+        /// default, as before) or the hole's `position` along its axis (#21556).
+        #[serde(default, skip_serializing_if = "HoleMeasure::is_default")]
+        measure_from: HoleMeasure,
         /// Press-in hardware this hole is the mounting hole of (#17752): a self-clinching nut,
         /// stud or standoff in a sheet. The hole is a plain through hole of the hardware's
         /// size; it has no `thread` of its own, the hardware has the thread.
@@ -4456,6 +4460,26 @@ fn is_zero_u32(v: &u32) -> bool {
 /// A parameter that is left out when it is 0 (an optional shape knob).
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
+}
+
+/// Where a hole's depths (`depth`, a counterbore's `cb_depth`) are measured from (#21556).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleMeasure {
+    /// The face the hole enters, where the position is snapped onto the surface: as holes always
+    /// measured.
+    #[default]
+    EntryFace,
+    /// The hole's own position, along its axis: above the entry face the depths reach that much
+    /// less far into the material, below it (inside the body) that much further.
+    Position,
+}
+
+impl HoleMeasure {
+    /// Whether this is the default, which a hole leaves out of its saved form.
+    pub fn is_default(&self) -> bool {
+        *self == Self::EntryFace
+    }
 }
 
 /// Hole shapes.

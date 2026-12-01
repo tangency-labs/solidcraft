@@ -13146,6 +13146,58 @@ pub(crate) fn hole_depth_to(st: &ModelState, at: &Vec3, dir: Vec3, to: &Option<V
     Ok(Some(format!("{d} mm").into()))
 }
 
+/// How far a hole measured from its position (#21556) has its depths shortened to count from the
+/// entry face instead: the distance along the axis from `given` (where it was placed) to `at`
+/// (where it enters), positive for a position above the face, negative for one inside the body.
+pub(crate) fn hole_axis_shift(given: Vec3, at: Vec3, dir: Vec3) -> f64 {
+    let shift = solidcraft_kernel::affine::distance_along(given.into(), dir.into(), at.into());
+    if shift.abs() < 1e-6 { 0.0 } else { shift }
+}
+
+/// Each spot's [`hole_axis_shift`] for a hole measured from its position, in the order of `spots`
+/// (the hole's spots moved onto its surface, along `dir`); none for a hole measured from its entry
+/// face, whose depths are used as given.
+pub(crate) fn hole_measure_shifts(
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    spots: &[HoleSpot<'_>],
+    dir: Vec3,
+) -> Result<Vec<f64>> {
+    if !matches!(&f.kind, FeatureKind::Hole { measure_from: crate::HoleMeasure::Position, .. }) {
+        return Ok(Vec::new());
+    }
+    let (given, _) = hole_spots_raw(vals, st, f, None)?;
+    Ok(spots.iter().zip(&given).map(|(spot, from)| hole_axis_shift(from.at, spot.at, dir)).collect())
+}
+
+/// A depth measured from the hole's position as counted from its entry face: `shift` less. The
+/// material it would reach must lie past the entry face.
+pub(crate) fn hole_depth_shifted(vals: &BTreeMap<String, Value>, depth: &crate::Expr, shift: f64, what: &str) -> Result<crate::Expr> {
+    if shift == 0.0 {
+        return Ok(depth.clone());
+    }
+    let d = val(vals, depth, Kind::Length)? - shift;
+    if !(d > 1e-6) {
+        return Err(DocError::Invalid(format!("the hole's {what}, measured from its position, ends at or above the face it enters")));
+    }
+    Ok(format!("{d} mm").into())
+}
+
+/// A hole's shape with its counterbore depth, measured from the hole's position, counted from the
+/// entry face ([`hole_depth_shifted`]).
+pub(crate) fn hole_kind_shifted(vals: &BTreeMap<String, Value>, hole: &HoleKind, shift: f64) -> Result<HoleKind> {
+    match hole {
+        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge } if shift != 0.0 => Ok(HoleKind::Counterbore {
+            cb_diameter: cb_diameter.clone(),
+            cb_depth: hole_depth_shifted(vals, cb_depth, shift, "counterbore depth")?,
+            tip_angle: tip_angle.clone(),
+            bridge: bridge.clone(),
+        }),
+        other => Ok(other.clone()),
+    }
+}
+
 /// A hole's spots as given (not yet moved onto the surface) and its direction. A Single hole's
 /// reference edges are found in `placed_in`, the model the hole was placed in, when given.
 fn hole_spots_raw<'a>(
@@ -13367,12 +13419,20 @@ fn hole_feature_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &Model
     }
     let kept_inside = !hole_from_inside(doc, f);
     let mesh_scope = hole_mesh_scope(st, hole_drill_scope(f));
+    // A hole measured from its position counts its depths from the entry face all the same (#21556).
+    let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
     // The bodies the hole cuts: the only ones a far-side seat can come out of (#17908).
     let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
     let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
     let mut tools = Vec::new();
-    for spot in spots {
+    for (i, spot) in spots.into_iter().enumerate() {
+        let shift = shifts.get(i).copied().unwrap_or(0.0);
         let depth = hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)?;
+        let depth = match (depth, to.is_none()) {
+            (Some(d), true) => Some(hole_depth_shifted(vals, &d, shift, "depth")?),
+            (d, _) => d,
+        };
+        let hole = &hole_kind_shifted(vals, hole, shift)?;
         let prefix = spot.point.map(hole_point_role);
         tools.extend(
             hole_tools_and_prisms(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope)?
@@ -19645,7 +19705,8 @@ fn replay_planned(
         let mut reaches: Vec<Vec<f64>> = Vec::new();
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
-        if let FeatureKind::Hole { diameter, depth, hole, to, far, .. } = &src.kind {
+        if let FeatureKind::Hole { diameter, depth, hole, to, measure_from, far, .. } = &src.kind {
+            let from_position = *measure_from == crate::HoleMeasure::Position;
             let diameter = hole_diameter(doc, vals, src, diameter)?;
             // A hole is drilled again at each copy of its spot (found on the surface there), so
             // a blind hole's depth counts from the face at the copy, not from the bottom of the
@@ -19699,10 +19760,13 @@ fn replay_planned(
             // depth and [`HoleReach`] (no drill point or bridge, which look at the material there)
             // has the same tools at every copy with those, moved: they are built once and moved
             // to the next copy, not built again for each one (#7942).
-            let movable = matches!(
-                hole,
-                HoleKind::Simple | HoleKind::Counterbore { tip_angle: None, bridge: None, .. } | HoleKind::Countersink { tip_angle: None, .. }
-            );
+            // A hole measured from its position is shorter or longer by its own distance to the
+            // face at each copy (#21556): its tools are built for each.
+            let movable = !from_position
+                && matches!(
+                    hole,
+                    HoleKind::Simple | HoleKind::Counterbore { tip_angle: None, bridge: None, .. } | HoleKind::Countersink { tip_angle: None, .. }
+                );
             let mut built: Option<HoleBuilt> = None;
             // A hole at a picked spot is kept in the frame of the body it lies on. A mirrored hole
             // carried by a body transfer is kept in the frame of the body carrying it and lands
@@ -19765,6 +19829,13 @@ fn replay_planned(
                     on.push((at, d));
                     let to = to.map(|t| crate::apply_point(m, carried_to.as_ref().map_or(t.0, |c| crate::apply_point(c, t.0))));
                     let depth = hole_depth_to(st, &at, d, &to, depth)?;
+                    let shift = if from_position { hole_axis_shift(moved_spot, at, d) } else { 0.0 };
+                    let depth = match (depth, to.is_none()) {
+                        (Some(e), true) => Some(hole_depth_shifted(vals, &e, shift, "depth")?),
+                        (e, _) => e,
+                    };
+                    let shifted = hole_kind_shifted(vals, hole, shift)?;
+                    let hole = &shifted;
                     reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
                     let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope)?;
                     let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
@@ -22744,10 +22815,15 @@ fn eval_feature_kind(
             // How deep each hole goes (through all: as far as the wall goes), read before the cut:
             // the pieces of a wall the thread runs along lie within it.
             let reaches: Vec<f64> = if thread.is_some() {
+                let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
                 spots
                     .iter()
-                    .map(|spot| match hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)? {
-                        Some(e) => val(vals, &e, Kind::Length),
+                    .enumerate()
+                    .map(|(i, spot)| match hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)? {
+                        Some(e) => {
+                            let shift = if to.is_none() { shifts.get(i).copied().unwrap_or(0.0) } else { 0.0 };
+                            val(vals, &hole_depth_shifted(vals, &e, shift, "depth")?, Kind::Length)
+                        }
                         None => Ok(f64::INFINITY),
                     })
                     .collect::<Result<_>>()?

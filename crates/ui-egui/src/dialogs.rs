@@ -10734,6 +10734,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             // made at the thread's size.
             face_as_drawn: _,
             old_surface_start: _,
+            measure_from: _,
             auto_thread_diameter,
             // An older design's drill, shown as the hole's own while its thread comes to the size
             // it was saved for, so OK keeps it (`timeline.redefine`).

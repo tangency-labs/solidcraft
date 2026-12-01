@@ -510,6 +510,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             to,
             references,
             old_surface_start: _,
+            measure_from: _,
             hardware: _,
             face_as_drawn: _,
             far: _,
