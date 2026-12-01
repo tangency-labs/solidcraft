@@ -2211,12 +2211,13 @@ fn crossing_in_turns(
     let backward: Vec<usize> = (0..turns).rev().collect();
     for sequence in [forward, backward] {
         let turned = Turned {
-            kind: Blend::Round,
             places: &places,
             turn_of: &turn_of,
-            each,
-            options,
-            sides: None,
+            build: TurnBuild::Blend {
+                kind: Blend::Round,
+                each,
+                options,
+            },
         };
         if let Some((out, made)) = in_turns(body, turned, &sequence)? {
             body.take_from(&out);
@@ -2300,12 +2301,13 @@ fn turned_over_in_turns(
     };
     let turn_of: Vec<Option<usize>> = second.iter().map(|&s| Some(usize::from(s))).collect();
     let turned = Turned {
-        kind: Blend::Chamfer,
         places: &places,
         turn_of: &turn_of,
-        each,
-        options,
-        sides: None,
+        build: TurnBuild::Blend {
+            kind: Blend::Chamfer,
+            each,
+            options,
+        },
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made))) => {
@@ -2366,7 +2368,7 @@ fn turned_over_second(
 /// sides whose sizes match an equal-distance chamfer is that chamfer, so it gets its shape.
 /// `body` takes the result.
 ///
-/// `false`, `body` untouched, where no asked edge turns over, an asked edge or its first face
+/// `false`, `body`'s B-rep untouched, where no asked edge turns over, an asked edge or its first face
 /// is not found again or a turn is refused (the chamfers are then built together, as before),
 /// or where the measures that decide it are refused.
 ///
@@ -2388,32 +2390,22 @@ fn sides_turned_over_in_turns(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(false),
     };
-    // each edge's first face by its place in the body's native face list, as the one-step
-    // chamfer would take it
+    // each edge's first face, as the one-step chamfer takes it ([`first_faces`]), by its place
+    // in the body's native face list (a copy keeps it)
     let faces = with_body("chamfer_sides_turns", body, |k, b| {
-        let native = b.face_list().to_vec();
-        let edge_list = b.edge_list().to_vec();
-        let mut faces = Vec::new();
-        for (i, &place) in places.iter().enumerate() {
-            let face = match along {
-                Along::Faces(along) => {
-                    let face_order = order.map_or(native.as_slice(), |o| o.faces.as_slice());
-                    along.get(i).and_then(|&f| face_order.get(f)).copied()
-                }
-                Along::Facing([x, y, z]) => match edge_list.get(place) {
-                    Some(&e) => {
-                        let [(f0, l0), (f1, l1)] = faces_along(k, b, e, Vec3::new(x, y, z))?;
-                        Some(if l1 > l0 { f1 } else { f0 })
-                    }
-                    None => None,
-                },
-            };
-            match face.and_then(|f| native.iter().position(|&g| g == f)) {
-                Some(p) => faces.push(p),
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(faces))
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let Some(first) = first_faces(k, b, order, &picked, along)? else {
+            return Ok(None);
+        };
+        let list = b.face_list();
+        Ok(first
+            .iter()
+            .map(|f| list.iter().position(|g| g == f))
+            .collect::<Option<Vec<usize>>>())
     });
     let faces = match faces {
         Ok(Some(faces)) => faces,
@@ -2421,19 +2413,15 @@ fn sides_turned_over_in_turns(
         Ok(None) | Err(_) => return Ok(false),
     };
     let turn_of: Vec<Option<usize>> = turn.iter().map(|&s| Some(usize::from(s))).collect();
-    let each = vec![distance; edges.len()];
     let turned = Turned {
-        kind: Blend::Chamfer,
         places: &places,
         turn_of: &turn_of,
-        each: &each,
-        options: BlendOptions::default(),
-        sides: Some(SidesTurn {
+        build: TurnBuild::Sides {
             along: &faces,
             distance,
             second,
             contract,
-        }),
+        },
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, _))) => {
@@ -2445,27 +2433,32 @@ fn sides_turned_over_in_turns(
     }
 }
 
-/// What [`in_turns`] builds: the kind of blend, each asked edge's place in the body's native
-/// list, its turn and its size, and the options of every turn's blend; or, with `sides`, the
-/// chamfers by sides of [`chamfer_sides`] (`kind`, `each` and `options` then unused).
+/// What [`in_turns`] builds: each asked edge's place in the body's native edge list and its
+/// turn, and how every turn builds the asked edges it takes.
 #[derive(Clone, Copy)]
 struct Turned<'a> {
-    kind: Blend,
     places: &'a [usize],
     turn_of: &'a [Option<usize>],
-    each: &'a [f64],
-    options: BlendOptions,
-    sides: Option<SidesTurn<'a>>,
+    build: TurnBuild<'a>,
 }
 
-/// The chamfers by sides [`in_turns`] builds: each asked edge's first face by its place in the
-/// body's native face list, and the sizes and contract of every turn's [`chamfer_sides`].
+/// How each turn of [`in_turns`] builds its asked edges.
 #[derive(Clone, Copy)]
-struct SidesTurn<'a> {
-    along: &'a [usize],
-    distance: f64,
-    second: ChamferSecond,
-    contract: Contract,
+enum TurnBuild<'a> {
+    /// [`blend`]'s blend of `kind`, each asked edge at its size in `each`, with `options`.
+    Blend {
+        kind: Blend,
+        each: &'a [f64],
+        options: BlendOptions,
+    },
+    /// [`chamfer_sides`]' chamfer: `distance` along each asked edge's first face (by its place
+    /// in the body's native face list in `along`), `second` on the other, under `contract`.
+    Sides {
+        along: &'a [usize],
+        distance: f64,
+        second: ChamferSecond,
+        contract: Contract,
+    },
 }
 
 /// The attribute id of [`AlongOf`], below [`TURN_MADE_ID`].
@@ -2480,25 +2473,29 @@ struct AlongOf(Vec<usize>);
 impl AttributeHandlers for AlongOf {}
 
 /// The face of `e` that [`AlongOf`] names asked edge `i`'s first face, by its place in `b`'s
-/// face list.
+/// face list: `None` unless exactly one of `e`'s faces carries it.
 fn along_place(b: &Brep, e: EdgeId, i: usize) -> solidcore::Result<Option<usize>> {
-    for f in edge_faces(b, e)? {
-        let along = b
-            .entity_attributes(EntityRef::Face(f))
-            .into_iter()
-            .filter(|(_, a)| a.attribute_id() == ALONG_ID)
-            .filter_map(|(_, a)| a.application_value::<AlongOf>())
-            .any(|a| a.0.contains(&i));
-        if along {
-            return Ok(b.face_list().iter().position(|&g| g == f));
-        }
-    }
-    Ok(None)
+    let tagged: Vec<FaceId> = edge_faces(b, e)?
+        .into_iter()
+        .filter(|&f| {
+            b.entity_attributes(EntityRef::Face(f))
+                .into_iter()
+                .filter(|(_, a)| a.attribute_id() == ALONG_ID)
+                .filter_map(|(_, a)| a.application_value::<AlongOf>())
+                .any(|a| a.0.contains(&i))
+        })
+        .collect();
+    Ok(match tagged.as_slice() {
+        [f] => b.face_list().iter().position(|g| g == f),
+        _ => None,
+    })
 }
 
-/// The turns of [`crossing_in_turns`] or [`turned_over_in_turns`] in the order `sequence`, on a
-/// copy of `body`: the copy and the faces the turns made (by index in its face list), or `None`
-/// where an asked edge is not found again or a turn is refused.
+/// The turns of [`crossing_in_turns`], [`turned_over_in_turns`] or
+/// [`sides_turned_over_in_turns`] in the order `sequence`, on a copy of `body`: the copy and the
+/// faces the turns made (by index in its face list; none for [`TurnBuild::Sides`], whose
+/// chamfers do not report them), or `None` where an asked edge (or, for [`TurnBuild::Sides`],
+/// its first face) is not found again or a turn is refused.
 ///
 /// # Errors
 /// The kernel's errors from tagging and reading the copy; a turn's cancellation.
@@ -2508,12 +2505,9 @@ fn in_turns(
     sequence: &[usize],
 ) -> Result<Option<(Body, Vec<usize>)>> {
     let Turned {
-        kind,
         places,
         turn_of,
-        each,
-        options,
-        sides,
+        build,
     } = turned;
     let out = body.copy()?;
     with_body("blend_in_turns", &out, |_, b| {
@@ -2527,17 +2521,17 @@ fn in_turns(
                 Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
             )?;
         }
-        if let Some(s) = sides {
+        if let TurnBuild::Sides { along, .. } = build {
             let faces = b.face_list().to_vec();
-            let mut along: Vec<usize> = s.along.to_vec();
-            along.sort_unstable();
-            along.dedup();
-            for place in along {
+            let mut places: Vec<usize> = along.to_vec();
+            places.sort_unstable();
+            places.dedup();
+            for place in places {
                 let Some(&f) = faces.get(place) else {
                     return Ok(Err(Error::Exception));
                 };
-                let of: Vec<usize> = (0..s.along.len())
-                    .filter(|&i| s.along.get(i) == Some(&place))
+                let of: Vec<usize> = (0..along.len())
+                    .filter(|&i| along.get(i) == Some(&place))
                     .collect();
                 b.add_attribute(
                     EntityRef::Face(f),
@@ -2553,20 +2547,25 @@ fn in_turns(
             .collect();
         let found = with_body("blend_in_turns", &out, |_, b| {
             let (mut at, mut sizes, mut along) = (Vec::new(), Vec::new(), Vec::new());
+            let edges = b.edge_list().to_vec();
             for &i in &mine {
                 let mut left = false;
-                for (place, &e) in b.edge_list().to_vec().iter().enumerate() {
+                for (place, &e) in edges.iter().enumerate() {
                     if picked_on(b, e).is_none_or(|(_, p)| p != i) {
                         continue;
                     }
-                    if sides.is_some() {
-                        let Some(f) = along_place(b, e, i)? else {
-                            return Ok(Ok::<_, Error>(None));
-                        };
-                        along.push(f);
+                    match build {
+                        TurnBuild::Blend { each, .. } => {
+                            sizes.push(each.get(i).copied().unwrap_or(0.0));
+                        }
+                        TurnBuild::Sides { .. } => {
+                            let Some(f) = along_place(b, e, i)? else {
+                                return Ok(Ok::<_, Error>(None));
+                            };
+                            along.push(f);
+                        }
                     }
                     at.push(place);
-                    sizes.push(each.get(i).copied().unwrap_or(0.0));
                     left = true;
                 }
                 if !left {
@@ -2578,19 +2577,28 @@ fn in_turns(
         let Some((at, sizes, along)) = found else {
             return Ok(None);
         };
-        let turn = match sides {
-            Some(s) => chamfer_sides_impl(
+        let turn = match build {
+            TurnBuild::Sides {
+                distance,
+                second,
+                contract,
+                ..
+            } => chamfer_sides_impl(
                 &out,
                 None,
                 &at,
                 Along::Faces(&along),
-                s.distance,
-                s.second,
-                s.contract,
+                distance,
+                second,
+                contract,
                 InTurn::Yes,
             )
             .map(|()| Vec::new()),
-            None => blend_impl_in(
+            TurnBuild::Blend {
+                kind,
+                each: _,
+                options,
+            } => blend_impl_in(
                 &out,
                 None,
                 kind,
@@ -4329,6 +4337,41 @@ pub fn chamfer_sides_facing_with(
     )
 }
 
+/// The face each of `picked` has its first distance along, as `along` names it: by index
+/// through `order`'s faces (or `b`'s own face order), or the one of the edge's faces that faces
+/// the direction most (the first where both face it alike). `None` where an index is past its
+/// list or names a face `b` does not have.
+///
+/// # Errors
+/// The kernel's, from measuring an edge's faces ([`faces_along`]).
+fn first_faces(
+    k: &Kernel,
+    b: &mut Brep,
+    order: Option<&crate::Order>,
+    picked: &[EdgeId],
+    along: Along<'_>,
+) -> solidcore::Result<Option<Vec<FaceId>>> {
+    let mut faces = Vec::new();
+    match along {
+        Along::Faces(along) => {
+            let face_order = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
+            for &f in along {
+                match face_order.get(f) {
+                    Some(&f) if b.face_list().contains(&f) => faces.push(f),
+                    _ => return Ok(None),
+                }
+            }
+        }
+        Along::Facing([x, y, z]) => {
+            for &e in picked {
+                let [(f0, l0), (f1, l1)] = faces_along(k, b, e, Vec3::new(x, y, z))?;
+                faces.push(if l1 > l0 { f1 } else { f0 });
+            }
+        }
+    }
+    Ok(Some(faces))
+}
+
 /// The face each edge's first distance is along.
 #[derive(Clone, Copy)]
 enum Along<'a> {
@@ -4382,24 +4425,9 @@ fn chamfer_sides_impl(
         if picked.iter().any(|e| !b.edge_list().contains(e)) {
             return Ok(Err(Error::Argument));
         }
-        let mut faces = Vec::new();
-        match along {
-            Along::Faces(along) => {
-                let face_order = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
-                for &f in along {
-                    match face_order.get(f) {
-                        Some(&f) if b.face_list().contains(&f) => faces.push(f),
-                        _ => return Ok(Err(Error::Argument)),
-                    }
-                }
-            }
-            Along::Facing([x, y, z]) => {
-                for &e in &picked {
-                    let [(f0, l0), (f1, l1)] = faces_along(k, b, e, Vec3::new(x, y, z))?;
-                    faces.push(if l1 > l0 { f1 } else { f0 });
-                }
-            }
-        }
+        let Some(faces) = first_faces(k, b, order, &picked, along)? else {
+            return Ok(Err(Error::Argument));
+        };
         let expect = Expect::under(k, b, Proof::default(), contract)?;
         // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
         // the seam moved off the chain first, the pieces joined (#19691)

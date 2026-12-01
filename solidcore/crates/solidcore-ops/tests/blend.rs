@@ -39,10 +39,10 @@ use solidcore_record::brep::Brep as Record;
 
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner, SweepFrame};
 use solidcore_ops::{
-    blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
-    edges_share_wedge, fillet_variable, fillet_variable_from, make_box, make_cone, make_cylinder,
-    tangent_chain, Blend, BlendOptions, Body, ChamferSecond, CheckLevel, Corners, Error, FitKind,
-    Order, SetBack, Turn, Unblendable,
+    blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, chamfer_sides_ordered,
+    edge_faces_along, edge_faces_along_ordered, edges_share_wedge, fillet_variable,
+    fillet_variable_from, make_box, make_cone, make_cylinder, tangent_chain, Blend, BlendOptions,
+    Body, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
 /// The block's top front edge, 30 long, between the top (z = 10) and the front (y = 0).
@@ -2721,11 +2721,19 @@ fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
     const V: f64 = 16_230.653_924_441;
     all_fixes();
     let up = [0.0, 0.0, 1.0];
-    let faces = |b: &Body| kernel_copy(b).1.face_list().len();
+    // faces, edges, vertices
+    let counts = |b: &Body| {
+        let (_, r) = kernel_copy(b);
+        (
+            r.face_list().len(),
+            r.edge_list().len(),
+            r.vertex_list().len(),
+        )
+    };
     for second in [ChamferSecond::Distance(1.0), ChamferSecond::Angle(PI / 4.0)] {
         let (b, edges) = slot_and_post();
         chamfer_sides_facing(&b, &edges, 1.0, second, up).unwrap();
-        assert_eq!(faces(&b), 11, "{second:?}");
+        assert_eq!(counts(&b), (11, 25, 16), "{second:?}");
         assert!(rel(volume(&b), V) < 1e-9, "{second:?}: {}", volume(&b));
     }
     let (one_step, edges) = slot_and_post();
@@ -2736,11 +2744,38 @@ fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
     chamfer_sides_facing(&by_hand, &[foot], 1.0, ChamferSecond::Distance(0.5), up).unwrap();
     let (swapped, edges) = slot_and_post();
     chamfer_sides_facing(&swapped, &edges, 0.5, ChamferSecond::Distance(1.0), up).unwrap();
-    assert_eq!(faces(&one_step), 11);
-    assert_eq!(faces(&one_step), faces(&by_hand));
-    let (v, by_hand, swapped) = (volume(&one_step), volume(&by_hand), volume(&swapped));
-    assert!(rel(v, by_hand) < 1e-9, "{v} {by_hand}");
-    assert!(rel(v, swapped) > 1e-6, "{v} {swapped}");
+    assert_eq!(counts(&one_step), (11, 25, 16));
+    assert_eq!(counts(&one_step), counts(&by_hand));
+    let v = volume(&one_step);
+    assert!(rel(v, volume(&by_hand)) < 1e-9, "{v} {}", volume(&by_hand));
+    assert!(rel(v, volume(&swapped)) > 1e-6, "{v} {}", volume(&swapped));
+    // the same with each first face named through the body's order, as the rig replays it, and
+    // with the angle whose tangent is 0.5: in a right-angle wedge, 0.5 on the other face
+    let (named, edges) = slot_and_post();
+    let order = named.own_order();
+    let along = edges.map(|e| {
+        let [(f0, l0), (f1, l1)] = edge_faces_along_ordered(&named, &order, e, up).unwrap();
+        if l1 > l0 {
+            f1
+        } else {
+            f0
+        }
+    });
+    let half = ChamferSecond::Distance(0.5);
+    chamfer_sides_ordered(&named, &order, &edges, &along, 1.0, half).unwrap();
+    let (angled, edges) = slot_and_post();
+    chamfer_sides_facing(
+        &angled,
+        &edges,
+        1.0,
+        ChamferSecond::Angle(0.5_f64.atan()),
+        up,
+    )
+    .unwrap();
+    for (name, b) in [("named", &named), ("angled", &angled)] {
+        assert_eq!(counts(b), (11, 25, 16), "{name}");
+        assert!(rel(volume(b), v) < 1e-9, "{name}: {} {v}", volume(b));
+    }
 }
 
 /// The chamfers by sides and the variable rounds take the contract in their `_with` forms: on
