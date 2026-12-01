@@ -82,10 +82,7 @@ fn a_model_folder_holds_the_body_the_decal_and_the_files_naming_them() {
         (Some("Sdf"), Some("Panel"), Some(1), Some(2)),
         "{r}"
     );
-    assert!(
-        std::fs::read_to_string(folder.join("model.sdf")).unwrap().contains("<albedo_map>textures/Tag.png</albedo_map>"),
-        "the canvas's texture"
-    );
+    assert!(std::fs::read_to_string(folder.join("model.sdf")).unwrap().contains("<albedo_map>textures/Tag.png</albedo_map>"), "the canvas's texture");
     assert!(r["files"].as_array().unwrap().last().unwrap().as_str().unwrap().ends_with("model.sdf"), "model.sdf last: {r}");
     assert_eq!(std::fs::read(folder.join("textures").join("Aruco.png")).unwrap(), png, "the image as it is");
 
