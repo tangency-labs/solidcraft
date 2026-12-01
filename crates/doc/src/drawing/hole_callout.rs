@@ -702,8 +702,9 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth:
             let v = spot.point - at;
             let along = affine::distance_along(at.into(), dir.into(), spot.point.into());
             let off = (v - dir * along).len();
-            // On this hole's axis and below its start.
-            if along <= 0.0 || off > r * 1.001 + 1e-6 {
+            // On this hole's axis and below its start (or above `at` on a coaxial cylindrical
+            // bore wall whose slanted or curved entry face rises above the entry point).
+            if off > r * 1.001 + 1e-6 || (cylinder.is_none() && along <= 0.0) {
                 continue;
             }
             // A flat bottom or a drill point lies across the axis. Only a face of no known surface

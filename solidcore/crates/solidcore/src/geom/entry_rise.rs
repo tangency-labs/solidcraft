@@ -403,13 +403,13 @@ pub fn analytic_entry_rise(
 }
 
 fn golden_section_max(mut a: f64, mut b: f64, iters: usize, mut f: impl FnMut(f64) -> f64) -> f64 {
+    const PHI_INV: f64 = 0.618_033_988_749_894_9;
     if a > b {
         core::mem::swap(&mut a, &mut b);
     }
     if (b - a).abs() <= 1e-14 {
         return f(0.5 * (a + b));
     }
-    const PHI_INV: f64 = 0.618_033_988_749_894_9;
     let mut c = b - PHI_INV * (b - a);
     let mut d = a + PHI_INV * (b - a);
     let (mut fc, mut fd) = (f(c), f(d));
@@ -440,6 +440,7 @@ fn cylinder_entry_rise(
     n: Vec3,
     r_reach: f64,
 ) -> f64 {
+    const SAMPLES: usize = 64;
     if !(radius > 0.0 && radius.is_finite() && r_reach > 0.0 && r_reach.is_finite()) {
         return 0.0;
     }
@@ -465,7 +466,7 @@ fn cylinder_entry_rise(
         return 0.0;
     }
     let eval = |u: f64| -> f64 {
-        let u = u.max(-1.0).min(1.0);
+        let u = u.clamp(-1.0, 1.0);
         let root_c = (1.0 - u * u).max(0.0).sqrt();
         let rad_term = (radius / r_uv) * (sign * root_c - cos_phi);
         let du = u + sin_phi;
@@ -480,7 +481,6 @@ fn cylinder_entry_rise(
             0.0
         }
     };
-    const SAMPLES: usize = 64;
     let mut best_i = 0usize;
     let mut best_val = -1.0_f64;
     for i in 0..=SAMPLES {
@@ -523,7 +523,7 @@ fn sphere_entry_rise(
         return 0.0;
     };
     let sign = if face_n.dot(u0) >= 0.0 { 1.0 } else { -1.0 };
-    let c = face_n.dot(n).max(0.0).min(1.0);
+    let c = face_n.dot(n).clamp(0.0, 1.0);
     let sin_a0 = (1.0 - c * c).max(0.0).sqrt();
     let ratio = r_reach / radius;
     let rise = if sign > 0.0 {
@@ -715,7 +715,7 @@ fn torus_entry_rise(
         let mut best_phi = 0.0_f64;
         if l_mer <= 1e-12 {
             for i in 0..32 {
-                let phi = core::f64::consts::TAU * (i as f64) / 32.0;
+                let phi = core::f64::consts::TAU * f64::from(i) / 32.0;
                 if let Some((h, d_sq, _)) = eval_at(theta, phi) {
                     if d_sq <= r_reach * r_reach + 1e-9 && h > best_h {
                         best_h = h;
@@ -740,12 +740,12 @@ fn torus_entry_rise(
         if !(s_lo <= s_hi) {
             return None;
         }
-        let d_lo = det::asin(s_lo.max(-1.0).min(1.0));
-        let d_hi = det::asin(s_hi.max(-1.0).min(1.0));
+        let d_lo = det::asin(s_lo.clamp(-1.0, 1.0));
+        let d_hi = det::asin(s_hi.clamp(-1.0, 1.0));
         let mut first_valid: Option<f64> = None;
         let mut last_valid: Option<f64> = None;
         for i in 0..=32 {
-            let delta = d_lo + (d_hi - d_lo) * (i as f64) / 32.0;
+            let delta = d_lo + (d_hi - d_lo) * f64::from(i) / 32.0;
             let phi = phi_peak + delta;
             if let Some((h, d_sq, _)) = eval_at(theta, phi) {
                 if d_sq <= r_reach * r_reach + 1e-9 {
@@ -795,7 +795,7 @@ fn torus_entry_rise(
 
     let delta_lin = (2.0 * (r_reach + minor) / major).min(core::f64::consts::PI);
     let delta_sqrt =
-        det::acos((1.0 - 2.0 * (r_reach + minor) / major).max(-1.0).min(1.0)).max(delta_lin);
+        det::acos((1.0 - 2.0 * (r_reach + minor) / major).clamp(-1.0, 1.0)).max(delta_lin);
     let mut best_val = 0.0_f64;
     let mut best_theta = 0.0_f64;
     let mut best_phi = det::atan2(sn0.dot(axis), sn0.dot(u0));
@@ -995,7 +995,7 @@ pub fn ray_curved_entry_rise_in_brep(
     for ring in [0.5, 1.0] {
         let rad = r_reach * ring;
         for k_i in 0..16 {
-            let ang = core::f64::consts::TAU * (k_i as f64) / 16.0;
+            let ang = core::f64::consts::TAU * f64::from(k_i) / 16.0;
             let (sa, ca) = det::sin_cos(ang);
             let h = fire(ft + (x * ca + y * sa) * rad);
             if h > best {
@@ -1064,8 +1064,10 @@ fn blossom_span_1d(
     Some(out)
 }
 
+type SplitBezier = (Vec<[f64; 4]>, Vec<[f64; 4]>);
+
 /// De Casteljau midpoint split of a 1D Bézier control polygon of length `degree + 1`.
-fn split_bezier_1d(pts: &[[f64; 4]]) -> Option<(Vec<[f64; 4]>, Vec<[f64; 4]>)> {
+fn split_bezier_1d(pts: &[[f64; 4]]) -> Option<SplitBezier> {
     let n = pts.len();
     if n == 0 {
         return None;
@@ -1230,6 +1232,8 @@ pub fn spline_face_entry_rise(
     r_reach: f64,
     tol: f64,
 ) -> Option<f64> {
+    const MAX_SUBDIV_DEPTH: usize = 10;
+    const MAX_PATCHES: usize = 2048;
     let [[u_min, u_max], [v_min, v_max]] = domain;
     if !(u_min.is_finite()
         && u_max.is_finite()
@@ -1285,7 +1289,7 @@ pub fn spline_face_entry_rise(
     for ring in [0.25, 0.5, 0.75, 1.0] {
         let rad = r_reach * ring;
         for k_i in 0..24 {
-            let ang = core::f64::consts::TAU * (k_i as f64) / 24.0;
+            let ang = core::f64::consts::TAU * f64::from(k_i) / 24.0;
             let (sa, ca) = det::sin_cos(ang);
             let target = (x * ca + y * sa) * rad;
             let (mut u, mut v) = (u0, v0);
@@ -1314,9 +1318,9 @@ pub fn spline_face_entry_rise(
     }
     // Coarse global UV scan in case the patch folds back into the cylinder.
     for iu in 0..=8 {
-        let u = u_min + (u_max - u_min) * (iu as f64) / 8.0;
+        let u = u_min + (u_max - u_min) * f64::from(iu) / 8.0;
         for iv in 0..=8 {
-            let v = v_min + (v_max - v_min) * (iv as f64) / 8.0;
+            let v = v_min + (v_max - v_min) * f64::from(iv) / 8.0;
             consider(&mut best_h, &mut best_uv, &mut best_q, u, v);
         }
     }
@@ -1453,8 +1457,6 @@ pub fn spline_face_entry_rise(
                     }
                 }
             }
-            const MAX_SUBDIV_DEPTH: usize = 10;
-            const MAX_PATCHES: usize = 2048;
             let mut visited = 0usize;
             while let Some(patch) = stack.pop() {
                 visited += 1;
@@ -1581,7 +1583,7 @@ pub fn entry_lump_reentry(
     for ring in [0.25, 0.5, 0.75, 0.95] {
         let rad = reach * ring;
         for idx in 0..16 {
-            let ang = core::f64::consts::TAU * (idx as f64) / 16.0;
+            let ang = core::f64::consts::TAU * f64::from(idx) / 16.0;
             let (sa, ca) = det::sin_cos(ang);
             samples.push(o + (x * ca + y * sa) * rad);
         }
@@ -1711,7 +1713,7 @@ mod tests {
             panic!("expected nurbs");
         };
         let foot = eval.point([0.5, 0.5]).unwrap();
-        let [pu, pv] = nurbs.degree();
+        let [pu, _pv] = nurbs.degree();
         let [nu_c, nv_c] = nurbs.count();
         let [uk_n, vk_n] = nurbs.knots();
         let ctrl = nurbs.ctrl();
