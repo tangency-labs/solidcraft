@@ -3198,9 +3198,9 @@ const END_MOVE_REACH: f64 = 20.0;
 /// 1.7e-5 on the surface, and the end control point moved alone bent the trim's image to a
 /// radius of 1.3e-4. Only where the move stops changes; the shares stay `1 - d_i / d_j` of
 /// the gap in (u, v), so every bound above holds as stated, the legs before the stop
-/// turning by less. The farther stop is taken only where every control point it moves stays
-/// on the surface's domain: past it the trim would leave its face, so the stop in (u, v)
-/// stands. Where the surface does not ask for a farther stop (a surface whose parameters do
+/// turning by less. The farther stop is taken only where no control point it moves ends
+/// farther past the surface's domain than it was (one on the domain stays on it): past it the
+/// trim could leave its face, so the stop in (u, v) stands. Where the surface does not ask for a farther stop (a surface whose parameters do
 /// not stretch the gap) or its stop is not taken, the edit is the one without the surface,
 /// bit for bit.
 ///
@@ -3261,7 +3261,10 @@ fn spread_end_move(
         return Ok(());
     };
     // the farther stop the same test asks for on the surface, its length still in (u, v),
-    // taken where every control point it moves stays on the surface's domain
+    // taken where no control point it moves ends farther past the surface's domain than it
+    // was: one on the domain stays on it, and one already off it (a trim's control points
+    // need not lie on its surface's domain, only its curve) is not moved farther off. Each
+    // direction is compared alone, so a coordinate the move leaves as it is compares equal.
     let farther = match on {
         Some((k, s)) => surface_stop(k, s, &poles, target, last)?
             .filter(|&q| q > stop)
@@ -3272,6 +3275,8 @@ fn spread_end_move(
         Some((k, s, q)) => {
             let length_q = reach.get(q).copied().unwrap_or(length);
             let domain = s.natural_uv_domain_with_nurb(k)?;
+            let (lo, hi) = (domain.min(), domain.max());
+            let past = |x: f64, a: f64, b: f64| (a - x).max(x - b).max(0.0);
             let stays = poles
                 .iter()
                 .zip(&reach)
@@ -3279,7 +3284,8 @@ fn spread_end_move(
                 .skip(1)
                 .all(|(&(p, ..), &d)| {
                     let moved = p + delta * (1.0 - d / length_q);
-                    domain.contains_point(Point2::new(moved.x, moved.y), 0.0)
+                    past(moved.x, lo.x, hi.x) <= past(p.x, lo.x, hi.x)
+                        && past(moved.y, lo.y, hi.y) <= past(p.y, lo.y, hi.y)
                 });
             if stays {
                 (q, length_q)
@@ -5119,6 +5125,47 @@ mod tests {
         );
         assert_eq!(p, polygon(&plain));
         assert_eq!(p[1..], polygon(&before)[1..]);
+    }
+
+    /// #21226 review: a control point already off the surface's domain does not stop the
+    /// farther reach when the move takes it no farther off. On
+    /// `issue_21226_an_end_move_small_in_uv_and_not_on_the_surface_is_spread`'s plane
+    /// `(u, 100 v, 0)` and trim, with the domain ending at u = 1e-4: control point 3 (u =
+    /// 1.2e-4) and those past it are off it, and the move across the trim, along v, leaves
+    /// their u as it is. The move is still spread (judged in (u, v) alone the start control
+    /// point would move alone), and no control point's u changes.
+    #[test]
+    fn issue_21226_a_control_point_already_off_the_domain_moved_no_farther_off_keeps_the_reach() {
+        let k = &Kernel::default();
+        let (s, l, a) = (4e-5, 0.0156, 100.0);
+        let g = s / 32.0;
+        let narrow = Surface::from(Plane::new(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, a),
+            &Extent2d::from_bounds(-1.0, -1.0, 1e-4, 1.0),
+        ));
+        let before = two_piece_trim(s, l, None, false);
+        let p0 = polygon(&before);
+        assert!(p0[3].x > 1e-4);
+        let mut on_narrow = before.clone();
+        edit_end_point(
+            &mut on_narrow,
+            Point3::new(0.0, g, 0.0),
+            true,
+            None,
+            Some((k, &narrow)),
+        )
+        .unwrap();
+        let pn = polygon(&on_narrow);
+        assert!(
+            pn[1].y > 0.0 && pn[2].y > 0.0 && pn[3].y > 0.0,
+            "spread past control point 3: {pn:?}"
+        );
+        for (a, b) in p0.iter().zip(&pn) {
+            assert_eq!(a.x, b.x);
+        }
     }
 
     /// #21226 review: a failure to evaluate the surface the move is judged on is passed on,
