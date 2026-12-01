@@ -81,7 +81,7 @@ fn plugin_remove_defaults_to_keeping_user_data_in_the_schema_and_parser() {
 #[test]
 fn expressions_accept_what_params_expr_accepts() {
     for v in [json!(5), json!(-2.5), json!("w / 2"), json!("  30 mm  "), json!(999_999_999.0)] {
-        let want = crate::params::expr(&json!({ "v": v.clone() }), "v");
+        let want = crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &json!({ "v": v.clone() }), "v").ok();
         assert_eq!(parse::<LengthExpr>(v.clone()).map(|e| e.0), want, "{v}");
         assert_eq!(parse::<NumberExpr>(v.clone()).map(|e| e.0), want, "{v}");
         assert!(want.is_some(), "{v}");
@@ -91,7 +91,7 @@ fn expressions_accept_what_params_expr_accepts() {
     // characters, so it can't say this).
     let wide = "é".repeat(2049);
     for v in [json!(true), json!(null), json!(""), json!("   "), json!(1e9), json!(-1e9), json!([1]), json!({}), json!(long), json!(wide)] {
-        assert!(crate::params::expr(&json!({ "v": v.clone() }), "v").is_none(), "{v}");
+        assert!(crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &json!({ "v": v.clone() }), "v").ok().is_none(), "{v}");
         assert!(parse::<LengthExpr>(v.clone()).is_none(), "{v}");
         assert!(parse::<AngleExpr>(v.clone()).is_none(), "{v}");
         assert!(parse::<NumberExpr>(v.clone()).is_none(), "{v}");
@@ -416,7 +416,7 @@ fn shape_problems_are_issues() {
     assert_eq!(messages(&c.check(&json!({"length": -2e12, "width": 5, "height": 5}))), vec!["`length` must be a number between -1e9 and 1e9"]);
     assert_eq!(
         messages(&c.check(&json!({"length": "1+".repeat(2049) + "1", "width": 5, "height": 5}))),
-        vec!["`length` must be an expression of at most 4096 characters"]
+        vec!["`length` must be an expression of at most 4096 bytes"]
     );
     assert_eq!(
         messages(&c.check(&json!({"length": 5, "width": 5, "height": 5, "corner": null}))),

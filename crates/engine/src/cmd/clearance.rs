@@ -16,7 +16,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
-use crate::params::{bad, num, str_, string_list};
+use crate::params::{bad, opt_num, str_, string_list};
 use crate::schema::clearance::{
     Clearance as ClearanceReply, ClearanceParams, MAX_CLEARANCE, MAX_NEAREST, NearPair, Neighbour, Overlap, OverlapBounds, Unchecked,
 };
@@ -198,7 +198,7 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let param = |k: &str, default: f64, max: f64| -> Result<f64> {
         match p.get(k) {
             None | Some(Value::Null) => Ok(default),
-            Some(_) => match num(p, k) {
+            Some(_) => match opt_num(cmd, p, k).ok().flatten() {
                 Some(v) if (0.0..=max).contains(&v) => Ok(v),
                 _ => Err(bad(cmd, format!("`{k}` must be a number from 0 to {max}"))),
             },

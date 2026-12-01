@@ -24,7 +24,7 @@ use solidcraft_io::{DesignContainerReader, Format};
 
 use super::CommandSpec;
 use super::print_face;
-use crate::params::{bad, bool_, num, str_, string_list};
+use crate::params::{bad, bool_, opt_num, str_, string_list};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::schema::file::GpgKeyInfo;
 use crate::schema::file::{
@@ -4636,7 +4636,9 @@ fn percent_decoded(text: &str) -> Option<String> {
 fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     let positive = |k: &str| match p.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(_) => num(p, k).filter(|x| *x > 0.0).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a positive number"))),
+        Some(_) => {
+            opt_num(cmd, p, k).ok().flatten().filter(|x| *x > 0.0).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a positive number")))
+        }
     };
     let flag = |k: &str, default: bool| match p.get(k) {
         None | Some(Value::Null) => Ok(default),

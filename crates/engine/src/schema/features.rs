@@ -2029,7 +2029,8 @@ pub struct ThreadRunoutParam(pub Value);
 impl<'de> Deserialize<'de> for ThreadRunoutParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        let ok = matches!(&v, Value::String(t) if t == "standard" || t == "short") || crate::params::expr(&json!({ "v": v }), "v").is_some();
+        let ok = matches!(&v, Value::String(t) if t == "standard" || t == "short")
+            || crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &json!({ "v": v }), "v").ok().is_some();
         if ok { Ok(ThreadRunoutParam(v)) } else { Err(D::Error::custom(whole("`ease_out` must be a length, \"standard\" or \"short\""))) }
     }
 }

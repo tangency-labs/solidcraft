@@ -16,7 +16,7 @@ use solidcraft_doc::{BrowserEntry, FeatureKind, MAX_GROUP_NESTING, PlaneRef};
 use super::CommandSpec;
 use super::features::{add_feature, check_expr};
 use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern};
-use crate::params::{bad, bool_, expr, str_};
+use crate::params::{bad, bool_, opt_expr, str_};
 use crate::schema::browser::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
     BrowserMoveParams, BrowserMoved, BrowserOpacityParams, BrowserOpacityResult, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams,
@@ -1934,7 +1934,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
     if source.body.is_mesh() {
         return Err(bad(cmd, "a mesh body has no faces to repair: convert it first"));
     }
-    let gap = expr(p, "gap").unwrap_or_else(|| "0.2 mm".into());
+    let gap = opt_expr(cmd, p, "gap")?.unwrap_or_else(|| "0.2 mm".into());
     check_expr(s, &gap, Kind::Length, cmd, "gap")?;
     let patch_holes = bool_(p, "patch_holes").unwrap_or(false);
     let v = add_feature(s, p, FeatureKind::Repair { body: name.clone().into(), gap, patch_holes })?;

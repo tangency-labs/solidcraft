@@ -1044,3 +1044,30 @@ fn the_case_blind_patterns_say_what_the_handlers_read() {
         format!("^[{0}]*([Ll][Ee][Ff][Tt]|[Rr][Ii][Gg][Hh][Tt])[{0}]*$", crate::schema::types::whitespace_class())
     );
 }
+
+/// `diameter` is not read beside a `radius` (which wins, as a number or as an expression with
+/// units), so a `diameter` of any kind cannot refuse the call; read alone, a `diameter` that is
+/// no number is refused naming the key and the command.
+#[test]
+fn a_two_tangent_circle_reads_diameter_only_without_a_radius() {
+    let near = json!([30, 10]);
+    for level in [ParamCheck::Off, ParamCheck::Warn] {
+        for extra in [
+            json!({"radius": 4, "diameter": "ignored"}),
+            json!({"radius": "4 mm", "diameter": "8 mm"}),
+            json!({"radius": 4, "diameter": [1]}),
+            json!({"radius": 4, "diameter": true}),
+        ] {
+            let mut s = drawing(level);
+            let mut p = json!({"near": near, "curves": ["l1", "l2"]});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            s.execute("sketch.circle.two_tangent", &p).unwrap_or_else(|e| panic!("{level:?} {p}: {e}"));
+        }
+    }
+    for diameter in [json!("ignored"), json!("8 mm"), json!("8"), json!(true), json!([8]), json!(1e9)] {
+        let mut s = drawing(ParamCheck::Warn);
+        let p = json!({"near": near, "curves": ["l1", "l2"], "diameter": diameter.clone()});
+        let error = s.execute("sketch.circle.two_tangent", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("`diameter`") && error.contains("sketch.circle.two_tangent"), "{diameter}: {error}");
+    }
+}

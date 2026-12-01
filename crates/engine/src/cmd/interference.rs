@@ -15,7 +15,7 @@ use solidcraft_geom::Aabb3;
 use solidcraft_kernel::Body;
 use solidcraft_kernel::profile::KernelTimes;
 
-use crate::params::{bad, num, string_list};
+use crate::params::{bad, opt_num_or, string_list};
 use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
 use crate::schema::interference::{InterferenceResult, PairTime, PlacedOverlap, PlacedUnchecked};
 use crate::{Result, Session};
@@ -72,7 +72,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let started = web_time::Instant::now();
     let budget_s = match p.get("budget_s") {
         None | Some(Value::Null) => DEFAULT_BUDGET_S,
-        Some(_) => match num(p, "budget_s") {
+        Some(_) => match opt_num_or(cmd, p, "budget_s", &format!("`budget_s` must be a number of seconds above 0, at most {MAX_BUDGET_S}"))? {
             Some(v) if v > 0.0 && v <= MAX_BUDGET_S => v,
             _ => return Err(bad(cmd, format!("`budget_s` must be a number of seconds above 0, at most {MAX_BUDGET_S}"))),
         },

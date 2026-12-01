@@ -7,7 +7,7 @@ use solidcraft_doc::canvas::{Canvas, CanvasAnchor, MAX_CANVAS_BYTES, image_info}
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, str_, vec2};
+use crate::params::{bad, bool_, opt_num, str_};
 use crate::schema::canvas::{
     CanvasCalibrateParams, CanvasCalibrated, CanvasDecalParams, CanvasDeleteParams, CanvasDeleted, CanvasEditParams, CanvasEdited, CanvasFrame,
     CanvasFrameSketchParams, CanvasFramed, CanvasInsertParams, CanvasPlaced, CanvasStraightenParams, CanvasStraightened,
@@ -115,7 +115,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
     if super::canvas_svg::is_svg(&bytes) {
         let side = match p.get("resolution") {
             None | Some(Value::Null) => super::canvas_svg::DEFAULT_SIDE,
-            Some(_) => num(p, "resolution")
+            Some(_) => opt_num(cmd, p, "resolution")?
                 .filter(|r| (1.0..=f64::from(super::canvas_svg::MAX_SIDE)).contains(r))
                 .map(|r| r.round() as u32)
                 .ok_or_else(|| bad(cmd, format!("`resolution` must be a number of pixels from 1 to {}", super::canvas_svg::MAX_SIDE)))?,
@@ -137,13 +137,20 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
     let (vals, _) = s.doc.param_values();
     let pl = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
     // A decal sits where the face was picked.
-    let at = p.get("at").or_else(|| p.get("plane").and_then(|v| v.get("face"))).and_then(crate::params::vec3).map(|q| pl.to_local(q));
-    let center = p.get("center").and_then(vec2).or(at).unwrap_or(Vec2::ZERO);
-    let width = num(p, "width").unwrap_or(100.0);
+    let at = match crate::params::opt_vec3(cmd, p, "at")? {
+        Some(q) => Some(q),
+        None => match p.get("plane") {
+            Some(plane) => crate::params::opt_vec3(cmd, plane, "face")?,
+            None => None,
+        },
+    }
+    .map(|q| pl.to_local(q));
+    let center = crate::params::opt_vec2(cmd, p, "center")?.or(at).unwrap_or(Vec2::ZERO);
+    let width = opt_num(cmd, p, "width")?.unwrap_or(100.0);
     if !(width > 1e-6 && width < 1e7) {
         return Err(bad(cmd, "`width` must be positive"));
     }
-    let opacity = num(p, "opacity").unwrap_or(if decal { 1.0 } else { 0.5 }).clamp(0.0, 1.0);
+    let opacity = opt_num(cmd, p, "opacity")?.unwrap_or(if decal { 1.0 } else { 0.5 }).clamp(0.0, 1.0);
     // `"auto"`: framed in the sketch being edited only when the image lies on its plane, as the
     // image tools place it; otherwise a free image.
     let (framed, auto) = match p.get("frame") {
@@ -170,7 +177,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
         plane,
         center,
         width,
-        angle: num(p, "angle").unwrap_or(0.0).to_radians(),
+        angle: opt_num(cmd, p, "angle")?.unwrap_or(0.0).to_radians(),
         opacity,
         flip: bool_(p, "flip").unwrap_or(false),
         visible: true,
@@ -268,7 +275,7 @@ fn anchor_param(p: &Value, cmd: &str) -> Result<Option<Option<CanvasAnchor>>> {
 fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "canvas.edit";
     let i = find(s, p, cmd)?;
-    let width = num(p, "width");
+    let width = opt_num(cmd, p, "width")?;
     if width.is_some_and(|w| !(w > 1e-6 && w < 1e7)) {
         return Err(bad(cmd, "`width` must be positive"));
     }
@@ -298,16 +305,16 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = anchor {
         c.anchor = a;
     }
-    if let Some(v) = p.get("center").and_then(vec2) {
+    if let Some(v) = crate::params::opt_vec2(cmd, p, "center")? {
         c.center = v;
     }
     if let Some(w) = width {
         c.width = w;
     }
-    if let Some(a) = num(p, "angle") {
+    if let Some(a) = opt_num(cmd, p, "angle")? {
         c.angle = a.to_radians();
     }
-    if let Some(o) = num(p, "opacity") {
+    if let Some(o) = opt_num(cmd, p, "opacity")? {
         c.opacity = o.clamp(0.0, 1.0);
     }
     if let Some(f) = bool_(p, "flip") {
@@ -325,9 +332,9 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
 fn calibrate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "canvas.calibrate";
     let i = find(s, p, cmd)?;
-    let (a, b) = (p.get("a").and_then(vec2), p.get("b").and_then(vec2));
+    let (a, b) = (crate::params::opt_vec2_or_other(cmd, p, "a")?, crate::params::opt_vec2_or_other(cmd, p, "b")?);
     let (Some(a), Some(b)) = (a, b) else { return Err(bad(cmd, "`a` and `b` must be points [x,y]")) };
-    let d = num(p, "distance").filter(|d| *d > 1e-9).ok_or_else(|| bad(cmd, "`distance` must be positive"))?;
+    let d = opt_num(cmd, p, "distance").ok().flatten().filter(|d| *d > 1e-9).ok_or_else(|| bad(cmd, "`distance` must be positive"))?;
     let now = a.dist(b);
     if now < 1e-9 {
         return Err(bad(cmd, "the points must differ"));
@@ -361,7 +368,7 @@ fn straighten(s: &mut Session, p: &Value) -> Result<Value> {
     let i = find(s, p, cmd)?;
     refuse_locked(s, i, cmd)?;
     refuse_anchored(s, i, cmd)?;
-    let (a, b) = (p.get("a").and_then(vec2), p.get("b").and_then(vec2));
+    let (a, b) = (crate::params::opt_vec2_or_other(cmd, p, "a")?, crate::params::opt_vec2_or_other(cmd, p, "b")?);
     let (Some(a), Some(b)) = (a, b) else { return Err(bad(cmd, "`a` and `b` must be points [x,y]")) };
     let target = match p.get("angle") {
         None | Some(Value::Null) => 0.0,
@@ -450,7 +457,7 @@ fn frame_canvas(s: &mut Session, i: usize, name: Option<&str>, cmd: &str) -> Res
             let corners = if c.flip { [k[1], k[0], k[2]] } else { [k[0], k[1], k[3]] };
             let name =
                 name.filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| s.doc.free_sketch_name(&format!("{} frame", c.name)));
-            let made = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), c.plane.clone(), None)?;
+            let made = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), c.plane.clone(), None, cmd)?;
             let sketch = made.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the canvas"))?;
             (sketch, name, corners, true)
         }

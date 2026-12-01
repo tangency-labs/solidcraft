@@ -1316,7 +1316,7 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
         if let Some(color) = p.get("color").filter(|v| !v.is_null()) {
             look.color = color_param(color).ok_or_else(|| bad(cmd, "invalid preset color override"))?;
         }
-        if let Some(opacity) = p.get("opacity").and_then(Value::as_f64).filter(|x| x.is_finite()) {
+        if let Some(opacity) = crate::params::opt_num(cmd, p, "opacity")? {
             look.opacity = opacity.clamp(0.0, 1.0);
         }
         Some(look)
@@ -1325,7 +1325,7 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
             // A colour with a name: that colour, called that (a name not in the library is fine).
             (Some(n), Some(v)) if !v.is_null() => {
                 let c = color_param(v).ok_or_else(|| bad(cmd, "`color` must be \"#rrggbb\" or [r, g, b] with values 0–255"))?;
-                let o = p.get("opacity").and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(1.0);
+                let o = crate::params::opt_num(cmd, p, "opacity")?.unwrap_or(1.0);
                 let mut l = Look::custom(c, o);
                 l.name = n.chars().take(128).collect();
                 Some(l)
@@ -1341,7 +1341,7 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
                 } else {
                     return Err(bad(cmd, format!("no appearance `{n}` in the library (appearance.library)")));
                 };
-                if let Some(o) = p.get("opacity").and_then(Value::as_f64).filter(|x| x.is_finite()) {
+                if let Some(o) = crate::params::opt_num(cmd, p, "opacity")? {
                     l.opacity = o.clamp(0.0, 1.0);
                 }
                 Some(l)

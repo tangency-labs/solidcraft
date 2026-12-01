@@ -9,7 +9,7 @@ use solidcraft_doc::{Expr, FeatureKind, ModelState};
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr};
-use crate::params::{bad, expr, expr_problem, vec3};
+use crate::params::{bad, expr_problem, opt_expr, vec3};
 use crate::schema::tab_slot::{TabSlotParams, TabSlotResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -124,7 +124,7 @@ fn feature_kind(cmd: &str, p: &Value) -> Result<FeatureKind> {
     o.insert("slot_plates".into(), slot_plates.into());
     o.insert("next_plate_key".into(), next.into());
     for key in EXPR_KEYS {
-        match expr(p, key) {
+        match opt_expr(cmd, p, key)? {
             Some(e) => {
                 o.insert(key.into(), Value::String(e.to_string()));
             }

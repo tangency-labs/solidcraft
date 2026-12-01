@@ -1455,6 +1455,71 @@ fn a_copy_with_history_undoes_like_the_session_it_copies() {
     assert!(std::sync::Arc::ptr_eq(&original.doc, &before) && original.active_sketch.is_some(), "the copied session is untouched");
 }
 
+/// An optional number given a value that cannot be used (1e9 or more in size, a text that names
+/// no number) is refused naming the parameter, never read as left out (#24312). Each row is a
+/// call that runs, so the refusal is the value's and not another key's. A point row puts the
+/// value in one coordinate (a text there is an expression point, read by its own forms).
+#[test]
+fn an_unusable_optional_number_is_refused_not_read_as_left_out() {
+    #[derive(Clone, Copy)]
+    enum Rig {
+        Empty,
+        Box,
+        Sketch,
+        Circle,
+    }
+    let rig = |r: Rig| {
+        let mut s = Session::default();
+        if matches!(r, Rig::Box) {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}));
+        }
+        if matches!(r, Rig::Sketch | Rig::Circle) {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        }
+        if matches!(r, Rig::Circle) {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+        }
+        s
+    };
+    // (rig, command, a call that runs, the optional key, the coordinates of a point key or 0)
+    let rows = [
+        (Rig::Empty, "sketch.create", json!({"plane": "XY"}), "offset", 0),
+        (Rig::Circle, "sketch.dimension", json!({"entities": ["c"], "type": "radius"}), "value", 0),
+        (Rig::Box, "solid.scale", json!({"bodies": ["B"], "factors": [2, 2, 2]}), "factor", 0),
+        (Rig::Box, "solid.scale", json!({"bodies": ["B"], "factor": 2}), "origin", 3),
+        (Rig::Box, "inspect.zebra", json!({}), "stripes", 0),
+        (Rig::Sketch, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 5}), "sides", 0),
+        (Rig::Sketch, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 5}), "angle", 0),
+        (Rig::Empty, "solid.box", json!({"length": 10, "width": 10, "height": 10}), "corner", 3),
+    ];
+    let unusable = [json!(1e9), json!(-1e9), json!(1e308), json!("NaN"), json!("inf")];
+    let mut wrong = Vec::new();
+    for (r, command, base, key, coordinates) in rows {
+        let mut left_out = rig(r);
+        left_out.execute(command, &base).unwrap_or_else(|e| panic!("{command} {base}: {e}"));
+        for v in &unusable {
+            let value = match coordinates {
+                0 => v.clone(),
+                _ if !v.is_number() => continue,
+                n => json!(std::iter::repeat_n(json!(0), n - 1).chain([v.clone()]).collect::<Vec<_>>()),
+            };
+            let mut p = base.clone();
+            p[key] = value;
+            let mut s = rig(r);
+            match s.execute(command, &p) {
+                // A text where an expression goes is refused naming the key, or naming the text
+                // when it is evaluated.
+                Err(e) if e.to_string().contains(key) || v.as_str().is_some_and(|t| e.to_string().contains(&format!("`{t}`"))) => {}
+                // A text where only a plain number goes (`"NaN"`, `"inf"`) was given and names no
+                // number: it is refused naming the key, as a number out of range is, and no
+                // longer read as left out (which defaulted it).
+                other => wrong.push(format!("{command} {p}: {other:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "read as left out, or refused for another reason:\n{}", wrong.join("\n"));
+}
+
 /// Every command, every parameter name it documents, every hostile value: no panic escapes and
 /// no command panics internally.
 #[test]
@@ -10585,5 +10650,27 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
         }
         let v = volume(&mut s);
         assert!((v - want).abs() < 0.2, "notch {with_notch}: volume {v}, want {want}");
+    }
+}
+
+/// A text given for a plain number that is no number is refused naming the parameter; it is never
+/// read as left out, which would give the parameter its default. Derivation: "1e9*2" and "abc"
+/// spell no number, and the same call with the number 45 (or with no angle) still builds, so the
+/// refusal is the text's alone.
+#[test]
+fn a_text_given_for_a_plain_number_is_refused() {
+    let corner = |angle: Option<Value>| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let mut p = json!({"center": [0, 0], "radius": 5, "sides": 6});
+        if let Some(a) = angle {
+            p["angle"] = a;
+        }
+        s.execute("sketch.polygon.inscribed", &p).map(|_| serde_json::to_value(&*s.doc).unwrap())
+    };
+    assert!(corner(Some(json!(45))).is_ok() && corner(None).is_ok());
+    for text in [json!("1e9*2"), json!("abc"), json!("1".repeat(5000))] {
+        let e = corner(Some(text.clone())).unwrap_err().to_string();
+        assert!(e.contains("`angle`"), "{e}");
     }
 }

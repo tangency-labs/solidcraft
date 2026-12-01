@@ -16,7 +16,7 @@ use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult,
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
-    params::{bad, bool_, expr, str_},
+    params::{bad, bool_, opt_expr, str_},
 };
 
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
@@ -184,7 +184,7 @@ fn material_outlines(profiles: &[solidcraft_sketch::Profile]) -> Vec<Vec<String>
 /// A length key: `None` when absent, else its value in mm, refused when it doesn't evaluate as a
 /// finite length.
 fn length(s: &Session, p: &Value, k: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(e) = expr(p, k) else {
+    let Some(e) = opt_expr(cmd, p, k)? else {
         return match p.get(k) {
             None | Some(Value::Null) => Ok(None),
             Some(_) => Err(bad(cmd, format!("`{k}` must be a length: a number or an expression such as \"2 mm\""))),
@@ -447,7 +447,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
         return Err(bad(cmd, format!("activate component '{name}' first")));
     }
-    let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0.05 mm".into());
+    let tolerance = opt_expr(cmd, p, "tolerance")?.unwrap_or_else(|| "0.05 mm".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
     // Conversion edits the component definition, independent of its occurrence placement.
     let active_component = std::mem::replace(&mut s.active_component, owner);

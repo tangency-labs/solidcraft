@@ -13685,10 +13685,17 @@ fn hole_tools_reaching(
     // Reuse the existing drill-point tool for the narrow bore, independently of its entry.
     let bore = |tip_angle: Option<&crate::Expr>| -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
         if let Some(tip_angle) = tip_angle {
-            let half = val(vals, tip_angle, Kind::Angle)? / 2.0;
+            let tip_angle = val(vals, tip_angle, Kind::Angle)?;
+            let half = tip_angle / 2.0;
+            // A point that cannot be built is refused here, on every path that rebuilds the hole
+            // (the command, an edit, a parameter change, undo, a reopened design), never ended
+            // flat in silence. 180° is a flat bottom, and a through hole has no point to build.
+            if depth.is_some() && crate::DrillPoint::of(tip_angle) == crate::DrillPoint::Unbuildable {
+                return Err(DocError::Invalid(crate::DrillPoint::unbuildable_words(tip_angle)));
+            }
             // A hole exactly as deep as the material: the point is in the air past the exit
             // face, which would lie on the drill point's shoulder (a through hole, as drilled).
-            if depth.is_some() && half > 1e-3 && half < std::f64::consts::FRAC_PI_2 && !exits {
+            if depth.is_some() && crate::DrillPoint::of(tip_angle) == crate::DrillPoint::Cone && !exits {
                 // One revolved tool (cylinder with a drill point).
                 let tip = r / half.tan();
                 let up = -dir;

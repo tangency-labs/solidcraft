@@ -18,7 +18,6 @@ use serde_json::{Map, Value, json};
 use super::check::whole;
 use super::motion::require;
 use super::types::{AngleExpr, LengthExpr};
-use crate::params;
 
 /// The sketch creators `sketch.draw.dimensioned` can dimension: those `dimension_roles` lists.
 pub const CREATORS: &[&str] = &[
@@ -107,7 +106,7 @@ impl<'de> Deserialize<'de> for DimensionValues {
             return Err(D::Error::custom(whole("`dimensions` must be an object")));
         };
         for value in o.values() {
-            if params::expr(&json!({"value": value}), "value").is_none_or(|e| e.len() > 4096) {
+            if crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &json!({"value": value}), "value").ok().is_none_or(|e| e.len() > 4096) {
                 return Err(D::Error::custom(whole("dimension values must be bounded expressions or finite numbers")));
             }
         }

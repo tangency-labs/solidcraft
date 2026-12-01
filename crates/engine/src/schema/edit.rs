@@ -1125,11 +1125,21 @@ pub struct SlotNumber(pub f64);
 
 impl<'de> Deserialize<'de> for SlotNumber {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Value::deserialize(d)?
-            .as_f64()
-            .and_then(crate::params::finite)
-            .map(SlotNumber)
-            .ok_or_else(|| D::Error::custom(whole("`position` must be a number")))
+        let v = Value::deserialize(d)?;
+        if let Some(x) = v.as_f64().and_then(crate::params::finite) {
+            return Ok(SlotNumber(x));
+        }
+        // A number out of range, or a text that reads as one, is told apart from no number at all,
+        // in the words the command uses.
+        let given = match &v {
+            Value::Number(n) => Some(n.to_string()),
+            Value::String(s) if crate::params::text_out_of_range(s.trim()) => Some(s.trim().to_string()),
+            _ => None,
+        };
+        Err(D::Error::custom(whole(&match given {
+            Some(g) => format!("`position` must be a number between -1e9 and 1e9 ({g} is out of range)"),
+            None => "`position` must be a number".to_string(),
+        })))
     }
 }
 
@@ -2517,7 +2527,11 @@ mod tests {
             ("timeline.move_many", json!({"features": [1], "position": "1"}), "`position` must be a number"),
             ("timeline.move_many", json!({"features": [1], "position": 1, "active": "yes"}), "`active` must be true or false"),
             ("timeline.move_many", json!({"features": [1], "position": 1, "allow_errors": "yes"}), "`allow_errors` must be true or false"),
-            ("timeline.reorder", json!({"feature": 1, "position": 1e9}), "`position` must be a number"),
+            (
+                "timeline.reorder",
+                json!({"feature": 1, "position": 1e9}),
+                "`position` must be a number between -1e9 and 1e9 (1000000000.0 is out of range)",
+            ),
             ("timeline.reorder", json!({"feature": null, "position": 1}), "`feature` must be an id or name"),
             ("timeline.reorder_many", json!({"features": [], "position": 1}), "`features` must list at least one feature"),
             ("timeline.reorder_many", json!({"features": 1, "position": 1}), "`features` must be a list of feature ids or names"),

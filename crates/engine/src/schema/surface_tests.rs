@@ -219,8 +219,6 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),
         (plate, "surface.untrim", json!({"face": plate_top(), "outer": "yes"}), "outer"),
         (plate, "surface.untrim", json!({"face": plate_top(), "in_place": 1}), "in_place"),
-        (shell, "surface.fair", fair(json!({"strength": "0.5"})), "strength"),
-        (shell, "surface.fair", fair(json!({"iterations": "3"})), "iterations"),
         (shell, "surface.fair", fair(json!({"keep_edges": "no"})), "keep_edges"),
     ];
     for (fixture, id, p, key) in cases {
@@ -229,6 +227,50 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
         let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
+    }
+}
+
+/// A number given as a text was given and cannot be used: `surface.fair` refuses it naming the key
+/// in every check level, rather than fairing with the default strength or iterations as if the
+/// key were left out.
+#[test]
+fn a_fairing_number_given_as_text_is_refused_naming_the_key() {
+    for (key, value) in [("strength", "0.5"), ("iterations", "3")] {
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let p = json!({"body": "Shell", "tolerance": 1.0, key: value});
+            let e = shell(level).execute("surface.fair", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(&format!("`{key}`")) && e.contains("surface.fair"), "{level:?} {key}: {e}");
+        }
+    }
+}
+
+/// A design saved before text for a number was refused still opens and rebuilds as it did. The
+/// fairing feature stores its strength and iterations as numbers (a text given for either was
+/// read as left out and saved as the default), and reopening reads the saved feature, never the
+/// command's parameters again, so the new refusal reaches new calls only.
+#[test]
+fn a_saved_fairing_reopens_with_its_old_result_though_text_for_a_number_is_now_refused() {
+    let mut old = shell(ParamCheck::Off);
+    old.execute("surface.fair", &json!({"body": "Shell", "tolerance": 1.0})).unwrap_or_else(|e| panic!("{e}"));
+    let saved = old.doc.to_json();
+    let fair = saved.matches("\"strength\"").count();
+    assert_eq!(fair, 1, "{saved}");
+    // What an old call with the text "0.5" saved: the default strength, a number.
+    let strength = serde_json::from_str::<Value>(&saved).ok().and_then(|v| find_key(&v, "strength"));
+    assert_eq!(strength, Some(json!(1.0)), "{saved}");
+    let area = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Shell").unwrap().body).unwrap().area;
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+    assert!((area(&reopened) - area(&old)).abs() < 1e-6, "{} vs {}", area(&reopened), area(&old));
+    // A new call with the text is refused, the design is untouched.
+    let e = shell(ParamCheck::Off).execute("surface.fair", &json!({"body": "Shell", "tolerance": 1.0, "strength": "0.5"}));
+    assert!(e.is_err());
+}
+
+fn find_key(v: &Value, key: &str) -> Option<Value> {
+    match v {
+        Value::Object(o) => o.get(key).cloned().or_else(|| o.values().find_map(|x| find_key(x, key))),
+        Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
+        _ => None,
     }
 }
 

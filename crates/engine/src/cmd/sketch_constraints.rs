@@ -9,7 +9,7 @@ use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 use super::sketch::{add_c, dof_now, edit, keep_redundant, listed, redundancy, residual_of};
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, num, req_vec2, str_, string_list, vec2};
+use crate::params::{bad, req_vec2, str_, string_list};
 use crate::schema::sketch_constraints::{
     AutoConstrainDatumParams, AutoConstrainParams, AutoConstrainResult, ConstrainerParams, ConstrainerResult, ConstraintAdded, CurvatureParams,
     FinishAutoConstrainParams, Glyph, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, Snap, SnapParams, SnapResult, ToggleDiameterParams,
@@ -214,10 +214,10 @@ fn try_add(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, k: ConstraintKin
     Ok(None)
 }
 
-fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datum: usize, mut dof: usize) -> Result<(Vec<String>, usize)> {
+fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, cmd: &str, datum: usize, mut dof: usize) -> Result<(Vec<String>, usize)> {
     use ConstraintKind::*;
-    let tol = num(p, "tolerance").filter(|t| *t > 0.0).unwrap_or(0.01);
-    let atol = num(p, "angle_tolerance").filter(|t| *t > 0.0).unwrap_or(1.0).to_radians();
+    let tol = crate::params::opt_positive(cmd, p, "tolerance")?.unwrap_or(0.01);
+    let atol = crate::params::opt_positive(cmd, p, "angle_tolerance")?.unwrap_or(1.0).to_radians();
     let dims = crate::params::bool_(p, "dimensions").unwrap_or(true);
     let n0 = sk.constraints.len();
     let mut trials = 0;
@@ -324,7 +324,7 @@ fn auto(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
         }
         // This is the exact state just solved for the current parameter values. Trials update
         // its freedom whenever they change constraints; no separate initial solve is needed.
-        run_auto(sk, doc, p, datum, rep.dof)
+        run_auto(sk, doc, p, cmd, datum, rep.dof)
     })?;
     reply(cmd, AutoConstrainResult { added, dof, sketch: info, created: None, param_warnings: Vec::new() })
 }
@@ -726,8 +726,8 @@ fn glyphs(s: &mut Session, p: &Value) -> Result<Value> {
 fn snap(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.snap";
     let at = req_vec2(cmd, p, "at")?;
-    let from = p.get("from").and_then(vec2);
-    let r = num(p, "radius").filter(|r| *r > 0.0).unwrap_or(1.0);
+    let from = crate::params::opt_vec2(cmd, p, "from")?;
+    let r = crate::params::opt_positive(cmd, p, "radius")?.unwrap_or(1.0);
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch is being edited"))?;
     let st = s.model.state();
     let ss = st.sketch(id).ok_or_else(|| EngineError::Other("the sketch is not evaluated".into()))?;

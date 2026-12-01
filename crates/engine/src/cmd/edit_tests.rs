@@ -4067,3 +4067,48 @@ fn repeated_dependents_checks_do_not_pin_superseded_timelines_before_delete() {
     let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((volume - 32_000.0).abs() < 1e-3, "expected 32000 mm3 after deleting BossB, got {volume}");
 }
+
+/// A chamfer's `distance2` or `angle` out of range is refused, never read as left out (an
+/// equal-distance chamfer). A 20 mm cube with a 1 x 1 chamfer along an edge loses 20 x 1/2 x 1 x 1
+/// = 10 mm3 (7990); with a second distance of 5 it loses 20 x 1/2 x 1 x 5 = 50 (7950).
+#[test]
+fn a_chamfer_key_out_of_range_is_refused_not_left_out() {
+    let rig = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0]}));
+        s
+    };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut s = rig();
+    run(&mut s, "solid.chamfer", json!({"edges":[[10,0,20]],"distance":1,"distance2":5}));
+    assert!((volume(&mut s) - 7950.0).abs() < 1e-6);
+    for key in ["distance2", "angle"] {
+        for bad in [json!(1e9), json!(1e308), json!(-1e9)] {
+            let mut s = rig();
+            let mut p = json!({"edges":[[10,0,20]],"distance":1});
+            p[key] = bad.clone();
+            let err = s.execute("solid.chamfer", &p).unwrap_err().to_string();
+            assert!(err.contains(&format!("`{key}`")) && err.contains("out of range"), "{key} {bad}: {err}");
+        }
+    }
+}
+
+/// A `position` out of range is refused in its own words by `timeline.reorder` and
+/// `timeline.reorder_many`, as a number or as text; it is never read as another slot.
+#[test]
+fn a_timeline_position_out_of_range_is_refused_in_words() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"A"}));
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[20,0,0],"body_name":"B"}));
+    let last = s.doc.features.last().map(|f| f.id).unwrap_or(0);
+    let before = serde_json::to_string(&*s.doc).unwrap_or_default();
+    for pos in [json!(1e10), json!("1e10"), json!("-1e10")] {
+        for (cmd, p) in
+            [("timeline.reorder", json!({"feature": last, "position": pos})), ("timeline.reorder_many", json!({"features": [last], "position": pos}))]
+        {
+            let err = s.execute(cmd, &p).err().map(|e| e.to_string());
+            assert!(err.as_deref().is_some_and(|e| e.contains("`position`") && e.contains("between -1e9 and 1e9")), "{cmd} {pos}: {err:?}");
+        }
+    }
+    assert_eq!(serde_json::to_string(&*s.doc).unwrap_or_default(), before);
+}

@@ -365,6 +365,15 @@ fn the_feature_contracts_refuse_what_the_handlers_ignore() {
         ("plastic.rest", with(&rest(), "length", json!("")), "length"),
     ] {
         let fixture: fn(ParamCheck) -> Session = if id == "plastic.lip" { shelled } else { plate };
+        // A number out of range was given and cannot be used: the feature refuses it in every
+        // check level, rather than building without it as if it were left out (#24312).
+        if p[key].is_number() && p[key].as_f64().is_some_and(|x| x.abs() >= 1e9) {
+            for check in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+                let error = fixture(check).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(error.contains(&format!("`{key}`")), "{p}: {error}");
+            }
+            continue;
+        }
         assert!(fixture(ParamCheck::Off).execute(id, &p).is_ok(), "{p} works today");
         let warned = fixture(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");

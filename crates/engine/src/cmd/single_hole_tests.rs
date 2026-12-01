@@ -252,3 +252,143 @@ fn a_countersink_beside_a_wall_stays_below_the_face() {
     let got = volume(&mut s);
     assert!((got - want).abs() < 1e-3, "volume {got}, want {want}");
 }
+
+/// A hole's depth or tip angle out of range is refused naming the key, not read as left out (a
+/// through hole, the 118 degree tip). In a 20 mm cube a 3 mm hole 5 deep with the 118 degree tip
+/// removes pi r^2 (5 + r / tan 59 / 3) from 8000; a through hole removes pi r^2 x 20.
+#[test]
+fn a_hole_key_out_of_range_is_refused_not_left_out() {
+    let rig = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"B"}));
+        s
+    };
+    let hole = |extra: Value| {
+        let mut p = json!({"position":[10,10,20],"direction":[0,0,-1],"diameter":3,"type":"drilled","targets":["B"],"depth":5});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    let mut s = rig();
+    run(&mut s, "solid.hole", hole(json!({})));
+    let r = 1.5_f64;
+    let want = 8000.0 - PI * r * r * (5.0 + r / (59.0_f64.to_radians().tan()) / 3.0);
+    assert!((volume(&mut s) - want).abs() < 1e-1, "{want}");
+    for (key, bads) in [
+        ("depth", vec![json!(1e9), json!(1e308), json!(-1e9), json!("1e9 mm")]),
+        // A point the rebuild cannot draw as asked: 0.1 degrees is narrower than its narrowest
+        // cone (a half angle of 1e-3 rad, 0.1146 degrees in all), and more than 180 is no point.
+        (
+            "tip_angle",
+            vec![json!(1e9), json!(1e308), json!(-1e9), json!("1e9 deg"), json!(0), json!(0.1), json!(180.5), json!(-30), json!("NaN"), json!("inf")],
+        ),
+    ] {
+        for bad in bads {
+            for kind in ["drilled", "counterbore", "countersink", "simple"] {
+                let mut extra = json!({key: bad.clone(), "type": kind});
+                if kind == "counterbore" {
+                    extra["cb_diameter"] = json!(6);
+                    extra["cb_depth"] = json!(2);
+                }
+                if kind == "countersink" {
+                    extra["cs_diameter"] = json!(6);
+                }
+                let mut s = rig();
+                let err = s.execute("solid.hole", &hole(extra)).err().unwrap_or_else(|| panic!("{kind} {key} {bad} built")).to_string();
+                assert!(err.contains(&format!("`{key}`")), "{kind} {key} {bad}: {err}");
+                assert!(!err.contains("SMLib"), "{kind} {key} {bad}: {err}");
+            }
+        }
+    }
+    // 180 degrees is a flat point, as the rebuild draws it and old designs hold it: the bore
+    // alone, pi r^2 x 5. Just under 180 is a cone of height r / tan(89.95 deg) on that.
+    for (tip, want) in [(180.0_f64, 8000.0 - PI * r * r * 5.0), (179.9, 8000.0 - PI * r * r * (5.0 + r / (89.95_f64.to_radians().tan()) / 3.0))] {
+        let mut s = rig();
+        run(&mut s, "solid.hole", hole(json!({"tip_angle": tip})));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "tip {tip}: volume {got}, want {want}");
+    }
+}
+
+/// `timeline.edit` judges a new `tip_angle` as `solid.hole` does (#1652): 0.1 degrees is refused,
+/// 90 is taken, and an edit that leaves a saved odd tip alone still goes through.
+#[test]
+fn editing_a_hole_tip_angle_is_refused_as_the_command_refuses_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"B"}));
+    run(&mut s, "solid.hole", json!({"position":[10,10,20],"direction":[0,0,-1],"diameter":3,"type":"drilled","targets":["B"],"depth":5}));
+    let id = s.doc.features.last().map(|f| f.id).unwrap_or(0);
+    for bad in ["0.1 deg", "0 deg", "180.5 deg", "-30 deg"] {
+        let err = s
+            .execute("timeline.edit", &json!({"feature": id, "set": {"hole.tip_angle": bad}}))
+            .err()
+            .unwrap_or_else(|| panic!("{bad} was taken"))
+            .to_string();
+        assert!(err.contains("`tip_angle`"), "{bad}: {err}");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole.tip_angle": "90 deg"}}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole.tip_angle": "180 deg"}}));
+}
+
+/// A blind hole whose `tip_angle` is a parameter.
+fn hole_with_tip_parameter() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"B"}));
+    run(&mut s, "parameters.add", json!({"name": "tipvar", "expression": "118 deg"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position":[10,10,20],"direction":[0,0,-1],"diameter":3,"type":"drilled","targets":["B"],"depth":5,"tip_angle":"tipvar"}),
+    );
+    let id = s.doc.features.last().map(|f| f.id).unwrap_or(0);
+    (s, id)
+}
+
+/// The text of every rebuild error the model reports.
+fn rebuild_errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.clone()).collect()
+}
+
+/// A drill point that cannot be built is never built flat: moving the parameter a tip is written
+/// as to one `solid.hole` refuses is refused in words, and the design stays as it was.
+#[test]
+fn a_tip_parameter_moved_to_an_unbuildable_angle_is_refused_not_built_flat() {
+    for bad in ["0 deg", "190 deg", "0.001 deg"] {
+        let (mut s, _) = hole_with_tip_parameter();
+        let before = volume(&mut s);
+        let doc_before = serde_json::to_string(&s.doc).unwrap_or_default();
+        let outcome = s.execute("parameters.change", &json!({"name": "tipvar", "expression": bad}));
+        let refused = match &outcome {
+            Err(e) => e.to_string().contains("tip_angle"),
+            Ok(_) => rebuild_errors(&s).iter().any(|e| e.contains("tip_angle") || e.contains("drill point")),
+        };
+        assert!(refused, "{bad}: taken without a word ({outcome:?}, errors {:?})", rebuild_errors(&s));
+        if outcome.is_err() {
+            assert_eq!(serde_json::to_string(&s.doc).unwrap_or_default(), doc_before, "{bad}: the design changed after a refusal");
+            assert!((volume(&mut s) - before).abs() < 1e-6, "{bad}: the volume changed after a refusal");
+        }
+    }
+}
+
+/// An edit that keeps an unbuildable tip text and changes only the diameter or the depth is
+/// refused in words too: the check is not asked only when the tip text changes.
+#[test]
+fn editing_a_hole_whose_tip_is_unbuildable_is_refused_not_built_flat() {
+    let (mut s, id) = hole_with_tip_parameter();
+    // The tip text stays `tipvar`; only its value moves, in the document directly (as an old
+    // design or a reopened file would hold it).
+    let mut doc = (*s.doc).clone();
+    if let Some(p) = doc.params.iter_mut().find(|p| p.name == "tipvar") {
+        p.expr = "190 deg".into();
+    }
+    s.model.evaluate(&doc);
+    s.doc = std::sync::Arc::new(doc);
+    for set in [json!({"diameter": "4"}), json!({"depth": "6"})] {
+        let err = s.execute("timeline.edit", &json!({"feature": id, "set": set})).err().map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("tip_angle") && e.contains("cannot be built")),
+            "{set}: taken, or refused without the tip named: {err:?}"
+        );
+    }
+}

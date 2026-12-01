@@ -152,7 +152,11 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         };
         let n = if distances[0].uses_count() { count(&params, "count", cmd)? } else { 1 };
         let (mut kind, follow_spacing, center) = if circular {
-            let total = if params.get("angle").is_some() { num(&params, "angle").ok_or_else(|| bad(cmd, "`angle` must be finite"))? } else { 360.0 };
+            let total = if params.get("angle").is_some() {
+                opt_num(cmd, &params, "angle").ok().flatten().ok_or_else(|| bad(cmd, "`angle` must be finite"))?
+            } else {
+                360.0
+            };
             if !(total.abs() > 1e-9 && total.abs() <= 360.0) {
                 return Err(bad(cmd, "`angle` must be nonzero and at most 360 degrees"));
             }
@@ -173,12 +177,16 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         } else {
             let [distance, distance2] = distances;
             // A spacing the distance type works out stands at zero until the row is resolved below.
-            let spacing = if distance.uses_spacing() { num(&params, "spacing").ok_or_else(|| bad(cmd, "`spacing` must be finite"))? } else { 0.0 };
+            let spacing = if distance.uses_spacing() {
+                opt_num(cmd, &params, "spacing").ok().flatten().ok_or_else(|| bad(cmd, "`spacing` must be finite"))?
+            } else {
+                0.0
+            };
             let count2 = if distance2.uses_count() && params.get("count2").is_some() { count(&params, "count2", cmd)? } else { 1 };
             let spacing2 = if !distance2.uses_spacing() {
                 Some(0.0)
             } else if params.get("spacing2").is_some() {
-                Some(num(&params, "spacing2").ok_or_else(|| bad(cmd, "`spacing2` must be finite"))?)
+                Some(opt_num(cmd, &params, "spacing2").ok().flatten().ok_or_else(|| bad(cmd, "`spacing2` must be finite"))?)
             } else if distance.uses_spacing() {
                 Some(spacing)
             } else if distance2 == PatternDistance::CountSpacing {
@@ -294,7 +302,7 @@ fn pattern_row_param(p: &Value, cmd: &str, k: &str, distance: PatternDistance) -
 }
 
 fn count(p: &Value, k: &str, cmd: &str) -> Result<usize> {
-    let n = num(p, k).ok_or_else(|| bad(cmd, format!("`{k}` must be a number or expression")))?;
+    let n = opt_num(cmd, p, k).ok().flatten().ok_or_else(|| bad(cmd, format!("`{k}` must be a number or expression")))?;
     if !(1.0..=MAX_COPIES as f64).contains(&n) || n.fract() != 0.0 {
         return Err(bad(cmd, format!("`{k}` must be a positive integer from 1 to {MAX_COPIES}")));
     }

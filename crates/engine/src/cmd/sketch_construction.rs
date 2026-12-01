@@ -8,7 +8,7 @@ use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use super::sketch::{CONNECT_TOL, add_c, curve_ref, edit, ids_of, line_or_axis_ref, line_pts, req_parg, result};
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, expr, num, str_, vec2};
+use crate::params::{bad, opt_expr, opt_num, str_, vec2};
 use crate::schema::sketch_create::{ConstructionLineParams, ConstructionLineResult, CrosshairsParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -160,9 +160,13 @@ fn endpoint_tangent(sk: &Sketch, i: usize, at: Vec2) -> Option<(usize, Vec2)> {
 }
 
 /// A numeric offset already evaluated in millimetres. An expression is resolved by the command
-/// before it asks for solutions; a missing or non-positive value means "through `at`".
-fn positive_offset(p: &Value) -> Option<f64> {
-    num(p, "offset").filter(|d| d.is_finite() && *d > 1e-9)
+/// before it asks for solutions (a text here is one not resolved yet, as a preview passes it);
+/// a missing or non-positive value means "through `at`". A number out of range is refused.
+fn positive_offset(p: &Value) -> Result<Option<f64>> {
+    if !p.get("offset").is_some_and(Value::is_number) {
+        return Ok(None);
+    }
+    Ok(opt_num(CMD, p, "offset")?.filter(|d| d.is_finite() && *d > 1e-9))
 }
 
 fn offset_side(signed: f64) -> f64 {
@@ -179,7 +183,7 @@ fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str) -> Re
     if !matches!(mode, "parallel" | "horizontal" | "vertical") {
         return Err(bad(CMD, "`offset` applies to a parallel, horizontal or vertical construction line"));
     }
-    let raw = expr(p, "offset").ok_or_else(|| bad(CMD, "`offset` must be a positive length or expression"))?;
+    let raw = opt_expr(CMD, p, "offset").ok().flatten().ok_or_else(|| bad(CMD, "`offset` must be a positive length or expression"))?;
     let (defines, rhs) = match solidcraft_doc::expr::definition(raw.as_str()) {
         Some((name, "")) => return Err(bad(CMD, format!("offset: `{name} =` needs a value after the `=`"))),
         Some((name, rhs)) => (Some(name), rhs),
@@ -221,15 +225,15 @@ pub fn construction_line_solutions(sk: &Sketch, p: &Value, mode: &str) -> Result
     match mode {
         "free" => push(at, point(sk, p.get("through"), "through")? - at),
         "horizontal" => {
-            let y = positive_offset(p).map_or(at.y, |d| offset_side(at.y) * d);
+            let y = positive_offset(p)?.map_or(at.y, |d| offset_side(at.y) * d);
             push(Vec2::new(at.x, y), Vec2::X);
         }
         "vertical" => {
-            let x = positive_offset(p).map_or(at.x, |d| offset_side(at.x) * d);
+            let x = positive_offset(p)?.map_or(at.x, |d| offset_side(at.x) * d);
             push(Vec2::new(x, at.y), Vec2::Y);
         }
         "angle" => {
-            let a = num(p, "angle").ok_or_else(|| bad(CMD, "`angle` must be finite degrees"))?;
+            let a = opt_num(CMD, p, "angle").ok().flatten().ok_or_else(|| bad(CMD, "`angle` must be finite degrees"))?;
             push(at, Vec2::from_angle(a.rem_euclid(360.0).to_radians()));
         }
         "parallel" | "perpendicular" => {
@@ -237,7 +241,7 @@ pub fn construction_line_solutions(sk: &Sketch, p: &Value, mode: &str) -> Result
             let along = b - a;
             if mode == "perpendicular" {
                 push(at, along.perp());
-            } else if let Some(distance) = positive_offset(p) {
+            } else if let Some(distance) = positive_offset(p)? {
                 let dir = along.normalized().ok_or_else(|| bad(CMD, "the reference has no direction"))?;
                 let normal = dir.perp();
                 let side = offset_side(normal.dot(at - a));
@@ -368,7 +372,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         let mut params = p.clone();
         params["at"] = json!([at.pos().x, at.pos().y]);
         let angle_expression = if mode == "angle" {
-            let e = expr(&p, "angle").ok_or_else(|| bad(CMD, "`angle` must be an angle or expression"))?;
+            let e = opt_expr(CMD, &p, "angle").ok().flatten().ok_or_else(|| bad(CMD, "`angle` must be an angle or expression"))?;
             let e = doc.with_design_unit(e.as_str(), solidcraft_doc::expr::Kind::Angle);
             let radians = doc.eval(&e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(CMD, format!("angle: {e}")))?;
             if !radians.is_finite() || radians.abs() > 1e9 {
@@ -406,7 +410,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
                 return Err(bad(CMD, "`length` is for the horizontal, vertical, angle, parallel and perpendicular methods"));
             }
             Some(_) => {
-                let e = expr(&p, "length").ok_or_else(|| bad(CMD, "`length` must be a length or expression"))?;
+                let e = opt_expr(CMD, &p, "length").ok().flatten().ok_or_else(|| bad(CMD, "`length` must be a length or expression"))?;
                 let e = doc.with_design_unit(e.as_str(), solidcraft_doc::expr::Kind::Length);
                 let value = doc.eval(&e, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(CMD, format!("length: {e}")))?;
                 if !(value > 1e-9 && value < 1e8) {
@@ -443,7 +447,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         } else {
             at.idx()
         };
-        let near = p.get("near").and_then(vec2);
+        let near = crate::params::opt_vec2(CMD, &p, "near")?;
         let (start, end) = match &length {
             Some((_, value)) => construction_segment(*chosen, *value, near),
             None => (chosen.start, through.as_ref().map_or(chosen.start + chosen.direction * 10.0, |q| q.pos())),

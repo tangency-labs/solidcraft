@@ -11,7 +11,7 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr};
-use crate::params::{bad, bool_, direction3, expr, req_expr, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, opt_expr, req_expr, str_, string_list};
 use crate::schema::features::FeatureResult;
 use crate::schema::plastic::{
     AssignRuleParams, AssignRuleResult, BossParams, LipParams, ManageRulesParams, ManageRulesResult, RestParams, RuleExpressions, RuleInfo,
@@ -138,7 +138,7 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
         rule.material = m.chars().take(128).collect();
     }
     for (k, _, kind) in PlasticRule::library()[0].fields() {
-        if let Some(e) = expr(p, k) {
+        if let Some(e) = opt_expr(cmd, p, k)? {
             // `Thickness` is the rule's own: check the others with it standing in.
             let probe = e.replace("Thickness", "(1 mm)");
             check_expr(s, &probe, kind, cmd, k)?;
@@ -241,7 +241,7 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn checked(s: &Session, p: &Value, k: &str, kind: Kind, cmd: &str) -> Result<Option<solidcraft_doc::Expr>> {
-    match expr(p, k) {
+    match opt_expr(cmd, p, k)? {
         Some(e) => {
             check_expr(s, &e, kind, cmd, k)?;
             Ok(Some(e))
@@ -258,7 +258,7 @@ fn required(s: &Session, p: &Value, k: &str, kind: Kind, cmd: &str) -> Result<so
 
 /// A point on a face and the direction out of it.
 fn placed(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3)> {
-    let at = p.get("position").and_then(vec3).ok_or_else(|| bad(cmd, "`position` must be a point [x, y, z] on a face"))?;
+    let at = crate::params::opt_vec3_or_other(cmd, p, "position")?.ok_or_else(|| bad(cmd, "`position` must be a point [x, y, z] on a face"))?;
     let dir = match p.get("direction") {
         Some(v) => direction3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?,
         None => super::face::face_normal(s, at).ok_or_else(|| bad(cmd, "no planar face there (give `direction`)"))?,
@@ -289,7 +289,7 @@ fn boss(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn lip(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plastic.lip";
-    let face = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on the rim face"))?;
+    let face = crate::params::opt_vec3_or_other(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on the rim face"))?;
     let groove = match str_(p, "type").map(str::to_ascii_lowercase).as_deref() {
         None | Some("lip") => false,
         Some("groove") => true,
@@ -315,8 +315,9 @@ fn lip(s: &mut Session, p: &Value) -> Result<Value> {
 fn snap_fit(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plastic.snap_fit";
     let (position, direction) = placed(s, p, cmd)?;
-    let hook =
-        p.get("hook").and_then(direction3).and_then(|h| h.normalized()).ok_or_else(|| bad(cmd, "`hook` must be the catch's direction [x, y, z]"))?;
+    let hook = crate::params::opt_vec3_or_other(cmd, p, "hook")?
+        .and_then(|h| h.normalized())
+        .ok_or_else(|| bad(cmd, "`hook` must be the catch's direction [x, y, z]"))?;
     if hook.cross(direction).len() < 1e-6 {
         return Err(bad(cmd, "`hook` must point across the arm"));
     }

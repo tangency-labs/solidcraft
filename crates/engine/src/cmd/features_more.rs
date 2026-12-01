@@ -13,7 +13,7 @@ use super::features::{
     add_face_feature, add_feature, axis_expr_param, check_expr, feature_sketch, length_operands, plane_param, point_param, profiles,
     typed_length_unit,
 };
-use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
+use crate::params::{bad, bool_, expr_problem, opt_expr, req_expr, str_, string_list, vec3};
 use crate::schema::align::AlignParams;
 use crate::schema::features::FeatureResult;
 use crate::schema::features_more::{BoundaryFillParams, CoilParams, DomeParams, EmbossParams, RemoveParams, ReplaceFaceParams, RibParams};
@@ -144,8 +144,9 @@ fn coil(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => p,
     };
-    let turns = expr(p, "revolutions").or_else(|| expr(p, "turns"));
-    let (height, pitch) = (expr(p, "height"), expr(p, "pitch"));
+    let revolutions = opt_expr(cmd, p, "revolutions")?;
+    let turns = if revolutions.is_some() { revolutions } else { opt_expr(cmd, p, "turns")? };
+    let (height, pitch) = (opt_expr(cmd, p, "height")?, opt_expr(cmd, p, "pitch")?);
     let height = overall_height(s, p, cmd, profile_mode, height.clone(), pitch.as_ref())?.or(height);
     // The pitch or the revolutions from the height keep the units the lengths were given in.
     let unit = typed_length_unit(s);
@@ -182,7 +183,7 @@ fn coil(s: &mut Session, p: &Value) -> Result<Value> {
         Some("outside") => 1,
         Some(o) => return Err(bad(cmd, format!("unknown section position `{o}` (inside, center or outside)"))),
     };
-    let start_angle = expr(p, "start_angle");
+    let start_angle = opt_expr(cmd, p, "start_angle")?;
     if let Some(a) = &start_angle {
         check_expr(s, a, Kind::Angle, cmd, "start_angle")?;
     }
@@ -238,7 +239,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     }
     let thickness = req_expr(cmd, p, "thickness")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
-    let depth = expr(p, "depth");
+    let depth = opt_expr(cmd, p, "depth")?;
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
     }
@@ -400,7 +401,7 @@ struct EmbossPlacement {
 /// as left out.
 fn placement_expr(s: &Session, p: &Value, key: &str, kind: Kind) -> Result<Option<Expr>> {
     let Some(given) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
-    let e = expr(p, key).ok_or_else(|| bad("solid.emboss", format!("`{key}` {}", expr_problem(Some(given)))))?;
+    let e = opt_expr("solid.emboss", p, key).ok().flatten().ok_or_else(|| bad("solid.emboss", format!("`{key}` {}", expr_problem(Some(given)))))?;
     check_expr(s, &e, kind, "solid.emboss", key)?;
     Ok(Some(e))
 }
@@ -639,7 +640,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "not supported yet: replacing a face that is not planar"));
         }
     }
-    let target = match p.get("target_face").and_then(vec3) {
+    let target = match crate::params::opt_vec3_or_other(cmd, p, "target_face")? {
         Some(tp) => {
             let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
             let plane = solidcore_record::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;
@@ -755,7 +756,7 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok((Vec3::ZERO, None));
         }
-        if let Some(fp) = p.get(fk).and_then(vec3) {
+        if let Some(fp) = crate::params::opt_vec3_or_other(cmd, p, fk)? {
             let n = super::face::face_normal_world(s, fp).ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face")))?;
             return Ok((fp, Some(n)));
         }
@@ -777,7 +778,7 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let (from, from_normal) = pick(s, "from", "from_face", held(&from_plane, &from_frame))?;
     let (to, to_normal) = pick(s, "to", "to_face", held(&to_plane, &to_frame))?;
     // A turn about the target's direction after the move.
-    let angle = expr(p, "angle");
+    let angle = opt_expr(cmd, p, "angle")?;
     if let Some(a) = &angle {
         check_expr(s, a, Kind::Angle, cmd, "angle")?;
         if to_normal.is_none() && !held(&to_plane, &to_frame) {
@@ -947,6 +948,9 @@ fn boundary_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     if tools.is_empty() || tools.len() > 64 || tools.iter().any(|t| st.body(t).is_none()) {
         return Err(bad(cmd, "`tools` must list 1…64 bodies"));
+    }
+    if p.get("cells").and_then(Value::as_array).is_some_and(|a| a.iter().any(crate::params::point_out_of_range_value)) {
+        return Err(bad(cmd, "`cells` must list points with coordinates between -1e9 and 1e9 (a coordinate is out of range)"));
     }
     let cells: Vec<Vec3> = p.get("cells").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if cells.is_empty() || cells.len() > 1000 {

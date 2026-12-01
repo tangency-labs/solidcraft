@@ -15,7 +15,7 @@ use solidcraft_doc::{Document, ModelState};
 use solidcraft_geom::Aabb3;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, direction3, num, str_, unique_reference, vec3};
+use crate::params::{bad, bool_, direction3, opt_num, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
     CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, GearParams,
@@ -923,12 +923,23 @@ fn origin_from_name(s: &Session, name: &str, occurrence: Option<u64>, cmd: &str)
     Ok(None)
 }
 
+/// The first of the points `keys` of `v` that is given as a point, refusing one given out of
+/// range rather than reading it as left out.
+fn first_point(cmd: &str, v: &Value, keys: &[&str]) -> Result<Option<Vec3>> {
+    for k in keys {
+        if let Some(at) = crate::params::opt_vec3_or_other(cmd, v, k)? {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
 /// A joint origin on a plane: a construction plane by name, a placement's datum key
 /// ("o:2/origin/XY"), the root's origin planes ("XY"), or a plane definition object. Optional
 /// `pick: [x,y,z]` sets the origin along the plane; `x` sets the turn.
 fn plane_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
     let p_val = v.get("plane").ok_or_else(|| bad(cmd, "`plane` parameter required"))?;
-    let world_pick = ["pick", "at", "point"].iter().find_map(|k| v.get(*k).and_then(vec3));
+    let world_pick = first_point(cmd, v, &["pick", "at", "point"])?;
     let occurrence = match v.get("occurrence") {
         Some(o) => occurrence_id(s, Some(o), cmd)?,
         None => p_val
@@ -1016,7 +1027,7 @@ fn on_placement(s: &Session, mut snap: Snap, occurrence: u64, placement: Option<
 /// `pick: [x,y,z]` sets the origin along the line; `x` sets the turn.
 fn axis_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
     let a_val = v.get("axis").ok_or_else(|| bad(cmd, "`axis` parameter required"))?;
-    let world_pick = ["pick", "at", "point"].iter().find_map(|k| v.get(*k).and_then(vec3));
+    let world_pick = first_point(cmd, v, &["pick", "at", "point"])?;
     let occurrence = match v.get("occurrence") {
         Some(o) => occurrence_id(s, Some(o), cmd)?,
         None => a_val
@@ -1170,8 +1181,11 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<JointO
     if v.get("axis").is_some() && v.get("edge").is_none() && v.get("point").is_none() {
         return axis_origin(s, v, cmd);
     }
-    let world = ["face", "circle", "edge", "point"].iter().find_map(|k| v.get(*k).and_then(vec3));
-    let world = world.or_else(|| v.get("frame").and_then(|f| f.get("origin")).and_then(vec3));
+    let world = first_point(cmd, v, &["face", "circle", "edge", "point"])?;
+    let world = match v.get("frame") {
+        Some(f) => world.or(crate::params::opt_vec3_or_other(cmd, f, "origin")?),
+        None => world,
+    };
     // A between-faces origin is placed by its first face's point.
     let world = world.or_else(|| faces.map(|[at, _]| at));
     let Some(path) = picked_placement(s, v, world, cmd)? else { return origin_on_part(s, v, cmd) };
@@ -1292,11 +1306,14 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         return origin_by_name(s, v, what, name, cmd);
     }
     let faces = crate::schema::joints::faces_param(v).map_err(|e| bad(cmd, e))?;
+    crate::params::refuse_points_out_of_range(cmd, v, &["face", "circle", "edge", "point"])?;
     let pick = ["face", "circle", "edge", "point"].iter().find_map(|k| v.get(*k).and_then(vec3).map(|p| (*k, p)));
     let (what, world) = match (pick, faces, v.get("frame")) {
         (Some(x), _, _) => x,
         (None, Some([at, _]), _) => ("faces", at),
-        (None, None, Some(f)) => ("frame", f.get("origin").and_then(vec3).ok_or_else(|| bad(cmd, "`frame` needs origin and z"))?),
+        (None, None, Some(f)) => {
+            ("frame", crate::params::opt_vec3_or_other(cmd, f, "origin")?.ok_or_else(|| bad(cmd, "`frame` needs origin and z"))?)
+        }
         (None, None, None) => {
             return Err(bad(cmd, "a joint origin needs face, circle, edge, point, plane, axis or frame [x, y, z], or a face's name"));
         }
@@ -1346,7 +1363,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             Snap::BetweenFaces { a: picked(la)?, b: picked(lb)?, snap: inner }
         }
         "edge" => {
-            let (on, corner) = (v.get("on").and_then(vec3).map(local), v.get("corner").and_then(vec3).map(local));
+            let (on, corner) =
+                (crate::params::opt_vec3_or_other(cmd, v, "on")?.map(local), crate::params::opt_vec3_or_other(cmd, v, "corner")?.map(local));
             let snap = joints::edge_snap(&s.doc, &st, component, local(world), on, corner);
             match given_z(v, &local_dir, cmd)? {
                 None => snap.map_err(|e| bad(cmd, e.to_string()))?,
@@ -1363,7 +1381,7 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             }
         }
         "point" => {
-            let z = v.get("z").and_then(direction3).map(local_dir);
+            let z = crate::params::opt_vec3_or_other(cmd, v, "z")?.map(local_dir);
             let x = match v.get("x") {
                 None | Some(Value::Null) => None,
                 Some(x) => Some(direction3(x).map(local_dir).ok_or_else(|| bad(cmd, "a point origin's `x` is a direction [x, y, z]"))?),
@@ -1379,7 +1397,7 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         _ => {
             let f = v.get("frame").cloned().unwrap_or_default();
             let z = f.get("z").and_then(direction3).ok_or_else(|| bad(cmd, "`frame` needs a z axis"))?;
-            Snap::Frame { origin: local(world), z: local_dir(z), x: f.get("x").and_then(direction3).map(local_dir) }
+            Snap::Frame { origin: local(world), z: local_dir(z), x: crate::params::opt_vec3_or_other(cmd, &f, "x")?.map(local_dir) }
         }
     };
     let o = JointOrigin::new(occurrence, snap);
@@ -1623,18 +1641,36 @@ pub(crate) fn joint_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result<u64>
 
 /// A joint value: numbers are degrees for angles and mm for distances; text is an expression.
 pub(crate) fn value(s: &Session, v: &Value, angle: bool, cmd: &str) -> Result<f64> {
+    keyed_value(s, v, angle, cmd, None)
+}
+
+/// [`value`] for a value given under `key`: a refusal names the command and the key. NaN, infinity
+/// and a number out of range given as text are refused as what they are, and a null is refused
+/// rather than read as left out.
+pub(crate) fn keyed_value(s: &Session, v: &Value, angle: bool, cmd: &str, key: Option<&str>) -> Result<f64> {
     let kind = if angle { Kind::Angle } else { Kind::Length };
+    if let (Some(k), Value::String(t)) = (key, v)
+        && let Some(e) = crate::params::text_number_problem(cmd, k, t, s.doc.param(t.trim()).is_some())
+    {
+        return Err(e);
+    }
     // A number out of range says so, rather than that it is not a number (#9625).
     let e = match v {
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite() && x.abs() < 1e9).map(|x| x.to_string()),
         Value::String(t) => Some(t.clone()),
         _ => None,
     }
-    .ok_or_else(|| bad(cmd, format!("a joint value {}", crate::params::expr_problem(Some(v)))))?;
-    let x = s.doc.eval(&e, kind).map_err(|e| bad(cmd, e.to_string()))?;
+    .ok_or_else(|| bad(cmd, crate::params::joint_value_words(key, v)))?;
+    let x = s.doc.eval(&e, kind).map_err(|e| match key {
+        Some(k) => bad(cmd, format!("`{k}`: {e}")),
+        None => bad(cmd, e.to_string()),
+    })?;
     // An expression gets the bound a number has, or the design would save and not open again.
     if x.abs() >= solidcraft_doc::format::MAX_REAL {
-        return Err(bad(cmd, "values must be within ±1e9"));
+        return Err(match key {
+            Some(k) => bad(cmd, format!("`{k}` must be within ±1e9")),
+            None => bad(cmd, "values must be within ±1e9"),
+        });
     }
     Ok(x)
 }
@@ -1705,9 +1741,9 @@ fn values_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
     Ok(out)
 }
 
-fn limit_pair(s: &Session, lo: &Value, hi: &Value, angle: bool, cmd: &str) -> Result<(f64, f64)> {
-    let lo = value(s, lo, angle, cmd)?;
-    let hi = value(s, hi, angle, cmd)?;
+fn limit_pair(s: &Session, lo: &Value, hi: &Value, angle: bool, cmd: &str, keyed: bool) -> Result<(f64, f64)> {
+    let lo = keyed_value(s, lo, angle, cmd, keyed.then_some("min"))?;
+    let hi = keyed_value(s, hi, angle, cmd, keyed.then_some("max"))?;
     if lo > hi {
         return Err(bad(cmd, "joint limit minimum must not exceed maximum"));
     }
@@ -1725,7 +1761,7 @@ fn limits_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
             if let (Some(lo), Some(hi)) = (l.get(0), l.get(1))
                 && let Some(slot) = out.get_mut(i)
             {
-                *slot = Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd)?);
+                *slot = Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd, false)?);
             }
         }
     }
@@ -2839,8 +2875,8 @@ fn motion_link(s: &mut Session, p: &Value) -> Result<Value> {
     if a == b {
         return Err(bad(cmd, "link two different joints"));
     }
-    let ratio = num(p, "ratio").ok_or_else(|| bad(cmd, "`ratio` must be a number"))?;
-    let (ia, ib) = (num(p, "ia").unwrap_or(0.0).max(0.0) as usize, num(p, "ib").unwrap_or(0.0).max(0.0) as usize);
+    let ratio = opt_num(cmd, p, "ratio").ok().flatten().ok_or_else(|| bad(cmd, "`ratio` must be a number"))?;
+    let (ia, ib) = (opt_num(cmd, p, "ia")?.unwrap_or(0.0).max(0.0) as usize, opt_num(cmd, p, "ib")?.unwrap_or(0.0).max(0.0) as usize);
     let dofs = |id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.kind.dofs().len()).unwrap_or(0);
     if ia >= dofs(a) || ib >= dofs(b) {
         return Err(bad(cmd, "the linked joints need moving values at those indices"));
@@ -3238,13 +3274,13 @@ fn limits(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(why) = super::component_link::linked_joint_refusal(s, id) {
         return Err(bad(cmd, why));
     }
-    let i = num(p, "index").unwrap_or(0.0).max(0.0) as usize;
+    let i = opt_num(cmd, p, "index")?.unwrap_or(0.0).max(0.0) as usize;
     let kind = s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.kind).ok_or_else(|| bad(cmd, "joint"))?;
     if i >= kind.dofs().len() {
         return Err(bad(cmd, "no such value"));
     }
     let lim = match (p.get("min"), p.get("max")) {
-        (Some(lo), Some(hi)) => Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd)?),
+        (Some(lo), Some(hi)) => Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd, true)?),
         (None, None) => None,
         _ => return Err(bad(cmd, "give both `min` and `max`, or neither to clear")),
     };
@@ -3297,7 +3333,7 @@ fn dynamics(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = |k: &str| match p.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(_) => num(p, k).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a number"))),
+        Some(_) => opt_num(cmd, p, k).ok().flatten().map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a number"))),
     };
     let asked = JointDynamics { effort: given("effort")?, velocity: given("velocity")?, damping: given("damping")?, friction: given("friction")? };
     if asked.sane() != asked {
@@ -3751,7 +3787,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             DeleteJointResult { deleted: JointDeleted::Origin { deleted_origin: name.to_string(), joints: used }, param_warnings: Vec::new() },
         );
     }
-    if let Some(i) = num(p, "link") {
+    if let Some(i) = opt_num(cmd, p, "link")? {
         let i = i.max(0.0) as usize;
         let Some((a, b)) = s.doc.assembly.links.get(i).map(|link| (link.a, link.b)) else { return Err(bad(cmd, "no such motion link")) };
         if let Some(why) = super::component_link::linked_coupling_refusal(s, a, b) {

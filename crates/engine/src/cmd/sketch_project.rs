@@ -124,6 +124,10 @@ pub(crate) fn ref_form(v: &Value) -> std::result::Result<RefForm<'_>, String> {
         return Ok(RefForm::Name(name));
     }
     let body = || str_(v, "body").unwrap_or("").to_string();
+    // A point given out of range is refused, not passed over for the next form.
+    if let Some(k) = ["edge", "face", "vertex"].into_iter().find(|k| v.get(*k).is_some_and(crate::params::point_out_of_range_value)) {
+        return Err(crate::params::point_out_of_range_words(k));
+    }
     if let Some(at) = v.get("edge").and_then(vec3) {
         return Ok(RefForm::Edge { body: body(), at });
     }
@@ -1157,7 +1161,7 @@ pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSour
 
 fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.project_to_surface";
-    let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
+    let at = crate::params::opt_vec3_or_other(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
     let list = p.get("curves").and_then(Value::as_array).cloned().ok_or_else(|| bad(cmd, "`curves` must list {sketch, curve}"))?;
     if list.is_empty() || list.len() > 500 {
@@ -1211,7 +1215,7 @@ fn spun_profile(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn iso_curve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.isoparametric_curve";
-    let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the face"))?;
+    let at = crate::params::opt_vec3_or_other(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
     let dir = match p.get("direction") {
         None => "u".to_string(),
@@ -1332,6 +1336,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
         {
             return Err(bad(cmd, "not supported yet: automatic snap or projection in a sheet sketch; use a 2D point or exact local point id"));
         }
+        crate::params::refuse_points_out_of_range(cmd, v, &["vertex", "on_edge"])?;
         let (vertex, edge) = (v.get("vertex").and_then(vec3), v.get("on_edge").and_then(vec3));
         // String forms from interactive snapping: "vertex:x,y,z" and "mid:<line>".
         let vertex = vertex.or_else(|| {

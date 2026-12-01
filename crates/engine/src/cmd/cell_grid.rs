@@ -8,7 +8,7 @@ use solidcraft_doc::{BodyName, CELL_GRID_MAX_SIDES, CELL_GRID_MIN_SIZE, CellGrid
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, profiles, sketch_key};
-use crate::params::{bad, bool_, expr, req_expr, str_, string_list};
+use crate::params::{bad, bool_, opt_expr, req_expr, str_, string_list};
 use crate::schema::cell_grid::CellGridParams;
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -137,7 +137,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
     solidcraft_doc::cell_profile(solved).map_err(|e| bad(cmd, e.to_string()))?;
     let pitch_x = size_param(s, p, "pitch_x", cmd)?;
     let pitch_y = size_param(s, p, "pitch_y", cmd)?;
-    let stagger = match expr(p, "stagger") {
+    let stagger = match opt_expr(cmd, p, "stagger")? {
         Some(e) => {
             check_expr(s, &e, Kind::Unitless, cmd, "stagger")?;
             let v = s.doc.eval(&e, Kind::Unitless).map_err(|err| bad(cmd, format!("stagger: {err}")))?;
@@ -149,7 +149,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
         None if p.get("stagger").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, "`stagger` must be a number or an expression")),
         None => None,
     };
-    let cell_angle = match expr(p, "cell_angle") {
+    let cell_angle = match opt_expr(cmd, p, "cell_angle")? {
         Some(e) => {
             check_expr(s, &e, Kind::Angle, cmd, "cell_angle")?;
             let v = s.doc.eval(&e, Kind::Angle).map_err(|err| bad(cmd, format!("cell_angle: {err}")))?;
@@ -177,7 +177,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
             };
             let mut out = Vec::with_capacity(2);
             for (c, axis) in coords.into_iter().zip(["x", "y"]) {
-                let e = expr(&serde_json::json!({ "v": c }), "v").ok_or_else(want)?;
+                let e = opt_expr(cmd, &serde_json::json!({ "cell_origin": c }), "cell_origin")?.ok_or_else(want)?;
                 let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
                 let x = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("cell_origin {axis}: {err}")))?;
                 if !(x.is_finite() && x.abs() < 1e9) {
@@ -231,7 +231,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     if is_sketch && (clip == solidcore_record::cell_grid::Clip::Snap || keepout_clip == Some(solidcore_record::cell_grid::Clip::Snap)) {
         return Err(bad(cmd, "`clip: snap` is not for a sketched cell: snap needs the cell's own chords; use whole or free"));
     }
-    let snap_inset = expr(p, "snap_inset");
+    let snap_inset = opt_expr(cmd, p, "snap_inset")?;
     if let Some(e) = &snap_inset {
         check_expr(s, e, Kind::Unitless, cmd, "snap_inset")?;
         let n = s.doc.eval(e, Kind::Unitless).map_err(|err| bad(cmd, format!("snap_inset: {err}")))?;
@@ -249,7 +249,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`snap_inset` must be a number or an expression"));
     }
     // `sides` and `size` are not used by a sketched cell, which is given its outline and pitch.
-    let sides = if is_sketch { None } else { expr(p, "sides") };
+    let sides = if is_sketch { None } else { opt_expr(cmd, p, "sides")? };
     if !is_sketch {
         if let Some(e) = &sides {
             check_expr(s, e, Kind::Unitless, cmd, "sides")?;
@@ -262,7 +262,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`sides` must be a number or an expression"));
         }
     }
-    let seed = expr(p, "seed");
+    let seed = opt_expr(cmd, p, "seed")?;
     if let Some(e) = &seed {
         check_expr(s, e, Kind::Unitless, cmd, "seed")?;
         let n = s.doc.eval(e, Kind::Unitless).map_err(|err| bad(cmd, format!("seed: {err}")))?;
@@ -273,7 +273,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     } else if p.get("seed").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`seed` must be a number or an expression"));
     }
-    let irregularity = expr(p, "irregularity");
+    let irregularity = opt_expr(cmd, p, "irregularity")?;
     if let Some(e) = &irregularity {
         check_expr(s, e, Kind::Unitless, cmd, "irregularity")?;
         let n = s.doc.eval(e, Kind::Unitless).map_err(|err| bad(cmd, format!("irregularity: {err}")))?;
@@ -283,7 +283,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     } else if p.get("irregularity").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`irregularity` must be a number or an expression"));
     }
-    let corner_radius = match expr(p, "corner_radius") {
+    let corner_radius = match opt_expr(cmd, p, "corner_radius")? {
         Some(e) => {
             check_expr(s, &e, Kind::Length, cmd, "corner_radius")?;
             // A bare number means the design's unit.
@@ -301,12 +301,12 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let size = if is_sketch { None } else { Some(size_param(s, p, "size", cmd)?) };
     let web = size_param(s, p, "web", cmd)?;
-    let angle = expr(p, "angle");
+    let angle = opt_expr(cmd, p, "angle")?;
     if let Some(a) = &angle {
         check_expr(s, a, Kind::Angle, cmd, "angle")?;
     }
     let anchor = point_param(s, p, "anchor", cmd)?;
-    let margin = match expr(p, "margin") {
+    let margin = match opt_expr(cmd, p, "margin")? {
         Some(e) => {
             check_expr(s, &e, Kind::Length, cmd, "margin")?;
             // A bare number means the design's unit.

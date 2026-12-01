@@ -115,6 +115,35 @@ fn strict_keeps_todays_errors_in_a_sketch() {
     }
 }
 
+/// A dimension value that is the text of NaN, infinity or a number out of range is refused
+/// naming the command and `value`, saying not a number or out of range, at every check level.
+#[test]
+fn a_value_that_spells_no_usable_number_is_refused_naming_its_key_at_every_level() {
+    for (given, words) in [
+        (json!("NaN"), "not a number"),
+        (json!("nan"), "not a number"),
+        (json!("inf"), "1e9"),
+        (json!("-inf"), "1e9"),
+        (json!("Infinity"), "1e9"),
+        (json!("1e10"), "1e9"),
+        (json!("-1e10"), "1e9"),
+        (json!(1e10), "1e9"),
+    ] {
+        let p = json!({"entities": ["l1"], "value": given.clone()});
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let mut s = editing(level);
+            let before = s.doc.to_json();
+            let e = s.execute("sketch.dimension", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("sketch.dimension") && e.contains("`value`") && e.contains(words), "{level:?} {p}: {e}");
+            assert!(
+                !e.contains("unknown parameter") && !e.contains("invalid value") && !e.contains("f64") && !e.contains("``"),
+                "{level:?} {p}: {e}"
+            );
+            assert_eq!(s.doc.to_json(), before, "{level:?} {p} changed the design");
+        }
+    }
+}
+
 /// What strict refuses on purpose: a value of the wrong type that the handler reads as if the key
 /// were left out. Warn names each one and the call still runs.
 #[test]
@@ -139,6 +168,14 @@ fn strict_refuses_what_the_handler_ignores() {
         let strict = editing(ParamCheck::Strict).execute("sketch.dimension", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(strict.contains(message), "{p}: {strict}");
         let off = editing(ParamCheck::Off).execute("sketch.dimension", &p);
+        // A value out of range was given and cannot be used: the handler refuses it in every
+        // check level, rather than keeping the current value as if it were left out (#24312).
+        // A point that is no point (`text_at` of one coordinate) is refused the same way: it was
+        // read as no point at all, which put the text at its default place.
+        if p["value"].is_number() || p.get("text_at").is_some() {
+            assert!(off.as_ref().is_err_and(|e| e.to_string().contains(message)), "{p} is refused with the check off: {off:?}");
+            continue;
+        }
         assert!(off.is_ok(), "{p} works with the check off: {off:?}");
     }
 }
@@ -395,4 +432,20 @@ fn the_reply_leaves_out_what_is_absent() {
     assert_eq!(keys(&driven), "created,driven,measured,param,sketch,type,unit", "{driven}");
     let defined = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": "d = 12"}));
     assert_eq!(keys(&defined), "created,defined,expression,measured,param,sketch,type,unit", "{defined}");
+}
+
+/// A list or an object given for `value` was given and cannot be used: refused naming the command
+/// and the key at every check level, never read as left out (which keeps the current value).
+#[test]
+fn a_list_or_an_object_for_a_value_is_refused_naming_its_key_at_every_level() {
+    for given in [json!([5]), json!([]), json!({"v": 5}), json!({})] {
+        let p = json!({"entities": ["l1"], "value": given.clone()});
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let mut s = editing(level);
+            let before = s.doc.to_json();
+            let e = s.execute("sketch.dimension", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("sketch.dimension") && e.contains("`value`"), "{level:?} {p}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{level:?} {p} changed the design");
+        }
+    }
 }

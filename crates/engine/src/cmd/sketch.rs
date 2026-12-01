@@ -10,7 +10,7 @@ use solidcraft_sketch::{
 };
 
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
+use crate::params::{bad, bool_, direction2, direction3, move2, opt_expr, opt_num, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
     AxisAlignParams, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained, ConstraintResult,
@@ -1411,7 +1411,7 @@ fn plane_ref_with(s: &Session, p: &Value, cmd: &str, index: face::IndexMode) -> 
         }
         _ => return Err(bad(cmd, PLANE_REF_FORMS)),
     };
-    Ok(match expr(p, "offset") {
+    Ok(match opt_expr(cmd, p, "offset")? {
         Some(d) => PlaneRef::Offset { base: Box::new(base), distance: d },
         None => base,
     })
@@ -1514,7 +1514,7 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     if let Some(about_y) = flip_param(s, p, &plane, cmd)? {
         plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
     }
-    let mut out = sketch_on_plane(s, p, plane, None)?;
+    let mut out = sketch_on_plane(s, p, plane, None, cmd)?;
     frame_reply(&mut out, frame, &s.active_component_frame());
     Ok(out)
 }
@@ -1540,19 +1540,32 @@ pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) ->
 }
 
 /// Used only by face Extrude/Revolve/Sweep/PressPull, preserving pre-certificate linked profiles.
-pub(super) fn create_face_profile(s: &mut Session, p: &Value, body: &str, index: usize) -> Result<Value> {
+pub(super) fn create_face_profile(s: &mut Session, p: &Value, body: &str, index: usize, cmd: &str) -> Result<Value> {
     let value = p.get("plane").ok_or_else(|| bad("face profile", "missing picked face plane"))?;
     let plane = face::capture_internal(s, value, "face profile")?;
-    create_sketch_with_plane(s, p, plane, Some((body, index)))
+    create_sketch_with_plane(s, p, plane, Some((body, index)), cmd)
 }
 
-pub(super) fn create_sketch_with_plane(s: &mut Session, p: &Value, plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<Value> {
-    reply("sketch.create", sketch_on_plane(s, p, plane, internal_body)?)
+pub(super) fn create_sketch_with_plane(
+    s: &mut Session,
+    p: &Value,
+    plane: PlaneRef,
+    internal_body: Option<(&str, usize)>,
+    cmd: &str,
+) -> Result<Value> {
+    reply("sketch.create", sketch_on_plane(s, p, plane, internal_body, cmd)?)
 }
 
-/// A new sketch on `plane`, as `sketch.create` replies.
-pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<CreateResult> {
-    let sketching_view = s.requested_sketch_view(p, "sketch.create")?;
+/// A new sketch on `plane`, as `sketch.create` replies. `cmd` is the command that asked for it:
+/// a refusal of a parameter names it.
+pub(super) fn sketch_on_plane(
+    s: &mut Session,
+    p: &Value,
+    mut plane: PlaneRef,
+    internal_body: Option<(&str, usize)>,
+    cmd: &str,
+) -> Result<CreateResult> {
+    let sketching_view = s.requested_sketch_view(p, cmd)?;
     // The new sketch is inserted at the history marker, after all the evaluated features.
     let before = entry_point(s, Default::default());
     if face::is_face(p) {
@@ -1577,7 +1590,10 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     s.sketch_entry = Some(SketchEntry { sketch: id, ..before });
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     // Sketching on a face projects the face's edges (unless turned off).
-    let face = p.get("plane").and_then(|v| v.get("face")).and_then(vec3);
+    let face = match p.get("plane") {
+        Some(plane) => crate::params::opt_vec3(cmd, plane, "face")?,
+        None => None,
+    };
     let mut link = None;
     if let Some(at) = face
         && bool_(p, "project_edges").unwrap_or(s.auto_project)
@@ -2638,16 +2654,17 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
-    let r = match (num(p, "radius"), num(p, "diameter")) {
-        (Some(r), _) => r,
-        // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
-        (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, "`radius` must be a number")),
-        (None, Some(d)) => d / 2.0,
-        // A value that is there but is no number is not a missing one.
-        _ => {
-            let given = ["radius", "diameter"].into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null()));
-            return Err(bad(cmd, given.map_or_else(|| "needs `radius` or `diameter`".to_string(), |k| format!("`{k}` must be a number"))));
-        }
+    // `radius` wins over `diameter`, so `diameter` is not read beside one; a key that is read and
+    // cannot be (a text, a flag, a list) is refused naming it, never passed over.
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    let r = match opt_num(cmd, p, "radius").map_err(|_| bad(cmd, "`radius` must be a number"))? {
+        Some(r) => r,
+        None if given("radius") => return Err(bad(cmd, "`radius` must be a number")),
+        None => match opt_num(cmd, p, "diameter").map_err(|_| bad(cmd, "`diameter` must be a number"))? {
+            Some(d) => d / 2.0,
+            None if given("diameter") => return Err(bad(cmd, "`diameter` must be a number")),
+            None => return Err(bad(cmd, "needs `radius` or `diameter`")),
+        },
     };
     if r > 1e-9 { Ok(r) } else { Err(bad(cmd, "radius must be positive")) }
 }
@@ -2695,8 +2712,8 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             (w, driven.then_some(e))
         }
         // A value that is there but is no number is not a missing one.
-        Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, "`width` must be a number")),
-        _ => (num(p, "width").unwrap_or(0.0), None),
+        Some(v) if !v.is_null() && opt_num(cmd, p, "width").ok().flatten().is_none() => return Err(bad(cmd, "`width` must be a number")),
+        _ => (opt_num(cmd, p, "width")?.unwrap_or(0.0), None),
     };
     if w > 1e-9 && w < 1e9 { Ok((w, driven)) } else { Err(bad(cmd, "`width` must be positive")) }
 }
@@ -2863,7 +2880,7 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
     let paper = s.sheet_sketching();
     let p = &super::sketch_project::snap_points(s, p, cmd)?;
     let id = named_id(cmd, str_(p, "id"))?;
-    let sweep = num(p, "sweep");
+    let sweep = opt_num(cmd, p, "sweep")?;
     let (out, info) = draw(s, p, cmd, |sk, doc| {
         let c = req_parg_in(sk, doc, p, "center", cmd, paper)?;
         let a = req_parg_in(sk, doc, p, "start", cmd, paper)?;
@@ -2990,7 +3007,7 @@ fn polygon(
 }
 
 fn sides(p: &Value, cmd: &str) -> Result<usize> {
-    sides_count(num(p, "sides").unwrap_or(6.0), cmd)
+    sides_count(opt_num(cmd, p, "sides")?.unwrap_or(6.0), cmd)
 }
 
 /// `sides` of a polygon typed as an expression over the design's parameters, or as a number. The
@@ -3017,7 +3034,7 @@ fn polygon_inscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let c = req_vec2(cmd, p, "center")?;
     let r = radius_arg(p, cmd)?;
     let n = sides(p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
+    let a = opt_num(cmd, p, "angle")?.unwrap_or(90.0).to_radians();
     polygon(s, p, cmd, c, r, a, n, true, None)
 }
 
@@ -3026,7 +3043,7 @@ fn polygon_circumscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let c = req_vec2(cmd, p, "center")?;
     let (r, size) = circle_size(s, p, cmd)?;
     let n = sides_expr(s, p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
+    let a = opt_num(cmd, p, "angle")?.unwrap_or(90.0).to_radians();
     polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).cos(), a + std::f64::consts::PI / n as f64, n, false, size)
 }
 
@@ -4712,8 +4729,20 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     // The model's optional-value compatibility stays untouched. A sheet value,
     // when explicitly supplied, must parse: an overlong/invalid expression must
     // not silently become an omitted value and drive the current measurement.
-    let value = if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { expr(p, "value") };
-    let text_at = p.get("text_at").and_then(vec2);
+    let value =
+        if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { opt_expr(cmd, p, "value")? };
+    // A list or an object was given and is no value: refused, not read as left out (which keeps the
+    // current value). A flag stays read as left out, as a design saved from it may rely on.
+    if p.get("value").is_some_and(|v| v.is_array() || v.is_object()) {
+        return Err(bad(cmd, format!("`value` must be a number or an expression, not {}", crate::params::json_brief(&p["value"]))));
+    }
+    // NaN, infinity and a number out of range given as text are refused as what they are, on `value`.
+    if let Some(Value::String(text)) = p.get("value")
+        && let Some(e) = crate::params::text_number_problem(cmd, "value", text, s.doc.param(text.trim()).is_some())
+    {
+        return Err(e);
+    }
+    let text_at = crate::params::opt_vec2(cmd, p, "text_at")?;
     let mut driven = bool_(p, "driven").unwrap_or(false);
     let driven_name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     // Sheet dimensions have their own authored paper expression and never define
@@ -6187,7 +6216,9 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         p.get("moves").and_then(Value::as_array).filter(|m| !m.is_empty()).ok_or_else(|| bad(cmd, "`moves` must be a list of {point | near, to}"))?;
     let tol = match p.get("tolerance") {
         None | Some(Value::Null) => 0.1,
-        Some(_) => num(p, "tolerance").filter(|t| *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a positive length (mm)"))?,
+        Some(_) => {
+            opt_num(cmd, p, "tolerance").ok().flatten().filter(|t| *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a positive length (mm)"))?
+        }
     };
     let id = sketch_store::target(s, p, cmd)?;
     let state = s.model.result(id).map(|r| r.state.clone());

@@ -15,7 +15,7 @@ use solidcraft_geom::Aabb3;
 use super::contact_sweep::{ContactGeometry, Member};
 use super::{drive_with_contact, joint_id, keyed, occurrences, path_world, study_index, traced_point, values_at};
 use crate::cmd::joints::active_joint_values;
-use crate::params::{bad, bool_, num};
+use crate::params::{bad, bool_, opt_num_or};
 use crate::schema::motion::PartPlace;
 use crate::schema::motion_analysis::{CollidingPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop};
 use crate::{EngineError, Result, Session};
@@ -473,7 +473,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.interference";
     let seconds = match p.get("budget_s") {
         None | Some(Value::Null) => None,
-        Some(_) => match num(p, "budget_s") {
+        Some(_) => match opt_num_or(cmd, p, "budget_s", &format!("`budget_s` must be a number of seconds above 0, at most {MAX_BUDGET_S}"))? {
             Some(v) if v > 0.0 && v <= MAX_BUDGET_S => Some(v),
             _ => return Err(bad(cmd, format!("`budget_s` must be a number of seconds above 0, at most {MAX_BUDGET_S}"))),
         },

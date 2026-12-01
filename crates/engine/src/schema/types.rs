@@ -66,7 +66,7 @@ macro_rules! expr_type {
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
                 let v = wrap(Value::deserialize(d)?);
-                params::expr(&v, "v").map($name).ok_or_else(|| D::Error::custom(params::expr_problem(v.get("v"))))
+                crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &v, "v").ok().map($name).ok_or_else(|| D::Error::custom(params::expr_problem(v.get("v"))))
             }
         }
 
@@ -119,7 +119,10 @@ impl<'de> Deserialize<'de> for ScaleFactors {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::Array(a) if a.len() == 3 => {
-                let factors = a.into_iter().map(|v| params::expr(&wrap(v), "v").map(NumberExpr)).collect::<Option<Vec<_>>>();
+                let factors = a
+                    .into_iter()
+                    .map(|v| crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &wrap(v), "v").ok().map(NumberExpr))
+                    .collect::<Option<Vec<_>>>();
                 factors
                     .and_then(|f| <[NumberExpr; 3]>::try_from(f).ok())
                     .map(ScaleFactors)
@@ -621,7 +624,11 @@ impl<'de> Deserialize<'de> for PointExpr3 {
             _ => None,
         };
         coords
-            .and_then(|c| c.into_iter().map(|c| params::expr(&wrap(c.clone()), "v")).collect::<Option<Vec<Expr>>>())
+            .and_then(|c| {
+                c.into_iter()
+                    .map(|c| crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &wrap(c.clone()), "v").ok())
+                    .collect::<Option<Vec<Expr>>>()
+            })
             .and_then(|c| <[Expr; 3]>::try_from(c).ok())
             .map(PointExpr3)
             .ok_or_else(|| D::Error::custom("must be a point [x, y, z] of numbers or length expressions"))
@@ -659,7 +666,11 @@ impl<'de> Deserialize<'de> for PointExpr2 {
             _ => None,
         };
         coords
-            .and_then(|c| c.into_iter().map(|c| params::expr(&wrap(c.clone()), "v")).collect::<Option<Vec<Expr>>>())
+            .and_then(|c| {
+                c.into_iter()
+                    .map(|c| crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &wrap(c.clone()), "v").ok())
+                    .collect::<Option<Vec<Expr>>>()
+            })
             .and_then(|c| <[Expr; 2]>::try_from(c).ok())
             .map(PointExpr2)
             .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers or length expressions"))
@@ -1614,7 +1625,8 @@ pub struct SweepTwist(pub Expr);
 
 impl<'de> Deserialize<'de> for SweepTwist {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::expr(&wrap(Value::deserialize(d)?), "v")
+        crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &wrap(Value::deserialize(d)?), "v")
+            .ok()
             .map(SweepTwist)
             .ok_or_else(|| D::Error::custom(whole("`twist` must be an angle or an expression")))
     }

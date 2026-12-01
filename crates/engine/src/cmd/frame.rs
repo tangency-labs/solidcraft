@@ -25,7 +25,7 @@ use solidcraft_sketch::Sketch;
 use super::features::{add_feature, check_expr, sketch_id};
 use super::sketch::edit;
 use super::{CommandSpec, in_sketch, not_in_sketch};
-use crate::params::{bad, bool_, expr, num, str_, string_list, vec2};
+use crate::params::{bad, bool_, opt_expr, opt_num, opt_num_or, str_, string_list, vec2};
 use crate::schema::features::FeatureResult;
 use crate::schema::frame::{
     CORNER_ENTRY, CopeDxfParams, CopeDxfResult, CopeParams, CreatedIds, FrameMemberParams, MemberFeatureDeleted, MultiTrimParams,
@@ -305,16 +305,14 @@ fn section(cmd: &str, profile: &Profile, size: Option<String>, density: Option<f
     })
 }
 
+const DENSITY_WORDS: &str = "`density` must be a positive number of kg/m³ (at most 1e6)";
+
 fn properties(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.profile.properties";
     let (profile, size) = profile(s, cmd, p)?;
     let density = match p.get("density") {
         None | Some(Value::Null) => None,
-        Some(_) => Some(
-            num(p, "density")
-                .filter(|d| *d > 0.0 && *d <= 1e6)
-                .ok_or_else(|| bad(cmd, "`density` must be a positive number of kg/m³ (at most 1e6)"))?,
-        ),
+        Some(_) => Some(opt_num_or(cmd, p, "density", DENSITY_WORDS)?.filter(|d| *d > 0.0 && *d <= 1e6).ok_or_else(|| bad(cmd, DENSITY_WORDS))?),
     };
     frame_reply(cmd, ProfilePropertiesResult { section: section(cmd, &profile, size, density)?, param_warnings: Vec::new() })
 }
@@ -334,7 +332,9 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let angle = match p.get("angle") {
         None | Some(Value::Null) => 0.0,
-        Some(_) => num(p, "angle").filter(|a| a.abs() <= 1e6).ok_or_else(|| bad(cmd, "`angle` must be a number of radians"))?,
+        Some(_) => {
+            opt_num(cmd, p, "angle").ok().flatten().filter(|a| a.abs() <= 1e6).ok_or_else(|| bad(cmd, "`angle` must be a number of radians"))?
+        }
     };
     let fixed = match p.get("fixed") {
         None | Some(Value::Null) => true,
@@ -542,7 +542,7 @@ fn member_group(s: &Session, cmd: &str, p: &Value, at: &str, several: bool) -> R
     let angle = match p.get("angle") {
         None | Some(Value::Null) => None,
         Some(_) => {
-            let e = expr(p, "angle").ok_or_else(|| bad(cmd, format!("{at}`angle` must be an angle expression")))?;
+            let e = opt_expr(cmd, p, "angle").ok().flatten().ok_or_else(|| bad(cmd, format!("{at}`angle` must be an angle expression")))?;
             check_expr(s, &e, solidcraft_doc::expr::Kind::Angle, cmd, "angle")?;
             Some(e)
         }
@@ -732,7 +732,7 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
     let angle = match p.get("angle") {
         None | Some(Value::Null) => None,
         Some(_) => {
-            let e = expr(p, "angle").ok_or_else(|| bad(cmd, "`angle` must be an angle expression"))?;
+            let e = opt_expr(cmd, p, "angle").ok().flatten().ok_or_else(|| bad(cmd, "`angle` must be an angle expression"))?;
             check_expr(s, &e, solidcraft_doc::expr::Kind::Angle, cmd, "angle")?;
             Some(e)
         }
@@ -740,7 +740,7 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
     let gap = match p.get("gap") {
         None | Some(Value::Null) => None,
         Some(_) => {
-            let e = expr(p, "gap").ok_or_else(|| bad(cmd, "`gap` must be a length expression"))?;
+            let e = opt_expr(cmd, p, "gap").ok().flatten().ok_or_else(|| bad(cmd, "`gap` must be a length expression"))?;
             Some(design_gap(s, &e, cmd, "`gap`")?.into())
         }
     };
@@ -1069,7 +1069,7 @@ fn multi_trim(s: &mut Session, p: &Value) -> Result<Value> {
         let gap = match given("gap") {
             false => None,
             true => {
-                let e = expr(p, "gap").ok_or_else(|| bad(cmd, "`gap` must be a length expression"))?;
+                let e = opt_expr(cmd, p, "gap").ok().flatten().ok_or_else(|| bad(cmd, "`gap` must be a length expression"))?;
                 Some(design_gap(s, &e, cmd, "`gap`")?.into())
             }
         };
@@ -1254,7 +1254,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let gap = match p.get("gap") {
         None | Some(Value::Null) => None,
         Some(_) => {
-            let e = expr(p, "gap").ok_or_else(|| bad(cmd, "`gap` must be a length expression"))?;
+            let e = opt_expr(cmd, p, "gap").ok().flatten().ok_or_else(|| bad(cmd, "`gap` must be a length expression"))?;
             let g = s.doc.eval(&s.doc.with_design_unit(&e, Kind::Length), Kind::Length).map_err(|err| bad(cmd, format!("gap: {err}")))?;
             if !(0.0..=frame::MAX_TRIM_GAP).contains(&g) {
                 return Err(bad(cmd, format!("`gap` must be 0…{} mm", frame::MAX_TRIM_GAP)));

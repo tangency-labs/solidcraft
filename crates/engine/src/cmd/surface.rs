@@ -13,7 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, profiles, sketch_id};
-use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr_problem, opt_expr, opt_num, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
@@ -468,9 +468,9 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch = feature_sketch(s, p, cmd)?;
     let (profiles, curves) = sheet_inputs(p, cmd)?;
     let axis = axis_param(s, sketch, p, cmd)?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    let angle = opt_expr(cmd, p, "angle")?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    let angle2 = expr(p, "angle2");
+    let angle2 = opt_expr(cmd, p, "angle2")?;
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
@@ -610,9 +610,9 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     if faces.is_empty() || faces.len() > 10_000 {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
     }
-    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    let distance = opt_expr(cmd, p, "distance")?.ok_or_else(|| bad(cmd, "`distance` is required"))?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let tolerance = expr(p, "tolerance");
+    let tolerance = opt_expr(cmd, p, "tolerance")?;
     if let Some(t) = &tolerance {
         check_expr(s, t, Kind::Length, cmd, "tolerance")?;
     }
@@ -632,7 +632,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
 fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
-        given => expr(p, key).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
+        given => opt_expr(cmd, p, key)?.map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
     }
 }
 
@@ -915,7 +915,7 @@ fn trim_param(p: &Value, cmd: &str) -> Result<FilletTrim> {
 fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.chamfer";
     let (a, b) = fillet_faces(s, p, cmd)?;
-    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    let distance = opt_expr(cmd, p, "distance")?.ok_or_else(|| bad(cmd, "`distance` is required"))?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let distance2 = optional_expr(p, "distance2", cmd)?;
     let angle = optional_expr(p, "angle", cmd)?;
@@ -949,7 +949,7 @@ fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
 fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.fillet";
     let (a, b) = fillet_faces(s, p, cmd)?;
-    let radius = expr(p, "radius").ok_or_else(|| bad(cmd, "`radius` is required"))?;
+    let radius = opt_expr(cmd, p, "radius")?.ok_or_else(|| bad(cmd, "`radius` is required"))?;
     check_expr(s, &radius, Kind::Length, cmd, "radius")?;
     let trim = trim_param(p, cmd)?;
     add_feature(s, p, FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)? })
@@ -966,7 +966,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list points on a chain of the body's edges"));
     }
-    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    let distance = opt_expr(cmd, p, "distance")?.ok_or_else(|| bad(cmd, "`distance` is required"))?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let mode = match str_(p, "mode").map(str::to_ascii_lowercase).as_deref() {
         None | Some("normal") => RuledMode::Normal,
@@ -977,7 +977,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let angle = match mode {
         RuledMode::Angle => {
-            let a = expr(p, "angle").ok_or_else(|| bad(cmd, "`angle` is required with mode angle"))?;
+            let a = opt_expr(cmd, p, "angle")?.ok_or_else(|| bad(cmd, "`angle` is required with mode angle"))?;
             check_expr(s, &a, Kind::Angle, cmd, "angle")?;
             Some(a)
         }
@@ -1051,7 +1051,7 @@ fn bodies_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
 fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.stitch";
     let bodies = bodies_param(s, p, cmd)?;
-    let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0".into());
+    let tolerance = opt_expr(cmd, p, "tolerance")?.unwrap_or_else(|| "0".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
     add_feature(s, p, FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), tolerance, form_seam: None })
 }
@@ -1059,7 +1059,7 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
 fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.thicken";
     let bodies = bodies_param(s, p, cmd)?;
-    let thickness = expr(p, "thickness").ok_or_else(|| bad(cmd, "`thickness` is required"))?;
+    let thickness = opt_expr(cmd, p, "thickness")?.ok_or_else(|| bad(cmd, "`thickness` is required"))?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
     let state = s.model.state();
@@ -1152,7 +1152,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     if up_to == Some(ExtendTo::Bounds) && mode != ExtendMode::Natural {
         return Err(bad(cmd, "only a natural extension goes back to the surface's bounds"));
     }
-    let distance = match (expr(p, "distance"), &up_to) {
+    let distance = match (opt_expr(cmd, p, "distance")?, &up_to) {
         (Some(d), _) => d,
         (None, Some(_)) => "0 mm".into(),
         (None, None) => return Err(bad(cmd, "`distance` is required (or `up_to`)")),
@@ -1306,16 +1306,16 @@ fn fair(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(mb) = state.body(&body) else { return Err(bad(cmd, format!("no body `{body}`"))) };
         mb.body.size()
     };
-    let strength = num(p, "strength").unwrap_or(1.0);
+    let strength = opt_num(cmd, p, "strength")?.unwrap_or(1.0);
     if !(strength.is_finite() && strength > 0.0 && strength <= 1.0) {
         return Err(bad(cmd, "`strength` must be greater than 0 and at most 1 (the whole fairing step)"));
     }
-    let steps = num(p, "iterations").unwrap_or(1.0);
+    let steps = opt_num(cmd, p, "iterations")?.unwrap_or(1.0);
     if !(steps.is_finite() && (1.0..=1000.0).contains(&steps)) {
         return Err(bad(cmd, "`iterations` must be 1 to 1000"));
     }
     let keep_edges = bool_(p, "keep_edges").unwrap_or(true);
-    let tolerance = expr(p, "tolerance").unwrap_or_else(|| Expr::new(format!("{:.6}", (size * 1e-3).max(1e-6))));
+    let tolerance = opt_expr(cmd, p, "tolerance")?.unwrap_or_else(|| Expr::new(format!("{:.6}", (size * 1e-3).max(1e-6))));
     check_expr(s, tolerance.as_str(), Kind::Length, cmd, "tolerance")?;
     let kind = FeatureKind::SurfaceFair {
         body: BodyName::from(body),

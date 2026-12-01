@@ -5906,3 +5906,32 @@ fn emboss_and_deboss_wrap_onto_a_cylinder_with_a_flat_a_step_or_a_stepped_bore()
     badge_sketch(&mut bore, "Badge", &[([-2.0, 5.0], [2.0, 10.0])]);
     check_wrapped_badge(bore, 20.0);
 }
+
+/// A coil number out of range is reported as out of range for its own key, not as two of the
+/// three missing.
+#[test]
+fn a_coil_number_out_of_range_names_its_key() {
+    for key in ["revolutions", "height", "pitch"] {
+        let mut s = Session::default();
+        let mut p = json!({"diameter":40,"height":16,"section_size":4,"revolutions":4});
+        p[key] = json!(1e9);
+        let err = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(err.contains(&format!("`{key}`")) && err.contains("out of range"), "{key}: {err}");
+    }
+}
+
+/// A point given out of range is refused naming it, not read as left out: `from` is a point at
+/// the origin, so reading `from_face` as left out would align from there without a word.
+#[test]
+fn align_refuses_a_from_face_out_of_range() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "B"}));
+    let before = s.doc.to_json();
+    for bad in [json!([1e10, 0, 0]), json!({"x": 0, "y": -1e9, "z": 0})] {
+        let e =
+            s.execute("solid.align", &json!({"bodies": ["B"], "from": [0, 0, 0], "from_face": bad, "to_face": [5, 5, 10]})).unwrap_err().to_string();
+        assert!(e.contains("`from_face`") && e.contains("out of range"), "{e}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+}

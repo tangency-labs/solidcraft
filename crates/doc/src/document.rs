@@ -4426,6 +4426,48 @@ pub enum HoleKind {
     },
 }
 
+/// What a blind hole's bore ends in for a drill point of a given included angle: the rule the
+/// rebuild follows, which the hole command checks a new `tip_angle` against, so a hole is built as
+/// asked or refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrillPoint {
+    /// A cone of that angle, of more than [`DrillPoint::MIN_HALF_ANGLE`] in half angle and less
+    /// than 180° in all.
+    Cone,
+    /// A flat bottom: an angle of 180° is a flat point.
+    Flat,
+    /// No point that angle names can be built: 0 or less, too narrow for the cone to be drawn
+    /// (the rebuild ends the bore flat there), or more than 180°.
+    Unbuildable,
+}
+
+impl DrillPoint {
+    /// The narrowest half angle of a drawn drill point, in radians: below it the cone would be
+    /// over 1000 radii long, and the rebuild ends the bore flat.
+    pub const MIN_HALF_ANGLE: f64 = 1e-3;
+
+    /// Why a drill point of `tip` radians (the included angle) cannot be built, in words.
+    pub fn unbuildable_words(tip: f64) -> String {
+        let least = (2.0 * Self::MIN_HALF_ANGLE).to_degrees();
+        format!(
+            "`tip_angle` must be more than {least:.4} and less than 180 degrees, or 180 for a flat bottom ({} degrees cannot be built)",
+            tip.to_degrees()
+        )
+    }
+
+    /// The bottom of a bore with a drill point of `tip` radians (the included angle).
+    pub fn of(tip: f64) -> DrillPoint {
+        let half = tip / 2.0;
+        if half > Self::MIN_HALF_ANGLE && half < std::f64::consts::FRAC_PI_2 {
+            DrillPoint::Cone
+        } else if (half - std::f64::consts::FRAC_PI_2).abs() <= 1e-12 {
+            DrillPoint::Flat
+        } else {
+            DrillPoint::Unbuildable
+        }
+    }
+}
+
 /// A seat on the far side of a hole (#17908), cut into the face the hole comes out of: the same
 /// shapes as a near-side counterbore or countersink, sized and measured from that face.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]

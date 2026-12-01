@@ -12,7 +12,9 @@ use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, req_expr, str_, string_list, string_list_or_default, vec2, vec3};
+use crate::params::{
+    UNKNOWN_COMMAND, bad, bool_, direction3, expr_problem, opt_expr, req_expr, str_, string_list, string_list_or_default, vec2, vec3,
+};
 use crate::schema::face_edits::{DeleteFaceParams, OffsetFaceParams, TransformFaceParams};
 use crate::schema::features::SweepParams;
 use crate::schema::features::{
@@ -574,7 +576,9 @@ pub fn extrude_reach(s: &Session, p: &Value) -> Option<f64> {
         };
         return Some(h).filter(|h| h.is_finite());
     }
-    let d = s.doc.eval(&expr(p, "distance")?, Kind::Length).ok()?;
+    // A guess at the operation only: the extrude reads `distance` itself, and refuses a value
+    // it cannot use.
+    let d = s.doc.eval(&opt_expr(UNKNOWN_COMMAND, p, "distance").ok()??, Kind::Length).ok()?;
     let dir = str_(p, "direction").map(str::to_ascii_lowercase);
     Some(if matches!(dir.as_deref(), Some("negative" | "reverse" | "flip")) { -d } else { d })
 }
@@ -645,7 +649,7 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     let start = match p.get("from").and_then(|from| object_target(s, from, base, n, frame)) {
         Some(ObjectTarget::Point(from)) if grouped.is_none() => (from - base).dot(n),
         Some(ObjectTarget::Level(h)) if grouped.is_none() => h,
-        _ => expr(p, "start_offset").and_then(|e| s.doc.eval(&e, Kind::Length).ok()).unwrap_or(0.0),
+        _ => opt_expr(UNKNOWN_COMMAND, p, "start_offset").ok().flatten().and_then(|e| s.doc.eval(&e, Kind::Length).ok()).unwrap_or(0.0),
     };
     let start = if start.is_finite() { start } else { 0.0 };
     let base = base + n * start;
@@ -1936,7 +1940,7 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ThinWall
         None => ThinSide::Center,
         Some(o) => ThinSide::parse(o).ok_or_else(|| bad(cmd, format!("unknown side `{o}` (center, inside, outside or two_sides)")))?,
     };
-    let thickness2 = expr(p, "thickness2");
+    let thickness2 = opt_expr(cmd, p, "thickness2")?;
     match (&thickness2, side) {
         (Some(t), ThinSide::TwoSides) => check_expr(s, t, Kind::Length, cmd, "thickness2")?,
         (None, ThinSide::TwoSides) => return Err(bad(cmd, "`side: two_sides` needs `thickness2` (the thickness outside)")),
@@ -1975,9 +1979,9 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
     let (from, from_ref) = object_param(s, p.get("from"), cmd, "from", "on the face or point to start from")?;
-    let distance = if through_all || to_object { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
+    let distance = if through_all || to_object { opt_expr(cmd, p, "distance")?.unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let taper = expr(p, "taper");
+    let taper = opt_expr(cmd, p, "taper")?;
     if let Some(t) = &taper {
         check_expr(s, t, Kind::Angle, cmd, "taper")?;
     }
@@ -2004,22 +2008,26 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     if (through_all2 || to2.is_some()) && direction == Direction::Symmetric {
         return Err(bad(cmd, "`through_all2` and `to2` are for Two Sides: give direction positive or negative, not symmetric"));
     }
-    let to_offset2 = expr(p, "to_offset2");
+    let to_offset2 = opt_expr(cmd, p, "to_offset2")?;
     if let Some(d) = &to_offset2 {
         check_expr(s, d, Kind::Length, cmd, "to_offset2")?;
     }
-    let distance2 = if through_all2 || to2.is_some() { Some(expr(p, "distance2").unwrap_or_else(|| "0".into())) } else { expr(p, "distance2") };
+    let distance2 = if through_all2 || to2.is_some() {
+        Some(opt_expr(cmd, p, "distance2")?.unwrap_or_else(|| "0".into()))
+    } else {
+        opt_expr(cmd, p, "distance2")?
+    };
     if let Some(d) = &distance2 {
         check_expr(s, d, Kind::Length, cmd, "distance2")?;
     }
     // The second side's taper, as `thickness2` goes with a two-sided wall.
-    let taper2 = expr(p, "taper2");
+    let taper2 = opt_expr(cmd, p, "taper2")?;
     match (&taper2, &distance2) {
         (Some(t), Some(_)) => check_expr(s, t, Kind::Angle, cmd, "taper2")?,
         (Some(_), None) => return Err(bad(cmd, "`taper2` goes with `distance2` (the second side's taper)")),
         (None, _) => {}
     }
-    let start_offset = expr(p, "start_offset");
+    let start_offset = opt_expr(cmd, p, "start_offset")?;
     if let Some(d) = &start_offset {
         check_expr(s, d, Kind::Length, cmd, "start_offset")?;
     }
@@ -2060,7 +2068,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         taper2,
         corner,
         to,
-        to_offset: expr(p, "to_offset"),
+        to_offset: opt_expr(cmd, p, "to_offset")?,
         from,
         to_body_apart,
         through_all2,
@@ -2147,7 +2155,7 @@ fn fixed_param(p: &Value, cmd: &str) -> Result<bool> {
 fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.revolve";
     // A planar body face revolves like a profile (its edges projected into a sketch on it).
-    let (sketch, face_profile, face_body) = match p.get("face").and_then(vec3) {
+    let (sketch, face_profile, face_body) = match crate::params::opt_vec3_or_other(cmd, p, "face")? {
         Some(fp) => {
             let (id, inside, body) = super::face::sketch_of_face(s, fp, cmd, str_(p, "face_body"), fixed_param(p, cmd)?)?;
             s.active_sketch = None;
@@ -2157,13 +2165,13 @@ fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
         None => (feature_sketch(s, p, cmd)?, None, None),
     };
     let axis = axis_param(s, sketch, p, cmd)?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    let angle = opt_expr(cmd, p, "angle")?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let profiles = match face_profile {
         Some(f) => f,
         None => profiles_or_default(s, p, sketch, cmd)?,
     };
-    let angle2 = expr(p, "angle2");
+    let angle2 = opt_expr(cmd, p, "angle2")?;
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
@@ -2283,7 +2291,7 @@ fn is_construction_axis(s: &Session, name: &str) -> bool {
 }
 
 fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
-    match (expr(p, "radius"), expr(p, "diameter")) {
+    match (opt_expr(cmd, p, "radius")?, opt_expr(cmd, p, "diameter")?) {
         (Some(r), _) => Ok(r),
         (None, Some(d)) => {
             let [d] = length_operands(s, [(&d, &typed_length_unit(s))]);
@@ -2324,7 +2332,7 @@ pub(super) fn point_param(s: &Session, p: &Value, key: &str, cmd: &str) -> Resul
     };
     let mut out = PointExpr::default();
     for (slot, (c, axis)) in out.iter_mut().zip(coords.into_iter().zip(["x", "y", "z"])) {
-        let e = expr(&json!({ "v": c }), "v").ok_or_else(want)?;
+        let e = opt_expr(cmd, &json!({ key: c }), key).ok().flatten().ok_or_else(want)?;
         let x = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("{key} {axis}: {err}")))?;
         if !(x.is_finite() && x.abs() < 1e9) {
             return Err(bad(cmd, format!("{key} {axis} is out of range")));
@@ -2373,7 +2381,7 @@ pub(crate) fn axis_expr_form(v: &Value) -> std::result::Result<solidcraft_doc::D
     if coords.len() != 3 {
         return axis_dir_form(v).map(solidcraft_doc::dir_expr);
     }
-    let parts: Option<Vec<Expr>> = coords.into_iter().map(|c| expr(&json!({ "v": c }), "v")).collect();
+    let parts: Option<Vec<Expr>> = coords.into_iter().map(|c| req_expr(UNKNOWN_COMMAND, &json!({ "v": c }), "v").ok()).collect();
     parts
         .and_then(|p| <[Expr; 3]>::try_from(p).ok())
         .ok_or("`axis` must be X, Y, Z or [x, y, z] of numbers or unitless expressions such as \"-sin(t)\"")
@@ -2488,7 +2496,7 @@ fn prim_torus(s: &mut Session, p: &Value) -> Result<Value> {
 fn prim_cone(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.cone";
     let radius = radius_expr(s, p, cmd)?;
-    let top_radius = match (expr(p, "top_radius"), expr(p, "top_diameter")) {
+    let top_radius = match (opt_expr(cmd, p, "top_radius")?, opt_expr(cmd, p, "top_diameter")?) {
         (Some(r), _) => r,
         (None, Some(d)) => {
             let [d] = length_operands(s, [(&d, &typed_length_unit(s))]);
@@ -3048,8 +3056,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("variable") => {
             let radius2 = req_expr(cmd, p, "radius2")?;
             check_expr(s, &radius2, Kind::Length, cmd, "radius2")?;
-            let start =
-                p.get("start").and_then(vec3).ok_or_else(|| bad(cmd, "a variable fillet needs `start`: [x,y,z] near the end that takes `radius`"))?;
+            let start = crate::params::opt_vec3_or_other(cmd, p, "start")?
+                .ok_or_else(|| bad(cmd, "a variable fillet needs `start`: [x,y,z] near the end that takes `radius`"))?;
             let mut mid = Vec::new();
             for m in p.get("mid").and_then(Value::as_array).into_iter().flatten().take(100) {
                 let (Some(t), Some(r)) = (m.get(0).and_then(Value::as_f64), m.get(1)) else {
@@ -3121,7 +3129,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         let list = list.as_array().ok_or_else(|| bad(cmd, "`setbacks` is a list of {vertex: [x,y,z], distance: expr}"))?;
         for item in list {
             let vertex = item.get("vertex").and_then(vec3).ok_or_else(|| bad(cmd, "each setback needs `vertex`: [x,y,z] at the corner"))?;
-            let distance = expr(item, "distance").ok_or_else(|| bad(cmd, "each setback needs `distance`: a length"))?;
+            let distance = opt_expr(cmd, item, "distance")?.ok_or_else(|| bad(cmd, "each setback needs `distance`: a length"))?;
             check_expr(s, &distance, Kind::Length, cmd, "setback distance")?;
             setbacks.push(solidcraft_doc::CornerSetback { vertex: Position(vertex), distance });
         }
@@ -3183,7 +3191,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let picks = edge_points(s, p, cmd)?;
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let (distance2, angle) = (expr(p, "distance2"), expr(p, "angle"));
+    let (distance2, angle) = (opt_expr(cmd, p, "distance2")?, opt_expr(cmd, p, "angle")?);
     if let Some(d) = &distance2 {
         check_expr(s, d, Kind::Length, cmd, "distance2")?;
     }
@@ -3223,7 +3231,7 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     // A cut's clearance (#3774): each tool grown by it before it cuts. A value given that is no
     // expression is refused, never read as none (`null` is none).
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    let offset = expr(p, "offset");
+    let offset = opt_expr(cmd, p, "offset")?;
     if given("offset") && offset.is_none() {
         return Err(bad(cmd, format!("`offset` {}", expr_problem(p.get("offset")))));
     }
@@ -3254,7 +3262,7 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     // The rounding radius; none given: the offset's size.
-    let offset_radius = expr(p, "offset_radius");
+    let offset_radius = opt_expr(cmd, p, "offset_radius")?;
     if given("offset_radius") && offset_radius.is_none() {
         return Err(bad(cmd, format!("`offset_radius` {}", expr_problem(p.get("offset_radius")))));
     }
@@ -3481,7 +3489,7 @@ fn world_move(s: &Session, p: &Value) -> Result<Value> {
     if let Some(axis) = p.get("axis") {
         transform["axis"] = axis.clone();
     }
-    if let Some(angle) = expr(p, "angle") {
+    if let Some(angle) = opt_expr(cmd, p, "angle")? {
         transform["angle"] = json!(s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?);
     }
     Ok(transform)
@@ -3614,7 +3622,7 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
     let Some((geo, ..)) = super::construct::model_axis_param(s, Some(v), cmd)? else {
         return Err(bad(cmd, "`about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"));
     };
-    if p.get("axis").and_then(direction3).is_none() || p.get("angle").is_none() {
+    if crate::params::opt_vec3_or_other(cmd, p, "axis")?.is_none() || p.get("angle").is_none() {
         return Err(bad(cmd, "`about` needs `axis` and `angle`"));
     }
     Ok(Some(geo))
@@ -3651,9 +3659,9 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             bodies: bodies.iter().cloned().map(BodyName).collect(),
             translate,
             origin,
-            rotate_axis: p.get("axis").and_then(direction3).map(Dir),
+            rotate_axis: crate::params::opt_vec3_or_other(cmd, p, "axis")?.map(Dir),
             rotate_about,
-            angle: expr(p, "angle"),
+            angle: opt_expr(cmd, p, "angle")?,
             copy,
             copy_frames,
             carry: construction_ids(s, cmd, p, "carry")?,
@@ -4117,9 +4125,9 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
 fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.pattern.rectangular";
     let (features, bodies) = pattern_sources(s, p, cmd)?;
-    let dir1 = p.get("dir1").and_then(direction3).ok_or_else(|| bad(cmd, "`dir1` must be [x, y, z]"))?;
+    let dir1 = crate::params::opt_vec3_or_other(cmd, p, "dir1")?.ok_or_else(|| bad(cmd, "`dir1` must be [x, y, z]"))?;
     let row1 = pattern_direction(s, p, cmd, "1", true)?;
-    let dir2 = p.get("dir2").and_then(direction3);
+    let dir2 = crate::params::opt_vec3_or_other(cmd, p, "dir2")?;
     let row2 = pattern_direction(s, p, cmd, "2", dir2.is_some())?;
     let (alignment, alignment2) = (super::alignment_param(p, "alignment", cmd)?, super::alignment_param(p, "alignment2", cmd)?);
     let pattern = solidcraft_doc::PatternKind::Rectangular {
@@ -4206,10 +4214,11 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool) -> 
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{}` must be true or false", key("copy_at_end"))))?,
     };
     // A second direction set by count and spacing is left out without either, as it always was.
-    let used = used && (k == "1" || !distance.is_default() || (expr(p, &key("count")).is_some() && expr(p, &key("spacing")).is_some()));
+    let used =
+        used && (k == "1" || !distance.is_default() || (opt_expr(cmd, p, &key("count"))?.is_some() && opt_expr(cmd, p, &key("spacing"))?.is_some()));
     let given = |what: &str, needed: bool| -> Result<Option<Expr>> {
         let name = key(what);
-        if used && needed { req_expr(cmd, p, &name).map(Some) } else { Ok(expr(p, &name)) }
+        if used && needed { req_expr(cmd, p, &name).map(Some) } else { Ok(opt_expr(cmd, p, &name)?) }
     };
     let count = given("count", distance.uses_count())?;
     let spacing = given("spacing", distance.uses_spacing())?;
@@ -4285,7 +4294,7 @@ fn pattern_circ(s: &mut Session, p: &Value) -> Result<Value> {
     let (origin, axis, axis_ref, axis_feature) = axis_line_exprs(s, p, cmd)?;
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    let angle = opt_expr(cmd, p, "angle")?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let pattern = solidcraft_doc::PatternKind::Circular {
         origin,
@@ -4316,7 +4325,7 @@ fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
-    let (spacing, extent) = match (expr(p, "spacing"), expr(p, "distance")) {
+    let (spacing, extent) = match (opt_expr(cmd, p, "spacing")?, opt_expr(cmd, p, "distance")?) {
         (Some(x), _) => (x, false),
         (None, Some(x)) => (x, true),
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
@@ -4331,11 +4340,11 @@ fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {
     // The start point: a distance along the path, or a fraction of its length. A value given
     // that isn't a number or an expression is refused rather than read as the path's start.
     for key in ["start", "start_fraction"] {
-        if p.get(key).is_some_and(|v| !v.is_null()) && expr(p, key).is_none() {
+        if p.get(key).is_some_and(|v| !v.is_null()) && opt_expr(cmd, p, key)?.is_none() {
             return Err(bad(cmd, format!("`{key}` {}", expr_problem(p.get(key)))));
         }
     }
-    let (start, start_fraction) = match (expr(p, "start"), expr(p, "start_fraction")) {
+    let (start, start_fraction) = match (opt_expr(cmd, p, "start")?, opt_expr(cmd, p, "start_fraction")?) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `start` (a distance along the path) or `start_fraction` (0…1 of its length), not both")),
         (Some(x), None) => {
             check_expr(s, &x, Kind::Length, cmd, "start")?;
@@ -5398,7 +5407,7 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
         Some(dk) => (dk, 0.0),
         None => super::parts::cap_screw_head(head, size).map_err(|e| bad(cmd, e))?,
     };
-    let gap = match (expr(p, "head_gap"), p.get("head_gap")) {
+    let gap = match (opt_expr(cmd, p, "head_gap")?, p.get("head_gap")) {
         (Some(g), _) => g,
         (None, None | Some(Value::Null)) => Expr::new(format!("{HEAD_GAP_MM} mm")),
         (None, v) => return Err(bad(cmd, format!("`head_gap` {}", expr_problem(v)))),
@@ -5468,6 +5477,22 @@ fn beyond_coarse_sizes(st: &solidcraft_doc::ModelState, face: Vec3) -> Option<(f
 
 fn hole(s: &mut Session, p: &Value) -> Result<Value> {
     hole_with(s, p, "solid.hole", None)
+}
+
+/// Refuses a hole's drill point that the rebuild cannot draw as asked (`DrillPoint::Unbuildable`).
+/// `solid.hole` and `timeline.edit` ask it up front, for the words of a command error; the rebuild
+/// asks the same rule (`DrillPoint::of`) for every other path, so one value is judged one way.
+pub(super) fn check_drill_points(s: &Session, kind: &solidcraft_doc::HoleKind, cmd: &str) -> Result<()> {
+    if let solidcraft_doc::HoleKind::Drilled { tip_angle: tip }
+    | solidcraft_doc::HoleKind::Counterbore { tip_angle: Some(tip), .. }
+    | solidcraft_doc::HoleKind::Countersink { tip_angle: Some(tip), .. } = kind
+    {
+        let radians = s.doc.eval(tip, Kind::Angle).map_err(|e| bad(cmd, format!("`tip_angle`: {e}")))?;
+        if solidcraft_doc::DrillPoint::of(radians) == solidcraft_doc::DrillPoint::Unbuildable {
+            return Err(bad(cmd, solidcraft_doc::DrillPoint::unbuildable_words(radians)));
+        }
+    }
+    Ok(())
 }
 
 /// A hole: `solid.hole`'s, or the mounting hole of press-in hardware (`sheet.hardware`, #17752),
@@ -5588,7 +5613,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if !references.is_empty() && (points.is_some() || at.is_some()) {
         return Err(bad(cmd, "`references` place a hole by its `position` given as numbers, not at sketch points or length expressions"));
     }
-    let position = match (&points, at_value.or_else(|| p.get("position").and_then(vec3))) {
+    let position_given = crate::params::opt_vec3_or_other(cmd, p, "position")?;
+    let position = match (&points, at_value.or(position_given)) {
         (Some((_, first, _)), None) => *first,
         (_, Some(x)) => x,
         (None, None) => return Err(bad(cmd, "`position` must be [x, y, z], numbers or length expressions (or give `sketch` and `points`)")),
@@ -5644,13 +5670,13 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // The diameter: given, or a metric-estimate/Unified-table tap drill, or an ISO 273
     // clearance hole for a bolt size (close, normal or loose fit).
     // A diameter number out of range says so, rather than that none was given (#9625).
-    if matches!(p.get("diameter"), Some(Value::Number(_))) && expr(p, "diameter").is_none() {
+    if matches!(p.get("diameter"), Some(Value::Number(_))) && opt_expr(cmd, p, "diameter")?.is_none() {
         return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
     }
-    let auto_thread_diameter = expr(p, "diameter").is_none()
+    let auto_thread_diameter = opt_expr(cmd, p, "diameter")?.is_none()
         && str_(p, "clearance").is_none()
         && thread.as_deref().is_some_and(|t| solidcraft_doc::parse_tapped_thread(t).is_none());
-    let diameter = match (expr(p, "diameter"), &evaluated_thread, str_(p, "clearance")) {
+    let diameter = match (opt_expr(cmd, p, "diameter")?, &evaluated_thread, str_(p, "clearance")) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -5670,22 +5696,28 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
     // A tapped hole drilled to another size than the tap maker's: from the thread's minor
     // diameter to 5% over that drill.
-    if let (Some(t), Some(_)) = (&evaluated_thread, expr(p, "diameter"))
+    if let (Some(t), Some(_)) = (&evaluated_thread, opt_expr(cmd, p, "diameter")?)
         && let Some(size) = solidcraft_doc::parse_tapped_thread(t)
     {
         let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
         size.check_drill(given).map_err(|e| bad(cmd, e))?;
     }
-    let depth = expr(p, "depth");
+    let depth = opt_expr(cmd, p, "depth")?;
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
+        // A depth as long as a number can carry is no hole depth: refused in words here, not
+        // left to the kernel to refuse as a bad record.
+        let mm = s.doc.eval(d, Kind::Length).map_err(|e| bad(cmd, format!("`depth`: {e}")))?;
+        if mm.abs() >= crate::params::MAX_MAGNITUDE {
+            return Err(bad(cmd, format!("`depth` must be a length between -1e9 and 1e9 mm ({mm} mm is out of range)")));
+        }
     }
     let get = |k: &str| -> Result<Expr> {
         let e = req_expr(cmd, p, k)?;
         Ok(e)
     };
     // Given but unreadable (`true`, a list, an empty text): refused, never a plain counterbore.
-    let bridge = match (expr(p, "bridge"), p.get("bridge")) {
+    let bridge = match (opt_expr(cmd, p, "bridge")?, p.get("bridge")) {
         (Some(b), _) => Some(b),
         (None, None | Some(Value::Null)) => None,
         (None, v) => return Err(bad(cmd, format!("`bridge` {}", expr_problem(v)))),
@@ -5708,11 +5740,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         ));
     }
     let kind = match str_(p, "type").unwrap_or(head_type.unwrap_or("simple")) {
-        "simple" => match expr(p, "tip_angle") {
+        "simple" => match opt_expr(cmd, p, "tip_angle")? {
             Some(t) if depth.is_some() => solidcraft_doc::HoleKind::Drilled { tip_angle: t },
             _ => solidcraft_doc::HoleKind::Simple,
         },
-        "drilled" => solidcraft_doc::HoleKind::Drilled { tip_angle: expr(p, "tip_angle").unwrap_or_else(|| "118 deg".into()) },
+        "drilled" => solidcraft_doc::HoleKind::Drilled { tip_angle: opt_expr(cmd, p, "tip_angle")?.unwrap_or_else(|| "118 deg".into()) },
         "counterbore" => {
             // Sized to the screw's head unless given; a value given, even a bad one, is checked.
             let given = |k: &str| !matches!(p.get(k), None | Some(Value::Null));
@@ -5722,7 +5754,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 }
                 _ => (get("cb_diameter")?, get("cb_depth")?),
             };
-            solidcraft_doc::HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: expr(p, "tip_angle"), bridge: bridge.clone() }
+            solidcraft_doc::HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: opt_expr(cmd, p, "tip_angle")?, bridge: bridge.clone() }
         }
         "countersink" => solidcraft_doc::HoleKind::Countersink {
             // Sized to the screw's head unless given; a value given, even a bad one, is checked.
@@ -5736,10 +5768,14 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 Some(Value::String(t)) if t.trim().is_empty() => "90 deg".into(),
                 Some(_) => req_expr(cmd, p, "cs_angle")?,
             },
-            tip_angle: expr(p, "tip_angle"),
+            tip_angle: opt_expr(cmd, p, "tip_angle")?,
         },
         other => return Err(bad(cmd, format!("unknown hole type `{other}`"))),
     };
+    // A drill point is built as asked or refused: the rebuild's own rule (`DrillPoint::of`)
+    // draws a cone, ends the bore flat at 180°, and would end it flat for any other angle too,
+    // which is not what was asked.
+    check_drill_points(s, &kind, cmd)?;
     match (&kind, &bridge) {
         (solidcraft_doc::HoleKind::Counterbore { .. }, Some(b)) => check_expr(s, b, Kind::Length, cmd, "bridge")?,
         (_, Some(_)) => return Err(bad(cmd, "`bridge` needs `type: counterbore`")),
@@ -5863,7 +5899,7 @@ fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<s
         Some(Value::String(t)) if t == "short" => Some(solidcraft_doc::ThreadRunout::Short),
         Some(Value::Number(n)) if n.as_f64() == Some(0.0) => None,
         Some(_) => {
-            let e = expr(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be a length, \"standard\" or \"short\"")))?;
+            let e = opt_expr(cmd, p, key).ok().flatten().ok_or_else(|| bad(cmd, format!("`{key}` must be a length, \"standard\" or \"short\"")))?;
             check_expr(s, &e, Kind::Length, cmd, key)?;
             Some(solidcraft_doc::ThreadRunout::Length { length: e })
         }
@@ -5928,7 +5964,10 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
             let mut axes = Vec::with_capacity(2);
             for (v, axis) in offset.iter().zip(["x", "y"]) {
                 let holder = serde_json::json!({ "v": v });
-                let e = expr(&holder, "v").ok_or_else(|| bad(cmd, format!("`references[{i}].offset` {axis} {}", expr_problem(Some(v)))))?;
+                let e = opt_expr(cmd, &holder, "v")
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| bad(cmd, format!("`references[{i}].offset` {axis} {}", expr_problem(Some(v)))))?;
                 check_expr(s, &e, Kind::Length, cmd, "references")?;
                 axes.push(e);
             }
@@ -5944,7 +5983,10 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
             .get("edge")
             .and_then(vec3)
             .ok_or_else(|| bad(cmd, format!("`references[{i}].edge` must be a point [x, y, z] on a straight edge of the face")))?;
-        let distance = expr(r, "distance").ok_or_else(|| bad(cmd, format!("`references[{i}].distance` {}", expr_problem(r.get("distance")))))?;
+        let distance = opt_expr(cmd, r, "distance")
+            .ok()
+            .flatten()
+            .ok_or_else(|| bad(cmd, format!("`references[{i}].distance` {}", expr_problem(r.get("distance")))))?;
         check_expr(s, &distance, Kind::Length, cmd, "references")?;
         out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance, circle: None });
     }
@@ -6191,7 +6233,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     let neutral = plane_param_named(s, p.get("neutral"), cmd, "neutral")?;
     let (vals, _) = s.doc.param_values();
     let pl = s.doc.resolve_plane_in(&vals, &neutral, 0, s.active_component, Some(&s.model.state()))?;
-    let pull = p.get("pull").and_then(direction3).unwrap_or_else(|| pl.normal());
+    let pull = crate::params::opt_vec3_or_other(cmd, p, "pull")?.unwrap_or_else(|| pl.normal());
     add_face_feature(
         &picked,
         s,
@@ -6350,7 +6392,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
     let twist = match p.get("twist") {
         None | Some(Value::Null) => None,
         Some(_) => {
-            let t = expr(p, "twist").ok_or_else(|| bad(cmd, "`twist` must be an angle or an expression"))?;
+            let t = opt_expr(cmd, p, "twist").ok().flatten().ok_or_else(|| bad(cmd, "`twist` must be an angle or an expression"))?;
             let v = s.doc.eval(&t, Kind::Angle).map_err(|e| bad(cmd, format!("twist: {e}")))?;
             if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepControl::MAX_TWIST) {
                 return Err(bad(cmd, "`twist` must be within four turns (1440 deg)"));
@@ -6706,7 +6748,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, solidcraft_doc::thread_forms::CUSTOM_TIP));
     }
     let angled = |key: &str, kind: Kind| -> Result<Option<Expr>> {
-        let e = expr(p, key);
+        let e = opt_expr(cmd, p, key)?;
         if let Some(e) = &e {
             check_expr(s, e, kind, cmd, key)?;
         }
@@ -6724,11 +6766,11 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let ease_out = runout_param(s, p, cmd, "ease_out")?;
-    let length = expr(p, "length");
+    let length = opt_expr(cmd, p, "length")?;
     if let Some(l) = &length {
         check_expr(s, l, Kind::Length, cmd, "length")?;
     }
-    let offset = expr(p, "offset");
+    let offset = opt_expr(cmd, p, "offset")?;
     if let Some(o) = &offset {
         check_expr(s, o, Kind::Length, cmd, "offset")?;
         let value = s.doc.eval(o, Kind::Length).map_err(|err| bad(cmd, format!("offset: {err}")))?;
@@ -6744,6 +6786,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => {
             // A point is `[x, y, z]`, `{x, y, z}` or `{point}` (as a `face` is); a plane is a name,
             // an id or an object holding an `origin`, a `normal`, `x_dir` or `y_dir`.
+            crate::params::refuse_points_out_of_range(cmd, &json!({ "up_to": v }), &["up_to"])?;
             let point = vec3(v).or_else(|| v.get("point").and_then(vec3));
             let plane_object = v.as_object().is_some_and(|o| ["face", "origin", "normal", "x_dir", "y_dir"].iter().any(|k| o.contains_key(*k)));
             match point {
@@ -6853,7 +6896,7 @@ fn pipe(s: &mut Session, p: &Value) -> Result<Value> {
     let (path_sketch, path, path_body, path_edges) = one_sketch_path(s, p, cmd)?;
     let diameter = req_expr(cmd, p, "diameter")?;
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
-    let wall = expr(p, "wall");
+    let wall = opt_expr(cmd, p, "wall")?;
     if let Some(w) = &wall {
         // A wall is a thickness. A word such as "hollow" is not one, and the message says so
         // instead of naming an unknown parameter (#18344).
@@ -6877,7 +6920,7 @@ fn pipe(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn bounding_solid(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.bounding_solid";
-    let margin = expr(p, "margin").unwrap_or_else(|| "0".into());
+    let margin = opt_expr(cmd, p, "margin")?.unwrap_or_else(|| "0".into());
     check_expr(s, &margin, Kind::Length, cmd, "margin")?;
     let margins = match p.get("margins").and_then(Value::as_array) {
         Some(a) if a.len() == 6 => {
@@ -6924,22 +6967,22 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let factors = match p.get("factors").and_then(Value::as_array) {
         Some(a) if a.len() == 3 => {
-            let e: Vec<String> = a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect();
+            let e = a.iter().map(|v| crate::params::expr_item(cmd, "factors", v)).collect::<Result<Vec<Expr>>>()?;
             for x in &e {
                 check_expr(s, x, Kind::Unitless, cmd, "factors")?;
             }
-            Some([e[0].clone().into(), e[1].clone().into(), e[2].clone().into()])
+            Some([e[0].clone(), e[1].clone(), e[2].clone()])
         }
         Some(_) => return Err(bad(cmd, "`factors` must have three values")),
         None => None,
     };
-    let factor = match (&factors, expr(p, "factor")) {
+    let factor = match (&factors, opt_expr(cmd, p, "factor")?) {
         (_, Some(f)) => f,
         (Some(_), None) => "1".into(),
         (None, None) => return Err(bad(cmd, "give `factor` or `factors`")),
     };
     check_expr(s, &factor, Kind::Unitless, cmd, "factor")?;
-    let origin = p.get("origin").and_then(vec3).unwrap_or(Vec3::ZERO);
+    let origin = crate::params::opt_vec3(cmd, p, "origin")?.unwrap_or(Vec3::ZERO);
     // What it scales about, found again each time the design updates: `"centre"` (the bodies'
     // centre) or a reference (a vertex, face, edge or sketch point), which follows the model. A
     // fixed `origin` stays where it is.

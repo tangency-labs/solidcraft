@@ -6,7 +6,7 @@ use solidcraft_doc::frame_cope::{End, MAX_CUTTERS, MAX_TEMPLATE_SEGMENTS};
 use solidcraft_doc::{BodyName, FeatureKind};
 use solidcraft_io::{DxfEntity, DxfLayer, DxfShape};
 
-use crate::params::{bad, expr, str_, string_list};
+use crate::params::{bad, opt_expr, str_, string_list};
 use crate::schema::frame::CopeDxfResult;
 use crate::{Result, Session};
 
@@ -45,7 +45,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => 0.0,
         Some(Value::Number(v)) => v.as_f64().ok_or_else(|| bad(cmd, "invalid seam angle"))?,
         Some(_) => {
-            let e = expr(p, "seam").ok_or_else(|| bad(cmd, "invalid seam angle"))?;
+            let e = opt_expr(cmd, p, "seam").ok().flatten().ok_or_else(|| bad(cmd, "invalid seam angle"))?;
             s.doc.eval(&e, solidcraft_doc::expr::Kind::Angle)?
         }
     };

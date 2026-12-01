@@ -603,6 +603,79 @@ fn symmetric_revolve_of_arc_about_tilted_offset_axis_is_valid() {
     assert_eq!(s.model.state().bodies.len(), 1);
 }
 
+/// The volume of the one body the session holds.
+fn only_volume(s: &Session) -> f64 {
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume
+}
+
+/// An angle that is past what a number parameter can carry (1e9 and over) is refused, as 36000
+/// is, not read as the default full turn. A turn of 360 and just under it still builds, and
+/// `null` still means "not given".
+#[test]
+fn a_revolve_angle_that_is_out_of_range_is_refused_not_a_full_turn() {
+    // The rectangle x 2..4, y 0..10 about Y: a hollow cylinder, pi (4^2 - 2^2) * 10 for a whole turn.
+    let full_turn = PI * (4.0_f64.powi(2) - 2.0_f64.powi(2)) * 10.0;
+    for command in ["solid.revolve", "surface.revolve"] {
+        for key in ["angle", "angle2"] {
+            let mut s = Session::default();
+            profile(&mut s, false);
+            let before = s.doc.to_json();
+            for bad in [json!(1e9), json!(1e308), json!(-1e9), json!(36000), json!(999999999), json!("far")] {
+                let mut p = json!({"sketch": "Profile", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "operation": "new"});
+                p[key] = bad.clone();
+                let error = s.execute(command, &p).unwrap_err();
+                assert!(
+                    matches!(error, crate::EngineError::BadParams { .. })
+                        || error.to_string().contains("at most 360")
+                        || error.to_string().contains("full turn at most"),
+                    "{command} {key} {bad}: {error}"
+                );
+                assert_eq!(s.doc.to_json(), before, "{command} {key} {bad} left a feature behind");
+            }
+        }
+    }
+    // What is valid still builds: a whole turn, just under one, and null as "not given".
+    for (angle, turn) in [
+        (json!(360), 1.0),
+        (json!("360 deg"), 1.0),
+        (json!(359.5), 359.5 / 360.0),
+        (json!("359.9 deg"), 359.9 / 360.0),
+        (json!(90), 0.25),
+        (Value::Null, 1.0),
+    ] {
+        let mut s = Session::default();
+        profile(&mut s, false);
+        let built = s.execute(
+            "solid.revolve",
+            &json!({"sketch": "Profile", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "angle": angle, "operation": "new"}),
+        );
+        assert!(built.is_ok(), "{angle}: {built:?}");
+        let volume = only_volume(&s);
+        assert!((volume - full_turn * turn).abs() < 1e-3 * full_turn, "{angle}: {volume} vs {}", full_turn * turn);
+    }
+}
+
+/// A circular pattern's angle is read the same way: out of range is refused, not made 360.
+#[test]
+fn a_circular_pattern_angle_that_is_out_of_range_is_refused_not_a_full_turn() {
+    let mut s = Session::default();
+    profile(&mut s, false);
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "Profile", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "angle": 30, "operation": "new", "body_name": "Wedge"}),
+    );
+    let before = s.doc.to_json();
+    for bad in [json!(1e9), json!(1e308), json!(-1e9), json!("far")] {
+        let p = json!({"bodies": ["Wedge"], "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "count": 3, "angle": bad});
+        let error = s.execute("solid.pattern.circular", &p).unwrap_err();
+        assert!(matches!(error, crate::EngineError::BadParams { .. }), "{bad}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{bad}");
+    }
+}
+
 /// #2667: the semicircular profile consists of two arcs with a common centre,
 /// and its diameter lies on a translated revolution axis.
 #[test]

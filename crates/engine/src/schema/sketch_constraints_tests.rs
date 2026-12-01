@@ -71,6 +71,77 @@ fn editing(level: ParamCheck) -> Session {
     s
 }
 
+/// A design saved before text for a number was refused still opens and rebuilds as it did. Auto
+/// Constrain saves the constraints it made, never the tolerance it was called with, so a saved
+/// sketch holds nothing that could be the text, and reopening reads the saved sketch, never the
+/// command's parameters again: the refusal reaches new calls only.
+#[test]
+fn a_saved_auto_constrained_sketch_reopens_the_same_though_text_for_the_tolerance_is_now_refused() {
+    let mut old = editing(ParamCheck::Off);
+    // What an old call with the text "0.1" did: it read the tolerance as left out.
+    old.execute("sketch.auto_constrain", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let saved = old.doc.to_json();
+    assert!(!saved.contains("\"tolerance\":\"0.1\""), "{saved}");
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reopened.to_json(), saved);
+    let e = editing(ParamCheck::Off).execute("sketch.auto_constrain", &json!({"tolerance": "0.1"}));
+    assert!(e.is_err_and(|e| e.to_string().contains("`tolerance`")));
+}
+
+/// A number of 0 or less given where a positive one is needed was given and cannot be used: it is
+/// refused naming the command, the key and the range at every check level, never replaced by the
+/// default as if it were left out. A key left out keeps its default.
+#[test]
+fn a_number_of_zero_or_less_for_a_tolerance_or_a_radius_is_refused_at_every_level() {
+    for (id, key, base) in [
+        ("sketch.auto_constrain", "tolerance", json!({})),
+        ("sketch.auto_constrain", "angle_tolerance", json!({})),
+        ("sketch.snap", "radius", json!({"at": [1, 1]})),
+    ] {
+        for given in [json!(0), json!(-1), json!(-0.5), json!(-1e-12)] {
+            let mut p = base.clone();
+            p[key] = given.clone();
+            for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+                let mut s = editing(level);
+                let before = s.doc.to_json();
+                let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(e.contains(&format!("`{key}`")) && e.contains(id) && e.contains("greater than 0"), "{level:?} {id} {p}: {e}");
+                assert!(!e.contains("f64") && !e.contains("invalid parameters for ``"), "{level:?} {id} {p}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{level:?} {id} {p} changed the design");
+            }
+        }
+        // A positive number and a key left out (or null) still work.
+        for given in [Some(json!(0.5)), Some(Value::Null), None] {
+            let mut p = base.clone();
+            if let Some(g) = given {
+                p[key] = g;
+            }
+            for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+                assert!(editing(level).execute(id, &p).is_ok(), "{level:?} {id} {p}");
+            }
+        }
+    }
+}
+
+/// Auto Constrain and Snap store neither the tolerance nor the radius: a design saved with them
+/// reopens identically, so refusing a number of 0 or less changes new calls only.
+#[test]
+fn a_saved_auto_constrained_and_snapped_sketch_reopens_the_same_after_tolerances_are_refused() {
+    let mut old = editing(ParamCheck::Off);
+    old.execute("sketch.auto_constrain", &json!({"tolerance": 0.05, "angle_tolerance": 2})).unwrap_or_else(|e| panic!("{e}"));
+    old.execute("sketch.snap", &json!({"at": [0.2, 0.1], "radius": 2})).unwrap_or_else(|e| panic!("{e}"));
+    let saved = old.doc.to_json();
+    for key in ["tolerance", "angle_tolerance", "radius"] {
+        assert!(!saved.contains(&format!("\"{key}\"")), "{key} is stored: {saved}");
+    }
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reopened.to_json(), saved);
+    // Opening again and rebuilding gives the same sketch, with the refusals in place.
+    let mut again = Session { doc: reopened.into(), ..Session::default() };
+    assert!(again.execute("sketch.auto_constrain", &json!({"tolerance": 0})).is_err());
+    assert_eq!(again.doc.to_json(), saved);
+}
+
 /// The same refusals in a sketch being edited, where the handlers go on to read the sketch, the
 /// curves and the points: strict says what the handler says.
 #[test]
@@ -110,18 +181,28 @@ fn strict_refuses_options_the_handlers_ignore() {
     let line = s.execute("sketch.constrainer", &json!({"entities": ["c1"], "if_redundant": 5}));
     assert!(line.is_err_and(|e| e.to_string().contains("`if_redundant` must be text")));
     for (id, p) in [
-        ("sketch.auto_constrain", json!({"tolerance": "0.1"})),
         ("sketch.auto_constrain", json!({"angle_tolerance": true})),
         ("sketch.auto_constrain", json!({"dimensions": "no"})),
         ("sketch.auto_constrain", json!({"datum": 3})),
-        ("sketch.snap", json!({"at": [1, 1], "from": "x"})),
-        ("sketch.snap", json!({"at": [1, 1], "radius": "1"})),
     ] {
         let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("invalid parameters"), "{id} {p}: {e}");
         s.param_check = ParamCheck::Off;
         assert!(s.execute(id, &p).is_ok(), "{id} {p} works with the check off");
         s.param_check = ParamCheck::Strict;
+    }
+    // A number given as a text and a point that is no point were given and cannot be used: the
+    // handler refuses them naming the key in every check level, rather than defaulting them as
+    // if they were left out (a `tolerance` of "0.1" read as the default, a `from` of "x" as none).
+    for (id, p, key) in [
+        ("sketch.auto_constrain", json!({"tolerance": "0.1"}), "tolerance"),
+        ("sketch.snap", json!({"at": [1, 1], "from": "x"}), "from"),
+        ("sketch.snap", json!({"at": [1, 1], "radius": "1"}), "radius"),
+    ] {
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let e = editing(level).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(&format!("`{key}`")) && e.contains(id), "{level:?} {id} {p}: {e}");
+        }
     }
 }
 
@@ -425,4 +506,46 @@ fn replies_match_the_output_schema() {
     s.param_check = ParamCheck::Strict;
     let e = s.execute("sketch.snap", &json!({"at": [1, 1], "radious": 2})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("`radious`") && e.contains("`radius`"), "{e}");
+}
+
+/// A list or an object given for a tolerance or a radius was given and cannot be used:
+/// refused naming the command and the key at every check level, never read as left out.
+#[test]
+fn a_list_or_an_object_for_a_tolerance_or_a_radius_is_refused_naming_the_key_at_every_level() {
+    for (id, key, base) in [
+        ("sketch.auto_constrain", "tolerance", json!({})),
+        ("sketch.auto_constrain", "angle_tolerance", json!({})),
+        ("sketch.finish_auto_constrain", "tolerance", json!({})),
+        ("sketch.finish_auto_constrain", "angle_tolerance", json!({})),
+        ("sketch.auto_constrain_from_datum", "tolerance", json!({})),
+        ("sketch.auto_constrain_from_datum", "angle_tolerance", json!({})),
+        ("sketch.snap", "radius", json!({"at": [1, 1]})),
+    ] {
+        for given in [json!([1]), json!([]), json!({"v": 1})] {
+            let mut p = base.clone();
+            p[key] = given.clone();
+            for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+                let mut s = editing(level);
+                let before = s.doc.to_json();
+                let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(e.contains(&format!("`{key}`")) && e.contains(id), "{level:?} {id} {p}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{level:?} {id} {p} changed the design");
+            }
+        }
+    }
+}
+
+/// A tolerance given as an expression with a unit (`"0.05 mm"`) is valid input, accepted at the
+/// Off and Warn levels as it always was. Only the Strict check refuses a text for a number.
+#[test]
+fn an_expression_text_for_a_tolerance_is_accepted_at_off_and_warn() {
+    for (id, text) in
+        [("sketch.auto_constrain", "0.05 mm"), ("sketch.finish_auto_constrain", "0.02 mm"), ("sketch.auto_constrain_from_datum", "0.05 mm")]
+    {
+        for level in [ParamCheck::Off, ParamCheck::Warn] {
+            let mut s = editing(level);
+            let r = s.execute(id, &json!({"tolerance": text}));
+            assert!(r.is_ok(), "{level:?} {id} {text}: {:?}", r.err().map(|e| e.to_string()));
+        }
+    }
 }

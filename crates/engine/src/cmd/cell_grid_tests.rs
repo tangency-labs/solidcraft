@@ -863,3 +863,17 @@ fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
         assert!(!after[label].is_empty() && !before.values().any(|n| *n == after[label]), "{label}: {after:?}");
     }
 }
+
+/// A voronoi number out of range is refused in the words every other number out of range gets,
+/// not as one that is neither a number nor an expression.
+#[test]
+fn a_voronoi_number_out_of_range_is_refused_as_out_of_range() {
+    let mut s = plate(62.0, 3.0);
+    for key in ["seed", "irregularity", "corner_radius"] {
+        for bad in [json!(1e9), json!(-1e12)] {
+            let e = cut(&mut s, json!({"depth": 1.5, "shape": "voronoi", key: bad})).unwrap_err().to_string();
+            assert!(e.contains(&format!("`{key}`")) && e.contains("out of range") && !e.contains("neither"), "{key} {bad}: {e}");
+        }
+    }
+    assert!((volume(&s) - 62.0 * 62.0 * 3.0).abs() < 1e-6, "a refused grid cuts nothing");
+}

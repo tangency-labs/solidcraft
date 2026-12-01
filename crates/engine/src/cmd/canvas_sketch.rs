@@ -167,7 +167,7 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| s.doc.free_sketch_name(&format!("{} sketch", canvas.name)));
     let plane = anchored.map_or_else(|| canvas.plane.clone(), |(plane, _)| plane);
-    let r = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), plane, None)?;
+    let r = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), plane, None, cmd)?;
     // `sketch.create` always reports the id of the sketch it made.
     let id = r.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the canvas"))?;
     let tol = (sc * 0.01).max(1e-6);

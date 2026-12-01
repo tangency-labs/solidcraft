@@ -262,6 +262,12 @@ pub(crate) const SKETCH_PART: &str = "a sketch reference needs `point` or `curve
 /// `plane` (whatever it holds), `axis` and `construct_point` as text, and a bare string.
 pub(crate) fn geo_form(v: &Value) -> std::result::Result<GeoForm<'_>, GeoFormError> {
     let p3 = |k: &str| v.get(k).and_then(vec3);
+    // A point given out of range is refused, not passed over for the next form.
+    if v.get("type").is_none()
+        && let Some(k) = ["face", "edge", "vertex", "point"].into_iter().find(|k| v.get(*k).is_some_and(crate::params::point_out_of_range_value))
+    {
+        return Err(GeoFormError::Saved(crate::params::point_out_of_range_words(k)));
+    }
     Ok(if v.get("type").is_some() {
         GeoForm::Saved(serde_json::from_value::<GeoRef>(v.clone()).map_err(|e| GeoFormError::Saved(e.to_string()))?)
     } else if let Some(at) = p3("face") {
@@ -518,7 +524,7 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
 fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.tangent";
     let face = geo(s, p.get("face"), cmd, "face")?;
-    let at = match (p.get("at").and_then(vec3), &face) {
+    let at = match (crate::params::opt_vec3(cmd, p, "at")?, &face) {
         (Some(a), _) => a,
         (None, GeoRef::Face { at, .. }) => *at,
         _ => return Err(bad(cmd, "`at` is required: where the plane touches the face")),

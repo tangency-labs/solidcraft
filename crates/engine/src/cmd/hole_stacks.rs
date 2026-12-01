@@ -8,7 +8,7 @@
 use serde_json::Value;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, string_list};
+use crate::params::{bad, bool_, opt_num, string_list};
 use crate::schema::hole_stacks::{
     HoleStacks, HoleStacksParams, Layer as LayerOut, LoneHole, MAX_AXIS_TOLERANCE, MAX_RANGES, MAX_TOUCHING, Slot as SlotOut, Stack as StackOut,
 };
@@ -48,7 +48,7 @@ impl Options {
         let mm = |k: &str, default: f64, max: f64| -> Result<f64> {
             match p.get(k) {
                 None | Some(Value::Null) => Ok(default),
-                Some(_) => num(p, k)
+                Some(_) => opt_num(cmd, p, k)?
                     .filter(|x| x.is_finite() && *x >= 0.0 && *x <= max)
                     .ok_or_else(|| bad(cmd, format!("`{k}` must be a number from 0 to {max}"))),
             }

@@ -44,7 +44,7 @@ use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::Created;
 use super::types::{Direction2, LengthExpr, Move2, Point2, StringList};
-use crate::params::{self, expr, num, str_};
+use crate::params::{self, str_};
 
 /// The most copies a pattern makes, as `sketch.pattern.*` and the handlers' limits have it.
 pub(crate) const MAX_COPIES: usize = 500;
@@ -114,7 +114,7 @@ fn flag(p: &Value, key: &str) -> Read<Option<bool>> {
 fn number(p: &Value, key: &str, msg: &str) -> Read<Option<f64>> {
     match p.get(key) {
         None => Ok(None),
-        Some(_) => num(p, key).map(Some).ok_or_else(|| msg.to_string()),
+        Some(_) => crate::params::opt_num(crate::params::UNKNOWN_COMMAND, p, key).ok().flatten().map(Some).ok_or_else(|| msg.to_string()),
     }
 }
 
@@ -532,7 +532,11 @@ impl FilletParams {
     fn read(p: &Value) -> Read<Self> {
         let radius = match p.get("radius") {
             None => None,
-            Some(_) => Some(expr(p, "radius").ok_or_else(|| format!("`radius` {}", params::expr_problem(p.get("radius"))))?),
+            Some(_) => Some(
+                crate::params::req_expr(crate::params::UNKNOWN_COMMAND, p, "radius")
+                    .ok()
+                    .ok_or_else(|| format!("`radius` {}", params::expr_problem(p.get("radius"))))?,
+            ),
         };
         let corners = CornerSelection::read(p)?;
         let end = match str_(p, "end") {
@@ -742,7 +746,10 @@ fn offset_required(schema: &mut Schema) {
 fn length(p: &Value, key: &str) -> Read<Option<Expr>> {
     match p.get(key) {
         None => Ok(None),
-        Some(_) => expr(p, key).map(Some).ok_or_else(|| format!("`{key}` must be a length expression")),
+        Some(_) => crate::params::req_expr(crate::params::UNKNOWN_COMMAND, p, key)
+            .ok()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a length expression")),
     }
 }
 
@@ -779,13 +786,13 @@ impl OffsetParams {
         match p.get("instances") {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Number(_)) => {
-                let count = num(p, "instances").ok_or_else(|| message.clone())?;
+                let count = crate::params::opt_num(crate::params::UNKNOWN_COMMAND, p, "instances").ok().flatten().ok_or_else(|| message.clone())?;
                 if count.fract() != 0.0 || !(1.0..=MAX_INSTANCES as f64).contains(&count) {
                     return Err(message);
                 }
                 Ok(p.get("instances").cloned())
             }
-            Some(v) => expr(p, "instances").map(|_| Some(v.clone())).ok_or(message),
+            Some(v) => crate::params::req_expr(crate::params::UNKNOWN_COMMAND, p, "instances").ok().map(|_| Some(v.clone())).ok_or(message),
         }
     }
 }
@@ -974,7 +981,13 @@ impl ScaleParams {
     fn read(p: &Value) -> Read<Self> {
         let factor = match p.get("factor") {
             None => None,
-            Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
+            Some(_) => Some(
+                crate::params::opt_num(crate::params::UNKNOWN_COMMAND, p, "factor")
+                    .ok()
+                    .flatten()
+                    .filter(|k| *k > 1e-9 && *k < 1e6)
+                    .ok_or_else(|| "`factor` must be a positive number".to_string())?,
+            ),
         };
         let sketch = sketch_of(p)?;
         let entities = names(p, "entities")?;
@@ -1025,7 +1038,13 @@ impl TransformParams {
     fn read(p: &Value) -> Read<Self> {
         let factor = match p.get("factor") {
             None => None,
-            Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
+            Some(_) => Some(
+                crate::params::opt_num(crate::params::UNKNOWN_COMMAND, p, "factor")
+                    .ok()
+                    .flatten()
+                    .filter(|k| *k > 1e-9 && *k < 1e6)
+                    .ok_or_else(|| "`factor` must be a positive number".to_string())?,
+            ),
         };
         let angle = number(p, "angle", "`angle` must be a number (degrees)")?;
         let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
@@ -1045,7 +1064,11 @@ fn quantity(p: &Value, key: &str, not_a_number: &str) -> Read<Option<Value>> {
     match p.get(key) {
         None => Ok(None),
         Some(Value::String(_)) => Ok(p.get(key).cloned()),
-        Some(_) => num(p, key).map(|_| p.get(key).cloned()).ok_or_else(|| not_a_number.to_string()),
+        Some(_) => crate::params::opt_num(crate::params::UNKNOWN_COMMAND, p, key)
+            .ok()
+            .flatten()
+            .map(|_| p.get(key).cloned())
+            .ok_or_else(|| not_a_number.to_string()),
     }
 }
 
