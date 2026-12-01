@@ -355,6 +355,7 @@ fn fill_on_planes(
                 None => into = Some(g),
                 Some(k) => {
                     alias.insert(g, k);
+                    asm.move_vertex_loops(g, k);
                 }
             }
             origins.extend(prov.into_iter().flat_map(|p| p.origins));
@@ -458,7 +459,7 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
     }
     let size = body.size().max(1e-9);
     let planar = guard("delete face", || {
-        let mut asm = Assembly::from_record(&rec)?;
+        let mut asm = Assembly::keeping_vertex_loops(&rec)?;
         // Edge and vertex → faces.
         let mut efaces: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut vfaces: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -1034,6 +1035,37 @@ mod tests {
                 m.triangles.iter().zip(&m.tri_face).filter(|(_, x)| **x as usize == *f).all(|(t, _)| m.tri(t).unwrap().iter().all(|p| keep(*p)))
             })
             .collect()
+    }
+
+    /// A vertex loop on a plate face must survive healing its through hole.
+    #[test]
+    fn delete_face_keeps_a_vertex_loop_when_healing_a_through_hole() {
+        use solidcore_record::brep::{Loop, Vertex};
+
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let point = Vec3::new(10.0, 10.0, 0.0);
+        let bottom = holed.nearest_face(point).unwrap().1;
+        let mut record = crate::brep_record(&holed).unwrap();
+        let vertex = u32::try_from(record.vertices.len()).unwrap();
+        record.vertices.push(Vertex { point: [point.x, point.y, point.z], tolerance: record.tolerance });
+        record.faces[bottom].loops.push(Loop::Vertex { vertex });
+        let input = crate::Body::from_record(record.canonical().unwrap().brep).unwrap();
+        let wall = input.nearest_face(Vec3::new(24.0, 15.0, 5.0)).unwrap().1;
+
+        let healed = delete_faces(&input, &[wall]).unwrap();
+        assert_eq!(healed.face_count(), 6);
+        assert!((healed.volume_at(1e-8).unwrap() - 12000.0).abs() < 1e-6);
+        let record = healed.record();
+        assert!(
+            record
+                .faces
+                .iter()
+                .flat_map(|face| &face.loops)
+                .any(|l| matches!(l, Loop::Vertex { vertex } if Vec3::from(record.vertices[*vertex as usize].point) == point)),
+            "the original vertex loop is still on the plate"
+        );
     }
 
     #[test]
