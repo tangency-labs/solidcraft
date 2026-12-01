@@ -6207,7 +6207,6 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
- "solidcore-record",
  "solidcraft-engine",
  "solidcraft-exchange",
  "solidcraft-gpu",
