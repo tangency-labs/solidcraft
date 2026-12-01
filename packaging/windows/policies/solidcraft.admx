@@ -15,6 +15,7 @@
       <definition name="SUPPORTED_SolidCraft_0_44" displayName="$(string.SUPPORTED_SolidCraft_0_44)" />
       <definition name="SUPPORTED_SolidCraft_0_46" displayName="$(string.SUPPORTED_SolidCraft_0_46)" />
       <definition name="SUPPORTED_SolidCraft_0_51" displayName="$(string.SUPPORTED_SolidCraft_0_51)" />
+      <definition name="SUPPORTED_SolidCraft_0_54" displayName="$(string.SUPPORTED_SolidCraft_0_54)" />
     </definitions>
   </supportedOn>
   <categories>
@@ -569,7 +570,7 @@
     </policy>
     <policy name="LogFolder" class="Both" displayName="$(string.LogFolder)" explainText="$(string.LogFolder_Explain)" presentation="$(presentation.LogFolder)" key="Software\Policies\SolidCraft">
       <parentCategory ref="SolidCraft" />
-      <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
       <elements>
         <text id="LogFolder" valueName="LogFolder" maxLength="4096" required="true" expandable="true" />
       </elements>
