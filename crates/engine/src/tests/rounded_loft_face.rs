@@ -45,7 +45,9 @@ fn a_sketch_on_either_end_of_a_rounded_loft_takes_the_whole_face() {
 
 /// #17016: the report's cyclic C2 fit splines have twelve loft wall faces. A 1 mm
 /// round at the cylinder's foot crosses the narrow top face's two neighbouring joints.
-/// Replaying the commands keeps the actual spline solve, loft and geometry pick in scope.
+/// Replaying the commands keeps the actual spline solve, loft and geometry pick in scope. The
+/// loft takes the rules of designs saved before #17014 (`section_rules: null`), which keep a wall
+/// face per span: a new loft lofts each spline as one curve, one wall, with no joints to cross.
 #[test]
 fn a_cylinder_foot_round_on_the_reported_six_section_loft_builds() {
     let mut s = Session::default();
@@ -94,7 +96,7 @@ fn a_cylinder_foot_round_on_the_reported_six_section_loft_builds() {
     run(
         &mut s,
         "solid.loft",
-        json!({"sections":[{"sketch":"Sec0"},{"sketch":"Sec1"},{"sketch":"Sec2"},{"sketch":"Sec3"},{"sketch":"Sec4"},{"sketch":"Sec5"}],"name":"Loft1","body_name":"LoftBody","operation":"new"}),
+        json!({"sections":[{"sketch":"Sec0"},{"sketch":"Sec1"},{"sketch":"Sec2"},{"sketch":"Sec3"},{"sketch":"Sec4"},{"sketch":"Sec5"}],"name":"Loft1","body_name":"LoftBody","operation":"new","section_rules":null}),
     );
     run(&mut s, "solid.cylinder", json!({"base":[0,0,25],"axis":[0,0,1],"radius":6,"height":14,"operation":"join","targets":["LoftBody"]}));
     let before = volume(&mut s);

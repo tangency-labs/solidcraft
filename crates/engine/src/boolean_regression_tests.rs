@@ -3087,7 +3087,8 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
 /// sections are now matched corner to corner (#16943): each foot of the small arch, the outer and
 /// the offset one, runs straight to the same foot of the next arch, and each cut takes everything
 /// under it. What it leaves plus what an intersect with the same tool keeps (the two legs) is the
-/// loft.
+/// loft. The lofts take the rules of designs saved before #17014 (`section_rules: null`), whose
+/// faces (one per matched segment) the counts below are of.
 #[test]
 fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_legs() {
     use solidcore_record::Vec3;
@@ -3100,8 +3101,8 @@ fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_l
         ("sketch.line", json!({"points": [[200, 15.5], [210, 15.5], [210, 30], [-10, 30], [-10, 15.5], [-5, 15.5]]})),
         ("sketch.finish", json!({})),
     ];
-    let three = json!({"sections": [{"sketch": "Q1"}, {"sketch": "Q2"}, {"sketch": "Q3"}], "body_name": "Loft"});
-    let two = json!({"sections": [{"sketch": "Q1"}, {"sketch": "Q2"}], "body_name": "Loft"});
+    let three = json!({"sections": [{"sketch": "Q1"}, {"sketch": "Q2"}, {"sketch": "Q3"}], "body_name": "Loft", "section_rules": null});
+    let two = json!({"sections": [{"sketch": "Q1"}, {"sketch": "Q2"}], "body_name": "Loft", "section_rules": null});
     let leg_trim: fn(&str) -> Value =
         |op| json!({"sketch": "RimTrim", "distance": 200, "direction": "symmetric", "operation": op, "targets": ["Loft"]});
     let leg_box: fn(&str) -> Value =
