@@ -11,6 +11,7 @@ use crate::drawing::view::{View, ViewKind, ViewPlace};
 use crate::drawing_view::{ViewDirection, ViewOverrides};
 use crate::format::DRAWING;
 use crate::ids::IdSource;
+use crate::persistent_name::MAX_NAME_LEN;
 
 const SEED: u64 = 4896;
 /// The body every reference here is on, and the feature that made it.
@@ -161,16 +162,23 @@ fn the_dimensions_rules_are_kept_on_reading() {
     let nothing = ids::encode(99);
     let on = format!("it is on view {nothing}, which the drawing doesn't have");
     assert_eq!(refused(&d, |v| dim(v, &linear_id)["view"] = json!(nothing)), rule(&linear_id, &on));
-    // Names: of the body, an edge and a corner's edges, 1 to 512 bytes without control characters.
+    // Names: the body's 1 to 512 bytes, an edge's and a corner's edges' 1 to `MAX_NAME_LEN` (an
+    // edge is named after two or more faces, whose names can each take 512 bytes, #24361), without
+    // control characters.
     let names = "a name in a reference is 1 to 512 bytes, without control characters";
+    let edge_names = format!("an edge's name in a reference is 1 to {MAX_NAME_LEN} bytes, without control characters");
     let body = |name: &str| refused(&d, |v| dim(v, &length_id)["kind"]["length"]["edge"]["body"] = json!(name));
     let edge_name = |name: &str| refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["b"]["name"] = json!(name));
     let corner_edge = |name: &str| refused(&d, |v| dim(v, &linear_id)["kind"]["linear"]["a"]["edges"][1] = json!(name));
     for fits in ["x".repeat(512), "é".repeat(256), "F1:front|F1:top".into()] {
         assert_eq!([body(&fits), edge_name(&fits), corner_edge(&fits)], ["read", "read", "read"], "{} bytes", fits.len());
     }
-    for broken in ["x".repeat(513), "é".repeat(256) + "a", "x".repeat(1_000_000), String::new(), "two\nlines".into(), "nul\0".into()] {
-        let expected = [rule(&length_id, names), rule(&angle_id, names), rule(&linear_id, names)];
+    for long in ["x".repeat(513), "é".repeat(256) + "a", "x".repeat(MAX_NAME_LEN)] {
+        let expected = [rule(&length_id, names), "read".into(), "read".into()];
+        assert_eq!([body(&long), edge_name(&long), corner_edge(&long)], expected, "{} bytes", long.len());
+    }
+    for broken in ["x".repeat(MAX_NAME_LEN + 1), String::new(), "two\nlines".into(), "nul\0".into()] {
+        let expected = [rule(&length_id, names), rule(&angle_id, &edge_names), rule(&linear_id, &edge_names)];
         assert_eq!([body(&broken), edge_name(&broken), corner_edge(&broken)], expected, "{} bytes", broken.len());
     }
     // A corner is where 2 to 16 named edges meet.
@@ -299,7 +307,8 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
     let radius = Drawing::from_json(&v.to_string()).unwrap();
     assert_eq!(radius.dimension(id).map(|r| &r.kind), Some(&radial(false)));
     assert_eq!(dim(&mut file(&radius), &radial_id)["kind"]["radial"].get("diameter"), None, "a radius, not written");
-    let names = format!("damaged drawing: dimension {radial_id}: a name in a reference is 1 to 512 bytes, without control characters");
+    let names =
+        format!("damaged drawing: dimension {radial_id}: an edge's name in a reference is 1 to {MAX_NAME_LEN} bytes, without control characters");
     assert_eq!(refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["edge"]["name"] = json!("")), names);
     assert!(refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["reading"] = json!("true")).starts_with("damaged drawing: "));
 }

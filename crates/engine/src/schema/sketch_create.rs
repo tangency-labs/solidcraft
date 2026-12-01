@@ -550,7 +550,38 @@ impl JsonSchema for Periodic {
         "Periodic".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "Close the spline. A fit spline passes smoothly through its points (cubic, at least 3 distinct points); a control point spline wraps its control polygon into a loop (degree 3 or 5, at least degree + 1 points). Default: false.", "type": "boolean"})
+        json_schema!({"description": "Close the spline. A fit spline passes smoothly through its points (cubic, at least 3 distinct points); a control point spline wraps its control polygon into a loop (degree 3 to 9, at least degree + 1 points). Default: false.", "type": "boolean"})
+    }
+}
+
+/// `degree` of `sketch.spline.control_point`, as `spline_cv3` reads it (#12323): a whole number
+/// from 1 to 9 (`null` too is refused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplineDegree(pub u8);
+
+impl<'de> Deserialize<'de> for SplineDegree {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_u64()
+            .and_then(|d| u8::try_from(d).ok())
+            .filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+            .map(SplineDegree)
+            .ok_or_else(|| D::Error::custom(whole("`degree` must be a whole number from 1 to 9")))
+    }
+}
+
+impl JsonSchema for SplineDegree {
+    fn schema_name() -> Cow<'static, str> {
+        "SplineDegree".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "The spline's degree: 3 is a cubic. A spline with fewer than degree + 1 control points takes the highest degree they allow; a closed one takes degree 3 to 9. Default: 3.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": solidcore_record::MAX_BEZIER_DEGREE,
+            "default": 3
+        })
     }
 }
 
@@ -1235,8 +1266,36 @@ pub struct ToleranceSplineResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Draw a control point spline: a cubic one (`sketch.spline.control_point`) or one of degree 5
-/// (`sketch.spline.control_point_5`), shaped by its control points.
+/// Draw a control point spline (`sketch.spline.control_point`) of a degree from 1 to 9, a cubic
+/// by default, shaped by its control points (#12323).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = points_required)]
+pub struct ControlPointDegreeSplineParams {
+    /// The control points.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SplinePoints")]
+    pub points: Option<SplinePoints>,
+    /// The degree, from 1 to 9. Default: 3, a cubic.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SplineDegree")]
+    pub degree: Option<SplineDegree>,
+    /// Close the control polygon into a loop. Default: false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Periodic")]
+    pub periodic: Option<Periodic>,
+    /// Make it construction geometry. Default: false.
+    #[serde(default)]
+    pub construction: Option<bool>,
+    /// Create the spline's selectable construction sides in the same edit. Default: false.
+    #[serde(default)]
+    pub control_polygon: Option<bool>,
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+/// Draw a control point spline of degree 5 (`sketch.spline.control_point_5`), shaped by its
+/// control points.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct ControlPointSplineParams {

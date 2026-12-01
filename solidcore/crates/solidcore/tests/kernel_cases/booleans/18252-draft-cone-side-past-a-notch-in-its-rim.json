@@ -1,0 +1,245 @@
+{
+ "area": "booleans",
+ "bodies": {
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b8": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "revolve",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "angle": 6.283185307179586,
+    "cap": true,
+    "direction": [
+     -0.0,
+     -0.0,
+     -1.0
+    ],
+    "origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "profile": [
+     {
+      "line": {
+       "end": [
+        25.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        10.0,
+        0.0,
+        50.0
+       ],
+       "start": [
+        25.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        50.0
+       ],
+       "start": [
+        10.0,
+        0.0,
+        50.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        50.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 10.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        0.0,
+        10.0,
+        40.0
+       ],
+       "end": 6.896285307179586,
+       "radius": 1.2,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.6131
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b5",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b8"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b9"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b9"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b10"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b10"
+   ],
+   "op": "draft",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "angle": 0.05235987755982989,
+    "faces": {
+     "kind": "face",
+     "picked": [
+      {
+       "at": [],
+       "index": 0
+      }
+     ],
+     "points": [
+      [
+       24.155054996165795,
+       -0.72070747063784,
+       2.7083333333333197
+      ]
+     ],
+     "tolerance": 0.08660354037844388
+    },
+    "neutral_normal": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "neutral_origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "pull": [
+     0.0,
+     0.0,
+     1.0
+    ]
+   }
+  }
+ ],
+ "case": "18252-draft-cone-side-past-a-notch-in-its-rim",
+ "expected": {
+  "body_count": 1,
+  "method": "Drafted, the side is R(z) = 25 - k z, k = tan(atan(0.3) + 3 deg) = 0.35803696, so its top radius is R(50) = 7.0981522 and the drafted frustum is pi 50/3 (25^2 + 25 R(50) + R(50)^2) = 44654.4707451. The notch, the disc R1.2 about (0, 10) from z 40 to 50, takes from each section the lens where it overlaps the circle of radius R(z) (two circular segments), which is empty once R(z) < 8.8, above z = 16.2 / k = 45.2467259: the integral over z 40..45.2467259 in 30-digit quadrature is 8.7978399. V = 44645.6729051.",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#18252"
+  ],
+  "volume_mm3": 44645.67290512704,
+  "what": "a cone frustum (R25 at z 0, R10 at z 50) with a R1.2 notch 10 deep through its top rim (its axis 10 from the cone's, stress corpus S0034), its side drafted 3 degrees about z = 0, leaning in: the drafted side passes inside the notch above z = 45.25, so the notch survives only as a bite in the side"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "18252-draft-cone-side-past-a-notch-in-its-rim.bodies.json.gz",
+ "result": [
+  {
+   "body": "Part",
+   "made": "b11"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#18252"
+ ],
+ "ungraded": [],
+ "what": "a cone frustum (R25 at z 0, R10 at z 50) with a R1.2 notch 10 deep through its top rim (its axis 10 from the cone's, stress corpus S0034), its side drafted 3 degrees about z = 0, leaning in: the drafted side passes inside the notch above z = 45.25, so the notch survives only as a bite in the side",
+ "why_not": []
+}

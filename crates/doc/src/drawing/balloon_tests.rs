@@ -12,6 +12,7 @@ use crate::drawing::{OnSheet, Sheet, Source};
 use crate::drawing_view::{ViewDirection, ViewOverrides};
 use crate::format::DRAWING;
 use crate::ids::IdSource;
+use crate::persistent_name::MAX_NAME_LEN;
 
 const SEED: u64 = 3874;
 
@@ -122,13 +123,15 @@ fn the_balloons_rules_are_kept_on_reading() {
     assert_eq!(refused(&d, |v| balloon(v, &placed)["view"] = json!(nothing)), rule(&placed, &on));
     // The edge keeps a dimension's reference rules.
     let names = "a name in a reference is 1 to 512 bytes, without control characters";
+    let edge_names = format!("an edge's name in a reference is 1 to {MAX_NAME_LEN} bytes, without control characters");
     let body = |name: &str| refused(&d, |v| balloon(v, &nested)["edge"]["body"] = json!(name));
     let edge_name = |name: &str| refused(&d, |v| balloon(v, &nested)["edge"]["name"] = json!(name));
     for fits in ["x".repeat(512), "é".repeat(256)] {
         assert_eq!([body(&fits), edge_name(&fits)], ["read", "read"], "{} bytes", fits.len());
     }
-    for broken in ["x".repeat(513), String::new(), "two\nlines".into()] {
-        assert_eq!([body(&broken), edge_name(&broken)], [rule(&nested, names), rule(&nested, names)], "{} bytes", broken.len());
+    assert_eq!([body(&"x".repeat(513)), edge_name(&"x".repeat(513))], [rule(&nested, names), "read".into()], "an edge's name may be longer");
+    for broken in ["x".repeat(MAX_NAME_LEN + 1), String::new(), "two\nlines".into()] {
+        assert_eq!([body(&broken), edge_name(&broken)], [rule(&nested, names), rule(&nested, &edge_names)], "{} bytes", broken.len());
     }
     let feature = rule(&placed, "a reference names the feature that made its body");
     assert_eq!(refused(&d, |v| balloon(v, &placed)["edge"]["origin_feature"] = json!(0)), feature);
