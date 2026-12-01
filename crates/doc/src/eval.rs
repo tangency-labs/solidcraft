@@ -15706,22 +15706,29 @@ fn feature_tools_with_constructor(
             let coil = Traced::unnamed(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?);
             Ok(vec![coil.with_recipe(tool_recipe(doc, f, vals))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, .. } => {
+        FeatureKind::Loft { sections, rails, rail_fit, section_rules, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
+            // Which segments come from the drawn curve of the segment before them, outline then
+            // holes, section after section (#17014).
+            let mut joins: Vec<bool> = Vec::new();
             for sec in sections {
                 let ss = st
                     .sketch(sec.sketch.0)
                     .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+                for lp in std::iter::once(&r.outer).chain(&r.holes) {
+                    joins.extend(surface::section_joins(ss, &lp.segs));
+                }
                 secs.push((ss.plane, r.clone()));
                 sketches.push(ss);
             }
             // Its caps are the first and last sections, its sides named by the curves they run
-            // between.
+            // between. The pieces of one drawn curve are one curve for the loft, unless the design
+            // was saved before that.
             let body = if rails.is_empty() {
-                kernel::loft_regions(&secs)?
+                if section_rules.is_some() { kernel::loft_regions_joined(&secs, &joins)? } else { kernel::loft_regions(&secs)? }
             } else {
                 // Rails shape the sections' outlines; sections with holes wait for rails that
                 // carry the holes too.

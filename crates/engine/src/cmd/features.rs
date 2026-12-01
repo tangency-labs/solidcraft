@@ -138,6 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "sections: [{sketch, profiles?} | {sketch, point: id} (an apex) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
         "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; one or two to an apex); ",
         "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way); ",
+        "section_rules?: 1 | null (default 1: the pieces of one drawn curve, a spline's spans or an ellipse's quarters, are one curve for the loft, and only corners and the joints between separately drawn curves give edges; null: every stored piece of a section is a curve of its own, as lofts saved before it build); ",
         "operation?, touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
     )),
     CommandSpec::new("solid.box", "Box", crate::checked!("solid.box", prim_box)).begins_edit()
@@ -6563,7 +6564,8 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    add_feature(s, p, FeatureKind::Loft { sections, operation, targets, rails, rail_fit })
+    let section_rules = super::surface::loft_section_rules(p, cmd)?;
+    add_feature(s, p, FeatureKind::Loft { sections, operation, targets, rails, rail_fit, section_rules })
 }
 
 fn thread(s: &mut Session, p: &Value) -> Result<Value> {

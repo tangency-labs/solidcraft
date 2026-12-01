@@ -10069,6 +10069,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 targets: Vec::new(),
                 rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
                 rail_fit: RailFit::Stretch,
+                section_rules: Some(crate::LOFT_SECTION_RULES),
             },
             None,
         )
