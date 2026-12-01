@@ -57,6 +57,27 @@ fn body_count(path: &Path) -> Value {
 }
 
 #[test]
+fn run_results_prints_the_copy_link_check_warning() {
+    let dir = Scratch::new();
+    let source = dir.0.join("assembly.sc");
+    let destination = dir.0.join("copy.sc");
+    let script = dir.0.join("copy.json");
+    let mut assembly = solidcraft_engine::doc::Document::new("Assembly");
+    assembly.links =
+        (1..=65_537).map(|id| (id, solidcraft_engine::doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    std::fs::write(&source, solidcraft_engine::io::write_design(&assembly).unwrap()).unwrap();
+    std::fs::write(&script, json!({"commands": [{"command": "file.copy", "params": {"path": source, "destination": destination}}]}).to_string())
+        .unwrap();
+
+    let results = json_output(cli().arg("run").arg(&script).arg("--results").output().unwrap());
+    assert!(destination.is_file());
+    assert_eq!(
+        results[0]["warnings"],
+        json!(["The link check for copy.sc reached its limit. No cycle was found in the links checked. You can continue using the design."])
+    );
+}
+
+#[test]
 fn script_relative_keeps_script_files_beside_the_script_and_cli_files_in_the_callers_folder() {
     for (relative_input, reporting) in
         [(false, vec![]), (true, vec!["--results"]), (false, vec!["--timings"]), (true, vec!["--results", "--timings"])]
@@ -198,8 +219,20 @@ fn a_profile_names_the_feature_and_step_part_of_each_span() {
     let bodies: Vec<_> = spans.iter().filter(|e| e["name"] == "step.body").collect();
     assert!(!bodies.is_empty(), "{trace}");
     assert!(bodies.iter().all(|e| e["args"]["item"].as_str().is_some_and(|item| item.starts_with('#'))), "{bodies:?}");
+    let reads: Vec<_> = spans.iter().filter(|e| e["name"] == "step.read_solid").collect();
+    assert!(!reads.is_empty(), "{trace}");
+    assert!(reads.iter().all(|e| e["args"]["item"].as_str().is_some_and(|item| item.starts_with('#'))), "{reads:?}");
+    let meshes: Vec<_> = spans.iter().filter(|e| e["name"] == "step.mesh_check").collect();
+    assert!(!meshes.is_empty(), "{trace}");
+    assert!(meshes.iter().all(|e| e["args"]["item"].as_str().is_some_and(|item| item.starts_with('#'))), "{meshes:?}");
     for check in spans.iter().filter(|e| e["name"] == "step.check") {
         assert!(check["args"]["part"].is_string(), "{check}");
+    }
+    for heal in spans.iter().filter(|e| e["name"] == "step.heal") {
+        assert!(heal["args"]["item"].as_str().is_some_and(|item| item.starts_with('#')), "{heal}");
+    }
+    for refused in spans.iter().filter(|e| e["name"] == "step.refused_surfaces") {
+        assert!(refused["args"]["item"].as_str().is_some_and(|item| item.starts_with('#')), "{refused}");
     }
 }
 

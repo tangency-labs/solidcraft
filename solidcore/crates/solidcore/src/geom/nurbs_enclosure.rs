@@ -26,7 +26,7 @@
 use crate::blend::fillet_section::certificate::no_part_of_the_box;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_K, V3, VZ};
-use crate::blend::fillet_section::station::{ders_basis, knot, span, Nurbs, Partials};
+use crate::blend::fillet_section::station::{ders_basis_flat, knot, span, Nurbs, Partials};
 use crate::error::blend::{BlendFailure, SectionProof};
 use crate::error::geom::GeomFailure;
 use crate::error::{Result, SolidError};
@@ -41,12 +41,6 @@ pub(crate) fn pw_at(pw: &[f64], i: usize) -> f64 {
     pw.get(i).copied().unwrap_or(f64::NAN)
 }
 
-/// `rM[i][j]` of a nested vector (0 outside; the fork's indices stay inside).
-#[inline]
-pub(crate) fn at2<T: Copy>(m: &[Vec<T>], i: usize, j: usize, zero: T) -> T {
-    m.get(i).and_then(|r| r.get(j)).copied().unwrap_or(zero)
-}
-
 /// `v[i]` of a vector (0 outside).
 #[inline]
 pub(crate) fn at1<T: Copy>(v: &[T], i: usize, zero: T) -> T {
@@ -55,6 +49,60 @@ pub(crate) fn at1<T: Copy>(v: &[T], i: usize, zero: T) -> T {
 
 /// The point interval 0.
 pub(crate) const IZ: Ivl = Ivl::new(0.0, 0.0);
+
+/// One piece's `Hm` table at a middle, as a [`MiddleMemo`] holds it.
+type MiddleTable = std::rc::Rc<Vec<[Ivl; 4]>>;
+
+/// A memo of the homogeneous point derivatives at a piece's middle (`Hm` of
+/// [`partials_over_piece`], before any shift) for one net, keyed by the spans and the
+/// middle's bits. They read the net, the spans and the middle alone, so an enclosure that
+/// takes them from the memo is the one computed afresh, bit for bit. The certified line
+/// pass encloses the same box at its middle point and over the box, and again in its
+/// exclusion phase and drop, all at one middle (not upstream).
+#[derive(Debug, Default)]
+pub(crate) struct MiddleMemo {
+    held: core::cell::RefCell<std::collections::HashMap<[u64; 4], MiddleTable>>,
+}
+
+impl Clone for MiddleMemo {
+    /// A clone starts empty: the memo is a cache, not part of the value.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// The most middles a [`MiddleMemo`] holds; past it the memo is emptied and starts again
+/// (a bicubic piece's table is about 1 KiB).
+const MIDDLE_MEMO_CAP: usize = 1 << 11;
+
+/// `Hm[a][b]` (x, y, z, w) of [`partials_over_piece`]: the homogeneous point derivatives of
+/// the piece (spans `ku`, `kv`) at `(um, vm)`, `a <= p`, `b <= q`, row by row.
+fn middle_derivatives(cn: &Nurbs, ku: usize, kv: usize, um: f64, vm: f64) -> Vec<[Ivl; 4]> {
+    let nu = ders_basis_flat(&cn.u, ku, cn.p, Ivl::from(um), cn.p);
+    let nv = ders_basis_flat(&cn.v, kv, cn.q, Ivl::from(vm), cn.q);
+    let (la, lb) = (cn.p, cn.q);
+    let hm_cols = lb + 1;
+    let mut hm = vec![[IZ; 4]; (la + 1) * hm_cols];
+    for a in 0..=la {
+        for b in 0..=lb {
+            let mut h = [IZ; 4];
+            for i in 0..=cn.p {
+                for j in 0..=cn.q {
+                    // ku >= p and kv >= q (sm_Span)
+                    let li = 4 * ((ku + i - cn.p) * cn.nv + (kv + j - cn.q));
+                    let c = nu.at(a as isize, i as isize) * nv.at(b as isize, j as isize);
+                    for (e, he) in h.iter_mut().enumerate() {
+                        *he = *he + c * Ivl::from(pw_at(&cn.pw, li + e));
+                    }
+                }
+            }
+            if let Some(hab) = hm.get_mut(a * hm_cols + b) {
+                *hab = h;
+            }
+        }
+    }
+    hm
+}
 
 /// `sm_NurbsPartialsOverPiece`: the partials `P[a][b]`, `a + b <= lk`, of one polynomial
 /// piece (spans `ku`, `kv`) over `[ua, ub] x [va, vb]`, enclosed: the homogeneous surface's
@@ -134,6 +182,25 @@ pub(crate) fn partials_over_piece(
     weights: Option<Ivl>,
     shift: Shift,
 ) -> Result<Partials<Ivl>> {
+    partials_over_piece_memo(cn, ku, kv, ua, ub, va, vb, lk, weights, shift, None)
+}
+
+/// [`partials_over_piece`], its middle's point derivatives taken from `memo` where it holds
+/// them (and kept there otherwise): the same enclosure bit for bit ([`MiddleMemo`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn partials_over_piece_memo(
+    cn: &Nurbs,
+    ku: usize,
+    kv: usize,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+    weights: Option<Ivl>,
+    shift: Shift,
+    memo: Option<&MiddleMemo>,
+) -> Result<Partials<Ivl>> {
     // A Partials holds the orders up to MAX_K; a higher one is refused before any table
     // is sized by it (an order near usize::MAX would overflow `lk + 1` or loop for ever).
     if lk > MAX_K {
@@ -161,27 +228,33 @@ pub(crate) fn partials_over_piece(
     }
     let um = 0.5 * (ua + ub);
     let vm = 0.5 * (va + vb);
-    let nu = ders_basis(&cn.u, ku, cn.p, Ivl::from(um), cn.p);
-    let nv = ders_basis(&cn.v, kv, cn.q, Ivl::from(vm), cn.q);
     let (la, lb) = (cn.p, cn.q);
+    let hm_cols = lb + 1;
     // homogeneous point derivatives Hm[a][b] (x, y, z, w) at the middle
-    let mut hm = vec![vec![[IZ; 4]; lb + 1]; la + 1];
-    for (a, row) in hm.iter_mut().enumerate() {
-        for (b, hab) in row.iter_mut().enumerate() {
-            let mut h = [IZ; 4];
-            for i in 0..=cn.p {
-                for j in 0..=cn.q {
-                    // ku >= p and kv >= q (sm_Span)
-                    let li = 4 * ((ku + i - cn.p) * cn.nv + (kv + j - cn.q));
-                    let c = at2(&nu, a, i, IZ) * at2(&nv, b, j, IZ);
-                    for (e, he) in h.iter_mut().enumerate() {
-                        *he = *he + c * Ivl::from(pw_at(&cn.pw, li + e));
+    let mut hm = match memo {
+        None => middle_derivatives(cn, ku, kv, um, vm),
+        Some(memo) => {
+            let key = [ku as u64, kv as u64, um.to_bits(), vm.to_bits()];
+            let held = memo
+                .held
+                .try_borrow()
+                .ok()
+                .and_then(|h| h.get(&key).cloned());
+            if let Some(hm) = held {
+                (*hm).clone()
+            } else {
+                let hm = middle_derivatives(cn, ku, kv, um, vm);
+                // (a borrow refused keeps nothing: the next enclosure computes it again)
+                if let Ok(mut held) = memo.held.try_borrow_mut() {
+                    if held.len() >= MIDDLE_MEMO_CAP {
+                        held.clear();
                     }
+                    held.insert(key, std::rc::Rc::new(hm.clone()));
                 }
+                hm
             }
-            *hab = h;
         }
-    }
+    };
     // the point the quotient is taken about, and whether it is added back to P[0][0]
     let (about, add_back) = match shift {
         Shift::None => (None, false),
@@ -189,7 +262,7 @@ pub(crate) fn partials_over_piece(
         Shift::Middle => {
             // the surface's point at the middle, as doubles: any finite point is sound,
             // this one makes S − o smallest over the box
-            let h = at2(&hm, 0, 0, [IZ; 4]);
+            let h = hm.first().copied().unwrap_or([IZ; 4]);
             let w = h[3].mid();
             let o = [h[0].mid() / w, h[1].mid() / w, h[2].mid() / w];
             let finite = o.iter().all(|x| x.is_finite());
@@ -197,13 +270,11 @@ pub(crate) fn partials_over_piece(
         }
     };
     if let Some(o) = about {
-        for row in &mut hm {
-            for h in row.iter_mut() {
-                // (A − o w): the homogeneous form of S − o
-                let w = h[3];
-                for (he, &oe) in h.iter_mut().zip(&o) {
-                    *he = *he - Ivl::from(oe) * w;
-                }
+        for h in &mut hm {
+            // (A − o w): the homogeneous form of S − o
+            let w = h[3];
+            for (he, &oe) in h.iter_mut().zip(&o) {
+                *he = *he - Ivl::from(oe) * w;
             }
         }
     }
@@ -227,31 +298,30 @@ pub(crate) fn partials_over_piece(
             *pj = x;
         }
     }
-    let mut av = vec![vec![VZ; lk + 1]; lk + 1];
-    let mut wv = vec![vec![IZ; lk + 1]; lk + 1];
+    let k_cols = lk + 1;
+    let mut av = vec![VZ; k_cols * k_cols];
+    let mut wv = vec![IZ; k_cols * k_cols];
     for a in 0..=lk {
         for b in 0..=(lk - a) {
             let mut h = [IZ; 4];
             for i in a..=la {
                 for j in b..=lb {
                     let c = at1(&pu, i - a, IZ) * at1(&pv, j - b, IZ);
-                    let hij = at2(&hm, i, j, [IZ; 4]);
+                    let hij = hm.get(i * hm_cols + j).copied().unwrap_or([IZ; 4]);
                     for (he, &x) in h.iter_mut().zip(&hij) {
                         *he = *he + x * c;
                     }
                 }
             }
-            if let (Some(ab), Some(wab)) = (
-                av.get_mut(a).and_then(|r| r.get_mut(b)),
-                wv.get_mut(a).and_then(|r| r.get_mut(b)),
-            ) {
+            let idx = a * k_cols + b;
+            if let (Some(ab), Some(wab)) = (av.get_mut(idx), wv.get_mut(idx)) {
                 let [x, y, z, w] = h;
                 *ab = V3 { x, y, z };
                 *wab = w;
             }
         }
     }
-    let w00 = at2(&wv, 0, 0, IZ);
+    let w00 = wv.first().copied().unwrap_or(IZ);
     let w00 = match weights {
         Some(h) => Ivl::new(w00.lo.max(h.lo), w00.hi.min(h.hi)),
         None => w00,
@@ -265,10 +335,10 @@ pub(crate) fn partials_over_piece(
             BlendFailure::SectionNotProved(SectionProof::FaceWeightPositive),
         ));
     }
-    let mut out = Partials::default();
+    let mut out = Partials::with_order(lk);
     for a in 0..=lk {
         for b in 0..=(lk - a) {
-            let mut v3 = at2(&av, a, b, VZ);
+            let mut v3 = av.get(a * k_cols + b).copied().unwrap_or(VZ);
             let mut cka = 1.0_f64;
             for i in 0..=a {
                 if i > 0 {
@@ -282,7 +352,7 @@ pub(crate) fn partials_over_piece(
                     if i == 0 && j == 0 {
                         continue;
                     }
-                    let c = Ivl::from(cka * cbj) * at2(&wv, i, j, IZ);
+                    let c = Ivl::from(cka * cbj) * wv.get(i * k_cols + j).copied().unwrap_or(IZ);
                     let pij = out.at(a - i, b - j);
                     v3.x = v3.x - c * pij.x;
                     v3.y = v3.y - c * pij.y;
@@ -414,12 +484,28 @@ fn over_box(
     continuity: usize,
     shift: Shift,
 ) -> Result<Partials<Ivl>> {
+    over_box_memo(cn, ua, ub, va, vb, lk, continuity, shift, None)
+}
+
+/// [`over_box`] with each piece's middle taken from `memo` ([`MiddleMemo`]).
+#[allow(clippy::too_many_arguments)]
+fn over_box_memo(
+    cn: &Nurbs,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+    continuity: usize,
+    shift: Shift,
+    memo: Option<&MiddleMemo>,
+) -> Result<Partials<Ivl>> {
     let us = knot_cuts(&cn.u, cn.p, cn.nu, ua, ub, continuity)?;
     let vs = knot_cuts(&cn.v, cn.q, cn.nv, va, vb, continuity)?;
     let mut out: Option<Partials<Ivl>> = None;
     for &(a0, a1, ku) in &us {
         for &(b0, b1, kv) in &vs {
-            let p = partials_over_piece(cn, ku, kv, a0, a1, b0, b1, lk, None, shift)?;
+            let p = partials_over_piece_memo(cn, ku, kv, a0, a1, b0, b1, lk, None, shift, memo)?;
             out = Some(match out {
                 None => p,
                 Some(h) => partials_hull(h, &p, lk),
@@ -468,4 +554,110 @@ pub fn nurbs_partials_over_box_about(
     about: [f64; 3],
 ) -> Result<Partials<Ivl>> {
     over_box(cn, ua, ub, va, vb, lk, continuity, Shift::About(about))
+}
+
+/// [`nurbs_partials_over_box_about`] with each piece's middle taken from `memo`: the same
+/// enclosure bit for bit ([`MiddleMemo`]). Not upstream.
+///
+/// # Errors
+///
+/// As [`nurbs_partials_over_box`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nurbs_partials_over_box_about_memo(
+    cn: &Nurbs,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+    continuity: usize,
+    about: [f64; 3],
+    memo: &MiddleMemo,
+) -> Result<Partials<Ivl>> {
+    over_box_memo(
+        cn,
+        ua,
+        ub,
+        va,
+        vb,
+        lk,
+        continuity,
+        Shift::About(about),
+        Some(memo),
+    )
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::*;
+
+    /// A bicubic rational patch over [0, 2] x [0, 1] with interior knots, its points and
+    /// weights spread so that no table entry is trivial.
+    fn net() -> Nurbs {
+        let (p, q, nu, nv) = (3, 3, 5, 4);
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.7, 2.0, 2.0, 2.0, 2.0];
+        let v = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let mut pw = Vec::new();
+        for i in 0..nu {
+            for j in 0..nv {
+                let w = 1.0 + 0.1 * ((i * 7 + j * 3) % 5) as f64;
+                let (x, y, z) = (
+                    i as f64 * 1.3,
+                    j as f64 * 0.9,
+                    ((i + 2 * j) % 3) as f64 * 0.4,
+                );
+                pw.extend([x * w, y * w, z * w, w]);
+            }
+        }
+        Nurbs {
+            p,
+            q,
+            nu,
+            nv,
+            u,
+            v,
+            pw,
+        }
+    }
+
+    /// An enclosure taken through the memo, filled or not, is the one computed afresh, bit
+    /// for bit, for every order, box and point the certified pass asks of a net.
+    #[test]
+    fn the_memo_gives_the_fresh_enclosure_bit_for_bit() {
+        let n = net();
+        let memo = MiddleMemo::default();
+        let boxes = [
+            (0.1, 0.6, 0.2, 0.9),
+            (0.7, 1.9, 0.0, 1.0),
+            (0.3, 0.3, 0.4, 0.4),
+            (0.5, 1.2, 0.25, 0.75),
+            (1.25, 1.25, 0.5, 0.5),
+        ];
+        let about = [0.7, -0.2, 0.1];
+        for _ in 0..2 {
+            for &(ua, ub, va, vb) in &boxes {
+                for (lk, cont) in [(0, 0), (1, 0), (2, 1)] {
+                    let fresh = nurbs_partials_over_box_about(&n, ua, ub, va, vb, lk, cont, about);
+                    let held = nurbs_partials_over_box_about_memo(
+                        &n, ua, ub, va, vb, lk, cont, about, &memo,
+                    );
+                    match (fresh, held) {
+                        (Ok(f), Ok(h)) => {
+                            for a in 0..=lk {
+                                for b in 0..=(lk - a) {
+                                    let (x, y) = (f.at(a, b), h.at(a, b));
+                                    for (s, t) in [(x.x, y.x), (x.y, y.y), (x.z, y.z)] {
+                                        assert_eq!(s.lo.to_bits(), t.lo.to_bits());
+                                        assert_eq!(s.hi.to_bits(), t.hi.to_bits());
+                                    }
+                                }
+                            }
+                        }
+                        (Err(_), Err(_)) => {}
+                        (f, h) => panic!("fresh {:?} against memo {:?}", f.is_ok(), h.is_ok()),
+                    }
+                }
+            }
+        }
+    }
 }

@@ -33,6 +33,29 @@ pub struct SurfacePoint {
     pub distance: f64,
 }
 
+/// Where a ray meets a face of a body (the router's `Body::face_hits_by_ray`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceHit {
+    /// The record face.
+    pub face: usize,
+    /// The point on the ray where it meets the face.
+    pub point: [f64; 3],
+    /// The distance from the ray's origin to the point, along the ray.
+    pub distance: f64,
+}
+
+/// The closest points of a curve or point and a body's chosen faces and edges, by the kernel's
+/// minimum-distance solve on the exact geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MembersClosest {
+    /// The solve's distance between the two points (a solve's, not certified).
+    pub distance: f64,
+    /// On the curve or point.
+    pub from: [f64; 3],
+    /// On the faces or edges.
+    pub to: [f64; 3],
+}
+
 /// A query the kernel refuses, in its words: a view not a finite unit vector, a size not
 /// finite and positive, an edge or face it cannot read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -77,10 +100,15 @@ pub trait Queries: Backend {
     /// curve and its direction there, a face through it meant to face along that direction crossed
     /// with `normal`.
     fn query_faces_against(&self, query: &Self::Query<'_>, normal: Vec3, samples: &[(Vec3, Vec3)], accept: f64) -> Vec<usize>;
-    /// Where the ray from `o` along `d` meets the faces ahead of `o`: each meeting's distance, face
-    /// and point, nearest first; the first face it cannot meet exactly (a torus, a spline, a
-    /// revolution or a blend) as the error.
-    fn query_ray(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize>;
+    /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
+    /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first;
+    /// the first face it cannot meet exactly (a torus, a spline, a revolution or a blend) and may
+    /// reach as the error.
+    fn query_ray(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize>;
+    /// As `query_ray`, but answering what it can: the meetings with every face the ray meets
+    /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
+    /// meeting given is certain; the untested face could come before it.
+    fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
 
     /// A body face's exact surface, in the kernel's own form.
     type FaceSurface: std::fmt::Debug;
