@@ -1504,8 +1504,8 @@ pub(crate) fn paint_curve_placed(
     placed: Option<&dyn Fn(solidcore_record::Seg2) -> solidcore_record::Seg2>,
 ) {
     for part in crate::sketch_display::curve_with_budget_placed(sketch, index, plane, proj, painter.ctx().pixels_per_point(), budget, placed).parts {
-        let mode = sketch.curves.get(index).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-        paint_sketch_path(&part, mode, crate::sketch_display::dash_phase(sketch, index, plane, &part), painter, proj, stroke);
+        let (mode, phase) = crate::sketch_display::stroke_pattern(sketch, index, plane, &part);
+        paint_sketch_path(&part, mode, phase, painter, proj, stroke);
     }
 }
 
