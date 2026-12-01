@@ -2534,7 +2534,9 @@ struct RowHit {
     d: f64,
     edge: Option<usize>,
     edge_like: bool,
-    near: Vec<(f64, bool, Option<Vec3>)>,
+    /// Each edge near the pick: how far, whether a seam, the way it leaves the pick when it
+    /// ends there, and its index.
+    near: Vec<(f64, bool, Option<Vec3>, usize)>,
 }
 
 /// How many bodies a refusal names before "and N more".
@@ -2708,7 +2710,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                     // Decided only for the edges near the pick: it reads the faces' normals.
                     let seam =
                         seams.get(i).copied().unwrap_or(false) || mesh.as_ref().is_some_and(|m| m.tangent_join(i, solidcraft_geom::TANGENT_CHAIN));
-                    near.push((d, seam, leaving(points, q)));
+                    near.push((d, seam, leaving(points, q), i));
                     candidates.push((i, d, seam));
                 }
             }
@@ -2784,9 +2786,19 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // halves of a circle) are one edge to whoever picked it, and seams and tangent joins don't
         // count. Directions come from the polylines' end chords, which lean off a curve's
         // tangent: within about 45° of opposite counts as carrying on (edges at a real corner are
-        // far from opposite).
-        let nearest = hit.near.iter().map(|(d, _, _)| *d).fold(f64::INFINITY, f64::min);
-        let mut meeting: Vec<Option<Vec3>> = hit.near.iter().filter(|(d, seam, _)| !seam && *d <= nearest + 1e-3).map(|(_, _, dir)| *dir).collect();
+        // far from opposite). The pieces a seam splits one edge into are one edge, decided from
+        // the exact record ([`solidcraft_doc::ModelBody::whole_edge`]): on a large body a short
+        // piece is a single chord, which can lean far from the curve's tangent (#24659).
+        let nearest = hit.near.iter().map(|(d, ..)| *d).fold(f64::INFINITY, f64::min);
+        let mut meeting: Vec<Option<Vec3>> = Vec::new();
+        let mut wholes: Vec<Vec<usize>> = Vec::new();
+        for (_, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
+            if wholes.iter().any(|w| w.contains(i)) {
+                continue;
+            }
+            wholes.push(st.bodies.get(row.body).map_or_else(|| vec![*i], |b| b.whole_edge(*i)));
+            meeting.push(*dir);
+        }
         let mut chains = 0usize;
         while let Some(dir) = meeting.pop() {
             chains += 1;
