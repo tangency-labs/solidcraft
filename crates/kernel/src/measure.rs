@@ -201,6 +201,15 @@ pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2
         .map_err(|e| crate::KernelError::Invalid(format!("the body's reach along the plane's normal can't be measured: {e}")))
 }
 
+/// [`levels_along`] the plane through `at` square to `dir`: how far `b` reaches along `dir`, measured
+/// from `at`. Refused when `dir` is not a direction.
+pub fn levels_along_direction(b: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]> {
+    use solidcraft_geom::PlaneGeom;
+    let plane = solidcore_record::Plane::from_normal(at, dir)
+        .ok_or_else(|| crate::KernelError::Invalid("the reach along a direction needs a direction that is not zero".into()))?;
+    levels_along(b, &plane)
+}
+
 /// Whether the endless line through `o` along `d` meets the box `b`, its sides included (never an
 /// empty box, never a zero direction or a coordinate that is not finite). Each side counts a
 /// millionth of the box's size beyond it, so a line read back from a body's own face still meets

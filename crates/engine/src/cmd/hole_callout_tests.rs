@@ -1655,3 +1655,155 @@ fn reading_blind_copies_takes_time_in_proportion_to_their_number() {
     let (few, many) = (time(100), time(400));
     assert!(many < 9.0 * few, "100 copies took {few} s, 400 took {many} s");
 }
+
+// Material a later Join adds to a hole's own body can stay a separate lump of the join's result
+// (a plug meeting a countersink's cone along one circle): the hole faces are in the other lump.
+// A body of its own (operation new) never closes another body's hole. Which is which comes from
+// the model's lineage (the lump a join split off the hole's body), never from a name or a point.
+
+/// A 60 x 30 x 8 plate named Plate with a Ø6 hole through it at (15, 15), at the top face z = 8:
+/// plain, or countersunk (Ø12 at the top, 90 degrees, so the cone is r = z - 2 for z 5..8).
+fn plate_with_hole_form(s: &mut Session, countersunk: bool) {
+    run(s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
+    let mut hole = json!({"position": [15, 15, 8], "diameter": 6, "name": "H"});
+    if countersunk {
+        hole["type"] = json!("countersink");
+        hole["cs_diameter"] = json!(12);
+        hole["cs_angle"] = json!("90 deg");
+    }
+    run(s, "solid.hole", hole);
+    let read = lines(&callout(s, "H"));
+    assert_eq!(read[0], "Ø6.00 THRU", "the hole reads through before anything is added: {read:?}");
+}
+
+/// A cylinder of diameter `d` on the hole's axis from `z` up `height`, with `operation`.
+fn cylinder_on_axis(s: &mut Session, d: f64, z: f64, height: f64, operation: &str, body_name: Option<&str>) {
+    let mut p = json!({"base": [15, 15, z], "axis": [0, 0, 1], "diameter": d, "height": height, "operation": operation});
+    if let Some(n) = body_name {
+        p["body_name"] = json!(n);
+    }
+    run(s, "solid.cylinder", p);
+}
+
+fn assert_closed(label: &str, c: &Value) {
+    assert_eq!(c["status"], "failed", "{label}: the hole is closed by material of its own body: {c}");
+    assert!(!c["reason"].as_str().unwrap_or_default().is_empty(), "{label}: a failure says why: {c}");
+}
+
+fn assert_through(label: &str, c: &Value) {
+    assert_eq!(c["status"], "resolved", "{label}: {c}");
+    assert_eq!(lines(&c.clone())[0], "Ø6.00 THRU", "{label}: {c}");
+}
+
+#[test]
+fn a_join_plug_that_stays_a_separate_lump_closes_a_countersunk_hole() {
+    // The plug is z 7..8, r = 5. The cone at z = 7 has r = 5: the plug meets the plate along that one
+    // circle only (its sides are inside the cavity, r < cone radius), so the join leaves it a lump of
+    // its own. It fills the hole's mouth on the axis (the point 0.004 below z = 8 is inside it).
+    let mut s = Session::default();
+    plate_with_hole_form(&mut s, true);
+    cylinder_on_axis(&mut s, 10.0, 7.0, 1.0, "join", None);
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2, "the join leaves the plug as a second body: {names:?}");
+    assert_closed("countersink + join plug Ø10", &callout(&mut s, "H"));
+}
+
+#[test]
+fn a_body_of_its_own_never_closes_another_bodys_hole() {
+    // Operation new makes a body of its own: a plug, a cover over the mouth, a screw with its shank in
+    // the bore (Ø5 in Ø6) and a thin pin. The plate keeps its through hole, as without them.
+    for countersunk in [true, false] {
+        let kind = if countersunk { "countersink" } else { "plain" };
+        for (label, make) in
+            [("plug", (10.0, 7.0, 1.0)), ("plug in the bore", (6.0, 5.0, 3.0)), ("screw shank", (5.0, -4.0, 14.0)), ("pin", (1.0, -4.0, 14.0))]
+        {
+            let mut s = Session::default();
+            plate_with_hole_form(&mut s, countersunk);
+            cylinder_on_axis(&mut s, make.0, make.1, make.2, "new", Some("Part"));
+            assert_through(&format!("{kind} {label}"), &callout(&mut s, "H"));
+        }
+        // A cover: a 20 x 20 x 1 box lying on the top face across the mouth.
+        let mut s = Session::default();
+        plate_with_hole_form(&mut s, countersunk);
+        run(&mut s, "solid.box", json!({"corner": [5, 5, 8], "length": 20, "width": 20, "height": 1, "operation": "new", "body_name": "Cover"}));
+        assert_through(&format!("{kind} cover"), &callout(&mut s, "H"));
+    }
+}
+
+#[test]
+fn join_plugs_of_every_size_close_countersunk_and_plain_holes() {
+    // The plug is z 7..8 on the axis, so the point just inside the mouth (z = 7.996) is in it, for
+    // every diameter, and nothing of it is left open on the axis: the hole is closed, whether the join
+    // merged the plug into the plate or left it a lump. By size, on the countersink (cone r = z - 2):
+    // Ø8 (r 4 < 5, the cone's r at z = 7) floats clear of the plate; Ø10 meets the cone along a circle;
+    // Ø11 and Ø12 overlap the plate's material between the cone and the plug's rim. On the plain Ø6
+    // hole all four overlap the plate (r > 3) and also fill the bore's top 1 mm.
+    for countersunk in [true, false] {
+        for d in [8.0, 10.0, 11.0, 12.0] {
+            let mut s = Session::default();
+            plate_with_hole_form(&mut s, countersunk);
+            cylinder_on_axis(&mut s, d, 7.0, 1.0, "join", None);
+            assert_closed(&format!("countersunk {countersunk}, plug Ø{d}"), &callout(&mut s, "H"));
+        }
+    }
+}
+
+#[test]
+fn a_later_cut_that_reopens_the_mouth_reads_through_again() {
+    // What reopens the mouth is derived from the geometry. On the countersink (cone r = z - 2, so
+    // r >= 5 for z in 7..8) a ring of the plug left by a Ø6 cut (r 3..d/2) lies inside the cone: still
+    // material in the hole's way. A cut of the plug's own size (z 7..9, d <= 10: inside the cone, so it
+    // takes the plug and nothing of the plate) leaves the countersink as it was. On the plain hole
+    // (r = 3 all the way) the Ø6 cut leaves a ring (r 3..4) outside the bore: the bore is open.
+    for (countersunk, d, cut) in [(true, 10.0, 10.0), (true, 8.0, 8.0), (false, 8.0, 6.0)] {
+        let mut s = Session::default();
+        plate_with_hole_form(&mut s, countersunk);
+        cylinder_on_axis(&mut s, d, 7.0, 1.0, "join", None);
+        assert_closed(&format!("countersunk {countersunk}, plug Ø{d}, before the cut"), &callout(&mut s, "H"));
+        if countersunk {
+            cylinder_on_axis(&mut s, cut, 7.0, 2.0, "cut", None);
+        } else {
+            cylinder_on_axis(&mut s, cut, -1.0, 12.0, "cut", None);
+        }
+        assert!(!solid_at(&s, 15.0, 15.0, 7.5) && !solid_at(&s, 15.0, 15.0, 4.0), "the axis is open");
+        assert_through(&format!("countersunk {countersunk}, plug Ø{d}, after the cut"), &callout(&mut s, "H"));
+    }
+}
+
+#[test]
+fn the_closed_case_survives_undo_redo_and_reopening() {
+    let mut s = Session::default();
+    plate_with_hole_form(&mut s, true);
+    cylinder_on_axis(&mut s, 10.0, 7.0, 1.0, "join", None);
+    assert_closed("joined", &callout(&mut s, "H"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_through("undone", &callout(&mut s, "H"));
+    run(&mut s, "edit.redo", json!({}));
+    assert_closed("redone", &callout(&mut s, "H"));
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    assert_closed("reopened", &callout(&mut reopened, "H"));
+}
+
+#[test]
+fn which_lump_closes_the_hole_does_not_depend_on_any_body_name() {
+    // The lump the join split off is renamed: still closed.
+    let mut s = Session::default();
+    plate_with_hole_form(&mut s, true);
+    cylinder_on_axis(&mut s, 10.0, 7.0, 1.0, "join", None);
+    let lump = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Plate").unwrap_or_default();
+    run(&mut s, "body.rename", json!({"body": lump, "name": "Stopper"}));
+    assert!(s.model.state().bodies.iter().any(|b| b.name == "Stopper"));
+    assert_closed("renamed lump", &callout(&mut s, "H"));
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    assert_closed("renamed lump, reopened", &callout(&mut reopened, "H"));
+    // A body of its own named like a split-off lump ("Plate (1)") closes nothing.
+    for countersunk in [true, false] {
+        let mut s = Session::default();
+        plate_with_hole_form(&mut s, countersunk);
+        cylinder_on_axis(&mut s, 10.0, 7.0, 1.0, "new", Some("Plate (1)"));
+        assert!(s.model.state().bodies.iter().any(|b| b.name == "Plate (1)"));
+        assert_through(&format!("new body named Plate (1), countersunk {countersunk}"), &callout(&mut s, "H"));
+    }
+}

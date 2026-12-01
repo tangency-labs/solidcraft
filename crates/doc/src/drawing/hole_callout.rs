@@ -316,7 +316,8 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
     let copied = |body: &str| later_body_copy(doc, model, f.id, body);
     let copying = later_feature_copy(doc, model, f.id);
     let may_add = later_may_add(doc, model, f.id);
-    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, may_add, copying)
+    let lumps = if may_add { join_lumps(doc, model, f.id, &own) } else { Vec::new() };
+    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, may_add, copying, &lumps)
 }
 
 /// The Patterns and Mirrors after feature `id`, as their `features` and `bodies`.
@@ -449,6 +450,7 @@ fn measure(
     copied: &dyn Fn(&str) -> bool,
     may_add: bool,
     copying: bool,
+    lumps: &[String],
 ) -> Result<Resolution> {
     let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, to, modeled, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
@@ -588,7 +590,7 @@ fn measure(
     .max(r);
     let rim = rim + 1e-3 * (1.0 + rim);
     let start_hit = |st: &ModelState, from: Vec3, along: Vec3| {
-        first_face(st, &bore, from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
+        first_face(st, &bore, &[], from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
     };
     let beside = made
         .outward
@@ -628,12 +630,14 @@ fn measure(
     // far face as the hole's depth.
     let mouth = start + direction * below;
     if matches!(extent, Extent::Through)
-        && bore_bodies(after, &bore).iter().any(|b| matches!(b.body.classify_point(mouth), Ok(PointClass::Inside | PointClass::OnBoundary)))
+        && bore_bodies_and(after, &bore, lumps)
+            .iter()
+            .any(|b| matches!(b.body.classify_point(mouth), Ok(PointClass::Inside | PointClass::OnBoundary)))
     {
         return Ok(Resolution::Failed { reason: Filled::Start.reason().into() });
     }
     if matches!(extent, Extent::Through)
-        && let Some((hit, _)) = first_face(after, &bore, start + direction * below, direction)
+        && let Some((hit, _)) = first_face(after, &bore, lumps, start + direction * below, direction)
         && depth.is_none_or(|depth| hit + below < depth)
     {
         let deep = hit + below;
@@ -646,7 +650,7 @@ fn measure(
     // comes after the check above: a through hole closed at its exit by a join is the blind hole
     // that check names, and the join's material in the hole's way is that same closure.
     let through = matches!(extent, Extent::Through);
-    if may_add && let Some(filled) = filled_since(&own, after, &bore, (at, dir), (start, direction), r, &form, depth, through) {
+    if may_add && let Some(filled) = filled_since(&own, after, &bore, lumps, (at, dir), (start, direction), r, &form, depth, through) {
         return Ok(Resolution::Failed { reason: filled.reason().into() });
     }
     let callout = HoleCallout {
@@ -765,10 +769,43 @@ fn bore_bodies<'a>(st: &'a ModelState, prefix: &str) -> Vec<&'a crate::ModelBody
     st.bodies.iter().filter(|b| !b.body.is_mesh() && crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix))).collect()
 }
 
-/// The plane through the start `at` square to the hole's direction `dir`: levels along its
-/// normal are depths into the hole.
-fn depth_plane(at: Vec3, dir: Vec3) -> Option<solidcore_record::Plane> {
-    solidcore_record::Plane::from_normal(at, dir)
+/// The bodies of `st` (B-rep) with a face whose name starts with `prefix`, and the bodies named in
+/// `lumps` ([`join_lumps`]).
+fn bore_bodies_and<'a>(st: &'a ModelState, prefix: &str, lumps: &[String]) -> Vec<&'a crate::ModelBody> {
+    st.bodies
+        .iter()
+        .filter(|b| !b.body.is_mesh() && (lumps.contains(&b.name) || crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix))))
+        .collect()
+}
+
+/// The bodies of the final model that are material a later Join added to the hole's own body but
+/// that the join left as a lump of its own (a plug meeting a countersink's cone along one circle
+/// is split off the body: the hole's faces are in the other lump), by name in the final model.
+///
+/// Decided by the model's lineage, never by a name or a point: a lump is a body a Join feature
+/// produced that was split off a body (`split_from`) made by the same feature as a body of the
+/// hole (`feature`), and is not one of the hole's own. A body of its own (operation new) has a
+/// feature of its own and no `split_from`, so it is never one, whatever it is called or where it is.
+fn join_lumps(doc: &Document, model: &Model, id: u64, own: &ModelState) -> Vec<String> {
+    let Some(i) = model.results.iter().position(|r| r.id == id) else { return Vec::new() };
+    // The features that made the bodies the hole feature drilled.
+    let prefix = format!("F{id}:");
+    let drilled = |b: &crate::ModelBody| crate::naming::face_names(b).iter().any(|n| n.starts_with(&prefix));
+    let made: Vec<_> = own.bodies.iter().filter(|b| !b.body.is_mesh() && drilled(b)).map(|b| b.feature).collect();
+    let is_lump = |b: &crate::ModelBody| !b.body.is_mesh() && b.split_from.is_some() && made.contains(&b.feature);
+    let mut joined = false;
+    let mut before: &ModelState = own;
+    for r in model.results.iter().skip(i + 1).filter(|r| !r.skipped) {
+        let Some(g) = doc.feature(r.id).filter(|g| !g.suppressed) else { continue };
+        if r.error.is_none() && matches!(crate::eval::feature_op(g).0, Operation::Join) {
+            joined |= r.state.bodies.iter().any(|b| is_lump(b) && before.body(&b.name).is_none());
+        }
+        before = &r.state;
+    }
+    if !joined {
+        return Vec::new();
+    }
+    model.state().bodies.iter().filter(|b| is_lump(b) && !drilled(b)).map(|b| b.name.clone()).collect()
 }
 
 /// How far from the start `at` any point of `bodies` lies, at most: to the farthest corner of
@@ -785,16 +822,6 @@ fn reach_from(bodies: &[&crate::ModelBody], at: Vec3) -> Option<f64> {
         })
         .filter(|d| d.is_finite())
         .reduce(f64::max)
-}
-
-/// The solid of revolution about the hole's axis (from the start `at`, drilling along `dir`) of
-/// the profile `pts`, in (distance from the axis, height above the start).
-fn about_axis(at: Vec3, dir: Vec3, pts: &[solidcore_record::Vec2]) -> Vec<solidcraft_kernel::Body> {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
-    let up = -dir;
-    let Some(plane) = Plane::new(at, up.any_perp(), up) else { return Vec::new() };
-    let region = Region2 { outer: Loop2::polygon(pts), holes: Vec::new() };
-    solidcraft_kernel::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap_or_default()
 }
 
 /// The material of `bodies` inside `tools`: each piece of it, and its volume (a failed piece
@@ -818,7 +845,6 @@ fn common(bodies: &[&crate::ModelBody], tools: &[solidcraft_kernel::Body]) -> (f
 /// start across the mouth, drawn a hair (`e`) inside the hole's faces so that its own walls and
 /// floor are not in it. Empty when the hole is too small to draw one.
 fn hole_space(at: Vec3, dir: Vec3, r: f64, form: &Form, run: f64) -> (Vec<solidcraft_kernel::Body>, f64) {
-    use solidcore_record::Vec2;
     let wide = match form {
         Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
         Form::Simple | Form::Drilled { .. } => 0.0,
@@ -830,25 +856,25 @@ fn hole_space(at: Vec3, dir: Vec3, r: f64, form: &Form, run: f64) -> (Vec<solidc
         return (Vec::new(), e);
     }
     // The profile in (distance from the axis, height above the start).
-    let mut pts = vec![Vec2::new(0.0, top)];
+    let mut pts: Vec<[f64; 2]> = vec![[0.0, top]];
     match form {
-        Form::Simple | Form::Drilled { .. } => pts.push(Vec2::new(r - e, top)),
+        Form::Simple | Form::Drilled { .. } => pts.push([r - e, top]),
         Form::Counterbore { diameter, depth: cb } => {
             if !(*cb > 2.0 * e && *cb < run) {
                 return (Vec::new(), e);
             }
-            pts.extend([Vec2::new(diameter / 2.0 - e, top), Vec2::new(diameter / 2.0 - e, e - cb), Vec2::new(r - e, e - cb)]);
+            pts.extend([[diameter / 2.0 - e, top], [diameter / 2.0 - e, e - cb], [r - e, e - cb]]);
         }
         Form::Countersink { diameter, angle } => {
             let sink = ((diameter / 2.0 - r).max(0.0)) / (angle / 2.0).tan();
             if !(sink.is_finite() && sink > 2.0 * e && sink < run) {
                 return (Vec::new(), e);
             }
-            pts.extend([Vec2::new(diameter / 2.0 - e, top), Vec2::new(diameter / 2.0 - e, 0.0), Vec2::new(r - e, -sink)]);
+            pts.extend([[diameter / 2.0 - e, top], [diameter / 2.0 - e, 0.0], [r - e, -sink]]);
         }
     }
-    pts.extend([Vec2::new(r - e, e - run), Vec2::new(0.0, e - run)]);
-    (about_axis(at, dir, &pts), e)
+    pts.extend([[r - e, e - run], [0.0, e - run]]);
+    (solidcraft_kernel::revolve_about_axis(at, dir, &pts), e)
 }
 
 /// How deep below its start `at` (drilling along `dir`) a through hole of radius `r` exits the
@@ -856,14 +882,17 @@ fn hole_space(at: Vec3, dir: Vec3, r: f64, form: &Form, run: f64) -> (Vec<solidc
 /// the deepest level of their material in a thin sleeve round the bore, `w` wide, followed as
 /// far as `reach`. `None` when no sleeve can be drawn or none of it holds material.
 fn exit_depth(own: &[&crate::ModelBody], at: Vec3, dir: Vec3, r: f64, w: f64, reach: f64) -> Option<f64> {
-    use solidcore_record::Vec2;
     if !(reach.is_finite() && reach > 0.0 && w > 0.0) {
         return None;
     }
-    let tools = about_axis(at, dir, &[Vec2::new(0.0, w), Vec2::new(r + w, w), Vec2::new(r + w, -reach - w), Vec2::new(0.0, -reach - w)]);
+    let tools = solidcraft_kernel::revolve_about_axis(at, dir, &[[0.0, w], [r + w, w], [r + w, -reach - w], [0.0, -reach - w]]);
     let (_, pieces) = common(own, &tools);
-    let plane = depth_plane(at, dir)?;
-    pieces.iter().filter_map(|p| solidcraft_kernel::levels_along(p, &plane).ok()).map(|[_, high]| high).filter(|h| h.is_finite()).reduce(f64::max)
+    pieces
+        .iter()
+        .filter_map(|p| solidcraft_kernel::levels_along_direction(p, at, dir).ok())
+        .map(|[_, high]| high)
+        .filter(|h| h.is_finite())
+        .reduce(f64::max)
 }
 
 /// Whether `after` (the model as it is now, the hole at `to`, moved with its body) has more
@@ -876,6 +905,7 @@ fn filled_since(
     own: &ModelState,
     after: &ModelState,
     prefix: &str,
+    lumps: &[String],
     from: (Vec3, Vec3),
     to: (Vec3, Vec3),
     r: f64,
@@ -883,7 +913,7 @@ fn filled_since(
     depth: Option<f64>,
     through: bool,
 ) -> Option<Filled> {
-    let (was_bodies, now_bodies) = (bore_bodies(own, prefix), bore_bodies(after, prefix));
+    let (was_bodies, now_bodies) = (bore_bodies(own, prefix), bore_bodies_and(after, prefix, lumps));
     let reach = || match (reach_from(&was_bodies, from.0), reach_from(&now_bodies, to.0)) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
@@ -904,8 +934,7 @@ fn filled_since(
         return Some(Filled::Unread);
     }
     // Where the new material lies along the hole, from its start, exactly.
-    let plane = depth_plane(to.0, to.1)?;
-    let levels: Vec<[f64; 2]> = pieces.iter().filter_map(|p| solidcraft_kernel::levels_along(p, &plane).ok()).collect();
+    let levels: Vec<[f64; 2]> = pieces.iter().filter_map(|p| solidcraft_kernel::levels_along_direction(p, to.0, to.1).ok()).collect();
     let (Some(low), Some(high)) = (levels.iter().map(|l| l[0]).reduce(f64::min), levels.iter().map(|l| l[1]).reduce(f64::max)) else {
         return Some(Filled::Unread);
     };
@@ -994,13 +1023,13 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth:
 
 /// The first face met by the ray from `from` along `along` among the bodies of `st` that have a
 /// face of the bore whose names start with `prefix`, as its distance and its name.
-fn first_face(st: &ModelState, prefix: &str, from: Vec3, along: Vec3) -> Option<(f64, String)> {
+fn first_face(st: &ModelState, prefix: &str, lumps: &[String], from: Vec3, along: Vec3) -> Option<(f64, String)> {
     st.bodies
         .iter()
         .filter(|b| !b.body.is_mesh())
         .filter_map(|b| {
             let names = crate::naming::face_names(b);
-            if !names.iter().any(|n| n.starts_with(prefix)) {
+            if !names.iter().any(|n| n.starts_with(prefix)) && !lumps.contains(&b.name) {
                 return None;
             }
             let (hit, face) = b.body.raycast_face(from, along)?;
