@@ -4231,6 +4231,11 @@ impl SolveApp {
     /// Visibility in the editor's scene: hidden face-profile sources are temporarily shown
     /// without changing the session's visibility or either history stack.
     pub(crate) fn body_visible(&self, name: &str) -> bool {
+        if let Some(path) = documents::part_view_path(self.docs.views.active())
+            && !self.session.occurrence_bodies(&path, true).is_ok_and(|bodies| bodies.iter().any(|body| body == name))
+        {
+            return false;
+        }
         self.session.body_visible(name) || self.edits_source(name)
     }
 
