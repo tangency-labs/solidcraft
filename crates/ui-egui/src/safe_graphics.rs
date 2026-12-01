@@ -18,17 +18,17 @@ pub const PROBE_RECORD: &str = "gpu-probe.json";
 
 /// Ambient occlusion is drawn: on in the settings and not in safe graphics mode.
 pub(crate) fn ambient_occlusion(app: &SolveApp) -> bool {
-    app.preferences.ambient_occlusion && !app.safe_graphics
+    app.preferences.ambient_occlusion && !app.safe_graphics && !app.preferences.low_spec_viewport
 }
 
 /// Dark parts shading (the sky fill) is drawn: on in the settings and not in safe graphics mode.
 pub(crate) fn dark_parts_shading(app: &SolveApp) -> bool {
-    app.preferences.dark_parts_shading && !app.safe_graphics
+    app.preferences.dark_parts_shading && !app.safe_graphics && !app.preferences.low_spec_viewport
 }
 
 /// The studio material finish is drawn: on in the settings and not in safe graphics mode.
 pub(crate) fn material_finish(app: &SolveApp) -> bool {
-    app.preferences.viewport_material_finish && !app.safe_graphics
+    app.preferences.viewport_material_finish && !app.safe_graphics && !app.preferences.low_spec_viewport
 }
 
 /// Blur behind panels gets the device ([`SolveApp::adopt_wgpu`]): not in safe graphics mode.
