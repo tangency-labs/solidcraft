@@ -1094,3 +1094,171 @@ fn a_box_turn_must_be_a_rotation() {
         }
     }
 }
+
+fn rot_x_matrix(deg: f64) -> solidcraft_doc::Mat {
+    let (sin, cos) = deg.to_radians().sin_cos();
+    [[1.0, 0.0, 0.0, 0.0], [0.0, cos, sin, 0.0], [0.0, -sin, cos, 0.0], [0.0, 0.0, 0.0, 1.0]]
+}
+
+/// A saved design text with the first box's `turn` replaced by `turn`.
+fn with_saved_turn(text: &str, turn: &Value) -> String {
+    let mut doc: Value = serde_json::from_str(text).unwrap();
+    let features = doc["features"].as_array_mut().unwrap();
+    let feature = features.iter_mut().find(|f| f.to_string().contains("\"turn\"")).unwrap();
+    let holder = if feature.get("turn").is_some() { feature } else { &mut feature["kind"] };
+    holder["turn"] = turn.clone();
+    doc.to_string()
+}
+
+fn box_turn_of(s: &Session) -> solidcraft_doc::Mat {
+    s.doc.features.iter().find_map(|f| if let solidcraft_doc::FeatureKind::Box { turn, .. } = &f.kind { *turn } else { None }).unwrap()
+}
+
+fn plate_volume(s: &Session) -> f64 {
+    s.world_state().unwrap().body("Plate").unwrap().measure().unwrap().volume
+}
+
+/// One measure and one tolerance decide whether a matrix is a rotation, for a placement and for
+/// a box's turn alike: a uniform scale of 1 + 5e-7 is both, and one of 1 + 1e-2 is neither.
+#[test]
+fn a_placement_and_a_box_turn_share_one_rotation_tolerance() {
+    let scaled = |by: f64| {
+        let mut m = rot_x_matrix(30.0);
+        for row in m.iter_mut().take(3) {
+            for v in row.iter_mut().take(3) {
+                *v *= by;
+            }
+        }
+        m
+    };
+    for by in [1.0, 1.0 + 5e-7, 1.0 - 5e-7, 1.0 + 1.6e-6] {
+        let m = scaled(by);
+        assert!(solidcraft_doc::is_placement(&m), "a placement scaled by {by}");
+        assert!(solidcraft_doc::is_turn(&m), "a turn scaled by {by}");
+    }
+    let m = scaled(1.0 + 1e-2);
+    assert!(!solidcraft_doc::is_placement(&m) && !solidcraft_doc::is_turn(&m), "scaled by 1.01 is neither");
+}
+
+/// A saved design whose turn drifted a little (1.6e-6 in a column length) reopens as the nearest
+/// rotation: the same body, the same volume to 1e-9. One that drifted 1e-2 is refused, by name.
+#[test]
+fn a_drifted_saved_turn_reopens_as_the_nearest_rotation() {
+    let (s, component) = moved_bored_plate(Some(30.0), true);
+    let saved = s.doc.to_json();
+    let expected = plate_volume(&s);
+    let exact = box_turn_of(&s);
+    let mut drifted = exact;
+    for (row, by) in [(0, 1.0 + 1.6e-6), (1, 1.0 - 1.6e-6)] {
+        for v in drifted[row].iter_mut().take(3) {
+            *v *= by;
+        }
+    }
+    drifted[2][0] += 1.0e-6;
+    drifted[0][2] += 1.0e-6;
+    assert!(solidcraft_doc::rotation_deviation(&drifted) > 1.5e-6);
+    let text = with_saved_turn(&saved, &json!(drifted));
+    let reopened_doc = solidcraft_doc::Document::from_json(&text);
+    assert!(reopened_doc.is_ok(), "a drift of 1.6e-6 reopens: {:?}", reopened_doc.err());
+    let mut reopened = Session { doc: reopened_doc.unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    let volume = plate_volume(&reopened);
+    assert!(((volume - expected) / expected).abs() < 1e-9, "same volume: {volume} vs {expected}");
+    assert_bore_of(&reopened, "Plate", component, "drifted turn reopened");
+    // What it saves again is an exact rotation.
+    let again = solidcraft_doc::Document::from_json(&reopened.doc.to_json());
+    assert!(again.is_ok(), "{:?}", again.err());
+
+    // Far from a rotation: refused, in words naming `turn`.
+    let mut far = exact;
+    far[1][1] *= 1.0 + 1e-2;
+    let e = solidcraft_doc::Document::from_json(&with_saved_turn(&saved, &json!(far)));
+    let message = format!("{:?}", e.as_ref().err());
+    assert!(e.is_err() && message.contains("turn"), "a drift of 1e-2 is refused: {message}");
+}
+
+/// Entered through `timeline.edit`, a turn within the tolerance is stored as the nearest rotation,
+/// so what is saved is exact.
+#[test]
+fn a_turn_within_the_tolerance_is_stored_as_the_nearest_rotation() {
+    let (mut s, _) = moved_bored_plate(Some(30.0), true);
+    let name = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().name.clone();
+    let expected = plate_volume(&s);
+    let exact = box_turn_of(&s);
+    let mut drifted = exact;
+    for v in drifted[1].iter_mut().take(3) {
+        *v *= 1.0 + 3e-6;
+    }
+    run(&mut s, "timeline.edit", json!({"feature": name, "set": {"turn": drifted}}));
+    let stored = box_turn_of(&s);
+    for (a, b) in stored.iter().flatten().zip(exact.iter().flatten()) {
+        assert!((a - b).abs() < 1e-12, "stored {stored:?}");
+    }
+    s.refresh();
+    assert!(((plate_volume(&s) - expected) / expected).abs() < 1e-9);
+}
+
+/// Moving a box composes its turn with the frame it moves by. A frame within the tolerance (each
+/// axis scaled by 1 + 4e-7) must not let the stored turn drift out of it: 1000 such moves still
+/// save and reopen, and so do two (each step stays a rotation).
+#[test]
+fn composing_noisy_frames_keeps_the_box_turn_a_rotation() {
+    let e = |v: &str| solidcraft_doc::Expr::new(v.to_string());
+    let mut kind = solidcraft_doc::FeatureKind::Box {
+        corner: [e("0"), e("0"), e("0")],
+        length: e("10"),
+        width: e("10"),
+        height: e("10"),
+        operation: solidcraft_doc::Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let mut frame =
+        solidcraft_doc::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0) * (1.0 / 14.0_f64.sqrt()), 0.35_f64.to_radians());
+    for row in frame.iter_mut().take(3) {
+        for v in row.iter_mut().take(3) {
+            *v *= 1.0 + 4e-7;
+        }
+    }
+    assert!(solidcraft_doc::is_placement(&frame), "the frame is within the placement tolerance");
+    for step in 1..=1000 {
+        kind.transform_geometry(&frame);
+        let solidcraft_doc::FeatureKind::Box { turn, .. } = &kind else { unreachable!() };
+        let turn = turn.expect("a turned box");
+        assert!(solidcraft_doc::is_turn(&turn), "step {step}: {turn:?}");
+        if step <= 3 || step == 1000 {
+            let mut doc = solidcraft_doc::Document::default();
+            doc.add_feature(kind.clone(), None).unwrap_or_else(|e| panic!("step {step}: add: {e}"));
+            let reopened = solidcraft_doc::Document::from_json(&doc.to_json());
+            assert!(reopened.is_ok(), "step {step}: reopens: {:?}", reopened.err());
+        }
+    }
+}
+
+/// A turn written in the wrong shape (3 x 3, five elements, text) is refused in words that name
+/// `turn`, through a command and through a saved design. `null` still means no turn.
+#[test]
+fn a_box_turn_of_the_wrong_shape_is_refused_naming_turn() {
+    let (mut s, _) = moved_bored_plate(Some(30.0), true);
+    let name = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().name.clone();
+    let saved = s.doc.to_json();
+    let shapes = [
+        ("3 x 3", json!([[1, 0, 0], [0, 1, 0], [0, 0, 1]])),
+        ("five elements", json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1], [0, 0, 0, 0]])),
+        ("text", json!("identity")),
+        ("number", json!(1)),
+        ("NaN as text", json!([["NaN", 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])),
+    ];
+    for (what, turn) in &shapes {
+        let e = s.execute("timeline.edit", &json!({"feature": name, "set": {"turn": turn}}));
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn"), "edit with {what}: {message}");
+        let e = solidcraft_doc::Document::from_json(&with_saved_turn(&saved, turn));
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn"), "open with {what}: {message}");
+    }
+    assert_eq!(s.doc.to_json(), saved, "the design is unchanged");
+    // `null` is no turn, as older files wrote it.
+    let e = solidcraft_doc::Document::from_json(&with_saved_turn(&saved, &Value::Null));
+    assert!(e.is_ok(), "null is no turn: {:?}", e.err());
+}

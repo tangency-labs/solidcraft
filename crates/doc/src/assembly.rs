@@ -103,38 +103,133 @@ pub fn mat_inverse(m: &Mat) -> Option<Mat> {
     Some(out)
 }
 
-/// Whether `m` is a placement an occurrence may have: finite, a rotation (orthonormal axes, not
-/// mirrored) and a translation within 1e9 mm, its last column `0, 0, 0, 1`. Every placement is
-/// checked against this where it enters the document (a design file, a command, an import).
+/// How far the three axes of `m` are from orthonormal: the largest of each axis length's distance
+/// from 1 and each pair's cosine. Infinite when anything is not finite or an axis has no length.
+/// The one measure behind [`is_placement`] and [`is_turn`].
+pub fn rotation_deviation(m: &Mat) -> f64 {
+    let axis = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
+    let axes = [axis(0), axis(1), axis(2)];
+    if !m.iter().flatten().all(|v| v.is_finite()) {
+        return f64::INFINITY;
+    }
+    let lengths = axes.map(|a| a.dot(a).sqrt());
+    if lengths.iter().any(|l| !l.is_finite() || *l <= 0.0) {
+        return f64::INFINITY;
+    }
+    let mut worst = lengths.iter().map(|l| (l - 1.0).abs()).fold(0.0, f64::max);
+    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+        worst = worst.max((axes[i].dot(axes[j]) / (lengths[i] * lengths[j])).abs());
+    }
+    worst
+}
+
+/// The most [`rotation_deviation`] a rotation may have and still be taken: float noise a saved
+/// design or a composed frame carries. Placements and box turns share it.
+pub const ROTATION_TOLERANCE: f64 = 1e-5;
+
+/// Below this deviation a rotation is exact for every purpose and is left as it is.
+const ROTATION_EXACT: f64 = 1e-13;
+
+/// Whether `m` is a placement an occurrence may have: finite, a rotation (orthonormal axes within
+/// [`ROTATION_TOLERANCE`], not mirrored) and a translation within 1e9 mm, its last column
+/// `0, 0, 0, 1`. Every placement is checked against this where it enters the document (a design
+/// file, a command, an import).
 pub fn is_placement(m: &Mat) -> bool {
     let axis = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
-    let (x, y, z) = (axis(0), axis(1), axis(2));
     m.iter().flatten().all(|v| v.is_finite())
         && m[3][..3].iter().all(|v| v.abs() <= 1e9)
-        && [x, y, z].iter().all(|v| (v.dot(*v) - 1.0).abs() < 1e-6)
-        && x.dot(y).abs() < 1e-6
-        && x.dot(z).abs() < 1e-6
-        && y.dot(z).abs() < 1e-6
-        && x.cross(y).dot(z) > 0.0
+        && rotation_deviation(m) < ROTATION_TOLERANCE
+        && axis(0).cross(axis(1)).dot(axis(2)) > 0.0
         && [m[0][3], m[1][3], m[2][3]].iter().all(|v| v.abs() < 1e-9)
         && (m[3][3] - 1.0).abs() < 1e-9
 }
 
 /// Whether `m` can be a box's `turn`: a placement with no translation, so a proper rotation
-/// (orthonormal axes, determinant +1, finite) within a tolerance that keeps float noise.
+/// (orthonormal axes, determinant +1, finite) within [`ROTATION_TOLERANCE`].
 pub fn is_turn(m: &Mat) -> bool {
     is_placement(m) && m[3][..3].iter().all(|v| v.abs() < 1e-9)
 }
 
-/// Refuses a box whose `turn` is not a rotation (a scale, a mirror, a shear, NaN): it would
-/// build a body the design never described. Called where a feature enters the document.
-pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
-    match kind {
-        FeatureKind::Box { turn: Some(t), .. } if !is_turn(t) => Err(DocError::Invalid(
-            "a box's `turn` must be a rotation: a 4 x 4 matrix with orthonormal axes, determinant +1, no scale, mirror, shear or translation".into(),
-        )),
-        _ => Ok(()),
+/// The rotation nearest to the linear part of `m` (its polar factor, by the Newton iteration
+/// `R <- (R + R^-T) / 2`), with no translation. A matrix within [`ROTATION_EXACT`] of one is
+/// returned as it is. `None` when `m` is singular or not finite. The result is orthogonal; its
+/// determinant has `m`'s sign, so a mirror stays one.
+pub fn nearest_rotation(m: &Mat) -> Option<Mat> {
+    if rotation_deviation(m) < ROTATION_EXACT && m[3][..3].iter().all(|v| v.abs() < 1e-9) {
+        let mut out = *m;
+        out[3] = [0.0, 0.0, 0.0, 1.0];
+        return Some(out);
     }
+    let mut r = [[0.0; 3]; 3];
+    for (i, row) in r.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = m[i][j];
+        }
+    }
+    for _ in 0..100 {
+        let inverse = inverse3(&r)?;
+        let mut change = 0.0_f64;
+        let mut next = r;
+        for (i, row) in next.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                // Element (i, j) of the inverse transpose is `inverse[j][i]`.
+                *v = 0.5 * (r[i][j] + inverse[j][i]);
+                change = change.max((*v - r[i][j]).abs());
+            }
+        }
+        r = next;
+        if !r.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        if change < 1e-15 {
+            break;
+        }
+    }
+    let mut out = IDENTITY;
+    for (i, row) in r.iter().enumerate() {
+        out[i] = [row[0], row[1], row[2], 0.0];
+    }
+    Some(out)
+}
+
+/// The inverse of a 3 x 3 matrix; `None` when it is singular or not finite.
+fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let cofactor = |r: usize, c: usize| {
+        let (r0, r1) = ((r + 1) % 3, (r + 2) % 3);
+        let (c0, c1) = ((c + 1) % 3, (c + 2) % 3);
+        a[r0][c0] * a[r1][c1] - a[r0][c1] * a[r1][c0]
+    };
+    let det = a[0][0] * cofactor(0, 0) + a[0][1] * cofactor(0, 1) + a[0][2] * cofactor(0, 2);
+    if !det.is_finite() || det == 0.0 {
+        return None;
+    }
+    let mut out = [[0.0; 3]; 3];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = cofactor(j, i) / det;
+        }
+    }
+    Some(out)
+}
+
+const TURN_MESSAGE: &str =
+    "a box's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
+
+/// Takes a box's `turn` where a feature enters the document: a rotation within the tolerance is
+/// replaced by the nearest exact one; anything else (a scale, a mirror, a shear, NaN, a
+/// translation) is refused in words that name `turn`.
+pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
+    let FeatureKind::Box { turn: Some(t), .. } = kind else { return Ok(()) };
+    if !is_turn(t) {
+        return Err(DocError::Invalid(TURN_MESSAGE.into()));
+    }
+    *t = nearest_rotation(t).filter(is_turn).ok_or_else(|| DocError::Invalid(TURN_MESSAGE.into()))?;
+    Ok(())
+}
+
+/// Refuses a box whose `turn` is not a rotation, without changing it (see [`normalise_box_turn`]).
+pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
+    normalise_box_turn(&mut kind.clone())
 }
 
 /// Capture a sketch's foreign construction plane in its author's frame. A new choice replaces
@@ -604,7 +699,10 @@ impl FeatureKind {
         {
             let mut rotation = *m;
             rotation[3] = [0.0, 0.0, 0.0, 1.0];
-            let turned = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+            // The product is stored as the nearest exact rotation (or reflection), so noise in
+            // the frames a box is moved by never builds up in its turn.
+            let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+            let turned = nearest_rotation(&product).unwrap_or(product);
             if linear_determinant(m) > 0.0 {
                 *turn = if is_identity(&turned) { None } else { Some(turned) };
             } else {

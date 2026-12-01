@@ -212,7 +212,7 @@ pub use assembly::mat_mul;
 pub use assembly::mat_volume_scale;
 pub use assembly::reframe_plane_placements;
 pub use assembly::rigid;
-pub use assembly::{check_box_turn, is_turn};
+pub use assembly::{ROTATION_TOLERANCE, check_box_turn, is_turn, nearest_rotation, normalise_box_turn, rotation_deviation};
 pub use document::*;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;

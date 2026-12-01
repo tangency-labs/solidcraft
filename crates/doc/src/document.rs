@@ -1383,7 +1383,7 @@ pub enum FeatureKind {
         /// (a [`Mat`] with no translation); `None` leaves it square to the component's axes.
         /// Moving or pasting the box into a component placed turned sets it, so the box keeps
         /// its place in the world.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_box_turn")]
         turn: Option<crate::Mat>,
     },
     Cylinder {
@@ -4651,6 +4651,18 @@ fn z_axis_expr() -> DirExpr {
     dir_expr(Vec3::Z)
 }
 
+/// Reads a box's `turn`: `null` or nothing is no turn; anything that is not a 4 x 4 matrix of
+/// numbers is refused in words that name `turn`, instead of a bare shape error.
+fn read_box_turn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::Mat>, D::Error> {
+    use serde::Deserialize;
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None => Ok(None),
+        Some(v) => crate::Mat::deserialize(v)
+            .map(Some)
+            .map_err(|e| serde::de::Error::custom(format!("a box's `turn` must be a rotation: a 4 x 4 matrix of numbers ({e})"))),
+    }
+}
+
 /// Stored as `[x, y, z]`: plain numbers as numbers (as points were before they took
 /// expressions, so such designs read and write the same), anything else as a string.
 mod point_expr {
@@ -6823,8 +6835,8 @@ impl Document {
             return Err(DocError::Invalid("document too large".into()));
         }
         // A box's turn must be a rotation: another one would open as a wrong body.
-        for f in &d.features {
-            crate::check_box_turn(&f.kind)?;
+        for f in &mut d.features {
+            crate::normalise_box_turn(&mut f.kind)?;
         }
         // A test build's Coped corner type is Butt with Coped (#17854).
         for f in &mut d.features {
@@ -7003,12 +7015,12 @@ impl Document {
     }
 
     /// Insert a feature at the marker (or the end) and return its id.
-    pub fn add_feature(&mut self, kind: FeatureKind, name: Option<&str>) -> Result<u64> {
+    pub fn add_feature(&mut self, mut kind: FeatureKind, name: Option<&str>) -> Result<u64> {
         if self.features.len() >= MAX_FEATURES {
             return Err(DocError::Invalid("too many features".into()));
         }
         self.check_form_pattern_order(&kind)?;
-        crate::check_box_turn(&kind)?;
+        crate::normalise_box_turn(&mut kind)?;
         let component = if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &kind {
             crate::validate_body_transfer(self, &crate::plain(bodies), *from, *to, transform)?;
             *to
@@ -7065,7 +7077,7 @@ impl Document {
             return Err(DocError::Invalid("too many features".into()));
         }
         self.check_form_pattern_order(&f.kind)?;
-        crate::check_box_turn(&f.kind)?;
+        crate::normalise_box_turn(&mut f.kind)?;
         if f.id == 0 {
             f.id = self.next_id.max(1);
         } else if f.id > MAX_FEATURE_ID {
