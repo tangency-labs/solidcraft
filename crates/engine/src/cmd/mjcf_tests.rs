@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::MjcfPackage;
 
 use super::urdf_tests::{M4, fan, hinge, joint, link, m4_apply, m4_mul, m4_rot, m4_shift, occ, run, temp, tool_frame, two_cubes};

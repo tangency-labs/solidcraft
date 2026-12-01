@@ -767,6 +767,7 @@ mod tests {
                     height: "8".into(),
                     operation: if i == 0 { crate::Operation::NewBody } else { crate::Operation::Join },
                     centred: false,
+                    turn: None,
                 };
                 doc.add_feature(kind, None).unwrap();
             }
@@ -782,6 +783,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::Join,
                     centred: false,
+                    turn: None,
                 },
                 Some("Join"),
             )
