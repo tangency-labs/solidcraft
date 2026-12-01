@@ -3709,15 +3709,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *sketch = Some(*before);
         *profiles = picked.clone();
     }
-    // A Join To Object keeps its rule for the body it runs to through an edit that doesn't say:
-    // an older design's still joins that body whatever its targets say (#6424), and one from
-    // before #6424 still leaves it apart (#8151).
+    // A Join To Object keeps its rule for the bodies it runs to through an edit that doesn't
+    // say: an older design's still joins them whatever its targets say (#6424), and one from
+    // before #6424 still leaves them apart (#8151). Either side can run to one: `to`, or the
+    // second side's `to2` (#24929).
     if let (
         FeatureKind::Extrude { extent: before, operation: Operation::Join, .. },
         FeatureKind::Extrude { extent: after, operation: Operation::Join, .. },
     ) = (&old.kind, &mut new.kind)
-        && before.to.is_some()
-        && after.to.is_some()
+        && (before.to.is_some() || before.to2.is_some())
+        && (after.to.is_some() || after.to2.is_some())
         && params.get("to_body_apart").is_none()
     {
         after.to_body_apart = before.to_body_apart;

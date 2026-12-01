@@ -15,6 +15,12 @@ Every release asset, binary, installer product name and package uses the SolidCr
 copies, the deprecated old-name CLI alias); keep them until that document says they can go. Do not
 rewrite published assets, checksums, tags or historical release notes of earlier versions.
 
+The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is still published
+because SolidCraft 0.53 and older update a standalone `.exe` from it. From 0.54 the updater takes
+the same `solidcraft.exe` from `solidcraft-windows-x64-portable.zip` instead and uses the raw
+`.exe` only when a release has no zip. Stop publishing the raw `.exe` two minor releases after
+that updater shipped (from 0.56), and say so in that release's notes.
+
 The main installers (`.msi`, portable `.zip`, `.dmg`, `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.snap`) are
 also attached without the version in their names, for example `solidcraft-windows-x64.msi` and
 `solidcraft-linux-x86_64.AppImage`, and listed in `SHA256SUMS.txt`. The README's Download section

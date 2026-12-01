@@ -1100,6 +1100,14 @@ impl<'a> Params<'a> {
         })?
         .to_kind(kind)
     }
+
+    /// Evaluate `e` to `kind` with extra local bindings (e.g. `step`, `t`) shadowing parameters.
+    pub fn eval_with_vars(&self, e: &str, kind: crate::expr::Kind, vars: &[(&str, crate::expr::Value)]) -> Result<f64> {
+        crate::expr::eval_with_vars(e, vars, &|n| {
+            self.vals.get_or_init(|| self.doc.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
+        })?
+        .to_kind(kind)
+    }
 }
 
 /// A joint's lateral offsets, axial offset, angle and values worked out from its expressions
@@ -1495,6 +1503,17 @@ impl Assembly {
             }
         }
         out
+    }
+
+    /// Segment curve formulas across all motion studies (local `step` / `t` variables are excluded
+    /// when checking parameter usage or renaming parameters named `step` / `t`).
+    pub fn study_curve_exprs(&self) -> Vec<&str> {
+        self.studies.iter().flat_map(|s| &s.keys).flat_map(|k| k.curves.iter().flatten()).map(String::as_str).collect()
+    }
+
+    /// Mutable references to all segment curve formulas across motion studies.
+    pub fn study_curve_exprs_mut(&mut self) -> Vec<&mut String> {
+        self.studies.iter_mut().flat_map(|s| &mut s.keys).flat_map(|k| k.curves.iter_mut().flatten()).collect()
     }
 
     /// Whether there is nothing here to save: `Document::assembly` is left out of a design file

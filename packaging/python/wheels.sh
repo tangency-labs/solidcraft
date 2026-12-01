@@ -54,7 +54,8 @@ for pkg in linux-x86_64 linux-aarch64 freebsd-x86_64; do
   cli="$(find_one "$WORK/pkg-$pkg" solidcraft-cli)"
   chmod +x "$cli"
   if [ "$pkg" = linux-x86_64 ]; then
-    xtask python --cli "$cli"
+    # A nightly's CLI says 0.53.0; --release keeps the package downloading this release's files.
+    xtask python --cli "$cli" --release "$VERSION"
     generated=true
   fi
   cp "$archive" "$OUT/"

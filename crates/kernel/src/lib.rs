@@ -607,6 +607,7 @@ pub use solidcore_tess::GuidedMesh;
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;
+pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten};
 pub use solidcraft_kernel_api::{GussetFailure, MemberRefusal, PathFailure, PathRefusal, TrimRefusal, TrimTarget};
 pub use solidcraft_smlib::hold_a_kernel;
@@ -703,6 +704,7 @@ pub use surface_extend::extend_surface;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::CommonAxis;
 pub use surface_kind::EdgeCircle;
+pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::axial_face_section;
@@ -711,6 +713,7 @@ pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
 pub use surface_kind::face_edge_indices;
+pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
 pub use surface_kind::face_surface;
 pub use surface_kind::face_surface_kind;

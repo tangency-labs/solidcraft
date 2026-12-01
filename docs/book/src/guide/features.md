@@ -151,9 +151,10 @@ that. Editing a feature shows the bodies it stored, or All when it stored none.
 A Join **To Object** joins the body it runs to only when that body is one of its **Target
 Bodies**. Picking the To Object puts that body in the box, so you can see it. Take it out of the
 box and it stays a separate body that only sets where the extrusion ends. A hidden body is not put
-in. A Join To Object saved by an earlier release joins the body it runs to whatever its targets
-say, and keeps doing so until you edit it in the Extrude window, which shows that body in
-**Target Bodies** too.
+in. With **Two Sides**, each side whose extent is To Object puts its own body in the box, and
+each can be taken out on its own. A Join To Object saved by an earlier release joins the bodies it
+runs to whatever its targets say, and keeps doing so until you edit it in the Extrude window,
+which shows those bodies in **Target Bodies** too.
 
 Scripts and MCP can end an extrusion at a construction plane or point, or start it there:
 `to: {plane: "Target"}` (or just the plane's name) and `to: {construct_point: "P1"}`, and the

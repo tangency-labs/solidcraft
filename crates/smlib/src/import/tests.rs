@@ -318,6 +318,65 @@ fn a_patch_across_an_extruded_circles_seam_is_its_exact_cylinder() {
     assert!((frame.x_axis[0] - start.1).abs() <= 1e-12 && (frame.x_axis[1] - start.0).abs() <= 1e-12, "x {:?}", frame.x_axis);
 }
 
+/// One face on the rational quadratic arc `profile` (points in x and z with their weights, one
+/// span) extruded `length` along y, trimmed to the whole of it: the record of that face alone.
+fn extruded_arc(profile: [([f64; 2], f64); 3], length: f64) -> Record {
+    let homogeneous = profile.iter().map(|&([x, z], wt)| vec![[x * wt, 0.0, z * wt, wt], [x * wt, length * wt, z * wt, wt]]).collect();
+    let surface = Surface::RationalSpline { u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], v_knots: vec![0.0, 0.0, length, length], homogeneous };
+    let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, length], [0.0, length]];
+    let edges: Vec<OrientedEdge> = (0..4)
+        .map(|k| OrientedEdge {
+            edge: k as u32,
+            forward: true,
+            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % 4]] },
+        })
+        .collect();
+    let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+    Record {
+        version: b::VERSION,
+        tolerance: 1e-6,
+        regions: Vec::new(),
+        shells: Vec::new(),
+        faces: vec![Face { surface, nurbs: None, domain: [[0.0, 1.0], [0.0, length]], loops: vec![Loop::Edges { edges }] }],
+        edges: (0..4)
+            .map(|_| Edge { nurbs: None, curve: line.clone(), interval: [0.0, 1.0], vertices: [0, 0], tolerance: 1e-6, uses: Vec::new() })
+            .collect(),
+        vertices: Vec::new(),
+    }
+}
+
+/// A circle of radius 12.5 seen 3e-4 rad off edge-on is an ellipse 12.5 by 0.00375. The 0.38 rad
+/// of it from the end of its short axis, extruded 50, as a CAD system writes it (the circle's
+/// arc squashed, weight cos 0.19): a strip 4.6 wide that rises 7e-5 off flat. Its control
+/// triangle has legs 12.5 tan 0.19 = 2.4040 and 2.2325, and its weight is 0.982 where a circular
+/// arc turning as little has 1 − 1.8e-9: it is not an arc of a circle, and stays the spline it is.
+/// It lies within 4.4e-6 of the circle of radius 40.5 m through three of its points, which is
+/// within 10⁻⁹ of that radius (4.1e-5): read as that cylinder, the kernel did not take the
+/// cylinder back from its own NURBS of it, and no operation could use the body.
+#[test]
+fn a_flat_strip_of_an_ellipse_stays_the_spline_it_is() {
+    let (r, tilt, half) = (12.5_f64, 3e-4_f64, 0.19_f64);
+    let short = r * tilt.sin();
+    let profile = [([0.0, short], 1.0), ([r * half.tan(), short], half.cos()), ([r * (2.0 * half).sin(), short * (2.0 * half).cos()], 1.0)];
+    let record = extruded_arc(profile, 50.0);
+    let made = analytic::analytic(&record).unwrap();
+    assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }), "{:?}", made.faces[0].surface);
+}
+
+/// A 100 degree arc of a circle of radius 7 with its weights scaled along it (1, λ cos 50°, λ²:
+/// the same curve at another speed) is still that circle's: the weights' ratio is cos 50°.
+#[test]
+fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
+    let (r, half, speed) = (7.0_f64, 50.0_f64.to_radians(), 1.7_f64);
+    let profile =
+        [([r * half.cos(), -r * half.sin()], 1.0), ([r / half.cos(), 0.0], speed * half.cos()), ([r * half.cos(), r * half.sin()], speed * speed)];
+    let record = extruded_arc(profile, 3.0);
+    let made = analytic::analytic(&record).unwrap();
+    let Surface::Cylinder { frame, radius } = &made.faces[0].surface else { panic!("{:?}", made.faces[0].surface) };
+    assert!((radius - r).abs() <= 1e-12, "radius {radius}");
+    assert!(frame.origin[0].abs() <= 1e-12 && frame.origin[2].abs() <= 1e-12, "centre {:?}", frame.origin);
+}
+
 /// Equal plane coefficients mean equal parameters. Projecting the domain corners back onto
 /// the same rounded axes instead grows the box on each record import.
 #[test]

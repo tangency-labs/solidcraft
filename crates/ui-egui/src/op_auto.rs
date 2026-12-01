@@ -219,7 +219,7 @@ fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<Str
         if was_new && command == "solid.extrude" && !map.contains_key("targets") && !map.contains_key("participants") {
             map.insert("participants".into(), Value::Array(Vec::new()));
             map.insert("all_bodies_touched".into(), Value::Bool(true));
-            if map.contains_key("to") {
+            if map.contains_key("to") || map.contains_key("to2") {
                 map.insert("to_body_apart".into(), Value::Bool(true));
             }
         }

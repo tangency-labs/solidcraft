@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "start_offset?: expr (along the sketch normal, also with direction: negative); ",
             "symmetric_offset?: bool (with direction: symmetric and start_offset: offset both sides symmetrically away from the sketch plane, leaving a clearance gap); ",
             "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or construction point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} (ends on the plane through it, parallel to the sketch); ",
-            "to_body_apart?: bool (kept for older designs: a Join To Object joins the body `to` lies on only when it is one of the targets; false, which designs saved before that keep, joins it whatever the targets say; an edit that leaves it out keeps the extrude's own); ",
+            "to_body_apart?: bool (kept for older designs: a Join To Object joins the bodies `to` and the second side's `to2` lie on only when they are among the targets; false, which designs saved before that keep, joins them whatever the targets say; an edit that leaves it out keeps the extrude's own); ",
             "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or construction point, as for `to`; ",
             "operation?: new|join|cut|intersect|auto (cut into a body, otherwise join existing solids; new in an empty component); ",
             "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); ",
@@ -318,7 +318,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
-            "plane: XY|XZ|YZ|construction plane name or id|{origin, normal}|{origin, x_dir, y_dir} (origin coordinates may be length expressions; the mirror follows them, or a construction plane)",
+            "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin)",
         )),
     CommandSpec::new("solid.hole", "Hole", hole).begins_edit()
         .at("SOLID", "CREATE")
@@ -1584,11 +1584,13 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     } else {
         operation(p, cmd)?
     };
-    // A Join To Object joins the body it runs to only as one of its targets, where the dialog
-    // shows it and it can be taken out (#6424, #18428). `to_body_apart: false` is not a choice
-    // for new work: it is the value designs saved before this keep, where that body joined
-    // whatever the targets said, and a redefine of one of them may pass it along.
-    if operation == Operation::Join && extent.to.is_some() {
+    // A Join To Object joins the bodies it runs to only as its targets, where the dialog shows
+    // them and they can be taken out (#6424, #18428). Either side can run to one: `to`, or the
+    // second side's `to2` (#24929). `to_body_apart: false` is not a choice for new work: it is
+    // the value designs saved before this keep, where those bodies joined whatever the targets
+    // said, and a redefine of one of them may pass it along.
+    let to_object = extent.to.is_some() || extent.to2.is_some();
+    if operation == Operation::Join && to_object {
         extent.to_body_apart = match p.get("to_body_apart") {
             None => true,
             Some(Value::Bool(apart)) => *apart,
@@ -1601,9 +1603,9 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         Some(Value::Bool(all)) => *all,
         Some(_) => return Err(bad(cmd, "`all_bodies_touched` must be true or false")),
     };
-    // Only a Join takes the body it runs to, so only a Join can keep it apart (#19671).
-    if extent.to_body_apart && (operation != Operation::Join || extent.to.is_none()) {
-        return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to`)"));
+    // Only a Join takes the bodies it runs to, so only a Join can keep them apart (#19671).
+    if extent.to_body_apart && (operation != Operation::Join || !to_object) {
+        return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to` or `to2`)"));
     }
     let mut p = std::borrow::Cow::Borrowed(p);
     if operation == Operation::Join && targets.is_empty() && !all_touched && string_list(cmd, &p, "participants")?.is_empty() {
@@ -1617,14 +1619,14 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
             Some(body) => Some(body),
             None => shown_face_body(s, sketch, cmd)?,
         });
-        // To Object, the body it runs to joins too (#6424). With no face's body, the automatic
-        // scope already joins every body the tool meets, that one among them.
-        if extent.to_body_apart
-            && !targets.is_empty()
-            && let Some(body) = to_object_target(s, sketch, &extent)
-            && !targets.contains(&body)
-        {
-            targets.push(body);
+        // To Object, the bodies it runs to join too (#6424). With no face's body, the automatic
+        // scope already joins every body the tool meets, those among them.
+        if extent.to_body_apart && !targets.is_empty() {
+            for body in to_object_targets(s, sketch, &extent) {
+                if !targets.contains(&body) {
+                    targets.push(body);
+                }
+            }
         }
     } else if let Some(hidden) = auto_hidden.filter(|_| operation == Operation::Cut) {
         let st = s.model.state();
@@ -1655,12 +1657,15 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     add_feature(s, &p, kind)
 }
 
-/// The body an extrude To Object from `sketch` runs to ([`solidcraft_doc::to_object_body`]),
-/// as a Join's default target: one of the active component's shown solid bodies, else none.
-/// `extent` is in world coordinates, as the command took it.
-pub(crate) fn to_object_target(s: &Session, sketch: u64, extent: &Extent) -> Option<String> {
-    extent.to?;
-    // The pick is put in the active component's frame as the feature will keep it.
+/// The bodies an extrude To Object from `sketch` runs to ([`solidcraft_doc::to_object_body`]),
+/// as a Join's default targets: the first side's, then the second side's (Two Sides), each when
+/// it is one of the active component's shown solid bodies, once. `extent` is in world
+/// coordinates, as the command took it.
+pub(crate) fn to_object_targets(s: &Session, sketch: u64, extent: &Extent) -> Vec<String> {
+    if extent.to.is_none() && extent.to2.is_none() {
+        return Vec::new();
+    }
+    // The picks are put in the active component's frame as the feature will keep them.
     let mut kind = FeatureKind::Extrude {
         sketch: SketchId(sketch),
         profiles: ProfileSel::All,
@@ -1670,9 +1675,18 @@ pub(crate) fn to_object_target(s: &Session, sketch: u64, extent: &Extent) -> Opt
         thin: None,
     };
     super::component::to_active_frame(s, &mut kind);
-    let FeatureKind::Extrude { extent, .. } = &kind else { return None };
-    let name = solidcraft_doc::to_object_body(&s.doc, &s.model.state(), s.active_component, sketch, extent)?;
-    joinable_body(s, &name).then_some(name)
+    let FeatureKind::Extrude { extent, .. } = &kind else { return Vec::new() };
+    let st = s.model.state();
+    let mut out: Vec<String> = Vec::new();
+    for second in [false, true] {
+        if let Some(name) = solidcraft_doc::to_object_body(&s.doc, &st, s.active_component, sketch, extent, second)
+            && joinable_in(s, &st, &name)
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// Whether `name` can be a Join's default target: one of the active component's shown solid
@@ -1686,13 +1700,14 @@ fn joinable_in(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> bool
     active_scope(s, st).into_iter().any(|b| b.name == name && !b.is_surface() && s.body_visible(&b.name))
 }
 
-/// The body the extrude `feature` runs To Object to, as its evaluation finds it in the model
-/// before it, when that body could be a Join's default target ([`joinable_body`]).
-pub fn feature_to_object_target(s: &Session, feature: u64) -> Option<String> {
+/// The body one side of the extrude `feature` runs To Object to (the second side's when
+/// `second`), as its evaluation finds it in the model before it, when that body could be a
+/// Join's default target ([`joinable_body`]).
+pub fn feature_to_object_target(s: &Session, feature: u64, second: bool) -> Option<String> {
     let f = s.doc.feature(feature)?;
     let FeatureKind::Extrude { sketch, extent, .. } = &f.kind else { return None };
     let st = s.model.state_before(feature);
-    let name = solidcraft_doc::to_object_body(&s.doc, &st, f.component, sketch.0, extent)?;
+    let name = solidcraft_doc::to_object_body(&s.doc, &st, f.component, sketch.0, extent, second)?;
     joinable_in(s, &st, &name).then_some(name)
 }
 
@@ -2605,7 +2620,9 @@ struct RowHit {
     d: f64,
     edge: Option<usize>,
     edge_like: bool,
-    near: Vec<(f64, bool, Option<Vec3>)>,
+    /// Each edge near the pick: how far, whether a seam, the way it leaves the pick when it
+    /// ends there, and its index.
+    near: Vec<(f64, bool, Option<Vec3>, usize)>,
 }
 
 /// How many bodies a refusal names before "and N more".
@@ -2779,7 +2796,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                     // Decided only for the edges near the pick: it reads the faces' normals.
                     let seam =
                         seams.get(i).copied().unwrap_or(false) || mesh.as_ref().is_some_and(|m| m.tangent_join(i, solidcraft_geom::TANGENT_CHAIN));
-                    near.push((d, seam, leaving(points, q)));
+                    near.push((d, seam, leaving(points, q), i));
                     candidates.push((i, d, seam));
                 }
             }
@@ -2855,9 +2872,19 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // halves of a circle) are one edge to whoever picked it, and seams and tangent joins don't
         // count. Directions come from the polylines' end chords, which lean off a curve's
         // tangent: within about 45° of opposite counts as carrying on (edges at a real corner are
-        // far from opposite).
-        let nearest = hit.near.iter().map(|(d, _, _)| *d).fold(f64::INFINITY, f64::min);
-        let mut meeting: Vec<Option<Vec3>> = hit.near.iter().filter(|(d, seam, _)| !seam && *d <= nearest + 1e-3).map(|(_, _, dir)| *dir).collect();
+        // far from opposite). The pieces a seam splits one edge into are one edge, decided from
+        // the exact record ([`solidcraft_doc::ModelBody::whole_edge`]): on a large body a short
+        // piece is a single chord, which can lean far from the curve's tangent (#24659).
+        let nearest = hit.near.iter().map(|(d, ..)| *d).fold(f64::INFINITY, f64::min);
+        let mut meeting: Vec<Option<Vec3>> = Vec::new();
+        let mut wholes: Vec<Vec<usize>> = Vec::new();
+        for (_, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
+            if wholes.iter().any(|w| w.contains(i)) {
+                continue;
+            }
+            wholes.push(st.bodies.get(row.body).map_or_else(|| vec![*i], |b| b.whole_edge(*i)));
+            meeting.push(*dir);
+        }
         let mut chains = 0usize;
         while let Some(dir) = meeting.pop() {
             chains += 1;
@@ -3927,7 +3954,14 @@ fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_do
 /// (the root, say) would otherwise build local geometry about a world plane or axis.
 /// `kind` is in the world, or in the active component's frame when `frames` mapped it. Features
 /// of two components are refused.
-fn add_copy_of_features(s: &mut Session, p: &Value, mut kind: FeatureKind, features: &[solidcraft_doc::FeatureId], cmd: &str) -> Result<Value> {
+fn add_copy_of_features(
+    s: &mut Session,
+    p: &Value,
+    mut kind: FeatureKind,
+    features: &[solidcraft_doc::FeatureId],
+    cmd: &str,
+    captured_plane: bool,
+) -> Result<Value> {
     let mut owners: Vec<u64> = features.iter().filter_map(|f| s.doc.feature(f.0)).map(|f| f.component).collect();
     owners.sort_unstable();
     owners.dedup();
@@ -3935,33 +3969,44 @@ fn add_copy_of_features(s: &mut Session, p: &Value, mut kind: FeatureKind, featu
         [] => s.active_component,
         [one] => *one,
         // Features of several components keep the replay's own mapping, as before.
-        _ => return add_feature(s, p, kind),
+        _ => return add_feature_in(s, p, kind, !captured_plane),
     };
     if !crate::frames::placed(s) {
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     if owner == s.active_component {
         // Authored in the active component's frame, where `frames` leaves a named plane as it is.
         let target = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
         mirror_plane_into(s, &mut kind, &target);
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     // Only features that make bodies of their own are copied in their component's frame. A join,
     // cut or round acts on bodies that may belong to other components, which replay maps itself.
     let own_bodies = features.iter().all(|f| s.model.state().bodies.iter().any(|b| b.feature == f.0));
     if !own_bodies {
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     let owner_frame = s.placed_document().component_transform(owner);
     let to_owner = solidcraft_doc::mat_inverse(&owner_frame)
         .ok_or_else(|| bad(cmd, "the component holding the features to copy is in a singular frame, so the copy cannot be placed"))?;
     // From the frame the kind is in to the owner's.
     let from = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
-    kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
-    mirror_plane_into(s, &mut kind, &owner_frame);
+    if !captured_plane {
+        kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
+        mirror_plane_into(s, &mut kind, &owner_frame);
+    }
     let saved = (s.active_component, s.active_occurrence_path.take());
     s.active_component = owner;
-    let reply = add_feature_in(s, p, kind, false);
+    // A face attachment carries its author occurrence path as well as its
+    // plane. Recapture in the new owner rather than just moving the plane.
+    let reply = (|| {
+        if captured_plane && let FeatureKind::Mirror { plane, .. } = &mut kind {
+            let pick = p.get("plane").ok_or_else(|| bad(cmd, "missing mirror face"))?;
+            *plane = super::sketch::face::capture(s, pick, cmd)?;
+            super::sketch::face::capture_positions(s, plane)?;
+        }
+        add_feature_in(s, p, kind, false)
+    })();
     (s.active_component, s.active_occurrence_path) = saved;
     reply
 }
@@ -4014,7 +4059,7 @@ fn finish_pattern(
             occurrences: Vec::new(),
             join,
         };
-        let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern")?;
+        let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern", false)?;
         if let Some(template) = body_name_template {
             reply["body_name_template"] = json!(template);
         }
@@ -4406,6 +4451,14 @@ fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {
     finish_pattern(s, p, features, pattern, bodies)
 }
 
+/// Read the same plane in Mirror execution and its read-only body-contact preview.
+fn mirror_plane(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::PlaneRef> {
+    match p.get("plane").filter(|value| value.get("face").is_some()) {
+        Some(face) => super::sketch::face::capture(s, face, cmd),
+        None => plane_param(s, p.get("plane"), cmd),
+    }
+}
+
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.mirror";
     let bodies = string_list(cmd, p, "bodies")?;
@@ -4414,16 +4467,20 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`placements` requires `bodies`"));
     }
     let features = if bodies.is_empty() { source_features(s, p, cmd)? } else { Vec::new() };
-    let plane = plane_param(s, p.get("plane"), cmd)?;
+    let picked_face = p.get("plane").filter(|value| value.get("face").is_some());
+    let plane = mirror_plane(s, p, cmd)?;
     let combine = bool_(p, "combine").unwrap_or(false);
     let ResolvedBodies { bodies, placements, warning } = if explicit_placements.is_empty() {
         placed_bodies(s, bodies, cmd)?
     } else {
         resolve_explicit_placements(s, bodies, explicit_placements, cmd)?
     };
+    if picked_face.is_some() {
+        super::sketch::face::capture_positions(s, &plane)?;
+    }
     let sources = features.clone();
     let kind = FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements };
-    let mut reply = add_copy_of_features(s, p, kind, &sources, cmd)?;
+    let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
         copies_keep_looks(s, &reply, &bodies)?;
@@ -4525,7 +4582,7 @@ impl Session {
         if sources.is_empty() {
             return Ok(None);
         }
-        let plane = plane_param(self, p.get("plane"), cmd)?;
+        let plane = mirror_plane(self, p, cmd)?;
         let state = self.model.state();
         let (vals, _) = self.doc.param_values();
         let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
@@ -5082,7 +5139,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         let direction = match p.get("direction").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => {
-                let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
+                let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
                 if !(d.len() > 1e-12) {
                     return Err(bad(cmd, "`direction` must not be zero"));
                 }

@@ -4653,6 +4653,112 @@ mod tests {
     }
 
     #[test]
+    fn a_seam_vertex_with_a_sliver_uses_the_near_miss_threshold() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::math::Vec2;
+        use crate::topology::{brep::p1, Brep, VertexId};
+
+        struct SliverGeo {
+            seam: SeamGeo,
+            brep: Brep,
+            own_edge: EdgeId,
+            vertex: VertexId,
+        }
+
+        impl ClassGeometry<H> for SliverGeo {
+            fn curve(&self, o: H) -> Option<&Curve> {
+                self.seam.curve(o)
+            }
+            fn surface(&self, o: H) -> Option<&Surface> {
+                self.seam.surface(o)
+            }
+            fn volume(&self, _o: H) -> Option<&Volume> {
+                None
+            }
+            fn point(&self, _o: H) -> Option<Point3> {
+                None
+            }
+            fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+                match o {
+                    H(0, K::Edge) => Some((&self.brep, EntityRef::Edge(self.own_edge))),
+                    H(0, K::Vertex) => Some((&self.brep, EntityRef::Vertex(self.vertex))),
+                    _ => None,
+                }
+            }
+            fn classification_vertex_point(&self, _o: H) -> Option<Point3> {
+                Some(self.seam.vertex)
+            }
+            fn topology_zone_tol_3d(&self, o: H) -> Option<f64> {
+                self.seam.topology_zone_tol_3d(o)
+            }
+        }
+
+        let mut k = Kernel::default();
+        // Use the box's shared vertices and faces for the classification fixture.
+        let mut brep =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let own_edge = p1::edges(&brep, None).unwrap()[0];
+        let vertex = brep.edge(own_edge).unwrap().vertices[1];
+        let faces = edge::faces(&brep, own_edge, None).unwrap();
+        let adjacent = vertex::edges(&brep, vertex, None)
+            .unwrap()
+            .into_iter()
+            .find(|&id| {
+                id != own_edge
+                    && edge::faces(&brep, id, None)
+                        .unwrap()
+                        .iter()
+                        .any(|f| faces.contains(f))
+            })
+            .unwrap();
+        let seam_curve = line([0.0; 3], [1.0, 0.0, 0.0]);
+        let own = brep.edge_mut(own_edge).unwrap();
+        own.interval = seam_curve.natural_interval();
+        own.curve = Some(seam_curve.clone());
+
+        let gap = 1e-8;
+        let mut geo = SliverGeo {
+            seam: SeamGeo {
+                curves: vec![seam_curve.clone(), seam_curve],
+                plane: Surface::from(crate::surface::plane::Plane::new(
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::Y,
+                    Vec2::new(1.0, 1.0),
+                    &Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0),
+                )),
+                vertex: Point3::new(1.0, gap, 0.0),
+            },
+            brep,
+            own_edge,
+            vertex,
+        };
+
+        let mut cc = classification(&k, &[0.0, 1.0]);
+        cc.set_uv_curve1(Some(H(1, K::Curve)));
+        cc.set_surface1(Some(H(0, K::Surface)));
+        let interval = cc.at_mut(0).unwrap();
+        interval
+            .mid
+            .set_class_object(PointClassType::Edge, Some(H(0, K::Edge)));
+        interval.mid.set_gap_3d(0.0);
+        interval
+            .end
+            .set_class_object(PointClassType::Vertex, Some(H(0, K::Vertex)));
+        interval.end.set_t_param(1.0, false);
+        interval.end.set_gap_3d(gap);
+
+        for (far_y, expected) in [(0.5, false), (2e-8, true)] {
+            let curve = line([1.0, gap, 0.0], [0.0, far_y, 0.0]);
+            let edge = geo.brep.edge_mut(adjacent).unwrap();
+            edge.interval = curve.natural_interval();
+            edge.curve = Some(curve);
+            assert_eq!(cc.has_near_misses(&k, &geo, false).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn canonical_line_seam_edge_on_cylinder_proves_coincidence_over_edge_interval() {
         use crate::nurbs::b_spline_surface::p1::SurfParamType;
         use crate::surface::cone::Cone;

@@ -874,14 +874,14 @@ pub(crate) struct AutoTargets {
     pub(crate) added: Vec<String>,
     /// What the default was last worked out from.
     key: Option<TargetsKey>,
-    /// Once by hand: the To pick, and whether the operation was Join, the To body was last
-    /// worked out for.
-    pub(crate) to_key: Option<(Option<Sel>, bool)>,
-    /// The To body the window put in the box, and the pick it was put in for: taken out again
-    /// when the pick moves or the operation stops being Join.
-    to_added: Option<(Sel, String)>,
-    /// A To body taken out by hand, and its pick: it stays out while the pick does.
-    refused: Option<(Sel, String)>,
+    /// Once by hand, for each side's To pick ([`TO_PICKS`]): the pick, and whether the operation
+    /// was Join, its To body was last worked out for.
+    pub(crate) to_key: [Option<(Option<Sel>, bool)>; 2],
+    /// For each side: the To body the window put in the box, and the pick it was put in for,
+    /// taken out again when the pick moves or the operation stops being Join.
+    to_added: [Option<(Sel, String)>; 2],
+    /// For each side: a To body taken out by hand, and its pick. It stays out while the pick does.
+    refused: [Option<(Sel, String)>; 2],
     /// The box was cleared (or an edited feature stored no targets): it stays empty, Automatic,
     /// until a body is picked into it, and OK leaves the choice to `solid.extrude`.
     pub(crate) cleared: bool,
@@ -892,7 +892,7 @@ pub(crate) struct AutoTargets {
 struct TargetsKey {
     operation: usize,
     first: Option<Sel>,
-    to: Option<Sel>,
+    to: [Option<Sel>; 2],
     shown: Option<Vec<String>>,
     revision: u64,
 }
@@ -6279,6 +6279,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if cancel && !applied && app.applying.take().is_some() {
         crate::operations::ended(app, "apply", crate::operations::Outcome::Cancelled);
     }
+    if cancel
+        && !applied
+        && let Kind::Appearance(k) = &mut d.kind
+    {
+        crate::dialogs_appearance::cancelled(app, k);
+    }
     if !keep || cancel {
         app.session.feature_edit_sketch = None;
         crate::command_sketch::closed(app, applied);
@@ -6627,6 +6633,12 @@ fn pick_first(input: &SelInput) -> String {
 
 /// Close the dialog without applying it (Esc, Cancel). An edit puts the timeline marker back.
 pub fn cancel(app: &mut SolveApp) {
+    if let Some(mut d) = app.dialog.take() {
+        if let Kind::Appearance(k) = &mut d.kind {
+            crate::dialogs_appearance::cancelled(app, k);
+        }
+        app.dialog = Some(d);
+    }
     app.prepared_edit_starts.remove(&app.session.uid);
     app.session.cancel_prepared_edit_start();
     app.session.feature_edit_sketch = None;
@@ -6705,7 +6717,7 @@ pub(crate) fn preset_to_object(d: &mut Dialog, on: bool) {
 /// A To or From Object input takes a face, a body vertex or a snap point: the end or middle of a
 /// sketch line or an edge, or a hole's centre, as Move's points do (#17394). The command takes
 /// any point there.
-fn set_object(inputs: &mut Vec<SelInput>, active: &mut usize, label: &'static str, on: bool) {
+pub(crate) fn set_object(inputs: &mut Vec<SelInput>, active: &mut usize, label: &'static str, on: bool) {
     set_object_accepting(inputs, active, label, FACES | selection::VERTICES | selection::SNAP_POINTS, on);
 }
 
@@ -6767,18 +6779,24 @@ fn extrude_targets(d: &Dialog) -> Option<&SelInput> {
     matches!(d.kind, Kind::Extrude { operation: 1..=3, .. }).then(|| d.inputs.iter().find(|i| i.label == EXTRUDE_TARGETS)).flatten()
 }
 
-/// Extrude's To Object pick while the operation is Join.
-fn join_to_pick(d: &Dialog) -> Option<&Sel> {
-    if !matches!(d.kind, Kind::Extrude { operation: 1, .. }) {
-        return None;
-    }
-    d.inputs.iter().find(|i| i.label == TO_OBJECT)?.items.first()
+/// Extrude's To Object pick inputs: the first side's, then the second side's (Two Sides). Each is
+/// there only while its side's extent is To Object.
+const TO_PICKS: [&str; 2] = [TO_OBJECT, TO_OBJECT2];
+
+/// Extrude's To Object picks, one per side ([`TO_PICKS`]).
+fn to_picks(d: &Dialog) -> [Option<Sel>; 2] {
+    TO_PICKS.map(|label| d.inputs.iter().find(|i| i.label == label).and_then(|i| i.items.first()).cloned())
 }
 
-/// The body a To Object pick lies on, when a Join may take it by default
-/// ([`solidcraft_engine::joinable_body`]). An edited extrude's own To place carries no body: the
-/// engine finds it as the extrude does.
-fn to_pick_body(s: &Session, d: &Dialog, pick: &Sel) -> Option<String> {
+/// Extrude's To Object picks ([`to_picks`]) while the operation is Join; none otherwise.
+fn join_to_picks(d: &Dialog) -> [Option<Sel>; 2] {
+    if matches!(d.kind, Kind::Extrude { operation: 1, .. }) { to_picks(d) } else { [None, None] }
+}
+
+/// The body a To Object pick lies on (the second side's pick when `second`), when a Join may take
+/// it by default ([`solidcraft_engine::joinable_body`]). An edited extrude's own To place carries
+/// no body: the engine finds it as the extrude does.
+fn to_pick_body(s: &Session, d: &Dialog, pick: &Sel, second: bool) -> Option<String> {
     match pick {
         Sel::Face { body, .. } | Sel::Vertex { body, .. } | Sel::Edge { body, .. } if !body.is_empty() => {
             solidcraft_engine::joinable_body(s, body).then(|| body.clone())
@@ -6787,8 +6805,9 @@ fn to_pick_body(s: &Session, d: &Dialog, pick: &Sel) -> Option<String> {
             let (id, _) = d.editing?;
             let f = s.doc.feature(id)?;
             let FeatureKind::Extrude { extent, .. } = &f.kind else { return None };
-            let stored = solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), extent.to?.0);
-            (stored.dist(*point) < 1e-9).then(|| solidcraft_engine::feature_to_object_target(s, id)).flatten()
+            let stored = if second { extent.to2 } else { extent.to }?;
+            let stored = solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), stored.0);
+            (stored.dist(*point) < 1e-9).then(|| solidcraft_engine::feature_to_object_target(s, id, second)).flatten()
         }
         _ => None,
     }
@@ -6805,35 +6824,47 @@ fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
     solidcraft_engine::joinable_body(s, &body).then_some(body)
 }
 
-/// The bodies Extrude's Target Bodies fill in with ([`sync_targets`]), and among them the To body.
+/// The bodies Extrude's Target Bodies fill in with ([`sync_targets`]), and among them each side's
+/// To body ([`TO_PICKS`]).
 /// - Nothing picked to extrude yet: none (All), until a face or profile says which body.
 /// - A face or a sketch on a shown body's face: that body, for Join, Cut and Intersect alike;
-///   a Join To Object adds the body it runs to (#6424).
+///   a Join To Object adds the bodies its sides run to (#6424, #24929), each once.
 /// - Otherwise none: All, every body the extrusion meets, hidden or not. Hidden bodies get no
 ///   rule of their own: visibility is no part of the design.
-fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, Option<String>) {
+fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [Option<String>; 2]) {
     if d.inputs.first().is_none_or(|i| i.items.is_empty()) {
-        return (Vec::new(), None);
+        return (Vec::new(), [None, None]);
     }
     // Bodies named as participants take part instead of any default.
     let edited = d.editing.and_then(|(id, _)| s.doc.feature(id));
     if edited.is_some_and(|f| !f.participants.is_empty()) || d.extra.get("participants").and_then(Value::as_array).is_some_and(|p| !p.is_empty()) {
-        return (Vec::new(), None);
+        return (Vec::new(), [None, None]);
     }
     if let Some(body) = profile_body(s, d) {
-        let to =
-            (operation == crate::op_auto::JOIN).then(|| join_to_pick(d).and_then(|pick| to_pick_body(s, d, pick))).flatten().filter(|to| *to != body);
-        return (std::iter::once(body).chain(to.clone()).collect(), to);
+        let mut wanted = vec![body];
+        let mut to = [None, None];
+        if operation == crate::op_auto::JOIN {
+            for (side, pick) in to_picks(d).iter().enumerate() {
+                if let Some(body) = pick.as_ref().and_then(|pick| to_pick_body(s, d, pick, side == 1))
+                    && !wanted.contains(&body)
+                    && let Some(slot) = to.get_mut(side)
+                {
+                    wanted.push(body.clone());
+                    *slot = Some(body);
+                }
+            }
+        }
+        return (wanted, to);
     }
-    (Vec::new(), None)
+    (Vec::new(), [None, None])
 }
 
 /// Extrude's Target Bodies show the bodies OK stores, as soon as they are known: while the box
 /// holds only what the window put there, it follows [`default_targets`] as the profiles, the To
-/// pick, the operation and the shown bodies change. A body picked or taken out by hand (or an
-/// edited feature's stored targets) ends that; the To body then still follows its pick, put in
-/// when the pick lands on a body and taken out when it moves (#6424). Cleared, the box stays
-/// empty and says Automatic until a body is picked into it.
+/// picks, the operation and the shown bodies change. A body picked or taken out by hand (or an
+/// edited feature's stored targets) ends that; each side's To body then still follows its pick,
+/// put in when the pick lands on a body and taken out when it moves (#6424, #24929). Cleared,
+/// the box stays empty and says Automatic until a body is picked into it.
 pub(crate) fn sync_targets(s: &Session, d: &mut Dialog) {
     let Kind::Extrude { operation, .. } = &d.kind else { return };
     let operation = *operation;
@@ -6843,7 +6874,7 @@ pub(crate) fn sync_targets(s: &Session, d: &mut Dialog) {
         return;
     };
     let items = d.inputs.get(at).map(|i| i.items.body_names()).unwrap_or_default();
-    let to_pick = d.inputs.iter().find(|i| i.label == TO_OBJECT).and_then(|i| i.items.first()).cloned();
+    let picks = to_picks(d);
     let join = operation == crate::op_auto::JOIN;
     let auto = &mut d.auto_targets;
     if items.is_empty() {
@@ -6853,7 +6884,7 @@ pub(crate) fn sync_targets(s: &Session, d: &mut Dialog) {
         }
         auto.by_hand = false;
         auto.added.clear();
-        auto.to_added = None;
+        auto.to_added = [None, None];
         if auto.cleared {
             auto.key = None;
             return;
@@ -6861,13 +6892,13 @@ pub(crate) fn sync_targets(s: &Session, d: &mut Dialog) {
     } else if !auto.by_hand && items != auto.added {
         auto.by_hand = true;
         auto.cleared = false;
-        auto.to_key = Some((to_pick.clone(), join));
+        auto.to_key = picks.clone().map(|pick| Some((pick, join)));
     }
     if !auto.by_hand {
         let key = TargetsKey {
             operation,
             first: d.inputs.first().and_then(|i| i.items.first()).cloned(),
-            to: join_to_pick(d).cloned(),
+            to: join_to_picks(d),
             shown: solidcraft_engine::shown_scope(s),
             revision: s.revision,
         };
@@ -6880,34 +6911,64 @@ pub(crate) fn sync_targets(s: &Session, d: &mut Dialog) {
         }
         let auto = &mut d.auto_targets;
         auto.added = wanted;
-        auto.to_added = to.zip(to_pick).map(|(body, pick)| (pick, body));
+        let [to1, to2] = to;
+        let [pick1, pick2] = picks;
+        auto.to_added = [to1.zip(pick1).map(|(body, pick)| (pick, body)), to2.zip(pick2).map(|(body, pick)| (pick, body))];
         auto.key = Some(key);
         return;
     }
-    // By hand: the To body the window put in and that was taken out stays out for its pick.
-    if let Some((pick, body)) = auto.to_added.take() {
-        if items.contains(&body) {
-            auto.to_added = Some((pick, body));
-        } else {
-            auto.refused = Some((pick, body));
+    // By hand: a To body the window put in and that was taken out stays out for its pick.
+    for (added, refused) in auto.to_added.iter_mut().zip(auto.refused.iter_mut()) {
+        if let Some((pick, body)) = added.take() {
+            if items.contains(&body) {
+                *added = Some((pick, body));
+            } else {
+                *refused = Some((pick, body));
+            }
         }
     }
-    let key = (to_pick.clone(), join);
-    if auto.to_key.as_ref() == Some(&key) {
-        return;
-    }
-    auto.to_key = Some(key);
-    let old = auto.to_added.take();
-    let body = to_pick.as_ref().filter(|_| join).and_then(|pick| to_pick_body(s, d, pick));
-    let refused = d.auto_targets.refused.clone();
-    let Some(input) = d.inputs.get_mut(at) else { return };
-    input.items.retain(|x| !matches!((x, &old), (Sel::Body { name }, Some((_, old))) if name == old));
-    if let (Some(body), Some(pick)) = (body, to_pick)
-        && refused.as_ref() != Some(&(pick.clone(), body.clone()))
-        && !input.items.iter().any(|x| matches!(x, Sel::Body { name } if *name == body))
-    {
-        input.items.push(Sel::Body { name: body.clone() });
-        d.auto_targets.to_added = Some((pick, body));
+    for side in 0..2 {
+        let pick = picks.get(side).cloned().flatten();
+        let key = (pick.clone(), join);
+        if d.auto_targets.to_key.get(side).is_some_and(|k| k.as_ref() == Some(&key)) {
+            continue;
+        }
+        let other = 1 - side;
+        let old = d.auto_targets.to_added.get_mut(side).and_then(Option::take);
+        if let Some(slot) = d.auto_targets.to_key.get_mut(side) {
+            *slot = Some(key);
+        }
+        let body = pick.as_ref().filter(|_| join).and_then(|pick| to_pick_body(s, d, pick, side == 1));
+        let refused = d.auto_targets.refused.get(side).cloned().flatten();
+        // The other side's pick on the same body keeps it in: that side owns it from now on.
+        let other_pick = picks.get(other).cloned().flatten().filter(|_| join);
+        let kept_by_other = match (&old, &other_pick) {
+            (Some((_, old)), Some(other_pick))
+                if d.auto_targets.to_added.get(other).is_some_and(Option::is_none)
+                    && to_pick_body(s, d, other_pick, other == 1).as_ref() == Some(old) =>
+            {
+                Some((other_pick.clone(), old.clone()))
+            }
+            _ => None,
+        };
+        let Some(input) = d.inputs.get_mut(at) else { return };
+        match (&old, kept_by_other) {
+            (_, Some(owned)) => {
+                if let Some(slot) = d.auto_targets.to_added.get_mut(other) {
+                    *slot = Some(owned);
+                }
+            }
+            (Some((_, old)), None) => input.items.retain(|x| !matches!(x, Sel::Body { name } if name == old)),
+            (None, None) => {}
+        }
+        if let (Some(body), Some(pick)) = (body, pick)
+            && refused.as_ref() != Some(&(pick.clone(), body.clone()))
+            && !input.items.iter().any(|x| matches!(x, Sel::Body { name } if *name == body))
+            && let Some(slot) = d.auto_targets.to_added.get_mut(side)
+        {
+            input.items.push(Sel::Body { name: body.clone() });
+            *slot = Some((pick, body));
+        }
     }
 }
 
@@ -8096,11 +8157,11 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             if to_object_on(&d.inputs) {
                 common["to"] = to_object_point(&d.inputs).ok_or("select the object to extrude to")?;
                 put(&mut common, &[("to_offset", to_offset)]);
-                // The To body joins only from Target Bodies, where the window shows it: an edited
-                // older Join To Object, which joined it whatever its targets said, changes too.
-                if OPS.get(*operation) == Some(&"join") {
-                    common["to_body_apart"] = json!(true);
-                }
+            }
+            // The To bodies join only from Target Bodies, where the window shows them: an edited
+            // older Join To Object, which joined them whatever its targets said, changes too.
+            if OPS.get(*operation) == Some(&"join") && (common.get("to").is_some() || common.get("to2").is_some()) {
+                common["to_body_apart"] = json!(true);
             }
             if object_on(&d.inputs, FROM_OBJECT) {
                 common["from"] = object_point(&d.inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
@@ -8361,7 +8422,11 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         Kind::Mirror => {
             need(0, "objects")?;
             need(1, "the mirror plane")?;
-            let plane = plane_value(s, sels(d, 1).first()).ok_or("the mirror plane must be a plane or a planar face")?;
+            let plane = match sels(d, 1).first() {
+                Some(sel @ Sel::Face { .. }) => crate::sketch_attachment_ui::face_plane(app, sel),
+                sel => plane_value(s, sel),
+            }
+            .ok_or("the mirror plane must be a plane or a planar face")?;
             let mut p = json!({"plane": plane});
             pattern_objects(s, sels(d, 0), &mut p);
             ("solid.mirror", p)
@@ -10656,8 +10721,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 // in instead ([`sync_targets`]). None stored shows All.
                 d.auto_targets.by_hand = true;
                 if extent.to_body_apart {
-                    let pick = d.inputs.iter().find(|i| i.label == TO_OBJECT).and_then(|i| i.items.first()).cloned();
-                    d.auto_targets.to_key = Some((pick, *operation == Operation::Join));
+                    let join = *operation == Operation::Join;
+                    d.auto_targets.to_key = to_picks(&d).map(|pick| Some((pick, join)));
                 }
             } else if !targets.is_empty() {
                 d.extra.insert("targets".into(), json!(targets));
@@ -12364,6 +12429,7 @@ mod refused_ok_tests {
                     glass_new: false,
                     cut_tint: true,
                     replaced_ghost: true,
+                    wireframe: false,
                 },
             )
             .unwrap();
@@ -12624,6 +12690,7 @@ mod refused_ok_tests {
                 cut_tint: true,
                 replaced_ghost: true,
                 glass_new: false,
+                wireframe: false,
             },
         )
         .expect("the angled plane previews");

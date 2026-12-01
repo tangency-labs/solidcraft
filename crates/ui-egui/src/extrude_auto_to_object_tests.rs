@@ -420,9 +420,15 @@ fn clicking_into_the_profiles_box_adds_an_off_plane_face_as_a_profile() {
 /// A base, a target 30 mm above it, and a 20 x 20 profile sketched on the base's top face; the
 /// Extrude dialog open with the profile picked and the operation chosen as Join.
 fn join_to_scene() -> Harness {
+    join_to_scene_with(|_| {})
+}
+
+/// [`join_to_scene`], with `more` run after the base and the target are made.
+fn join_to_scene_with(more: impl FnOnce(&mut Harness)) -> Harness {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Base"})).unwrap();
     h.app.run("solid.box", json!({"corner": [0, 0, 40], "length": 40, "width": 40, "height": 20, "body_name": "Target"})).unwrap();
+    more(&mut h);
     let sketch = h.app.run("sketch.create", json!({"plane": {"face": [20, 20, 10]}, "name": "Top"})).unwrap()["sketch"].as_u64().unwrap();
     let plane = h.app.session.model.state().sketch(sketch).unwrap().plane;
     let at = |x: f64, y: f64| {
@@ -454,6 +460,19 @@ fn pick_to(h: &mut Harness, p: Vec3) {
     let d = h.app.dialog.as_mut().unwrap();
     crate::dialogs::preset_to_object(d, true);
     d.inputs.iter_mut().find(|i| i.label == "To Object").unwrap().items = vec![sel];
+    h.frames(3);
+}
+
+/// Turn the direction to Two Sides and pick the second side's To Object at `p`, as the Extent
+/// Type 2 row and a click into its box do.
+fn pick_to2(h: &mut Harness, p: Vec3) {
+    let sel = face_sel(&h.app.session, p).expect("a face there");
+    let d = h.app.dialog.as_mut().unwrap();
+    if let Kind::Extrude { direction, .. } = &mut d.kind {
+        *direction = crate::dialogs::TWO_SIDES;
+    }
+    crate::dialogs::set_object(&mut d.inputs, &mut d.active, crate::dialogs::TO_OBJECT2, true);
+    d.inputs.iter_mut().find(|i| i.label == crate::dialogs::TO_OBJECT2).unwrap().items = vec![sel];
     h.frames(3);
 }
 
@@ -655,4 +674,51 @@ fn editing_a_join_to_object_shows_the_body_it_joins_in_target_bodies() {
         assert_eq!(params["targets"], json!(shown));
         assert_eq!(params["to_body_apart"], json!(true));
     }
+}
+
+/// Two Sides with the second side To Object on another body (#24929): Target Bodies takes that
+/// body as it takes the first side's, OK stores it among the targets, and taken out by hand it
+/// stays out and stays its own body. Editing an older Join, which joined it whatever its targets
+/// said, shows it in Target Bodies.
+#[test]
+fn target_bodies_take_the_body_the_second_side_runs_to() {
+    let under = |h: &mut Harness| {
+        h.app.run("solid.box", json!({"corner": [0, 0, -30], "length": 40, "width": 40, "height": 10, "body_name": "Under"})).unwrap();
+    };
+    let mut h = join_to_scene_with(under);
+    pick_to2(&mut h, Vec3::new(20.0, 20.0, -20.0));
+    assert_eq!(target_bodies(dialog(&h)), ["Base", "Under"]);
+    let params = extrude_params(&h);
+    assert!(params.get("to2").is_some() && params.get("to").is_none(), "{params}");
+    assert_eq!(params["targets"], json!(["Base", "Under"]));
+    assert_eq!(params["to_body_apart"], json!(true));
+    pick_to(&mut h, Vec3::new(20.0, 20.0, 40.0));
+    assert_eq!(target_bodies(dialog(&h)), ["Base", "Target", "Under"], "each side's To body, the first side's first");
+    set_operation(&mut h, 2);
+    assert_eq!(target_bodies(dialog(&h)), ["Base"], "a Cut takes neither");
+    set_operation(&mut h, 1);
+    remove_target(&mut h, "Under");
+    set_operation(&mut h, 2);
+    set_operation(&mut h, 1);
+    assert_eq!(target_bodies(dialog(&h)), ["Base", "Target"], "taken out by hand, it stays out");
+    h.app.run("solid.extrude", extrude_params(&h)).unwrap();
+    assert_eq!(h.app.session.model.state().bodies.len(), 2, "the base and the target join; the body under them stays");
+    check_volumes(&h, &[("Under", 16_000.0)]);
+
+    // An older Join whose second side joined that body whatever its targets said.
+    let mut h = join_to_scene_with(under);
+    h.app.dialog = None;
+    let sketch = h.app.session.doc.find_feature("Top").unwrap().id;
+    h.app
+        .run(
+            "solid.extrude",
+            json!({"sketch": sketch, "distance": 5, "to2": [20, 20, -20], "operation": "join", "targets": ["Base"], "to_body_apart": false, "name": "Post"}),
+        )
+        .unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Post"}})).unwrap();
+    h.frames(8);
+    assert_eq!(target_bodies(dialog(&h)), ["Base", "Under"]);
+    let params = extrude_params(&h);
+    assert_eq!(params["targets"], json!(["Base", "Under"]));
+    assert_eq!(params["to_body_apart"], json!(true));
 }

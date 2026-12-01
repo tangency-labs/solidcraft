@@ -202,6 +202,10 @@ impl HeldCurve for LoopbackCurve {
     fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
         self.0.kind().to_held()
     }
+
+    fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+        self.0.exact()
+    }
 }
 
 /// solidcore's display mesh as a held body's: the same triangles, edges and edge kinds.
@@ -268,6 +272,36 @@ mod tests {
         let b = crate::boolean(&held, &tool, crate::BoolOp::Union).unwrap().unwrap();
         assert_eq!(a.record(), b.record());
         assert!(held.held_record_reads().is_some_and(|(made, _)| made));
+    }
+
+    /// An edge is projected onto a sketch plane from the exact curve, vertices and tolerance
+    /// its kernel gives, as solidcore projects it from the record: the same sketch geometry, in
+    /// planes it lies in, is parallel to, and is seen edge on or at a slant from. An edge of a
+    /// cylinder is read along the cylinder's axis by that face, from the record (counted); every
+    /// other edge reads none.
+    #[test]
+    fn a_held_edge_projects_as_solidcore_projects_it() {
+        let ball = crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap();
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.6, 0.8) };
+        let planes = [solidcore_record::Plane::XY, solidcore_record::Plane::XZ, solidcore_record::Plane::YZ, slant];
+        for (what, solid, reads) in [("box", boxed(), false), ("ball", ball, false), ("drilled box", drilled, true)] {
+            let held = hold(solid.clone());
+            for e in 0..=solid.edge_count() {
+                assert_eq!(held.edge_exact(e), solid.edge_exact(e), "{what}: edge {e}");
+                for plane in &planes {
+                    let project = |b: &Body| b.projected_edge(plane, e, 1000, 1e6);
+                    assert_eq!(project(&held), project(&solid), "{what}: edge {e} in {plane:?}");
+                    assert_eq!(held.cylinder_edge_projection(plane, e), solid.cylinder_edge_projection(plane, e), "{what}: edge {e}");
+                }
+            }
+            for plane in &planes {
+                let all: Vec<usize> = (0..solid.edge_count()).collect();
+                assert_eq!(held.planar_edges(plane, &all), solid.planar_edges(plane, &all), "{what}");
+            }
+            assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), reads, "{what}: {:?}", crate::record_reads().sites);
+        }
     }
 
     #[test]
