@@ -606,6 +606,54 @@ fn a_fillet_or_chamfer_brings_two_separate_lines_to_where_they_meet() {
     assert_eq!(sk(&s), before, "refusals change nothing");
 }
 
+/// #24878: two offset lines that do not meet are brought together and rounded. Each offset is
+/// released into a line held parallel to its source at the offset's distance, and that distance
+/// sits on one end of the line. When that end is the one that has to move to the corner, the
+/// fillet refused it as "held by other geometry", although sliding an end along a line parallel
+/// to the source keeps its distance. Lines of the issue: a vertical and a horizontal construction
+/// line crossing at the origin, offset by 10 mm (horizontal) and 30 mm (vertical).
+#[test]
+fn a_fillet_brings_two_offset_lines_that_do_not_meet_to_their_corner() {
+    let mut s = new_sketch();
+    let l1 = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [0, -30]], "connect": false})))[0].clone();
+    let l2 = curves(&run(&mut s, "sketch.line", json!({"points": [[-50, 0], [50, 0]], "connect": false})))[0].clone();
+    run(&mut s, "sketch.construction", json!({"curves": [l1, l2], "value": true}));
+    let off =
+        |s: &mut Session, c: &str, side: [f64; 2]| curves(&run(s, "sketch.offset", json!({"curves": [c], "distance": 10, "side": side})))[0].clone();
+    let up = off(&mut s, &l2, [0.0, 5.0]);
+    let _down = off(&mut s, &l2, [0.0, -5.0]);
+    let left = curves(&run(&mut s, "sketch.offset", json!({"curves": [l1], "distance": 30, "side": [-5, 0]})))[0].clone();
+    let _right = curves(&run(&mut s, "sketch.offset", json!({"curves": [l1], "distance": 30, "side": [5, 0]})))[0].clone();
+    let line_at = |s: &Session, id: &str| {
+        let k = sk(s);
+        let CurveKind::Line { a, b } = k.curves[k.curve_index(id).unwrap()].kind else { panic!("{id} is a line") };
+        (k.point(a).unwrap(), k.point(b).unwrap())
+    };
+    let (u0, u1) = line_at(&s, &up);
+    let (v0, v1) = line_at(&s, &left);
+    assert!((u0.y - 10.0).abs() < 1e-9 && (u1.y - 10.0).abs() < 1e-9, "{up} is the line y = 10: {u0:?} {u1:?}");
+    assert!((v0.x + 30.0).abs() < 1e-9 && (v1.x + 30.0).abs() < 1e-9, "{left} is the line x = -30: {v0:?} {v1:?}");
+
+    let r = run(&mut s, "sketch.fillet", json!({"a": up, "b": left, "radius": 3}));
+    assert!(solved(&s), "{r}");
+    let k = sk(&s);
+    let arc = k.curve_index(&curves(&r)[0]).unwrap();
+    let CurveKind::Arc { c, .. } = k.curves[arc].kind else { panic!("an arc") };
+    assert!((k.radius(arc).unwrap() - 3.0).abs() < 1e-7);
+    // The corner is at (-30, 10); the two lines keep their far ends, (50, 10) and (-30, -30), so
+    // the round's centre lies 3 mm inside the corner, at (-27, 7).
+    assert!(k.point(c).unwrap().dist(Vec2::new(-27.0, 7.0)) < 1e-6, "{:?}", k.point(c));
+    // Both lines still stand at their offset distance from their sources.
+    let (u0, u1) = line_at(&s, &up);
+    let (v0, v1) = line_at(&s, &left);
+    assert!((u0.y - 10.0).abs() < 1e-7 && (u1.y - 10.0).abs() < 1e-7, "{up}: {u0:?} {u1:?}");
+    assert!((v0.x + 30.0).abs() < 1e-7 && (v1.x + 30.0).abs() < 1e-7, "{left}: {v0:?} {v1:?}");
+    // One undo step brings the two separate offset lines back.
+    run(&mut s, "edit.undo", json!({}));
+    let (u0, u1) = line_at(&s, &up);
+    assert!(u0.dist(Vec2::new(-50.0, 10.0)) < 1e-6 || u1.dist(Vec2::new(-50.0, 10.0)) < 1e-6, "undo: {u0:?} {u1:?}");
+}
+
 /// Two parallel lines are joined by a half circle at the chosen end, tangent to both, and each
 /// line is cut back to its ends (#16238). Lines that lie on each other, or that do not overlap,
 /// are refused, and an ordinary corner fillet is as before.
