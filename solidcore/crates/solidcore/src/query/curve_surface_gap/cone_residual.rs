@@ -254,6 +254,17 @@ enum Piece {
     Loose,
 }
 
+/// The knot span of `n` holding the piece `[s0, s1]`: the span of its middle `m`, or of `s0`
+/// where the piece is a ulp wide and its middle rounds onto `s1`, a knot (as the net's and
+/// the polar circle's knots a ulp apart cut it), whose span starts there; `None` where
+/// neither holds the piece.
+fn span_holding(n: &NurbsCurve, m: f64, [s0, s1]: [f64; 2]) -> Option<usize> {
+    [m, s0]
+        .into_iter()
+        .map(|x| span(&n.u, n.p, n.n, x))
+        .find(|&k| knot(&n.u, k as isize) <= s0 && s1 <= knot(&n.u, k as isize + 1))
+}
+
 /// The data of the bound, taken once from the cone and the net.
 struct Setup<'a> {
     o: [Ivl; 3],
@@ -869,10 +880,9 @@ impl Setup<'_> {
             return Piece::Loose;
         }
         let cp = &self.polar;
-        let kp = span(&cp.u, cp.p, cp.n, m);
-        if !(knot(&cp.u, kp as isize) <= s0 && s1 <= knot(&cp.u, kp as isize + 1)) {
+        let Some(kp) = span_holding(cp, m, [s0, s1]) else {
             return Piece::Loose;
-        }
+        };
         let Some((theta, a_lo, a_hi, [ax, ay], inversion)) = self.angle(kp, m, rho) else {
             return if can_split {
                 Piece::Split
@@ -891,10 +901,9 @@ impl Setup<'_> {
         let Some(first) = self.rows.first() else {
             return Piece::Loose;
         };
-        let ks = span(&first.u, first.p, first.n, m);
-        if !(knot(&first.u, ks as isize) <= s0 && s1 <= knot(&first.u, ks as isize + 1)) {
+        let Some(ks) = span_holding(first, m, [s0, s1]) else {
             return Piece::Loose;
-        }
+        };
         let aa = {
             let mut s = mul(&ax, &ax);
             add_scaled(&mut s, &mul(&ay, &ay), Ivl::from(1.0));

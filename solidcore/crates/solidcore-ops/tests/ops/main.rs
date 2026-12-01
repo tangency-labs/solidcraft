@@ -165,6 +165,8 @@ mod tangent_chain;
 mod tangent_rollover;
 #[path = "../trim.rs"]
 mod trim;
+#[path = "../tube_smb_round_trip.rs"]
+mod tube_smb_round_trip;
 #[path = "../turn_over.rs"]
 mod turn_over;
 #[path = "../turns_about.rs"]
