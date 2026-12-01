@@ -54,6 +54,8 @@ const OP: &str = "sweep::loft_sections::runs";
 pub const MAX_DEGREE: usize = 25;
 /// The most Bézier spans the curves of one section may have in all.
 pub const MAX_SPANS: usize = 100_000;
+/// How many times the shared-knot merge of a column repeats at most ([`unify_column`]).
+const SHARE_PASSES: usize = 16;
 /// The kernel's least distance between two control points it holds apart (its check of a
 /// surface's control net refuses closer ones): knots of two sections closer than would put their
 /// control points this near share one knot.
@@ -103,8 +105,9 @@ fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
 }
 
+/// A step that cannot fail on checked input (an internal failure, not the input's).
 fn failed(reason: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, reason)
+    SolidError::PortInvariant { operation: OP, reason }
 }
 
 type H = [f64; 4];
@@ -153,7 +156,7 @@ fn check(c: &SectionCurve) -> Result<()> {
     if !(1..=MAX_DEGREE).contains(&p) || n <= p || n > MAX_SPANS || c.knots.len() != n + p + 1 {
         return Err(invalid("a loft section curve's degree, points and knots do not agree"));
     }
-    if c.knots.iter().any(|u| !u.is_finite()) || c.knots.windows(2).any(|w| w[1] < w[0]) {
+    if c.knots.iter().any(|u| !u.is_finite()) || c.knots.iter().zip(c.knots.iter().skip(1)).any(|(a, b)| b < a) {
         return Err(invalid("a loft section curve's knots are not finite and increasing"));
     }
     let (Some(&a), Some(&b)) = (c.knots.get(p), c.knots.get(n)) else {
@@ -162,6 +165,9 @@ fn check(c: &SectionCurve) -> Result<()> {
     let clamped = c.knots.iter().take(p + 1).all(|u| *u == a) && c.knots.iter().skip(n).all(|u| *u == b);
     if !(b > a) || !clamped {
         return Err(invalid("a loft section curve's knots are not clamped round a span"));
+    }
+    if interior(p, &c.knots).iter().any(|(_, m)| *m > p) {
+        return Err(invalid("a loft section curve has an inner knot more often than its degree"));
     }
     if c.points.iter().any(|h| !h.iter().all(|x| x.is_finite()) || !(h[3] > 0.0)) {
         return Err(invalid("a loft section curve's points are not finite or its weights not positive"));
@@ -233,7 +239,7 @@ fn beziers(c: &SectionCurve) -> Result<(Vec<Vec<H>>, Vec<f64>)> {
             breaks.push(u);
         }
     }
-    let widths: Vec<f64> = breaks.windows(2).map(|w| w[1] - w[0]).collect();
+    let widths: Vec<f64> = breaks.iter().zip(breaks.iter().skip(1)).map(|(a, b)| b - a).collect();
     let spans: Vec<Vec<H>> = (0..widths.len())
         .map(|j| points.iter().skip(j * p).take(p + 1).copied().collect::<Vec<H>>())
         .collect();
@@ -298,7 +304,14 @@ pub fn carries_on(prev: &SectionCurve, next: &SectionCurve) -> bool {
 /// The pieces `run` of `section` joined into one chain: each piece's spans at its own knot
 /// widths, scaled so the speed through each joint is the same on both sides, and the next
 /// piece's weights scaled (the same curve) to meet the weight the one before ends with.
-fn chain(section: &RunSection, run: &[usize]) -> Result<Chain> {
+///
+/// With `smooth_weights` (the new rules), each joint between rational pieces whose weights change
+/// at different rates on its two sides (an ellipse's quarters, a circle's arcs: C1 in space, but
+/// not in their homogeneous form, which the skin blends) has the span either side recomposed so
+/// that the weight is stationary there ([`recomposed`], slope 1, so the speed stays matched), at
+/// twice the degree: the run's homogeneous form is then C1 there too, and a wall between unlike
+/// sections does not crease along it. Where that cannot be certified the joint stays as it is.
+fn chain(section: &RunSection, run: &[usize], smooth_weights: bool) -> Result<Chain> {
     let mut parts: Vec<(Vec<Vec<H>>, Vec<f64>)> = Vec::new();
     for &i in run {
         parts.push(beziers(section.pieces.get(i).ok_or_else(|| invalid("a run's piece is missing"))?)?);
@@ -306,6 +319,8 @@ fn chain(section: &RunSection, run: &[usize]) -> Result<Chain> {
     let degree = parts.iter().flat_map(|(s, _)| s.iter().map(|x| x.len().saturating_sub(1))).max().unwrap_or(1);
     let mut spans: Vec<Vec<H>> = Vec::new();
     let mut widths: Vec<f64> = Vec::new();
+    // The span each piece after the first starts at.
+    let mut joints: Vec<usize> = Vec::new();
     for (k, (part, own)) in parts.into_iter().enumerate() {
         let mut part: Vec<Vec<H>> = part
             .into_iter()
@@ -327,11 +342,12 @@ fn chain(section: &RunSection, run: &[usize]) -> Result<Chain> {
             let next = part.first().and_then(|s| end_derivative(s, false)).map(|d| d * (1.0 / first_width));
             // On widths `scale` times its own, the next piece leaves at `next / scale`: as the one
             // before arrives, `|prev|`.
-            let speed = match (prev, next) {
+            // A joint with no speed on a side (a cusp halved) keeps the width the span before had.
+            scale = match (prev, next) {
                 (Some(a), Some(b)) if a.length() > 0.0 && b.length() > 0.0 => b.length() / a.length(),
-                _ => return Err(failed("a run's joint has no speed")),
+                _ => width / first_width,
             };
-            scale = speed;
+            joints.push(spans.len());
             let w = part.first().and_then(|s| s.first()).map_or(1.0, |h| h[3]);
             let ratio = last[3] / w;
             if !(ratio.is_finite() && ratio > 0.0) {
@@ -354,9 +370,76 @@ fn chain(section: &RunSection, run: &[usize]) -> Result<Chain> {
         spans.extend(part);
     }
     if spans.len() > MAX_SPANS || widths.iter().any(|w| !(w.is_finite() && *w > 0.0)) {
-        return Err(failed("a run's spans"));
+        return Err(invalid("a run's spans have no width or are too many"));
     }
-    Ok(Chain { degree, spans, widths, pieces: run.to_vec(), given: None, joined: run.len() > 1 })
+    let mut c = Chain { degree, spans, widths, pieces: run.to_vec(), given: None, joined: run.len() > 1 };
+    if smooth_weights {
+        stationary_weights(&mut c, &joints);
+    }
+    Ok(c)
+}
+
+/// `w'/w` of a Bézier span at its start or end, on its own width 1.
+fn weight_slope(span: &[H], at_end: bool) -> Option<f64> {
+    let p = span.len().checked_sub(1)?;
+    let (h, other) = if at_end { (*span.get(p)?, *span.get(p.checked_sub(1)?)?) } else { (*span.first()?, *span.get(1)?) };
+    let d = if at_end { h[3] - other[3] } else { other[3] - h[3] };
+    Some(p as f64 * d / h[3])
+}
+
+/// The chain `c` with the spans either side of each joint (`joints`: the span after it) where
+/// the weight's rate changes recomposed so that the weight is stationary at the joint (see
+/// [`chain`]), every span at twice the degree; unchanged where no joint needs it, or where a
+/// recomposition is not certified.
+fn stationary_weights(c: &mut Chain, joints: &[usize]) {
+    let p = c.degree;
+    if 2 * p > MATCHED_MAX_DEGREE {
+        return;
+    }
+    // Which spans have the weight made stationary at their start and at their end.
+    let mut flat: Vec<(bool, bool)> = vec![(false, false); c.spans.len()];
+    for &j in joints {
+        let Some(i) = j.checked_sub(1) else { continue };
+        let (Some(left), Some(right), Some(&wl), Some(&wr)) = (c.spans.get(i), c.spans.get(j), c.widths.get(i), c.widths.get(j)) else {
+            continue;
+        };
+        let rational = left.iter().chain(right).any(|h| h[3] != 1.0);
+        let (Some(ol), Some(or)) = (weight_slope(left, true), weight_slope(right, false)) else { continue };
+        // Per unit of the chain's parameter.
+        let (ol, or) = (ol / wl, or / wr);
+        if rational && (ol - or).abs() > ONE_DERIVATIVE * ol.abs().max(or.abs()).max(1.0) {
+            if let Some(f) = flat.get_mut(i) {
+                f.1 = true;
+            }
+            if let Some(f) = flat.get_mut(j) {
+                f.0 = true;
+            }
+        }
+    }
+    if !flat.iter().any(|f| f.0 || f.1) {
+        return;
+    }
+    let (mut out, mut widths) = (Vec::new(), Vec::new());
+    for ((span, &w), &(f0, f1)) in c.spans.iter().zip(&c.widths).zip(&flat) {
+        let new = if f0 || f1 { recomposed(span, &[0.5], 1.0, 1.0, f0, f1).filter(|(pieces, _)| least_gap(pieces) >= MIN_CONTROL_GAP) } else { None };
+        match new {
+            Some((pieces, fractions)) => {
+                out.extend(pieces);
+                widths.extend(fractions.iter().map(|f| f * w));
+            }
+            None => {
+                let mut s = span.clone();
+                while s.len() < 2 * p + 1 {
+                    s = elevated(&s);
+                }
+                out.push(s);
+                widths.push(w);
+            }
+        }
+    }
+    c.degree = 2 * p;
+    c.spans = out;
+    c.widths = widths;
 }
 
 /// A chain's length (8-point Gauss-Legendre on each span).
@@ -396,7 +479,7 @@ fn split(s: &[H], t: f64) -> (Vec<H>, Vec<H>) {
     while let (Some(first), Some(last)) = (row.first().copied(), row.last().copied()) {
         left.push(first);
         right.push(last);
-        row = row.windows(2).map(|w| lerp(w[0], w[1], t)).collect();
+        row = row.iter().zip(row.iter().skip(1)).map(|(a, b)| lerp(*a, *b, t)).collect();
     }
     right.reverse();
     (left, right)
@@ -481,7 +564,7 @@ pub fn joined_pieces(pieces: &[SectionCurve]) -> Result<SectionCurve> {
         return Err(invalid("no pieces to join"));
     }
     let section = RunSection { pieces: pieces.to_vec(), joins: vec![true; pieces.len()] };
-    let c = chain(&section, &(0..pieces.len()).collect::<Vec<usize>>())?;
+    let c = chain(&section, &(0..pieces.len()).collect::<Vec<usize>>(), false)?;
     let mut at = 0.0;
     let breaks: Vec<f64> = c
         .widths
@@ -566,36 +649,45 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
         ONE_DERIVATIVE
     };
     // Every break with its chain and index, in order; runs of breaks of different sections within
-    // `near` of the first of them share their mean.
-    let mut all: Vec<(f64, usize, usize)> =
-        breaks.iter().enumerate().flat_map(|(s, b)| b.iter().enumerate().map(move |(i, u)| (*u, s, i))).collect();
-    all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    // `near` of the first of them share their mean. Merged means can come within `near` of the
+    // next run's: the passes repeat until nothing moves (a fixed number at most, as two knots of
+    // one section within `near` of each other are never merged).
     let mut moved = breaks.clone();
-    let mut k = 0;
-    while k < all.len() {
-        let Some(&(first, s0, _)) = all.get(k) else { break };
-        let mut members: Vec<(usize, usize, f64)> = vec![(s0, all.get(k).map_or(0, |x| x.2), first)];
-        let mut j = k + 1;
-        while let Some(&(u, s, i)) = all.get(j) {
-            if u - first > near || members.iter().any(|m| m.0 == s) {
-                break;
+    for _ in 0..SHARE_PASSES {
+        let mut all: Vec<(f64, usize, usize)> =
+            moved.iter().enumerate().flat_map(|(s, b)| b.iter().enumerate().map(move |(i, u)| (*u, s, i))).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut changed = false;
+        let mut k = 0;
+        while k < all.len() {
+            let Some(&(first, s0, i0)) = all.get(k) else { break };
+            let mut members: Vec<(usize, usize, f64)> = vec![(s0, i0, first)];
+            let mut j = k + 1;
+            while let Some(&(u, s, i)) = all.get(j) {
+                if u - first > near || members.iter().any(|m| m.0 == s) {
+                    break;
+                }
+                members.push((s, i, u));
+                j += 1;
             }
-            members.push((s, i, u));
-            j += 1;
-        }
-        if members.len() > 1 {
-            let mean = members.iter().map(|m| m.2).sum::<f64>() / members.len() as f64;
-            for (s, i, _) in &members {
-                if let Some(x) = moved.get_mut(*s).and_then(|b| b.get_mut(*i)) {
-                    *x = mean;
+            if members.len() > 1 {
+                let mean = members.iter().map(|m| m.2).sum::<f64>() / members.len() as f64;
+                for (s, i, _) in &members {
+                    if let Some(x) = moved.get_mut(*s).and_then(|b| b.get_mut(*i)) {
+                        changed |= *x != mean;
+                        *x = mean;
+                    }
                 }
             }
+            k = j;
         }
-        k = j;
+        if !changed {
+            break;
+        }
     }
     let mut curves: Vec<SectionCurve> = Vec::new();
     for (c, b) in chains.iter().zip(&moved) {
-        if b.iter().any(|u| !(*u > 0.0 && *u < 1.0)) || b.windows(2).any(|w| !(w[1] > w[0])) {
+        if b.iter().any(|u| !(*u > 0.0 && *u < 1.0)) || b.iter().zip(b.iter().skip(1)).any(|(x, y)| !(y > x)) {
             return Err(failed("a column's shared knots do not keep their order"));
         }
         curves.push(bspline(c, b)?);
@@ -624,7 +716,7 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
         *c = SectionCurve { degree: p, knots, points };
         check(c)?;
     }
-    if curves.windows(2).any(|w| w[0].knots != w[1].knots) {
+    if curves.iter().zip(curves.iter().skip(1)).any(|(a, b)| a.knots != b.knots) {
         return Err(failed("a column's curves do not share their knots"));
     }
     Ok(curves)
@@ -633,7 +725,7 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
 /// A section's runs as chains: cut where a piece does not come from the curve of the piece
 /// before it and, for an open section, where it turns a corner; a closed section's first piece
 /// always starts a run (its caller starts every section at a joint the others share).
-fn section_chains(section: &RunSection, closed: bool) -> Result<Vec<Chain>> {
+fn section_chains(section: &RunSection, closed: bool, smooth_weights: bool) -> Result<Vec<Chain>> {
     let n = section.pieces.len();
     if n == 0 {
         return Err(invalid("a loft section has no pieces"));
@@ -651,7 +743,7 @@ fn section_chains(section: &RunSection, closed: bool) -> Result<Vec<Chain>> {
     }
     runs.iter()
         .map(|run| {
-            let mut c = chain(section, run)?;
+            let mut c = chain(section, run, smooth_weights)?;
             if let [one] = run.as_slice() {
                 c.given = Some(*one);
             }
@@ -675,7 +767,7 @@ fn section_chains(section: &RunSection, closed: bool) -> Result<Vec<Chain>> {
 /// sections' proportions differ are matched first ([`match_tangent_joints`]), so the walls are
 /// tangent across them between the sections too.
 pub fn loft_runs(sections: &[RunSection], closed: bool, tangent_joints: bool) -> Result<Vec<Vec<SectionRun>>> {
-    let mut all: Vec<Vec<Chain>> = sections.iter().map(|s| section_chains(s, closed)).collect::<Result<_>>()?;
+    let mut all: Vec<Vec<Chain>> = sections.iter().map(|s| section_chains(s, closed, tangent_joints)).collect::<Result<_>>()?;
     let most = all.iter().map(Vec::len).max().unwrap_or(0);
     if closed && all.iter().any(|s| s.len() != most) {
         return Err(invalid("closed loft sections with different numbers of runs"));
@@ -840,7 +932,7 @@ fn compose(span: &[H], n: [f64; 3], d: [f64; 3]) -> Option<Vec<H>> {
 /// rises by `total` (its slope piecewise linear, constant between two inner breaks), its last
 /// value exactly `v0 + total`.
 fn c1_quadratic(x: &[f64], v0: f64, s0: f64, s1: f64, total: f64) -> Option<Vec<[f64; 3]>> {
-    let w: Vec<f64> = x.windows(2).map(|p| p[1] - p[0]).collect();
+    let w: Vec<f64> = x.iter().zip(x.iter().skip(1)).map(|(a, b)| b - a).collect();
     let slopes: Vec<f64> = match w.as_slice() {
         [w0, w1] => {
             let g = (total - s0 * w0 / 2.0 - s1 * w1 / 2.0) / ((w0 + w1) / 2.0);
@@ -892,12 +984,12 @@ fn recomposed(span: &[H], knots: &[f64], s0: f64, s1: f64, flat0: bool, flat1: b
         }
         pieces.push(compose(span, *n, *d)?);
     }
-    Some((pieces, x.windows(2).map(|w| w[1] - w[0]).collect()))
+    Some((pieces, x.iter().zip(x.iter().skip(1)).map(|(a, b)| b - a).collect()))
 }
 
 /// The least distance between neighbouring control points of the spans, in space.
 fn least_gap(spans: &[Vec<H>]) -> f64 {
-    spans.iter().flat_map(|s| s.windows(2).map(|w| point(w[1]).distance(point(w[0])))).fold(f64::INFINITY, f64::min)
+    spans.iter().flat_map(|s| s.iter().zip(s.iter().skip(1)).map(|(a, b)| point(*b).distance(point(*a)))).fold(f64::INFINITY, f64::min)
 }
 
 /// The joints between the runs (`(left, right)`): each run and the next, and for closed sections
@@ -1022,7 +1114,7 @@ fn rebuilt(all: &[Vec<Chain>], n: usize, matched: &[((usize, usize), Vec<(f64, f
                         knots.push(x);
                     }
                 }
-                if knots.is_empty() || knots.iter().any(|x| !(*x > 0.0 && *x < 1.0)) || knots.windows(2).any(|v| !(v[1] > v[0])) {
+                if knots.is_empty() || knots.iter().any(|x| !(*x > 0.0 && *x < 1.0)) || knots.iter().zip(knots.iter().skip(1)).any(|(a, b)| !(b > a)) {
                     if !knots.is_empty() {
                         return Err(run);
                     }
@@ -1078,7 +1170,7 @@ pub fn unify_curves(columns: &[Vec<SectionCurve>]) -> Result<Vec<Vec<SectionCurv
                 check(c)?;
             }
             let normal: Vec<SectionCurve> = col.iter().map(normalized).collect();
-            if normal.windows(2).all(|w| w[0].degree == w[1].degree && w[0].knots == w[1].knots) {
+            if normal.iter().zip(normal.iter().skip(1)).all(|(a, b)| a.degree == b.degree && a.knots == b.knots) {
                 return Ok(normal);
             }
             let chains: Vec<Chain> = col.iter().map(chain_of).collect::<Result<_>>()?;
