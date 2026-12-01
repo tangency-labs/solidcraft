@@ -1247,6 +1247,9 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 } else {
                     dialog.add_filter("SolidCraft container", &[io::DESIGN_EXT]).add_filter("Plain JSON design", &["json"])
                 }
+            } else if exts.is_empty() {
+                // A folder named by the user (an SDF model): no filter, so nothing is appended.
+                dialog
             } else {
                 dialog.add_filter("File", exts)
             };

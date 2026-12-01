@@ -1088,8 +1088,24 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
     match ext {
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
+        "sdf" => export_sdf_folder(app),
         _ => export_as(app, ext, None),
     }
+}
+
+/// SDF: a Gazebo model is a folder, so the dialog offers the model's name with no `.sdf` ending,
+/// and the name given is the folder made, with `model.sdf`, `model.config`, `meshes/` and
+/// `textures/` in it. The format is named, as the path has no extension to name it.
+fn export_sdf_folder(app: &mut SolveApp) {
+    let body = crate::export_name::first_body(app);
+    let name = crate::export_name::offered(app, body.as_deref(), &app.session.doc.name);
+    app.pick_save(&name, &[], move |app, path| {
+        let Some(path) = path else { return };
+        if let Ok(result) = app.run("file.export", json!({"path": path, "format": "sdf"})) {
+            let folder = result.get("path").and_then(Value::as_str).map_or_else(|| path.clone(), str::to_string);
+            exported(app, &folder, &result);
+        }
+    });
 }
 
 /// Each format's own export command, started from its key, command search or the File menu,
@@ -3704,6 +3720,32 @@ mod header_report_tests {
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket.xml".to_string(), vec!["xml".to_string()])));
         let xml = std::fs::read_to_string(h.dir.join("Bracket.xml")).unwrap();
         assert!(xml.contains("<mujoco"), "an MJCF model is written: {xml}");
+    }
+
+    /// File › Export SDF Model… offers the model's name with no `.sdf` ending and no file type:
+    /// the name given is the model's folder, with `model.sdf` and `model.config` in it and the
+    /// meshes in its `meshes/` folder.
+    #[test]
+    fn file_menu_exports_sdf_as_a_model_folder_of_the_name_given() {
+        let mut h = crate::scenario::Harness::new();
+        let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new()));
+        let (seen, dir) = (offered.clone(), h.dir.clone());
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            seen.borrow_mut().push((name.to_string(), extensions.iter().map(|e| e.to_string()).collect()));
+            Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+        }));
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.session.doc_mut().name = "Bracket".into();
+        run_file_row(&mut h.app, "file.export_sdf");
+        h.frames(3);
+        h.settle();
+        assert_eq!(offered.borrow().last().cloned(), Some(("Bracket".to_string(), Vec::new())));
+        let folder = h.dir.join("Bracket");
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        assert!(sdf.contains("<model name=\"Bracket\">") && sdf.contains("<uri>meshes/"), "{sdf}");
+        assert!(folder.join("model.config").is_file());
+        assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL");
+        assert!(!h.dir.join("Bracket.sdf").exists() && !folder.join("textures").exists(), "no images, no textures folder");
     }
 
     /// What an exporter leaves out is said on the status line, and each warning stays in Messages
