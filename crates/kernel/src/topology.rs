@@ -207,15 +207,15 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
     }
 
     // Each shell once: one shell bounds the regions on both its sides, so it is listed in each,
-    // and is told by the first face, edge or vertex it holds (a face, an edge or a vertex
-    // belongs to one shell).
+    // and is told by the least face, edge or vertex id it holds, whatever order each listing
+    // gives them in (a face, an edge or a vertex belongs to one shell).
     let shells: std::collections::HashSet<(u8, Option<u64>)> = t
         .regions
         .iter()
         .flat_map(|r| &r.shells)
         .map(|s| match s {
-            HeldShell::Faces { faces, wires } => (0, faces.first().map(|f| f.0).or_else(|| wires.first().copied())),
-            HeldShell::Wire { edges } => (1, edges.first().copied()),
+            HeldShell::Faces { faces, wires } => (0, faces.iter().map(|f| f.0).min().or_else(|| wires.iter().copied().min())),
+            HeldShell::Wire { edges } => (1, edges.iter().copied().min()),
             HeldShell::Vertex { vertex } => (2, Some(*vertex)),
         })
         .collect();
@@ -730,6 +730,9 @@ mod tests {
         fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
             self.0.kind().to_held()
         }
+        fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+            self.0.exact()
+        }
     }
 
     /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
@@ -920,6 +923,49 @@ mod tests {
             assert_eq!(plain.edge_faces(0), crate::history::faces_of(&record.edges[0]), "{what}");
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
         }
+    }
+
+    /// A kernel that gives a record's topology in its own ids and order, and no record: its
+    /// export fails.
+    #[derive(Debug)]
+    struct Unexported(Brep);
+
+    impl solidcraft_kernel_api::HeldBody for Unexported {
+        fn backend(&self) -> solidcraft_kernel_api::BackendId {
+            solidcraft_kernel_api::BackendId("unexported")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+            Err(solidcraft_kernel_api::BackendError::Exchange("no record here".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
+            Some(Ok(scrambled(&of_record(&self.0))))
+        }
+    }
+
+    /// A query its kernel does not answer reads the record; when the record cannot be made, the
+    /// query is refused with why, not answered from the empty record standing in for it.
+    #[test]
+    fn a_query_whose_record_cannot_be_made_is_refused_with_why() {
+        let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        fn refused<T>(r: &crate::Result<T>) -> bool {
+            r.as_ref().is_err_and(|e| e.to_string().contains("no record here"))
+        }
+        let held = || crate::Body::held(std::sync::Arc::new(Unexported(boxed.record().clone())));
+        let probe = Vec3::new(3.0, -4.0, 5.0);
+        // Each on a body whose record was never made: the query's own read makes it, and fails.
+        let middle = crate::curvature_comb::edge_middle(&held(), 0);
+        assert!(refused(&middle), "{middle:?}");
+        let distance = crate::curvature_comb::edge_distance(&held(), 0, probe);
+        assert!(refused(&distance), "{distance:?}");
+        let near = crate::curvature_comb::comb_edge_near(&held(), probe);
+        assert!(refused(&near), "{near:?}");
+        // And on one whose record was made and failed before it was asked.
+        let read = held();
+        assert!(read.record().edges.is_empty());
+        assert!(refused(&crate::curvature_comb::edge_middle(&read, 0)));
     }
 
     #[test]

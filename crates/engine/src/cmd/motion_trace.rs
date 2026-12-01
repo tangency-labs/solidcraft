@@ -226,7 +226,7 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     // A plan fills unkeyed coordinates from the current pose. They belong to the retained
     // branch seed instead; normalizing the small value vectors avoids copying the document
     // merely to check whether a cached trace is still valid.
-    let mut ends = [plan(s, 0, n), plan(s, n - 1, n)];
+    let mut ends = [plan(s, 0, n)?, plan(s, n - 1, n)?];
     for end in &mut ends {
         for (id, values) in end {
             if let Some(seed) = seeds.get(id) {
