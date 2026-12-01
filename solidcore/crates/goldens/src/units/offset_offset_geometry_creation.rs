@@ -4889,16 +4889,15 @@ mod tests {
                 // the refusal comes after the op has moved the edges (as gen0163's does), so
                 // the unchanged-edges checks below are for the early refusals only
                 continue;
-            } else {
-                let Some(Reason::Offset(OffsetFailure::ExtendedCurveOffDomain { outside, .. })) =
-                    e.failure().map(|f| &f.reason)
-                else {
-                    panic!("{name} op {at}: not the off-domain refusal: {e}");
-                };
-                // a domain miss, not noise at the boundary (the UV point tolerance that decides
-                // "inside" is 1e-6 times one plus the point's largest coordinate)
-                assert!(*outside >= 1.0, "{name} op {at}: outside {outside:e}");
             }
+            let Some(Reason::Offset(OffsetFailure::ExtendedCurveOffDomain { outside, .. })) =
+                e.failure().map(|f| &f.reason)
+            else {
+                panic!("{name} op {at}: not the off-domain refusal: {e}");
+            };
+            // a domain miss, not noise at the boundary (the UV point tolerance that decides
+            // "inside" is 1e-6 times one plus the point's largest coordinate)
+            assert!(*outside >= 1.0, "{name} op {at}: outside {outside:e}");
             let after = state(&two);
             assert!(
                 before.len() == after.len()
