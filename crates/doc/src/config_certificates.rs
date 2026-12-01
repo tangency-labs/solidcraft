@@ -2,7 +2,7 @@
 use crate::{DocError, Document, FeatureKind, ModelBody, Result, SolvedSketch};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::{Seg2, Vec2, Vec3};
+use solidcraft_kernel::api::{Seg2, Vec2, Vec3};
 
 fn valid_signature(outer: &[String], holes: &[Vec<String>]) -> bool {
     let valid = |ids: &[String]| {
@@ -1265,6 +1265,7 @@ mod tests {
                     height: "30".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Base"),
             )
@@ -1334,6 +1335,7 @@ mod tests {
                     height: "30".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Base"),
             )
@@ -1421,6 +1423,7 @@ mod tests {
                     height: "30".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Base"),
             )
