@@ -1,7 +1,7 @@
 {
   "en": {
     "Align points": "Align points",
-    "ui.surface_blend_align_tip": "Optional: a point each end leaves towards, first for the From edges, then for the To edges. Give them when the faces at the edges do not say which way the blend leaves."
+    "ui.surface_blend_align_tip": "Optional: a point each end leaves toward, first for the From edges, then for the To edges. Give them when the faces at the edges do not say which way the blend leaves."
   },
   "ar": {
     "Align points": "نقاط المحاذاة",
