@@ -5308,6 +5308,13 @@ impl Renderer {
         self.prepare_timed(device, queue, encoder, frame, false);
     }
 
+    /// [`Renderer::prepare`] into an explicit retained view `slot` so capture sequences keep their
+    /// uploaded geometry separate from view `0` and from each other.
+    pub(crate) fn prepare_slot(&mut self, slot: u64, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
+        self.activate(slot);
+        self.prepare_timed(device, queue, encoder, frame, false);
+    }
+
     /// [`Renderer::prepare`] for one of several views drawn in the same window (tiles): `slot`
     /// names the view, and its picture is kept apart from the others'. The view is drawn
     /// offscreen in a submission of its own, because the uniform, the culling and the glass

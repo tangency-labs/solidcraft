@@ -2803,7 +2803,7 @@ pub(super) fn exact_box(body: &Body) -> Option<Aabb3> {
     #[cfg(test)]
     cost_tests::count(|c| c.tight_boxes += 1);
     let b = body.exact_bounds().ok()?;
-    (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then(|| b.inflated(2.0 * body.record().tolerance + 1e-6))
+    (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then(|| b.inflated(2.0 * body.tolerance() + 1e-6))
 }
 
 /// Whether every tool of `reach` lies inside `mb`: its box is inside the box of the
@@ -2820,7 +2820,7 @@ pub(super) fn tools_inside(mb: &ModelBody, reach: &[Option<Aabb3>]) -> bool {
     if b.is_empty() || !b.min.is_finite() || !b.max.is_finite() {
         return false;
     }
-    let b = b.inflated(2.0 * mb.body.record().tolerance + 1e-6);
+    let b = b.inflated(2.0 * mb.body.tolerance() + 1e-6);
     reach.iter().flatten().all(|tool| b.contains(tool.min) && b.contains(tool.max))
 }
 
@@ -2830,11 +2830,11 @@ pub(super) fn tools_inside(mb: &ModelBody, reach: &[Option<Aabb3>]) -> bool {
 /// through a wall of a rounded spline body reaches out of its mesh box ([`tools_inside`]), and
 /// measuring that body's exact box took the kernel over a minute for each of its holes.
 pub(super) fn tools_meet_vertices(mb: &ModelBody, reach: &[Option<Aabb3>]) -> bool {
-    let b: Aabb3 = mb.body.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+    let b: Aabb3 = (0..mb.body.topology().vertex_count()).filter_map(|v| mb.body.vertex_point(v)).collect();
     if b.is_empty() || !b.min.is_finite() || !b.max.is_finite() {
         return false;
     }
-    let b = b.inflated(2.0 * mb.body.record().tolerance + 1e-6);
+    let b = b.inflated(2.0 * mb.body.tolerance() + 1e-6);
     reach.iter().flatten().any(|tool| b.meets(tool))
 }
 
@@ -2899,7 +2899,7 @@ pub(super) fn tools_may_cover(body: &Body, tools: &[Traced]) -> bool {
         let Some(b) = exact_box(&t.body) else { return true };
         hull = hull.union(&b);
     }
-    let hull = hull.inflated(2.0 * body.record().tolerance);
+    let hull = hull.inflated(2.0 * body.tolerance());
     match body.exact_bounds() {
         Ok(b) if !b.is_empty() && b.min.is_finite() && b.max.is_finite() => hull.contains(b.min) && hull.contains(b.max),
         _ => true,

@@ -81,7 +81,8 @@ in `designation`, using the same text expressions as `sketch.text`. For example,
 `size_name` with `parameters.add`, `unit: "text"`, and `expression: "M5"`, then pass
 `designation: "size_name"`. The thread keeps the expression and evaluates it on every
 rebuild. Changing the parameter to `M6`, including through a configuration row, changes
-the thread to M6. Expressions such as `"'M' + number(size, 0)"` work too. A literal
+the thread to M6. Expressions such as `"'M' + number(size, 0)"` work too, and `number()` also takes a
+number expression, such as `"'M' + number(max(m_left, 2 mm) / (1 mm), 0)"`. A literal
 such as `"M8x1"` keeps its existing meaning. An unknown evaluated size is refused with
 the evaluated text in the existing error message. The cylindrical face must still fit
 the selected size.
