@@ -401,8 +401,10 @@ impl Assembly<'_> {
     /// winding round it, in the middle of the widest stretch of u the face leaves free, or at the
     /// face's own seam where it goes once round bounded by one: the face's pcurves then run inside
     /// the surface's knots, as a kernel's trims have to (one crossing the start had its pcurve
-    /// clamped there, mm off its edge). Exact ([`restarted`]). Returns how many surfaces were
-    /// started anew.
+    /// clamped there, mm off its edge). A face that winds round it is started anew only where one
+    /// of its other loops lies across the start, in the middle of the widest stretch those loops
+    /// leave free: the seam it is given runs along the start (`band_seam`), and would run through
+    /// that loop. Exact ([`restarted`]). Returns how many surfaces were started anew.
     pub(crate) fn start_splines_clear_of_faces(&mut self) -> R<usize> {
         let mut turned = 0;
         for fi in 0..self.faces.len() {
@@ -419,9 +421,12 @@ impl Assembly<'_> {
             // widest loop bounds the face, with the seam it has: an edge it uses twice.
             let mut widest: Option<(f64, f64, Option<u32>)> = None;
             let mut winds = false;
+            // The reach of each loop that does not wind round: a hole in a face that does.
+            let mut holes: Vec<[f64; 2]> = Vec::new();
             for l in &face.loops {
                 let Bound::Edges(es) = l else { continue };
-                winds |= self.winding(&eval, es, [Some(period), None], &poles)?[0] != 0;
+                let round = self.winding(&eval, es, [Some(period), None], &poles)?[0] != 0;
+                winds |= round;
                 let seam = es.iter().enumerate().find_map(|(i, &(e, _))| es.get(i + 1..)?.iter().any(|&(f, _)| f == e).then_some(e));
                 let mut last: Option<f64> = None;
                 let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -437,6 +442,9 @@ impl Assembly<'_> {
                         last = Some(u);
                     }
                 }
+                if !round && lo <= hi {
+                    holes.push([lo, hi]);
+                }
                 if hi - lo > widest.map_or(f64::NEG_INFINITY, |(a, b, _)| b - a) {
                     widest = Some((lo, hi, seam));
                 }
@@ -444,13 +452,25 @@ impl Assembly<'_> {
             let Some((lo, hi, seam)) = widest else { continue };
             // Across the start: a whole number of periods from it lies inside the reach, clear of
             // its ends (a face that only meets the start there runs inside the knots already).
-            let start = u0 + ((hi - u0) / period).floor() * period;
             let clear = 1e-9 * period;
-            let crossing = hi - start > clear && start - lo > clear;
-            if winds {
-                continue;
-            }
-            let at = if hi - lo < period {
+            let across = |lo: f64, hi: f64| {
+                let start = u0 + ((hi - u0) / period).floor() * period;
+                hi - start > clear && start - lo > clear
+            };
+            let crossing = across(lo, hi);
+            let at = if winds {
+                // A face that winds round is the seams' to handle: its seam runs along the
+                // start, the one place a spline has for it. A hole of the face across the start
+                // would be cut in two by that seam (its edges ran over the seam, no trim of
+                // theirs fitted the knots, and the face was left out), so the surface starts in
+                // the middle of the widest stretch the holes leave free. Where no hole lies
+                // across the start, or the holes leave no stretch free, it stays as written.
+                if !holes.iter().any(|&[lo, hi]| across(lo, hi)) {
+                    continue;
+                }
+                let Some(at) = super::reseam::gap_middle_of(&holes, [u0, u0 + period]) else { continue };
+                at
+            } else if hi - lo < period {
                 if !crossing {
                     continue;
                 }
