@@ -3947,29 +3947,38 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
         if lo <= param_inside && param_inside < hi {
             // Not upstream: a split where the curve only touches a side of the domain (an
             // arc whose apex lies on it) does not leave the domain, so it does not bound the
-            // piece: a neighbouring piece on the same side of the boundary as this one
-            // belongs to it. The touch's two splits bracket a sliver around the apex, and
-            // taking the sliver alone left a curve of no length (a half circle's edge became
-            // a point, and the body a chord polygon).
-            let side = |a: f64, b: f64| -> Result<bool> {
-                let mid = uv_curve.evaluate_point(k, 0.5 * (a + b))?;
-                Ok(trim_domain
-                    .contains_point_dist(Point2::new(mid.x, mid.y), scaled_zero)
-                    .0)
+            // piece: a neighbouring piece that lies wholly inside the domain, as this one
+            // does, belongs to it. The touch's two splits bracket a sliver around the apex,
+            // and taking the sliver alone left a curve of no length (a half circle's edge
+            // became a point, and the body a chord polygon). "Wholly inside" is checked at
+            // both ends and three points between: a piece whose midpoint alone is within the
+            // tolerance can still run outside, and is kept as it was, never joined.
+            let inside = |a: f64, b: f64| -> Result<bool> {
+                for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let q = uv_curve.evaluate_point(k, a + t * (b - a))?;
+                    if !trim_domain
+                        .contains_point_dist(Point2::new(q.x, q.y), scaled_zero)
+                        .0
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             };
-            let own = side(lo, hi)?;
             let (mut first, mut last) = (lo, hi);
-            for &before in segments.get(..at).unwrap_or_default().iter().rev() {
-                if side(before, first)? != own {
-                    break;
+            if inside(lo, hi)? {
+                for &before in segments.get(..at).unwrap_or_default().iter().rev() {
+                    if !inside(before, first)? {
+                        break;
+                    }
+                    first = before;
                 }
-                first = before;
-            }
-            for &after in segments.get(at + 2..).unwrap_or_default() {
-                if side(last, after)? != own {
-                    break;
+                for &after in segments.get(at + 2..).unwrap_or_default() {
+                    if !inside(last, after)? {
+                        break;
+                    }
+                    last = after;
                 }
-                last = after;
             }
             let mut ivl = Extent1d::new();
             ivl.set_min_max(first, last)?;
