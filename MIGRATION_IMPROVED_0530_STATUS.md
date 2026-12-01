@@ -70,7 +70,7 @@ Changed files:
 
 Added tests for point-on-plane placement, point-to-point coincidence, remaining DOF, corner mapping and rejection of an offset on point-to-point Mate.
 
-### 3. Mate — Rigid Subassemblies
+### 4. Mate — Rigid Subassemblies
 
 Adds `rigid_subassemblies?: bool` to `assembly.constraint.create`.
 
