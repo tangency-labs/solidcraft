@@ -2306,6 +2306,65 @@ fn place_pills(chat: &mut AgentChat, text: String) -> (String, Context) {
     (text, context)
 }
 
+/// Active composer pills currently referenced in `chat.input`, deduplicated in reading order and
+/// renumbered `1..N`. Pills whose marker was deleted from the input box are excluded.
+fn active_composer_pills(chat: &AgentChat) -> Vec<(u32, &Pill)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for span in pills::spans(&chat.input) {
+        if !seen.insert(span.id) {
+            continue;
+        }
+        if let Some(pill) = chat.pills.iter().find(|p| p.id == span.id && !p.context.is_empty()) {
+            let new_id = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
+            out.push((new_id, pill));
+        }
+    }
+    out
+}
+
+/// Text block describing the validated, active composer context pills for external MCP callers,
+/// or `None` when no referenced non-empty pill exists.
+pub(crate) fn composer_context_block(app: &SolveApp) -> Option<String> {
+    let pills = active_composer_pills(&app.agent_chat);
+    if pills.is_empty() {
+        return None;
+    }
+    let mut context = Context::default();
+    for (new_id, pill) in pills {
+        context.merge(pill.context.clone().in_group(new_id, &pill.label));
+    }
+    let block = context.prompt_block();
+    (!block.is_empty()).then(|| format!("Picked context in Assistant composer:\n{block}"))
+}
+
+/// Structured JSON entries for the validated, active composer context pills, renumbered `1..N` in
+/// reading order.
+pub(crate) fn composer_context_json(app: &SolveApp) -> Vec<Value> {
+    active_composer_pills(&app.agent_chat)
+        .into_iter()
+        .map(|(new_id, pill)| {
+            let items: Vec<Value> = pill
+                .context
+                .items
+                .iter()
+                .map(|i| {
+                    json!({
+                        "label": i.label,
+                        "detail": i.detail,
+                        "names": i.names,
+                    })
+                })
+                .collect();
+            json!({
+                "id": new_id,
+                "label": pill.label,
+                "items": items,
+            })
+        })
+        .collect()
+}
+
 /// Send what the user typed: now if the agent is ready, queued behind the running message if it
 /// is working, else once it is ready (starting it if needed).
 pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {

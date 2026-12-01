@@ -804,8 +804,9 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
             None => run(app, None),
         };
     }
+    let in_chat_turn = req.chat_turn.is_some();
     if scope.is_none() && level.is_none() {
-        return dispatch(app, ctx, &req.method, &req.params);
+        return dispatch(app, ctx, &req.method, &req.params, in_chat_turn);
     }
     let mut p = req.params.clone();
     if let Some(o) = p.as_object_mut() {
@@ -814,8 +815,8 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         o.remove("param_check");
     }
     let run = |app: &mut SolveApp| match level {
-        Some(level) => dispatch_checked(app, ctx, &req.method, &p, level),
-        None => dispatch(app, ctx, &req.method, &p),
+        Some(level) => dispatch_checked(app, ctx, &req.method, &p, level, in_chat_turn),
+        None => dispatch(app, ctx, &req.method, &p, in_chat_turn),
     };
     match scope {
         Some(scope) => vfs::scoped(Some(scope), || run(app)),
@@ -839,13 +840,13 @@ pub(crate) fn request_param_check(method: &str, params: &Value) -> Result<Option
 /// `dispatch` of an `engine.execute`, `engine.batch` or `engine.script` with its commands checked
 /// at `level`, echoed in the reply as `param_check`, so a client can tell an app that checked
 /// from an older one that ignored the field. The session goes back to its own level afterwards.
-fn dispatch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck) -> Outcome {
+fn dispatch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck, in_chat_turn: bool) -> Outcome {
     let mut out = if switches_design(p).is_some() {
-        switch_checked(app, ctx, method, p, level)
+        switch_checked(app, ctx, method, p, level, in_chat_turn)
     } else {
         let own = app.session.param_check;
         app.session.param_check = level;
-        let out = dispatch(app, ctx, method, p);
+        let out = dispatch(app, ctx, method, p, in_chat_turn);
         app.session.param_check = own;
         out
     };
@@ -857,12 +858,12 @@ fn dispatch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &V
 
 /// A command that switches to another design, checked at `level` before it runs: it runs at the
 /// app's own level, since the session it leaves and the one it brings in each keep theirs.
-fn switch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck) -> Outcome {
+fn switch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck, in_chat_turn: bool) -> Outcome {
     let warnings = match contract_check_before_run(command(p).unwrap_or_default(), p.get("params").unwrap_or(&Value::Null), level) {
         Ok(warnings) => warnings,
         Err(e) => return err(e),
     };
-    let mut out = dispatch(app, ctx, method, p);
+    let mut out = dispatch(app, ctx, method, p, in_chat_turn);
     if let Outcome::Done(v) = &mut out {
         add_param_warnings(v, warnings);
     }
@@ -898,7 +899,29 @@ fn with<T: DeserializeOwned>(p: &Value, f: impl FnOnce(T) -> Outcome) -> Outcome
     }
 }
 
-fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) -> Outcome {
+/// Active viewport selection plus (for external callers only) any validated, referenced pills in
+/// the Assistant composer.
+fn document_selection(app: &mut SolveApp, in_chat_turn: bool) -> Value {
+    let viewport = solidcraft_engine::selection_context::selection_reply(&mut app.session);
+    if in_chat_turn {
+        return json!({"selection": viewport});
+    }
+    let picked = crate::agent_chat::composer_context_block(app);
+    match (viewport, picked) {
+        (None, None) => json!({"selection": null}),
+        (Some(v), None) => json!({"selection": v}),
+        (None, Some(p)) => json!({
+            "selection": p,
+            "picked_context": crate::agent_chat::composer_context_json(app),
+        }),
+        (Some(v), Some(p)) => json!({
+            "selection": format!("{v}\n\n{p}"),
+            "picked_context": crate::agent_chat::composer_context_json(app),
+        }),
+    }
+}
+
+fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in_chat_turn: bool) -> Outcome {
     crate::render_workspace::sync_backend(app);
     match method {
         "ui.blur" => ui_blur(app, ctx, p),
@@ -927,7 +950,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         "document.inspect" => wrap(app.session.execute("document.inspect", p).map_err(|e| e.to_string())),
         "document.revision" => wrap(app.session.execute("document.revision", p).map_err(|e| e.to_string())),
         // What is selected, described for an agent (the MCP server adds it to every reply).
-        "document.selection" => ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(&mut app.session)})),
+        "document.selection" => ok(document_selection(app, in_chat_turn)),
         // A host that keeps the files itself (an editing embed, #8517).
         "document.export" => wrap(crate::documents::export(app)),
         "document.import" => wrap(crate::documents::import(app, p)),
@@ -5739,5 +5762,114 @@ pub(crate) mod tests {
         h.call("ui.view", json!({"view": "front"}));
         let reply = h.call("ui.view", json!({"view": "home"}));
         assert_eq!(reply["result"]["frame"], serde_json::to_value(h.app.session.doc.view_frame).unwrap(), "{reply}");
+    }
+
+    /// External `document.selection` calls expose validated, active composer context pills (even
+    /// when the 3D viewport selection is empty), omit removed pills, deduplicate in reading order,
+    /// and never leak unsent drafts to `chat_turn: Some(...)` callers.
+    #[test]
+    fn document_selection_exposes_active_composer_pills_to_external_callers_only() {
+        use solidcraft_engine::Sel;
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Body1"})).expect("a box");
+        let face = h.app.session.execute("model.faces", &json!({"body": "Body1"})).expect("faces")["faces"][0].clone();
+        let edge = h.app.session.execute("model.edges", &json!({"body": "Body1"})).expect("edges")["edges"][0].clone();
+        let face_name = face["name"].as_str().expect("face name").to_string();
+        let edge_name = edge["name"].as_str().expect("edge name").to_string();
+        let vec3 = |v: &Value| solidcore_record::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0));
+        let face_sel = Sel::Face { body: "Body1".into(), index: face["index"].as_u64().unwrap_or(0) as usize, point: vec3(&face["centroid"]) };
+        let edge_sel = Sel::Edge { body: "Body1".into(), index: edge["index"].as_u64().unwrap_or(0) as usize, point: vec3(&edge["mid"]) };
+        let body_sel = Sel::Body { name: "Body1".into() };
+
+        // Empty 3D selection + validated Pick Context pill -> returns picked block & picked_context.
+        h.app.session.selection.clear();
+        crate::agent_chat::start_pick(&mut h.app, Some(0));
+        let mut d = h.app.dialog.take().expect("the picker is open");
+        d.active = 0;
+        d.pick(&h.app.session, face_sel.clone());
+        d.pick(&h.app.session, edge_sel.clone());
+        d.active = 2;
+        d.pick(&h.app.session, body_sel.clone());
+        crate::agent_chat::pick_done(&mut h.app, &d).expect("OK");
+        assert!(h.app.session.selection.is_empty());
+
+        let reply = h.call("document.selection", json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let result = &reply["result"];
+        let block = result["selection"].as_str().expect("selection block");
+        assert!(block.starts_with("Picked context in Assistant composer:\n[Selected in SolidCraft when this message was sent:"), "{block}");
+        assert!(block.contains(&face_name), "{block}");
+        assert!(block.contains(&edge_name), "{block}");
+        assert!(block.contains("Body1"), "{block}");
+        let picked = result["picked_context"].as_array().expect("picked_context array");
+        assert_eq!(picked.len(), 1, "{result}");
+        assert_eq!(picked[0]["id"], 1);
+        assert_eq!(picked[0]["items"].as_array().map(Vec::len), Some(3));
+        assert_eq!(picked[0]["items"][0]["names"], json!([face_name]));
+        assert_eq!(picked[0]["items"][1]["names"], json!([edge_name]));
+        assert_eq!(picked[0]["items"][2]["label"], "Body1");
+
+        // Built-in Assistant mid-turn call (`chat_turn: Some(...)`) must ignore unsent composer draft pills.
+        let (mut turn_req, _rx) = ControlRequest::new("document.selection", json!({}));
+        turn_req.chat_turn = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let Outcome::Done(turn_reply) = handle(&mut h.app, &h.ctx, &turn_req) else {
+            panic!("expected synchronous outcome");
+        };
+        assert_eq!(turn_reply["ok"], true, "{turn_reply}");
+        assert_eq!(turn_reply["result"], json!({"selection": null}), "{turn_reply}");
+
+        // Viewport selection + active composer pill -> combines both for external callers, but only viewport for chat_turn.
+        h.app.session.selection = vec![face_sel.clone()];
+        let combined = h.call("document.selection", json!({}));
+        let combined_text = combined["result"]["selection"].as_str().expect("combined selection");
+        assert!(combined_text.starts_with("[Selected in SolidCraft right now:"), "{combined_text}");
+        assert!(combined_text.contains("\n\nPicked context in Assistant composer:\n"), "{combined_text}");
+        assert!(combined["result"].get("picked_context").is_some(), "{combined}");
+
+        let (mut turn_req2, _rx2) = ControlRequest::new("document.selection", json!({}));
+        turn_req2.chat_turn = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let Outcome::Done(turn_reply2) = handle(&mut h.app, &h.ctx, &turn_req2) else {
+            panic!("expected synchronous outcome");
+        };
+        let turn_text2 = turn_reply2["result"]["selection"].as_str().expect("viewport selection");
+        assert!(turn_text2.starts_with("[Selected in SolidCraft right now:"), "{turn_text2}");
+        assert!(!turn_text2.contains("Picked context in Assistant composer:"), "{turn_text2}");
+        assert!(turn_reply2["result"].get("picked_context").is_none(), "{turn_reply2}");
+        h.app.session.selection.clear();
+
+        // Deleting the pill marker from `chat.input` drops it immediately even if `chat.pills` still holds it.
+        h.app.agent_chat.input = "plain text without pill".into();
+        assert!(!h.app.agent_chat.pills.is_empty());
+        let cleared = h.call("document.selection", json!({}));
+        assert_eq!(cleared["result"], json!({"selection": null}), "{cleared}");
+        assert!(cleared["result"].get("picked_context").is_none(), "{cleared}");
+
+        // Multiple pills: renumbered 1..N in reading order, deduplicated on repeat, unknown markers ignored.
+        h.app.agent_chat.pills.clear();
+        h.app.agent_chat.input = "compare  with ".into();
+        crate::agent_chat::start_pick(&mut h.app, Some(14));
+        let mut d_body = h.app.dialog.take().expect("body picker");
+        d_body.active = 2;
+        d_body.pick(&h.app.session, body_sel);
+        crate::agent_chat::pick_done(&mut h.app, &d_body).expect("OK");
+        let body_id = h.app.agent_chat.pills.last().expect("body pill").id;
+
+        crate::agent_chat::start_pick(&mut h.app, Some(8));
+        let mut d_face = h.app.dialog.take().expect("face picker");
+        d_face.active = 0;
+        d_face.pick(&h.app.session, face_sel);
+        crate::agent_chat::pick_done(&mut h.app, &d_face).expect("OK");
+        let face_id = h.app.agent_chat.pills.last().expect("face pill").id;
+
+        // Repeat the face pill and prepend a stray unknown marker.
+        h.app.agent_chat.input = format!("«99: unknown» {} and «{face_id}: repeat»", h.app.agent_chat.input);
+        let multi = h.call("document.selection", json!({}));
+        let multi_picked = multi["result"]["picked_context"].as_array().expect("two pills");
+        assert_eq!(multi_picked.len(), 2, "{multi}");
+        assert_eq!(multi_picked[0]["id"], 1);
+        assert_eq!(multi_picked[0]["items"][0]["names"], json!([face_name]));
+        assert_eq!(multi_picked[1]["id"], 2);
+        assert_eq!(multi_picked[1]["items"][0]["label"], "Body1");
+        assert_ne!(face_id, body_id);
     }
 }
