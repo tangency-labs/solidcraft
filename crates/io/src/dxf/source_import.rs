@@ -416,9 +416,9 @@ fn project_records(
 /// or when the knots or weights are not a valid spline: the caller imports it as before. (A
 /// piece too big for a sketch spline is left to the sketch import, which draws it as before.)
 fn knotted_pieces(degree: f64, ctrl: &[Vec2], knots: &[f64], weights: &[f64], work: &mut usize) -> Option<Vec<Geom2>> {
-    use solidcore_record::Vec3;
     use solidcraft_geom::bspline::{self, HPoint};
-    let (n, max) = (ctrl.len(), solidcore_record::MAX_BEZIER_DEGREE);
+    use solidcraft_kernel::api::record::Vec3;
+    let (n, max) = (ctrl.len(), solidcraft_kernel::api::record::MAX_BEZIER_DEGREE);
     if !(degree.is_finite() && degree >= 1.0 && degree <= max as f64 && degree.fract() == 0.0) {
         return None;
     }
