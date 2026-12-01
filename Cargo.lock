@@ -4493,6 +4493,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "parasolid-core"
+version = "0.4.0"
+source = "git+https://github.com/monozukuri-ai/parasolid-kit?rev=e3885422b28fdc55e86f2a43ff3cba9cc7692964#e3885422b28fdc55e86f2a43ff3cba9cc7692964"
+
+[[package]]
 name = "pdf-writer"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6443,6 +6448,7 @@ dependencies = [
  "gethostname",
  "gltf",
  "log",
+ "parasolid-core",
  "pdf-writer",
  "pgp",
  "png",
