@@ -999,7 +999,9 @@ fn check_feature_body(body: &Body) -> kernel::Result<()> {
 /// when a candidate built at it: solidcore's own estimate (in `why`) is replaced by the size the
 /// search built, or, when nothing smaller builds, removed and replaced by what the search met
 /// (the smallest candidate's own failure). An estimate no build
-/// confirmed sent ladders the wrong way: it could name a size that is itself refused.
+/// confirmed sent ladders the wrong way: it could name a size that is itself refused. Where
+/// nothing tried builds and the smallest size failed as an operation, no size was shown to be
+/// the cause: the refusal is that failure ([`no_size_builds`]).
 fn with_largest_fit(
     why: String,
     size: &str,
@@ -1015,6 +1017,9 @@ fn with_largest_fit(
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
             kernel::KernelError::TooLarge(format!("{why}; {}", kernel::largest_fit_note(size, largest)))
         }
+        Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
+            no_size_builds(&format!("no {size} tried builds ({tried} tried, down to {} mm)", show_mm(at)), m)
+        }
         // The search samples sizes and building is not monotone in the size, so it says what it
         // tried, not that nothing smaller builds.
         Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => kernel::KernelError::TooLarge(format!(
@@ -1029,6 +1034,13 @@ fn with_largest_fit(
             kernel::KernelError::TooLarge(format!("{}; a smaller {size} fails otherwise: {e}", kernel::without_fit_note(&why)))
         }
     }
+}
+
+/// A blend refused as too large whose search for a smaller size built nothing, the smallest size
+/// tried failing as an operation (`failure`): that failure after what was `tried`, not a refusal
+/// as too large, which would send users after smaller sizes that fail too (solidcore#3328).
+fn no_size_builds(tried: &str, failure: String) -> kernel::KernelError {
+    kernel::KernelError::Failed(format!("{tried}: {failure}"))
 }
 
 /// `why` without the largest size that fits it names when that size is not one a blend can
@@ -9028,6 +9040,17 @@ mod largest_fit_tests {
         assert!(!e.contains("no smaller"), "{e}");
         assert!(e.contains("none of the 14 sizes tried builds (the smallest, 0.001 mm: "), "{e}");
         assert!(e.contains("the trim leaks"), "{e}");
+    }
+
+    /// solidcore#3328: nothing tried builds and the smallest size fails as an operation. No size
+    /// was shown to be the cause, so the refusal is that failure, not a refusal as too large.
+    #[test]
+    fn a_failure_at_every_size_tried_is_that_failure_not_too_large() {
+        let failure = "the blend failed (status 1001): Fillet Surface Computation Failure";
+        let e = with_largest_fit(WHY.into(), "distance", || {
+            Ok(kernel::FitSearch { found: None, smallest_refused: Some((0.0001, kernel::KernelError::Failed(failure.into()))), tried: 18 })
+        });
+        assert_eq!(e, kernel::KernelError::Failed(format!("no distance tried builds (18 tried, down to 0.0001 mm): {failure}")));
     }
 
     /// A candidate failing for another reason stops the search: that reason is said, not the
@@ -21583,6 +21606,10 @@ fn chamfer_with(
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
                     },
+                    Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
+                        let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
+                        return Err(no_size_builds(&tried, m).into());
+                    }
                     Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
                         "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",
                         show_mm(at),
