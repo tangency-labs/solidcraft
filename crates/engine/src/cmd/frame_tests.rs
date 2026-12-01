@@ -10765,3 +10765,26 @@ fn a_slanted_leg_fitted_onto_a_frame_corner_ends_flush_with_its_underside() {
     let low = leg.iter().map(|b| b.2[2]).fold(f64::INFINITY, f64::min);
     assert!((low + 50.0).abs() < 1e-6, "the leg reaches z = {low}: {bs:?}");
 }
+
+/// A 150 mm round tube (Auto, Fit Ends) coming down from (-700, 1300, 1180) onto the frame's corner
+/// at (600, 0), as much from the side as from above: nothing of it is left past the corner's
+/// underside (z = -50) or its outer faces (x = 625, y = -25), whichever it meets first.
+#[test]
+fn a_tube_coming_onto_a_frame_corner_from_the_side_stays_inside_its_outer_faces() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Brace"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[-700, 1300, 1180], [600, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 150, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Brace", "profile": tube, "corner": "auto", "fit_ends": true, "body_name": "Brace"}));
+    let bs = bodies(&mut s);
+    let brace: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Brace")).collect();
+    assert!(!brace.is_empty(), "{bs:?}");
+    for b in &brace {
+        assert!(b.2[2] > -50.0 - 1e-6 && b.3[0] < 625.0 + 1e-6 && b.2[1] > -25.0 - 1e-6, "{} runs out of the frame: {bs:?}", b.0);
+    }
+}
