@@ -4,6 +4,7 @@
 //! farther along than the face's own body does.
 
 use crate::geom::vector3d::{Point3, Vec3};
+use crate::math::det;
 
 /// A surface carried on without end, as a face's analytic surface gives it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +50,121 @@ pub enum Carried {
         /// The tube's radius.
         minor: f64,
     },
+    /// A torus with its axis: the levels are where each line truly meets it (up to four), not the
+    /// span of its bounding sphere that [`Carried::Torus`] gives.
+    TorusAbout {
+        /// The centre.
+        center: Point3,
+        /// The axis direction (unit).
+        axis: Vec3,
+        /// The distance from the centre to the middle of the tube.
+        major: f64,
+        /// The tube's radius.
+        minor: f64,
+    },
+}
+
+/// The value of the polynomial with coefficients `c` (lowest degree first) at `t`, and the sum of
+/// the sizes of its terms there (what its rounding error is measured against).
+fn evaluate(c: &[f64], t: f64) -> (f64, f64) {
+    c.iter()
+        .rev()
+        .fold((0.0, 0.0), |(v, m), k| (v * t + k, m * t.abs() + k.abs()))
+}
+
+/// The real roots of the polynomial with coefficients `c` (lowest degree first), sorted, a double
+/// root once: between two roots of the derivative lies at most one root, so each is bracketed and
+/// bisected; a derivative root where the polynomial is zero to its rounding is a double root.
+fn real_roots(c: &[f64]) -> Vec<f64> {
+    let top = c.iter().fold(0.0_f64, |m, k| m.max(k.abs()));
+    let degree = c.iter().rposition(|k| k.abs() > 1e-14 * top);
+    let Some(degree) = degree.filter(|_| top > 0.0) else {
+        return Vec::new();
+    };
+    let Some(c) = c.get(..=degree) else {
+        return Vec::new();
+    };
+    match c {
+        [_] => return Vec::new(),
+        [c0, c1] => return vec![-c0 / c1],
+        [c0, c1, c2] => {
+            let disc = c1 * c1 - 4.0 * c2 * c0;
+            if disc < -1e-14 * c1 * c1 {
+                return Vec::new();
+            }
+            let root = disc.max(0.0).sqrt();
+            let q = -0.5 * (c1 + c1.signum() * root);
+            let mut out = if q == 0.0 {
+                vec![0.0]
+            } else {
+                vec![q / c2, c0 / q]
+            };
+            out.sort_by(f64::total_cmp);
+            out.dedup_by(|p, q| (*p - *q).abs() <= 1e-12 * (1.0 + p.abs()));
+            return out;
+        }
+        _ => {}
+    }
+    let derivative: Vec<f64> = c
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, k)| k * i as f64)
+        .collect();
+    let critical = real_roots(&derivative);
+    let Some((lead, rest)) = c.split_last() else {
+        return Vec::new();
+    };
+    let bound = 1.0 + rest.iter().fold(0.0_f64, |m, k| m.max((k / lead).abs()));
+    let mut edges = vec![-bound];
+    edges.extend(critical.iter().copied().filter(|x| x.abs() < bound));
+    edges.push(bound);
+    let mut out = Vec::new();
+    for x in critical.iter().copied() {
+        let (v, size) = evaluate(c, x);
+        if v.abs() <= 1e-12 * size {
+            out.push(x);
+        }
+    }
+    for pair in edges.windows(2) {
+        let &[mut lo, mut hi] = pair else { continue };
+        let (flo, fhi) = (evaluate(c, lo).0, evaluate(c, hi).0);
+        if flo == 0.0 || fhi == 0.0 || (flo < 0.0) == (fhi < 0.0) {
+            continue;
+        }
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if mid == lo || mid == hi {
+                break;
+            }
+            if (evaluate(c, mid).0 < 0.0) == (flo < 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        out.push(0.5 * (lo + hi));
+    }
+    out.sort_by(f64::total_cmp);
+    out.dedup_by(|p, q| (*p - *q).abs() <= 1e-9 * (1.0 + p.abs()));
+    out
+}
+
+/// The levels along the unit `n` where the line from `w` (relative to the torus's centre) meets the
+/// torus about the unit `axis` with the radii `major` and `minor`: the roots of
+/// `(|P|^2 + R^2 - r^2)^2 = 4 R^2 (|P|^2 - (P . axis)^2)` for `P = w + t n`.
+fn torus_roots(w: Vec3, n: Vec3, axis: Vec3, major: f64, minor: f64, out: &mut Vec<f64>) {
+    let (s, p, m) = (w.dot(n), w.dot(axis), n.dot(axis));
+    let a0 = w.dot(w) + major * major - minor * minor;
+    let r4 = 4.0 * major * major;
+    let c = [
+        a0 * a0 - r4 * (w.dot(w) - p * p),
+        4.0 * s * a0 - 2.0 * r4 * (s - p * m),
+        4.0 * s * s + 2.0 * a0 - r4 * (1.0 - m * m),
+        4.0 * s,
+        1.0,
+    ];
+    out.extend(real_roots(&c));
 }
 
 /// The roots `t` of `a t^2 + 2 b t + c`, pushed on `out`. `a` is a product of unit directions, so
@@ -76,8 +192,8 @@ fn roots(a: f64, b: f64, c: f64, out: &mut Vec<f64>) {
 
 /// The levels `t` along the unit normal of the plane through `plane_origin` spanned by `plane_x`
 /// and `plane_y` where the line through each of `points` (in that plane) along the normal meets
-/// `surface` carried on without end, at most (a torus: the span of its bounding sphere, which
-/// holds every meeting): where an extrusion over those points must run to reach it. `None`
+/// `surface` carried on without end, at most (a [`Carried::Torus`]: the span of its bounding sphere,
+/// which holds every meeting; a [`Carried::TorusAbout`]: the meetings themselves): where an extrusion over those points must run to reach it. `None`
 /// for axes that do not span a plane.
 #[must_use]
 pub fn extended_levels(
@@ -115,13 +231,13 @@ pub fn extended_levels(
             axis,
             half_angle,
         } => {
-            let c2 = half_angle.cos().powi(2);
+            let c2 = det::powi(det::cos(half_angle), 2);
             for q in points {
                 let w = *q - apex;
                 roots(
-                    n.dot(axis).powi(2) - c2,
+                    det::powi(n.dot(axis), 2) - c2,
                     w.dot(axis) * n.dot(axis) - c2 * w.dot(n),
-                    w.dot(axis).powi(2) - c2 * w.dot(w),
+                    det::powi(w.dot(axis), 2) - c2 * w.dot(w),
                     &mut out,
                 );
             }
@@ -139,6 +255,16 @@ pub fn extended_levels(
         } => {
             let h = (center - plane_origin).dot(n);
             out.extend([h - major - minor, h + major + minor]);
+        }
+        Carried::TorusAbout {
+            center,
+            axis,
+            major,
+            minor,
+        } => {
+            for q in points {
+                torus_roots(*q - center, n, axis, major, minor, &mut out);
+            }
         }
     }
     out.retain(|t| t.is_finite());
@@ -289,5 +415,53 @@ mod tests {
             &p
         )
         .is_none());
+    }
+
+    /// A torus about Z with R 20 and r 6, its centre at the origin: the line up from over (20, 0) meets
+    /// the tube at 6 and -6; over (20, 7), at radius sqrt(449), the tube's top is
+    /// sqrt(36 - (sqrt(449) - 20)^2); over the axis there is no meeting, and a horizontal line along X
+    /// at height 3 through the tube's middle at (20, 0) meets it at 20 -+ sqrt(36 - 9) and
+    /// -20 -+ sqrt(27) from its start at the origin.
+    #[test]
+    fn a_line_meets_a_torus_where_the_tube_is() {
+        let torus = Carried::TorusAbout {
+            center: O,
+            axis: Z,
+            major: 20.0,
+            minor: 6.0,
+        };
+        let over = |x: f64, y: f64, z: f64, plane: (Vec3, Vec3)| {
+            let mut v = extended_levels(&torus, O, plane.0, plane.1, &[Vec3 { x, y, z }])
+                .unwrap_or_default();
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let up = over(20.0, 0.0, 0.0, (X, Y));
+        assert!(
+            up.len() == 2 && (up[0] + 6.0).abs() < 1e-9 && (up[1] - 6.0).abs() < 1e-9,
+            "{up:?}"
+        );
+        let radius = 449.0_f64.sqrt();
+        let top = (36.0 - (radius - 20.0) * (radius - 20.0)).sqrt();
+        let moved = over(20.0, 7.0, 0.0, (X, Y));
+        assert!(
+            moved.len() == 2 && (moved[0] + top).abs() < 1e-9 && (moved[1] - top).abs() < 1e-9,
+            "{moved:?}"
+        );
+        assert!(over(0.0, 0.0, 0.0, (X, Y)).is_empty());
+        // Along X (the plane's normal), from (0, 0, 3): the tube spans 20 +- sqrt(27) and -20 +- sqrt(27).
+        let across = over(0.0, 0.0, 3.0, (Y, Z));
+        let reach = 27.0_f64.sqrt();
+        let want = [-20.0 - reach, -20.0 + reach, 20.0 - reach, 20.0 + reach];
+        assert!(
+            across.len() == 4 && across.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{across:?}"
+        );
+        // Along X at the height of the tube's top, 6: it only touches the tube, at x = -20 and 20.
+        let touch = over(0.0, 0.0, 6.0, (Y, Z));
+        assert!(
+            touch.len() == 2 && (touch[0] + 20.0).abs() < 1e-6 && (touch[1] - 20.0).abs() < 1e-6,
+            "{touch:?}"
+        );
     }
 }

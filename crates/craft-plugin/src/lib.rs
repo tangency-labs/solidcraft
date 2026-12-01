@@ -17,12 +17,9 @@ pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 /// An importer's component may be larger: a real converter measured 28 to 42 MB (RFC 0002).
 pub const MAX_IMPORTER_COMPONENT_BYTES: usize = 64 * 1024 * 1024;
-/// The most one `source.read` or `design.write` call moves.
+/// The most one `source.read` or `design.write` call moves. An import as a whole has no byte
+/// limit: the file the user chose is read, and the design written, whatever their size.
 pub const MAX_IMPORT_CHUNK_BYTES: usize = 1024 * 1024;
-/// The most an importer reads in one call: the file being imported and the files beside it.
-pub const MAX_IMPORT_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
-/// The largest design an importer may write.
-pub const MAX_IMPORT_DESIGN_BYTES: usize = 256 * 1024 * 1024;
 /// The largest file an exporter may return (RFC 0015 §4: 256 MiB output).
 pub const MAX_EXPORT_FILE_BYTES: usize = 256 * 1024 * 1024;
 /// Default host deadline ceilings; users may approve larger guest compute budgets.
@@ -170,8 +167,8 @@ pub enum HostError {
     #[error("{}", over_ceiling(limit, *requested, *allowed))]
     OverCeiling { limit: String, requested: u64, allowed: u64 },
     /// The plugin ran into one of its budgets and was stopped. `limit` is `fuel`, `memory_mib`,
-    /// `host_calls`, `deadline_ms` or `stack_kib` (the manifest's own budgets) or `design_mib` (the most an
-    /// importer may hand over); `allowed` is that budget, in its unit.
+    /// `host_calls`, `deadline_ms` or `stack_kib` (the manifest's own budgets); `allowed` is that budget,
+    /// in its unit. An import the user started has only the memory budget, at the Wasm32 maximum.
     #[error("{}", exhausted(limit, *allowed))]
     Exhausted { limit: String, allowed: u64 },
 }
@@ -200,6 +197,9 @@ fn over_ceiling(limit: &str, requested: u64, allowed: u64) -> String {
 fn exhausted(limit: &str, allowed: u64) -> String {
     match limit {
         "fuel" => format!("used all {allowed} fuel it asks for and was stopped"),
+        "memory_mib" if allowed >= MAX_MEMORY_MIB as u64 => {
+            format!("needed more than {} GiB of memory, the most a 32-bit WebAssembly plugin can address, and was stopped", allowed / 1024)
+        }
         "memory_mib" => format!("needed more than the {allowed} MiB of memory it asks for and was stopped"),
         "deadline_ms" if allowed == 0 => "ran longer than its time limit and was stopped".into(),
         "deadline_ms" => format!(
@@ -209,7 +209,6 @@ fn exhausted(limit: &str, allowed: u64) -> String {
             "used all {allowed} host calls it asks for and was stopped; raise runtime.limits.host_calls and, if needed, Max plugin host calls in Preferences > Plugins (max_host_calls in --plugin-limits)"
         ),
         "stack_kib" => format!("ran out of its {allowed} KiB stack and was stopped"),
-        "design_mib" => format!("made a design larger than {allowed} MiB, the most an importer may hand over"),
         _ => format!("went over its {limit} limit of {allowed} and was stopped"),
     }
 }
@@ -446,6 +445,10 @@ pub trait PluginHost {
     fn granted_folders(&self) -> Vec<FileGrant>;
     /// Read-only roots for annotated entry fields, already authorised by the app for this call.
     /// Names are property keys, not install-time permission names. No grants by default.
+    /// Ask the trusted interactive host for this import's neighboring files. Headless hosts refuse.
+    fn request_import_folder(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         Vec::new()
     }
@@ -498,6 +501,13 @@ pub trait PluginHost {
         Err(HostError::PermissionDenied { permission: "storage: this app keeps no plugin data".into() })
     }
     fn is_cancelled(&self) -> bool {
+        false
+    }
+    /// Tests only (feature `test-support`): `true` stops the clock this call's time limit
+    /// (`deadline_ms`) reads, so how busy the machine is cannot change a test's result. Fuel,
+    /// memory and call counts still stop the plugin. The app's hosts never stop it.
+    #[cfg(feature = "test-support")]
+    fn time_limit_clock_stopped(&self) -> bool {
         false
     }
     /// Opens `design`, a design file an importer made, in a private session apart from every open
@@ -706,6 +716,15 @@ impl EntryKind {
     }
 }
 
+/// What an export slot returns through `export-file`: one file, or a zip of relative paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportOutput {
+    #[default]
+    File,
+    Files,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(from = "EntryDeclaration")]
 pub struct Entry {
@@ -726,6 +745,8 @@ pub struct Entry {
     /// then show the options, so they can match it. Absent or false shows the options first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_first: bool,
+    /// Export slots returning multiple files return a zip archive of relative paths.
+    pub output: ExportOutput,
     pub effect: Effect,
     /// The entry's options, as an object schema. A format slot's options are drawn as a form
     /// before the import or export.
@@ -781,6 +802,8 @@ struct DeclaredEntry {
     needs_plugin_data: bool,
     #[serde(default)]
     file_first: bool,
+    #[serde(default)]
+    output: ExportOutput,
     /// A command's effect is `edit` unless it says `read`; an exporter's is `read`; an importer's is
     /// `open`. An importer that says `edit` (the only effect it could state before `open` existed)
     /// still opens a new design.
@@ -811,6 +834,7 @@ impl From<EntryDeclaration> for Entry {
                 label: String::new(),
                 needs_plugin_data: false,
                 file_first: false,
+                output: ExportOutput::File,
                 effect: Effect::Edit,
                 input_schema: empty_input_schema(),
                 input_property_order: BTreeMap::new(),
@@ -826,6 +850,7 @@ impl From<EntryDeclaration> for Entry {
                 label: value.label.trim().to_string(),
                 needs_plugin_data: value.needs_plugin_data,
                 file_first: value.file_first,
+                output: value.output,
                 effect: match (value.kind, value.effect) {
                     (EntryKind::Importer, None | Some(Effect::Edit)) => Effect::Open,
                     (_, Some(effect)) => effect,
@@ -1146,6 +1171,9 @@ fn validate_kind(runtime: &RuntimeManifest, entry: &Entry) -> Result<()> {
     if !entry.label.is_empty() && !plain(&entry.label, 80) {
         return Err(invalid(format!("{field}.label"), "a slot's label is 1..80 printable characters"));
     }
+    if entry.output == ExportOutput::Files && entry.kind != EntryKind::Exporter {
+        return Err(invalid(format!("{field}.output"), "only an export slot returns files"));
+    }
     if entry.needs_plugin_data && entry.kind != EntryKind::Exporter {
         return Err(invalid(format!("{field}.needs_plugin_data"), "only an export slot reads the design's plugin data"));
     }
@@ -1421,6 +1449,18 @@ pub fn parse_manifest_for(text: &[u8], folder: &str, app: &str) -> Result<Manife
 /// [`parse_manifest_for`], using an explicit host semantic version. The minimum host version is
 /// checked before unknown fields, legacy API declarations or capability support.
 pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_version: &str) -> Result<Manifest> {
+    parse_manifest_with_layouts(text, folder, app, host_version, |file| Err(invalid(format!("layout {file}"), "a package file reader is required")))
+}
+
+/// Parse a package manifest, resolving panel layout files before validation. The reader must
+/// refuse links and paths outside the package and bound its read to `ui::MAX_LAYOUT_FILE_BYTES`.
+pub fn parse_manifest_with_layouts(
+    text: &[u8],
+    folder: &str,
+    app: &str,
+    host_version: &str,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Manifest> {
     if text.len() > MAX_MANIFEST_BYTES {
         return Err(HostError::LimitExceeded { limit: "manifest size exceeds 64 KiB".into() });
     }
@@ -1459,10 +1499,9 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
     }
     // Shared field definitions are inlined first; a manifest without them keeps its exact
     // deserialization (and error positions).
-    let expanded = match parsed.as_mut().map(schema_refs::expand).transpose()? {
-        Some(true) => parsed,
-        _ => None,
-    };
+    let layout_files = parsed.as_mut().map(|value| ui::resolve_layout_files(value, &mut read)).transpose()?.unwrap_or_default();
+    let schemas_expanded = parsed.as_mut().map(schema_refs::expand).transpose()?.unwrap_or(false);
+    let expanded = if schemas_expanded || !layout_files.is_empty() { parsed } else { None };
     let mut manifest: Manifest = match expanded {
         Some(mut value) => {
             schema_order::take_orders(&mut value);
@@ -1518,6 +1557,13 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
             return Err(invalid("capabilities", "evaluate checks an importer's result: only an importer (formats) asks for it"));
         } else if !manifest.capabilities.iter().any(|capability| capability.starts_with("commands@")) {
             return Err(invalid("capabilities", "a plugin with a runtime needs the commands capability: \"capabilities\": [\"commands@0.1\"]"));
+        }
+        if let Some(ui) = &runtime.ui {
+            for (index, file) in &layout_files {
+                if let Some(panel) = ui.panels.get(*index) {
+                    panel.layout.validate(runtime).map_err(|e| invalid(format!("layout {file}"), e.to_string()))?;
+                }
+            }
         }
         runtime.validate()?;
     }

@@ -1450,20 +1450,29 @@ impl Obstacle<'_> {
     }
 
     /// A box bounding the entity over `cell`, grown by its zone; `None` proves nothing.
-    fn cell_box(&self, k: &Kernel, cell: &Cell) -> Result<Option<Extent3d>> {
+    fn cell_box(
+        &self,
+        k: &Kernel,
+        cell: &Cell,
+        use_surface_cell_box: bool,
+    ) -> Result<Option<Extent3d>> {
         let (found, zone) = match (self, cell) {
             (Self::Face { surface, zone, .. }, Cell::Surface(c)) => (
-                match surface.kind() {
-                    // A plane's box over a cell is the hull of the cell's corners (the plane is
-                    // affine); its own bounding box is the whole plane.
-                    SurfaceKind::Plane(_) => plane_cell_box(k, surface, c)?,
-                    _ => exclusion_probe(surface.calculate_bounding_box(
-                        k,
-                        c,
-                        [true, false, false],
-                        true,
-                    ))?
-                    .and_then(|boxes| boxes.normal_box),
+                if use_surface_cell_box {
+                    surface_cell_box(k, surface, c)?
+                } else {
+                    match surface.kind() {
+                        // A plane's box over a cell is the hull of the cell's corners (the plane is
+                        // affine); its own bounding box is the whole plane.
+                        SurfaceKind::Plane(_) => plane_cell_box(k, surface, c)?,
+                        _ => exclusion_probe(surface.calculate_bounding_box(
+                            k,
+                            c,
+                            [true, false, false],
+                            true,
+                        ))?
+                        .and_then(|boxes| boxes.normal_box),
+                    }
                 },
                 *zone,
             ),
@@ -1548,18 +1557,45 @@ fn split_cell(cell: &Cell) -> Vec<Cell> {
 /// by boxes over pairs of pieces (the curve's, the entity's, each split in turn where its box is
 /// the larger): a pair whose boxes, the entity's grown by its zone, are `radius` apart is clear.
 /// A box that cannot be had, a piece that cannot be split or too many pairs prove nothing: false.
-fn tube_clears(
+fn tube_clears_with(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
     obstacle: &Obstacle<'_>,
     radius: f64,
+    trimmed: bool,
 ) -> Result<bool> {
     let tube = Obstacle::Edge {
         curve,
         interval: *interval,
         zone: 0.0,
     };
+    if trimmed {
+        let Some(tube_whole) = tube.cell_box(k, &tube.root(), true)? else {
+            return Ok(false);
+        };
+        if let Obstacle::Face {
+            surface,
+            domain,
+            zone,
+        } = obstacle
+        {
+            if let Some(mut whole) = exclusion_probe(surface.calculate_bounding_box(
+                k,
+                domain,
+                [true, false, false],
+                true,
+            ))?
+            .and_then(|boxes| boxes.normal_box)
+            .filter(Extent3d::is_defined)
+            {
+                whole.expand_absolute(*zone);
+                if tube_whole.min_distance(&whole) >= radius {
+                    return Ok(true);
+                }
+            }
+        }
+    }
     let mut pairs = vec![(tube.root(), obstacle.root())];
     let mut asked = 0_usize;
     while let Some((a, o)) = pairs.pop() {
@@ -1568,7 +1604,10 @@ fn tube_clears(
             return Ok(false);
         }
         asked += 1;
-        let (Some(box_a), Some(box_o)) = (tube.cell_box(k, &a)?, obstacle.cell_box(k, &o)?) else {
+        let (Some(box_a), Some(box_o)) = (
+            tube.cell_box(k, &a, trimmed)?,
+            obstacle.cell_box(k, &o, trimmed)?,
+        ) else {
             return Ok(false);
         };
         if box_a.min_distance(&box_o) >= radius {
@@ -1588,6 +1627,340 @@ fn tube_clears(
     Ok(true)
 }
 
+fn extents2d_disjoint(a: &Extent2d, b: &Extent2d) -> bool {
+    let ok = |e: &Extent2d| {
+        let (lo, hi) = (e.min(), e.max());
+        lo.x.is_finite()
+            && lo.y.is_finite()
+            && hi.x.is_finite()
+            && hi.y.is_finite()
+            && lo.x <= hi.x
+            && lo.y <= hi.y
+    };
+    ok(a)
+        && ok(b)
+        && (a.max().x < b.min().x
+            || b.max().x < a.min().x
+            || a.max().y < b.min().y
+            || b.max().y < a.min().y)
+}
+
+fn uv_box_clears_trims(
+    k: &Kernel,
+    uv_box: &Extent2d,
+    trims: &[(Curve, Extent1d)],
+    gap_boxes: &[Extent2d],
+    uv_trim_pad: f64,
+) -> Result<bool> {
+    for gb in gap_boxes {
+        let expanded = Extent2d::from_bounds(
+            gb.min().x - uv_trim_pad,
+            gb.min().y - uv_trim_pad,
+            gb.max().x + uv_trim_pad,
+            gb.max().y + uv_trim_pad,
+        );
+        if !extents2d_disjoint(uv_box, &expanded) {
+            return Ok(false);
+        }
+    }
+    for (trim_curve, trim_ivl) in trims {
+        let mut tcells = vec![*trim_ivl];
+        let mut asked = 0_usize;
+        while let Some(cell) = tcells.pop() {
+            k.check_cancelled("topology::brep::validation::tube_clearance")?;
+            if asked >= 256 {
+                return Ok(false);
+            }
+            asked += 1;
+            let Some(b3) = exclusion_probe(trim_curve.certified_bounding_box(k, &cell))?
+                .flatten()
+                .filter(Extent3d::is_defined)
+            else {
+                return Ok(false);
+            };
+            let eb = Extent2d::from_bounds(
+                b3.min().x - uv_trim_pad,
+                b3.min().y - uv_trim_pad,
+                b3.max().x + uv_trim_pad,
+                b3.max().y + uv_trim_pad,
+            );
+            if extents2d_disjoint(uv_box, &eb) {
+                continue;
+            }
+            let halves = split_cell(&Cell::Curve(cell));
+            if halves.is_empty() {
+                return Ok(false);
+            }
+            for h in halves {
+                if let Cell::Curve(hc) = h {
+                    tcells.push(hc);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Certified check that `curve` (tube radius `radius`) clears trimmed planar face `f` when the
+/// untrimmed `uv_domain` check in `tube_clears` was inconclusive (e.g., an edge inside a cutout).
+fn planar_trimmed_face_clears(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    surface: &Surface,
+    curve: &Curve,
+    interval: &Extent1d,
+    radius: f64,
+) -> Result<bool> {
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(false);
+    };
+    let (domain, face_tol) = {
+        let face = b.face(f)?;
+        (face.uv_domain, face.tolerance)
+    };
+    let face_zone = tol::zone_tol3d(k, face_tol);
+
+    let pos = plane.position();
+    let uv_scale = plane.uv_scale();
+    let o = pos.origin();
+    let px = pos.x_axis();
+    let py = pos.y_axis();
+    if ![o, px, py]
+        .iter()
+        .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        || !uv_scale.x.is_finite()
+        || !uv_scale.y.is_finite()
+    {
+        return Ok(false);
+    }
+    let ivl = crate::blend::fillet_section::interval::Ivl::from;
+    let eu = (
+        ivl(px.x) * ivl(uv_scale.x),
+        ivl(px.y) * ivl(uv_scale.x),
+        ivl(px.z) * ivl(uv_scale.x),
+    );
+    let ev = (
+        ivl(py.x) * ivl(uv_scale.y),
+        ivl(py.y) * ivl(uv_scale.y),
+        ivl(py.z) * ivl(uv_scale.y),
+    );
+    let cross = (
+        eu.1 * ev.2 - eu.2 * ev.1,
+        eu.2 * ev.0 - eu.0 * ev.2,
+        eu.0 * ev.1 - eu.1 * ev.0,
+    );
+    let cross_len = (cross.0 * cross.0 + cross.1 * cross.1 + cross.2 * cross.2).sqrt();
+    let a = eu.0 * eu.0 + eu.1 * eu.1 + eu.2 * eu.2;
+    let b_dot = eu.0 * ev.0 + eu.1 * ev.1 + eu.2 * ev.2;
+    let c = ev.0 * ev.0 + ev.1 * ev.1 + ev.2 * ev.2;
+    let det = a * c - b_dot * b_dot;
+    if !(cross_len.lo > 0.0 && cross_len.hi.is_finite() && det.lo > 0.0 && det.hi.is_finite()) {
+        return Ok(false);
+    }
+    let n = (
+        cross.0 / cross_len,
+        cross.1 / cross_len,
+        cross.2 / cross_len,
+    );
+    let u_scale = (c / det).sqrt();
+    let v_scale = (a / det).sqrt();
+    if !(u_scale.hi.is_finite() && v_scale.hi.is_finite()) {
+        return Ok(false);
+    }
+
+    let loopuses = crate::topology::face::p4::upward_loopuses(b, f, false, None)?;
+    if loopuses.is_empty() {
+        return Ok(false);
+    }
+    let mut trims = Vec::new();
+    let mut gap_boxes = Vec::new();
+    for lu in loopuses {
+        let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start else {
+            return Ok(false);
+        };
+        let mut eus = Vec::new();
+        let mut cur = start;
+        let mut steps = 0_usize;
+        loop {
+            if steps >= MAX_WALK {
+                return Ok(false);
+            }
+            steps += 1;
+            eus.push(cur);
+            let Some(next) = eu1::ccw_edgeuse(b, cur)? else {
+                return Ok(false);
+            };
+            cur = next;
+            if cur == start {
+                break;
+            }
+        }
+        for &loop_eu in &eus {
+            let (Some(trim), _) = eu1::uv_trim_curve(b, loop_eu)? else {
+                return Ok(false);
+            };
+            let ivl = trim.natural_interval();
+            trims.push((trim.clone(), ivl));
+        }
+        let Some(&last_eu) = eus.last() else {
+            return Ok(false);
+        };
+        let mut prev_eu = last_eu;
+        for &curr_eu in &eus {
+            let Some(prev_eval) = exclusion_probe(eu3::normalized_evaluate(
+                k, b, prev_eu, 1.0, true, false, false,
+            ))?
+            else {
+                return Ok(false);
+            };
+            let Some(curr_eval) = exclusion_probe(eu3::normalized_evaluate(
+                k, b, curr_eu, 0.0, true, false, false,
+            ))?
+            else {
+                return Ok(false);
+            };
+            let (pp, cp) = (prev_eval.point, curr_eval.point);
+            if !(pp.x.is_finite() && pp.y.is_finite() && cp.x.is_finite() && cp.y.is_finite()) {
+                return Ok(false);
+            }
+            let p0 = Point2::new(pp.x, pp.y);
+            let p1 = Point2::new(cp.x, cp.y);
+            if p0 != p1 {
+                gap_boxes.push(Extent2d::from_points(p0, p1));
+            }
+            prev_eu = curr_eu;
+        }
+    }
+
+    let pad_3d_ivl = ivl(radius) + ivl(face_zone);
+    let pad_3d = pad_3d_ivl.hi;
+    let pad_u = (pad_3d_ivl * u_scale).hi;
+    let pad_v = (pad_3d_ivl * v_scale).hi;
+    let max_uv_scale = if u_scale.hi >= v_scale.hi {
+        u_scale
+    } else {
+        v_scale
+    };
+    let uv_trim_pad = (ivl(face_zone) * max_uv_scale).hi;
+    if !(pad_3d.is_finite() && pad_u.is_finite() && pad_v.is_finite() && uv_trim_pad.is_finite()) {
+        return Ok(false);
+    }
+
+    let project_box_to_plane = |bbox: &Extent3d| -> Option<(Extent2d, f64, f64)> {
+        let (lo, hi) = (bbox.min(), bbox.max());
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    let dx = ivl(x) - ivl(o.x);
+                    let dy = ivl(y) - ivl(o.y);
+                    let dz = ivl(z) - ivl(o.z);
+                    let z_c = dx * n.0 + dy * n.1 + dz * n.2;
+                    let du = dx * eu.0 + dy * eu.1 + dz * eu.2;
+                    let dv = dx * ev.0 + dy * ev.1 + dz * ev.2;
+                    let u_c = (du * c - dv * b_dot) / det;
+                    let v_c = (a * dv - b_dot * du) / det;
+                    if !(z_c.lo.is_finite()
+                        && z_c.hi.is_finite()
+                        && u_c.lo.is_finite()
+                        && u_c.hi.is_finite()
+                        && v_c.lo.is_finite()
+                        && v_c.hi.is_finite())
+                    {
+                        return None;
+                    }
+                    u_min = u_min.min(u_c.lo);
+                    u_max = u_max.max(u_c.hi);
+                    v_min = v_min.min(v_c.lo);
+                    v_max = v_max.max(v_c.hi);
+                    z_min = z_min.min(z_c.lo);
+                    z_max = z_max.max(z_c.hi);
+                }
+            }
+        }
+        Some((
+            Extent2d::from_bounds(u_min, v_min, u_max, v_max),
+            z_min,
+            z_max,
+        ))
+    };
+
+    let mut cells = vec![*interval];
+    let mut asked = 0_usize;
+    while let Some(cell) = cells.pop() {
+        k.check_cancelled("topology::brep::validation::tube_clearance")?;
+        if asked >= 256 {
+            return Ok(false);
+        }
+        asked += 1;
+        let Some(box_c) = exclusion_probe(curve.certified_bounding_box(k, &cell))?
+            .flatten()
+            .filter(Extent3d::is_defined)
+        else {
+            return Ok(false);
+        };
+        let Some((uv_c, z_min, z_max)) = project_box_to_plane(&box_c) else {
+            return Ok(false);
+        };
+        if z_min >= pad_3d || z_max <= -pad_3d {
+            continue;
+        }
+        let u0 = (ivl(uv_c.min().x) - ivl(pad_u)).lo;
+        let v0 = (ivl(uv_c.min().y) - ivl(pad_v)).lo;
+        let u1 = (ivl(uv_c.max().x) + ivl(pad_u)).hi;
+        let v1 = (ivl(uv_c.max().y) + ivl(pad_v)).hi;
+        if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
+            return Ok(false);
+        }
+        let uv_expanded = Extent2d::from_bounds(u0, v0, u1, v1);
+        if extents2d_disjoint(&uv_expanded, &domain) {
+            continue;
+        }
+        if uv_box_clears_trims(k, &uv_expanded, &trims, &gap_boxes, uv_trim_pad)? {
+            let mid = Point2::new(
+                0.5 * (uv_expanded.min().x + uv_expanded.max().x),
+                0.5 * (uv_expanded.min().y + uv_expanded.max().y),
+            );
+            let mut pc = PointClassification::<EntityRef>::new(face_tol);
+            let classified = k.with_held_trim_raise_ref(|k| {
+                exclusion_probe(crate::query::face::p2::point_classify(
+                    k,
+                    b,
+                    f,
+                    mid,
+                    &mut pc,
+                    crate::query::face::p2::PointClassifyOptions {
+                        use_uv_classification: true,
+                        ..Default::default()
+                    },
+                ))
+            })?;
+            if classified.is_some()
+                && matches!(
+                    pc.point_class(),
+                    PointClassType::Unknown | PointClassType::Nothing
+                )
+            {
+                continue;
+            }
+        }
+        let (lo, hi) = (cell.min(), cell.max());
+        let mid_t = 0.5 * (lo + hi);
+        if !(lo.is_finite() && hi.is_finite() && lo < mid_t && mid_t < hi) {
+            return Ok(false);
+        }
+        cells.push(Extent1d::from_min_max(lo, mid_t));
+        cells.push(Extent1d::from_min_max(mid_t, hi));
+    }
+    Ok(true)
+}
+
 /// Whether the tolerance tube of edge `e` (radius its stored tolerance) may reach an entity it
 /// does not bound, as the vertex ball is held to the same ([`vertex_ball_reaches`]): every face
 /// and edge that is not `e`, a face of `e`, or incident to an end vertex of `e` (which meet its
@@ -1598,6 +1971,20 @@ fn tube_clears(
 ///
 /// As [`vertex_ball_reaches`].
 pub fn edge_tube_reaches(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    edge_tube_reaches_with(k, b, e, false)
+}
+
+/// Variant of [`edge_tube_reaches`] for tolerance healing that also proves clearance on curved
+/// faces with tight whole-face boxes and on planar faces outside trimmed loops.
+///
+/// # Errors
+///
+/// As [`edge_tube_reaches`].
+pub fn edge_tube_reaches_trimmed(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    edge_tube_reaches_with(k, b, e, true)
+}
+
+fn edge_tube_reaches_with(k: &Kernel, b: &mut Brep, e: EdgeId, trimmed: bool) -> Result<bool> {
     let data = b.edge(e)?;
     let (radius, interval) = (data.tolerance, data.interval);
     let Some(curve) = data.curve.clone() else {
@@ -1637,7 +2024,13 @@ pub fn edge_tube_reaches(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
             domain,
             zone,
         };
-        if !tube_clears(k, &curve, &interval, &obstacle, radius)? {
+        if !tube_clears_with(k, &curve, &interval, &obstacle, radius, trimmed)? {
+            if trimmed
+                && matches!(surface.kind(), SurfaceKind::Plane(_))
+                && planar_trimmed_face_clears(k, b, f, &surface, &curve, &interval, radius)?
+            {
+                continue;
+            }
             return Ok(true);
         }
     }
@@ -1664,7 +2057,7 @@ pub fn edge_tube_reaches(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
             interval: data.interval,
             zone: tol::zone_tol3d(k, data.tolerance),
         };
-        if !tube_clears(k, &curve, &interval, &obstacle, radius)? {
+        if !tube_clears_with(k, &curve, &interval, &obstacle, radius, trimmed)? {
             return Ok(true);
         }
     }
@@ -2479,6 +2872,7 @@ fn edge_geometry(
 mod issue_891_tests {
     use super::*;
     use crate::curve::curve::{Curve, CurveKind};
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::p1::{
         BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
     };
@@ -2493,8 +2887,8 @@ mod issue_891_tests {
         let point = |deg: f64, scale: f64| {
             let t = deg.to_radians();
             Vec3::new(
-                (cx + scale * r * t.cos()) / 60.0,
-                (cy + scale * r * t.sin()) / 4.0,
+                (cx + scale * r * det::cos(t)) / 60.0,
+                (cy + scale * r * det::sin(t)) / 4.0,
                 0.0,
             )
         };
@@ -3391,6 +3785,178 @@ mod issue_891_tests {
             array.reports().iter().any(|report| report.test_index == 82),
             "expected Test #82 clearance failure: {:?}",
             array.reports()
+        );
+    }
+
+    #[test]
+    fn edge_tube_clears_curved_face_whose_whole_box_overlaps_edge() {
+        use crate::curve::line::Line;
+
+        let mut k = Kernel::default();
+        let cyl = crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 10.0, 10.0)
+            .unwrap();
+        let cyl_face = cyl
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                matches!(
+                    cyl.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .expect("cylindrical face");
+        let face = cyl.face(cyl_face).unwrap();
+        let surface = face
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let obstacle = Obstacle::Face {
+            surface: &surface,
+            domain: face.uv_domain,
+            zone: tol::zone_tol3d(&k, face.tolerance),
+        };
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let line = Line::create_line_segment(
+            3,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 9.0),
+            Some(&interval),
+        )
+        .unwrap();
+        let curve = Curve::from(line);
+        assert!(
+            tube_clears_with(&k, &curve, &interval, &obstacle, 0.05, true).unwrap(),
+            "axis line is 10 mm from cylinder wall and must clear 0.05 mm tube"
+        );
+        assert!(
+            !tube_clears_with(&k, &curve, &interval, &obstacle, 10.5, true).unwrap(),
+            "10.5 mm tube must reach cylinder wall"
+        );
+    }
+
+    #[test]
+    fn edge_tube_clears_planar_face_when_edge_sits_outside_trims_and_catches_interior() {
+        use crate::curve::line::Line;
+        use crate::topology::brep::p5::create_wire_edge_from_curve;
+
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let bottom = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                let face = b.face(f).unwrap();
+                let s = face.surface.as_ref().unwrap();
+                if !matches!(s.kind(), SurfaceKind::Plane(_)) {
+                    return false;
+                }
+                let o = s.evaluate_point(&k, Point2::ZERO).unwrap();
+                let du = s.evaluate_point(&k, Point2::new(1.0, 0.0)).unwrap() - o;
+                let dv = s.evaluate_point(&k, Point2::new(0.0, 1.0)).unwrap() - o;
+                let n = du.cross(dv);
+                let nl = n.length();
+                nl > 0.0 && (n.z / nl).abs() > 0.99 && o.z < 0.0 + 1e-6
+            })
+            .expect("bottom horizontal planar face");
+        crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, bottom, false, None).unwrap();
+        let verts = crate::topology::face::p4::vertices(&b, bottom, None, false, None).unwrap();
+        let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut z0 = 0.0;
+        for v in verts {
+            let p = b.vertex(v).unwrap().point;
+            xmin = xmin.min(p.x);
+            xmax = xmax.max(p.x);
+            ymin = ymin.min(p.y);
+            ymax = ymax.max(p.y);
+            z0 = p.z;
+        }
+        let dom = b.face(bottom).unwrap().uv_domain;
+        let widened = Extent2d::from_bounds(
+            dom.min().x - 20.0,
+            dom.min().y - 20.0,
+            dom.max().x + 20.0,
+            dom.max().y + 20.0,
+        );
+        {
+            let face_mut = b.face_mut(bottom).unwrap();
+            face_mut.uv_domain = widened;
+            let s = face_mut.surface.as_mut().unwrap();
+            if let SurfaceKind::Plane(p) = s.kind() {
+                let mut p = p.clone();
+                p.adjust_step_uv_domain(&widened).unwrap();
+                *s = Surface::from(p);
+            }
+        }
+
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let add_wire = |k: &mut Kernel, b: &mut Brep, p0: Vec3, p1: Vec3| {
+            let line = Line::create_line_segment(3, p0, p1, Some(&interval)).unwrap();
+            let e = create_wire_edge_from_curve(k, b, Curve::from(line), interval).unwrap();
+            b.edge_mut(e).unwrap().tolerance = 0.01;
+            e
+        };
+        let y_mid = 0.5 * (ymin + ymax);
+        let e_ext = add_wire(
+            &mut k,
+            &mut b,
+            Vec3::new(xmin - 5.0, ymin + 1.0, z0 + 0.001),
+            Vec3::new(xmin - 5.0, ymax - 1.0, z0 + 0.001),
+        );
+        let e_int = add_wire(
+            &mut k,
+            &mut b,
+            Vec3::new(0.5 * (xmin + xmax), ymin + 1.0, z0 + 0.001),
+            Vec3::new(0.5 * (xmin + xmax), y_mid - 1.0, z0 + 0.001),
+        );
+        let e_cross = add_wire(
+            &mut k,
+            &mut b,
+            Vec3::new(xmin - 3.0, ymax - 1.0, z0 + 0.001),
+            Vec3::new(0.5 * (xmin + xmax), ymax - 1.0, z0 + 0.001),
+        );
+
+        let surf = b
+            .face(bottom)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let obstacle = Obstacle::Face {
+            surface: &surf,
+            domain: widened,
+            zone: tol::zone_tol3d(&k, b.face(bottom).unwrap().tolerance),
+        };
+        let ext_curve = b.edge(e_ext).unwrap().curve.clone().unwrap();
+        assert!(
+            !tube_clears_with(&k, &ext_curve, &interval, &obstacle, 0.01, true).unwrap(),
+            "untrimmed widened domain must overlap e_ext so planar_trimmed_face_clears runs"
+        );
+        assert!(
+            !edge_tube_reaches_trimmed(&k, &mut b, e_ext).unwrap(),
+            "exterior wire edge outside trims must clear bottom face"
+        );
+        assert!(
+            edge_tube_reaches_trimmed(&k, &mut b, e_int).unwrap(),
+            "interior wire edge inside trims must reach bottom face"
+        );
+        let cross_curve = b.edge(e_cross).unwrap().curve.clone().unwrap();
+        assert!(
+            !planar_trimmed_face_clears(&k, &mut b, bottom, &surf, &cross_curve, &interval, 0.01)
+                .unwrap(),
+            "crossing wire edge must fail planar_trimmed_face_clears against bottom face directly"
+        );
+        assert!(
+            edge_tube_reaches_trimmed(&k, &mut b, e_cross).unwrap(),
+            "crossing wire edge must reach bottom face"
         );
     }
 }

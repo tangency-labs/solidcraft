@@ -6,7 +6,7 @@ use serde_json::Value;
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, PlaneRef};
 use solidcraft_geom::prelude::*;
 
-use crate::params::{bad, vec3};
+use crate::params::{bad, move3};
 use crate::schema::timeline_clipboard::{PasteResult, Pasted};
 use crate::{Result, Sel, Session};
 
@@ -201,7 +201,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     drop(placed);
     let mut shift = solidcraft_doc::IDENTITY;
     if let Some(t) = p.get("translate") {
-        let t = vec3(t).ok_or_else(|| bad(CMD, "`translate` must be [x, y, z]"))?;
+        let t = move3(t).ok_or_else(|| bad(CMD, "`translate` must be [x, y, z]"))?;
         shift[3] = [t.x, t.y, t.z, 1.];
     }
     let world_shift = solidcraft_doc::mat_mul(&frame, &solidcraft_doc::mat_mul(&shift, &into_target));
@@ -288,7 +288,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift)?;
             // Patterns and text words have expressions outside FeatureKind's numeric inputs.
             for pattern in &mut sketch.patterns {
-                for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()) {
+                for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()).chain(pattern.kind.row_expressions_mut()) {
                     *e = solidcraft_doc::clone_expression(e, &mapped);
                 }
             }

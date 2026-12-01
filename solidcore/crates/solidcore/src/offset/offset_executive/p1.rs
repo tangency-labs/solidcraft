@@ -3433,9 +3433,31 @@ pub fn certified_offset_surface(
         offset.offset_distance(),
         tolerance,
     )?;
-    let approximation =
-        crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface, false);
-    Ok((Surface::from(approximation), made.bound))
+    // the sheet keeps its definition: the base it was certified on, offset by the distance. Its
+    // bound is the one a reader proves from the stored numbers, so a written sheet reads back with
+    // the bound it was stored with.
+    let base_surface = Surface::from(
+        crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(base_nurb.clone(), false),
+    );
+    let net =
+        crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
+    let distance = offset.offset_distance();
+    let bound =
+        crate::surface::offset_definition::sheet_bound(kernel, &base_surface, &net, distance)?;
+    let sheet = crate::surface::offset_definition::certified_sheet_surface(
+        made.surface,
+        base_surface,
+        distance,
+        bound,
+    )?;
+    // the proof just made is the one the sheet's record states (its writer and reader prove the
+    // same numbers): kept, so it is not made again when the body is written or read back
+    if let Some(definition) = sheet.offset_definition() {
+        crate::surface::procedural_blend::convert::remember_offset_sheet_proof(
+            kernel, definition, &net, bound,
+        );
+    }
+    Ok((sheet, bound))
 }
 
 /// The failure of p1 for `cause`, with the cause's status (that of the site it replaced).
@@ -4132,6 +4154,7 @@ mod tests {
     use crate::geom::attribute::{AttributeStore, ObjectKey};
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::vector2d::Vec2;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::surface::extend::Continuity;
@@ -7026,12 +7049,12 @@ mod tests {
             panic!("a box's top is a plane");
         };
         let q = *plane.position();
-        let (s, c) = (deg * PI / 180.0).sin_cos();
+        let (s, c) = det::sin_cos(deg * PI / 180.0);
         let (x, y) = (
             q.x_axis() * c + q.y_axis() * s,
             q.y_axis() * c - q.x_axis() * s,
         );
-        let (ts, tc) = (2.0 * PI / 180.0).sin_cos();
+        let (ts, tc) = det::sin_cos(2.0 * PI / 180.0);
         let tilt = |v: Vec3| Vec3::new(v.x, tc * v.y - ts * v.z, ts * v.y + tc * v.z);
         let given = Surface::from(Plane::new(
             q.origin() + Vec3::Z,

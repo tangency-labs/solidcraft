@@ -17,13 +17,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
-use solidcraft_doc::joints::{self, JointKind};
+use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 
 use crate::Result;
 use crate::urdf::{
-    CollisionGeom, Link, Names, Note, Step, UrdfJoint, UrdfModel, UrdfOptions, attr, num, resolve_mimics, rotation, sanitise, translation, triple,
-    walk,
+    CollisionGeom, Link, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfModel, UrdfOptions, attr, num, resolve_mimics, rotation,
+    sanitise, translation, triple, walk,
 };
 
 /// The distance between the two points a hinge that closes a loop is held at (mm): two
@@ -42,32 +42,42 @@ pub struct MjcfPackage {
     pub joints: usize,
     pub equalities: usize,
     pub warnings: Vec<String>,
+    /// The expanded joints, the joints left out and the welded components.
+    pub report: RobotReport,
+}
+
+/// Choices for [`mjcf_with`].
+#[derive(Clone, Debug, Default)]
+pub struct MjcfOptions {
+    /// The pose the model is written at, and whether linked designs are expanded.
+    pub robot: RobotOptions,
 }
 
 /// Build the MJCF of a design: `doc` with its occurrences placed (pending moves applied), `st`
 /// with the bodies in their components' own frames, painted. `stem` names the model and
 /// prefixes the mesh files.
 pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> {
+    mjcf_with(doc, st, stem, &MjcfOptions::default())
+}
+
+/// [`mjcf`] with `options`: the joints written at the reference pose rather than the current
+/// one, and the designs linked components name expanded into the model.
+pub fn mjcf_with(doc: &Document, st: &ModelState, stem: &str, options: &MjcfOptions) -> Result<MjcfPackage> {
     let active = doc.active_assembly();
     let doc = &*active;
-    let mut walked = walk(doc, st, stem, &UrdfOptions::default())?;
-    let values = joints::joint_values(&doc.assembly);
-    let all = doc.joints_with_rigid_groups();
-    let mut balls = BTreeSet::new();
-    let mut limited = BTreeSet::new();
-    for j in all.iter() {
-        if j.kind == JointKind::Ball {
-            balls.insert(j.id);
-        }
-        let finite = |l: &Option<(f64, f64)>| l.is_some_and(|(lo, hi)| lo.is_finite() && hi.is_finite());
-        limited.extend(j.limits.iter().enumerate().filter(|(_, l)| finite(l)).map(|(dof, _)| (j.id, dof)));
-    }
+    let mut walked = walk(doc, st, stem, &UrdfOptions { robot: options.robot.clone(), ..UrdfOptions::default() })?;
+    let values = walked.values(options.robot.pose).clone();
+    let balls = std::mem::take(&mut walked.balls);
+    let limited = std::mem::take(&mut walked.limited);
     // URDF's stand-in for an unlimited slide is not one of the design's limits.
     for j in &mut walked.model.joints {
         j.limit = j.limit.filter(|_| j.source.is_some_and(|s| limited.contains(&s)));
     }
     let mut warnings = Vec::new();
-    resolve_mimics(&mut walked.model, doc, "MJCF", &mut warnings);
+    resolve_mimics(&mut walked.model, &walked.scopes, "MJCF", &mut warnings);
+    // A loop MJCF holds as an equality constraint is not a joint left out.
+    let mut report = std::mem::take(&mut walked.report);
+    report.skipped.retain(|s| !matches!(s.loop_kind, Some(JointKind::Rigid | JointKind::Ball | JointKind::Revolute)));
     let mut children: BTreeMap<usize, Vec<&UrdfJoint>> = BTreeMap::new();
     for j in &walked.model.joints {
         children.entry(j.parent).or_default().push(j);
@@ -92,6 +102,14 @@ pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> 
     for note in &walked.notes {
         w.note(note);
     }
+    // MuJoCo's weld and connect constraints take the model's initial pose (qpos0) as the one that
+    // satisfies them: a loop closed in the design's own pose is not closed at another.
+    if options.robot.pose == crate::urdf::Pose::Reference && walked.notes.iter().any(|n| matches!(n, Note::Loop { .. })) {
+        w.warnings.push(
+            "pose reference: a loop constraint (weld or connect) holds the pose the design has now, and the joints are written at their zero: the loop is not closed at zero unless the design is there"
+                .to_string(),
+        );
+    }
     w.xml += "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg, rad -->\n";
     w.xml += &format!("<mujoco model=\"{}\">\n  <compiler angle=\"radian\" autolimits=\"true\"/>\n  <asset>\n", attr(&sanitise(stem, false)));
     for (file, _) in &walked.meshes {
@@ -112,7 +130,7 @@ pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> 
     }
     w.xml += "</mujoco>\n";
     let Writer { xml, bodies, joints, equalities, warnings, .. } = w;
-    Ok(MjcfPackage { xml, meshes: walked.meshes, bodies, joints, equalities, warnings })
+    Ok(MjcfPackage { xml, meshes: walked.meshes, bodies, joints, equalities, warnings, report })
 }
 
 /// Each link's body name: the link's, unless it is MuJoCo's own `world`.

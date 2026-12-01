@@ -605,11 +605,31 @@ fn merge_boolean(
 /// B-rep (`SmMerge::m_vEdges`) as it left them.
 fn merge_boolean_by(
     k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
+    merge_boolean_with_driver(
+        k,
+        brep1,
+        brep2,
+        operation,
+        options,
+        method,
+        crate::boolean::merge::p3::DependencyMerge::carrying_attributes(),
+    )
+}
+
+fn merge_boolean_with_driver(
+    k: &mut Kernel,
     mut brep1: Brep,
     mut brep2: Brep,
     operation: BooleanOperation,
     options: Option<MergeOptions>,
     method: MergeMethod,
+    mut driver: crate::boolean::merge::p3::DependencyMerge,
 ) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
     // SmMerge sMerge(*pContext, pBrep1, pBrep2) (or 0, 0, &sOptions): tolerance and
     // angle 0, both computed by the constructor.
@@ -619,9 +639,6 @@ fn merge_boolean_by(
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
     glue_self_touching_edges(k, &mut brep1)?;
     glue_self_touching_edges(k, &mut brep2)?;
-    // (not upstream) the driver carries the operands' attributes through the merge, as
-    // upstream's live on the objects the merge edits
-    let mut driver = crate::boolean::merge::p3::DependencyMerge::carrying_attributes();
     let mut primary = Some(brep1);
     let mut other = Some(brep2);
     driver.construct(k, &mut primary, &mut other, 0.0, 0.0, options.as_ref())?;
@@ -667,6 +684,9 @@ fn merge_boolean_by(
     if let Some(o) = other.as_mut() {
         o.refresh_cached_topology();
     }
+    if manifold_solids {
+        solid_result_holds(k, &mut result, operation)?;
+    }
     let edges = driver
         .engine()
         .map(|engine| engine.state.edges.clone())
@@ -676,6 +696,73 @@ fn merge_boolean_by(
 
 fn is_manifold_solid(brep: &Brep) -> Result<bool> {
     crate::topology::brep::p2::is_manifold_solid(brep)
+}
+
+/// Not upstream: the post-condition of the union, intersection or difference of two manifold
+/// solids, read exactly from the result's B-rep (its region labels and its edges' faces), never
+/// from a mesh. A result that keeps faces must hold material: one whose every region is void
+/// has volume 0 though faces are left, which no such operation gives (an empty result has no
+/// faces left). And at each edge with more than two faces, where the result's radial order
+/// is the merge's reading of faces that meet there (a tool face tangent to a wall along a line
+/// it touches, the wall's sweep ending there or not), the faces must read in order
+/// round the edge, as the validity check's radial walk reads them
+/// (`edges_read_in_radial_order`, which needs no naming scheme and runs no other test of
+/// the edge, so a valid result is never refused by it). Such edges are few, so the check
+/// costs little. Either failure is the kernel's, and refused in
+/// words rather than returned as a body.
+///
+/// # Errors
+///
+/// [`SolidError::Failed`] ([`crate::error::boolean::BooleanFailure::Defect`]) for a result
+/// that fails either check; those of the check.
+fn solid_result_holds(
+    k: &mut Kernel,
+    result: &mut Brep,
+    operation: BooleanOperation,
+) -> Result<()> {
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Intersection | BooleanOperation::Difference
+    ) || result.face_list().is_empty()
+    {
+        return Ok(());
+    }
+    let mut material = false;
+    for r in brep_p1::regions(result, None)? {
+        // a region the kernel is unsure of counts as material: only void is refused
+        if result.region(r)?.is_void() != 1 {
+            material = true;
+            break;
+        }
+    }
+    if !material {
+        return Err(SolidError::boolean_defect(
+            OP_BOOLEAN,
+            BooleanStage::Classify,
+            "the result of two solids keeps faces that bound no material: every region of it \
+             is void, so its volume is 0 though faces are left",
+        ));
+    }
+    let mut crowded = Vec::new();
+    for e in brep_p1::edges(result, None)? {
+        if crate::topology::edge::faces(result, e, None)?.len() > 2 {
+            crowded.push(e);
+        }
+    }
+    if crowded.is_empty() {
+        return Ok(());
+    }
+    // the radial order alone, read from the geometry: it needs no naming scheme, which a
+    // result of B-reps recording none lacks though it is valid
+    if !crate::topology::brep::validation::edges_read_in_radial_order(k, result, &crowded)? {
+        return Err(SolidError::boolean_defect(
+            OP_BOOLEAN,
+            BooleanStage::Merge,
+            "the result of two solids has an edge where more than two faces meet whose faces \
+             do not read in order round it: the merge put a face in the wrong sector there",
+        ));
+    }
+    Ok(())
 }
 
 /// Booleans two B-reps (`SmApiBoolean`): `brep1` is modified into the result; `brep2`
@@ -704,6 +791,28 @@ pub fn boolean(
 pub fn boolean_union(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Result<Brep> {
     validate_boolean_operands(BooleanOperation::Union)?;
     merge_boolean(k, brep1, brep2, BooleanOperation::Union, None).map(|o| o.result)
+}
+
+/// Unions two B-reps while constraining unmated faces of `brep2` to regions bordered by
+/// every mated edge on the union's kept void side (recovery for grazing radial-sector
+/// misclassifications in `make_faceuse`).
+///
+/// # Errors
+///
+/// The merge's error.
+pub fn boolean_union_constrained(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Result<Brep> {
+    validate_boolean_operands(BooleanOperation::Union)?;
+    merge_boolean_with_driver(
+        k,
+        brep1,
+        brep2,
+        BooleanOperation::Union,
+        None,
+        MergeMethod::ByOperands,
+        crate::boolean::merge::p3::DependencyMerge::carrying_attributes()
+            .with_constrain_mated_regions(true),
+    )
+    .map(|(o, _)| o.result)
 }
 
 /// Combines non-empty mutually disjoint closed manifold solids sharing the same B-rep tolerance
@@ -1439,6 +1548,34 @@ pub fn boolean_2d(
     brep2: Brep,
     operation: Boolean2d,
 ) -> Result<Boolean2dOutcome> {
+    boolean_2d_observed(k, brep1, brep2, operation, None)
+}
+
+/// The same planar boolean with complete input-edge source sets carried through
+/// its existing split, copy, coincidence, merge and cleanup notifications.
+/// Unknown or incompletely observed history stays unknown.
+///
+/// # Errors
+/// Those of the geometric boolean.
+pub fn boolean_2d_with_edge_history(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: Boolean2d,
+    first: &super::edge_history::EdgeSources,
+    second: &super::edge_history::EdgeSources,
+    history: &mut super::edge_history::BoundaryHistory,
+) -> Result<(Boolean2dOutcome, super::edge_history::EdgeSources)> {
+    super::edge_history::run(k, brep1, brep2, operation, first, second, history)
+}
+
+pub(super) fn boolean_2d_observed(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: Boolean2d,
+    context: Option<&mut crate::geom::context::Context>,
+) -> Result<Boolean2dOutcome> {
     use crate::topology::topology_traverser::Marks;
     let mut primary = brep1;
     let mut other = brep2;
@@ -1455,7 +1592,7 @@ pub fn boolean_2d(
             operation,
             &mut result,
             (&mut primary_marks, &mut other_marks),
-            &mut state.env(None),
+            &mut state.env(context),
             Some(&crate::topology::brep::p2::copy_source_ref),
         );
         let restored =
@@ -1547,6 +1684,7 @@ pub fn tessellate_boundaries(
 mod tests {
     use super::*;
     use crate::geom::context::MarkType;
+    use crate::math::det;
 
     /// A geometry curve over a cubic NURB on `knots` with the control points `pts`.
     fn cubic(pts: &[[f64; 3]], knots: Vec<f64>) -> crate::curve::curve::p2::Curve {
@@ -1785,12 +1923,12 @@ mod tests {
         // two Hermite spans of the quarter (ends and tangents on the circle)
         let along = |a0: f64, dz: f64| {
             let h = half_pi / 2.0;
-            let t = 4.0 / 3.0 * (h / 4.0).tan();
+            let t = 4.0 / 3.0 * det::tan(h / 4.0);
             let mut pts = vec![];
             for i in 0..2 {
                 let (a, b) = (a0 + h * f64::from(i), a0 + h * f64::from(i + 1));
-                let p = |u: f64| [r * u.cos(), r * u.sin()];
-                let d = |u: f64| [-r * u.sin(), r * u.cos()];
+                let p = |u: f64| [r * det::cos(u), r * det::sin(u)];
+                let d = |u: f64| [-r * det::sin(u), r * det::cos(u)];
                 let (pa, pb, da, db) = (p(a), p(b), d(a), d(b));
                 if i == 0 {
                     pts.push([pa[0], pa[1], dz]);
@@ -1810,7 +1948,7 @@ mod tests {
         let off_circle = (0..=2000)
             .map(|i| {
                 let p = b.evaluate_point(&k, f64::from(i) / 1000.0).unwrap();
-                ((p.x.hypot(p.y) - r).powi(2) + p.z * p.z).sqrt()
+                (det::powi(det::hypot(p.x, p.y) - r, 2) + p.z * p.z).sqrt()
             })
             .fold(0.0, f64::max);
         assert!(off_circle >= rise);

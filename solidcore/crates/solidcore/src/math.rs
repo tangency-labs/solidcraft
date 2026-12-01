@@ -18,6 +18,7 @@
 //! | [`is_infinite_param`]        | `SM_IS_INFINITE`                               |
 //! | [`max2`], [`min2`], [`max3`], [`min3`], [`max4`], [`min4`] | `smos_Max`, `smos_Min`, `smos_3Max`, `smos_3Min`, `smos_4Max`, `smos_4Min` |
 //! | [`rad_to_deg`]               | `SM_RAD2DEG`                                   |
+//! | [`det`]                      | the C library's `sin`, `cos`, `atan2`, `pow`, ... |
 //!
 //! ## Why not `glam`/`nalgebra`
 //!
@@ -27,6 +28,8 @@
 //! (e.g. `Unitize` of a zero vector). These hand-written types spell every expression
 //! in upstream order, so results are bit-identical to the C++ (built with
 //! `-ffp-contract=off`).
+
+pub mod det;
 
 pub use crate::geom::vector2d::{Point2, Vec2};
 pub use crate::geom::vector3d::{Point3, Vec3};
@@ -156,6 +159,32 @@ pub(crate) fn det3(m: &[[f64; 4]; 3]) -> f64 {
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
+/// The axis and radians of a turn followed by a turn about a fixed world axis.
+/// Collinear turns retain the first axis and the full signed angle (including winding).
+pub fn compose_turn(first: Vec3, radians: f64, world: Vec3, turn: f64) -> Option<(Vec3, f64)> {
+    if !radians.is_finite() || !turn.is_finite() {
+        return None;
+    }
+    let (_, a) = first.length_and_unit()?;
+    let (_, b) = world.length_and_unit()?;
+    if a == b || a == -b {
+        let sum = radians + if a == b { turn } else { -turn };
+        return sum.is_finite().then_some((a, sum));
+    }
+    if radians == 0.0 {
+        return Some((b, turn));
+    }
+    // Quaternion product: the new world turn acts last, hence multiplies on the left.
+    let (s, c) = det::sin_cos(radians * 0.5);
+    let (t, d) = det::sin_cos(turn * 0.5);
+    let (u, v) = (a * s, b * t);
+    let vector = u * d + v * c + v.cross(u);
+    Some(match vector.length_and_unit() {
+        Some((len, axis)) => (axis, 2.0 * det::atan2(len, c * d - v.dot(u))),
+        None => (b, 0.0),
+    })
+}
+
 /// An affine 3D transform stored as upstream's row-vector 4×4 matrix
 /// (`SmTransform::m_adT`): `out = [p.x p.y p.z 1] * m`.
 ///
@@ -173,6 +202,12 @@ impl Default for Transform {
 }
 
 impl Transform {
+    /// Signed volume scale of the linear part. A reflection reverses its sign.
+    #[must_use]
+    pub fn linear_determinant(&self) -> f64 {
+        self.x_axis().triple_product(self.y_axis(), self.z_axis())
+    }
+
     /// The identity transform.
     pub const IDENTITY: Self = Self {
         m: [
@@ -189,6 +224,21 @@ impl Transform {
         let mut t = Self::IDENTITY;
         t.m[3] = [d.x, d.y, d.z, 1.0];
         t
+    }
+
+    /// The translation that brings `from` to `to`, if the displacement is finite.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error if the displacement has a non-finite component.
+    pub fn translation_between(from: Point3, to: Point3) -> Result<Self, crate::SolidError> {
+        let displacement = to - from;
+        if !displacement.to_array().into_iter().all(f64::is_finite) {
+            return Err(crate::SolidError::invalid_input(
+                "math::Transform::translation_between",
+                "non-finite displacement",
+            ));
+        }
+        Ok(Self::translation(displacement))
     }
 
     /// Builds a transform from the images of the axes and the origin
@@ -404,12 +454,12 @@ impl Transform {
         // One power of two for the whole linear part (exact; two steps for a subnormal
         // largest entry, whose inverse power alone would overflow).
         let pre = if big < f64::MIN_POSITIVE {
-            2.0_f64.powi(600)
+            det::powi(2.0_f64, 600)
         } else {
             1.0
         };
         #[allow(clippy::cast_possible_truncation)] // an exponent of a finite double
-        let scale = 2.0_f64.powi(-((big * pre).log2().floor() as i32));
+        let scale = det::powi(2.0_f64, -(det::log2(big * pre).floor() as i32));
         let mut m = [[0.0_f64; 3]; 3];
         let mut tiny_entry = false;
         for (row, src) in m.iter_mut().zip(&self.m) {
@@ -786,6 +836,136 @@ pub fn rect_of_aspect(
     Some([bl, br, br + up, bl + up])
 }
 
+/// Not upstream: the opposite corner of an axis-aligned rectangle, from its anchor and cursor.
+/// Width and height are full side lengths, including when the anchor is the centre. A square
+/// uses the larger cursor extent, or the single supplied size. Two supplied sizes take priority
+/// over `square`. Cursor coordinates equal to the anchor choose the positive direction.
+/// A normal rectangle may have a collapsed extent while the cursor is still being placed.
+/// Returns `None` for non-finite numbers, non-positive sizes, overflow or a collapsed square.
+#[must_use]
+pub fn rectangle_corner(
+    [ax, ay]: [f64; 2],
+    [hx, hy]: [f64; 2],
+    centered: bool,
+    square: bool,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Option<[f64; 2]> {
+    if ![ax, ay, hx, hy].iter().all(|v| v.is_finite())
+        || !width
+            .into_iter()
+            .chain(height)
+            .all(|v| v.is_finite() && v > 0.0)
+    {
+        return None;
+    }
+    let (dx, dy) = (hx - ax, hy - ay);
+    if !(dx.is_finite() && dy.is_finite()) {
+        return None;
+    }
+    let scale = if centered { 0.5 } else { 1.0 };
+    let (mut x, mut y) = (
+        width.map_or_else(|| dx.abs(), |w| w * scale),
+        height.map_or_else(|| dy.abs(), |h| h * scale),
+    );
+    if square && !(width.is_some() && height.is_some()) {
+        let side = width.or(height).map_or_else(|| x.max(y), |s| s * scale);
+        (x, y) = (side, side);
+    }
+    let corner = [
+        ax + if dx < 0.0 { -x } else { x },
+        ay + if dy < 0.0 { -y } else { y },
+    ];
+    let [cx, cy] = corner;
+    (corner.iter().all(|v| v.is_finite()) && (!square || (cx != ax && cy != ay))).then_some(corner)
+}
+
+struct RectangleFrame {
+    edge: [f64; 2],
+    cursor: [f64; 2],
+    normal: [f64; 2],
+    length: f64,
+    height: f64,
+}
+
+fn rectangle_frame(a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<RectangleFrame> {
+    if !a.iter().chain(&b).chain(&h).all(|v| v.is_finite()) {
+        return None;
+    }
+    let ([ax, ay], [bx, by], [hx, hy]) = (a, b, h);
+    let (dx, dy, vx, vy) = (bx - ax, by - ay, hx - ax, hy - ay);
+    let length = det::hypot(dx, dy);
+    if !(length.is_finite() && length > 0.0 && vx.is_finite() && vy.is_finite()) {
+        return None;
+    }
+    let (nx, ny) = (-dy / length, dx / length);
+    let height = nx * vx + ny * vy;
+    height.is_finite().then_some(RectangleFrame {
+        edge: [dx, dy],
+        cursor: [vx, vy],
+        normal: [nx, ny],
+        length,
+        height,
+    })
+}
+
+/// Not upstream: a three-point rectangle's base length and signed perpendicular cursor height.
+/// A cursor on the base may have zero height. Callers can compare these lengths with their own
+/// minimum sizes. Returns `None` for a zero base, non-finite input or overflowing arithmetic.
+#[must_use]
+pub fn rectangle_three_point_dimensions(
+    a: [f64; 2],
+    b: [f64; 2],
+    h: [f64; 2],
+) -> Option<(f64, f64)> {
+    rectangle_frame(a, b, h).map(|frame| (frame.length, frame.height))
+}
+
+/// Not upstream: the rectangle on the edge from `a` to `b`, with the cursor `h` choosing its
+/// perpendicular height. A square keeps the edge and uses its quarter turn as the other side;
+/// otherwise the height is the cursor's orthogonal projection onto that quarter turn. The
+/// cursor chooses the side of the edge; a cursor on the edge chooses its left for a square.
+/// The sign of the represented edge vectors' cross product uses the kernel's exact product
+/// predicate, so normalising the edge cannot flip the square at a collinear cursor. Products
+/// need not fit in a double: only their sign is needed to choose the cursor's side.
+/// Returns corners in order `[a, b, far_from_b, far_from_a]`, or `None` for non-finite,
+/// overflowing or collapsed geometry. No unit-dependent tolerance is imposed here.
+#[must_use]
+pub fn rectangle_three_point(
+    a: [f64; 2],
+    b: [f64; 2],
+    h: [f64; 2],
+    square: bool,
+) -> Option<[[f64; 2]; 4]> {
+    let RectangleFrame {
+        edge: [dx, dy],
+        cursor: [vx, vy],
+        normal: [nx, ny],
+        height,
+        ..
+    } = rectangle_frame(a, b, h)?;
+    let ([ax, ay], [bx, by]) = (a, b);
+    // For a square the unnormalised quarter turn is exact when the base coordinates are exact.
+    let (ox, oy) = if square {
+        let sign = if crate::geom::expansion::diff_products_sign(dx, vy, dy, vx)? < 0 {
+            -1.0
+        } else {
+            1.0
+        };
+        (-dy * sign, dx * sign)
+    } else {
+        if height == 0.0 {
+            return None;
+        }
+        (nx * height, ny * height)
+    };
+    let far_b = [bx + ox, by + oy];
+    let far_a = [ax + ox, ay + oy];
+    let corners = [a, b, far_b, far_a];
+    (corners.iter().flatten().all(|v| v.is_finite()) && far_b != b && far_a != a && far_b != far_a)
+        .then_some(corners)
+}
+
 /// Not upstream: how a rectangle `aspect` (height over width) times as high as wide fits a frame
 /// pinned at `bl`, `br` and `tl`: its width (the bottom edge's length), and whether `tl` lies off
 /// the rectangle's own top-left corner, square to the bottom edge on the frame's plane, by more
@@ -1040,7 +1220,7 @@ impl Transform {
         let k = axis
             .unitize()
             .map_err(|_| SolidError::invalid_input(OP_MAPS, "a turn's axis of no length"))?;
-        let (s, c) = angle.sin_cos();
+        let (s, c) = det::sin_cos(angle);
         let v = 1.0 - c;
         let (x, y, z) = (k.x, k.y, k.z);
         Ok(Self::about(
@@ -1190,7 +1370,7 @@ fn dot_2d([ax, ay]: [f64; 2], [bx, by]: [f64; 2]) -> f64 {
 
 /// The length.
 fn length_2d([x, y]: [f64; 2]) -> f64 {
-    x.hypot(y)
+    det::hypot(x, y)
 }
 
 /// `v` turned a quarter turn counter-clockwise.
@@ -1314,7 +1494,7 @@ pub fn three_point_circle_2d(
         return None;
     }
     let mid = midpoint_2d(s, e);
-    let minor = 2.0 * (length_2d(chord) / (2.0 * r)).clamp(-1.0, 1.0).asin();
+    let minor = 2.0 * det::asin((length_2d(chord) / (2.0 * r)).clamp(-1.0, 1.0));
     // The arc through `t` is the long one when `t` is on the centre's side of the chord.
     let long = dot_2d(n, sub_2d(t, mid)) * dot_2d(n, sub_2d(centre, mid)) > 0.0;
     Some((
@@ -1350,7 +1530,7 @@ pub fn arc_third_point_2d(
             return None;
         }
         let half = sweep * 0.5;
-        let r = len / (2.0 * half.sin());
+        let r = len / (2.0 * det::sin(half));
         let side = if dot_2d(n, sub_2d(h, mid)) < 0.0 {
             -1.0
         } else {
@@ -1359,7 +1539,7 @@ pub fn arc_third_point_2d(
         return Some(along_2d(
             mid,
             n,
-            side * r * 2.0 * (half * 0.5).sin().powi(2),
+            side * r * 2.0 * det::powi(det::sin(half * 0.5), 2),
         ));
     }
     let r = radius?;
@@ -1449,6 +1629,226 @@ pub fn left_side_inside_circle_2d(
 mod tests {
     use super::*;
 
+    #[test]
+    fn translation_between_brings_the_first_point_to_the_second() {
+        let from = Vec3::new(4.0, 5.0, -10.0);
+        let to = Vec3::new(5.0, -1.0, 20.0);
+        let translation = Transform::translation_between(from, to).unwrap();
+        let mut points = [from.to_array()];
+        translation.transform_points(&mut points);
+        assert_eq!(points, [to.to_array()]);
+        assert!(
+            Transform::translation_between(Vec3::ZERO, Vec3::new(f64::INFINITY, 0.0, 0.0)).is_err()
+        );
+    }
+
+    #[test]
+    fn transform_face_turn_composition_respects_world_order_and_winding() {
+        let (axis, angle) = compose_turn(Vec3::X, HALF_PI, Vec3::Y, HALF_PI).unwrap();
+        let combined = Transform::rotation(Point3::ZERO, axis, angle).unwrap();
+        // X takes Y to Z, then Y takes Z to X. Reversing the two turns gives Z.
+        assert!((combined.transform_vector(Vec3::Y) - Vec3::X).length() < 1e-10);
+        assert_eq!(
+            compose_turn(Vec3::Z, TWO_PI, -Vec3::Z, HALF_PI),
+            Some((Vec3::Z, TWO_PI - HALF_PI))
+        );
+        assert_eq!(compose_turn(Vec3::X, 0.0, Vec3::ZERO, HALF_PI), None);
+    }
+
+    #[test]
+    fn square_rectangle_corners_keep_the_cursor_quadrant_and_the_larger_extent() {
+        for (cursor, corner) in [
+            ([4.0, 2.0], [4.0, 4.0]),
+            ([-4.0, 2.0], [-4.0, 4.0]),
+            ([-4.0, -2.0], [-4.0, -4.0]),
+            ([4.0, -2.0], [4.0, -4.0]),
+            ([0.0, -2.0], [2.0, -2.0]),
+        ] {
+            assert_eq!(
+                rectangle_corner([0.0, 0.0], cursor, false, true, None, None),
+                Some(corner)
+            );
+        }
+        assert_eq!(
+            rectangle_corner([10.0, 20.0], [14.0, 22.0], false, false, None, None),
+            Some([14.0, 22.0])
+        );
+    }
+
+    #[test]
+    fn one_typed_side_defines_the_square_and_two_sizes_take_priority() {
+        assert_eq!(
+            rectangle_corner([0.0, 0.0], [20.0, 0.0], false, false, Some(10.0), None),
+            Some([10.0, 0.0])
+        );
+        assert_eq!(
+            rectangle_corner([0.0, 0.0], [20.0, 0.0], true, false, Some(10.0), None),
+            Some([5.0, 0.0])
+        );
+        assert_eq!(
+            rectangle_corner([0.0, 0.0], [0.0, 20.0], false, false, None, Some(10.0)),
+            Some([0.0, 10.0])
+        );
+        assert_eq!(
+            rectangle_corner([10.0, 20.0], [14.0, 18.0], false, true, Some(6.0), None),
+            Some([16.0, 14.0])
+        );
+        assert_eq!(
+            rectangle_corner([10.0, 20.0], [14.0, 18.0], true, true, None, Some(6.0)),
+            Some([13.0, 17.0])
+        );
+        assert_eq!(
+            rectangle_corner(
+                [10.0, 20.0],
+                [14.0, 18.0],
+                false,
+                true,
+                Some(6.0),
+                Some(8.0)
+            ),
+            Some([16.0, 12.0])
+        );
+        assert_eq!(
+            rectangle_corner([10.0, 20.0], [14.0, 18.0], true, true, Some(6.0), Some(8.0)),
+            Some([13.0, 16.0])
+        );
+    }
+
+    #[test]
+    fn three_point_squares_keep_the_base_and_choose_the_cursors_side() {
+        // A (3,4) base has length 5; its left quarter turn is (-4,3), also length 5.
+        let (a, b) = ([0.0, 0.0], [3.0, 4.0]);
+        assert_eq!(
+            rectangle_three_point(a, b, [-8.0, 6.0], true),
+            Some([a, b, [-1.0, 7.0], [-4.0, 3.0]])
+        );
+        assert_eq!(
+            rectangle_three_point(a, b, [8.0, -6.0], true),
+            Some([a, b, [7.0, 1.0], [4.0, -3.0]])
+        );
+        assert_eq!(
+            rectangle_three_point(a, b, a, true),
+            Some([a, b, [-1.0, 7.0], [-4.0, 3.0]])
+        );
+        assert_eq!(
+            rectangle_three_point(a, b, b, true),
+            Some([a, b, [-1.0, 7.0], [-4.0, 3.0]])
+        );
+        // The cursor is 10 from a horizontal base; its along-edge component is discarded.
+        assert_eq!(
+            rectangle_three_point([2.0, 3.0], [7.0, 3.0], [20.0, -7.0], false),
+            Some([[2.0, 3.0], [7.0, 3.0], [7.0, -7.0], [2.0, -7.0]])
+        );
+    }
+
+    #[test]
+    fn three_point_squares_keep_the_cursors_side_across_product_ranges() {
+        // (1,1) crossed with (tiny,1) is positive: the left quarter turn is (-1,1).
+        for tiny in [1e-300, f64::from_bits(1)] {
+            assert_eq!(
+                rectangle_three_point([0.0, 0.0], [1.0, 1.0], [tiny, 1.0], true),
+                Some([[0.0, 0.0], [1.0, 1.0], [0.0, 2.0], [-1.0, 1.0]])
+            );
+            assert_eq!(
+                rectangle_three_point([0.0, 0.0], [1.0, 1.0], [1.0, tiny], true),
+                Some([[0.0, 0.0], [1.0, 1.0], [2.0, 0.0], [1.0, -1.0]])
+            );
+        }
+        // The cross product overflows, but the square's represented corners stay finite.
+        assert_eq!(
+            rectangle_three_point([0.0, 0.0], [1e150, 1e150], [1e200, 0.0], true),
+            Some([[0.0, 0.0], [1e150, 1e150], [2e150, 0.0], [1e150, -1e150]])
+        );
+        // The products round to the same double, but (1+e)(1-e)-1 is exactly -e².
+        let e = f64::EPSILON;
+        assert_eq!(
+            rectangle_three_point([0.0, 0.0], [1.0 + e, 1.0], [1.0, 1.0 - e], true),
+            Some([[0.0, 0.0], [1.0 + e, 1.0], [2.0 + e, -e], [1.0, -1.0 - e]])
+        );
+    }
+
+    #[test]
+    fn three_point_rectangle_dimensions_keep_the_signed_cursor_height() {
+        // The 3-4-5 base has unit left normal (-4/5,3/5): dot((-4/5,3/5),(-8,6))=10.
+        assert_eq!(
+            rectangle_three_point_dimensions([0.0, 0.0], [3.0, 4.0], [-8.0, 6.0]),
+            Some((5.0, 10.0))
+        );
+        assert_eq!(
+            rectangle_three_point_dimensions([0.0, 0.0], [3.0, 4.0], [8.0, -6.0]),
+            Some((5.0, -10.0))
+        );
+        assert_eq!(
+            rectangle_three_point_dimensions([0.0, 0.0], [5.0, 0.0], [3.0, 0.0]),
+            Some((5.0, 0.0))
+        );
+        assert_eq!(
+            rectangle_three_point_dimensions([0.0, 0.0], [0.0, 0.0], [3.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            rectangle_three_point_dimensions([0.0, 0.0], [5.0, 0.0], [f64::NAN, 0.0]),
+            None
+        );
+    }
+
+    #[test]
+    fn rectangle_construction_refuses_bad_numbers_and_collapsed_geometry() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                rectangle_corner([0.0, 0.0], [bad, 1.0], false, true, None, None),
+                None
+            );
+            assert_eq!(
+                rectangle_corner([0.0, 0.0], [1.0, 1.0], false, true, Some(bad), None),
+                None
+            );
+            assert_eq!(
+                rectangle_three_point([0.0, 0.0], [1.0, 0.0], [bad, 1.0], true),
+                None
+            );
+        }
+        for bad in [0.0, -1.0] {
+            assert_eq!(
+                rectangle_corner([0.0, 0.0], [1.0, 1.0], false, true, None, Some(bad)),
+                None
+            );
+        }
+        assert_eq!(
+            rectangle_corner([0.0, 0.0], [0.0, 0.0], false, true, None, None),
+            None
+        );
+        assert_eq!(
+            rectangle_three_point([0.0, 0.0], [0.0, 0.0], [1.0, 1.0], true),
+            None
+        );
+        assert_eq!(
+            rectangle_three_point([0.0, 0.0], [1.0, 0.0], [2.0, 0.0], false),
+            None
+        );
+        assert_eq!(
+            rectangle_corner([f64::MAX, 0.0], [-f64::MAX, 1.0], false, true, None, None),
+            None
+        );
+        assert_eq!(
+            rectangle_three_point([f64::MAX, 0.0], [-f64::MAX, 0.0], [0.0, 1.0], true),
+            None
+        );
+        assert_eq!(
+            rectangle_three_point(
+                [0.0, 0.0],
+                [f64::MAX, f64::MAX],
+                [-f64::MAX, f64::MAX],
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            rectangle_three_point([0.0, 0.0], [1.0, 1.0], [-1e20, 1e20], false),
+            None
+        );
+    }
+
     /// Rounding below `noise` along a world axis is dropped and the axes come back unit; a plane
     /// tilted for real, and one with nothing to drop, keep their axes; parallel, empty or
     /// non-finite axes and a bad `noise` give `None`.
@@ -1460,7 +1860,7 @@ mod tests {
             1e-12,
         );
         assert_eq!(tilted, Some([Vec3::X, Vec3::Y]));
-        let (s, c) = (0.3_f64.sin(), 0.3_f64.cos());
+        let (s, c) = (det::sin(0.3_f64), det::cos(0.3_f64));
         let real = [Vec3::new(c, s, 0.0), Vec3::new(-s, c, 0.0)];
         assert_eq!(
             Transform::axis_squared_frame(real[0], real[1], 1e-12),
@@ -1573,7 +1973,7 @@ mod tests {
         let empty = (Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 1.0));
         assert_eq!(map.transformed_box(empty.0, empty.1), empty);
         // 1 + 2^-53 rounds to 1: the box still holds it.
-        let tiny = 2f64.powi(-53);
+        let tiny = det::powi(2f64, -53);
         let shift = Transform::translation(Vec3::new(1.0, 0.0, 0.0));
         let p = Point3::new(tiny, 0.0, 0.0);
         let (lo, hi) = shift.transformed_box(p, p);
@@ -1773,7 +2173,7 @@ mod tests {
     #[test]
     fn a_plane_brought_onto_a_line_tilts_the_least_and_holds_it() {
         let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-12;
-        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let (c, s) = (det::cos(30f64.to_radians()), det::sin(30f64.to_radians()));
         let (at, dir) = (Point3::new(1.0, 2.0, 3.0), Vec3::new(0.0, c, s));
         let (o, x, y) = plane_onto_line(Point3::ZERO, Vec3::X, Vec3::Y, at, dir).unwrap();
         let n = x.cross(y);

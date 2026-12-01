@@ -958,6 +958,24 @@ fn a_thread_can_be_chamfered_at_both_ends() {
     assert!(params(&h).get("tip").is_none());
 }
 
+/// Review of #23393: a tip chamfered before Custom is chosen is cleared even with the Ends
+/// section collapsed, where its rows are hidden, so the custom thread is never sent a tip.
+#[test]
+fn choosing_custom_with_the_ends_collapsed_clears_a_chamfered_tip() {
+    let mut h = shaft();
+    choose(&mut h, "Start", "Chamfer");
+    assert_eq!(params(&h)["tip"], "start");
+    click(&mut h, &["dialog:section:Ends"]);
+    // Custom is last in a long list, below the popup's fold; the window draws the form it holds.
+    match &mut h.app.dialog.as_mut().unwrap().kind {
+        Kind::Thread { options, .. } => options.form = ThreadForm::Custom,
+        k => panic!("{k:?}"),
+    }
+    h.frames(2);
+    assert_eq!(options(&h).tip, ThreadTip::None);
+    assert!(params(&h).get("tip").is_none(), "{}", params(&h));
+}
+
 /// #23145: a typed offset goes into the command and a blank one stays out, and with one the end to
 /// start from can be picked even on a Full thread. An offset that comes to 0 is none, as the
 /// command takes it; one that can't be worked out, or is negative, counts as given.
@@ -1033,4 +1051,31 @@ fn an_offset_typed_in_an_inch_design_is_inches() {
     h.frames(2);
     type_in(&mut h, "Offset", "0.1");
     assert_eq!(params(&h)["offset"], "0.1 in");
+}
+
+#[test]
+fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_command() {
+    for source in ["size_name", "size_name + ''"] {
+        let mut h = shaft();
+        h.app.run("parameters.add", json!({"name":"size_name","expression":"M8","unit":"text"})).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Thread { designation, suggested, .. } = &mut d.kind else { panic!("expected Thread") };
+        *designation = source.into();
+        *suggested = None;
+        for commands in [
+            crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+            apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+        ] {
+            assert_eq!(commands[0].1["designation"], source);
+        }
+        h.app.run("parameters.change", json!({"name":"size_name","expression":"unknown_size"})).unwrap();
+        for commands in [
+            crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+            apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+        ] {
+            assert_eq!(commands[0].1["designation"], source);
+            let error = h.app.session.execute(&commands[0].0, &commands[0].1).unwrap_err().to_string();
+            assert!(error.contains("unknown metric thread `unknown_size`"), "{error}");
+        }
+    }
 }

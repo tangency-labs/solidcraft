@@ -1,6 +1,10 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
 
+fn any_popup_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx)
+}
+
 #[test]
 fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
     use crate::ui_kit::DetailValue as V;
@@ -227,11 +231,11 @@ fn details_owned_dropdown_suspends_without_leaking_above_preferences_or_mode_cha
     h.frames(3);
     h.step(&json!({"click":{"handle":"details:field:record"}})).unwrap();
     h.frames(3);
-    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(any_popup_open(&h.ctx));
     let before = h.app.session.continuity.clone();
     h.call("ui.prefs", json!({"open":"Interface"}));
     h.frames(3);
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(crate::scenario::rect_of("viewport_status:card").is_none());
     assert!(!h.app.viewport_status.owns_focus(&h.ctx));
     assert_eq!(h.app.session.continuity, before);
@@ -241,7 +245,7 @@ fn details_owned_dropdown_suspends_without_leaking_above_preferences_or_mode_cha
     h.call("ui.prefs", json!({"viewport_status_details":false}));
     h.frames(3);
     assert!(h.app.viewport_status.open_key.is_none());
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(!crate::ui_kit::details_field_owns_focus(&h.ctx));
     assert_eq!(h.app.session.continuity, before);
 }
@@ -367,7 +371,7 @@ fn details_document_identity_releases_equal_slot_owners_and_native_buffers() {
     h.frames(3);
     assert_eq!(h.app.session.uid, uid);
     assert!(h.app.viewport_status.open_key.is_none());
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(matches!(h.app.session.analysis,Some(solidcraft_engine::SurfaceAnalysis::Draft{angle,..}) if angle==3.0));
 }
 
@@ -409,9 +413,9 @@ fn details_tool_and_native_record_menu_each_keep_the_first_escape() {
     assert!(!h.app.session.continuity.is_empty());
     h.step(&json!({"click":{"handle":"details:field:record"}})).unwrap();
     h.frames(3);
-    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(any_popup_open(&h.ctx));
     h.step(&json!({"key":"Escape"})).unwrap();
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(h.app.viewport_status.open_key.is_some());
     assert!(!h.app.session.continuity.is_empty());
 }
@@ -423,6 +427,8 @@ fn details_summary_owner_anchors_and_count_changes_release_stale_cards() {
     h.frames(3);
     let effect = h.app.session.status_items().into_iter().find(|effect| effect.command == "inspect.section").unwrap();
     let owner = crate::viewport_status::identity(&effect);
+    h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:item")}})).unwrap();
+    h.frames(2);
     h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:key")}})).unwrap();
     h.frames(3);
     let badge = crate::scenario::rect_of("viewport_status:summary").unwrap();
@@ -433,7 +439,7 @@ fn details_summary_owner_anchors_and_count_changes_release_stale_cards() {
         (outline.left() - card.left()).abs() < 1.0 && card.top() > outline.bottom(),
         "visible owner {outline:?}, target {badge:?}, card {card:?}"
     );
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     h.app.run("inspect.continuity", json!({"clear":true})).unwrap();
     h.frames(3);
     assert!(h.app.viewport_status.open_key.is_none());
@@ -796,7 +802,7 @@ fn toast_stays_in_free_content_above_history_and_navigation() {
                     } else {
                         h.app.dialog = None;
                     }
-                    h.app.status = Some(("Viewport message".into(), crate::now_ms(), false));
+                    h.app.status = Some(("Viewport message".into(), h.app.status_now_ms(), false));
                     h.frames(3);
                     let Some(layout) = h.app.viewport.layout.as_ref() else {
                         assert_eq!((width, height), (1, 1), "only a window without a viewport skips notices");
@@ -831,7 +837,7 @@ fn toast_stays_in_free_content_above_history_and_navigation() {
                 }
             }
             h.call("ui.resize", json!({"width":900,"height":720}));
-            h.app.status = Some(("Expired".into(), crate::now_ms() - 6001.0, true));
+            h.app.status = Some(("Expired".into(), h.app.status_now_ms() - 6001.0, true));
             h.frame();
             assert!(h.app.status.is_none());
             assert!(crate::scenario::rect_of("toast").is_none());
@@ -1688,7 +1694,7 @@ fn corner_toast_keeps_its_width_beside_a_docked_dialog() {
         h.call("ui.resize", json!({"width":1600,"height":1000}));
         let text = "Calibrating your 3D mouse fixes swapped or reversed axes and sets its speed and feel.";
         h.app.start("parts.insert");
-        h.app.status = Some((text.into(), crate::now_ms(), true));
+        h.app.status = Some((text.into(), h.app.status_now_ms(), true));
         h.frames(3);
         let dialog = h.app.viewport.dialog_rect.expect("the dialog is open");
         let layout = h.app.viewport.layout.as_ref().unwrap();
@@ -1701,7 +1707,7 @@ fn corner_toast_keeps_its_width_beside_a_docked_dialog() {
             assert!(!toast.intersects(covered), "{mode:?}: {toast:?} under {covered:?}");
         }
         h.app.dialog = None;
-        h.app.status = Some((text.into(), crate::now_ms(), true));
+        h.app.status = Some((text.into(), h.app.status_now_ms(), true));
         h.frames(3);
         let layout = h.app.viewport.layout.as_ref().unwrap();
         let content = crate::shell::content_rect(&h.app, layout.viewport);
@@ -2264,7 +2270,7 @@ fn analysis_status_focused_dialog_and_real_text_popup_preserve_owner_priority_in
             assert!(h.ctx.memory(|memory| memory.focused().is_some()), "the real radius editor has focus");
             if popup {
                 h.call("ui.click", json!({"x":at.x,"y":at.y,"button":"right"}));
-                assert!(egui::Popup::is_any_open(&h.ctx), "a real editor context menu is open");
+                assert!(any_popup_open(&h.ctx), "a real editor context menu is open");
                 let mut reached_guard = false;
                 let mut tap = crate::test_support::key(egui::Key::Escape);
                 tap.push(egui::Event::Key {
@@ -2285,7 +2291,7 @@ fn analysis_status_focused_dialog_and_real_text_popup_preserve_owner_priority_in
                     |ui| {
                         let first = ui.ctx().current_pass_index() == 0;
                         if first {
-                            assert!(egui::Popup::is_any_open(ui.ctx()), "the surviving popup predicate reaches the global guard");
+                            assert!(any_popup_open(ui.ctx()), "the surviving popup predicate reaches the global guard");
                             reached_guard = true;
                         }
                         h.app.logic(ui.ctx());
@@ -2298,7 +2304,7 @@ fn analysis_status_focused_dialog_and_real_text_popup_preserve_owner_priority_in
                     },
                 );
                 assert!(reached_guard);
-                assert!(!egui::Popup::is_any_open(&h.ctx));
+                assert!(!any_popup_open(&h.ctx));
                 assert!(h.app.dialog.is_some(), "the first Escape closes only the editor's menu");
                 assert!(h.app.session.analysis.is_some());
             }
@@ -2499,7 +2505,7 @@ fn the_status_toast_closes_with_its_x_and_shows_its_time_left() {
     let mut h = Harness::new();
     h.app.home.open = false;
     // Half its time gone.
-    h.app.status = Some(("Opened".into(), crate::now_ms() - STATUS_TOAST_MS / 2.0, false));
+    h.app.status = Some(("Opened".into(), h.app.status_now_ms() - STATUS_TOAST_MS / 2.0, false));
     h.frames(2);
     let toast = crate::scenario::rect_of("toast").expect("the status toast");
     let close = crate::scenario::handle_at("toast:status:close").expect("its ×");
@@ -2526,11 +2532,79 @@ fn the_status_toast_closes_with_its_x_and_shows_its_time_left() {
     assert!(!h.app.messages.open, "the × doesn't open the messages");
     assert!(crate::scenario::rect_of("toast").is_none());
     // A click elsewhere on it still opens them.
-    h.app.status = Some(("Opened".into(), crate::now_ms(), false));
+    h.app.status = Some(("Opened".into(), h.app.status_now_ms(), false));
     h.frames(2);
     h.step(&json!({"click": {"handle": "status:chip"}})).unwrap();
     h.frames(2);
     assert!(h.app.messages.open, "the card opens the messages");
+}
+
+/// The scenario harness ages the status message on its own clock, a frame each 1/60 s: on a machine
+/// so loaded that more than the toast's six seconds of wall time go by between a step's frames,
+/// the message the step posted is still there when the next step checks it, and it still goes
+/// after six seconds of harness frames. Under load, `move_disabled_in_sketch` and
+/// `print_face_ctrl_b` read no status at all.
+#[test]
+fn the_harness_ages_the_status_on_its_own_clock_not_the_wall_clock() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":10,"height":5})).unwrap();
+    h.settle();
+    // Posted during a frame: Ctrl+B with no face selected says what to select.
+    h.step(&json!({"key":"B","ctrl":true})).unwrap();
+    let posted = h.app.status.clone().expect("Ctrl+B says what to select");
+    crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0);
+    h.frames(2);
+    assert_eq!(h.app.status.as_ref().map(|s| &s.0), Some(&posted.0), "a stalled wall clock took the message away");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the toast still shows it");
+    // Posted between frames (as a control request does), then a frame shows it.
+    h.app.set_status("Between frames", false);
+    h.frame();
+    crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0);
+    h.frames(2);
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Between frames"));
+    // The same six seconds on the harness clock: 360 frames.
+    h.frames(300);
+    assert!(h.app.status.is_some(), "gone before six seconds of frames");
+    h.frames(70);
+    assert!(h.app.status.is_none(), "still there after six seconds of frames: {:?}", h.app.status);
+    assert!(crate::scenario::rect_of("toast").is_none());
+}
+
+/// The same stall before the message's first frame: a
+/// message posted between frames, then more than six seconds of wall time before the next frame,
+/// is still there after that one frame.
+#[test]
+fn a_status_posted_between_frames_outlives_a_stall_before_its_first_frame() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    h.app.set_status("Between frames", false);
+    crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Between frames"));
+}
+
+/// The same stall in the middle of a frame: more than six
+/// seconds of wall time going by inside one frame, before the toast decides whether its message
+/// is due to go, does not take the message away.
+#[test]
+fn a_status_outlives_a_stall_in_the_middle_of_a_frame() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    h.app.set_status("Seen once", false);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Seen once"));
+    let once = std::sync::Once::new();
+    h.ctx.on_begin_pass(
+        "stall",
+        std::sync::Arc::new(move |_| {
+            once.call_once(|| crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0));
+        }),
+    );
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Seen once"));
 }
 
 #[test]
@@ -2577,13 +2651,13 @@ fn section_only_status_real_editor_popup_then_dialog_own_escape_before_the_cut()
     h.call("ui.click", json!({"x":at.x,"y":at.y}));
     assert!(h.ctx.memory(|memory| memory.focused().is_some()));
     h.call("ui.click", json!({"x":at.x,"y":at.y,"button":"right"}));
-    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(any_popup_open(&h.ctx));
     let cut = h.app.session.section.clone();
     analysis_escape_relayout_frame(&mut h, |app| {
         assert!(app.dialog.is_some(), "the real popup has first refusal before Dialog cancellation");
         assert_eq!(app.session.section, cut);
     });
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(h.app.dialog.is_some());
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.dialog.is_none());
@@ -2772,19 +2846,19 @@ fn summary_native_menu_escape_is_close_only_then_newest_replacement_clears_and_u
     assert!(crate::scenario::rect_of(&format!("viewport_status:{}:summary", item.id)).is_some());
     h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
     h.frames(3);
-    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(any_popup_open(&h.ctx));
     assert!(crate::scenario::rect_of("menu:viewport_status_clear_all").is_some());
     let mut previous = f32::NEG_INFINITY;
     for effect in h.app.session.status_items() {
         let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
-        let close = crate::scenario::rect_of(&format!("viewport_status:{}:close", item.id)).unwrap();
-        assert!(close.top() > previous, "menu order follows oldest slots rather than newest activation");
-        previous = close.top();
+        let row = crate::scenario::rect_of(&format!("viewport_status:{}:item", item.id)).unwrap();
+        assert!(row.top() > previous, "menu order follows oldest slots rather than newest activation");
+        previous = row.top();
     }
     analysis_escape_relayout_frame(&mut h, |app| {
         assert_eq!(app.session.status_items().len(), 3, "footer Esc hint is not a clear-all binding");
     });
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert_eq!(h.app.session.status_items().len(), 3);
     h.step(&json!({"key":"Escape"})).unwrap();
     h.frames(3);
@@ -2808,7 +2882,7 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
         let frames = (h.ctx.global_style().animation_time * 60.0).ceil() as usize + 2;
         h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
         h.frames(frames);
-        assert!(egui::Popup::is_any_open(&h.ctx));
+        assert!(any_popup_open(&h.ctx));
         assert!(crate::scenario::rect_of("menu:viewport_status_clear_all").is_some());
         let effects = h.app.session.status_items();
         let eligible = [StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::Section];
@@ -2822,9 +2896,9 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
             h.call("ui.prefs", json!({"open":"Interface"}));
         }
         h.frames(frames);
-        assert!(!egui::Popup::is_any_open(&h.ctx), "{owner} dismisses the lower Summary popup");
+        assert!(!any_popup_open(&h.ctx), "{owner} dismisses the lower Summary popup");
         assert!(crate::scenario::rect_of("menu:viewport_status_clear_all").is_none());
-        let heading = solidcraft_ui_text::tr("ui.viewport_status_summary_heading").to_uppercase();
+        let heading = solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_heading").to_uppercase();
         assert!(!h.shapes.iter().any(|shape| contains_text(&shape.shape, &heading)), "no Summary list paints over {owner}");
         if owner != "command" {
             h.step(&json!({"click":{"handle":"prefs:search"}})).unwrap();
@@ -2839,7 +2913,7 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
         assert_eq!(h.app.session.status_items(), effects);
         assert_eq!(h.app.session.newest_status_item(&eligible), newest);
         assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), document);
-        assert!(!egui::Popup::is_any_open(&h.ctx), "a dismissed Summary must not reopen after the owner closes");
+        assert!(!any_popup_open(&h.ctx), "a dismissed Summary must not reopen after the owner closes");
         if owner == "stacked" {
             h.step(&json!({"key":"Escape"})).unwrap();
             assert!(h.app.dialog.is_none());
@@ -2847,7 +2921,7 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
         }
         h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
         h.frames(frames);
-        assert!(egui::Popup::is_any_open(&h.ctx), "a distinct native click can reopen Summary");
+        assert!(any_popup_open(&h.ctx), "a distinct native click can reopen Summary");
         assert_eq!(h.app.session.status_items(), effects);
     }
 }
@@ -2863,9 +2937,10 @@ fn summary_menu_keeps_tool_owned_row_clear_available() {
     assert_eq!(h.app.session.status_items().len(), 3);
     h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
     h.frames(frames);
-    assert!(egui::Popup::is_any_open(&h.ctx), "a Tool is not a higher modal owner");
+    assert!(any_popup_open(&h.ctx), "a Tool is not a higher modal owner");
     let section = h.app.session.status_items().into_iter().find(|item| item.id == solidcraft_engine::status_items::StatusId::Section).unwrap();
     let section = crate::viewport_status::presentation(&h.app, &section).unwrap();
+    assert!(crate::scenario::rect_of(&format!("viewport_status:{}:close", section.id)).is_some(), "Summary exposes per-status Clear directly");
     h.step(&json!({"click":{"handle":format!("viewport_status:{}:close", section.id)}})).unwrap();
     assert!(h.app.session.section.is_empty());
     assert!(h.app.tool.is_some(), "row X retains the active Tool");
@@ -2878,7 +2953,7 @@ fn summary_popup_closes_on_preference_count_and_replacement_transitions() {
         let mut h = summary_three_effects();
         h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
         h.frames(3);
-        assert!(egui::Popup::is_any_open(&h.ctx));
+        assert!(any_popup_open(&h.ctx));
         match transition {
             "disable" => h.app.preferences.viewport_status_summary = false,
             "count" => {
@@ -2890,7 +2965,7 @@ fn summary_popup_closes_on_preference_count_and_replacement_transitions() {
             _ => crate::viewport_status::dispatch(&mut h.app, vec![crate::ui_kit::StatusAction::ClearAll]),
         }
         crate::viewport_status::reconcile(&mut h.app, &h.ctx);
-        assert!(!egui::Popup::is_any_open(&h.ctx), "{transition} closes only the stale summary owner");
+        assert!(!any_popup_open(&h.ctx), "{transition} closes only the stale summary owner");
         assert!(!h.app.viewport_status.owns_focus(&h.ctx));
         h.frames(3);
         if transition == "zero" {
@@ -2953,7 +3028,7 @@ fn summary_footer_pointer_and_native_keyboard_dispatch_clear_all_without_a_key_b
         }
         h.frames(3);
         assert!(h.app.session.status_items().is_empty());
-        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(!any_popup_open(&h.ctx));
         assert!(crate::scenario::rect_of("viewport_status:summary").is_none());
     }
 }
@@ -3184,6 +3259,10 @@ fn what_an_isolate_hid_shows_see_through_or_as_edges_and_can_be_picked() {
         assert!(!crate::viewport::body_shown(&h.app, "B"), "clicks go through");
         h.app.run("view.isolate_others", json!({"pick": true})).unwrap();
         assert!(!crate::viewport::body_shown(&h.app, "C"), "hidden before the Isolate: never picked");
+        h.app.run("browser.opacity", json!({"percent": 0, "bodies": ["B"]})).unwrap();
+        assert!(crate::viewport::isolate_ghost(&h.app, "B").is_none(), "at 0%: not drawn at all");
+        assert!(!crate::viewport::body_shown(&h.app, "B"), "nor picked");
+        h.app.run("browser.opacity", json!({"percent": 100, "bodies": ["B"]})).unwrap();
     }
     h.app.run("view.isolate_others", json!({"show": "hidden"})).unwrap();
     assert_eq!(h.app.preferences.isolate_others, IsolateShow::Hidden);
@@ -3191,4 +3270,34 @@ fn what_an_isolate_hid_shows_see_through_or_as_edges_and_can_be_picked() {
     h.app.run("browser.unisolate", json!({})).unwrap();
     h.app.run("view.isolate_others", json!({"show": "transparent"})).unwrap();
     assert!(crate::viewport::isolate_ghost(&h.app, "B").is_none(), "nothing isolated: nothing ghosted");
+}
+
+/// A status posted on an app swapped into the harness before that app's first frame ages on the
+/// harness clock too, not the wall clock: with the wall clock 20 s ahead it is gone after 400
+/// frames (360 are six seconds).
+#[test]
+fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_slow_machine() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    crate::test_support::skip_wall_clock(20_000.0);
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    h.app.home.open = false;
+    h.app.set_status("Posted on a fresh app", false);
+    h.frames(400);
+    assert!(h.app.status.is_none(), "still there after 400 frames: {:?}", h.app.status);
+}
+
+/// The same with the harness clock far ahead of the wall clock (1200 frames, 20 s): the message
+/// is still there after its first frame.
+#[test]
+fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_fast_frames() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.frames(1200);
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    h.app.home.open = false;
+    h.app.set_status("Posted on a fresh app", false);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Posted on a fresh app"));
 }
