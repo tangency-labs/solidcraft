@@ -1592,10 +1592,10 @@ pub fn loft_sheet_with_rails_joined(sections: &[(Plane, Vec<Seg2>)], joins: &[Ve
     lofted_sheet(sections, Some(joins), rails, fit, true)
 }
 
-/// [`loft_sheet_with_rails`] as designs saved before it faced its faces built it: each wall along
-/// the normal of the surface SMLib skins it with, whichever way the sections run.
-pub fn loft_sheet_with_rails_legacy_sides(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    lofted_sheet(sections, None, rails, fit, false)
+/// [`loft_sheet_with_rails_joined`] as designs saved before it faced its faces built it: each wall
+/// along the normal of the surface SMLib skins it with, whichever way the sections run.
+pub fn loft_sheet_with_rails_legacy_sides(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
+    lofted_sheet(sections, Some(joins), rails, fit, false)
 }
 
 /// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
@@ -1626,10 +1626,15 @@ pub fn loft_sheet_space_with_rails_joined(
     lofted_sheet_space(sections, Some(joins), rails, fit, true)
 }
 
-/// [`loft_sheet_space_with_rails`] as designs saved before `faced` built it: each wall along the
-/// normal of the surface SMLib skins it with.
-pub fn loft_sheet_space_with_rails_legacy_sides(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    lofted_sheet_space(sections, None, rails, fit, false)
+/// [`loft_sheet_space_with_rails_joined`] as designs saved before `faced` built it: each wall
+/// along the normal of the surface SMLib skins it with.
+pub fn loft_sheet_space_with_rails_legacy_sides(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+) -> Result<Body> {
+    lofted_sheet_space(sections, Some(joins), rails, fit, false)
 }
 
 /// Whether the ends of an ordered planar section meet, at the sketch chain's join tolerance.
@@ -1672,6 +1677,8 @@ fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, ra
         }
         check_chains(std::slice::from_ref(chain), "loft")?;
     }
+    // No joins given: every piece a curve of its own.
+    let joins = joins.filter(|j| !j.is_empty());
     let matched = if all_closed { closed_sections(sections, joins)? } else { open_sections(sections, joins)? };
     if rails.len() > 2 {
         // solidcore's skin is open, so a closed loop's sheet is not built along three or more rails.
@@ -1717,6 +1724,8 @@ fn lofted_sheet_space(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]>
     if sections.len() < 2 || sections.len() > 50 {
         return Err(invalid("a loft needs 2…50 sections"));
     }
+    // No joins given: every piece a curve of its own.
+    let joins = joins.filter(|j| !j.is_empty());
     let matched = open_space_sections(sections, joins)?;
     if rails.len() > 2 {
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
@@ -1846,11 +1855,24 @@ fn open_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -
     let mut given: Vec<(Plane, Vec<(Seg2, usize)>, Vec<bool>)> = Vec::with_capacity(sections.len());
     let mut prev: Option<(Vec3, Vec3)> = None;
     let mut offset = 0;
+    let most = sections.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
+    // Where no piece joins another, every piece is a run: a section with fewer is halved here, as
+    // its segments (an arc into two arcs of half its turn), the last longest first, before it is
+    // turned round, so lofts of separately drawn curves pair as they always did.
+    let pieces_are_runs = !joins.is_some_and(|j| j.iter().flatten().any(|b| *b));
     for (k, (plane, chain)) in sections.iter().enumerate() {
         // Each piece with the segment it is.
         let mut segs: Vec<(Seg2, usize)> = chain.iter().enumerate().map(|(i, s)| (*s, offset + i)).collect();
-        let mut joined: Vec<bool> = (0..chain.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
         offset += chain.len();
+        if pieces_are_runs {
+            while segs.len() < most {
+                let Some(i) = segs.iter().enumerate().max_by(|a, c| a.1.0.length().total_cmp(&c.1.0.length())).map(|(i, _)| i) else { break };
+                let Some(&(s, n)) = segs.get(i) else { break };
+                let (a, c) = s.split_half();
+                segs.splice(i..=i, [(a, n), (c, n)]);
+            }
+        }
+        let mut joined: Vec<bool> = (0..segs.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
         let ends = |c: &[(Seg2, usize)]| c.first().zip(c.last()).map(|(f, l)| (plane.to_world(f.0.start()), plane.to_world(l.0.end())));
         if let (Some((ps, pe)), Some((s, e))) = (prev, ends(&segs))
             && s.dist(ps) + e.dist(pe) > s.dist(pe) + e.dist(ps)
@@ -1956,6 +1978,38 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                     (0..segs.len()).map(|i| joins.is_some() && i > 0 && segs.get(i - 1).zip(segs.get(i)).is_some_and(|(a, b)| a.1 == b.1)).collect();
                 offset += segs.len();
                 raw.push(Raw { plane: None, items, joined });
+            }
+        }
+    }
+    // Where no piece joins another, every piece is a run: halved here as [`open_sections`] does.
+    if !raw.iter().any(|s| s.joined.contains(&true)) {
+        let most = raw.iter().map(|s| s.items.len()).max().unwrap_or(0);
+        for sec in &mut raw {
+            while sec.items.len() < most {
+                let Some(i) = sec
+                    .items
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| crate::loft_rails::curve_length(&a.1.0).total_cmp(&crate::loft_rails::curve_length(&b.1.0)))
+                    .map(|(i, _)| i)
+                else {
+                    break;
+                };
+                let Some((c, seg_opt, k)) = sec.items.get(i).cloned() else { break };
+                let pair = match (sec.plane, seg_opt) {
+                    (Some(plane), Some(s)) => {
+                        let (a, b) = s.split_half();
+                        let ca = crate::loft_rails::nurbs(&crate::freeform::segment(&plane, &a)?.0)?;
+                        let cb = crate::loft_rails::nurbs(&crate::freeform::segment(&plane, &b)?.0)?;
+                        [(ca, Some(a), k), (cb, Some(b), k)]
+                    }
+                    _ => {
+                        let (ca, cb) = crate::loft_rails::split_curve_half(&c)?;
+                        [(ca, None, k), (cb, None, k)]
+                    }
+                };
+                sec.items.splice(i..=i, pair);
+                sec.joined = vec![false; sec.items.len()];
             }
         }
     }
@@ -2847,7 +2901,7 @@ mod tests {
             assert!(n.dot(out) > 0.999, "{a:?} to {b:?}: {n:?}");
         }
         let legacy =
-            loft_sheet_with_rails_legacy_sides(&[(at(0.0), circle(10.0, TAU)), (at(20.0), circle(6.0, TAU))], &[], crate::RailFit::Scale).unwrap();
+            loft_sheet_with_rails_legacy_sides(&[(at(0.0), circle(10.0, TAU)), (at(20.0), circle(6.0, TAU))], &[], &[], crate::RailFit::Scale).unwrap();
         assert!(normal(&legacy, on_cone).dot(out) < -0.999);
         let line = |a: f64, b: f64| Seg2::Line { a: Vec2::new(a, 0.0), b: Vec2::new(b, 0.0) };
         for (first, side) in [(line(0.0, 10.0), -1.0), (line(10.0, 0.0), 1.0)] {

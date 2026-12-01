@@ -18,7 +18,7 @@
 //! between the sections' and its weights with them, so the weights need not agree either.
 
 use solidcore_record::{Plane, Seg2, Vec3};
-use solidcraft_geom::bspline::CurveN;
+use solidcraft_geom::bspline::{CurveN, HPoint};
 use solidcraft_geom::prelude::*;
 
 use crate::sweep_path::RailFit;
@@ -99,6 +99,42 @@ pub(crate) fn path_seg_nurbs(s: &crate::PathSeg) -> Result<CurveN<4>> {
     }
 }
 
+/// Split a homogeneous NURBS curve at the midpoint of its parameter range into two exact halves
+/// normalized onto `[0, 1]`: how a 3D section whose pieces are each a run halves its longest.
+pub(crate) fn split_curve_half(c: &CurveN<4>) -> Result<(CurveN<4>, CurveN<4>)> {
+    let c = normalized(c)?;
+    let h: Vec<HPoint> = c.ctrl.iter().map(|q| hpoint(*q)).collect();
+    let fail = |e: solidcraft_geom::bspline::SplineError| KernelError::Failed(format!("loft section split: {e}"));
+    let (k0, c0) = solidcraft_geom::bspline::segment(c.degree, &c.knots, &h, 0.0, 0.5).map_err(fail)?;
+    let (k1, c1) = solidcraft_geom::bspline::segment(c.degree, &c.knots, &h, 0.5, 1.0).map_err(fail)?;
+    let left = normalized(&CurveN { degree: c.degree, knots: k0, ctrl: c0.into_iter().map(array).collect() })?;
+    let right = normalized(&CurveN { degree: c.degree, knots: k1, ctrl: c1.into_iter().map(array).collect() })?;
+    Ok((left, right))
+}
+
+/// Arc length of a homogeneous NURBS curve (8-point Gauss–Legendre per knot span).
+pub(crate) fn curve_length(c: &CurveN<4>) -> f64 {
+    let (Some(&lo), Some(&hi)) = (c.knots.get(c.degree), c.knots.get(c.ctrl.len())) else { return 0.0 };
+    let mut length = 0.0;
+    for w in c.knots.windows(2) {
+        let (a, b) = (w[0].max(lo), w[1].min(hi));
+        if !(b > a) {
+            continue;
+        }
+        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+        for (x, wt) in solidcraft_geom::bspline::GAUSS_8 {
+            let Some(([hx, hy, hz, hw], [dx, dy, dz, dw])) = c.eval(mid + half * x) else { continue };
+            if !(hw.abs() > 1e-300) {
+                continue;
+            }
+            let p = Vec3::new(hx / hw, hy / hw, hz / hw);
+            let speed = ((Vec3::new(dx, dy, dz) - p * dw) * (1.0 / hw)).len();
+            length += wt * half * speed;
+        }
+    }
+    length
+}
+
 /// Reverse the parameter direction of a homogeneous NURBS curve, normalized onto `[0, 1]`.
 pub(crate) fn reverse_curve(c: &CurveN<4>) -> Result<CurveN<4>> {
     let c = normalized(c)?;
@@ -140,6 +176,14 @@ fn normalized(c: &CurveN<4>) -> Result<CurveN<4>> {
     }
     let knots = c.knots.iter().map(|u| ((u - t0) / (t1 - t0)).clamp(0.0, 1.0)).collect();
     Ok(CurveN { degree: p, knots, ctrl: c.ctrl.clone() })
+}
+
+fn hpoint(h: [f64; 4]) -> HPoint {
+    HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }
+}
+
+fn array(h: HPoint) -> [f64; 4] {
+    [h.x, h.y, h.z, h.w]
 }
 
 /// A section curve as solidcore's loft takes it (the same degree, knots and homogeneous points).

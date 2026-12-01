@@ -1170,12 +1170,9 @@ pub fn planar_face_record(plane: &Plane, r: &Region2) -> Result<solidcore_record
 /// middles at the circle's 0 and 180 degree points (pinned by
 /// `loft_rectangle_to_circle_pairs_each_span_on_its_own_parameter`, #19478).
 ///
-/// The spans of one spline keep that pairing, but where every section agrees on how their
-/// speeds change from one span to the next they go to the skin as one curve, so the wall's first
-/// derivative does not jump where two spans of different lengths meet (`smlib_sweeps::loft`,
-/// #22319). Sections of one outline at different sizes always agree; sections of different
-/// shapes agree where their spans divide their curves alike. The kernel decides it
-/// (`solidcore_ops::sweep::loft_one_curve_runs`).
+/// Here every segment is a curve of its own. [`loft_regions_joined`] and
+/// [`loft_with_rails_joined`] take which segments come from one drawn curve, as the app gives
+/// them: each such run is one curve for the skin (#22319, #17014).
 pub fn loft(sections: &[(Plane, Loop2)]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft");
     loft_with_rails(sections, &[], RailFit::Scale)
@@ -1505,6 +1502,9 @@ pub(crate) fn loft_numbered_runs(sections: &[(Plane, NumberedLoop)], reversed: b
     })?;
     match matched {
         Some(matched) => Ok(ordered.iter().zip(matched).map(|((p, l), m)| (*p, l.matched(m.segs, &m.from), m.joins)).collect()),
+        // Sections too large to pair are re-split, every piece a curve of its own: such a loft
+        // builds as designs saved before the section rules build it, creased where its sections'
+        // spans divide their curves unlike.
         None => resplit_numbered_loops(&ordered).map(unjoined),
     }
 }

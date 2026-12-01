@@ -2576,33 +2576,14 @@ mod imp {
     }
 
     /// Which pieces of a loft's `sections` go to the skin joined to the piece before them, as
-    /// one B-spline ([`Piece::joins_previous`]); the same for every section.
-    ///
-    /// The skin gives each curve of a section one unit of a wall's parameter, whatever its
-    /// length. Where two pieces of a section meet tangentially at different speeds (two spans of
-    /// one spline of different lengths), the wall's first derivative along the section jumps
-    /// there, though the wall is smooth, and a curve drawn across the wall (a cut's edge) has to
-    /// turn a corner in the wall's parameters on that knot line (#22319). The kernel says which
-    /// pieces one parameter can take that jump from (`solidcore_ops::sweep::loft_one_curve_runs`):
-    /// those that in every section carry on the piece before them with one first derivative on
-    /// the spans that keep the first section's speed, in a run with a joint where the speeds
-    /// differ. Sections of one outline at different sizes agree so, and sections of different
-    /// shapes where their pieces divide their curves alike. Where the sections do not agree, and
-    /// where the pieces already meet at one speed, the pieces go in as they are.
+    /// one B-spline: the pieces' own [`Piece::joins_previous`] (the sections' matched runs of one
+    /// drawn curve, #17014), the same in every section.
     ///
     /// What is SMLib's stays here: a piece that goes in as its halves ([`unfolded`]) joins
     /// nothing, and a closed run that in any section turns back on itself where it meets its own
     /// start is broken half-way round, as an extrusion's is ([`broken_at_seams`]).
-    ///
-    /// With `runs`, the pieces' own [`Piece::joins_previous`] (the sections' matched runs of one
-    /// drawn curve, #17014) say which pieces join, instead of the agreement of the sections' speeds.
-    fn loft_joins(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<bool>> {
-        let segs: Vec<Vec<Seg2>> = sections.iter().map(|(_, ps)| ps.iter().map(|x| x.seg).collect()).collect();
-        let mut joins = if runs {
-            sections.first().map(|(_, ps)| ps.iter().map(|x| x.joins_previous).collect()).unwrap_or_default()
-        } else {
-            solidcore_ops::sweep::loft_one_curve_runs(&segs)
-        };
+    fn loft_joins(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<bool>> {
+        let mut joins: Vec<bool> = sections.first().map(|(_, ps)| ps.iter().map(|x| x.joins_previous).collect()).unwrap_or_default();
         if !joins.contains(&true) {
             return Ok(joins);
         }
@@ -2622,19 +2603,18 @@ mod imp {
         Ok(joins)
     }
 
-    /// The curves of a loft's `sections` for the skin: one for each piece, and one B-spline for
-    /// each run of joined pieces ([`loft_joins`]), by solidcore's runs
-    /// (`solidcore_ops::sweep::loft_runs`): every section's run joined at the speed its pieces
-    /// meet with, and the runs of a column on one knot vector, knots that nearly agree shared (so
-    /// sections whose speeds agree share all of theirs). A curve that is no such run is as
-    /// [`curves`] makes it.
+    /// The curves of a loft's `sections` for the skin. Given as raw pieces (`runs` false), one
+    /// curve for each piece. Given as matched runs (`runs`), one B-spline for each run of joined
+    /// pieces ([`loft_joins`]) by solidcore's runs (`solidcore_ops::sweep::loft_runs`): every
+    /// section's run joined at the speed its pieces meet with, the tangent joints between runs
+    /// made tangent across the sections, and the runs of a column on one knot vector, knots that
+    /// nearly agree shared. A run of one piece left as given is as [`curves`] makes it.
     fn loft_section_curves(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<Vec<Curve>>> {
-        let joins = loft_joins(sections, runs)?;
         let alone = |ps: &[Piece]| -> Vec<Piece> { ps.iter().map(|x| Piece { joins_previous: false, ..x.clone() }).collect() };
-        // Under the new rules a tangent joint between runs may be matched even where no piece joins.
-        if !runs && !joins.contains(&true) {
+        if !runs {
             return sections.iter().map(|(pl, ps)| curves(pl, &alone(ps))).collect();
         }
+        let joins = loft_joins(sections)?;
         let given = sections
             .iter()
             .map(|(pl, ps)| {
@@ -2645,7 +2625,7 @@ mod imp {
                 Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: joins.clone() })
             })
             .collect::<Result<Vec<_>>>()?;
-        let runs = solidcore_ops::sweep::loft_runs(&given, true, runs).map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))?;
+        let runs = solidcore_ops::sweep::loft_runs(&given, true, true).map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))?;
         sections
             .iter()
             .zip(runs)
