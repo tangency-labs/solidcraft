@@ -1,5 +1,5 @@
-use crate::vec::{Bounds, Vec2Ops, Vec3Ops};
-use cad_values::{Vec2, Vec3};
+use crate::vec::{Bounds, Vec3Ops};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 
 /// Column-major 4×4 matrix.
@@ -25,49 +25,6 @@ impl Mat4 {
             *o = (0..4).map(|c| self.0[c][r] * v[c]).sum();
         }
         out
-    }
-    /// Whether the projected box fits inside a strip of the given screen width.
-    /// A box crossing the eye plane has no bounded screen projection.
-    pub fn projects_box_within_strip(&self, bounds: Bounds, screen: Vec2, width: f64) -> bool {
-        if bounds.is_empty() {
-            return false;
-        }
-        let Bounds { min, max } = bounds;
-        let mut corners = [Vec2::new(0.0, 0.0); 8];
-        for (i, corner) in corners.iter_mut().enumerate() {
-            let point =
-                Vec3::new(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y }, if i & 4 == 0 { min.z } else { max.z });
-            let [x, y, _, w] = self.apply(point);
-            if w <= 1e-9 {
-                return false;
-            }
-            *corner = Vec2::new(x / w * screen.x * 0.5, y / w * screen.y * 0.5);
-            if !corner.x.is_finite() || !corner.y.is_finite() {
-                return false;
-            }
-        }
-        let spans = |normal: Vec2| {
-            let (lo, hi) =
-                corners.iter().map(|&p| normal.dot(p - corners[0])).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
-            hi - lo
-        };
-        if spans(Vec2::new(1.0, 0.0)).min(spans(Vec2::new(0.0, 1.0))) <= width {
-            return true;
-        }
-
-        // A strip along a diagonal needs a test normal to the projected box edge.
-        // In an orthographic view the parallel edges all have the same direction.
-        let perspective = self.0[..3].iter().any(|column| column[3] != 0.0);
-        let starts = if perspective { 8 } else { 1 };
-        (0..3).any(|axis| {
-            let bit = 1 << axis;
-            (0..starts).filter(|i| i & bit == 0).any(|i| {
-                let edge = corners[i | bit] - corners[i];
-                let normal = Vec2::new(-edge.y, edge.x);
-                let length = normal.len();
-                length.is_finite() && length > 1e-3 && spans(normal) <= width * length
-            })
-        })
     }
     pub fn to_f32(&self) -> [[f32; 4]; 4] {
         self.0.map(|c| c.map(|x| x as f32))
