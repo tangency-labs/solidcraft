@@ -1026,6 +1026,8 @@ fn build_scene(
     cosmetic_threads: bool,
 ) -> Result<Scene> {
     let st = s.world_state()?;
+    // A slice is two walls ([`crate::section_cuts`]).
+    let section = crate::section_cuts(section, &s.section_slices);
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
     let mut sc = Scene {

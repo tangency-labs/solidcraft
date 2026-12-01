@@ -22,6 +22,9 @@ pub struct SectionParams {
     /// World coordinate on a named plane's normal axis; mutually exclusive with offset.
     pub at: Option<LengthExpr>,
     pub flip: Option<bool>,
+    /// Keep only a slab this thick about the plane, hiding both sides (0: just the cut), in
+    /// design units or an expression; without it the normal side alone is hidden.
+    pub slice: Option<LengthExpr>,
     pub hatch: Option<bool>,
     pub clear: Option<bool>,
     /// Add the plane to the section instead of replacing it (at most 6 planes).
@@ -57,6 +60,9 @@ pub struct Section {
     pub axis: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>,
+    /// A slice's thickness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<f64>,
 }
 #[derive(Serialize, JsonSchema)]
 pub struct SectionResult {
@@ -74,6 +80,9 @@ pub struct SectionPlaneState {
     pub origin: [f64; 3],
     pub normal: [f64; 3],
     pub hidden: bool,
+    /// A slice's thickness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<f64>,
 }
 
 /// Keep the Section Analysis on show as a named one of the design (`inspect.section.save`). One

@@ -257,6 +257,65 @@ fn a_new_section_joins_those_on_show_and_done_throws_it_away() {
     assert_eq!(names, [("Section 1".to_string(), 1)], "kept in the design, one plane");
 }
 
+/// A slice hides both sides of its plane and keeps a slab that thick centred on it (0: a hair,
+/// so its cut still draws); it counts as two planes, and a saved section keeps it.
+#[test]
+fn a_slice_keeps_only_a_slab_about_its_plane() {
+    use solidcore_record::Vec3;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let made = h.app.run("inspect.section", json!({"plane":"XY","at":10,"slice":4})).unwrap();
+    assert_eq!(made["section"]["slice"], json!(4.0));
+    let cuts = h.app.session.section_cuts();
+    assert_eq!(cuts.len(), 2, "two walls");
+    let kept = |cuts: &[solidcraft_engine::SectionPlane], z: f64| cuts.iter().all(|c| c.keeps(Vec3::new(5.0, 5.0, z), 0.0));
+    assert!(kept(&cuts, 10.0) && kept(&cuts, 11.9) && kept(&cuts, 8.1), "the slab about z = 10");
+    assert!(!kept(&cuts, 12.1) && !kept(&cuts, 7.9), "both sides hidden");
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 2, "the view draws both walls");
+
+    h.app.run("inspect.section", json!({"replace":1,"plane":"XY","at":10,"slice":0})).unwrap();
+    let cuts = h.app.session.section_cuts();
+    assert!(kept(&cuts, 10.0) && !kept(&cuts, 10.1) && !kept(&cuts, 9.9), "thickness 0: just the cut");
+
+    h.app.run("inspect.section.save", json!({"name":"Slab","plane":1})).unwrap();
+    assert_eq!(h.app.session.doc.saved_sections[0].planes[0].slice, Some(0.0), "saved as a slice");
+    h.app.run("inspect.section", json!({"clear":true})).unwrap();
+    assert!(h.app.session.section_slices.is_empty());
+    h.app.run("inspect.section.show", json!({"section":"Slab","add":true})).unwrap();
+    assert_eq!(h.app.session.section_cuts().len(), 2, "shown again as a slice");
+
+    h.app.run("inspect.section", json!({"plane":"YZ","add":true,"slice":2})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","add":true,"slice":2})).unwrap();
+    assert!(
+        h.app.run("inspect.section", json!({"plane":{"origin":[1,1,1],"normal":[0,0,1]},"add":true})).is_err(),
+        "three slices fill the six planes"
+    );
+    h.app.run("inspect.section", json!({"replace":1,"plane":"XY","at":10})).unwrap();
+    assert!(!h.app.session.section_slices.contains_key(&1), "moved without `slice`, it hides one side again");
+}
+
+/// Keep: Slice in the dialog makes a slice of the thickness given, and the dialog opens on it
+/// as one again.
+#[test]
+fn the_dialog_keeps_a_slice_and_opens_on_it() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into() }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    if let Some(crate::dialogs::Kind::Section { slice, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (*slice, *thickness) = (true, "3 mm".into());
+    }
+    h.frames(2);
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 2, "the preview cuts with both walls");
+    ok(&mut h);
+    assert_eq!(h.app.session.section_slices.get(&1), Some(&3.0));
+    crate::dialogs::edit_section_plane(&mut h.app, Some(1));
+    let kind = h.app.dialog.as_ref().map(|d| d.kind.clone());
+    assert!(matches!(&kind, Some(crate::dialogs::Kind::Section { slice: true, thickness, .. }) if thickness == "3 mm"), "{kind:?}");
+}
+
 /// Apply keeps a new section, as Save does, and leaves the dialog open with no plane picked for
 /// the next one, which Save then keeps beside it.
 #[test]

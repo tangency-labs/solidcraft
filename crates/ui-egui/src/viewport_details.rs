@@ -107,6 +107,16 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                     field("flip", "ui.details_flip", DetailValue::Check(flip)),
                     field("hatch", "section.hatch_lines", DetailValue::Check(hatch)),
                 ];
+                // A slice: its thickness (0: just the cut).
+                if let Some(&t) = app.session.section.first().and_then(|plane| app.session.section_slices.get(&plane.id)) {
+                    details.settings.push(DetailSetting {
+                        id: "thickness".into(),
+                        label: solidcraft_ui_text::tr_label("Thickness").to_owned(),
+                        value: length(app, t),
+                        enabled: true,
+                        stacked: false,
+                    });
+                }
                 details.actions.push(("section_edit".into(), tr(msg!("ui.edit_section_analysis"))));
             }
         }
@@ -225,9 +235,12 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
             let mut params = json!({"plane":{"origin":after.map(|v| v * offset),"normal":after},"flip":flip,"hatch":hatch});
             if let Some(plane) = app.session.section.first() {
                 params["replace"] = json!(plane.id);
-                // A saved section keeps the plane where the edit leaves it.
+                // A saved section keeps the plane where the edit leaves it; a slice stays one.
                 if let Some(name) = crate::dialogs::saved_section_of(app, plane) {
                     params["save"] = json!(name);
+                }
+                if let Some(t) = app.session.section_slices.get(&plane.id) {
+                    params["slice"] = json!(t);
                 }
             }
             Some(params)
@@ -250,9 +263,13 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 "flip":if id=="flip"{check(value)?}else{flip},"hatch":if id=="hatch"{check(value)?}else{hatch}});
             if let Some(plane) = app.session.section.first() {
                 params["replace"] = json!(plane.id);
-                // A saved section keeps the plane where the edit leaves it.
+                // A saved section keeps the plane where the edit leaves it; a slice stays one,
+                // its thickness as edited.
                 if let Some(name) = crate::dialogs::saved_section_of(app, plane) {
                     params["save"] = json!(name);
+                }
+                if let Some(t) = app.session.section_slices.get(&plane.id) {
+                    params["slice"] = json!(if id == "thickness" { scalar(value)?.max(0.0) } else { *t });
                 }
             }
             Some(params)

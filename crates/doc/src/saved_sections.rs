@@ -26,6 +26,10 @@ pub struct SavedSectionPlane {
     /// The plane was hidden with its eye: kept, cutting nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// A slice: both sides hidden, keeping a slab this thick (mm) about the plane (none: the
+    /// normal side alone is hidden).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<f64>,
 }
 
 /// A named Section Analysis.

@@ -153,6 +153,8 @@ pub fn extrude_taper_shown(direction: usize, thin: bool, symmetric_offset: bool)
 /// Thin Extrude wall locations, as `solid.extrude` names them, and their labels.
 const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
 const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
+/// What a section plane keeps: the side against its normal, the other side, or a slice about it.
+const SECTION_KEEP: [&str; 3] = ["This side", "Other side", "Slice"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
 /// `Kind::Split`'s `sheet` and the command's `tool_sheet` (#9305).
 pub(crate) const SPLIT_SHEETS: [&str; 3] = ["ui.split_body.cut_with.extended", "ui.split_body.cut_with.faces", "ui.split_body.cut_with.body"];
@@ -477,6 +479,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Turn of the plane about its own x, then its turned y axis ([`section_cut`]).
                 rx: String,
                 ry: String,
+                /// Keep only a slab about the plane, `thickness` thick (both sides hidden).
+                slice: bool,
+                thickness: String,
             },
             /// Measure one or two picked items (vertices, edges, faces), or the spacing of several
             /// round ones: the result of the last measurement and the items it was for.
@@ -1395,6 +1400,8 @@ impl Dialog {
                     edit: None,
                     rx: "0 deg".into(),
                     ry: "0 deg".into(),
+                    slice: false,
+                    thickness: length_default(s, "0"),
                 },
                 vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
             ),
@@ -7251,7 +7258,17 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
     match last {
         Some(last) => {
             let hatch = if edit.is_some() { section_hatch } else { last.hatch };
-            d.kind = Kind::Section { offset: last.offset, flip: last.flip, hatch, add: false, edit, rx: last.rx, ry: last.ry };
+            d.kind = Kind::Section {
+                offset: last.offset,
+                flip: last.flip,
+                hatch,
+                add: false,
+                edit,
+                rx: last.rx,
+                ry: last.ry,
+                slice: false,
+                thickness: length_default(&app.session, "0"),
+            };
             if let Some(input) = d.inputs.first_mut() {
                 input.items = last.plane;
             }
@@ -7266,9 +7283,24 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
                 edit,
                 rx: "0 deg".into(),
                 ry: "0 deg".into(),
+                slice: false,
+                thickness: length_default(&app.session, "0"),
             }
         }
         None => {}
+    }
+    // A slice opens as one, with its thickness.
+    if let Some(&t) = app.session.section_slices.get(&plane.id) {
+        set_section_slice(d, t);
+    }
+}
+
+/// Show a Section Analysis dialog's plane as a slice `t` thick (mm).
+fn set_section_slice(d: &mut Dialog, t: f64) {
+    if let Kind::Section { slice, thickness, flip, .. } = &mut d.kind {
+        let s = format!("{t:.4}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        (*slice, *flip, *thickness) = (true, false, format!("{} mm", if s.is_empty() { "0" } else { s }));
     }
 }
 
@@ -7445,7 +7477,17 @@ fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane,
     let Some((_, distance, canonical)) = crate::viewport_status::section_coordinates(o, n) else { return };
     let flip = n.iter().zip(canonical).map(|(a, b)| a * b).sum::<f64>() < 0.0;
     // A positive distance moves the cut against the normal.
-    d.kind = Kind::Section { offset: format!("{} mm", 0.0 - distance), flip, hatch, add: false, edit, rx: "0 deg".into(), ry: "0 deg".into() };
+    d.kind = Kind::Section {
+        offset: format!("{} mm", 0.0 - distance),
+        flip,
+        hatch,
+        add: false,
+        edit,
+        rx: "0 deg".into(),
+        ry: "0 deg".into(),
+        slice: false,
+        thickness: "0 mm".into(),
+    };
     if let Some(input) = d.inputs.first_mut() {
         input.items.clear();
     }
@@ -7496,6 +7538,9 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
             && !d.inputs.first().is_some_and(|i| !i.items.is_empty())
         {
             section_from_geometry(d, c, hatch, Some(c.id));
+            if let Some(&t) = app.session.section_slices.get(&c.id) {
+                set_section_slice(d, t);
+            }
             d.extra.insert("saved".into(), json!(name));
         }
         return;
@@ -7506,6 +7551,9 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
     let Some(mut d) = app.dialog.take() else { return };
     if matches!(d.kind, Kind::Section { .. }) {
         section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
+        if let Some(t) = p.slice {
+            set_section_slice(&mut d, t);
+        }
         d.extra.insert("saved".into(), json!(name));
     }
     app.dialog = Some(d);
@@ -8778,7 +8826,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             let name = s.doc.material_names().get(*index).cloned().ok_or_else(|| tr!("material.selection.choose").to_string())?;
             ("material.assign", json!({"bodies": sels(d, 0).body_names(), "material": name}))
         }
-        Kind::Section { offset, flip, hatch, edit, .. } => {
+        Kind::Section { offset, flip, hatch, edit, slice, thickness, .. } => {
             if !d.extra.contains_key("plane") {
                 need(0, "a plane or planar face")?;
             }
@@ -8792,6 +8840,10 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             // "Section N". It joins the planes on show, or moves the one opened.
             let name = d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(s), str::to_string);
             let mut p = json!({"plane": plane, "offset": offset, "flip": flip, "hatch": hatch, "save": name});
+            if *slice {
+                p["slice"] = json!(thickness);
+                p["flip"] = json!(false);
+            }
             match edit {
                 Some(id) => p["replace"] = json!(id),
                 None => p["add"] = json!(true),

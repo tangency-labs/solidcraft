@@ -6205,30 +6205,37 @@ pub fn active_view(app: &SolveApp) -> solidcraft_engine::sketch::SketchView {
     crate::sketch_view::active_sketch(app).and_then(|s| st.sketch(s)).map(|ss| ss.sketch.view.clone()).unwrap_or_default()
 }
 
-/// The section cut shown now, its planes: the open Section Analysis dialog's preview, else the
+/// The section cut shown now, the half-spaces it hides (a slice is two,
+/// [`solidcraft_engine::section_cuts`]): the open Section Analysis dialog's preview, else the
 /// session's (or a sketch's Slice).
 pub fn section_planes(app: &SolveApp) -> Vec<SectionPlane> {
     if let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. })) {
-        return section_preview(app, d);
+        let state = section_preview_state(app, d);
+        return solidcraft_engine::section_cuts(&state.planes, &state.slices);
     }
     match slice_plane(app) {
         Some((origin, normal)) => vec![SectionPlane { id: 0, origin, normal }],
-        None => app.session.section.clone(),
+        None => app.session.section_cuts(),
     }
 }
 
 /// The planes a Section Analysis dialog `d` would cut with if OK were pressed now.
 pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<SectionPlane> {
+    section_preview_state(app, d).planes
+}
+
+/// The section a Section Analysis dialog `d` would leave if OK were pressed now.
+fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcraft_engine::SectionState {
     // A section joins those on show, or moves the one opened: until its plane is picked (or
     // while it cannot be made) the planes on show stay as they are.
     let Some((_, p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
-        return app.session.section.clone();
+        return app.session.section_state();
     };
     let mut scratch = app.session.scratch();
     scratch.set_section_state(app.session.section_state());
     match scratch.execute("inspect.section", &p) {
-        Ok(_) => scratch.section,
-        Err(_) => app.session.section.clone(),
+        Ok(_) => scratch.section_state(),
+        Err(_) => app.session.section_state(),
     }
 }
 

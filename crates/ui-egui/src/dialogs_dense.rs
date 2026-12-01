@@ -1843,11 +1843,18 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::CapturePosition(k) => enter |= crate::dialogs_capture::rows(app, ui, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, ui, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, .. } => measure_rows(app, ui, result.as_ref(), show, dual_units, spacing),
-        Kind::Section { offset, flip, hatch, add, edit, rx, ry } => {
+        Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
             enter |= expr_row(ui, "Distance", offset);
             enter |= expr_row(ui, "X Angle", rx);
             enter |= expr_row(ui, "Y Angle", ry);
-            ui_kit::options(ui, "feature_options", &mut [("Flip", flip), (tr!("section.hatch_lines"), hatch)]);
+            // What the plane keeps: one value, one choice; a slice has its thickness (0: the cut).
+            let mut keep = if *slice { 2 } else { usize::from(*flip) };
+            choice_row(ui, "Keep", "section_keep", &mut keep, &SECTION_KEEP);
+            (*flip, *slice) = (keep == 1, keep == 2);
+            if *slice {
+                enter |= expr_row(ui, "Thickness", thickness);
+            }
+            ui_kit::options(ui, "feature_options", &mut [(tr!("section.hatch_lines"), hatch)]);
             // One section: a new one joins those on show, one opened again moves in place.
             if edit.is_some() {
                 ui_kit::text(ui, tr!("section.edit_hint"), ui_kit::Text::Hint("section_edit"));
