@@ -5709,6 +5709,38 @@ mod tests {
     }
 
     #[test]
+    fn open_part_in_position_keeps_the_same_session_and_exact_assembly_placement() {
+        let (mut h, [occ_a, occ_b, _occ_c]) = three_component_assembly();
+        let path = vec![occ_a];
+        let placement = h.app.session.occurrence_placement(&path).unwrap();
+        let bodies_a = h.app.session.occurrence_bodies(&path, true).unwrap();
+        let bodies_b = h.app.session.occurrence_bodies(&[occ_b], true).unwrap();
+        let session = h.app.session.uid;
+        let assembly_view = h.app.docs.views.active().id;
+
+        let menu = items(&h.app, &Target::Occurrence { path: path.clone() });
+        let open = menu.iter().find(|item| item.id == "ui.openPartInPosition")
+            .expect("an occurrence with bodies offers Open Part in Position")
+            .clone();
+        assert_eq!(open.params, Some(json!({"path": path})));
+        run_item(&mut h.app, &open, Pos2::ZERO);
+
+        assert_eq!(h.app.session.uid, session, "the part view shares the original design session");
+        assert_ne!(h.app.docs.views.active().id, assembly_view, "a dedicated Model view is opened");
+        assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some(path.as_slice()));
+        assert_eq!(h.app.session.occurrence_placement(&path).unwrap().world, placement.world);
+        assert!(h.app.body_visible(&bodies_a[0]), "the selected part remains visible");
+        assert!(!h.app.body_visible(&bodies_b[0]), "other assembly placements are hidden in the part view");
+
+        assert!(crate::documents::finish_embedded_part(&mut h.app));
+        assert_eq!(h.app.docs.views.active().id, assembly_view);
+        assert_eq!(h.app.session.uid, session);
+        assert_eq!(h.app.session.active_component, 0);
+        assert!(h.app.session.active_occurrence_path.is_none());
+        assert!(h.app.body_visible(&bodies_b[0]), "the assembly becomes visible again");
+    }
+
+    #[test]
     fn occurrence_selection_isolates_multiple_occurrences_from_viewport_and_browser() {
         let (mut h, [occ_a, occ_b, occ_c]) = three_component_assembly();
         let a_bodies = h.app.session.occurrence_bodies(&[occ_a], true).unwrap();
