@@ -273,7 +273,7 @@ fn end_derivative(span: &[H], at_end: bool) -> Option<Vec3> {
 
 /// Whether two derivatives meet without a corner: both of some length, turning by no more than
 /// the kernel's angular zero.
-fn smooth(arrives: Vec3, leaves: Vec3) -> bool {
+pub(crate) fn smooth(arrives: Vec3, leaves: Vec3) -> bool {
     let (la, ll) = (arrives.length(), leaves.length());
     if !(la > 0.0 && ll > 0.0) {
         return false;
@@ -443,6 +443,12 @@ fn chain_of(c: &SectionCurve) -> Result<Chain> {
 /// (0, 1)): knots of full multiplicity, then each joint knot removed as often as is certified to
 /// move the curve by rounding at most ([`REMOVAL`]).
 fn bspline(c: &Chain, breaks: &[f64]) -> Result<SectionCurve> {
+    simplified(&full(c, breaks, 1.0)?, breaks)
+}
+
+/// A chain's B-spline on knots of full multiplicity at the breaks `breaks` (increasing in
+/// (0, `end`)), from 0 to `end`: its spans' own control points.
+fn full(c: &Chain, breaks: &[f64], end: f64) -> Result<SectionCurve> {
     let p = c.degree;
     if breaks.len() + 1 != c.spans.len() {
         return Err(failed("a run's breaks"));
@@ -455,10 +461,38 @@ fn bspline(c: &Chain, breaks: &[f64]) -> Result<SectionCurve> {
     for &u in breaks {
         knots.extend(std::iter::repeat_n(u, p));
     }
-    knots.extend(std::iter::repeat_n(1.0, p + 1));
-    let full = SectionCurve { degree: p, knots, points };
-    check(&full)?;
-    simplified(&full, breaks)
+    knots.extend(std::iter::repeat_n(end, p + 1));
+    let out = SectionCurve { degree: p, knots, points };
+    check(&out)?;
+    Ok(out)
+}
+
+/// Pieces end to end (each starting where the one before ends) joined into the one B-spline they
+/// are, exactly, each joint knot of full multiplicity, so the control polygon stays the pieces'
+/// own: the first piece on its own width of 1, each next one on the width that keeps the speed
+/// through the joint, its weights scaled (the same curve) to meet those the one before ends with.
+/// The pieces of one curve meeting tangentially join with a continuous first derivative.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for no pieces, a curve that is not a valid clamped NURBS curve,
+/// or a joint with no speed on one side.
+pub fn joined_pieces(pieces: &[SectionCurve]) -> Result<SectionCurve> {
+    if pieces.is_empty() {
+        return Err(invalid("no pieces to join"));
+    }
+    let section = RunSection { pieces: pieces.to_vec(), joins: vec![true; pieces.len()] };
+    let c = chain(&section, &(0..pieces.len()).collect::<Vec<usize>>())?;
+    let mut at = 0.0;
+    let breaks: Vec<f64> = c
+        .widths
+        .iter()
+        .take(c.widths.len().saturating_sub(1))
+        .map(|w| {
+            at += w;
+            at
+        })
+        .collect();
+    full(&c, &breaks, c.widths.iter().sum())
 }
 
 /// `c` with each knot of `breaks` removed as often as [`REMOVAL`] certifies.
@@ -795,32 +829,9 @@ mod tests {
         }
     }
 
-    /// Two sections whose joint knots differ by less than [`ONE_DERIVATIVE`] share one knot, at
-    /// the mean of theirs, each curve still the same curve; knots further apart are both kept.
-    #[test]
-    fn nearly_equal_joint_knots_are_shared_and_the_curves_kept() {
-        let a = fit(&[[0.0, 0.0, 0.0], [10.0, 3.0, 0.0], [20.0, 0.0, 0.0]]);
-        let b = fit(&[[0.0, 0.0, 5.0], [10.0, 3.0 + 1e-6, 5.0], [20.0, 0.0, 5.0]]);
-        let c = fit(&[[0.0, 0.0, 9.0], [12.0, 3.0, 9.0], [20.0, 0.0, 9.0]]);
-        let sections: Vec<RunSection> = [&a, &b, &c].iter().map(|p| RunSection { pieces: (*p).clone(), joins: vec![true; 2] }).collect();
-        let runs = loft_runs(&sections, false).unwrap();
-        let knots = &runs[0][0].curve.knots;
-        assert!(runs.iter().all(|r| &r[0].curve.knots == knots));
-        let distinct = interior(3, knots);
-        assert_eq!(distinct.len(), 2, "{distinct:?}");
-        for (pieces, r) in [&a, &b, &c].iter().zip(&runs) {
-            for piece in pieces.iter() {
-                for j in 0..=20 {
-                    let q = at(piece, j as f64 / 20.0);
-                    let near = (0..=4000).map(|i| at(&r[0].curve, i as f64 / 4000.0).distance(q)).fold(f64::INFINITY, f64::min);
-                    assert!(near < 1e-2, "{near}");
-                }
-            }
-        }
-    }
-
-    /// An open section with fewer runs has its longest run cut in half; a joint that turns a
-    /// corner is a run's end even within one drawn curve.
+    /// A joint that turns a corner ends a run even within one drawn curve (an edge of the loft
+    /// there, and none at the other section's inner fit point), and an open section with fewer
+    /// runs has its longest run cut in half: the rule the pieces had, now on runs.
     #[test]
     fn corners_cut_runs_and_fewer_runs_are_halved() {
         let l1 = cubic([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]]);

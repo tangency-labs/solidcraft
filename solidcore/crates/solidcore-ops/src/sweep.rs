@@ -1625,6 +1625,10 @@ pub struct MatchedSection {
     pub segs: Vec<solidcore_record::Seg2>,
     /// For each segment, the given segments it runs over.
     pub from: Vec<Vec<usize>>,
+    /// For each segment, whether it goes on the run of one drawn curve of the segment before it
+    /// ([`match_loft_section_runs`]): the same in every section, never at 0; all `false` from
+    /// [`match_loft_sections`].
+    pub joins: Vec<bool>,
 }
 
 /// A loft's closed sections, in loft order, matched as its walls are built through them (the
@@ -1645,6 +1649,25 @@ pub fn match_loft_sections(
     sections: &[LoftSection],
     max_segments: usize,
 ) -> Result<Option<Vec<MatchedSection>>> {
+    match_loft_section_runs(sections, &[], max_segments)
+}
+
+/// [`match_loft_sections`] for sections whose pieces of one drawn curve are one curve for the
+/// loft (the kernel's `sweep::loft_sections::match_loft_section_runs`): `joins[s][i]` says that
+/// segment `i` of section `s` comes from the drawn curve of the segment before it (segment 0 from
+/// that of the last). A vertex inside such a run without a corner pairs with nothing and only
+/// cuts the other sections; a section that is one smooth run starts at its point nearest the
+/// start of the section before it. Every section comes back started at a feature, with the
+/// matched `joins` saying which segments go on the run of the one before. No `joins`: as
+/// [`match_loft_sections`].
+///
+/// # Errors
+/// As [`match_loft_sections`].
+pub fn match_loft_section_runs(
+    sections: &[LoftSection],
+    joins: &[Vec<bool>],
+    max_segments: usize,
+) -> Result<Option<Vec<MatchedSection>>> {
     use solidcore::sweep::loft_sections as kl;
     let given: Vec<kl::LoftSection> = sections
         .iter()
@@ -1655,7 +1678,7 @@ pub fn match_loft_sections(
             segs: s.segs.iter().map(convert::seg2).collect(),
         })
         .collect();
-    let matched = match kl::match_loft_sections(&given, max_segments) {
+    let matched = match kl::match_loft_section_runs(&given, joins, max_segments) {
         Err(e) if kl::too_large(&e) => return Ok(None),
         r => r.map_err(argument_or_status)?,
     };
@@ -1665,6 +1688,7 @@ pub fn match_loft_sections(
             .map(|m| MatchedSection {
                 segs: m.segs.iter().map(convert::record_seg2).collect(),
                 from: m.from,
+                joins: m.joins,
             })
             .collect(),
     ))
@@ -1711,6 +1735,18 @@ pub use solidcore::sweep::loft_sections::runs::{
 /// run's joint with no speed on one side, or closed sections with different numbers of runs.
 pub fn loft_runs(sections: &[LoftRunSection], closed: bool) -> Result<Vec<Vec<LoftRun>>> {
     solidcore::sweep::loft_sections::runs::loft_runs(sections, closed).map_err(argument_or_status)
+}
+
+/// Pieces end to end joined into the one B-spline they are, exactly (the kernel's
+/// `sweep::loft_sections::runs::joined_pieces`): the first on its own width of 1, each next on the
+/// width that keeps the speed through the joint, every joint knot of full multiplicity, so the
+/// control polygon stays the pieces' own.
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces, a curve that is not a valid clamped NURBS curve, or a
+/// joint with no speed on one side.
+pub fn join_loft_pieces(pieces: &[LoftCurve]) -> Result<LoftCurve> {
+    solidcore::sweep::loft_sections::runs::joined_pieces(pieces).map_err(argument_or_status)
 }
 
 /// Every column of loft section curves (`columns[k][s]`, curve `k` of section `s`) on one degree
