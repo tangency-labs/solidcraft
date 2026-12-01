@@ -48,6 +48,8 @@ macro_rules! graphics_preferences {
             /// the joint type's pictogram: 1 white on dark, 2 solid accent, 3 solid amber, 4 outline,
             /// 5 a colour and outline for each family of types, 6 dots (`joint_symbols::STYLES`).
             joint_symbols: u8 = 0, PAGE_GRAPHICS, accept(0..=6);
+            /// Disables optional viewport shading effects for slower GPUs; geometry and saved designs are unchanged.
+            low_spec_viewport: bool = false, PAGE_GRAPHICS => check_tr("prefs.graphics_page.low_spec_viewport");
             /// Anti-aliasing samples (applies on restart).
             msaa: u32 = 4, PAGE_GRAPHICS;
             /// Perspective view's vertical field of view in radians (#5364), 15° to 90°. The view reads a
