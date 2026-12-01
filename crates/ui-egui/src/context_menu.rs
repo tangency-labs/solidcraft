@@ -5747,7 +5747,7 @@ mod tests {
         let copy_path = vec![copy];
         let copy_placement = h.app.session.occurrence_placement(&copy_path).unwrap();
         let original_view_subject = h.app.docs.views.views().iter()
-            .find(|view| view.id != assembly_view && view.subject.as_deref().is_some_and(|subject| subject.contains(&occ_a.to_string())))
+            .find(|view| crate::documents::part_view_path(view).as_deref() == Some(path.as_slice()))
             .and_then(|view| view.subject.clone());
 
         let menu = items(&h.app, &Target::Occurrence { path: copy_path.clone() });
