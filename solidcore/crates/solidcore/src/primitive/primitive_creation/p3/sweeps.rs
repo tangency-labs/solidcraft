@@ -639,9 +639,13 @@ impl PrimitiveCreation {
                         // on the axis. A curve the analytic rule above recognised (a
                         // circular arc's sphere) keeps its own ends: its surface puts
                         // its poles on the axis itself
-                        let profile =
-                            ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
-                                .unwrap_or_else(|| curve.clone());
+                        let moved = match curve.kind() {
+                            CurveKind::BSpline(_) => {
+                                ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
+                            }
+                            _ => None,
+                        };
+                        let profile = moved.unwrap_or_else(|| curve.clone());
                         ignored(SurfOfRevolution::create_canonical_off_axis(
                             a.kernel(brep)?,
                             profile,

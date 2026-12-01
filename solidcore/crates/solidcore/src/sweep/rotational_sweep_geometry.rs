@@ -72,11 +72,12 @@
 //!   times the largest coordinate along its sides of its surface of revolution's control
 //!   points where one lies outside it, so that the plane's drop of each trim arc stays its
 //!   exact control point projection (tangency-labs/solidcore#3382). Not upstream.
-//! - **An edge ending on the axis.** A line or B-spline edge with one end taken as on the
-//!   axis (its vertex sweeps no arc) is revolved from that end moved onto the axis
-//!   (`ends_on_axis`, which the full revolve uses too), so the surface closes to a point on
-//!   its boundary, not a rounding error past or short of it
-//!   (tangency-labs/solidcraft#24712). Not upstream.
+//! - **A straight edge ending on the axis.** A straight edge with one end within the
+//!   tolerance `eps` of the axis (its vertex sweeps no arc) is revolved from that end moved
+//!   onto the axis (`ends_on_axis`, which the full revolve uses for B-spline ends), so its
+//!   cone or plane closes to a point on its boundary, not a rounding error past or short of
+//!   it (tangency-labs/solidcraft#24712). An end only within a closed path's corner band is
+//!   not moved: the band's corner keeps [`cover_axis_chords`]. Not upstream.
 //! - **Recursion.** None.
 
 use crate::curve::curve::p8::CurveIntersectOptions;
@@ -365,25 +366,27 @@ fn check_edge_vertices_on_axis(
     Ok(out)
 }
 
-/// `curve` with each end that lies within `tolerance` of the axis through `axis_base` along
-/// `axis`, but off it, put exactly on it, at its foot on the axis: a B-spline's end control
-/// point (the end of a curve clamped there) moved there, its weight kept, and a line rebuilt
-/// between its ends so moved, over the same interval. `None` for another curve, or when no
-/// end moves. Not upstream (tangency-labs/solidcraft#17204 for B-splines, the full turn;
-/// tangency-labs/solidcraft#24712 for lines, the partial turn).
+/// `curve` with each end that lies closer than `tolerance` to the axis through `axis_base`
+/// along `axis`, but off it, put exactly on it, at its foot on the axis: a B-spline's end
+/// control point moved there, its weight kept, where the curve is clamped at that end (that
+/// control point is the end); a line rebuilt between its ends so moved, over the same
+/// interval, unless both ends are that close (the line lies along the axis). `None` for
+/// another curve, or when no end moves. Not upstream (tangency-labs/solidcraft#17204 for
+/// B-splines in the full turn; tangency-labs/solidcraft#24712 for straight edges in the
+/// partial turn).
 ///
 /// Within that tolerance the end is on the axis for the body: its vertex sweeps no circle,
-/// and the surface is meant to close to a point there. Revolved as it is, a curve whose end lies a
-/// hair off the axis (a sketch solver's 1e-10 mm) gives a surface with a circle of that
-/// radius where its pole belongs: a B-spline surface's last row of control points, or the
-/// apex of a line's cone that hair past or short of the end, so the section edge's drop onto
-/// the cone runs through the apex and folds back there. The curve moves by at most
-/// `tolerance`, and only at that end.
+/// and the surface is meant to close to a point there. Revolved as it is, a curve whose end
+/// lies a hair off the axis (a sketch solver's 1e-10 mm) gives a surface with a circle of
+/// that radius where its pole belongs: a B-spline surface's last row of control points, or
+/// the apex of a line's cone that hair past or short of the end, so the section edge's
+/// projection onto the cone runs through the apex and folds back there. A moved end moves
+/// by less than `tolerance`; a line pivots about its other end, so no point of it moves
+/// further.
 ///
 /// # Errors
 ///
-/// Those of the curve's ends and control points; `InvalidInput` for a line whose ends
-/// coincide once moved.
+/// Those of the curve's ends and control points.
 pub(crate) fn ends_on_axis(
     k: &Kernel,
     curve: &Curve,
@@ -394,7 +397,7 @@ pub(crate) fn ends_on_axis(
     use crate::nurbs::b_spline_curve::p2::ControlPointForm;
     let off_axis = |end: Point3| {
         let (dist, _) = line_point_distance(axis_base, axis, end);
-        (dist > 0.0 && dist <= tolerance)
+        (dist > 0.0 && dist < tolerance)
             .then(|| axis_base + line_closest_point(axis_base, axis, end) * axis)
     };
     let ends = curve.ends(k)?;
@@ -427,6 +430,11 @@ pub(crate) fn ends_on_axis(
             Ok(moved.map(Curve::from))
         }
         CurveKind::Line(_) => {
+            let near = |end: Point3| line_point_distance(axis_base, axis, end).0 < tolerance;
+            if near(ends.start) == near(ends.end) {
+                // no end on the axis, or the line along it
+                return Ok(None);
+            }
             let (start, end) = (off_axis(ends.start), off_axis(ends.end));
             if start.is_none() && end.is_none() {
                 return Ok(None);
@@ -1097,16 +1105,14 @@ impl RotationalSweepGeometry {
             self.axis_reach(eps),
         )?;
 
-        // Not upstream: an edge with one end taken as on the axis is revolved from that end
-        // on the axis, so its surface closes to a point there ([`ends_on_axis`])
-        if on_axis.start_on != on_axis.end_on {
-            if let Some(moved) = ends_on_axis(
-                k,
-                &copied_orig_edge_curve,
-                self.base_pt,
-                self.axis,
-                self.axis_reach(eps),
-            )? {
+        // Not upstream: a straight edge with one end within `eps` of the axis is revolved
+        // from that end on the axis, so its cone or plane closes to a point there
+        // ([`ends_on_axis`]); `eps`, not a closed path's band, is what the trims' ends are
+        // matched to below
+        if is_line && on_axis.start_on != on_axis.end_on {
+            if let Some(moved) =
+                ends_on_axis(k, &copied_orig_edge_curve, self.base_pt, self.axis, eps)?
+            {
                 copied_orig_edge_curve = moved;
             }
         }

@@ -3196,18 +3196,7 @@ fn hexagon_24712(exact: bool) -> [[f64; 3]; 6] {
 #[test]
 fn a_hexagon_touching_a_turns_axis_sweeps_along_line_turn_line() {
     rig_fixes();
-    let path = [
-        line([0.0, 0.0, 0.0], [0.0, 15.0, 0.0]),
-        Curve::Arc {
-            center: [0.0, 15.0, 20.0],
-            axis: [1.0, 0.0, 0.0],
-            reference: [0.0, 0.0, -1.0],
-            radius: 20.0,
-            start: 0.0,
-            end: FRAC_PI_2,
-        },
-        line([0.0, 35.0, 20.0], [0.0, 35.0, 35.0]),
-    ];
+    let path = line_turn_line_24712([0.0; 3]);
     for exact in [true, false] {
         let corners = hexagon_24712(exact);
         let (mut twice_area, mut moment) = (0.0, 0.0);
@@ -3238,4 +3227,105 @@ fn a_hexagon_touching_a_turns_axis_sweeps_along_line_turn_line() {
             "exact corners {exact}: volume {volume} vs {want}"
         );
     }
+}
+
+/// The path of tangency-labs/solidcraft#24712 moved by `s`: a line of 15 in y, a quarter turn
+/// of radius 20 about x up to z = 20, a line of 15 in z.
+fn line_turn_line_24712(s: [f64; 3]) -> [Curve; 3] {
+    let at = |p: [f64; 3]| [p[0] + s[0], p[1] + s[1], p[2] + s[2]];
+    [
+        line(at([0.0, 0.0, 0.0]), at([0.0, 15.0, 0.0])),
+        Curve::Arc {
+            center: at([0.0, 15.0, 20.0]),
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: 20.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        line(at([0.0, 35.0, 20.0]), at([0.0, 35.0, 35.0])),
+    ]
+}
+
+/// tangency-labs/solidcraft#24712's case a million from the origin in x, y and z: the solver's
+/// corners (rounded there to 1.2e-10) still leave the top one off the turn's axis, and moving
+/// it onto the axis must close the cones there too: a valid solid with the counts the case has
+/// at the origin, 23 faces, 48 edges and 27 vertices.
+#[test]
+fn a_hexagon_touching_a_turns_axis_far_from_the_origin_sweeps() {
+    rig_fixes();
+    let s = [1e6; 3];
+    let corners = hexagon_24712(false).map(|c| [c[0] + s[0], c[1] + s[1], c[2] + s[2]]);
+    let mut profile = polygon(&corners);
+    profile.push(circle(s, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], 11.0));
+    let got = sweep_placed(&profile, &line_turn_line_24712(s), SweepFrame::Follow, true);
+    let Ok((b, _, route)) = &got else {
+        panic!("{}", built(&got));
+    };
+    assert_eq!(*route, SweepRoute::Segments);
+    let check = b.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check:?}");
+    assert_eq!(b.counts().unwrap(), [23, 48, 27]);
+}
+
+/// A 10 x (30 + d) rectangle in the plane y = 0, x from 0 to 10 and z from -10 to 20 + d,
+/// along tangency-labs/solidcraft#24712's path: its top side lies on the turn's axis and its
+/// sides x = 0 and x = 10 are square to the axis, so round the turn they sweep quarter discs
+/// (the plane the rotational sweep trims), each closing to its top corner on the axis. With
+/// d = 0 and d = 1.3e-10 (the top corners a hair past the axis, as a solver leaves them) a
+/// solid of the area times the way its centroid goes (Pappus), `A 30 + A (20 - zc) pi / 2`
+/// with `A = 10 (30 + d)` and `zc = 5 + d / 2`. The 4 sides' walls along the 3 pieces but
+/// none round the turn for the top side, with the 2 caps, 13 faces; the 4 sides at the 4
+/// sections, the top side one edge at both ends of the turn, and a rail per corner along each
+/// line and per bottom corner round the turn, 15 + 10 = 25 edges; the 4 corners at the 4
+/// sections, the top two one vertex at both ends of the turn, 14 vertices.
+#[test]
+fn a_side_square_to_a_turns_axis_ending_on_it_sweeps_a_quarter_disc() {
+    rig_fixes();
+    for d in [0.0, 1.3e-10] {
+        let top = 20.0 + d;
+        let profile = polygon(&[
+            [0.0, 0.0, -10.0],
+            [10.0, 0.0, -10.0],
+            [10.0, 0.0, top],
+            [0.0, 0.0, top],
+        ]);
+        let got = sweep_placed(
+            &profile,
+            &line_turn_line_24712([0.0; 3]),
+            SweepFrame::Follow,
+            true,
+        );
+        let Ok((b, _, route)) = &got else {
+            panic!("d {d}: {}", built(&got));
+        };
+        assert_eq!(*route, SweepRoute::Segments, "d {d}");
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "d {d}: {check:?}");
+        assert_eq!(b.counts().unwrap(), [13, 25, 14], "d {d}");
+        let area = 10.0 * (top + 10.0);
+        let zc = (top - 10.0) / 2.0;
+        let want = area * 30.0 + area * (20.0 - zc) * FRAC_PI_2;
+        let volume = b.volume(1e-10).unwrap();
+        assert!(rel(volume, want) < 1e-9, "d {d}: volume {volume} vs {want}");
+    }
+}
+
+/// Round the closed R2 rounded rectangle a 2w x 1 rectangle centred on the path, w = 2 -
+/// 1.2e-5: its inner edge passes 1.2e-5 short of each corner arc's axis, inside the corner's
+/// band (about 1.4e-5) and outside the sweep's tolerance (1e-5). Such an end is not moved
+/// onto the axis (only one within the tolerance is): the solid of the profile's area times
+/// the path's length (Pappus), `2 w (2 (40 - 4) + 2 (20 - 4) + 4 pi)`.
+#[test]
+fn a_closed_sweep_whose_inner_edge_is_in_the_corner_band_is_a_solid() {
+    rig_fixes();
+    let w = 2.0 - 1.2e-5;
+    let length = 2.0 * (40.0 - 4.0) + 2.0 * (20.0 - 4.0) + 4.0 * PI;
+    let (_, route) = closed_sweep(
+        "in the band",
+        &across(-10.0, w, 1.0),
+        &rounded_rectangle(20.0, 10.0, 2.0),
+        2.0 * w * length,
+    );
+    assert_eq!(route, SweepRoute::Segments);
 }
