@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::drawing::view::ViewPlace;
 use solidcraft_doc::drawing_view::ViewSettings;
 
-use super::{BaseParams, CopyParams, EditParams, InspectParams, MoveParams, PlaceParam, ProjectedParams, SnapshotParams, ViewSet};
+use super::{BaseParams, CopyParams, EditParams, InspectParams, MoveParams, PlaceParam, ProjectedParams, ScaleParam, SnapshotParams, ViewSet};
 use crate::schema::input_schema_for;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 
@@ -12,6 +12,7 @@ fn schemas_and_the_key_check_agree() {
         "chord_mm",
         "decimals",
         "hide",
+        "hide_bodies",
         "max_error_mm",
         "measure",
         "position_mm",
@@ -21,6 +22,7 @@ fn schemas_and_the_key_check_agree() {
         "scale",
         "scene",
         "sheet",
+        "shows",
         "source",
         "tangent_edges",
         "units",
@@ -32,6 +34,7 @@ fn schemas_and_the_key_check_agree() {
         "configuration",
         "exploded",
         "hide",
+        "hide_bodies",
         "pose",
         "position_mm",
         "reference_hides_model",
@@ -39,6 +42,7 @@ fn schemas_and_the_key_check_agree() {
         "reference_style",
         "scale",
         "sheet",
+        "shows",
         "source",
         "tangent_edges",
         "view",
@@ -49,7 +53,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<EditParams>(), &["set", "view"]);
     assert_keys(input_schema_for::<MoveParams>(), &["break_alignment", "position_mm", "sheet", "view"]);
     assert_keys(input_schema_for::<CopyParams>(), &["position_mm", "sheet", "view", "with_linked"]);
-    assert_keys(input_schema_for::<ProjectedParams>(), &["parent", "place", "side"]);
+    assert_keys(input_schema_for::<ProjectedParams>(), &["axonometry", "parent", "place", "side"]);
 }
 
 /// `drawing.view.edit` changes what a saved view sets itself, field for field, and its direction,
@@ -65,6 +69,8 @@ fn the_edit_contract_lists_a_saved_views_settings() {
         tangent_edges: Some(Default::default()),
         occurrences: Some(Vec::new().into()),
         hide: Some(Vec::new().into()),
+        hide_bodies: Some(Vec::new().into()),
+        shows: Some(Default::default()),
         line_group: Some(Default::default()),
         exploded: Some(Default::default()),
         pose: Some(Default::default()),
@@ -74,7 +80,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
     let named = |key: &String| if key == "occurrences" { "source".to_string() } else { key.clone() };
     let mut theirs: Vec<String> = own.as_object().map(|o| o.keys().map(named).collect()).unwrap_or_default();
     // And the view's label (#13044), which isn't a setting a child follows.
-    theirs.extend(["label", "linked", "place", "reference_shown_percent", "view"].map(String::from));
+    theirs.extend(["axonometry", "label", "linked", "place", "reference_shown_percent", "view"].map(String::from));
     theirs.sort();
     let schema = input_schema_for::<ViewSet>();
     let mut ours: Vec<String> = schema.as_value()["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
@@ -90,8 +96,11 @@ fn the_contract_lists_the_view_settings() {
     let settings = serde_json::to_value(ViewSettings { scale: "1:2".parse().ok(), ..ViewSettings::default() }).unwrap_or_default();
     let mut theirs: Vec<String> = settings.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     // Beside a view's settings, the request's own: where it goes, its page, its lines' chord and
-    // accuracy check, whether it wants the paper scene, what it draws, and what it reads.
-    theirs.extend(["position_mm", "sheet", "chord_mm", "max_error_mm", "scene", "source", "hide", "measure", "units", "decimals"].map(String::from));
+    // accuracy check, whether it wants the paper scene, what it draws (and whether it follows the design's eyes), and what it reads.
+    theirs.extend(
+        ["position_mm", "sheet", "chord_mm", "max_error_mm", "scene", "source", "hide", "hide_bodies", "shows", "measure", "units", "decimals"]
+            .map(String::from),
+    );
     theirs.sort();
     let schema = input_schema_for::<SnapshotParams>();
     let mut ours: Vec<String> = schema.as_value()["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
@@ -137,6 +146,18 @@ fn a_place_reads_and_writes_as_the_record_and_its_schema_says_so() {
         assert!(serde_json::from_value::<PlaceParam>(bad.clone()).is_err(), "{bad}");
         assert_eq!(fitting(&bad), Vec::<Value>::new(), "{bad}");
     }
+}
+
+/// A scale's text pattern allows what `Scale` reads: the whitespace `trim` removes, round each
+/// number. `conforms` doesn't read patterns, so the pattern's text is pinned here, next to the
+/// reader's answer.
+#[test]
+fn the_scale_pattern_allows_what_the_parser_trims() {
+    let read = |text: &str| serde_json::from_value::<ScaleParam>(json!(text)).ok();
+    assert_eq!(read(" 1 :\t2\u{a0}"), read("1:2"));
+    let ws = crate::schema::types::whitespace_class();
+    let pattern = format!("^[{ws}]*[0-9]+(\\.[0-9]+)?[{ws}]*:[{ws}]*[0-9]+(\\.[0-9]+)?[{ws}]*$");
+    assert_eq!(schemars::schema_for!(ScaleParam).as_value()["pattern"], json!(pattern));
 }
 
 #[test]

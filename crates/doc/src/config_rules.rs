@@ -71,70 +71,69 @@ pub struct RuleTrace {
 /// compatible; malformed present data is refused. Runtime evaluation checks it again.
 pub fn validate_rules_json(document: &Value) -> Result<()> {
     let Some(rules) = document.get("configs").and_then(|configs| configs.get("rules")) else { return Ok(()) };
-    let rules = rules.as_array().ok_or_else(|| invalid("rules must be an array"))?;
-    if rules.len() > MAX_RULES {
-        return Err(invalid("too many rules"));
+    // The list rules (an array, at most `MAX_RULES`) are the design validator's: one function.
+    crate::format::validate_rules_list(&rules.to_string())
+}
+
+pub(crate) fn validate_rule_value(rule: &Value) -> Result<()> {
+    let rule = rule.as_object().ok_or_else(|| invalid("rule must be an object"))?;
+    for (key, limit) in [("id", 64), ("name", 128)] {
+        let value = rule.get(key).and_then(Value::as_str).ok_or_else(|| invalid("rule id and name are required"))?;
+        if value.trim().is_empty() || value.chars().count() > limit {
+            return Err(invalid("rule id or name is empty or too long"));
+        }
     }
-    for rule in rules {
-        let rule = rule.as_object().ok_or_else(|| invalid("rule must be an object"))?;
-        for (key, limit) in [("id", 64), ("name", 128)] {
-            let value = rule.get(key).and_then(Value::as_str).ok_or_else(|| invalid("rule id and name are required"))?;
-            if value.trim().is_empty() || value.chars().count() > limit {
-                return Err(invalid("rule id or name is empty or too long"));
-            }
+    if let Some(unit) = rule.get("length_unit") {
+        let unit =
+            unit.as_str().filter(|unit| matches!(*unit, "mm" | "cm" | "m" | "in" | "ft")).ok_or_else(|| invalid("invalid rule length unit"))?;
+        let _ = unit;
+    }
+    let mut pending = vec![(rule.get("condition").ok_or_else(|| invalid("condition required"))?, 1usize)];
+    let mut count = 0;
+    while let Some((condition, depth)) = pending.pop() {
+        count += 1;
+        if depth > MAX_DEPTH || count > MAX_NODES {
+            return Err(invalid("condition nesting or node limit exceeded"));
         }
-        if let Some(unit) = rule.get("length_unit") {
-            let unit =
-                unit.as_str().filter(|unit| matches!(*unit, "mm" | "cm" | "m" | "in" | "ft")).ok_or_else(|| invalid("invalid rule length unit"))?;
-            let _ = unit;
-        }
-        let mut pending = vec![(rule.get("condition").ok_or_else(|| invalid("condition required"))?, 1usize)];
-        let mut count = 0;
-        while let Some((condition, depth)) = pending.pop() {
-            count += 1;
-            if depth > MAX_DEPTH || count > MAX_NODES {
-                return Err(invalid("condition nesting or node limit exceeded"));
-            }
-            let kind = condition.get("type").and_then(Value::as_str).ok_or_else(|| invalid("condition type required"))?;
-            match kind {
-                "all" | "any" => {
-                    let children = condition.get("conditions").and_then(Value::as_array).ok_or_else(|| invalid("conditions must be an array"))?;
-                    if children.is_empty() || children.len() > MAX_NODES {
-                        return Err(invalid("condition group is empty or too large"));
-                    }
-                    pending.extend(children.iter().map(|child| (child, depth + 1)));
+        let kind = condition.get("type").and_then(Value::as_str).ok_or_else(|| invalid("condition type required"))?;
+        match kind {
+            "all" | "any" => {
+                let children = condition.get("conditions").and_then(Value::as_array).ok_or_else(|| invalid("conditions must be an array"))?;
+                if children.is_empty() || children.len() > MAX_NODES {
+                    return Err(invalid("condition group is empty or too large"));
                 }
-                "not" => pending.push((condition.get("condition").ok_or_else(|| invalid("nested condition required"))?, depth + 1)),
-                "parameter" => {
-                    check_parameter(condition.get("parameter"))?;
-                    check_expression(condition.get("expression"))?;
-                }
-                "always" | "suppression" => {}
-                _ => return Err(invalid("unknown condition type")),
+                pending.extend(children.iter().map(|child| (child, depth + 1)));
+            }
+            "not" => pending.push((condition.get("condition").ok_or_else(|| invalid("nested condition required"))?, depth + 1)),
+            "parameter" => {
+                check_parameter(condition.get("parameter"))?;
+                check_expression(condition.get("expression"))?;
+            }
+            "always" | "suppression" => {}
+            _ => return Err(invalid("unknown condition type")),
+        }
+    }
+    let effect = rule.get("effect").ok_or_else(|| invalid("effect required"))?;
+    if effect.get("type").and_then(Value::as_str) != Some("drive_suppression") {
+        check_parameter(effect.get("parameter"))?;
+    }
+    match effect.get("type").and_then(Value::as_str) {
+        Some("drive_parameter") => check_expression(effect.get("expression"))?,
+        Some("parameter_range") => {
+            check_expression(effect.get("minimum"))?;
+            check_expression(effect.get("maximum"))?;
+        }
+        Some("allow_parameter_values") => {
+            let expressions = effect.get("expressions").and_then(Value::as_array).ok_or_else(|| invalid("allowed values must be an array"))?;
+            if expressions.is_empty() || expressions.len() > 128 {
+                return Err(invalid("allowed values are empty or too many"));
+            }
+            for expression in expressions {
+                check_expression(Some(expression))?;
             }
         }
-        let effect = rule.get("effect").ok_or_else(|| invalid("effect required"))?;
-        if effect.get("type").and_then(Value::as_str) != Some("drive_suppression") {
-            check_parameter(effect.get("parameter"))?;
-        }
-        match effect.get("type").and_then(Value::as_str) {
-            Some("drive_parameter") => check_expression(effect.get("expression"))?,
-            Some("parameter_range") => {
-                check_expression(effect.get("minimum"))?;
-                check_expression(effect.get("maximum"))?;
-            }
-            Some("allow_parameter_values") => {
-                let expressions = effect.get("expressions").and_then(Value::as_array).ok_or_else(|| invalid("allowed values must be an array"))?;
-                if expressions.is_empty() || expressions.len() > 128 {
-                    return Err(invalid("allowed values are empty or too many"));
-                }
-                for expression in expressions {
-                    check_expression(Some(expression))?;
-                }
-            }
-            Some("drive_suppression") => {}
-            _ => return Err(invalid("unknown effect type")),
-        }
+        Some("drive_suppression") => {}
+        _ => return Err(invalid("unknown effect type")),
     }
     Ok(())
 }
@@ -145,9 +144,12 @@ fn check_expression(value: Option<&Value>) -> Result<()> {
     }
     Ok(())
 }
+/// A rule's parameter is name-shaped and short. Whether the name is reserved is not checked here:
+/// an older design's parameter can be named after what is now a unit, and is renamed only after
+/// these checks, as the design opens. A rule naming no parameter fails when it is evaluated.
 fn check_parameter(value: Option<&Value>) -> Result<()> {
     let name = value.and_then(Value::as_str).ok_or_else(|| invalid("parameter name required"))?;
-    if name.is_empty() || name.len() > 64 || Document::param_name_problem(name).is_some() {
+    if name.len() > 64 || !expr::is_name_shaped(name) {
         return Err(invalid("invalid parameter name"));
     }
     Ok(())
@@ -175,7 +177,7 @@ fn operands(
         &|name| values.get(name).copied().ok_or_else(|| invalid(&format!("unknown parameter `{name}`"))),
         defaults,
     )?;
-    let kind = lhs.kind().ok_or_else(|| invalid("comparison requires length, angle or unitless values"))?;
+    let kind = lhs.kind().ok_or_else(|| invalid("comparison requires a length, angle, mass, volume, area or unit-less value"))?;
     let right = rhs.to_kind_in(kind, defaults)?;
     if !lhs.v.is_finite() || !right.is_finite() {
         return Err(invalid("comparison requires finite values"));
@@ -424,10 +426,12 @@ impl ConfigRule {
         });
         references
     }
-    pub fn rename_parameter(&mut self, old: &str, new: &str) {
+    /// Rename parameter `old` to `new`, renaming it in expressions with `rename`
+    /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them).
+    pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) {
         self.visit_parameters(&mut |text, expression| {
             if expression {
-                *text = expr::rename_reference(text, old, new);
+                *text = rename(text, old, new);
             } else if text == old {
                 *text = new.to_string();
             }
@@ -618,6 +622,27 @@ mod tests {
         assert_eq!(doc, before);
     }
 
+    /// A mass parameter compares with a mass in any unit (#4811), reads a bare number in its own
+    /// unit, and refuses a length.
+    #[test]
+    fn mass_comparisons_keep_their_dimensions() {
+        let mut doc = design();
+        doc.set_param("load", "2 kg", None, None).unwrap();
+        doc.configs.rules.push(rule(
+            "heavy",
+            RuleCondition::Parameter { parameter: "load".into(), operator: RuleOperator::Gt, expression: "1500 g".into() },
+            RuleEffect::DriveParameter { parameter: "width".into(), expression: "20 mm".into() },
+        ));
+        assert!(doc.apply_configuration_with_trace("Default").unwrap()[0].matched);
+        assert_eq!(doc.param_values().0["width"].v, 20.0);
+        doc.configs.rules[0].condition = RuleCondition::Parameter { parameter: "load".into(), operator: RuleOperator::Lt, expression: "3".into() };
+        assert!(doc.apply_configuration_with_trace("Default").unwrap()[0].matched, "3 is 3 kg");
+        doc.configs.rules[0].condition = RuleCondition::Parameter { parameter: "load".into(), operator: RuleOperator::Eq, expression: "2 mm".into() };
+        let before = doc.clone();
+        assert!(doc.apply_configuration("Default").is_err());
+        assert_eq!(doc, before);
+    }
+
     #[test]
     fn saved_rule_budgets_are_checked_before_deserialization() {
         let valid = serde_json::to_value(rule(
@@ -651,9 +676,16 @@ mod tests {
         let mut long = valid.clone();
         long["effect"]["expression"] = serde_json::json!("a".repeat(4097));
         assert!(validate_rules_json(&serde_json::json!({"configs":{"rules":[long]}})).is_err());
-        let mut malformed = valid;
+        let mut malformed = valid.clone();
         malformed["condition"] = serde_json::json!({"type":"any","conditions":{}});
         assert!(validate_rules_json(&serde_json::json!({"configs":{"rules":[malformed]}})).is_err());
+        // An older design's parameter can be named after what is now a unit (#4811): the saved
+        // rule's name passes, so the design opens and renames it. A misshapen name doesn't.
+        for (name, ok) in [("g", true), ("mm", true), ("2w", false), ("", false), ("a b", false)] {
+            let mut named = valid.clone();
+            named["effect"]["parameter"] = serde_json::json!(name);
+            assert_eq!(validate_rules_json(&serde_json::json!({"configs":{"rules":[named]}})).is_ok(), ok, "{name:?}");
+        }
     }
 
     #[test]

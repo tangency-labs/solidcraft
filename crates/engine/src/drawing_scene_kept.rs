@@ -1,33 +1,30 @@
-//! What the sheet scene's provider keeps of a drawing once it closes: each view's last lines, how the
-//! view drew them and what they showed, and each dimension's last reading, so the drawing opened
-//! again starts from them, each note's of a view, which rides with them, and, for the drawing closed
-//! last, each view's pictures' last pixels, shown stale until drawn again. No world state is held, so a
-//! closed drawing keeps no model. The views' lines are also kept in the design's file
-//! ([`solidcraft_io::SheetView`]): a drawing opened from it starts from them as from lines kept in
-//! memory ([`from_file`], [`saved`]), with their pictures' pixels and the looks they were drawn from.
+//! What the sheet scene's provider keeps of a drawing once it closes: each view's and each
+//! dimension's (or note's) entry as it was, all it drew and what that was drawn from, with its world
+//! state let go, so a closed drawing keeps no model; for the drawing closed last, each view's
+//! pictures' last pixels too, shown stale until drawn again. The drawing opened again starts from
+//! them. The pictures are only in memory, never saved; the views' lines are also kept in the
+//! design's file ([`solidcraft_io::SheetView`]): a drawing opened from it starts from them as from
+//! lines kept in memory ([`from_file`], [`saved`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use solidcraft_doc::ModelState;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::view::ResolvedView;
-use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_io::{FiledSheet, SheetPixels, SheetView, ShownBody};
+use solidcraft_io::{SheetView, ShownBody};
 
-use super::{
-    Annotation, Drawn, DrawnDimension, DrawnFill, DrawnFrom, DrawnSketch, Lettering, MAX_PICTURE_PIXEL_TESTS, Pixels, SketchContext, SourceInputs,
-    SourceKey, Status, ThreadInfo, Vec2,
-};
+use super::{DimensionEntry, Drawn, DrawnFill, DrawnSketch, DrawnView, Entry, SketchContext, SourceInputs, SourceKey, Status, ThreadInfo, Vec2};
 
 /// Each closed drawing's last lines, by drawing.
 #[derive(Default)]
 pub(super) struct KeptLines(BTreeMap<u64, Kept>);
 
-/// A closed drawing's last lines: its views' and its dimensions', by id.
+/// A closed drawing's last lines: its views' and its dimensions' entries, by id.
 #[derive(Clone, Default)]
 pub(super) struct Kept {
-    pub(super) views: BTreeMap<u64, KeptView>,
-    pub(super) dimensions: BTreeMap<u64, KeptDimension>,
+    pub(super) views: BTreeMap<u64, Entry>,
+    pub(super) dimensions: BTreeMap<u64, DimensionEntry>,
     pub(super) sketches: BTreeMap<u64, KeptSketch>,
     pub(super) fills: BTreeMap<u64, KeptFill>,
 }
@@ -49,23 +46,16 @@ pub(super) struct KeptFill {
     pub(super) drawn: DrawnFill,
 }
 
-/// A view's last lines: drawn as `view` drew, from a world state that showed `shows`.
-#[derive(Clone)]
-pub(super) struct KeptView {
-    pub(super) view: ResolvedView,
-    pub(super) drawn: Drawn,
-    pub(super) shows: Option<Arc<SourceKey>>,
-    pub(super) pixels: BTreeMap<u64, Pixels>,
-}
-
-/// A dimension's last reading, or a note's: of `record`, on its view's drawing `view_serial`, with
-/// `lettering`.
-#[derive(Clone)]
-pub(super) struct KeptDimension {
-    pub(super) record: Annotation,
-    pub(super) view_serial: u64,
-    pub(super) lettering: Lettering,
-    pub(super) drawn: DrawnDimension,
+impl Kept {
+    /// The entries of a drawing closing, kept whole but drawn from a world state that has gone, as
+    /// [`super::Cache::redraw`]'s are: so they hold no model, and each is out of date once taken back.
+    /// Its sketches and fills, which hold no world state, are the caller's to add.
+    pub(super) fn closing(mut views: BTreeMap<u64, Entry>, mut dimensions: BTreeMap<u64, DimensionEntry>) -> Kept {
+        let gone: Arc<ModelState> = Arc::default();
+        views.values_mut().for_each(|view| view.state = gone.clone());
+        dimensions.values_mut().for_each(|dimension| dimension.state = gone.clone());
+        Kept { views, dimensions, ..Kept::default() }
+    }
 }
 
 impl KeptLines {
@@ -103,12 +93,12 @@ impl KeptLines {
 /// Drawing `d`'s lines its file kept ([`solidcraft_io::sheet_views`]), as lines kept in memory: each
 /// view's that still draws as it did when it was saved. Whether they show what the model shows now
 /// is asked as of any kept lines ([`super::keep_what_shows_the_same`]). Their lines name no body
-/// (picking draws them again, [`super::line_at`]); their dimensions are read again. Each view's
-/// pictures the file kept come with them ([`pixels`]).
-pub(super) fn from_file(d: &Drawing, filed: &FiledSheet) -> Kept {
-    let kept = |saved: SheetView| -> Option<(u64, KeptView)> {
+/// (picking draws them again, [`super::line_at`]); their dimensions are read again.
+pub(super) fn from_file(d: &Drawing, bytes: &[u8]) -> Kept {
+    let gone: Arc<ModelState> = Arc::default();
+    let kept = |saved: SheetView| -> Option<(u64, Entry)> {
         let view = d.resolve_view(saved.view).ok().filter(|view| view.flat.is_none() && digest(view) == saved.resolved)?;
-        let frame = ViewFrame::new(view.basis, view.scale.value, saved.model_centre, Vec2::ZERO).ok()?;
+        let frame = crate::drawing_view::frame_at(view.basis, view.scale.value, saved.frame_centre, Vec2::ZERO, super::CMD).ok()?;
         let shows = saved.shows.into_iter().map(|b| (b.path, b.body, b.reference, b.geometry, b.threads)).collect();
         let drawn = Drawn {
             group: Some(saved.group),
@@ -116,44 +106,26 @@ pub(super) fn from_file(d: &Drawing, filed: &FiledSheet) -> Kept {
             stats: None,
             boundary: saved.boundary,
             frame: Some(frame),
-            centre: saved.model_centre,
+            centre: saved.frame_centre,
             owners: None,
             why: saved.why,
+            hatches: Vec::new(),
         };
-        let pixels = saved.pictures.into_iter().filter_map(|picture| pixels(&drawn, picture)).collect();
-        Some((saved.view, KeptView { view, drawn, shows: Some(Arc::new(SourceKey(shows))), pixels }))
+        let shows = Some(Arc::new(SourceKey(shows)));
+        // With its own choices alone: the file doesn't say what the design hid, so a view that shows
+        // only what the design shows is drawn again before its lines are current.
+        let view = DrawnView::own(view);
+        Some((saved.view, Entry { state: gone.clone(), shows, view, drawn, marks: Vec::new(), serial: 0, pixels: BTreeMap::new() }))
     };
-    Kept { views: solidcraft_io::sheet_views(filed).into_iter().filter_map(kept).collect(), ..Kept::default() }
+    Kept { views: solidcraft_io::sheet_views(bytes).into_iter().filter_map(kept).collect(), ..Kept::default() }
 }
 
-/// A picture's pixels the file kept, for the view `drawn` from the file: when the view draws that
-/// picture and they fill its grid at their dpi ([`super::window_grid`]), within the pixel tests a
-/// view's pictures may cost. Drawn from looks numbered as the file says, for the drawing the view is
-/// given when it opens ([`super::Cache::take_kept`]).
-fn pixels(drawn: &Drawn, picture: SheetPixels) -> Option<(u64, Pixels)> {
-    let SheetPixels { source, looks, dpi, tests, size, rows } = picture;
-    let drawn_picture = super::pictures_of(drawn).find(|p| p.source == source)?;
-    let grid = (dpi.is_finite() && dpi > 0.0).then(|| super::window_grid(drawn_picture, dpi).ok()).flatten()?;
-    if [grid.width, grid.height] != size || tests > MAX_PICTURE_PIXEL_TESTS {
-        return None;
-    }
-    let from = DrawnFrom { serial: 0, looks: Arc::default(), dpi: Some(dpi) };
-    Some((source, Pixels { grid, rows: Ok(rows?), from, tests, filed: Some(looks) }))
-}
-
-/// View `id` of `d` as its file keeps it, when it is current: drawn as `d` draws it now, from a model
-/// that showed `now`, with `pictures`. A flat pattern view's lines are quick to draw again, and aren't
-/// kept.
-pub(super) fn saved(
-    d: &Drawing,
-    id: u64,
-    view: &ResolvedView,
-    drawn: &Drawn,
-    shows: Option<&SourceKey>,
-    now: &SourceKey,
-    pictures: Vec<SheetPixels>,
-) -> Option<SheetView> {
-    let current = view.flat.is_none() && shows == Some(now) && d.resolve_view(id).ok().as_ref() == Some(view);
+/// View `id` as its file keeps it, when its entry is current: drawn as it draws now (`view`,
+/// [`crate::drawing_view::drawn_view`]), from a model that showed `now`. A flat pattern view's lines
+/// are quick to draw again, and aren't kept.
+pub(super) fn saved(id: u64, entry: &Entry, view: &DrawnView, now: &SourceKey) -> Option<SheetView> {
+    let Entry { drawn, shows, .. } = entry;
+    let current = view.flat.is_none() && shows.as_deref() == Some(now) && entry.view == *view;
     let (true, Status::Drawn, Some(group), Some(_)) = (current, &drawn.status, &drawn.group, drawn.frame) else { return None };
     let shown = |(path, body, reference, geometry, threads): &(Vec<u64>, String, bool, u64, Vec<ThreadInfo>)| ShownBody {
         path: path.clone(),
@@ -168,20 +140,18 @@ pub(super) fn saved(
         shows: now.0.iter().map(shown).collect(),
         group: group.clone(),
         boundary: drawn.boundary,
-        model_centre: drawn.centre,
+        frame_centre: drawn.centre,
         why: drawn.why.clone(),
-        pictures,
     })
 }
 
-/// A view as it draws, or the bodies' looks, as a number: the same in every run of one build (their
-/// `Debug` text holds no hash map, and [`DefaultHasher::new`] is the same in each), which is the only
-/// build that reads it.
+/// A view as it draws, as a number: the same in every run of one build (its `Debug` text holds no
+/// hash map, and [`DefaultHasher::new`] is the same in each), which is the only build that reads it.
 ///
 /// [`DefaultHasher::new`]: std::collections::hash_map::DefaultHasher::new
-pub(super) fn digest(value: &impl std::fmt::Debug) -> u64 {
+fn digest(view: &ResolvedView) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    format!("{value:?}").hash(&mut hasher);
+    format!("{view:?}").hash(&mut hasher);
     hasher.finish()
 }

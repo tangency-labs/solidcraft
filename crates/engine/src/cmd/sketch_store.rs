@@ -47,7 +47,7 @@ pub(super) fn read(doc: &Document, id: u64) -> Result<&Sketch> {
 /// Sheet identities are resolved against the open Drawing, never the model feature ids;
 /// resolving paper expressions and solving here does not publish either document.
 pub(super) fn read_for_command(s: &Session, p: &Value, cmd: &str) -> Result<Sketch> {
-    if s.open_drawing.is_some() {
+    if s.sheet_sketching() {
         let entry = sheet_target(s, p, cmd)?;
         return Ok(s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?.sketch);
     }
@@ -56,12 +56,14 @@ pub(super) fn read_for_command(s: &Session, p: &Value, cmd: &str) -> Result<Sket
 
 /// Keep `sk` as sketch `id`.
 pub(super) fn write(doc: &mut Document, id: u64, sk: Sketch) -> Result<()> {
+    sk.validate_spline_handles()?;
     *doc.sketch_mut(id)? = sk;
     Ok(())
 }
 
 /// Change sketch `id` on a copy of the document, then keep both: the link and text commands'
-/// edit. As those commands always have, it neither solves the sketch nor runs [`checked`].
+/// edit. As those commands always have, it neither solves the sketch nor runs [`checked`],
+/// but [`write`] still validates spline handles before keeping the edit.
 pub(super) fn update<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &Document, &mut Sketch) -> Result<T>) -> Result<T> {
     let mut doc = (*s.doc).clone();
     let mut sk = read(&doc, id)?.clone();
@@ -74,6 +76,7 @@ pub(super) fn update<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &Docu
 /// The checks an edited sketch passes before it is kept.
 pub(super) fn checked(sk: &Sketch) -> Result<()> {
     sk.validate_periodic_splines()?;
+    sk.validate_spline_handles()?;
     Ok(())
 }
 
@@ -81,6 +84,7 @@ pub(super) fn checked(sk: &Sketch) -> Result<()> {
 /// A number/string can confirm that target; it never selects a model or another sheet.
 pub(super) fn sheet_target(s: &Session, p: &Value, cmd: &str) -> Result<std::sync::Arc<crate::SheetSketchEdit>> {
     let entry = s.active_sheet_sketch.as_ref().ok_or_else(|| bad(cmd, "no sheet sketch is being edited"))?;
+    s.checked_sheet_sketch_owner(&s.view_context, Some(entry), &s.doc)?;
     if s.open_drawing != Some(entry.drawing) {
         return Err(bad(cmd, "the edited sketch does not belong to the open drawing"));
     }
@@ -91,14 +95,12 @@ pub(super) fn sheet_target(s: &Session, p: &Value, cmd: &str) -> Result<std::syn
     }
     // Target selection checks identity, not every payload. Staging checks the
     // candidate before solving; edit_drawing validates the whole publication.
-    if owner.sketches.iter().filter(|record| record.id == entry.sketch).count() != 1
-        || owner.sheets.iter().filter(|sheet| sheet.id == entry.sheet).count() != 1
-    {
-        return Err(bad(cmd, "the edited sketch or sheet id is missing or ambiguous"));
+    if owner.sketches.iter().filter(|record| record.id == entry.sketch).count() != 1 {
+        return Err(bad(cmd, "the edited sketch id is missing or ambiguous"));
     }
     let record = owner.sheet_sketch(entry.sketch).ok_or_else(|| bad(cmd, "the edited sheet sketch no longer exists"))?;
-    if record.sheet != entry.sheet {
-        return Err(bad(cmd, "the edited sketch's owning sheet changed"));
+    if record.owner != entry.owner || owner.sketch_sheet(record).is_none() {
+        return Err(bad(cmd, "the edited sketch's owner changed or is gone"));
     }
     if let Some(given) = p.get("sketch").filter(|value| !value.is_null()) {
         let target = match given {
@@ -131,13 +133,14 @@ pub(super) fn edit_sheet<T>(
     if source != *design {
         return Err(bad(cmd, "a sheet sketch cannot change the source design or its parameters"));
     }
+    checked(&candidate)?;
     let solved = s.edit_drawing(cmd, |drawing| {
         let (_, solved) = drawing.edit_sheet_sketch(&design, entry.sketch, |sketch| {
             *sketch = candidate;
             Ok(())
         })?;
-        if solved.sheet != entry.sheet {
-            return Err(bad(cmd, "the edited sketch's owning sheet changed"));
+        if drawing.sheet_sketch(entry.sketch).is_none_or(|record| record.owner != entry.owner) {
+            return Err(bad(cmd, "the edited sketch's owner changed"));
         }
         Ok(solved)
     })?;
@@ -149,6 +152,41 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::Session;
+
+    #[test]
+    fn inconsistent_spline_guides_are_refused_by_every_store_write_path() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let id = s.active_sketch.unwrap();
+        let out = s.execute("sketch.spline.fit_point", &json!({"points": [[0, 0], [10, 8], [20, 0]]})).unwrap();
+        let spline = out["curves"][0].as_str().unwrap();
+        s.execute("sketch.spline.handles", &json!({"curve": spline})).unwrap();
+        let mut malformed = super::read(&s.doc, id).unwrap().clone();
+        let guide = malformed.curves.iter().position(|c| c.spline_handle_of.as_deref() == Some(spline)).unwrap();
+        malformed.curves.remove(guide);
+        assert!(matches!(&malformed.curves[malformed.curve_index(spline).unwrap()].kind,
+            solidcraft_sketch::CurveKind::Spline { pts, handles, .. } if pts.len() == 3 && handles.len() == 3));
+        assert_eq!(malformed.curves.iter().filter(|c| c.spline_handle_of.as_deref() == Some(spline)).count(), 2);
+        let before = s.doc.to_json();
+        assert!(super::checked(&malformed).is_err());
+        let mut doc = (*s.doc).clone();
+        assert!(super::write(&mut doc, id, malformed.clone()).is_err());
+        assert_eq!(doc.to_json(), before);
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let drawing = s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.sketch.create", &json!({"owner": drawing["sheets"][0]["id"]})).unwrap();
+        // Prove the sheet target is valid before testing the malformed candidate.
+        super::edit_sheet(&mut s, &json!({}), "test", |_, _| Ok(())).unwrap();
+        let before = s.doc.to_json();
+        assert!(
+            super::edit_sheet(&mut s, &json!({}), "test", |sk, _| {
+                *sk = malformed;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(s.doc.to_json(), before);
+    }
 
     /// No `sketch`, or a null one, is the sketch being edited; anything else that isn't an id or
     /// a name is refused (#6336: sketch.inspect's callers send null for "none given").

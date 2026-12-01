@@ -8,6 +8,7 @@
 //! | [`SheetClass`], [`classify_radius`] | the three-way split of `OffsetCollapses` (§1.1) |
 //! | [`certified_offset`]         | replaces `N_SrfOffset` in `ReplaceImplicitOffsets`    |
 //! | [`certify_regular`]          | replaces `FaceuseOffset`'s self-intersection fold check |
+//! | [`certify_regular_on`]       | the same over the face's own part of its box (#20961) |
 //!
 //! **The certified offset.** `O(u, v) = S(u, v) + d n(u, v)` of a (rational) B-spline
 //! surface `S` is approximated by a bicubic B-spline `G` that interpolates exact points
@@ -33,24 +34,45 @@
 //! |A_u x A_v|^2`, `H = E'n'' + G'l'' - 2F'm''`, `K = l''n'' - m''^2`, `E' = A_u.A_u`, ...
 //! and `l'' = (P_uu w - w_uu P).(A_u x A_v)`, ...: polynomials and one square root,
 //! bounded per patch and subdivided until certified, or until a point with `Q < 0` (a
-//! fold) is found. The homogeneous normal carries a factor w, `A_u x A_v = w N'`, so
-//! `X = w X'`, `H = w H'`, `K = w^2 K'` (`X'`, `H'`, `K'` the same forms on `N'`) and
+//! fold) is found. Where the term under the root counts against `Q`, the root is bounded
+//! by its tangent, `X <= (X^2 + c^2) / (2c)`, so one polynomial bounds `Q` and the bound
+//! closes quadratically as a patch shrinks. The forms are built in the patch's own frame
+//! and carry a running error bound (`bernstein::Bounded`) that both bounds count, so
+//! their rounding follows the patch's size, not its distance from the origin. The
+//! homogeneous normal carries a factor w, `A_u x A_v = w N'`, so `X = w X'`, `H = w H'`,
+//! `K = w^2 K'` (`X'`, `H'`, `K'` the same forms on `N'`) and
 //! `Q = w^4 (X'^4 - d X' H' + d^2 w^2 K')`: the bracket, of the same sign, is what is
 //! bounded, of degree `4 deg w` less in each parameter (#2487: a G2 round's rational
-//! bicubic-by-septic net reaches degree 112 in Q, past the Bernstein forms' cap of 96, and
-//! 80 in the bracket). A face not certified regular is refused (D5), naming the largest
-//! wall that works: the smallest radius of curvature on the displaced side.
+//! bicubic-by-septic net reaches degree 112 in Q and 80 in the bracket; the tangent bound's
+//! product reaches 100, within the Bernstein forms' cap of 128). A face not certified
+//! regular is refused (D5), naming the largest wall that works: the smallest radius of
+//! curvature on the displaced side.
 //!
 //! Deviations: not upstream. Bounds: at most [`MAX_ROUNDS`] refinement rounds and
 //! [`MAX_SPANS`] spans per direction for the offset; at most [`MAX_REGULARITY_PATCHES`]
 //! subdivided patches for the regularity test (a loop over an explicit stack, no
 //! recursion; the kernel's cancel token is polled per round, per row of patches and per
-//! patch examined). A face is refused when a point with `Q < 0` is found (it folds) or
-//! when the budget runs out uncertified (D5: not certified regular), which includes a
-//! base whose normal vanishes on the face (a pole), where no regular sheet is certified.
+//! patch examined). A face is refused when a point with `Q < 0` is proved (it folds) or
+//! when the budget runs out uncertified (D5: not certified regular, never a fold), which
+//! includes cones, cusps and higher-order poles where the normal vanishes without a single
+//! tangent plane; a smooth order-1 polar cap (a collapsed boundary whose leaving tangents
+//! lie in one tangent plane) is certified by factoring its linear boundary parameter out of
+//! the reduced normal. A patch's middle where `Q` evaluates below 0 is a fold only once proved: the
+//! face's own point and partials there are enclosed in interval arithmetic from its net
+//! (`nurbs_partials_over_box`), not from the Bernstein forms, whose coefficients carry
+//! the rounding of their construction, and `det(I - d W) |N|^4 = |N|^4 - d |N| H + d^2 K`
+//! (`N = S_u x S_v`, `H = E n + G l - 2 F m`, `K = l n - m^2`, `l = S_uu . N`, ...) must
+//! be proved negative with `|N|^2` proved positive; otherwise the patch is subdivided as
+//! any other (#13685: a cylinder inset by exactly its radius, `Q = 0` everywhere, has
+//! middles where `Q` rounds to `-1e-13`).
 
+use crate::blend::fillet_section::certificate::nurbs_partials_over_box;
+use crate::blend::fillet_section::interval::Ivl;
+use crate::blend::fillet_section::series::V3;
+use crate::blend::fillet_section::station::Nurbs;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
@@ -58,7 +80,10 @@ use crate::nurbs::nurbs_srf::decompose_srf;
 use crate::nurbs::srf_basic::Surface as Nurb;
 
 use super::bernstein::{
-    cross, deriv_u3, deriv_v3, dot, eval3, mul3, restrict3, sub3, Bernstein2, Bernstein3, Binomials,
+    add3, add3_bounded, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
+    deriv_v3_bounded, div_v1_3, div_v1_3_bounded, dot, dot_bounded, eval3, flip_v3, mul3,
+    mul3_bounded, restrict3, scale3, scale3_bounded, sub3, sub3_bounded, transpose_uv3, unbounded3,
+    Bernstein2, Bernstein3, Binomials, Bounded, Bounded3, MAX_DEGREE,
 };
 
 const OP: &str = "offset::construction::sheets";
@@ -119,6 +144,10 @@ struct Patch {
     /// `None` for a non-rational patch (`w = 1`).
     w: Option<Bernstein2>,
 }
+
+/// A net's parameter map in one direction: the base's parameter is `a + b t` for the net's `t`
+/// (`b > 0`).
+pub(crate) type AxisMap = (f64, f64);
 
 /// The distinct breakpoints of the knots `k` of degree `deg` over the domain, with the
 /// multiplicity of each interior one.
@@ -256,13 +285,32 @@ fn local(range: [f64; 4], u: f64, v: f64) -> (f64, f64) {
 /// The homogeneous first derivatives `A_u = P_u w - P w_u`, `A_v` of a patch (`P_u`,
 /// `P_v` for a non-rational one).
 fn homogeneous_tangents(patch: &Patch, b: &Binomials) -> Result<(Bernstein3, Bernstein3)> {
-    let pu = deriv_u3(&patch.p);
-    let pv = deriv_v3(&patch.p);
-    match &patch.w {
+    let (p, w) = bounded_patch(patch);
+    let (au, av) = homogeneous_tangents_bounded(&p, w.as_ref(), b)?;
+    Ok((unbounded3(au), unbounded3(av)))
+}
+
+/// [`homogeneous_tangents`] of the net `p` with weights `w`, with error bounds.
+fn homogeneous_tangents_bounded(
+    p: &Bounded3,
+    w: Option<&Bounded>,
+    b: &Binomials,
+) -> Result<(Bounded3, Bounded3)> {
+    let pu = deriv_u3_bounded(p);
+    let pv = deriv_v3_bounded(p);
+    match w {
         None => Ok((pu, pv)),
         Some(w) => Ok((
-            sub3(&mul3(&pu, w, b)?, &mul3(&patch.p, &w.deriv_u(), b)?, b)?,
-            sub3(&mul3(&pv, w, b)?, &mul3(&patch.p, &w.deriv_v(), b)?, b)?,
+            sub3_bounded(
+                &mul3_bounded(&pu, w, b)?,
+                &mul3_bounded(p, &w.deriv_u(), b)?,
+                b,
+            )?,
+            sub3_bounded(
+                &mul3_bounded(&pv, w, b)?,
+                &mul3_bounded(p, &w.deriv_v(), b)?,
+                b,
+            )?,
         )),
     }
 }
@@ -273,25 +321,490 @@ fn homogeneous_tangents(patch: &Patch, b: &Binomials) -> Result<(Bernstein3, Ber
 /// forms built on it four times that less ([`RegularityForms`]); `P_u x P_v` for a
 /// polynomial patch.
 fn reduced_normal(patch: &Patch, b: &Binomials) -> Result<Bernstein3> {
-    let pu = deriv_u3(&patch.p);
-    let pv = deriv_v3(&patch.p);
-    let n = cross(&pu, &pv, b)?;
-    match &patch.w {
+    let (p, w) = bounded_patch(patch);
+    Ok(unbounded3(reduced_normal_bounded(&p, w.as_ref(), b)?))
+}
+
+/// The patch's reduced normal `N'` ([`reduced_normal`]), with its vanishing linear boundary
+/// factor divided out when `patch` has a single collapsed pole side ([`detect_pole`]). Away
+/// from the pole the factored normal is a positive scalar multiple of `N'`, and at an
+/// order-1 pole it equals the non-zero limit normal direction.
+fn factored_reduced_normal(patch: &Patch, b: &Binomials) -> Result<Bernstein3> {
+    if let Some((side, pole)) = detect_pole(patch) {
+        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+        let p_v1 = side.to_v1_vec(&p_shifted);
+        if let Some(q) = div_v1_3(&p_v1) {
+            let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
+            let l = Bernstein2::one_minus_v();
+            let qu = deriv_u3(&q);
+            let qv = deriv_v3(&q);
+            let qu_x_qv = cross(&qu, &qv, b)?;
+            let qu_x_q = cross(&qu, &q, b)?;
+            let n_tilde_v1 = match &w_v1 {
+                None => sub3(&mul3(&qu_x_qv, &l, b)?, &qu_x_q, b)?,
+                Some(w) => {
+                    let wu = w.deriv_u();
+                    let wv = w.deriv_v();
+                    let lw = mul3(&qu_x_qv, &w.mul(&l, b)?, b)?;
+                    let lwv_plus_w = wv.mul(&l, b)?.add(w, b)?;
+                    let term2 = mul3(&qu_x_q, &lwv_plus_w, b)?;
+                    let q_x_qv = cross(&q, &qv, b)?;
+                    let term3 = mul3(&q_x_qv, &wu.mul(&l, b)?, b)?;
+                    sub3(&sub3(&lw, &term2, b)?, &term3, b)?
+                }
+            };
+            let signed = scale3(&n_tilde_v1, side.normal_sign());
+            return Ok(side.unmap_v1_vec(&signed));
+        }
+    }
+    reduced_normal(patch, b)
+}
+
+/// [`reduced_normal`] of the net `p` with weights `w`, with error bounds.
+fn reduced_normal_bounded(p: &Bounded3, w: Option<&Bounded>, b: &Binomials) -> Result<Bounded3> {
+    let pu = deriv_u3_bounded(p);
+    let pv = deriv_v3_bounded(p);
+    let n = cross_bounded(&pu, &pv, b)?;
+    match w {
         None => Ok(n),
-        Some(w) => sub3(
-            &sub3(
-                &mul3(&n, w, b)?,
-                &mul3(&cross(&pu, &patch.p, b)?, &w.deriv_v(), b)?,
+        Some(w) => sub3_bounded(
+            &sub3_bounded(
+                &mul3_bounded(&n, w, b)?,
+                &mul3_bounded(&cross_bounded(&pu, p, b)?, &w.deriv_v(), b)?,
                 b,
             )?,
-            &mul3(&cross(&patch.p, &pv, b)?, &w.deriv_u(), b)?,
+            &mul3_bounded(&cross_bounded(p, &pv, b)?, &w.deriv_u(), b)?,
             b,
         ),
     }
 }
 
+/// The patch's net and weights as they are, exact.
+fn bounded_patch(patch: &Patch) -> (Bounded3, Option<Bounded>) {
+    let [x, y, z] = &patch.p;
+    (
+        [
+            Bounded::exact(x.clone()),
+            Bounded::exact(y.clone()),
+            Bounded::exact(z.clone()),
+        ],
+        patch.w.clone().map(Bounded::exact),
+    )
+}
+
+/// The patch moved by minus `c`, the middle of its points' box: `P - c w` (`P - c` for a
+/// polynomial patch). Any `c` moves the net exactly to the same surface moved, and the
+/// regularity forms are the same polynomials in any frame (`A_u` and `A_v` do not change,
+/// nor the second forms `P_uu w - P w_uu`, ...). Each coefficient is one fused
+/// multiply-add, rounded once on its own value, so the move costs `gamma(1)` of the moved
+/// net (and `f64::MIN_POSITIVE` for underflow), and the forms' rounding follows the
+/// patch's size, not its distance from the origin (`docs/definitions-and-certificates.md`
+/// §7, invariant 5). The net is taken as the Bezier decomposition and the restriction to
+/// the face's box computed it: their own rounding, at the scale of the coordinates, is not
+/// counted (`docs/offset-and-shell.md` §4.2). A coefficient that overflows leaves an
+/// infinite bound, which certifies nothing.
+///
+/// # Errors
+///
+/// `InvalidInput` for a weight that is not positive or a point that is not finite.
+fn own_frame(patch: &Patch) -> Result<(Bounded3, Option<Bounded>)> {
+    let [px, py, pz] = &patch.p;
+    let ws: Vec<f64> = match &patch.w {
+        Some(w) => w.coefficients().to_vec(),
+        None => vec![1.0; px.coefficients().len()],
+    };
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for (i, &w) in ws.iter().enumerate() {
+        if !positive(w) || !w.is_finite() {
+            return Err(invalid("a weight that is not positive"));
+        }
+        for (k, c) in [px, py, pz].into_iter().enumerate() {
+            let x = c.coefficients().get(i).copied().unwrap_or(f64::NAN) / w;
+            if !x.is_finite() {
+                return Err(invalid("a control point that is not finite"));
+            }
+            if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
+                *l = l.min(x);
+                *h = h.max(x);
+            }
+        }
+    }
+    let moved = |c: &Bernstein2, k: usize| -> Result<Bounded> {
+        let mid = match (lo.get(k), hi.get(k)) {
+            (Some(&l), Some(&h)) => 0.5 * l + 0.5 * h,
+            _ => 0.0,
+        };
+        let coefficients = c
+            .coefficients()
+            .iter()
+            .zip(&ws)
+            .map(|(&x, &w)| (-mid).mul_add(w, x))
+            .collect();
+        let (du, dv) = c.degrees();
+        let f = Bernstein2::new(du, dv, coefficients)?;
+        let size = f.max_abs_coefficient();
+        let err = if size.is_finite() {
+            gamma(1) * size + f64::MIN_POSITIVE
+        } else {
+            f64::INFINITY
+        };
+        Ok(Bounded { f, err })
+    };
+    Ok((
+        [moved(px, 0)?, moved(py, 1)?, moved(pz, 2)?],
+        patch.w.clone().map(Bounded::exact),
+    ))
+}
+
+/// Which boundary side of a Bezier patch collapses to a single point (a pole).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoleSide {
+    /// `u = 0` (`S_v = 0`).
+    U0,
+    /// `u = 1` (`S_v = 0`).
+    U1,
+    /// `v = 0` (`S_u = 0`).
+    V0,
+    /// `v = 1` (`S_u = 0`).
+    V1,
+}
+
+impl PoleSide {
+    /// Whether canonicalising this side to `V1` swaps `(u, v)`.
+    const fn transpose(self) -> bool {
+        matches!(self, Self::U0 | Self::U1)
+    }
+
+    /// Whether canonicalising this side to `V1` reverses the second parameter after any swap.
+    const fn flip_v(self) -> bool {
+        matches!(self, Self::U0 | Self::V0)
+    }
+
+    /// Normal sign change (`+1.0` or `-1.0`) under the canonical transformation to `V1`.
+    const fn normal_sign(self) -> f64 {
+        match self {
+            Self::V1 | Self::U0 => 1.0,
+            Self::V0 | Self::U1 => -1.0,
+        }
+    }
+
+    /// Whether a sub-box `[s0, s1, t0, t1]` in `[0, 1]^2` touches this boundary side.
+    fn touched_by(self, s0: f64, s1: f64, t0: f64, t1: f64) -> bool {
+        match self {
+            Self::U0 => s0 == 0.0,
+            Self::U1 => s1 == 1.0,
+            Self::V0 => t0 == 0.0,
+            Self::V1 => t1 == 1.0,
+        }
+    }
+
+    fn to_v1_scalar(self, f: &Bernstein2) -> Bernstein2 {
+        let g = if self.transpose() {
+            f.transpose_uv()
+        } else {
+            f.clone()
+        };
+        if self.flip_v() {
+            g.flip_v()
+        } else {
+            g
+        }
+    }
+
+    fn unmap_v1_scalar(self, f: &Bernstein2) -> Bernstein2 {
+        let g = if self.flip_v() { f.flip_v() } else { f.clone() };
+        if self.transpose() {
+            g.transpose_uv()
+        } else {
+            g
+        }
+    }
+
+    fn unmap_v1_bounded(self, f: &Bounded) -> Bounded {
+        let g = if self.flip_v() { f.flip_v() } else { f.clone() };
+        if self.transpose() {
+            g.transpose_uv()
+        } else {
+            g
+        }
+    }
+
+    fn to_v1_vec(self, p: &Bernstein3) -> Bernstein3 {
+        let g = if self.transpose() {
+            transpose_uv3(p)
+        } else {
+            p.clone()
+        };
+        if self.flip_v() {
+            flip_v3(&g)
+        } else {
+            g
+        }
+    }
+
+    fn unmap_v1_vec(self, p: &Bernstein3) -> Bernstein3 {
+        let g = if self.flip_v() { flip_v3(p) } else { p.clone() };
+        if self.transpose() {
+            transpose_uv3(&g)
+        } else {
+            g
+        }
+    }
+
+    fn to_v1_uv(self, s: f64, t: f64) -> (f64, f64) {
+        let (sc, tc) = if self.transpose() { (t, s) } else { (s, t) };
+        if self.flip_v() {
+            (sc, 1.0 - tc)
+        } else {
+            (sc, tc)
+        }
+    }
+}
+
+/// Detects a single collapsed boundary side (pole) of `patch` whose boundary control points
+/// `P_k / w_k` coincide at one point `pole` to floating-point rounding (`gamma(8)` of the
+/// coordinate magnitude, matching `eval::collapse`). Returns `None` if no side collapses or
+/// more than one side collapses.
+fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
+    let [px, py, pz] = &patch.p;
+    let (du, dv) = px.degrees();
+    if du == 0 || dv == 0 {
+        return None;
+    }
+    let (cx, cy, cz) = (px.coefficients(), py.coefficients(), pz.coefficients());
+    let cw = patch.w.as_ref().map(Bernstein2::coefficients);
+    let stride = dv + 1;
+    let at = |i: usize, j: usize| -> Option<(Vec3, f64)> {
+        let idx = i * stride + j;
+        let x = *cx.get(idx)?;
+        let y = *cy.get(idx)?;
+        let z = *cz.get(idx)?;
+        let w = match cw {
+            Some(ws) => *ws.get(idx)?,
+            None => 1.0,
+        };
+        if !(positive(w) && x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite()) {
+            return None;
+        }
+        Some((Vec3::new(x, y, z), w))
+    };
+
+    let check_line = |coords: Vec<(Vec3, f64)>| -> Option<Vec3> {
+        // Prefer an unweighted (w == 1) control point as the reference apex to avoid division rounding.
+        let (p_ref, w_ref) = coords
+            .iter()
+            .copied()
+            .find(|&(_, w)| w == 1.0)
+            .or_else(|| coords.first().copied())?;
+        let pole = p_ref * (1.0 / w_ref);
+        if !(pole.x.is_finite() && pole.y.is_finite() && pole.z.is_finite()) {
+            return None;
+        }
+        for &(p, w) in &coords {
+            for (pc, cc) in [(p.x, pole.x), (p.y, pole.y), (p.z, pole.z)] {
+                let tol = gamma(32) * (pc.abs() + cc.abs() * w) + f64::MIN_POSITIVE;
+                if (-cc).mul_add(w, pc).abs() > tol {
+                    return None;
+                }
+            }
+        }
+        Some(pole)
+    };
+
+    let mut found: Option<(PoleSide, Vec3)> = None;
+    let sides = [
+        (
+            PoleSide::V1,
+            (0..=du).map(|i| at(i, dv)).collect::<Option<Vec<_>>>(),
+        ),
+        (
+            PoleSide::V0,
+            (0..=du).map(|i| at(i, 0)).collect::<Option<Vec<_>>>(),
+        ),
+        (
+            PoleSide::U1,
+            (0..=dv).map(|j| at(du, j)).collect::<Option<Vec<_>>>(),
+        ),
+        (
+            PoleSide::U0,
+            (0..=dv).map(|j| at(0, j)).collect::<Option<Vec<_>>>(),
+        ),
+    ];
+    for (side, pts) in sides {
+        if let Some(pole) = pts.and_then(check_line) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((side, pole));
+        }
+    }
+    found
+}
+
+/// Shifts `patch.p` by `-pole * w` (in the patch's own `(u, v)` coordinates) and zeroes the
+/// collapsed boundary `side`, returning `(p_shifted, max_pole_residual)`.
+fn shift_and_zero_pole(patch: &Patch, side: PoleSide, pole: Vec3) -> Result<(Bernstein3, f64)> {
+    let [px, py, pz] = &patch.p;
+    let (du, dv) = px.degrees();
+    let stride = dv + 1;
+    let cw = patch.w.as_ref().map(Bernstein2::coefficients);
+    let mut residual = 0.0_f64;
+    let mut shift_comp = |f: &Bernstein2, shift: f64| -> Result<Bernstein2> {
+        let mut out = Vec::new();
+        for i in 0..=du {
+            for j in 0..=dv {
+                let idx = i * stride + j;
+                let x = f.coefficients().get(idx).copied().unwrap_or(0.0);
+                let w = cw.and_then(|ws| ws.get(idx).copied()).unwrap_or(1.0);
+                let val = (-shift).mul_add(w, x);
+                let on_pole = match side {
+                    PoleSide::U0 => i == 0,
+                    PoleSide::U1 => i == du,
+                    PoleSide::V0 => j == 0,
+                    PoleSide::V1 => j == dv,
+                };
+                if on_pole {
+                    residual = residual.max(val.abs());
+                    out.push(0.0);
+                } else {
+                    out.push(val);
+                }
+            }
+        }
+        Bernstein2::new(du, dv, out)
+    };
+    let sx = shift_comp(px, pole.x)?;
+    let sy = shift_comp(py, pole.y)?;
+    let sz = shift_comp(pz, pole.z)?;
+    Ok(([sx, sy, sz], residual))
+}
+
+/// If every patch on the domain boundary `side` collapses to one smooth order-1 pole (all
+/// boundary points coincide at `pole` and all leaving tangent vectors across the whole
+/// boundary lie in one tangent plane), returns `Some((pole, unit_normal))` oriented with
+/// the surface normal (`S_u x S_v`).
+fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec3, Vec3)>> {
+    let border: Vec<&Patch> = match side {
+        PoleSide::U0 => ps.first().map(|r| r.iter().collect()).unwrap_or_default(),
+        PoleSide::U1 => ps.last().map(|r| r.iter().collect()).unwrap_or_default(),
+        PoleSide::V0 => ps.iter().filter_map(|r| r.first()).collect(),
+        PoleSide::V1 => ps.iter().filter_map(|r| r.last()).collect(),
+    };
+    if border.is_empty() {
+        return Ok(None);
+    }
+    let mut pole_ref: Option<Vec3> = None;
+    let mut tangents: Vec<Vec3> = Vec::new();
+    let mut best_raw = Vec3::ZERO;
+    let mut best_raw_len = 0.0_f64;
+    for patch in border {
+        let Some((p_side, pole)) = detect_pole(patch) else {
+            return Ok(None);
+        };
+        if p_side != side {
+            return Ok(None);
+        }
+        match pole_ref {
+            None => pole_ref = Some(pole),
+            Some(pref) => {
+                for (a, b) in [(pole.x, pref.x), (pole.y, pref.y), (pole.z, pref.z)] {
+                    let tol = gamma(32) * (a.abs() + b.abs()) + f64::MIN_POSITIVE;
+                    if (a - b).abs() > tol {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+        let p_v1 = side.to_v1_vec(&p_shifted);
+        let Some(q) = div_v1_3(&p_v1) else {
+            return Ok(None);
+        };
+        let [qx, qy, qz] = &q;
+        let (du, dv_q) = qx.degrees();
+        let stride = dv_q + 1;
+        for i in 0..=du {
+            let idx = i * stride + dv_q;
+            let (Some(&x), Some(&y), Some(&z)) = (
+                qx.coefficients().get(idx),
+                qy.coefficients().get(idx),
+                qz.coefficients().get(idx),
+            ) else {
+                return Ok(None);
+            };
+            let v = Vec3::new(x, y, z);
+            if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+                return Ok(None);
+            }
+            tangents.push(v);
+        }
+        // Orient with the widest/strongest patch's pole-midpoint normal (avoiding any
+        // narrow extension span whose tangential derivative across the span is tiny).
+        let q_pt = eval3(&q, 0.5, 1.0);
+        let qu = eval3(&deriv_u3(&q), 0.5, 1.0);
+        let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
+        let raw = match &w_v1 {
+            None => qu.cross(-q_pt) * side.normal_sign(),
+            Some(w) => {
+                let wv = w.eval(0.5, 1.0);
+                let wu = w.deriv_u().eval(0.5, 1.0);
+                (qu * wv - q_pt * wu).cross(-(q_pt * wv)) * side.normal_sign()
+            }
+        };
+        let raw_len = raw.length();
+        if raw_len > best_raw_len && raw_len.is_finite() {
+            best_raw_len = raw_len;
+            best_raw = raw;
+        }
+    }
+    let Some(pole) = pole_ref else {
+        return Ok(None);
+    };
+    if !positive(best_raw_len) {
+        return Ok(None);
+    }
+    let mut best_cross = Vec3::ZERO;
+    let mut best_cross_len = 0.0_f64;
+    for (a, &va) in tangents.iter().enumerate() {
+        for &vb in tangents.iter().skip(a + 1) {
+            let c = va.cross(vb);
+            let l = c.length();
+            if l > best_cross_len {
+                best_cross_len = l;
+                best_cross = c;
+            }
+        }
+    }
+    if !positive(best_cross_len) || !best_cross_len.is_finite() {
+        return Ok(None);
+    }
+    let mut n_hat = best_cross * (1.0 / best_cross_len);
+    let max_v = tangents.iter().map(|v| v.length()).fold(0.0_f64, f64::max);
+    if !positive(max_v) || !max_v.is_finite() {
+        return Ok(None);
+    }
+    let off_plane = tangents
+        .iter()
+        .map(|v| v.dot(n_hat).abs())
+        .fold(0.0_f64, f64::max);
+    if off_plane > gamma(64) * max_v + f64::MIN_POSITIVE {
+        return Ok(None);
+    }
+    let align = n_hat.dot(best_raw);
+    if align.abs() < 0.5 * best_raw_len {
+        return Ok(None);
+    }
+    if align < 0.0 {
+        n_hat = -n_hat;
+    }
+    Ok(Some((pole, n_hat)))
+}
+
 /// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface whose
-/// patches are `ps` at `(u, v)`.
+/// patches are `ps` at `(u, v)`. On a patch with a collapsed boundary side (order-1 pole),
+/// factors out the vanishing boundary parameter so the exact limit normal is evaluated all
+/// the way to the pole.
 fn point_and_normal(
     ub: &[f64],
     vb: &[f64],
@@ -304,6 +817,40 @@ fn point_and_normal(
         .and_then(|r| r.get(span_of(vb, v)))
         .ok_or_else(|| invalid("no patch at the parameter"))?;
     let (s, t) = local(patch.range, u, v);
+    if let Some((side, pole)) = detect_pole(patch) {
+        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+        let p_v1 = side.to_v1_vec(&p_shifted);
+        let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
+        if let Some(q) = div_v1_3(&p_v1) {
+            let (sc, tc) = side.to_v1_uv(s, t);
+            let l = 1.0 - tc;
+            let qv_pt = eval3(&q, sc, tc);
+            let qu = eval3(&deriv_u3(&q), sc, tc);
+            let qdv = eval3(&deriv_v3(&q), sc, tc);
+            let (point, au_tilde, av) = match &w_v1 {
+                None => (pole + qv_pt * l, qu, qdv * l - qv_pt),
+                Some(w) => {
+                    let wv = w.eval(sc, tc);
+                    let wu = w.deriv_u().eval(sc, tc);
+                    let wdv = w.deriv_v().eval(sc, tc);
+                    (
+                        pole + qv_pt * (l / wv),
+                        qu * wv - qv_pt * wu,
+                        (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
+                    )
+                }
+            };
+            let n = au_tilde.cross(av) * side.normal_sign();
+            let len = n.length();
+            if !positive(len) {
+                return Err(SolidError::Degenerate {
+                    operation: OP,
+                    entity: None,
+                });
+            }
+            return Ok((point, n * (1.0 / len)));
+        }
+    }
     let p = eval3(&patch.p, s, t);
     let pu = eval3(&deriv_u3(&patch.p), s, t);
     let pv = eval3(&deriv_v3(&patch.p), s, t);
@@ -435,8 +982,8 @@ fn joint_meets(
             .collect::<Result<_>>()?
     };
     for (left, right) in pairs {
-        let nl = reduced_normal(left, b)?;
-        let nr = reduced_normal(right, b)?;
+        let nl = factored_reduced_normal(left, b)?;
+        let nr = factored_reduced_normal(right, b)?;
         // the edge: the left patch's high end, the right patch's low end, in the joint's
         // direction (a polynomial constant in it, of the edge's parameter in the other)
         let (el, er) = if along_u {
@@ -477,7 +1024,7 @@ fn joint_meets(
             // coefficients (each component within the hull of its coefficients)
             let cmax = x
                 .iter()
-                .map(|f| f.max_abs_coefficient().powi(2))
+                .map(|f| det::powi(f.max_abs_coefficient(), 2))
                 .sum::<f64>()
                 .sqrt();
             let floor = |v: f64| (v - ry).max(0.0).sqrt();
@@ -489,7 +1036,7 @@ fn joint_meets(
             let first = |f: &Bernstein2| f.coefficients().first().copied().unwrap_or(0.0);
             let last = |f: &Bernstein2| f.coefficients().last().copied().unwrap_or(0.0);
             let norm = |pick: &dyn Fn(&Bernstein2) -> f64| {
-                x.iter().map(|f| pick(f).powi(2)).sum::<f64>().sqrt()
+                x.iter().map(|f| det::powi(pick(f), 2)).sum::<f64>().sqrt()
             };
             let creased = |dv: f64, cv: f64, yv: f64| dv <= -rd || cv - rc > s * (yv + ry).sqrt();
             if creased(first(&dd), norm(&first), first(&y))
@@ -608,8 +1155,17 @@ fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3
 }
 
 /// The bicubic B-spline on the knots `ku`, `kv` interpolating `grid[i][j]` at
-/// `(gu[i], gv[j])`: columns in u, then rows in v.
-fn interpolate(grid: &[Vec<Vec3>], gu: &[f64], gv: &[f64], ku: &[f64], kv: &[f64]) -> Result<Nurb> {
+/// `(gu[i], gv[j])`: columns in u, then rows in v. Any boundary in `pole_clamps` is clamped
+/// bit-identically to its exact offset pole point so floating-point back-substitution noise
+/// does not turn an exact pole boundary into an approximate one.
+fn interpolate(
+    grid: &[Vec<Vec3>],
+    gu: &[f64],
+    gv: &[f64],
+    ku: &[f64],
+    kv: &[f64],
+    pole_clamps: &[(PoleSide, Vec3)],
+) -> Result<Nurb> {
     let m = gv.len();
     let mut cols: Vec<Vec<Vec3>> = Vec::new();
     for j in 0..m {
@@ -619,7 +1175,7 @@ fn interpolate(grid: &[Vec<Vec3>], gu: &[f64], gv: &[f64], ku: &[f64], kv: &[f64
             .collect::<Result<_>>()?;
         cols.push(interpolate_1d(ku, gu, &column)?);
     }
-    let mut net = Vec::new();
+    let mut net: Vec<Vec<CPoint>> = Vec::new();
     for i in 0..gu.len() {
         let row: Vec<Vec3> = cols
             .iter()
@@ -631,6 +1187,35 @@ fn interpolate(grid: &[Vec<Vec3>], gu: &[f64], gv: &[f64], ku: &[f64], kv: &[f64
                 .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
                 .collect(),
         );
+    }
+    for &(side, q) in pole_clamps {
+        let cp = CPoint::new(q.x, q.y, q.z, NOW);
+        match side {
+            PoleSide::U0 => {
+                if let Some(row) = net.first_mut() {
+                    row.fill(cp);
+                }
+            }
+            PoleSide::U1 => {
+                if let Some(row) = net.last_mut() {
+                    row.fill(cp);
+                }
+            }
+            PoleSide::V0 => {
+                for row in &mut net {
+                    if let Some(slot) = row.first_mut() {
+                        *slot = cp;
+                    }
+                }
+            }
+            PoleSide::V1 => {
+                for row in &mut net {
+                    if let Some(slot) = row.last_mut() {
+                        *slot = cp;
+                    }
+                }
+            }
+        }
     }
     Nurb::new(net, DEGREE, DEGREE, ku.to_vec(), kv.to_vec())
 }
@@ -675,6 +1260,72 @@ impl ErrorForms {
             side: dot(&dn, &ax, b)?.scale(d.signum()),
             w: s.w.clone(),
         })
+    }
+
+    /// Pole-factored [`ErrorForms`] on a sub-patch touching collapsed side `side` at `pole`:
+    /// `p_shifted` is `(P - pole * w)` already shifted and zeroed on `side` before restriction,
+    /// so canonicalising to `V1` gives `p_shifted_v1 = (1 - v) Q` exactly and the vanishing
+    /// factor `(1 - v)` cancels identically from `T / |A_u x A_v|^2` and `sign(d) D' . (A_u x A_v)`.
+    fn new_pole(
+        p_shifted: &Bernstein3,
+        w_sub: Option<&Bernstein2>,
+        g: &Bernstein3,
+        side: PoleSide,
+        pole: Vec3,
+        d: f64,
+        b: &Binomials,
+    ) -> Result<Option<Self>> {
+        let p_v1 = side.to_v1_vec(p_shifted);
+        let Some(q) = div_v1_3(&p_v1) else {
+            return Ok(None);
+        };
+        let w_v1 = w_sub.map(|w| side.to_v1_scalar(w));
+        let [gx, gy, gz] = g;
+        let g_shifted = [
+            gx.add_scaled(&Bernstein2::constant(1.0), -pole.x, b)?,
+            gy.add_scaled(&Bernstein2::constant(1.0), -pole.y, b)?,
+            gz.add_scaled(&Bernstein2::constant(1.0), -pole.z, b)?,
+        ];
+        let g_v1 = side.to_v1_vec(&g_shifted);
+        let l = Bernstein2::one_minus_v();
+        let qu = deriv_u3(&q);
+        let qv = deriv_v3(&q);
+        let (au_tilde, av) = match &w_v1 {
+            None => (qu, add3(&scale3(&q, -1.0), &mul3(&qv, &l, b)?, b)?),
+            Some(w) => {
+                let wu = w.deriv_u();
+                let wv = w.deriv_v();
+                let au_t = sub3(&mul3(&qu, w, b)?, &mul3(&q, &wu, b)?, b)?;
+                let av_tail = sub3(&mul3(&qv, w, b)?, &mul3(&q, &wv, b)?, b)?;
+                let av_f = add3(&scale3(&mul3(&q, w, b)?, -1.0), &mul3(&av_tail, &l, b)?, b)?;
+                (au_t, av_f)
+            }
+        };
+        let dn = match &w_v1 {
+            None => sub3(&g_v1, &p_v1, b)?,
+            Some(w) => sub3(&mul3(&g_v1, w, b)?, &p_v1, b)?,
+        };
+        let ax = cross(&au_tilde, &av, b)?;
+        let dd = dot(&dn, &dn, b)?;
+        let e = match &w_v1 {
+            None => dd.add_scaled(&Bernstein2::constant(1.0), -d * d, b)?,
+            Some(w) => dd.add_scaled(&w.mul(w, b)?, -d * d, b)?,
+        };
+        let ru = dot(&dn, &au_tilde, b)?;
+        let rv = dot(&dn, &av, b)?;
+        let t = dot(&av, &av, b)?
+            .mul(&ru.mul(&ru, b)?, b)?
+            .add_scaled(&dot(&au_tilde, &av, b)?.mul(&ru.mul(&rv, b)?, b)?, -2.0, b)?
+            .add(&dot(&au_tilde, &au_tilde, b)?.mul(&rv.mul(&rv, b)?, b)?, b)?;
+        let x2 = dot(&ax, &ax, b)?;
+        let side_poly = dot(&dn, &ax, b)?.scale((d * side.normal_sign()).signum());
+        Ok(Some(Self {
+            e: side.unmap_v1_scalar(&e),
+            t: side.unmap_v1_scalar(&t),
+            x2: side.unmap_v1_scalar(&x2),
+            side: side.unmap_v1_scalar(&side_poly),
+            w: w_sub.cloned(),
+        }))
     }
 
     /// The certified bound on this patch (infinite where a denominator or the side is
@@ -728,6 +1379,91 @@ impl ErrorForms {
     }
 }
 
+/// The error forms of the patch `gpatch` of `G` over `range` against the base patch of
+/// `S` (patches `ps` on the breakpoints `ub`, `vb`) under it, restricted to `range`. The
+/// range lies in one patch of `S`: `G`'s breakpoints hold `S`'s.
+fn error_forms(
+    ub: &[f64],
+    vb: &[f64],
+    ps: &[Vec<Patch>],
+    range: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    b: &Binomials,
+) -> Result<ErrorForms> {
+    let [a, bb, c, e] = range;
+    let spatch = ps
+        .get(span_of(ub, 0.5 * (a + bb)))
+        .and_then(|r| r.get(span_of(vb, 0.5 * (c + e))))
+        .ok_or_else(|| invalid("no base patch under an offset patch"))?;
+    error_forms_for_patch(spatch, range, gpatch, d, b)
+}
+
+/// Not upstream (#22809): the certified bound of `|G(u, v) - (S + d n)(u, v)|` over `G`'s
+/// domain for a given polynomial B-spline `G` in `S`'s parametrisation, by the forms
+/// [`certified_offset`] certifies its own `G` with (Elber and Cohen's bound on every
+/// Bezier patch of `G`); infinite where a patch is not certified (its side or a
+/// denominator not proved). Every breakpoint of `S` inside `G`'s domain must be one of
+/// `G`'s, and `G`'s domain inside `S`'s, so each patch of `G` lies on one patch of `S`.
+///
+/// # Errors
+///
+/// `InvalidInput` for a zero distance, a rational `G`, a `G` whose breakpoints do not
+/// refine `S`'s or whose domain leaves it; those of the decompositions.
+pub fn offset_bound(k: &Kernel, s: &Nurb, g: &Nurb, d: f64) -> Result<f64> {
+    if !positive(d.abs()) {
+        return Err(invalid("a zero offset distance"));
+    }
+    if g.is_rational() {
+        return Err(invalid("a rational offset net"));
+    }
+    let b = Binomials::new();
+    let (ub, vb, ps) = patches(s)?;
+    let (gp_deg, gq_deg) = g.degrees();
+    let (gub, _) = breakpoints(g.u_knots(), gp_deg)?;
+    let (gvb, _) = breakpoints(g.v_knots(), gq_deg)?;
+    // each of S's breakpoints inside G's domain is one of G's, and G's domain is inside S's
+    let refines = |sb: &[f64], gb: &[f64]| match (sb.first(), sb.last(), gb.first(), gb.last()) {
+        (Some(&s0), Some(&s1), Some(&g0), Some(&g1)) => {
+            s0 <= g0
+                && g1 <= s1
+                && sb
+                    .iter()
+                    .filter(|&&x| x > g0 && x < g1)
+                    .all(|x| gb.contains(x))
+        }
+        _ => false,
+    };
+    if !refines(&ub, &gub) || !refines(&vb, &gvb) {
+        return Err(invalid(
+            "an offset net whose patches do not refine its base's",
+        ));
+    }
+    let gp = offset_patches(g)?;
+    let mut worst: f64 = 0.0;
+    for (iu, row) in gp.iter().enumerate() {
+        let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
+            return Err(invalid("offset u breakpoint"));
+        };
+        k.check_cancelled(OP)?;
+        for (iv, gpatch) in row.iter().enumerate() {
+            let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
+                return Err(invalid("offset v breakpoint"));
+            };
+            let forms = error_forms(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, &b)?;
+            let bound = forms.bound(d);
+            // (a NaN bound stays NaN, which no acceptance passes)
+            if bound
+                .partial_cmp(&worst)
+                .is_none_or(std::cmp::Ordering::is_gt)
+            {
+                worst = bound;
+            }
+        }
+    }
+    Ok(worst)
+}
+
 /// The non-rational Bezier patches of `g` (whose breakpoints are `gu`, `gv`).
 fn offset_patches(g: &Nurb) -> Result<Vec<Vec<Bernstein3>>> {
     let mut out = Vec::new();
@@ -755,6 +1491,194 @@ fn offset_patches(g: &Nurb) -> Result<Vec<Vec<Bernstein3>>> {
         out.push(prow);
     }
     Ok(out)
+}
+
+/// The base patch `spatch` restricted to the range `sub = [u0, u1, v0, v1]` of the
+/// surface's domain, in its own local coordinates.
+fn restrict_patch(spatch: &Patch, sub: [f64; 4]) -> Patch {
+    let [a, bb, c, e] = sub;
+    let (s0, t0) = local(spatch.range, a, c);
+    let (s1, t1) = local(spatch.range, bb, e);
+    Patch {
+        range: sub,
+        p: restrict3(&spatch.p, s0, s1, t0, t1),
+        w: spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+    }
+}
+
+/// The error forms of `gpatch` over `sub` against `spatch` restricted to `sub`, factoring a
+/// smooth order-1 pole of `spatch` whenever `sub` touches that pole boundary.
+fn error_forms_for_patch(
+    spatch: &Patch,
+    sub: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    b: &Binomials,
+) -> Result<ErrorForms> {
+    let [a, bb, c, e] = sub;
+    let (s0, t0) = local(spatch.range, a, c);
+    let (s1, t1) = local(spatch.range, bb, e);
+    if let Some((side, pole)) = detect_pole(spatch) {
+        if side.touched_by(s0, s1, t0, t1) {
+            let (p_shifted, _) = shift_and_zero_pole(spatch, side, pole)?;
+            let p_sub = restrict3(&p_shifted, s0, s1, t0, t1);
+            let w_sub = spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1));
+            if let Some(forms) =
+                ErrorForms::new_pole(&p_sub, w_sub.as_ref(), gpatch, side, pole, d, b)?
+            {
+                return Ok(forms);
+            }
+        }
+    }
+    let restricted = restrict_patch(spatch, sub);
+    ErrorForms::new(&restricted, gpatch, d, b)
+}
+
+/// The certified bound of one offset patch `gpatch` (local coordinates over `sub`) against
+/// the base patch `spatch` restricted to `sub`, and the splits a patch above `tol` asks for:
+/// the u breakpoint at `mid.0` and/or the v breakpoint at `mid.1`, returned per direction.
+/// The bound is the sheet's own certificate on the patch, or the smaller of it and the
+/// quarter patches' when the patch is above `tol`.
+fn patch_bound(
+    spatch: &Patch,
+    sub: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    tol: f64,
+    b: &Binomials,
+    mid: (f64, f64),
+) -> Result<(f64, [Option<f64>; 2])> {
+    let forms = error_forms_for_patch(spatch, sub, gpatch, d, b)?;
+    let mut bound = forms.bound(d);
+    let mut splits = [None, None];
+    if bound > tol {
+        let (quarters, by_u, by_v) = forms.split_bounds(d);
+        bound = bound.min(quarters);
+        if bound > tol {
+            if by_u <= by_v {
+                splits[0] = Some(mid.0);
+            } else {
+                splits[1] = Some(mid.1);
+            }
+            if !by_u.is_finite() && !by_v.is_finite() {
+                splits = [Some(mid.0), Some(mid.1)];
+            }
+        }
+    }
+    Ok((bound, splits))
+}
+
+/// The net `g` as a polynomial spline. A net stored with a weight on every point whose weights are
+/// all exactly one is the polynomial net itself (the homogeneous coordinates `(x, y, z, 1)` are the
+/// points): dropping the weights changes no number, so the certificate reads it as one, with no
+/// tolerance on the weights. A net with a weight other than one is rational, which the certificate
+/// does not cover.
+fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
+    if !g.is_rational() {
+        return Ok(std::borrow::Cow::Borrowed(g));
+    }
+    if g.cpts().iter().flatten().any(|c| c.w != 1.0) {
+        return Err(invalid("a net is a polynomial spline, not rational"));
+    }
+    let rows = g
+        .cpts()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|c| CPoint::new(c.x, c.y, c.z, NOW))
+                .collect()
+        })
+        .collect();
+    Ok(std::borrow::Cow::Owned(Nurb::new(
+        rows,
+        g.p(),
+        g.q(),
+        g.u_knots().to_vec(),
+        g.v_knots().to_vec(),
+    )?))
+}
+
+/// `offset_net_bound`: the distance of the net `g` from the offset `S + d n` of the base `s`,
+/// proved from the two numbers alone: the sheet's certificate on each patch, the smaller of the
+/// patch's bound and its quarter patches' (no tolerance, so a writer and a reader that hold the
+/// same numbers prove the same value). `g`'s parameters reach `s`'s by `map` (the affine map of
+/// each direction, `(a, b)` with `b > 0`, the orientation the offset definition gives the net).
+/// Each patch of `g` must lie in one patch of `s` once mapped; a net whose patch crosses a base
+/// breakpoint is refused, not certified.
+///
+/// # Errors
+///
+/// `InvalidInput` for a net with a weight other than one, a net not bicubic, a non-finite or zero distance, or a
+/// patch that crosses a breakpoint of the base; `Degenerate` where a normal vanishes; a
+/// cancel.
+pub(crate) fn offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Result<f64> {
+    if !(d.is_finite() && d != 0.0) {
+        return Err(invalid("an offset distance is finite and not zero"));
+    }
+    let g = polynomial_form(g)?;
+    let g = g.as_ref();
+    if g.degrees() != (DEGREE, DEGREE) {
+        return Err(invalid("a net is a bicubic spline"));
+    }
+    let b = Binomials::new();
+    let (ub, vb, ps) = patches(s)?;
+    let gp = offset_patches(g)?;
+    let (gub, _) = breakpoints(g.u_knots(), DEGREE)?;
+    let (gvb, _) = breakpoints(g.v_knots(), DEGREE)?;
+    // The map `a + scale x` is enclosed with the rounding of computing it. A net breakpoint whose
+    // enclosure holds a breakpoint of the base is that breakpoint: the map sends a stored knot to the
+    // joint it was made at, and the rounding must not read as a patch crossing it.
+    let to_base = |(a, scale): AxisMap, x: f64, breaks: &[f64]| {
+        let at = Ivl::from(a) + Ivl::from(scale) * Ivl::from(x);
+        breaks
+            .iter()
+            .copied()
+            .find(|&t| at.lo <= t && t <= at.hi)
+            .unwrap_or(0.5 * (at.lo + at.hi))
+    };
+    let mut worst: f64 = 0.0;
+    for (iu, row) in gp.iter().enumerate() {
+        let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
+            return Err(invalid("net u breakpoint"));
+        };
+        let (a, bb) = (to_base(map[0], a, &ub), to_base(map[0], bb, &ub));
+        for (iv, gpatch) in row.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
+                return Err(invalid("net v breakpoint"));
+            };
+            let (c, e) = (to_base(map[1], c, &vb), to_base(map[1], e, &vb));
+            let (ui, vi) = (span_of(&ub, a), span_of(&vb, c));
+            let piece_fits = matches!(
+                (ub.get(ui), ub.get(ui + 1), vb.get(vi), vb.get(vi + 1)),
+                (Some(&u0), Some(&u1), Some(&v0), Some(&v1))
+                    if u0 <= a && bb <= u1 && v0 <= c && e <= v1
+            );
+            if !piece_fits {
+                return Err(invalid("a net patch crosses a breakpoint of the base"));
+            }
+            let spatch = ps
+                .get(ui)
+                .and_then(|r| r.get(vi))
+                .ok_or_else(|| invalid("no base patch under a net patch"))?;
+            // Both are certified upper bounds of one quantity, the distance of this patch of the net
+            // from the offset: the patch's own certificate, and the certificate over its four quarter
+            // patches. The minimum of two upper bounds is an upper bound, so the smaller is taken
+            // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
+            // same value.
+            let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
+            let (quarters, _, _) = forms.split_bounds(d);
+            let bound = forms.bound(d).min(quarters);
+            worst = worst.max(bound);
+        }
+    }
+    Ok(worst)
 }
 
 /// The certified offset of `s` by `d` along its normal (`S_u x S_v`, as the NURB's),
@@ -793,6 +1717,15 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
     };
     let smooth_u = smooth(&sub_mults, p, true)?;
     let smooth_v = smooth(&svb_mults, q, false)?;
+    // On a smooth order-1 polar cap boundary, the exact offset is one constant point
+    // `pole + n_apex * d` across all patches touching that boundary; evaluating it once from
+    // the common tangent plane avoids narrow-span derivative noise and spline ringing.
+    let mut pole_clamps: Vec<(PoleSide, Vec3)> = Vec::new();
+    for side in [PoleSide::U0, PoleSide::U1, PoleSide::V0, PoleSide::V1] {
+        if let Some((pole, n_apex)) = smooth_pole_boundary(&ps, side)? {
+            pole_clamps.push((side, pole + n_apex * d));
+        }
+    }
     let mut extra_u: Vec<f64> = Vec::new();
     let mut extra_v: Vec<f64> = Vec::new();
     for _round in 0..MAX_ROUNDS {
@@ -801,16 +1734,31 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
         let kv = offset_knots(&svb, &svb_mults, &smooth_v, q, &extra_v)?;
         let gu = greville(&ku);
         let gv = greville(&kv);
+        let (nu_g, nv_g) = (gu.len(), gv.len());
         let mut grid: Vec<Vec<Vec3>> = Vec::new();
-        for &u in &gu {
+        for (i, &u) in gu.iter().enumerate() {
             let mut row = Vec::new();
-            for &v in &gv {
-                let (point, n) = point_and_normal(&ub, &vb, &ps, u, v)?;
-                row.push(point + n * d);
+            for (j, &v) in gv.iter().enumerate() {
+                let clamped = pole_clamps.iter().find_map(|&(side, q)| {
+                    let on = match side {
+                        PoleSide::U0 => i == 0,
+                        PoleSide::U1 => i + 1 == nu_g,
+                        PoleSide::V0 => j == 0,
+                        PoleSide::V1 => j + 1 == nv_g,
+                    };
+                    on.then_some(q)
+                });
+                let pt = if let Some(q) = clamped {
+                    q
+                } else {
+                    let (point, n) = point_and_normal(&ub, &vb, &ps, u, v)?;
+                    point + n * d
+                };
+                row.push(pt);
             }
             grid.push(row);
         }
-        let g = interpolate(&grid, &gu, &gv, &ku, &kv)?;
+        let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
@@ -832,30 +1780,10 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
                     .get(span_of(&ub, um))
                     .and_then(|r| r.get(span_of(&vb, vm)))
                     .ok_or_else(|| invalid("no base patch under an offset patch"))?;
-                let (s0, t0) = local(spatch.range, a, c);
-                let (s1, t1) = local(spatch.range, bb, e);
-                let restricted = Patch {
-                    range: [a, bb, c, e],
-                    p: restrict3(&spatch.p, s0, s1, t0, t1),
-                    w: spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
-                };
-                let forms = ErrorForms::new(&restricted, gpatch, d, &b)?;
-                let mut bound = forms.bound(d);
-                if bound > tol {
-                    let (quarters, by_u, by_v) = forms.split_bounds(d);
-                    bound = bound.min(quarters);
-                    if bound > tol {
-                        if by_u <= by_v {
-                            split_u.push(um);
-                        } else {
-                            split_v.push(vm);
-                        }
-                        if !by_u.is_finite() && !by_v.is_finite() {
-                            split_u.push(um);
-                            split_v.push(vm);
-                        }
-                    }
-                }
+                let (bound, splits) =
+                    patch_bound(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
+                split_u.extend(splits[0]);
+                split_v.extend(splits[1]);
                 worst = worst.max(bound);
             }
         }
@@ -883,39 +1811,190 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
     })
 }
 
-/// The regularity forms of one patch: `Q = q0 - X q1` with `X = sqrt(x2)`.
+/// The regularity forms of one patch: `Q = q0 - X q1` with `X = sqrt(x2)`, built in the
+/// patch's own frame ([`own_frame`]), each with a bound of its coefficients' rounding
+/// ([`Bounded`]).
 #[derive(Debug, Clone)]
 struct RegularityForms {
-    /// `X'^4 + d^2 w^2 K'`.
-    q0: Bernstein2,
-    /// `d H'`.
-    q1: Bernstein2,
-    /// `X'^2`.
-    x2: Bernstein2,
+    /// `X'^4 + d^2 w^2 K'` (with the order-1 pole factor `L^4` divided out when `pole_factored`).
+    q0: Bounded,
+    /// `d H'` (with `L^3` divided out when `pole_factored`).
+    q1: Bounded,
+    /// `X'^2` (with `L^2` divided out when `pole_factored`).
+    x2: Bounded,
+    /// Whether an order-1 smooth pole factor `L` was factored out of `N' = L N_tilde`.
+    pole_factored: bool,
+}
+
+/// A patch's net and the form that bounds its tangents ([`Geometry::reach`]), for a region
+/// that places patches by them ([`FaceRegion::needs_reach`]).
+#[derive(Debug, Clone)]
+struct Geometry {
+    /// `P` in the surface's own coordinates, and `w` (`None`: polynomial), with their
+    /// rounding bounds.
+    p: Bounded3,
+    w: Option<Bounded>,
+    /// `A_u . A_u + A_v . A_v`.
+    frob: Bounded,
+}
+
+/// What a region learns of a parameter box from the surface over it ([`FaceRegion::place`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reach {
+    /// A lower bound on the surface's least stretch over the box, `|S_u a + S_v b| / |(a, b)|`
+    /// in the surface's parameters (0 where none is proved).
+    pub stretch: f64,
+    /// A box in space `[x0, x1, y0, y1, z0, z1]` holding the surface over the box (`None`
+    /// where it is not bounded).
+    pub hull: Option<[f64; 6]>,
+}
+
+impl Reach {
+    /// Nothing known.
+    pub const NONE: Reach = Reach {
+        stretch: 0.0,
+        hull: None,
+    };
+}
+
+impl Geometry {
+    /// Patch `s`'s net and `A_u . A_u + A_v . A_v` (in its own frame, as
+    /// [`RegularityForms::new`] builds its tangents).
+    fn of(s: &Patch, b: &Binomials) -> Result<Self> {
+        let (p, w) = own_frame(s)?;
+        let (au, av) = homogeneous_tangents_bounded(&p, w.as_ref(), b)?;
+        let frob = dot_bounded(&au, &au, b)?.add(&dot_bounded(&av, &av, b)?, b)?;
+        Ok(Self {
+            p: s.p.clone().map(Bounded::exact),
+            w: s.w.clone().map(Bounded::exact),
+            frob,
+        })
+    }
+
+    /// The four quarters, in [`RegularityForms::quarters`]' order.
+    fn quarters(&self) -> [Self; 4] {
+        let r = |upper_u: bool, upper_v: bool| Self {
+            p: self.p.each_ref().map(|c| c.quarter(upper_u, upper_v)),
+            w: self.w.as_ref().map(|w| w.quarter(upper_u, upper_v)),
+            frob: self.frob.quarter(upper_u, upper_v),
+        };
+        [
+            r(false, false),
+            r(true, false),
+            r(false, true),
+            r(true, true),
+        ]
+    }
+
+    /// The patch's [`Reach`], `x2` its [`RegularityForms`]' `X'^2`, `scale` the larger side of the parameter box its forms were
+    /// first built on (they are restricted since, so their derivatives are in that box's
+    /// parameters). With `A = [A_u, A_v]` the homogeneous tangents, `S_u = A_u / w^2`, ...,
+    /// and `A_u x A_v = w N'` (`|N'| = X'`): the least singular value of `A` is at least its
+    /// area `|A_u x A_v|` over its Frobenius norm, so the stretch is at least
+    /// `X' / (w sqrt(E' + G'))`, bounded below by the forms' least and largest coefficients
+    /// less and plus their rounding bounds (the convex hull property; `w > 0` proved
+    /// likewise), then divided by `scale` for the surface's own parameters, and by `1 + 1e-9`
+    /// for the rounding of these few operations. The hull is the box of the net's points
+    /// `P_i / w_i`, widened by their rounding bounds and the same share.
+    fn reach(&self, x2: &Bounded, scale: f64) -> Reach {
+        let g = self;
+        let (w_lo, w_hi, w_err) = g.w.as_ref().map_or((1.0, 1.0, 0.0), |w| {
+            (w.f.min_coefficient(), w.f.max_coefficient(), w.err)
+        });
+        let (w_lo, w_hi) = (w_lo - w_err, w_hi + w_err);
+        if !(positive(w_lo) && w_hi.is_finite()) {
+            return Reach::NONE;
+        }
+        let x_lo = (x2.f.min_coefficient() - x2.err).max(0.0).sqrt();
+        let f_hi = (g.frob.f.max_coefficient() + g.frob.err).max(0.0).sqrt();
+        let stretch = if positive(f_hi) && positive(scale) {
+            x_lo / (w_hi * f_hi) / scale / (1.0 + 1e-9)
+        } else {
+            0.0
+        };
+        let stretch = if stretch.is_finite() { stretch } else { 0.0 };
+        let mut hull = [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let [px, py, pz] = &g.p;
+        let p_err = px.err.max(py.err).max(pz.err);
+        let (cx, cy, cz) = (
+            px.f.coefficients(),
+            py.f.coefficients(),
+            pz.f.coefficients(),
+        );
+        for i in 0..cx.len() {
+            let w =
+                g.w.as_ref()
+                    .map_or(Some(1.0), |w| w.f.coefficients().get(i).copied());
+            let (Some(x), Some(y), Some(z), Some(w)) = (cx.get(i), cy.get(i), cz.get(i), w) else {
+                return Reach {
+                    stretch,
+                    hull: None,
+                };
+            };
+            if !positive(w - w_err) {
+                return Reach {
+                    stretch,
+                    hull: None,
+                };
+            }
+            let (x, y, z) = (x / w, y / w, z / w);
+            // |P / w - P' / w'| for P, w within their errors of P', w'
+            let pad = (p_err + x.abs().max(y.abs()).max(z.abs()) * w_err) / (w - w_err);
+            let pad = pad + 1e-9 * (pad + x.abs().max(y.abs()).max(z.abs()));
+            let [x0, x1, y0, y1, z0, z1] = hull;
+            hull = [
+                x0.min(x - pad),
+                x1.max(x + pad),
+                y0.min(y - pad),
+                y1.max(y + pad),
+                z0.min(z - pad),
+                z1.max(z + pad),
+            ];
+        }
+        Reach {
+            stretch,
+            hull: hull.iter().all(|x| x.is_finite()).then_some(hull),
+        }
+    }
 }
 
 impl RegularityForms {
     fn new(s: &Patch, d: f64, b: &Binomials) -> Result<Self> {
-        let (au, av) = homogeneous_tangents(s, b)?;
-        let ax = reduced_normal(s, b)?;
-        let x2 = dot(&ax, &ax, b)?;
-        let second = |pdd: Bernstein3, wdd: Option<Bernstein2>| -> Result<Bernstein2> {
-            let v = match (&s.w, wdd) {
-                (Some(w), Some(wdd)) => sub3(&mul3(&pdd, w, b)?, &mul3(&s.p, &wdd, b)?, b)?,
+        if let Some((side, pole)) = detect_pole(s) {
+            if let Some(forms) = Self::new_pole(s, side, pole, d, b)? {
+                return Ok(forms);
+            }
+        }
+        let (p, w) = own_frame(s)?;
+        let w = w.as_ref();
+        let (au, av) = homogeneous_tangents_bounded(&p, w, b)?;
+        let ax = reduced_normal_bounded(&p, w, b)?;
+        let x2 = dot_bounded(&ax, &ax, b)?;
+        let second = |pdd: Bounded3, wdd: Option<Bounded>| -> Result<Bounded> {
+            let v = match (w, wdd) {
+                (Some(w), Some(wdd)) => {
+                    sub3_bounded(&mul3_bounded(&pdd, w, b)?, &mul3_bounded(&p, &wdd, b)?, b)?
+                }
                 _ => pdd,
             };
-            dot(&v, &ax, b)
+            dot_bounded(&v, &ax, b)
         };
-        let puu = deriv_u3(&deriv_u3(&s.p));
-        let puv = deriv_v3(&deriv_u3(&s.p));
-        let pvv = deriv_v3(&deriv_v3(&s.p));
-        let w = s.w.as_ref();
+        let puu = deriv_u3_bounded(&deriv_u3_bounded(&p));
+        let puv = deriv_v3_bounded(&deriv_u3_bounded(&p));
+        let pvv = deriv_v3_bounded(&deriv_v3_bounded(&p));
         let l = second(puu, w.map(|w| w.deriv_u().deriv_u()))?;
         let m = second(puv, w.map(|w| w.deriv_u().deriv_v()))?;
         let n = second(pvv, w.map(|w| w.deriv_v().deriv_v()))?;
-        let e1 = dot(&au, &au, b)?;
-        let f1 = dot(&au, &av, b)?;
-        let g1 = dot(&av, &av, b)?;
+        let e1 = dot_bounded(&au, &au, b)?;
+        let f1 = dot_bounded(&au, &av, b)?;
+        let g1 = dot_bounded(&av, &av, b)?;
         let h = e1
             .mul(&n, b)?
             .add(&g1.mul(&l, b)?, b)?
@@ -923,47 +2002,374 @@ impl RegularityForms {
         let k = l.mul(&n, b)?.sub(&m.mul(&m, b)?, b)?;
         let w2 = match w {
             Some(w) => w.mul(w, b)?,
-            None => Bernstein2::constant(1.0),
+            None => Bounded::exact(Bernstein2::constant(1.0)),
         };
-        let q0 = x2.mul(&x2, b)?.add_scaled(&w2.mul(&k, b)?, d * d, b)?;
+        // `d^2 w^2 K'` as `d (d w^2 K')`, each product with `d` counted
+        let q0 = x2.mul(&x2, b)?.add_scaled(&w2.mul(&k, b)?.scale(d), d, b)?;
         let q1 = h.scale(d);
-        Ok(Self { q0, q1, x2 })
+        Ok(Self {
+            q0,
+            q1,
+            x2,
+            pole_factored: false,
+        })
     }
 
-    /// Whether `Q > 0` is certified on the whole patch.
-    fn certified(&self) -> bool {
-        if !positive(self.x2.min_coefficient()) {
-            return false;
+    /// Pole-factored [`RegularityForms`] for a smooth order-1 polar cap (e.g. a spherical cap or
+    /// rational biquadratic polar corner patch whose tangent vectors leaving `pole` lie in one
+    /// tangent plane):
+    /// canonicalises `side` to `v = 1`, divides `P - pole * w = (1 - v) Q`, verifies that all
+    /// pole-edge tangent vectors `Q(u, 1)` are coplanar (refusing cones and cusps by returning
+    /// `Ok(None)`), rotates into that tangent plane's orthonormal frame so `Q_uu . (Q x Q_u)`
+    /// vanishes identically on `v = 1`, and factors out `(1 - v)^4` from `Q = X'^4 - d X' H' + d^2 w^2 K'`.
+    fn new_pole(
+        s: &Patch,
+        side: PoleSide,
+        pole: Vec3,
+        d: f64,
+        b: &Binomials,
+    ) -> Result<Option<Self>> {
+        let (p_shifted_orig, pole_residual) = shift_and_zero_pole(s, side, pole)?;
+        let p_v1 = side.to_v1_vec(&p_shifted_orig);
+        let w_v1 = s.w.as_ref().map(|w| Bounded::exact(side.to_v1_scalar(w)));
+        let make_bounded = |f: Bernstein2| -> Bounded {
+            let size = f.max_abs_coefficient();
+            let err = if size.is_finite() {
+                gamma(1) * size + pole_residual + f64::MIN_POSITIVE
+            } else {
+                f64::INFINITY
+            };
+            Bounded { f, err }
+        };
+        let [px, py, pz] = p_v1;
+        let p_bounded: Bounded3 = [make_bounded(px), make_bounded(py), make_bounded(pz)];
+        let Some(q_raw) = div_v1_3_bounded(&p_bounded) else {
+            return Ok(None);
+        };
+        let [qx, qy, qz] = &q_raw;
+        let (du, dv_q) = qx.f.degrees();
+        let stride = dv_q + 1;
+        // Extract the v = 1 tangent vectors leaving the apex pole.
+        let mut tangents: Vec<Vec3> = Vec::new();
+        for i in 0..=du {
+            let idx = i * stride + dv_q;
+            let (Some(&x), Some(&y), Some(&z)) = (
+                qx.f.coefficients().get(idx),
+                qy.f.coefficients().get(idx),
+                qz.f.coefficients().get(idx),
+            ) else {
+                return Ok(None);
+            };
+            let v = Vec3::new(x, y, z);
+            if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+                return Ok(None);
+            }
+            tangents.push(v);
         }
-        let x_max = self.x2.max_coefficient().max(0.0).sqrt();
-        let x_min = self.x2.min_coefficient().sqrt();
-        let q1_max = self.q1.max_coefficient();
+        let mut best_cross = Vec3::ZERO;
+        let mut best_cross_len = 0.0_f64;
+        for (a, &va) in tangents.iter().enumerate() {
+            for &vb in tangents.iter().skip(a + 1) {
+                let c = va.cross(vb);
+                let l = c.length();
+                if l > best_cross_len {
+                    best_cross_len = l;
+                    best_cross = c;
+                }
+            }
+        }
+        if !positive(best_cross_len) || !best_cross_len.is_finite() {
+            return Ok(None);
+        }
+        let n_hat = best_cross * (1.0 / best_cross_len);
+        let max_v = tangents.iter().map(|v| v.length()).fold(0.0_f64, f64::max);
+        if !positive(max_v) || !max_v.is_finite() {
+            return Ok(None);
+        }
+        // Smooth cap test: every tangent vector leaving the apex must lie in the tangent plane
+        // perpendicular to `n_hat` to floating-point rounding (cones and cusps fail here).
+        let off_plane = tangents
+            .iter()
+            .map(|v| v.dot(n_hat).abs())
+            .fold(0.0_f64, f64::max);
+        if off_plane > gamma(64) * max_v + f64::MIN_POSITIVE {
+            return Ok(None);
+        }
+        let best_v = tangents
+            .iter()
+            .copied()
+            .max_by(|a, b_v| a.length().total_cmp(&b_v.length()))
+            .unwrap_or(Vec3::ZERO);
+        let t1 = best_v - n_hat * best_v.dot(n_hat);
+        let t1_len = t1.length();
+        if !positive(t1_len) || !t1_len.is_finite() {
+            return Ok(None);
+        }
+        let e1 = t1 * (1.0 / t1_len);
+        let e2 = n_hat.cross(e1);
+        let e2_len = e2.length();
+        if !positive(e2_len) || !e2_len.is_finite() {
+            return Ok(None);
+        }
+        let e2 = e2 * (1.0 / e2_len);
+
+        // Rotate `q_raw` into the right-handed orthonormal tangent frame `(e1, e2, n_hat)`,
+        // zeroing the tiny rounding residual on `v = 1` of the normal (`z`) component and
+        // accounting for it in `err`.
+        let rotate_axis = |axis: Vec3, zero_v1: bool| -> Result<Bounded> {
+            let cx = qx.f.coefficients();
+            let cy = qy.f.coefficients();
+            let cz = qz.f.coefficients();
+            let mut out = Vec::new();
+            let mut z_res = 0.0_f64;
+            for i in 0..=du {
+                for j in 0..=dv_q {
+                    let idx = i * stride + j;
+                    let x = cx.get(idx).copied().unwrap_or(0.0);
+                    let y = cy.get(idx).copied().unwrap_or(0.0);
+                    let z = cz.get(idx).copied().unwrap_or(0.0);
+                    let val = axis.x * x + axis.y * y + axis.z * z;
+                    if zero_v1 && j == dv_q {
+                        z_res = z_res.max(val.abs());
+                        out.push(0.0);
+                    } else {
+                        out.push(val);
+                    }
+                }
+            }
+            let f = Bernstein2::new(du, dv_q, out)?;
+            let carried = axis.x.abs() * qx.err + axis.y.abs() * qy.err + axis.z.abs() * qz.err;
+            let size =
+                qx.f.max_abs_coefficient()
+                    .max(qy.f.max_abs_coefficient())
+                    .max(qz.f.max_abs_coefficient());
+            let err = (carried + z_res + gamma(16) * size) * (1.0 + gamma(16)) + f64::MIN_POSITIVE;
+            Ok(Bounded { f, err })
+        };
+        let q: Bounded3 = [
+            rotate_axis(e1, false)?,
+            rotate_axis(e2, false)?,
+            rotate_axis(n_hat, true)?,
+        ];
+
+        let l_fac = Bounded::exact(Bernstein2::one_minus_v());
+        let qu = deriv_u3_bounded(&q);
+        let qv = deriv_v3_bounded(&q);
+        let quu = deriv_u3_bounded(&qu);
+        let quv = deriv_v3_bounded(&qu);
+        let qvv = deriv_v3_bounded(&qv);
+
+        let q_x_qu = cross_bounded(&q, &qu, b)?;
+        let qu_x_qv = cross_bounded(&qu, &qv, b)?;
+        let q_x_qv = cross_bounded(&q, &qv, b)?;
+
+        // Since q[2] == 0 on v = 1, g = Q_uu . (Q x Q_u) vanishes identically on v = 1.
+        let g = dot_bounded(&quu, &q_x_qu, b)?;
+        let Some(g_tilde) = g.div_v1() else {
+            return Ok(None);
+        };
+
+        let (au_tilde, av, n_tilde, r_vec, w2, l_form, m_form, n_form) = if let Some(w) =
+            w_v1.as_ref()
+        {
+            let wu = w.deriv_u();
+            let wv = w.deriv_v();
+            let wuu = wu.deriv_u();
+            let wuv = wu.deriv_v();
+            let wvv = wv.deriv_v();
+            let w2 = w.mul(w, b)?;
+
+            let au_t = sub3_bounded(&mul3_bounded(&qu, w, b)?, &mul3_bounded(&q, &wu, b)?, b)?;
+            let av_tail = sub3_bounded(&mul3_bounded(&qv, w, b)?, &mul3_bounded(&q, &wv, b)?, b)?;
+            let av_f = add3_bounded(
+                &scale3_bounded(&mul3_bounded(&q, w, b)?, -1.0),
+                &mul3_bounded(&av_tail, &l_fac, b)?,
+                b,
+            )?;
+            let r_v = sub3_bounded(
+                &add3_bounded(
+                    &mul3_bounded(&qu_x_qv, w, b)?,
+                    &mul3_bounded(&q_x_qu, &wv, b)?,
+                    b,
+                )?,
+                &mul3_bounded(&q_x_qv, &wu, b)?,
+                b,
+            )?;
+            let n_t = add3_bounded(
+                &mul3_bounded(&q_x_qu, w, b)?,
+                &mul3_bounded(&r_v, &l_fac, b)?,
+                b,
+            )?;
+
+            let buu = sub3_bounded(&mul3_bounded(&quu, w, b)?, &mul3_bounded(&q, &wuu, b)?, b)?;
+            let l_f = w2.mul(&g_tilde, b)?.add(&dot_bounded(&buu, &r_v, b)?, b)?;
+            let buv = sub3_bounded(&mul3_bounded(&quv, w, b)?, &mul3_bounded(&q, &wuv, b)?, b)?;
+            let m_f =
+                dot_bounded(&buv, &n_t, b)?.sub(&w.mul(&dot_bounded(&qu, &r_v, b)?, b)?, b)?;
+            let pvv_b = add3_bounded(
+                &scale3_bounded(&qv, -2.0),
+                &mul3_bounded(&qvv, &l_fac, b)?,
+                b,
+            )?;
+            let bvv = sub3_bounded(
+                &mul3_bounded(&pvv_b, w, b)?,
+                &mul3_bounded(&mul3_bounded(&q, &l_fac, b)?, &wvv, b)?,
+                b,
+            )?;
+            let n_f = dot_bounded(&bvv, &n_t, b)?;
+            (au_t, av_f, n_t, r_v, w2, l_f, m_f, n_f)
+        } else {
+            let w2 = Bounded::exact(Bernstein2::constant(1.0));
+            let au_t = qu.clone();
+            let av_f = add3_bounded(&scale3_bounded(&q, -1.0), &mul3_bounded(&qv, &l_fac, b)?, b)?;
+            let r_v = qu_x_qv;
+            let n_t = add3_bounded(&q_x_qu, &mul3_bounded(&r_v, &l_fac, b)?, b)?;
+            let l_f = g_tilde.add(&dot_bounded(&quu, &r_v, b)?, b)?;
+            let m_f = dot_bounded(&quv, &n_t, b)?.sub(&dot_bounded(&qu, &r_v, b)?, b)?;
+            let pvv_b = add3_bounded(
+                &scale3_bounded(&qv, -2.0),
+                &mul3_bounded(&qvv, &l_fac, b)?,
+                b,
+            )?;
+            let n_f = dot_bounded(&pvv_b, &n_t, b)?;
+            (au_t, av_f, n_t, r_v, w2, l_f, m_f, n_f)
+        };
+        let _ = r_vec;
+
+        let d_canon = d * side.normal_sign();
+        let x2 = dot_bounded(&n_tilde, &n_tilde, b)?;
+        let e1 = dot_bounded(&au_tilde, &au_tilde, b)?;
+        let f1 = dot_bounded(&au_tilde, &av, b)?;
+        let g1 = dot_bounded(&av, &av, b)?;
+        let h = e1
+            .mul(&n_form, b)?
+            .add(&g1.mul(&l_form, b)?, b)?
+            .add_scaled(&f1.mul(&m_form, b)?, -2.0, b)?;
+        let k = l_form.mul(&n_form, b)?.sub(&m_form.mul(&m_form, b)?, b)?;
+        let q0 = x2
+            .mul(&x2, b)?
+            .add_scaled(&w2.mul(&k, b)?.scale(d_canon), d_canon, b)?;
+        let q1 = h.scale(d_canon);
+        Ok(Some(Self {
+            q0: side.unmap_v1_bounded(&q0),
+            q1: side.unmap_v1_bounded(&q1),
+            x2: side.unmap_v1_bounded(&x2),
+            pole_factored: true,
+        }))
+    }
+
+    /// Whether `Q > 0` is certified on the whole patch: by the coefficients' ranges, or
+    /// else by the tangent bound ([`Self::tangent_certified`]). Each form's coefficients
+    /// are widened by their rounding bound, and the comparison by `gamma(8)` of the
+    /// magnitudes it compares (the few roundings of the root, the products and the sums).
+    /// A form that is not finite certifies nothing.
+    ///
+    /// # Errors
+    ///
+    /// Those of the Bernstein products.
+    fn certified(&self, b: &Binomials) -> Result<bool> {
+        if !(self.q0.is_finite() && self.q1.is_finite() && self.x2.is_finite()) {
+            return Ok(false);
+        }
+        let x2_min = self.x2.f.min_coefficient() - self.x2.err;
+        if !positive(x2_min) {
+            return Ok(false);
+        }
+        let x_max = (self.x2.f.max_coefficient() + self.x2.err).sqrt();
+        let x_min = x2_min.sqrt();
+        let q1_max = self.q1.f.max_coefficient() + self.q1.err;
         // - X q1 >= - X_max q1_max where q1 may be positive, >= - X_min q1_max where not
         let worst = if q1_max > 0.0 {
             x_max * q1_max
         } else {
             x_min * q1_max
         };
-        self.q0.min_coefficient() - worst > 0.0
+        let q0_min = self.q0.f.min_coefficient() - self.q0.err;
+        if q0_min - worst > gamma(8) * (q0_min.abs() + worst.abs()) + f64::MIN_POSITIVE {
+            return Ok(true);
+        }
+        self.tangent_certified(b)
+    }
+
+    /// `Q > 0` on the whole patch from one polynomial, where `q1 >= 0`. The square root is
+    /// concave, so for any `c > 0` it lies under its tangent at `c^2`:
+    /// `X <= (x2 + c^2) / (2c)`, and with `q1 >= 0`
+    /// `Q = q0 - X q1 >= R = q0 - q1 (x2 + c^2) / (2c)`, a Bernstein polynomial whose
+    /// least coefficient bounds it. The ranges above bound `q0` and `X q1` apart, at
+    /// different points of the patch, so their gap closes only linearly as the patch
+    /// shrinks; `R` is off `Q` by `q1 (X - c)^2 / (2c)`, which closes quadratically, and
+    /// its coefficients approach its values quadratically too (Farouki & Rajan 1987). On a
+    /// round inset to 86 % of its radius, `Q` is 0.14 of `q0`: the ranges needed about 790
+    /// quarters per patch, `R` certifies the patch whole (#18557).
+    ///
+    /// Every `c > 0` makes `R` a lower bound; `c` only chooses where it is tight, at the
+    /// value of `X` at the patch's middle. With `c^2` and `1 / (2c)` rounded, the tangent
+    /// is above `X` within `gamma(2)` of itself, a slack of `gamma(2)` of
+    /// `max|q1 (x2 + c^2)| / (2c)`. `R`'s least coefficient, less its rounding bound
+    /// ([`Bounded`]: the forms', the products' and the sums') and that slack, must stay
+    /// above 0 by `gamma(4)` of the magnitudes compared. `q1 >= 0` is proved the same way,
+    /// its least coefficient above its rounding bound. A product past [`MAX_DEGREE`] is not
+    /// formed, and a coefficient that is not finite certifies nothing: the patch is left to
+    /// the ranges and to subdivision.
+    ///
+    /// `R` touches `Q` at the middle, where `c` is taken, so its least coefficient is at
+    /// most `Q` there, up to rounding, and must clear at least `q0`'s rounding bound. A
+    /// patch whose middle is not above that bound is left to the ranges without forming the
+    /// products: on a face that collapses (`Q = 0`) or folds, every patch of the budget
+    /// would otherwise form them.
+    ///
+    /// # Errors
+    ///
+    /// Those of the Bernstein products.
+    fn tangent_certified(&self, b: &Binomials) -> Result<bool> {
+        if self.q1.f.min_coefficient() - self.q1.err < 0.0 {
+            return Ok(false);
+        }
+        if self.middle() <= self.q0.err {
+            return Ok(false);
+        }
+        let ((pu, pv), (xu, xv)) = (self.q1.f.degrees(), self.x2.f.degrees());
+        if pu + xu > MAX_DEGREE || pv + xv > MAX_DEGREE {
+            return Ok(false);
+        }
+        let c = self.x2.f.eval(0.5, 0.5).sqrt();
+        if !positive(c) || !c.is_finite() {
+            return Ok(false);
+        }
+        let c2 = c * c;
+        let scale = 0.5 / c;
+        let up = self
+            .x2
+            .add_scaled(&Bounded::exact(Bernstein2::constant(1.0)), c2, b)?;
+        let t = self.q1.mul(&up, b)?;
+        let r = self.q0.add_scaled(&t, -scale, b)?;
+        let finite = r.f.coefficients().iter().all(|x| x.is_finite()) && r.err.is_finite();
+        if !finite {
+            return Ok(false);
+        }
+        let slack = gamma(2) * scale * (t.f.max_abs_coefficient() + t.err);
+        let least = r.f.min_coefficient();
+        Ok(least - r.err - slack > gamma(4) * (least.abs() + r.err + slack) + f64::MIN_POSITIVE)
     }
 
     /// `Q` at the middle of the patch.
     fn middle(&self) -> f64 {
-        let x = self.x2.eval(0.5, 0.5).max(0.0).sqrt();
-        self.q0.eval(0.5, 0.5) - x * self.q1.eval(0.5, 0.5)
+        let x = self.x2.f.eval(0.5, 0.5).max(0.0).sqrt();
+        self.q0.f.eval(0.5, 0.5) - x * self.q1.f.eval(0.5, 0.5)
     }
 
     fn quarters(&self) -> [Self; 4] {
-        let r = |u0: f64, u1: f64, v0: f64, v1: f64| Self {
-            q0: self.q0.restrict(u0, u1, v0, v1),
-            q1: self.q1.restrict(u0, u1, v0, v1),
-            x2: self.x2.restrict(u0, u1, v0, v1),
+        let r = |upper_u: bool, upper_v: bool| Self {
+            q0: self.q0.quarter(upper_u, upper_v),
+            q1: self.q1.quarter(upper_u, upper_v),
+            x2: self.x2.quarter(upper_u, upper_v),
+            pole_factored: self.pole_factored,
         };
         [
-            r(0.0, 0.5, 0.0, 0.5),
-            r(0.5, 1.0, 0.0, 0.5),
-            r(0.0, 0.5, 0.5, 1.0),
-            r(0.5, 1.0, 0.5, 1.0),
+            r(false, false),
+            r(true, false),
+            r(false, true),
+            r(true, true),
         ]
     }
 }
@@ -973,16 +2379,17 @@ impl RegularityForms {
 pub enum Regularity {
     /// The offset is regular on the whole region (`(1 - k1 d)(1 - k2 d) > 0`).
     Regular,
-    /// The offset folds (a point with `(1 - k1 d)(1 - k2 d) < 0` was found) or is not
-    /// certified regular within the budget; `largest` is the largest distance on that
-    /// side that works (the smallest radius of curvature on the displaced side), finite.
+    /// The offset folds: a point with `(1 - k1 d)(1 - k2 d) < 0` was proved; `largest` is
+    /// the largest distance on that side that works (the smallest radius of curvature on
+    /// the displaced side), finite.
     Folds {
         /// The largest offset distance (magnitude) whose offset does not fold.
         largest: f64,
     },
-    /// Not certified, and the sizing found no curvature towards that side, so no distance
-    /// is named: `Q` stays non-negative but will not separate from zero, where the
-    /// reduced normal vanishes, or the budget ran out.
+    /// Not certified regular and no fold proved: the budget ran out (`Q` will not separate
+    /// from zero, where the reduced normal vanishes or the offset collapses, or a fold
+    /// point is not proved), or a fold was proved but the sizing found no curvature
+    /// towards that side, so no distance is named.
     NotCertified,
 }
 
@@ -1022,35 +2429,181 @@ pub fn certify_regular(
     d: f64,
     uv_box: Option<[f64; 4]>,
 ) -> Result<Regularity> {
-    let b = Binomials::new();
-    let region = patches_in(s, uv_box)?;
-    let mut stack: Vec<RegularityForms> = Vec::new();
-    for patch in &region {
-        stack.push(RegularityForms::new(patch, d, &b)?);
+    certify_regular_knowing(k, s, d, uv_box, None)
+}
+
+/// [`certify_regular`], given what [`least_wall`] found for the same `s`, `d` and
+/// `uv_box` (`None`: not looked for). A fold names that radius instead of searching for it
+/// again, so a caller that has run [`proved_singular`] on the face does not pay for the
+/// search twice.
+///
+/// # Errors
+///
+/// Those of [`certify_regular`].
+pub fn certify_regular_knowing(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    least: Option<f64>,
+) -> Result<Regularity> {
+    certify_regular_on(k, s, d, uv_box, &WholeBox, least)
+}
+
+/// Where a face lies in its surface's parameters, for [`certify_regular_on`]: a trimmed face
+/// is only part of its parameter box, and its offset is only that part's.
+pub trait FaceRegion {
+    /// Where the parameter box `[u0, u1, v0, v1]` lies against the face: [`Place::Outside`]
+    /// and [`Place::Inside`] only where proved, [`Place::Unknown`] otherwise. `reach` bounds
+    /// the surface over the box ([`Reach::NONE`] unless [`FaceRegion::needs_reach`]).
+    fn place(&self, range: [f64; 4], reach: &Reach) -> Place;
+    /// Whether [`FaceRegion::place`] reads its `reach`.
+    fn needs_reach(&self) -> bool {
+        true
     }
+    /// Whether the parameter point `(u, v)` is proved on the face (inside it or on its
+    /// boundary); `false` where that is not proved.
+    fn contains(&self, u: f64, v: f64) -> bool;
+}
+
+/// Where a parameter box lies against a face ([`FaceRegion::place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// No point of the box is on the face.
+    Outside,
+    /// Every point of the box is on the face.
+    Inside,
+    /// Neither is proved: the box may cross the face's boundary.
+    Unknown,
+}
+
+/// The whole parameter box is the face ([`certify_regular`]).
+struct WholeBox;
+
+impl FaceRegion for WholeBox {
+    fn place(&self, _: [f64; 4], _: &Reach) -> Place {
+        Place::Inside
+    }
+    fn needs_reach(&self) -> bool {
+        false
+    }
+    fn contains(&self, _: f64, _: f64) -> bool {
+        true
+    }
+}
+
+/// A patch waiting in [`certify_regular_on`]: `Q` at its middle, its forms and geometry, its
+/// parameter box, whether it lies on the face whole, and its first box's larger side.
+type RegularityEntry = (f64, RegularityForms, Option<Geometry>, [f64; 4], bool, f64);
+
+/// [`certify_regular_knowing`] over the part of the parameter box `uv_box` that `face`
+/// covers: the patches proved off the face are left out, a fold counts only at a point
+/// proved on the face, and the largest wall is the smallest radius of curvature on the face
+/// (#20961: a fill's height field runs past its trimmed loop, where nothing holds its
+/// curvature, so a fold there says nothing of the face's offset). `least`, when given, is
+/// that radius over the face, found before. A patch the region cannot place is kept, so an
+/// unknown region only makes the test as strict as over the whole box.
+///
+/// # Errors
+///
+/// Those of [`certify_regular`].
+pub fn certify_regular_on(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+    least: Option<f64>,
+) -> Result<Regularity> {
+    let b = Binomials::new();
+    let keep = face.needs_reach();
+    let mut region = Vec::new();
+    // each patch with whether it lies on the face whole, and its first box's larger side
+    let reach = |forms: &RegularityForms, g: &Option<Geometry>, scale: f64| {
+        g.as_ref().map_or(Reach::NONE, |g| {
+            let mut r = g.reach(&forms.x2, scale);
+            if forms.pole_factored {
+                r.stretch = 0.0;
+            }
+            r
+        })
+    };
+    let mut stack: Vec<RegularityEntry> = Vec::new();
+    for patch in patches_in(s, uv_box)? {
+        k.check_cancelled(OP)?;
+        let forms = RegularityForms::new(&patch, d, &b)?;
+        let geometry = if keep {
+            Some(Geometry::of(&patch, &b)?)
+        } else {
+            None
+        };
+        let [u0, u1, v0, v1] = patch.range;
+        let scale = (u1 - u0).max(v1 - v0);
+        let inside = match face.place(patch.range, &reach(&forms, &geometry, scale)) {
+            Place::Outside => continue,
+            Place::Inside => true,
+            Place::Unknown => false,
+        };
+        stack.push((forms.middle(), forms, geometry, patch.range, inside, scale));
+        region.push((patch, inside));
+    }
+    // the face's net, for the fold witness (none: no fold is proved)
+    let net = witness_net(s).ok();
     let mut examined = 0usize;
-    let mut folds = false;
-    while let Some(forms) = stack.pop() {
+    // the point of the face where a fold is proved
+    let mut fold: Option<[f64; 2]> = None;
+    while let Some((middle, forms, geometry, range, inside, scale)) = stack.pop() {
         k.check_cancelled(OP)?;
         examined += 1;
-        if forms.certified() {
+        if forms.certified(&b)? {
             continue;
         }
-        if forms.middle() < 0.0 {
-            // a point where the offset folds
-            folds = true;
+        let [u0, u1, v0, v1] = range;
+        let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        if middle < 0.0
+            && net.as_ref().is_some_and(|n| proved_fold(n, d, um, vm))
+            && (inside || face.contains(um, vm))
+        {
+            // a point of the face where the offset folds, proved
+            fold = Some([um, vm]);
             break;
         }
         if examined > MAX_REGULARITY_PATCHES {
-            folds = true;
-            break;
+            // the budget spent: not certified, and no fold proved
+            return Ok(Regularity::NotCertified);
         }
-        stack.extend(forms.quarters());
+        let ranges = [
+            [u0, um, v0, vm],
+            [um, u1, v0, vm],
+            [u0, um, vm, v1],
+            [um, u1, vm, v1],
+        ];
+        let mut quarters: Vec<RegularityEntry> = Vec::with_capacity(4);
+        let parts = geometry
+            .as_ref()
+            .map(|g| g.quarters().map(Some))
+            .unwrap_or_default();
+        for ((q, g), r) in forms.quarters().into_iter().zip(parts).zip(ranges) {
+            let place = if inside {
+                Place::Inside
+            } else {
+                face.place(r, &reach(&q, &g, scale))
+            };
+            if place != Place::Outside {
+                quarters.push((q.middle(), q, g, r, place == Place::Inside, scale));
+            }
+        }
+        // the least middle first: a fold is found before the budget runs out along Q = 0
+        quarters.sort_by(|a, b| b.0.total_cmp(&a.0));
+        stack.extend(quarters);
     }
-    if !folds {
+    let Some(fold) = fold else {
         return Ok(Regularity::Regular);
-    }
-    let largest = largest_wall(&region, d.signum())?;
+    };
+    let largest = match least {
+        Some(largest) => largest,
+        None => largest_wall_on(&region, d.signum(), face, fold)?,
+    };
     Ok(if largest.is_finite() {
         Regularity::Folds { largest }
     } else {
@@ -1067,6 +2620,76 @@ pub struct Singular {
     /// Whether the offset collapses there (the radius is the distance, within the
     /// resolution) rather than folds (the distance is the larger by more).
     pub collapses: bool,
+}
+
+/// The face's net in the form its interval partials take ([`nurbs_partials_over_box`]):
+/// degrees, full knot vectors and homogeneous control points `(x w, y w, z w, w)`, u-major.
+pub(crate) fn witness_net(s: &Nurb) -> Result<Nurbs> {
+    let (p, q) = s.degrees();
+    let (n, m) = (s.n(), s.m());
+    let u = s.u_knots().to_vec();
+    let v = s.v_knots().to_vec();
+    let (nu, nv) = (n + 1, m + 1);
+    if u.len() != nu + p + 1 || v.len() != nv + q + 1 {
+        return Err(invalid("a net whose knots do not match it"));
+    }
+    let rational = s.is_rational();
+    let mut pw = Vec::new();
+    for i in 0..=n {
+        for j in 0..=m {
+            let (h, w) = coordinates(s.cpt(i, j)?, rational)?;
+            if !positive(w) {
+                return Err(invalid("a weight that is not positive"));
+            }
+            pw.extend_from_slice(&[h.x, h.y, h.z, w]);
+        }
+    }
+    Ok(Nurbs {
+        p,
+        q,
+        nu,
+        nv,
+        u,
+        v,
+        pw,
+    })
+}
+
+fn ivl_dot(a: V3<Ivl>, b: V3<Ivl>) -> Ivl {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn ivl_cross(a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
+    V3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+/// Whether the offset of the face `net` by `d` is proved to fold at `(u, v)`: its point and
+/// partials there enclosed from the net, `|N|^2` proved positive and
+/// `det(I - d W) |N|^4 = |N|^4 - d |N| H + d^2 K` proved negative (module docs). An
+/// enclosure that fails proves nothing.
+fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
+    let Ok(p) = nurbs_partials_over_box(net, u, u, v, v, 2, 0) else {
+        return false;
+    };
+    let (su, sv) = (p.at(1, 0), p.at(0, 1));
+    let n = ivl_cross(su, sv);
+    let x2 = ivl_dot(n, n);
+    if !x2.is_positive() {
+        return false;
+    }
+    let (e, f, g) = (ivl_dot(su, su), ivl_dot(su, sv), ivl_dot(sv, sv));
+    let l = ivl_dot(p.at(2, 0), n);
+    let m = ivl_dot(p.at(1, 1), n);
+    let nn = ivl_dot(p.at(0, 2), n);
+    let h = e * nn + g * l - Ivl::from(2.0) * f * m;
+    let k = l * nn - m * m;
+    let di = Ivl::from(d);
+    let q = x2 * x2 - di * x2.sqrt() * h + di * di * k;
+    q.hi < 0.0
 }
 
 /// A proof that the offset of `s` by `d` (along its NURB normal) over the parameter box
@@ -1089,82 +2712,157 @@ pub fn proved_singular(
     uv_box: Option<[f64; 4]>,
     resolution: f64,
 ) -> Result<Option<Singular>> {
+    check_reach(d, resolution)?;
+    let Some(radius) = least_wall(s, d, uv_box)? else {
+        return Ok(None);
+    };
+    Ok(singular_at(radius, d, resolution))
+}
+
+/// [`proved_singular`]'s refusal of its inputs: a distance or resolution that is not
+/// finite, or a negative resolution.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for those.
+pub fn check_reach(d: f64, resolution: f64) -> Result<()> {
     if !d.is_finite() || !resolution.is_finite() || resolution < 0.0 {
+        return Err(invalid("a distance or resolution that is not finite"));
+    }
+    Ok(())
+}
+
+/// The least radius of curvature [`proved_singular`] samples on the side of `s` that `d`
+/// displaces it to, over `uv_box`: the radius it and [`certify_regular_knowing`] name.
+/// `None` for an empty region or a distance of zero, where neither looks for one.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a distance that is not finite; those of the Bezier
+/// decomposition.
+pub fn least_wall(s: &Nurb, d: f64, uv_box: Option<[f64; 4]>) -> Result<Option<f64>> {
+    if !d.is_finite() {
         return Err(invalid("a distance or resolution that is not finite"));
     }
     let region = patches_in(s, uv_box)?;
     if region.is_empty() || !positive(d.abs()) {
         return Ok(None);
     }
-    let radius = largest_wall(&region, d.signum())?;
+    largest_wall(&region, d.signum()).map(Some)
+}
+
+/// [`proved_singular`]'s verdict for the least radius `radius` on the displaced side:
+/// `None` when the offset by `d` keeps more than `resolution` of it.
+#[must_use]
+pub fn singular_at(radius: f64, d: f64, resolution: f64) -> Option<Singular> {
     let reach = d.abs();
     if radius - reach > resolution {
-        return Ok(None);
-    }
-    Ok(Some(Singular {
-        radius,
-        collapses: radius - reach >= -resolution,
-    }))
-}
-
-/// The principal curvatures (signed along the NURB normal) of a patch at `(s, t)`.
-fn principal_curvatures(patch: &Patch, s: f64, t: f64) -> Option<(f64, f64)> {
-    let p = eval3(&patch.p, s, t);
-    let pu = eval3(&deriv_u3(&patch.p), s, t);
-    let pv = eval3(&deriv_v3(&patch.p), s, t);
-    let puu = eval3(&deriv_u3(&deriv_u3(&patch.p)), s, t);
-    let puv = eval3(&deriv_v3(&deriv_u3(&patch.p)), s, t);
-    let pvv = eval3(&deriv_v3(&deriv_v3(&patch.p)), s, t);
-    let (w, au, av, l2, m2, n2) = match &patch.w {
-        None => (1.0, pu, pv, puu, puv, pvv),
-        Some(w) => {
-            let wv = w.eval(s, t);
-            let (wu, wvd) = (w.deriv_u().eval(s, t), w.deriv_v().eval(s, t));
-            let wuu = w.deriv_u().deriv_u().eval(s, t);
-            let wuv = w.deriv_u().deriv_v().eval(s, t);
-            let wvv = w.deriv_v().deriv_v().eval(s, t);
-            (
-                wv,
-                pu * wv - p * wu,
-                pv * wv - p * wvd,
-                puu * wv - p * wuu,
-                puv * wv - p * wuv,
-                pvv * wv - p * wvv,
-            )
-        }
-    };
-    let ax = au.cross(av);
-    let x = ax.length();
-    if !positive(x) {
         return None;
     }
-    let (e, f, g) = (au.dot(au), au.dot(av), av.dot(av));
-    let (l, m, n) = (l2.dot(ax), m2.dot(ax), n2.dot(ax));
-    // lambda^2 X^2 - lambda H + K = 0, kappa = w^2 lambda / X
-    let h = e * n + g * l - 2.0 * f * m;
-    let k = l * n - m * m;
-    let a = x * x;
-    let disc = (h * h - 4.0 * a * k).max(0.0).sqrt();
-    let scale = w * w / x;
-    Some((
-        scale * (h - disc) / (2.0 * a),
-        scale * (h + disc) / (2.0 * a),
-    ))
+    Some(Singular {
+        radius,
+        collapses: radius - reach >= -resolution,
+    })
 }
 
-/// The radius `1 / k` of the largest curvature `k` on the side `side` (the sign of the
-/// distance) of the patch at `(s, t)`; infinite where it bends away or the normal vanishes.
-fn wall(patch: &Patch, side: f64, s: f64, t: f64) -> f64 {
-    match principal_curvatures(patch, s, t) {
-        Some((k1, k2)) => {
-            let k = (k1 * side).max(k2 * side);
-            if k > 0.0 {
-                1.0 / k
-            } else {
-                f64::INFINITY
-            }
+/// A patch's derivative nets up to second order, built once and evaluated at many
+/// `(s, t)`: the wall search samples each patch at 81 points, and one at up to 240 more.
+struct Derivatives {
+    p: Bernstein3,
+    pu: Bernstein3,
+    pv: Bernstein3,
+    puu: Bernstein3,
+    puv: Bernstein3,
+    pvv: Bernstein3,
+    /// `w` and its partials `wu, wv, wuu, wuv, wvv`; `None` for a non-rational patch.
+    w: Option<[Bernstein2; 6]>,
+}
+
+impl Derivatives {
+    fn of(patch: &Patch) -> Self {
+        let p = match detect_pole(patch)
+            .and_then(|(side, pole)| shift_and_zero_pole(patch, side, pole).ok())
+        {
+            Some((shifted, _)) => shifted,
+            None => patch.p.clone(),
+        };
+        let pu = deriv_u3(&p);
+        let pv = deriv_v3(&p);
+        Self {
+            p,
+            puu: deriv_u3(&pu),
+            puv: deriv_v3(&pu),
+            pvv: deriv_v3(&pv),
+            pu,
+            pv,
+            w: patch.w.as_ref().map(|w| {
+                let wu = w.deriv_u();
+                let wv = w.deriv_v();
+                let (wuu, wuv, wvv) = (wu.deriv_u(), wu.deriv_v(), wv.deriv_v());
+                [w.clone(), wu, wv, wuu, wuv, wvv]
+            }),
         }
-        None => f64::INFINITY,
+    }
+
+    /// The principal curvatures (signed along the NURB normal) of the patch at `(s, t)`.
+    fn principal_curvatures(&self, s: f64, t: f64) -> Option<(f64, f64)> {
+        let p = eval3(&self.p, s, t);
+        let pu = eval3(&self.pu, s, t);
+        let pv = eval3(&self.pv, s, t);
+        let puu = eval3(&self.puu, s, t);
+        let puv = eval3(&self.puv, s, t);
+        let pvv = eval3(&self.pvv, s, t);
+        let (w, au, av, l2, m2, n2) = match &self.w {
+            None => (1.0, pu, pv, puu, puv, pvv),
+            Some([w, wu_net, wv_net, wuu_net, wuv_net, wvv_net]) => {
+                let wv = w.eval(s, t);
+                let (wu, wvd) = (wu_net.eval(s, t), wv_net.eval(s, t));
+                let wuu = wuu_net.eval(s, t);
+                let wuv = wuv_net.eval(s, t);
+                let wvv = wvv_net.eval(s, t);
+                (
+                    wv,
+                    pu * wv - p * wu,
+                    pv * wv - p * wvd,
+                    puu * wv - p * wuu,
+                    puv * wv - p * wuv,
+                    pvv * wv - p * wvv,
+                )
+            }
+        };
+        let ax = au.cross(av);
+        let x = ax.length();
+        if !positive(x) {
+            return None;
+        }
+        let (e, f, g) = (au.dot(au), au.dot(av), av.dot(av));
+        let (l, m, n) = (l2.dot(ax), m2.dot(ax), n2.dot(ax));
+        // lambda^2 X^2 - lambda H + K = 0, kappa = w^2 lambda / X
+        let h = e * n + g * l - 2.0 * f * m;
+        let k = l * n - m * m;
+        let a = x * x;
+        let disc = (h * h - 4.0 * a * k).max(0.0).sqrt();
+        let scale = w * w / x;
+        Some((
+            scale * (h - disc) / (2.0 * a),
+            scale * (h + disc) / (2.0 * a),
+        ))
+    }
+
+    /// The radius `1 / k` of the largest curvature `k` on the side `side` (the sign of the
+    /// distance) at `(s, t)`; infinite where it bends away or the normal vanishes.
+    fn wall(&self, side: f64, s: f64, t: f64) -> f64 {
+        match self.principal_curvatures(s, t) {
+            Some((k1, k2)) => {
+                let k = (k1 * side).max(k2 * side);
+                if k > 0.0 {
+                    1.0 / k
+                } else {
+                    f64::INFINITY
+                }
+            }
+            None => f64::INFINITY,
+        }
     }
 }
 
@@ -1172,27 +2870,77 @@ fn wall(patch: &Patch, side: f64, s: f64, t: f64) -> f64 {
 /// grid per patch, then a pattern search about the smallest sample. A point where the
 /// normal vanishes says nothing of the curvature; infinite where no sample bends that way.
 fn largest_wall(region: &[Patch], side: f64) -> Result<f64> {
-    let mut best = (f64::INFINITY, 0usize, 0.5, 0.5);
-    for (i, patch) in region.iter().enumerate() {
+    let whole: Vec<(&Patch, bool)> = region.iter().map(|p| (p, true)).collect();
+    largest_wall_among(&whole, side, &WholeBox, None)
+}
+
+/// [`largest_wall`] over the points of `region` on `face`: each patch with whether it lies
+/// on the face whole; the samples of the others are taken where `face` contains them. Where
+/// none of them is on the face (a sliver between the samples), the search starts from
+/// `fold`, the point of the face where a fold was proved.
+fn largest_wall_on(
+    region: &[(Patch, bool)],
+    side: f64,
+    face: &dyn FaceRegion,
+    fold: [f64; 2],
+) -> Result<f64> {
+    let patches: Vec<(&Patch, bool)> = region.iter().map(|(p, inside)| (p, *inside)).collect();
+    largest_wall_among(&patches, side, face, Some(fold))
+}
+
+fn largest_wall_among(
+    region: &[(&Patch, bool)],
+    side: f64,
+    face: &dyn FaceRegion,
+    seed: Option<[f64; 2]>,
+) -> Result<f64> {
+    // whether the point (s, t) of a patch is on the face
+    let on = |patch: &Patch, inside: bool, s: f64, t: f64| {
+        let [u0, u1, v0, v1] = patch.range;
+        inside || face.contains(u0 + s * (u1 - u0), v0 + t * (v1 - v0))
+    };
+    let mut best: Option<(f64, Derivatives, &Patch, bool, f64, f64)> = None;
+    for &(patch, inside) in region {
+        let nets = Derivatives::of(patch);
+        let mut here = (f64::INFINITY, 0.5, 0.5);
         for a in 0..=8 {
             for c in 0..=8 {
                 let (s, t) = (f64::from(a) / 8.0, f64::from(c) / 8.0);
-                let r = wall(patch, side, s, t);
-                if r < best.0 {
-                    best = (r, i, s, t);
+                let r = nets.wall(side, s, t);
+                if r < here.0 && on(patch, inside, s, t) {
+                    here = (r, s, t);
                 }
             }
         }
+        let smallest = best.as_ref().map_or(f64::INFINITY, |b| b.0);
+        if best.is_none() || here.0 < smallest {
+            best = Some((here.0, nets, patch, inside, here.1, here.2));
+        }
     }
-    let (mut r, i, mut s, mut t) = best;
-    let patch = region.get(i).ok_or_else(|| invalid("no patch"))?;
+    // no sample on the face bends that way: the search starts from the seed, a point of
+    // the face
+    if best.as_ref().is_none_or(|b| !b.0.is_finite()) {
+        if let Some([u, v]) = seed {
+            let holder = region.iter().find(|(p, _)| {
+                let [u0, u1, v0, v1] = p.range;
+                u0 < u1 && v0 < v1 && (u0..=u1).contains(&u) && (v0..=v1).contains(&v)
+            });
+            if let Some(&(patch, inside)) = holder {
+                let [u0, u1, v0, v1] = patch.range;
+                let (s, t) = ((u - u0) / (u1 - u0), (v - v0) / (v1 - v0));
+                let nets = Derivatives::of(patch);
+                best = Some((nets.wall(side, s, t), nets, patch, inside, s, t));
+            }
+        }
+    }
+    let (mut r, nets, patch, inside, mut s, mut t) = best.ok_or_else(|| invalid("no patch"))?;
     let mut step = 1.0 / 16.0;
     for _ in 0..60 {
         let mut moved = false;
         for (ds, dt) in [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)] {
             let (s2, t2) = ((s + ds).clamp(0.0, 1.0), (t + dt).clamp(0.0, 1.0));
-            let r2 = wall(patch, side, s2, t2);
-            if r2 < r {
+            let r2 = nets.wall(side, s2, t2);
+            if r2 < r && on(patch, inside, s2, t2) {
                 (r, s, t, moved) = (r2, s2, t2, true);
             }
         }
@@ -1231,10 +2979,16 @@ mod tests {
     /// The rational quarter cylinder r10 about z, 20 high, normal outward (u around,
     /// v up: `S_u x S_v` points away from the axis).
     fn quarter_cylinder() -> Nurb {
+        quarter_cylinder_at(0.0, 0.0)
+    }
+
+    /// [`quarter_cylinder`] about the vertical line through `(ox, oy)`.
+    fn quarter_cylinder_at(ox: f64, oy: f64) -> Nurb {
         let c = core::f64::consts::FRAC_1_SQRT_2;
         let net = [(10.0, 0.0, 1.0), (10.0, 10.0, c), (0.0, 10.0, 1.0)]
             .iter()
             .map(|&(x, y, w)| {
+                let (x, y) = (x + ox, y + oy);
                 vec![
                     CPoint::new(x * w, y * w, 0.0, w),
                     CPoint::new(x * w, y * w, 20.0 * w, w),
@@ -1443,6 +3197,92 @@ mod tests {
         }
     }
 
+    /// The part `u <= 1/4` of a parameter box (x <= -5 on the parabola).
+    struct FirstQuarter;
+
+    impl FaceRegion for FirstQuarter {
+        fn place(&self, range: [f64; 4], _: &Reach) -> Place {
+            if range[1] <= 0.25 {
+                Place::Inside
+            } else if range[0] > 0.25 {
+                Place::Outside
+            } else {
+                Place::Unknown
+            }
+        }
+        fn contains(&self, u: f64, _: f64) -> bool {
+            u <= 0.25
+        }
+    }
+
+    /// #20961: a fold off the face says nothing of the face's offset. On the parabola
+    /// `y = (100 - x^2) / 20` (x = 20u - 10) the radius of curvature is
+    /// `10 (1 + x^2 / 100)^(3/2)`, 10 at the apex and `10 * 1.25^(3/2) = 13.975...` at
+    /// x = -5, the least over `u <= 1/4`: there an 11 offset, which folds at the apex, is
+    /// regular, and a 15 one folds, naming that radius.
+    #[test]
+    fn a_fold_off_the_face_is_not_the_faces() {
+        let at_quarter = 10.0 * det::powf(1.25f64, 1.5);
+        for two in [false, true] {
+            let s = parabola(two);
+            let k = Kernel::default();
+            assert!(matches!(
+                certify_regular(&k, &s, 11.0, None).unwrap(),
+                Regularity::Folds { .. }
+            ));
+            assert_eq!(
+                certify_regular_on(&k, &s, 11.0, None, &FirstQuarter, None).unwrap(),
+                Regularity::Regular
+            );
+            let Regularity::Folds { largest } =
+                certify_regular_on(&k, &s, 15.0, None, &FirstQuarter, None).unwrap()
+            else {
+                panic!("a 15 offset folds on u <= 1/4");
+            };
+            assert!(
+                (largest - at_quarter).abs() < 1e-9,
+                "{largest} vs {at_quarter}"
+            );
+        }
+    }
+
+    /// The part `0.30 <= u <= 0.31` of a parameter box: no sample of the 9 x 9 grid of a
+    /// patch over `[0, 1]` or `[0, 1/2]` falls on it.
+    struct Sliver;
+
+    impl FaceRegion for Sliver {
+        fn place(&self, range: [f64; 4], _: &Reach) -> Place {
+            if range[0] >= 0.30 && range[1] <= 0.31 {
+                Place::Inside
+            } else if range[1] < 0.30 || range[0] > 0.31 {
+                Place::Outside
+            } else {
+                Place::Unknown
+            }
+        }
+        fn contains(&self, u: f64, _: f64) -> bool {
+            (0.30..=0.31).contains(&u)
+        }
+    }
+
+    /// A face between the sizing's samples is still sized from the point where its fold was
+    /// proved: on the parabola over `0.30 <= u <= 0.31` (x from -4 to -3.8) the radius of
+    /// curvature `10 (1 + x^2 / 100)^(3/2)` is least at x = -3.8, `10 * 1.1444^(3/2)`, and a
+    /// 15 offset folds there.
+    #[test]
+    fn a_sliver_between_the_samples_is_sized() {
+        let least = 10.0 * det::powf(1.1444f64, 1.5);
+        for two in [false, true] {
+            let s = parabola(two);
+            let Regularity::Folds { largest } =
+                certify_regular_on(&Kernel::default(), &s, 15.0, None, &Sliver, None).unwrap()
+            else {
+                panic!("a 15 offset folds on the sliver");
+            };
+            assert!((largest - least).abs() < 1e-9, "{largest} vs {least}");
+        }
+    }
+
     /// A flat patch (z = 0) whose top row leaves its corner along its side, so the normal
     /// vanishes there: no curvature to size a wall by, whichever side, and no proof.
     #[test]
@@ -1489,6 +3329,34 @@ mod tests {
             panic!("an inset past the radius folds");
         };
         assert!((largest - 10.0).abs() < 1e-9, "{largest}");
+    }
+
+    /// #13685: inset by exactly its radius the cylinder's offset collapses onto its axis,
+    /// `Q = 0` everywhere, and its patches' middles evaluate `Q` a few ulps either side of 0.
+    /// A middle below 0 by rounding is no fold: no fold is proved, the budget runs out, and
+    /// the answer is not certified, never a fold naming a size (goldens
+    /// `member_cylinder_extend_inset_at_radius` measured `Q = -1.1e-13` there).
+    #[test]
+    fn a_cylinder_inset_by_its_radius_is_not_certified_never_a_fold() {
+        let s = quarter_cylinder();
+        assert_eq!(
+            certify_regular(&Kernel::default(), &s, -10.0, None).unwrap(),
+            Regularity::NotCertified
+        );
+    }
+
+    /// The fold witness: on the quarter cylinder (radius 10, its NURB normal outward), an
+    /// inset past the radius is proved to fold at any point, one by exactly the radius
+    /// (`det(I - d W) = 0`) is not, nor is one short of it.
+    #[test]
+    fn a_fold_is_proved_only_past_the_radius() {
+        let net = witness_net(&quarter_cylinder()).unwrap();
+        for (u, v) in [(0.5, 0.5), (0.1, 0.9), (0.9, 0.2)] {
+            assert!(proved_fold(&net, -10.5, u, v), "{u} {v}");
+            assert!(!proved_fold(&net, -10.0, u, v), "{u} {v}");
+            assert!(!proved_fold(&net, -9.5, u, v), "{u} {v}");
+            assert!(!proved_fold(&net, 10.5, u, v), "{u} {v}");
+        }
     }
 
     /// The quarter cylinder's homogeneous net degree-elevated to (`p`, `q`) (each step
@@ -1557,6 +3425,246 @@ mod tests {
         assert!((largest - 10.0).abs() < 1e-9, "{largest}");
     }
 
+    /// A patch whose margin lies inside its forms' counted rounding is not certified, and
+    /// one whose margin is past it is: `q0` and `q1` constant 1 and `X` just below 1, so
+    /// `Q = 1 - X` is positive as computed in both. A form with a NaN coefficient (an
+    /// overflow, which the coefficients' extremes pass over) or an infinite bound
+    /// certifies nothing.
+    #[test]
+    fn a_margin_inside_the_counted_rounding_is_not_certified() {
+        let b = Binomials::new();
+        let form = |x: f64, err: f64| Bounded {
+            f: Bernstein2::constant(x),
+            err,
+        };
+        let forms = |margin: f64, err: f64| RegularityForms {
+            q0: form(1.0, err),
+            q1: form(1.0, 0.0),
+            x2: form((1.0 - margin) * (1.0 - margin), 0.0),
+            pole_factored: false,
+        };
+        assert!(!forms(1e-12, 1e-10).certified(&b).unwrap());
+        assert!(forms(1e-8, 1e-10).certified(&b).unwrap());
+        assert!(!forms(1e-8, f64::INFINITY).certified(&b).unwrap());
+        let mut overflowed = forms(1e-8, 0.0);
+        overflowed.q0 = Bounded {
+            f: Bernstein2::new(1, 0, vec![1.0, f64::NAN]).unwrap(),
+            err: 0.0,
+        };
+        assert!(!overflowed.certified(&b).unwrap());
+    }
+
+    /// The regularity forms are built in the patch's own frame, so their counted rounding
+    /// follows the patch's size, not its distance from the origin: the quarter cylinder
+    /// (radius 10) moved 10^12 from the origin certifies as it does at the origin, regular
+    /// inset to 9.5 and outset, not certified inset by its radius (`Q = 0` everywhere), a
+    /// fold past it.
+    #[test]
+    fn a_cylinder_far_from_the_origin_is_certified_as_at_the_origin() {
+        let k = Kernel::default();
+        for (s, far) in [
+            (quarter_cylinder(), false),
+            (quarter_cylinder_at(1e12, -1e12), true),
+        ] {
+            for d in [-5.0, -9.0, -9.5, 5.0] {
+                assert_eq!(
+                    certify_regular(&k, &s, d, None).unwrap(),
+                    Regularity::Regular,
+                    "{d} {far}"
+                );
+            }
+            assert_eq!(
+                certify_regular(&k, &s, -10.0, None).unwrap(),
+                Regularity::NotCertified,
+                "{far}"
+            );
+            let Regularity::Folds { largest } = certify_regular(&k, &s, -10.5, None).unwrap()
+            else {
+                panic!("an inset past the radius folds ({far})");
+            };
+            assert!((largest - 10.0).abs() < 1e-3, "{largest} {far}");
+        }
+    }
+
+    /// 32 of the 472 spans of the round from #18557: a 0.28 round along the top edge of an
+    /// extruded spline outline, rational of degree 3 along the edge and 2 across, written
+    /// out as its Bezier patches (`tests/data/issue_18557_spline_round_spans.json`).
+    fn spline_round_spans() -> Nurb {
+        let data: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/issue_18557_spline_round_spans.json"
+        )))
+        .unwrap();
+        let floats = |v: &serde_json::Value| -> Vec<f64> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap())
+                .collect()
+        };
+        let net = data["net"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| match floats(c)[..] {
+                        [x, y, z, w] => CPoint::new(x, y, z, w),
+                        _ => panic!("a control point is x, y, z, w"),
+                    })
+                    .collect()
+            })
+            .collect();
+        let degree = |key: &str| usize::try_from(data[key].as_u64().unwrap()).unwrap();
+        Nurb::new(
+            net,
+            degree("p"),
+            degree("q"),
+            floats(&data["u"]),
+            floats(&data["v"]),
+        )
+        .unwrap()
+    }
+
+    /// #18557: a shell 0.24 thick insets the 0.28 round by 86 % of its radius. The offset
+    /// is regular, `det(I - d W)` about 1 - 0.24 / 0.28 = 0.14 across the round, and is
+    /// certified within the patch budget; bounding `q0` and `X q1` apart took about 790
+    /// patches for each of these 32 and ran out of it. Inset by its radius it is not
+    /// certified (the offset collapses onto the round's spine), and past it the offset
+    /// folds, naming the round's radius 0.28, to the net's approximation of the round.
+    #[test]
+    fn a_round_inset_close_to_its_radius_is_certified_within_the_budget() {
+        let s = spline_round_spans();
+        let k = Kernel::default();
+        for d in [-0.24, -0.2, -0.1] {
+            assert_eq!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular,
+                "{d}"
+            );
+        }
+        assert_ne!(
+            certify_regular(&k, &s, -0.28, None).unwrap(),
+            Regularity::Regular
+        );
+        let Regularity::Folds { largest } = certify_regular(&k, &s, -0.3, None).unwrap() else {
+            panic!("an inset past the round's radius folds");
+        };
+        assert!((largest - 0.28).abs() < 1e-5, "{largest}");
+    }
+
+    /// The quarter cylinder (radius 10) inset close to its radius, `det(I - d W) =
+    /// 1 - |d| / 10`, is certified regular: the tangent bound closes on the thin margin where
+    /// the coefficients' ranges ran out of the budget. Moved 10^4 from the origin the forms
+    /// are built in the patch's own frame, so the same insets certify and the inset by the
+    /// radius (`Q = 0` everywhere) still does not; past the radius it folds.
+    #[test]
+    fn a_cylinder_inset_close_to_its_radius_is_certified() {
+        let k = Kernel::default();
+        for (s, far) in [
+            (quarter_cylinder(), false),
+            (quarter_cylinder_at(1e4, -1e4), true),
+        ] {
+            for d in [-9.9, -9.99] {
+                assert_eq!(
+                    certify_regular(&k, &s, d, None).unwrap(),
+                    Regularity::Regular,
+                    "{d} {far}"
+                );
+            }
+            assert_eq!(
+                certify_regular(&k, &s, -10.0, None).unwrap(),
+                Regularity::NotCertified,
+                "{far}"
+            );
+            let Regularity::Folds { largest } = certify_regular(&k, &s, -10.5, None).unwrap()
+            else {
+                panic!("an inset past the radius folds ({far})");
+            };
+            assert!((largest - 10.0).abs() < 1e-9, "{largest} {far}");
+        }
+    }
+
+    /// #2487's G2 round patch (the quarter cylinder raised to septic across, cubic along)
+    /// inset close to its radius: the tangent bound's product `q1 (x2 + c^2)` is of degree
+    /// 100 across, within the Bernstein forms' cap, and certifies it.
+    #[test]
+    fn a_septic_rational_patch_inset_close_to_its_radius_is_certified() {
+        let s = elevated_quarter_cylinder(7, 3);
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &s, -9.9, None).unwrap(),
+            Regularity::Regular
+        );
+    }
+
+    /// The tangent bound on patches written out as forms. Figure 2's patch (`q0` from 1 to
+    /// 1.3, `X q1` from 0.86 to 1.12, `q1 = 1`): the ranges overlap, the tangent certifies
+    /// it; with `q1` written at the forms' cap the product would pass [`MAX_DEGREE`], so it
+    /// is not formed and the patch is left to subdivision, not an error. Where `q1 < 0` the
+    /// tangent is an upper bound of `Q` and is not used: here `Q = -0.5 + X` is -0.4 at
+    /// `u = 0`, where the tangent line would give `R > 0` on the whole patch.
+    #[test]
+    fn the_tangent_bound_certifies_only_where_it_bounds_from_below() {
+        let b = Binomials::new();
+        let along_u =
+            |c0: f64, c1: f64| Bounded::exact(Bernstein2::new(1, 0, vec![c0, c1]).unwrap());
+        let one = |du: usize| Bounded::exact(Bernstein2::new(du, 0, vec![1.0; du + 1]).unwrap());
+        let figure = |q1: Bounded| RegularityForms {
+            q0: along_u(1.0, 1.3),
+            q1,
+            x2: along_u(0.86 * 0.86, 1.12 * 1.12),
+            pole_factored: false,
+        };
+        assert!(figure(one(0)).tangent_certified(&b).unwrap());
+        assert!(figure(one(0)).certified(&b).unwrap());
+        assert!(!figure(one(MAX_DEGREE)).certified(&b).unwrap());
+        let saddle = RegularityForms {
+            q0: along_u(-0.5, -0.5),
+            q1: along_u(-1.0, -1.0),
+            x2: along_u(0.01, 4.0),
+            pole_factored: false,
+        };
+        assert!(!saddle.certified(&b).unwrap());
+    }
+
+    /// The shell searches a face's least radius on the displaced side once
+    /// ([`least_wall`]) and both of its checks use it: given that radius,
+    /// [`certify_regular_knowing`] answers what [`certify_regular`] answers by searching, and
+    /// [`singular_at`] what [`proved_singular`] does, bit for bit.
+    #[test]
+    fn the_least_radius_found_once_serves_both_checks() {
+        let s = elevated_quarter_cylinder(7, 3);
+        let k = Kernel::default();
+        let res = 1e-6;
+        // the distances `a_septic_rational_patch_is_certified_as_its_cylinder` certifies
+        for d in [-10.5, -9.0, 2.0] {
+            let least = least_wall(&s, d, None).unwrap();
+            let searched = certify_regular(&k, &s, d, None).unwrap();
+            assert_eq!(
+                certify_regular_knowing(&k, &s, d, None, least).unwrap(),
+                searched,
+                "{d}"
+            );
+            if let Regularity::Folds { largest } = searched {
+                assert_eq!(least.map(f64::to_bits), Some(largest.to_bits()), "{d}");
+            }
+        }
+        // the collapse test at, short of and past the radius, and outwards
+        for d in [-10.5, -10.0, -9.0, 2.0] {
+            let least = least_wall(&s, d, None).unwrap();
+            assert_eq!(
+                least.and_then(|r| singular_at(r, d, res)),
+                proved_singular(&s, d, None, res).unwrap(),
+                "{d}"
+            );
+        }
+        assert_eq!(least_wall(&s, 0.0, None).unwrap(), None);
+        assert!(least_wall(&s, f64::NAN, None).is_err());
+    }
+
     /// A cylinder of radius 10 offset towards its axis: by 10 the offset collapses onto
     /// the axis (refused, the radius named), short of 10 by more than the resolution it
     /// does not, past 10 by more it folds; offset away from the axis, never. A distance
@@ -1588,5 +3696,141 @@ mod tests {
         }
         assert!(proved_singular(&s, f64::NAN, None, res).is_err());
         assert!(proved_singular(&s, -10.0, None, -1.0).is_err());
+    }
+
+    /// A smooth order-1 polar cap (rational biquadratic with `v = 0` collapsed to an apex `P`
+    /// whose leaving tangents lie in one base plane) is certified regular for offsets within the
+    /// corner radius (`|d| < r`), folds past `-r`, and yields
+    /// a certified bicubic offset both on its own and after a `Ruled` extension across the
+    /// pole side (which creates a multiplicity-2 C1 joint touching the pole).
+    #[test]
+    fn smooth_order1_pole_patch_is_certified_and_offset() {
+        use crate::surface::extend::Continuity;
+
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let net = vec![
+            vec![
+                pt(5.0, 5.0, 0.0, 1.0),
+                pt(0.0, 2.0, 0.0, c),
+                pt(0.0, 2.0, 5.0, 1.0),
+            ],
+            vec![
+                pt(5.0, 5.0, 0.0, c),
+                pt(0.0, 0.0, 0.0, c * c),
+                pt(0.0, 0.0, 5.0, c),
+            ],
+            vec![
+                pt(5.0, 5.0, 0.0, 1.0),
+                pt(2.0, 0.0, 0.0, c),
+                pt(2.0, 0.0, 5.0, 1.0),
+            ],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Nurb::new(net.clone(), 2, 2, knots.clone(), knots.clone()).unwrap();
+        let k = Kernel::default();
+
+        // Certified regular on both sides within the patch's minimum curvature radius
+        // (~1.3406 on the r = 2, R = 5 corner), and folds past it.
+        for d in [-1.3, -1.0, -0.5, 0.5, 1.0, 5.0] {
+            assert_eq!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular,
+                "d={d}"
+            );
+        }
+        let Regularity::Folds { largest } = certify_regular(&k, &s, -1.5, None).unwrap() else {
+            panic!("offset past minimum curvature radius must fold");
+        };
+        assert!(largest > 1.3 && largest < 1.4, "largest={largest}");
+
+        // Certified offset converges to tight tolerance on both sides and keeps the pole
+        // boundary collapsed bit-identically to `P + d * n_apex`.
+        for d in [-0.5, 0.5] {
+            let off = certified_offset(&k, &s, d, 1e-4).unwrap();
+            assert!(off.bound <= 1e-4, "d={d} bound={}", off.bound);
+            // `offset_bound` checks the un-quartered patch hulls, which are slightly looser
+            // than the quartered bound `certified_offset` certifies.
+            let check = offset_bound(&k, &s, &off.surface, d).unwrap();
+            assert!(check.is_finite() && check < 1e-3, "d={d} check={check}");
+            let p0 = off.surface.cpt(0, 0).unwrap();
+            for i in 1..=off.surface.n() {
+                let pi = off.surface.cpt(i, 0).unwrap();
+                assert_eq!((pi.x, pi.y, pi.z), (p0.x, p0.y, p0.z), "d={d} i={i}");
+            }
+        }
+
+        // Rigid 3D rotation + translation far from the origin keeps certification intact.
+        let a = Vec3::new(1.0, 2.0, 3.0);
+        let a_len = a.length();
+        let ax = a * (1.0 / a_len);
+        let (ct, st) = (det::cos(0.9), det::sin(0.9));
+        let shift = Vec3::new(120.0, -85.0, 40.0);
+        let rot_pt = |p: CPoint| {
+            let v = Vec3::new(p.x / p.w, p.y / p.w, p.z / p.w);
+            let r = v * ct + ax.cross(v) * st + ax * (ax.dot(v) * (1.0 - ct)) + shift;
+            CPoint::new(r.x * p.w, r.y * p.w, r.z * p.w, p.w)
+        };
+        let rot_net: Vec<Vec<CPoint>> = net
+            .iter()
+            .map(|row| row.iter().map(|&p| rot_pt(p)).collect())
+            .collect();
+        let s_rot = Nurb::new(rot_net, 2, 2, knots.clone(), knots.clone()).unwrap();
+        assert_eq!(
+            certify_regular(&k, &s_rot, -1.0, None).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &s_rot, 1.0, None).unwrap(),
+            Regularity::Regular
+        );
+
+        // Ruled extensions across u = 1 (including a very narrow 1e-4 span, like a shell
+        // trim-overshoot extension) create a multiplicity-2 C1 joint touching the pole:
+        // `joint_meets` certifies tangent continuity and the offset keeps a bit-exact pole.
+        for ext_len in [1.0, 1e-4] {
+            let ext_nurb = extended_net(&s, Continuity::Ruled, ext_len);
+            let off_ext = certified_offset(&k, &ext_nurb, -0.5, 1e-3).unwrap();
+            assert!(
+                off_ext.bound <= 1e-3,
+                "ext={ext_len} bound={}",
+                off_ext.bound
+            );
+            let p0 = off_ext.surface.cpt(0, 0).unwrap();
+            for i in 1..=off_ext.surface.n() {
+                let pi = off_ext.surface.cpt(i, 0).unwrap();
+                assert_eq!(
+                    (pi.x, pi.y, pi.z),
+                    (p0.x, p0.y, p0.z),
+                    "ext={ext_len} i={i}"
+                );
+            }
+        }
+    }
+
+    /// A sharp conical apex (whose leaving tangents span a 45-degree cone rather than a single
+    /// tangent plane) must NOT be falsely certified regular by pole factoring: inward toward
+    /// the axis it folds (unbounded curvature at the apex), and outward it stays uncertified.
+    #[test]
+    fn sharp_cone_pole_is_not_falsely_certified() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let net = vec![
+            vec![pt(0.0, 0.0, 0.0, 1.0), pt(2.0, 0.0, 2.0, 1.0)],
+            vec![pt(0.0, 0.0, 0.0, c), pt(2.0, 2.0, 2.0, c)],
+            vec![pt(0.0, 0.0, 0.0, 1.0), pt(0.0, 2.0, 2.0, 1.0)],
+        ];
+        let ku = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let kv = vec![0.0, 0.0, 1.0, 1.0];
+        let cone = Nurb::new(net, 2, 1, ku, kv).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &cone, 0.5, None).unwrap(),
+            Regularity::NotCertified
+        );
+        assert!(matches!(
+            certify_regular(&k, &cone, -0.5, None).unwrap(),
+            Regularity::Folds { largest } if largest < 1e-6
+        ));
     }
 }

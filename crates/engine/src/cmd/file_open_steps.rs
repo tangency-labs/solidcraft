@@ -5,12 +5,13 @@
 //! place as `doc.open` does. The result is the same design, evaluated the same way: each step
 //! moves a copy's history marker one feature on, so the evaluation reuses every result before it.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::{Document, FeatureKind, Model, Visibility};
 
-use super::{Sheets, opened_design, read_design};
+use super::{OpenChecks, opened_design, read_design};
 use crate::params::bool_;
 use crate::{Result, Session};
 
@@ -30,12 +31,17 @@ pub struct OpenSteps {
     stop: usize,
     /// The model came from the file and needs no evaluation.
     adopted: bool,
-    /// Whether a signature check was asked for, and (when it was) its result, made on the worker
-    /// so landing the design does not hash its payloads on the window thread.
-    verify: bool,
-    checked: Option<Option<solidcraft_io::ProvenanceReport>>,
+    /// Signature and link checks run on the open worker.
+    checked: OpenChecks,
+    /// What reading the bodies of linked designs said, of a design saved without them.
+    linked: Vec<String>,
+    /// Whether the design's saves keep the bodies of linked designs ([`Session::linked_bodies`]).
+    linked_bodies: bool,
     /// The drawings' lines the file keeps, none for a signed file (as its model cache).
-    sheets: Sheets,
+    sheets: BTreeMap<u64, Arc<[u8]>>,
+    /// The design as a model cache another build computed has it, to show while it is
+    /// evaluated here ([`Self::take_provisional`]).
+    provisional: Option<Session>,
 }
 
 impl OpenSteps {
@@ -48,7 +54,7 @@ impl OpenSteps {
             || solidcraft_io::is_mesh_path(path)
             || solidcraft_io::is_point_cloud_path(path)
             || super::super::drawing_import_command(path).is_some()
-            || ["names", "up"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+            || ["body_index", "names", "up"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
         if other || path.trim().is_empty() || path.len() >= 4096 {
             return Ok(None);
         }
@@ -56,12 +62,31 @@ impl OpenSteps {
         let verify = bool_(p, "verify").unwrap_or(false);
         // Stamped before it is read, as `doc.open` does.
         let disk = solidcraft_io::design_lock::stamp(path);
-        let (mut doc, saved, sheets) = read_design(&mut Session::default(), path)?;
+        // One reading of the file gives the document, the model, whether it is signed, its
+        // provenance records and the signature check, so all describe the same bytes.
+        let file = read_design(&mut Session::default(), path, verify)?;
+        let (mut doc, saved, chain) = (file.doc, file.model, file.chain);
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
-        let signed = solidcraft_io::has_design_provenance(path);
-        let checked = verify.then(|| solidcraft_io::read_design_provenance_file(path));
+        let signed = file.signed;
+        let checked = OpenChecks {
+            report: if verify { file.report } else { None },
+            chain: chain.clone(),
+            link_warning: super::super::design_link::component_link_open_warning(&doc, path),
+        };
         super::super::component_link::resolve_design_links(&mut doc, Some(path));
+        let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
+        let linked = super::super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, which);
+        // A cache another build computed is shown while the design is evaluated, as `doc.open`
+        // gives it; never for a signed file, whose signature does not cover a cache.
+        let provisional =
+            file.stale.as_ref().filter(|_| !file.signed).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(|provisional| {
+                let mut provisional = provisional.located_with(Some(path), chain.clone());
+                provisional.disk = disk;
+                provisional
+            });
+        drop(file.stale);
+        let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
         let visibility = std::mem::take(&mut doc.visibility);
@@ -81,11 +106,19 @@ impl OpenSteps {
             stop,
             adopted: adopted.is_some(),
             model: adopted.unwrap_or_else(|| under(validation)),
-            verify,
             checked,
-            sheets: if signed { Sheets::new() } else { sheets },
+            linked,
+            linked_bodies,
+            sheets: file.sheets,
+            provisional,
         };
         Ok(Some(steps))
+    }
+
+    /// The design as the file's model cache from another build has it ([`Session::provisional`]),
+    /// to show while this build evaluates it: once, and only when the file keeps such a cache.
+    pub fn take_provisional(&mut self) -> Option<Session> {
+        self.provisional.take()
     }
 
     /// The file being opened.
@@ -103,13 +136,20 @@ impl OpenSteps {
         self.next >= self.stop
     }
 
-    /// The STEP text the next feature imports, when it is an import that is not suppressed: a
-    /// caller can read it in parts first (`kernel::StepReading`), and while it holds that
-    /// reading's result the step finds the file read.
+    /// The STEP text of the next feature when it imports the whole file and is not suppressed.
     pub fn next_import(&self) -> Option<Arc<str>> {
+        self.next_import_selection().and_then(|(text, index)| index.is_none().then_some(text))
+    }
+
+    /// The STEP text the next feature imports, when it is an import that is not suppressed, with
+    /// the body occurrence it selects: a caller can read it in parts first
+    /// (`kernel::StepReading::new_selection`), and while it holds that reading's result the step
+    /// finds the file read.
+    pub fn next_import_selection(&self) -> Option<(Arc<str>, Option<usize>)> {
         let f = self.doc.features.get(self.next).filter(|_| !self.done())?;
         match &f.kind {
-            FeatureKind::Import { step, .. } if !f.suppressed => Some(step.clone()),
+            // An import kept as records has no STEP text to read first.
+            FeatureKind::Import { step, records: None, body_index, .. } if !f.suppressed => Some((step.clone(), *body_index)),
             _ => None,
         }
     }
@@ -139,9 +179,10 @@ impl OpenSteps {
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
         }
-        let mut opened = Session::with_model(self.doc, self.visibility, self.model).located(Some(&self.path));
+        let mut opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
+            .located_with(Some(&self.path), self.checked.chain.clone());
         opened.drawing_scenes.filed = self.sheets;
-        opened_design(s, opened, &self.path, self.read_only, self.disk, self.verify, self.checked)
+        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked)
     }
 }
 

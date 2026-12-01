@@ -22,6 +22,7 @@
 //! | `largest_curvature_toward_ball` (private) | `sm_LargestCurvatureTowardBall`    |
 //! | `solve4` (private)         | `sm_Solve4`                                       |
 //! | `ball_section_at` (private) | `sm_BallSectionAt`                               |
+//! | `solve_section` (private)  | none (`sm_BallSectionAt`'s solves, wrapping a closed base's seam) |
 //! | `regular_at` (private)     | `sm_RegularAt`                                    |
 //!
 //! Deviations: the solver's virtuals are a match on the session's concrete solver
@@ -37,24 +38,55 @@
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 use crate::blend::fillet_executive::session::SolverObject;
-use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
-use crate::curve::curve::Curve;
-use crate::error::{Result, SolidError};
+use crate::blend::fillet_solver::p1::{
+    FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
+};
+use crate::curve::curve::{Curve, CurveKind};
+use crate::error::blend::{BlendFailure, SolverFailure};
+use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep};
 
 const OP: &str = "blend::fillet_executive::session::ball_regular";
+
+/// The caller's solver without an offset surface it reads
+/// ([`SolverFailure::OffsetSurfaceMissing`]): the solver is the caller's, passed in through
+/// the public entry points, so its state is the caller's input. Status
+/// `SM_ERR_NULL_POINTER`, the fork's `NER`, as the phrase cause it replaces had.
+fn offset_surface_missing() -> SolidError {
+    Failure::new(
+        OP,
+        BlendFailure::Solver(SolverFailure::OffsetSurfaceMissing),
+    )
+    .with_status(SM_ERR_NULL_POINTER)
+    .into_error()
+}
+
+/// A reviewed defect: [`judge_ball_at`] reads an offset surface of the solver after checking
+/// both are there, and nothing between removes one (status `SM_ERR_NULL_POINTER`, the fork's
+/// `NER`, as the phrase cause it replaces had).
+fn surfaces_checked() -> SolidError {
+    Failure::new(
+        OP,
+        BlendFailure::Defect {
+            why: "both offset surfaces of the solver are checked present before the station reads one, and setting its offsets removes none",
+        },
+    )
+    .with_status(SM_ERR_NULL_POINTER)
+    .into_error()
+}
 
 /// `lSteps`: the sections along the edge.
 const STEPS: usize = 32;
@@ -92,6 +124,15 @@ pub enum BallCheck {
     NotEnclosed,
     /// `SM_BS_REGRESSIVE`: a point of the section is not progressive (`f_tt <= 0`).
     Regressive,
+    /// Not the fork's (#16768): no section of the ball is found at any station along the
+    /// edge, and one of its faces is as wide as the ball by its definition, its offset by the
+    /// ball collapsed
+    /// ([`ball_as_wide_as_a_face_along_the_edge`](crate::blend::fillet_exact::ball_as_wide_as_a_face_along_the_edge)).
+    Collapsed,
+    /// Not the fork's (#16768): as [`BallCheck::Collapsed`], but sections of the ball are
+    /// found at some stations, none of them judged (a singular face jet, contacts that meet):
+    /// the face's offset collapses all the same, by its definition.
+    CollapsedUnjudged,
 }
 
 /// `SmBallStation`: the rolling ball's local regularity at a station of a blend.
@@ -216,7 +257,8 @@ pub fn ball_law(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> Result
 ///
 /// # Errors
 ///
-/// A missing offset surface (`BlendFailure::Missing`; the fork dereferences it).
+/// A missing offset surface ([`SolverFailure::OffsetSurfaceMissing`], status
+/// `SM_ERR_NULL_POINTER`; the fork dereferences it).
 pub fn set_ball_radius(solver: &mut SolverObject, radius: f64) -> Result<bool> {
     let (radii, base): (&mut [f64; 2], &mut FilletSolver) = match solver {
         SolverObject::ConstantRadius(s) => (&mut s.fillet_radii, &mut s.solver),
@@ -226,9 +268,7 @@ pub fn set_ball_radius(solver: &mut SolverObject, radius: f64) -> Result<bool> {
     *radii = [radius, radius];
     let orientations = base.orientations;
     for (rail, orientation) in orientations.into_iter().enumerate() {
-        let slot = base
-            .surface_mut(rail)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+        let slot = base.surface_mut(rail)?.ok_or_else(offset_surface_missing)?;
         slot.surface.set_offset_distance(radius * orientation);
     }
     Ok(true)
@@ -256,6 +296,9 @@ struct FaceJet {
     l: f64,
     m: f64,
     nn: f64,
+    /// The jet of an edge support: its base is singular across the fan, so the curvature
+    /// toward the centre is the curve's ([`edge_curvature_toward_ball`]).
+    edge: bool,
 }
 
 /// `D[i][j]` of an evaluation, `Vec3::UNDEF` where it is missing.
@@ -332,7 +375,69 @@ fn face_jet_at(k: &Kernel, surface: &Surface, uv: Point2, centre: Vec3) -> Resul
         l: suu.dot(n),
         m: suv.dot(n),
         nn: svv.dot(n),
+        edge: false,
     }))
+}
+
+/// The jet of `surface` at `uv` for the ball `centre`: [`face_jet_at`], or for an edge support
+/// (`onto_edge`: an offset over a base singular across the fan, so no jet at its pole) the pipe's
+/// jet moved in onto the edge. The pipe's point at `uv` is the centre, so its normal points from
+/// the edge to the centre whatever the offset's sign.
+fn support_jet(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    centre: Vec3,
+    onto_edge: bool,
+) -> Result<Option<FaceJet>> {
+    let SurfaceKind::OffsetSurface(off) = surface.kind() else {
+        return face_jet_at(k, surface, uv, centre);
+    };
+    if !onto_edge {
+        return face_jet_at(k, surface, uv, centre);
+    }
+    let foot = surface.evaluate_point(k, uv)?;
+    let Some(p) = face_jet_at(k, off.base_surface(), uv, centre * 2.0 - foot)? else {
+        return Ok(None);
+    };
+    let d = off.offset_distance().abs();
+    let su = p.su - p.nu * d;
+    let sv = p.sv - p.nv * d;
+    let suu = p.suu - p.nuu * d;
+    let suv = p.suv - p.nuv * d;
+    let svv = p.svv - p.nvv * d;
+    let n = p.n;
+    Ok(Some(FaceJet {
+        s: p.s - n * d,
+        su,
+        sv,
+        suu,
+        suv,
+        svv,
+        n,
+        nu: p.nu,
+        nv: p.nv,
+        nuu: p.nuu,
+        nuv: p.nuv,
+        nvv: p.nvv,
+        e: su.dot(su),
+        f: su.dot(sv),
+        g: sv.dot(sv),
+        l: suu.dot(n),
+        m: suv.dot(n),
+        nn: svv.dot(n),
+        edge: true,
+    }))
+}
+
+/// The curvature toward the centre of an edge jet along its curve: `sv` vanishes there, so
+/// [`largest_curvature_toward_ball`] would divide by zero.
+fn edge_curvature_toward_ball(j: &FaceJet) -> f64 {
+    if j.e >= j.g {
+        j.l / j.e
+    } else {
+        j.nn / j.g
+    }
 }
 
 /// `sm_LargestCurvatureTowardBall`: the largest root `k` of
@@ -418,7 +523,7 @@ fn solve4(a: &[[f64; 4]; 4], b: &[f64; 4]) -> Option<[f64; 4]> {
 /// # Errors
 ///
 /// Those of the law's, the offsets' and the surfaces' evaluations; a missing offset
-/// surface (a `BlendFailure::Missing`).
+/// surface ([`SolverFailure::OffsetSurfaceMissing`], status `SM_ERR_NULL_POINTER`).
 pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> Result<BallStation> {
     let mut station = BallStation::default();
     let law = ball_law(k, solver, pnt)?;
@@ -430,7 +535,7 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let approx_tol = solver.base().this_approx_tol_3d();
     let ops = ops_of(solver);
     if ops.solver().surface(0)?.is_none() || ops.solver().surface(1)?.is_none() {
-        return Err(SolidError::blend_missing(OP, "the solver's offset surface"));
+        return Err(offset_surface_missing());
     }
     station.law = on_edge;
     station.ball = ball;
@@ -448,7 +553,7 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
             let slot = ops
                 .solver_mut()
                 .surface_mut(rail)?
-                .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+                .ok_or_else(surfaces_checked)?;
             *dst = slot.surface.surface.evaluate_point_extending(k, uv)?;
         }
         Ok(on)
@@ -464,10 +569,7 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let mut jets: [Option<FaceJet>; 2] = [None, None];
     let mut offsets = [0.0_f64; 2];
     for rail in 0..2 {
-        let slot = ops
-            .solver()
-            .surface(rail)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+        let slot = ops.solver().surface(rail)?.ok_or_else(surfaces_checked)?;
         let offset: &OffsetSurface = &slot.surface.surface;
         let uv = uvs.get(rail).copied().unwrap_or(Point2::UNDEF);
         let base = offset.base_surface();
@@ -487,7 +589,14 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
         } else {
             on.get(rail).copied().unwrap_or(Point3::UNDEF)
         };
-        let Some(jet) = face_jet_at(k, acting, uv, own)? else {
+        let onto_edge = ops
+            .solver()
+            .rolled_edges
+            .get(rail)
+            .copied()
+            .flatten()
+            .is_some();
+        let Some(jet) = support_jet(k, acting, uv, own, onto_edge)? else {
             return Ok(station);
         };
         // a ball's radius is the solver's there (the law's, or its constant), for both faces
@@ -520,7 +629,11 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let focal = 1.0e-6;
     station.enclosed = BIG_DOUBLE;
     for (jet, &offset) in jets.iter().zip(&offsets) {
-        let kk = largest_curvature_toward_ball(jet);
+        let kk = if jet.edge {
+            edge_curvature_toward_ball(jet)
+        } else {
+            largest_curvature_toward_ball(jet)
+        };
         let margin = 1.0 - offset * kk;
         if margin < station.enclosed {
             station.enclosed = margin;
@@ -630,16 +743,16 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
             } else {
                 cp.cross(e1).unitize()?
             };
-            let phi = f64::atan2(q.dot(e2), q.dot(e1));
+            let phi = det::atan2(q.dot(e2), q.dot(e1));
             // the most of a cos(phi) + b sin(phi) over [0, phi]
             let da = e1.dot(cpp);
             let db = e2.dot(cpp);
             let mut most = da;
-            let at_end = da * phi.cos() + db * phi.sin();
+            let at_end = da * det::cos(phi) + db * det::sin(phi);
             if at_end > most {
                 most = at_end;
             }
-            let star = f64::atan2(db, da);
+            let star = det::atan2(db, da);
             if star > 0.0 && star < phi {
                 most = f64::sqrt(da * da + db * db);
             }
@@ -663,7 +776,18 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
 /// (`fillet_tangent_rollover`), the point dropped is that edge's point nearest the edge
 /// point ([`rolled_edge_point`]), on the face beyond: the edge point lies off that face, and
 /// dropped on its surface extended it may land on another sheet of it (the far side of a
-/// boss), where the solve finds the ball rolling there (#15767).
+/// boss), where the solve finds the ball rolling there (#15767). On a seam of that surface the
+/// point is taken on the side the ball rolls onto (`fillet_tangent_rollover::section_seeds`).
+/// Also not the fork's: with `seam` [`SeamDomain::Wrapped`], a face's surface that closes on
+/// itself in a direction is solved over its natural interval there, wrapping across its seam
+/// (`FilletSolver::seam_domain`), not over that interval extended past the seam, where the
+/// extension is not the closed surface: a contact just past the seam of the face it rolls on
+/// is found on the same surface (#15767). [`SeamDomain::Extended`] solves as the trace does,
+/// the domain extended past the seam: the proposal of a rollover of a round in a blend of
+/// several (`rails_wholly_past`) asks for it: a proposal there that is not accepted after the
+/// trace is refused, and the acceptance refuses a rolled rail that comes within the gap of a
+/// face across its face's edges (as one ending on such a face does), so wrapping would refuse
+/// rails rolled across a seam that the rollover recovery after the trace builds on main.
 ///
 /// [`rolled_edge_point`]: crate::blend::fillet_tangent_rollover::rolled_edge_point
 pub(crate) fn ball_section_at(
@@ -673,17 +797,19 @@ pub(crate) fn ball_section_at(
     edge_curve: &Curve,
     t: f64,
     guess: Option<&TsectPnt>,
+    seam: SeamDomain,
 ) -> Result<Option<TsectPnt>> {
+    k.work_counters.add_ball_section();
     let ops = ops_of(solver);
     let bases: [Surface; 2] = {
         let s0 = ops
             .solver()
             .surface(0)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+            .ok_or_else(offset_surface_missing)?;
         let s1 = ops
             .solver()
             .surface(1)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+            .ok_or_else(offset_surface_missing)?;
         [
             s0.surface.base_surface().clone(),
             s1.surface.base_surface().clone(),
@@ -708,51 +834,91 @@ pub(crate) fn ball_section_at(
     // where a ball of radius 0 touches each face: the edge's point, or for a rail rolled over a
     // smooth far edge of its face (`fillet_tangent_rollover`) that edge's point nearest it, on
     // the face beyond
-    let mut seeds = [point; 2];
-    let tangency = ops.solver().tangency_tolerance;
-    for (rail, seed) in seeds.iter_mut().enumerate() {
-        let Some(onto) = ops.solver().rolled_faces.get(rail).copied().flatten() else {
-            continue;
-        };
-        let Some(own) = ops.solver().edgeuse(rail)? else {
-            continue;
-        };
-        let Some(from) = eu::face(target, own)? else {
-            continue;
-        };
-        if let Some(p) = crate::blend::fillet_tangent_rollover::rolled_edge_point(
-            k, target, from, onto, point, tangency,
-        )? {
-            *seed = p;
-        }
-    }
+    let seeds =
+        crate::blend::fillet_tangent_rollover::section_seeds(k, target, ops.solver(), point)?;
     let mut guesses = [Point2::UNDEF; 2];
     let mut dropped = true;
-    for (((base, domain), g), seed) in bases
+    for (rail, (((base, domain), g), seed)) in bases
         .iter()
         .zip(&domains)
         .zip(guesses.iter_mut())
         .zip(seeds)
+        .enumerate()
     {
         if !dropped {
             break;
         }
-        let drop = base.drop_point::<NoObject>(k, seed, domain, &DropPointOptions::default())?;
+        let fan = ops
+            .solver()
+            .rolled_edges
+            .get(rail)
+            .copied()
+            .flatten()
+            .map(|rolled| rolled.fan);
+        if let Some(guess) =
+            crate::blend::fillet_standard_solver::p2::edge_support_guess(k, base, fan, seed.point)?
+        {
+            *g = guess;
+            continue;
+        }
+        let drop = base.drop_point::<NoObject>(
+            k,
+            seed.point,
+            domain,
+            &DropPointOptions {
+                tgt_seam_side: seed.seam_side,
+                ..DropPointOptions::default()
+            },
+        )?;
         dropped = drop.success;
         *g = drop.result_uv;
     }
+    // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
+    // base across its seam, as a contact just past the seam lies on the same surface, where the
+    // domain extended past the seam is no longer it; the solver's own flag back after, whatever
+    // the solves did
+    let saved = ops.solver().seam_domain;
+    ops.solver_mut().seam_domain = seam;
+    let solved = solve_section(
+        ops,
+        k,
+        target,
+        (point, normal),
+        &domains,
+        dropped.then_some(guesses),
+        guess,
+    );
+    ops.solver_mut().seam_domain = saved;
+    solved
+}
+
+/// [`ball_section_at`]'s plane solves through `plane` (its point and normal) on `domains`: from
+/// `guesses` (the dropped seeds), and where that finds none, from `guess`'s contacts.
+///
+/// # Errors
+/// Those of the solves.
+fn solve_section(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    target: &mut Brep,
+    (point, normal): (Point3, Vec3),
+    domains: &[Extent2d; 2],
+    guesses: Option<[Point2; 2]>,
+    guess: Option<&TsectPnt>,
+) -> Result<Option<TsectPnt>> {
+    let [d0, d1] = domains;
     let mut found = false;
     let mut section = TsectPnt::new();
-    if dropped {
+    if let Some([g0, g1]) = guesses {
         found = ops.point_on_plane_solve(
             k,
             Some(&mut *target),
             point,
             normal,
-            &domains[0],
-            &domains[1],
-            guesses[0],
-            guesses[1],
+            d0,
+            d1,
+            g0,
+            g1,
             &mut section,
         )?;
     }
@@ -764,8 +930,8 @@ pub(crate) fn ball_section_at(
                 Some(&mut *target),
                 point,
                 normal,
-                &domains[0],
-                &domains[1],
+                d0,
+                d1,
                 g.uv_pos(SrfIndex::First),
                 g.uv_pos(SrfIndex::Second),
                 &mut section,
@@ -807,7 +973,15 @@ fn regular_at(
     }
     let mut found = false;
     let result = (|| -> Result<()> {
-        if let Some(pnt) = ball_section_at(k, target, solver, edge_curve, t, near.0.as_ref())? {
+        if let Some(pnt) = ball_section_at(
+            k,
+            target,
+            solver,
+            edge_curve,
+            t,
+            near.0.as_ref(),
+            SeamDomain::Wrapped,
+        )? {
             found = true;
             let judged = judge_ball_at(k, solver, &pnt);
             near.0 = Some(pnt);
@@ -830,11 +1004,11 @@ fn regular_at(
 
 /// `SmFilletSolver::BallIsRegular`: whether this solver's rolling ball is regular along
 /// its edge (judged at the middles of 32 equal steps of the edge's parameter, each
-/// margin then minimized about its least section by golden section), and where it is
-/// not, the station that fails with the radius that works (`works`): for a constant
-/// ball its largest regular radius by bisection, least along the edge; for a law the
-/// radius where it first stops being regular. A [`BallCheck::Regular`] station where
-/// none fails.
+/// margin then minimized about its least section by golden section, unless the section
+/// moves rigidly along the edge, #21435), and where it is not, the station that fails
+/// with the radius that works (`works`): for a constant ball its largest regular radius
+/// by bisection, least along the edge; for a law the radius where it first stops being
+/// regular. A [`BallCheck::Regular`] station where none fails.
 ///
 /// `target` holds the solver's edge use.
 ///
@@ -858,10 +1032,17 @@ pub fn ball_is_regular(
     let Some(edgeuse) = base.edgeuse(0)? else {
         return Ok(first);
     };
-    let edge_id = eu::edge(target, edgeuse)?
-        .ok_or_else(|| SolidError::blend_missing(OP, "the edge use's edge"))?;
+    let edge_id = eu::edge(target, edgeuse)?.ok_or_else(|| {
+        SolidError::blend_at(
+            OP,
+            BlendFailure::EdgeUseWithoutEdge,
+            EntityRef::Edgeuse(edgeuse),
+        )
+    })?;
     let curve = edge::evaluation_curve(target, edge_id)?
-        .ok_or_else(|| SolidError::blend_missing(OP, "the edge's curve"))?
+        .ok_or_else(|| {
+            SolidError::blend_at(OP, BlendFailure::EdgeWithoutCurve, EntityRef::Edge(edge_id))
+        })?
         .clone();
     let ivl = edge::interval(target, edge_id)?;
     let closed = edge::is_closed(target, edge_id)?;
@@ -1084,7 +1265,73 @@ pub fn ball_is_regular(
         return Ok(first);
     }
 
-    // every section regular: each margin's least between the sections about its least one
+    // (#16768) no station judged (no section of the ball found, a pole, a singular face jet,
+    // or contacts that meet at every one) proves nothing by itself: such an edge goes on to
+    // be built, as before. It is refused only where the faces prove in closed form why no
+    // ball rolls: one face is as wide as the ball by its definition (an analytic cylinder,
+    // sphere or torus of the ball's radius, a surface of revolution that is one, or a round
+    // of one ball of that radius), so its
+    // offset, the surface the ball's centre rolls on, collapses over the whole face. Any other
+    // face is not judged so
+    if rolls && !ts.is_empty() && margins[0].iter().all(|&m| m >= BIG_DOUBLE) {
+        let (_, on_edge) = rolls_a_ball(solver);
+        if !on_edge {
+            let radius = ball_law(k, solver, &TsectPnt::new())?.r[0];
+            if radius > EFF_ZERO
+                && crate::blend::fillet_exact::ball_as_wide_as_a_face_along_the_edge(
+                    ops_of(solver),
+                    k,
+                    target,
+                    radius,
+                )?
+            {
+                // no radius is named: sections found at radii a hair under it are the offset's
+                // collapsed loop, not a ball that rolls along the edge
+                // a section found at some station (the last one found is kept in `near`)
+                // that was not judged, or none found at all
+                let check = if near.0.is_some() {
+                    BallCheck::CollapsedUnjudged
+                } else {
+                    BallCheck::Collapsed
+                };
+                return Ok(BallStation {
+                    check,
+                    radius,
+                    fits: radius,
+                    ..BallStation::default()
+                });
+            }
+            // The same proof for a ball wider than a face: an analytic cylinder, sphere or
+            // torus of a radius less than the ball's with the ball on its inner side curves
+            // toward the ball more than the ball does at every point, so no ball of that
+            // radius touches it without cutting into it, and none rolls along the edge (the
+            // stations found none). A radius below the face's fits it.
+            if radius > EFF_ZERO {
+                if let Some(width) =
+                    crate::blend::fillet_exact::ball_wider_than_a_face_along_the_edge(
+                        ops_of(solver),
+                        k,
+                        target,
+                        radius,
+                    )?
+                {
+                    return Ok(BallStation {
+                        check: BallCheck::NotEnclosed,
+                        radius,
+                        works: width,
+                        fits: width,
+                        ..BallStation::default()
+                    });
+                }
+            }
+        }
+    }
+
+    // every section regular: each margin's least between the sections about its least one,
+    // unless every section is the same one moved along the edge
+    if section_moves_rigidly(solver, &curve)? {
+        return Ok(first);
+    }
     for (m, marg) in margins.iter().enumerate() {
         let mut least_idx = 0;
         for j in 1..ts.len() {
@@ -1181,6 +1428,76 @@ pub fn ball_is_regular(
     Ok(first)
 }
 
+/// Whether the solver's ball section is one section moved along its edge (#21435): a constant
+/// ball with no rail rolled onto another face, on two analytic faces that the edge's motion
+/// carries onto themselves. A straight edge moves along its line: planes along it and cylinders
+/// whose axes run along it. A circular edge turns about its axis: planes square to it, and
+/// cylinders, cones, spheres and tori about it. Each margin [`ball_is_regular`] judges is then
+/// the same at every section, so no section between its stations is lower.
+///
+/// # Errors
+/// Those of the solver's surfaces.
+fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    let base = solver.base();
+    if !rolls
+        || on_edge
+        || base.rolled_faces.iter().any(Option::is_some)
+        || base.rolled_edges.iter().any(Option::is_some)
+    {
+        return Ok(false);
+    }
+    // a line moves along `dir`; a circle turns about the axis through `centre` along `dir`
+    let (centre, dir, turns) = match curve.kind() {
+        CurveKind::Line(line) => {
+            let (point, vector) = line.is_line();
+            (point, vector, false)
+        }
+        CurveKind::Ellipse(e) if e.radius_x == e.radius_y => {
+            (e.position.origin(), e.position.z_axis(), true)
+        }
+        _ => return Ok(false),
+    };
+    let Ok(dir) = dir.unitize() else {
+        return Ok(false);
+    };
+    // the axes' positions to the resolution their directions are judged to
+    let tol = EFF_ZERO * (1.0 + centre.distance(Point3::ZERO));
+    let off_axis = |p: Point3| {
+        let w = p - centre;
+        (w - dir * w.dot(dir)).length()
+    };
+    let along = |axis: Vec3| axis.cross(dir).length() <= EFF_ZERO;
+    for rail in 0..2 {
+        let Some(slot) = base.surface(rail)? else {
+            return Ok(false);
+        };
+        let carried = match (slot.surface.base_surface().kind(), turns) {
+            (SurfaceKind::Plane(p), false) => p.evaluate_normal().dot(dir).abs() <= EFF_ZERO,
+            (SurfaceKind::Plane(p), true) => along(p.evaluate_normal()),
+            (SurfaceKind::Cone(c), false) => {
+                c.is_cylinder() && along(c.canonical().origin.z_axis())
+            }
+            (SurfaceKind::Cone(c), true) => {
+                let frame = c.canonical().origin;
+                along(frame.z_axis()) && off_axis(frame.origin()) <= tol
+            }
+            (SurfaceKind::Sphere(sphere), true) => {
+                off_axis(sphere.base().position().origin()) <= tol
+            }
+            (SurfaceKind::Torus(torus), true) => {
+                let frame = torus.base().position();
+                along(frame.z_axis()) && off_axis(frame.origin()) <= tol
+            }
+            _ => false,
+        };
+        if !carried {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1204,5 +1521,255 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         ];
         assert!(solve4(&s, &[1.0; 4]).is_none());
+    }
+
+    /// The support of a circle of radius 7 at z 10 over the fan from `normals`, and its pipe.
+    fn circle_support(k: &Kernel, normals: [Vec3; 2]) -> (Surface, Surface) {
+        use crate::blend::edge_support::edge_support;
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent1d::Extent1d;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = Extent1d::from_min_max(0.0, 360.0);
+        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0)
+            .unwrap()
+            .unwrap();
+        let base = e.surface.clone();
+        let pipe: Surface = OffsetSurface::new(
+            k,
+            e.offset,
+            base.clone_for_evaluation().unwrap(),
+            false,
+            SS_UNKNOWN,
+        )
+        .unwrap()
+        .into();
+        (base, pipe)
+    }
+
+    /// The tube angle (radians) of an edge jet's normal about the circle of radius 7 at z 10.
+    fn tube_angle(j: &FaceJet) -> f64 {
+        let planar = Vec3::new(j.s.x, j.s.y, 0.0).unitize().unwrap();
+        let n_radial = j.n.dot(planar);
+        det::atan2(j.n.z, n_radial)
+    }
+
+    /// An edge support's jet at fan parameters 0.25, 0.5 and 0.75 (u its middle) lies on its
+    /// circle, its normal is the pipe's, and its curvature toward the centre is `-cos(a) / 7`.
+    #[test]
+    fn an_edge_support_s_jet_lies_on_its_circle_with_the_pipe_s_normal() {
+        let k = Kernel::default();
+        let (base, pipe) = circle_support(&k, [Vec3::Z, Vec3::X]);
+        let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let u = 0.5 * (domain.min().x + domain.max().x);
+        for fraction in [0.25, 0.5, 0.75] {
+            let v = domain.min().y + fraction * (domain.max().y - domain.min().y);
+            let uv = Point2::new(u, v);
+            let centre = pipe.evaluate_point(&k, uv).unwrap();
+            let jet = support_jet(&k, &base, uv, centre, true).unwrap().unwrap();
+            assert!(jet.edge);
+            assert!(((jet.s.x * jet.s.x + jet.s.y * jet.s.y).sqrt() - 7.0).abs() < 1e-9);
+            assert!((jet.s.z - 10.0).abs() < 1e-9);
+            assert!(((centre - jet.s) - jet.n * 10.0).length() < 1e-9);
+            let kk = edge_curvature_toward_ball(&jet);
+            assert!((kk + det::cos(tube_angle(&jet)) / 7.0).abs() < 1e-9);
+            assert!(1.0 - 10.0 * kk > 0.0);
+        }
+    }
+
+    /// A fan bending toward the ball by 30 degrees (tube angles 90 to 120) has its middle at 105
+    /// degrees, so its margin is `1 + 10 cos(105) / 7`.
+    #[test]
+    fn an_edge_bending_toward_the_ball_leaves_a_smaller_margin() {
+        let k = Kernel::default();
+        let bend = Vec3::new(-0.5, 0.0, 3.0_f64.sqrt() / 2.0);
+        let (base, pipe) = circle_support(&k, [Vec3::Z, bend]);
+        let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let uv = Point2::new(
+            0.5 * (domain.min().x + domain.max().x),
+            0.5 * (domain.min().y + domain.max().y),
+        );
+        let centre = pipe.evaluate_point(&k, uv).unwrap();
+        let jet = support_jet(&k, &base, uv, centre, true).unwrap().unwrap();
+        let a = tube_angle(&jet);
+        assert!((a - 105.0_f64.to_radians()).abs() < 1e-9);
+        let kk = edge_curvature_toward_ball(&jet);
+        assert!((kk + det::cos(a) / 7.0).abs() < 1e-9);
+        let margin = 1.0 - 10.0 * kk;
+        assert!((margin - (1.0 + 10.0 * det::cos(105.0_f64.to_radians()) / 7.0)).abs() < 1e-9);
+        assert!(margin > 0.0);
+    }
+
+    /// The wall of the cylinder of `radius` about `(cx, cy)`, 15 tall along z, its circle
+    /// starting at `seam_deg` (a swept arc, as SolidCraft's cylinders), with its offset sign: the
+    /// one that moves the wall away from its axis.
+    fn wall(k: &mut Kernel, cx: f64, cy: f64, radius: f64, seam_deg: f64) -> (Surface, f64) {
+        use crate::surface::surface::SurfaceKind;
+        let circle = Curve::from(
+            crate::primitive::api_curves::create_arc(
+                Point3::new(cx, cy, 0.0),
+                radius,
+                seam_deg - 360.0,
+                seam_deg,
+            )
+            .unwrap(),
+        );
+        let b = crate::sweep::api_brep::create_linear_sweep(
+            k,
+            &[Some(&circle)],
+            Vec3::new(0.0, 0.0, 1.0),
+            15.0,
+            true,
+        )
+        .unwrap();
+        // the wall's surface, on its own (not owned by the face)
+        let mut surface = b
+            .face_list()
+            .iter()
+            .find_map(|&f| {
+                let s = crate::topology::face::p2::surface(&b, f).unwrap()?;
+                matches!(s.kind(), SurfaceKind::Cone(_)).then(|| s.clone_for_evaluation().unwrap())
+            })
+            .unwrap();
+        surface.set_owner(None);
+        let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+        let uv = domain.evaluate(0.5, 0.5);
+        let p = surface.evaluate_point(k, uv).unwrap();
+        let n = surface
+            .evaluate_normal(k, uv, Side::Left, Side::Left)
+            .unwrap();
+        let outward = (p - Point3::new(cx, cy, p.z)).dot(n);
+        (surface, if outward > 0.0 { 1.0 } else { -1.0 })
+    }
+
+    /// SolidCraft #17345's lobes (ø82 at (40, 0), ø60 at (-20, 15), each with its seam at 35.13
+    /// deg about its axis): the R10 ball along their crossing near (8.036, 25.677) touches the
+    /// ø60 wall at 41.16 deg about its axis, 6 deg past its seam, where the wall's domain ends.
+    /// The ball's section there is found on the same closed surface across its seam, on either
+    /// rail (the solve's own first surface, and the second the solver sets up), at the closed
+    /// form's contacts: on each wall towards the ball's centre (10.115, 41.327), its distances
+    /// 51 and 40 from the centres. Before, the solve stopped at the domain's end: its contact on
+    /// the ø60 wall was the seam's point (4.536, 32.262), not the ball's.
+    #[test]
+    fn a_ball_section_past_a_closed_surface_s_seam_is_found_across_it() {
+        use crate::blend::fillet_custom_solver::{
+            ConstantRadiusAssistedFs, OffsetSurface as SolverOffset, SurfaceId,
+        };
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        let mut k = Kernel::default();
+        let seam = 0.6131_f64.to_degrees();
+        let r = 10.0;
+        let lobes = [((-20.0, 15.0), 30.0), ((40.0, 0.0), 41.0)];
+        // the crossing on the ball's side and the ball's centre, in closed form
+        let cross = |(a, ra): ((f64, f64), f64), (b, rb): ((f64, f64), f64)| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let d = (dx * dx + dy * dy).sqrt();
+            let along = (d * d + ra * ra - rb * rb) / (2.0 * d);
+            let h = (ra * ra - along * along).sqrt();
+            let (ux, uy) = (dx / d, dy / d);
+            (a.0 + ux * along - uy * h, a.1 + uy * along + ux * h)
+        };
+        let p = cross(lobes[0], lobes[1]);
+        assert!(
+            (p.0 - 8.03584).abs() < 1e-4 && (p.1 - 25.67669).abs() < 1e-4,
+            "{p:?}"
+        );
+        let centre = cross((lobes[0].0, lobes[0].1 + r), (lobes[1].0, lobes[1].1 + r));
+        assert!((centre.0 - 10.115).abs() < 1e-3 && (centre.1 - 41.327).abs() < 1e-3);
+        let contact = |((cx, cy), radius): ((f64, f64), f64)| {
+            let (dx, dy) = (centre.0 - cx, centre.1 - cy);
+            let l = (dx * dx + dy * dy).sqrt();
+            Point3::new(cx + radius * dx / l, cy + radius * dy / l, 7.5)
+        };
+        // the premise: the ø60 contact lies past that wall's seam
+        let small = contact(lobes[0]);
+        let angle = det::atan2(small.y - 15.0, small.x + 20.0).to_degrees();
+        assert!(angle > seam + 5.0 && angle < seam + 7.0, "{angle}");
+        let edge = Curve::from(
+            crate::primitive::api_curves::create_line_segment(
+                Point3::new(p.0, p.1, 0.0),
+                Point3::new(p.0, p.1, 15.0),
+            )
+            .unwrap(),
+        );
+        let walls = lobes.map(|((cx, cy), radius)| wall(&mut k, cx, cy, radius, seam));
+        for first in [0, 1] {
+            let order = [first, 1 - first];
+            let mut surfaces = Vec::new();
+            let mut signs = [0.0; 2];
+            for (rail, &lobe) in order.iter().enumerate() {
+                let (surface, sign) = &walls[lobe];
+                let mut s = SolverOffset::new(
+                    &k,
+                    sign * r,
+                    surface.clone_for_evaluation().unwrap(),
+                    SurfaceId::Free(rail as u32),
+                    SS_UNKNOWN,
+                )
+                .unwrap();
+                s.set_allow_extension(true);
+                surfaces.push(Some(s));
+                signs[rail] = *sign;
+            }
+            let s1 = surfaces.pop().unwrap();
+            let s0 = surfaces.pop().unwrap();
+            let fs = ConstantRadiusAssistedFs::from_parts(
+                1e-6,
+                30.0_f64.to_radians(),
+                2.0_f64.to_radians(),
+                [r, r],
+                [s0, s1],
+                signs,
+                [None, None],
+            );
+            let mut solver = SolverObject::ConstantRadius(Box::new(fs));
+            let mut target = crate::sweep::api_brep::create_linear_sweep(
+                &mut k,
+                &[Some(&edge)],
+                Vec3::new(1.0, 0.0, 0.0),
+                1.0,
+                false,
+            )
+            .unwrap();
+            let t = edge.natural_interval().evaluate(0.5);
+            let section = ball_section_at(
+                &k,
+                &mut target,
+                &mut solver,
+                &edge,
+                t,
+                None,
+                SeamDomain::Wrapped,
+            )
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "ø60 on rail {}: no section",
+                    order.iter().position(|&l| l == 0).unwrap()
+                )
+            });
+            assert!(
+                ops_of(&mut solver).solver().seam_domain == SeamDomain::Extended,
+                "the flag is restored"
+            );
+            for (rail, &lobe) in order.iter().enumerate() {
+                let uv = section.uv_pos(if rail == 0 {
+                    SrfIndex::First
+                } else {
+                    SrfIndex::Second
+                });
+                let got = walls[lobe].0.evaluate_point(&k, uv).unwrap();
+                let want = contact(lobes[lobe]);
+                assert!(
+                    got.distance(want) < 1e-6,
+                    "first {first} rail {rail}: {got:?} vs {want:?}"
+                );
+            }
+        }
     }
 }

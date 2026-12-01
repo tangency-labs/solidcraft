@@ -1,14 +1,12 @@
 //! Canvases and decals: the design's reference images. With the GPU viewport they are textured
 //! quads in the 3D pass (the model hides them); the CPU viewport draws them over its image.
 
-use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{Color32, Mesh, Shape, TextureHandle, TextureId, pos2};
-use solidcore_record::Vec2;
-use solidcraft_engine::doc::canvas::Canvas;
+use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
 
 use crate::SolveApp;
 use crate::gpu::GpuImage;
@@ -19,11 +17,17 @@ const MAX_SIDE: u32 = 2048;
 /// Grid cells per side, so perspective views bend the image only slightly (CPU path).
 const CELLS: usize = 8;
 
-/// Decoded pixels: (data length they came from, version, size, RGBA).
-type Decoded = (usize, u64, [u32; 2], Arc<Vec<u8>>);
+/// Decoded pixels: (version, size, RGBA).
+type Decoded = (u64, [u32; 2], Arc<Vec<u8>>);
+
+struct Cached {
+    /// Retain the immutable source so its allocation cannot be reused for a different picture.
+    data: Blob,
+    decoded: Option<Decoded>,
+}
 
 thread_local! {
-    static PIXELS: RefCell<HashMap<u64, Option<Decoded>>> = RefCell::new(HashMap::new());
+    static PIXELS: RefCell<HashMap<u64, Cached>> = RefCell::new(HashMap::new());
     /// egui textures for the CPU path, by canvas id, with the version they hold.
     static TEX: RefCell<HashMap<u64, (u64, TextureHandle)>> = RefCell::new(HashMap::new());
     static VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -41,21 +45,21 @@ fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
 fn pixels(c: &Canvas) -> Option<Decoded> {
     PIXELS.with(|m| {
         let mut m = m.borrow_mut();
-        if let Some(d) = m.get(&c.id)
-            && d.as_ref().is_none_or(|d| d.0 == c.data.len())
+        if let Some(cached) = m.get(&c.id)
+            && std::ptr::eq(cached.data.as_bytes(), c.bytes())
         {
-            return d.clone();
+            return cached.decoded.clone();
         }
-        let d = c.bytes().and_then(|b| decode_reference(&b)).map(|i| {
+        let d = decode_reference(c.bytes()).map(|i| {
             let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
             let rgba = i.to_rgba8();
             let v = VERSION.with(|v| {
                 v.set(v.get() + 1);
                 v.get()
             });
-            (c.data.len(), v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
+            (v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
         });
-        m.insert(c.id, d.clone());
+        m.insert(c.id, Cached { data: c.data.clone(), decoded: d.clone() });
         d
     })
 }
@@ -66,6 +70,44 @@ fn forget_removed(app: &SolveApp) {
     TEX.with(|t| t.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
 }
 
+/// Canvas `c` is drawn: shown, in play at the timeline's position, and not hidden by an Isolate.
+/// An Isolate leaves only what was picked, so with the other parts set to Hidden the images go
+/// too, all but the one whose canvas panel is open and a decal on a face of a body still shown
+/// (#24879).
+fn drawn(app: &SolveApp, c: &Canvas) -> bool {
+    use solidcraft_engine::schema::view_navigation::IsolateShow;
+    if !c.visible || app.session.doc.canvas_rolled_back(c) {
+        return false;
+    }
+    let isolated = app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
+    let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
+    !isolated || edited || face_body(app, c).is_some_and(|body| app.session.body_visible(&body))
+}
+
+/// The body whose face canvas `c` lies on, found the way its plane is: by the face's anchor, or
+/// for an older design by the face's name at the picked point. `None` for a canvas on any other
+/// plane, or when the face is gone.
+fn face_body(app: &SolveApp, c: &Canvas) -> Option<String> {
+    use solidcraft_engine::doc::PlaneRef;
+    let state = app.session.model.state();
+    if let Some(anchor) = solidcraft_engine::doc::face_anchor::plane_face_anchor(&c.plane) {
+        return app.session.doc.anchored_body(&state, &anchor.target).map(|b| b.name.clone());
+    }
+    let mut plane = &c.plane;
+    loop {
+        match plane {
+            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
+                plane = base
+            }
+            PlaneRef::Face { at, name: Some(name), anchor: None, .. } => {
+                let hit = solidcraft_engine::doc::naming::locate_face(&state, name, *at)?;
+                return state.bodies.get(hit.body).map(|b| b.name.clone());
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// The visible canvases as GPU quads.
 pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
     forget_removed(app);
@@ -74,20 +116,22 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
         return Vec::new();
     }
     let (vals, _) = doc.param_values();
+    let state = app.session.model.state();
     doc.canvases
         .iter()
-        .filter(|c| c.visible && c.opacity > 0.0)
+        .filter(|c| c.opacity > 0.0 && drawn(app, c))
         .filter_map(|c| {
-            let plane = doc.canvas_plane(&vals, c).ok()?;
-            let (_, version, size, rgba) = pixels(c)?;
-            let corners = c.world_corners(&plane).map(|p| [p.x as f32, p.y as f32, p.z as f32]);
+            // An anchored canvas follows its sketch's points.
+            let corners = doc.canvas_corners(&vals, c, &state).ok()?;
+            let (version, size, rgba) = pixels(c)?;
+            let corners = corners.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
             Some(GpuImage { id: c.id, version, size, rgba, corners, opacity: c.opacity.clamp(0.0, 1.0) as f32 })
         })
         .collect()
 }
 
 fn texture(ctx: &egui::Context, c: &Canvas) -> Option<TextureId> {
-    let (_, version, [w, h], rgba) = pixels(c)?;
+    let (version, [w, h], rgba) = pixels(c)?;
     TEX.with(|t| {
         let mut t = t.borrow_mut();
         if let Some((v, h)) = t.get(&c.id)
@@ -114,19 +158,21 @@ pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj)
         return;
     }
     let (vals, _) = doc.param_values();
-    for c in doc.canvases.iter().filter(|c| c.visible) {
-        let Ok(plane) = doc.canvas_plane(&vals, c) else { continue };
+    let state = app.session.model.state();
+    for c in doc.canvases.iter().filter(|c| drawn(app, c)) {
+        let Ok([bl, br, _, tl]) = doc.canvas_corners(&vals, c, &state) else { continue };
         let Some(tex) = texture(ui.ctx(), c) else { continue };
-        let [bl, br, _, tl] = c.corners();
-        let (u, v) = (br - bl, tl - bl);
+        let arr = |p: solidcore_record::Vec3| [p.x, p.y, p.z];
+        let (corner, u, v) = (arr(bl), arr(br - bl), arr(tl - bl));
         let tint = Color32::from_white_alpha((c.opacity.clamp(0.0, 1.0) * 255.0) as u8);
         let mut mesh = Mesh::with_texture(tex);
         let mut ok = true;
         for j in 0..=CELLS {
             for i in 0..=CELLS {
                 let (s, t) = (i as f64 / CELLS as f64, j as f64 / CELLS as f64);
-                let p: Vec2 = bl + u * s + v * t;
-                let Some(q) = proj.to_screen(plane.to_world(p)) else {
+                // The point on the image's quad, from the kernel.
+                let [x, y, z] = solidcraft_kernel::affine::parallelogram_point(corner, u, v, s, t);
+                let Some(q) = proj.to_screen(solidcore_record::Vec3::new(x, y, z)) else {
                     ok = false;
                     continue;
                 };
@@ -152,6 +198,166 @@ pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj)
 #[cfg(test)]
 mod codec_tests {
     use super::decode_reference;
+
+    #[test]
+    fn design_tabs_keep_their_own_canvas_pixels() {
+        use serde_json::json;
+
+        let picture = |color| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(2, 2, image::Rgba(color)).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            png.into_inner()
+        };
+        let red = picture([255, 0, 0, 255]);
+        let blue = picture([0, 0, 255, 255]);
+        assert_eq!(red.len(), blue.len(), "different pictures of equal byte length reproduce the cache collision");
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(&red), "plane": "XY"})).unwrap();
+        let first = super::gpu_images(&h.app).remove(0);
+        assert_eq!(&first.rgba[..4], &[255, 0, 0, 255]);
+        let first_texture = super::texture(&h.ctx, &h.app.session.doc.canvases[0]).unwrap();
+
+        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(&blue), "plane": "XY"})).unwrap();
+        let second = super::gpu_images(&h.app).remove(0);
+        assert_eq!(first.id, second.id, "each design starts with the same canvas id");
+        assert_eq!(&second.rgba[..4], &[0, 0, 255, 255], "the second tab must show its blue picture");
+        let second_texture = super::texture(&h.ctx, &h.app.session.doc.canvases[0]).unwrap();
+        assert_ne!(first.version, second.version);
+        assert_ne!(first_texture, second_texture);
+
+        h.app.run("view.previous_tab", json!({})).unwrap();
+        let restored = super::gpu_images(&h.app).remove(0);
+        assert_eq!(&restored.rgba[..4], &[255, 0, 0, 255], "returning to the first tab must restore its red picture");
+        assert_ne!(second.version, restored.version);
+        assert_ne!(second_texture, super::texture(&h.ctx, &h.app.session.doc.canvases[0]).unwrap());
+    }
+
+    #[test]
+    fn replaced_canvas_data_retries_a_failed_decode_and_clones_reuse_pixels() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(png.get_ref())})).unwrap();
+        let valid = h.app.session.doc.canvases[0].clone();
+        let mut invalid = valid.clone();
+        invalid.data = vec![0; valid.data.len()].into();
+        assert!(super::pixels(&invalid).is_none());
+        assert!(super::pixels(&invalid.clone()).is_none());
+
+        let (version, size, rgba) = super::pixels(&valid).expect("different data must be decoded after a failure");
+        assert_eq!(size, [2, 2]);
+        assert_eq!(&rgba[..4], &[0, 0, 255, 255]);
+        let (reused_version, _, reused_rgba) = super::pixels(&valid.clone()).unwrap();
+        assert_eq!(version, reused_version, "document clones share the immutable image data");
+        assert!(std::sync::Arc::ptr_eq(&rgba, &reused_rgba));
+    }
+
+    #[test]
+    fn gpu_images_include_canvases_on_model_planes() {
+        use serde_json::json;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        h.app
+            .run(
+                "construct.plane.three_points",
+                json!({"a": {"point": [0, 0, 5]}, "b": {"point": [1, 0, 5]}, "c": {"point": [0, 1, 5]}, "name": "Three"}),
+            )
+            .unwrap();
+        for plane in ["XY", "Three"] {
+            h.app.run("canvas.insert", json!({"path": data, "plane": plane, "name": plane, "width": 40})).unwrap();
+        }
+        let images = super::gpu_images(&h.app);
+        assert_eq!(images.len(), 2, "both visible canvases must reach the renderer");
+        let canvas = h.app.session.doc.canvases.iter().find(|c| c.name == "Three").unwrap();
+        let image = images.iter().find(|i| i.id == canvas.id).unwrap();
+        assert_eq!(image.corners, [[-20.0, -20.0, 5.0], [20.0, -20.0, 5.0], [20.0, 20.0, 5.0], [-20.0, 20.0, 5.0]]);
+    }
+
+    /// A canvas whose corners follow a sketch is not drawn while the timeline is rolled back to
+    /// before that sketch (#24326); the CPU viewport asks the same question.
+    #[test]
+    fn a_canvas_is_hidden_while_its_frame_sketch_is_rolled_back() {
+        use serde_json::json;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let id = h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
+        h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        let doc = &h.app.session.doc;
+        let sketch = doc.canvases[0].anchor.as_ref().expect("the canvas follows its frame sketch").sketch;
+        let at = doc.feature_index(sketch).expect("the frame sketch is in the timeline");
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "an image on a frame sketch in play is drawn");
+
+        h.app.run("timeline.rollback", json!({ "position": at })).unwrap();
+        assert!(h.app.session.doc.canvas_rolled_back(&h.app.session.doc.canvases[0]));
+        assert!(super::gpu_images(&h.app).is_empty(), "rolled back before its frame sketch, the image must not be drawn");
+
+        h.app.run("timeline.rollback", json!({ "position": "end" })).unwrap();
+        assert!(!h.app.session.doc.canvas_rolled_back(&h.app.session.doc.canvases[0]));
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "rolled forward again, the image is back");
+    }
+
+    /// An Isolate with the other parts hidden hides the reference images too (#24736).
+    #[test]
+    fn a_canvas_is_hidden_while_an_isolate_hides_the_other_parts() {
+        use serde_json::json;
+        use solidcraft_engine::schema::view_navigation::IsolateShow;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let id = h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
+        let body = h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let name = h.app.session.model.state().bodies[0].name.clone();
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "{body}");
+
+        h.app.run("browser.visibility", json!({"visible": true, "items": [name], "isolate": true})).unwrap();
+        assert!(super::gpu_images(&h.app).is_empty(), "Isolate hides the image with the other parts");
+        h.app.preferences.isolate_others = IsolateShow::Transparent;
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "with the others see-through the image stays");
+        h.app.preferences.isolate_others = IsolateShow::Hidden;
+        // The image being edited stays in sight.
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        assert_eq!(super::gpu_images(&h.app).len(), 1);
+        h.app.tree.canvas_panel = None;
+
+        h.app.run("browser.unisolate", json!({})).unwrap();
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "Unisolate brings the image back");
+    }
+
+    /// A decal on a face of an isolated body stays; one on a body the Isolate hid goes (#24879).
+    #[test]
+    fn an_isolate_keeps_the_decal_on_the_isolated_body() {
+        use serde_json::json;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "operation": "new"})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [5, 5, 10], "width": 6, "name": "OnFirst"})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [35, 5, 10], "width": 6, "name": "OnSecond"})).unwrap();
+        let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(super::gpu_images(&h.app).len(), 2);
+
+        h.app.run("browser.visibility", json!({"visible": true, "items": [names[0]], "isolate": true})).unwrap();
+        let drawn: Vec<String> = h.app.session.doc.canvases.iter().filter(|c| super::drawn(&h.app, c)).map(|c| c.name.clone()).collect();
+        assert_eq!(drawn, ["OnFirst"], "the isolated body keeps its decal, the hidden one's goes");
+
+        h.app.run("browser.unisolate", json!({})).unwrap();
+        assert_eq!(super::gpu_images(&h.app).len(), 2, "Unisolate brings both back");
+    }
 
     #[test]
     fn hdr_feature_does_not_enable_synchronous_canvas_hdr_decoding() {

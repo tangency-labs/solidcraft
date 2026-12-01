@@ -7,8 +7,10 @@
 //! `/solidcraft/elsewhere/` on the same origin, and drives headless Chrome through the DevTools
 //! protocol through these steps (twenty-two page launches, which failures are numbered by):
 //!
-//! 1. online, build v1: the page loads, the service worker takes over and keeps every file;
-//! 2. offline: v1 starts from the kept copy;
+//! 1. online, build v1: the page loads, the service worker takes over and keeps every file; the
+//!    app's wasm, which the browser's HTTP cache can't hold, is downloaded once (by the page);
+//! 2. offline: v1 starts from the kept copy, including its compute worker (the real
+//!    `compute-worker.js`, running the page's own script and wasm);
 //! 3. the other copy (build v2) is opened and kept; offline, v1 still starts (copies at
 //!    different paths keep their own builds);
 //! 4. build v2 deployed, but only `build.json` and `sw.js` download: v1 still starts (never a
@@ -25,7 +27,7 @@
 //! 10. network hangs: after waiting for it a few seconds, v3 starts from the kept copy;
 //! 11. build v4 deployed, but the check for it is held back while v4's worker takes over (as
 //!     when another tab updates, which starts once the launch is waiting for the check): the kept
-//!     v3 starts and works, its copy retired but not deleted;
+//!     v3 starts and can still start its own worker, its copy retired but not deleted;
 //! 12. no open page uses the retired copies any more: a launch (v4) deletes them;
 //! 13. build v5's worker downloads, its files held back by the server, while a launch finds v6
 //!     deployed and downloads it: v6 starts, v5's download (let go afterwards) isn't dropped
@@ -50,9 +52,11 @@
 //! A real build's copies each get a file of their own, as successive deployments have files
 //! named differently.
 //!
-//! The stand-in app has a content-named script, a `shared.js` whose name is the same in every
-//! build (a page must get its own build's), more files under `icons/` than the browser asks for
-//! at once, and an on-demand file under `fonts/` (not kept).
+//! The stand-in app has a content-named script, a wasm the page fetches itself (served `no-store`),
+//! a `shared.js` whose name is the same in every build (a page must get its own build's), more files under `icons/` than the browser asks for
+//! at once, and an on-demand file under `fonts/` (not kept). Builds v1, v3 and v4 also have the
+//! app's compute worker: the real `compute-worker.js` and a script and wasm for it to run, named
+//! the same in each of them (a worker must get its page's build's, as the page does).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -82,7 +86,7 @@ const SIGN_IN: &str = "/sign-in";
 const CONNECTIONS_PER_SERVER: usize = 6;
 
 /// Exercise the real browser build's command bridge, using the same Chrome harness as the offline test.
-pub fn run_api(site: &str) -> Result<(), String> {
+pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
     let site = std::fs::canonicalize(site).map_err(|e| format!("{site}: {e}; build apps/solidcraft-web with trunk first"))?;
     if !site.join("index.html").is_file() {
         return Err(format!("{}: index.html missing; build apps/solidcraft-web with trunk first", site.display()));
@@ -95,7 +99,10 @@ pub fn run_api(site: &str) -> Result<(), String> {
     let mut cdp = browser.connect()?;
     let downloads = work.0.join("downloads");
     std::fs::create_dir_all(&downloads).map_err(|e| e.to_string())?;
-    cdp.call("Browser.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": downloads}))?;
+    cdp.call("Browser.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": &downloads}))?;
+    if smoke {
+        return smoke_test(&mut cdp, server.port, &downloads);
+    }
     cdp.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": false}))?;
     // The page has the keyboard, as a tab the user is looking at does (for KEYS_TEST).
     cdp.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}))?;
@@ -119,14 +126,308 @@ pub fn run_api(site: &str) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     println!("web-api-test: {result}");
+    let form_check = cdp.eval(FORM_CHECK_TEST)?;
+    println!("web-api-test: {form_check}");
     let keys = cdp.eval(KEYS_TEST)?;
     println!("web-api-test: {keys}");
+    // A fresh shell lets the preview test observe the Worker it starts.
+    let mut preview_tab = browser.new_tab()?;
+    preview_tab.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": false}))?;
+    preview_tab.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{}{PREFIX}?embed=editor", server.port)}))?;
+    wait_for(&mut preview_tab, "!!window.solidcraft && !document.getElementById('solidcraft_loading')", "the preview test page is ready", |value| {
+        value == true
+    })?;
+    let preview = preview_tab.eval(FORM_PREVIEW_TEST)?;
+    println!("web-api-test: {preview}");
+    println!("web-api-test: {}", drawing_test(&browser, server.port)?);
+    println!("web-api-test: {}", views_test(&browser, server.port)?);
     Ok(())
 }
 
+/// One launch, a synthetic saved design opened through the real UI thread, and three
+/// token-correlated frames after camera changes. The full API and offline tests remain separate.
+fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> {
+    let started = Instant::now();
+    cdp.call("Page.enable", json!({}))?;
+    cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": SMOKE_ERRORS}))?;
+    cdp.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false}))?;
+    cdp.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}{PREFIX}")}))?;
+    loop {
+        let state = match cdp.eval("({error: window.smokeError, ready: !!window.solidcraft && !document.getElementById('solidcraft_loading')})") {
+            Ok(state) => state,
+            // Navigation can replace about:blank's execution context during the first poll.
+            Err(e) if e.contains("Execution context was destroyed") || e.contains("Cannot find context") => Value::Null,
+            Err(e) => return Err(e),
+        };
+        if let Some(error) = state["error"].as_str() {
+            return Err(format!("web-api-test smoke: startup: {error}"));
+        }
+        if state["ready"] == true {
+            break;
+        }
+        if started.elapsed() > LAUNCH_TIMEOUT {
+            return Err(format!("web-api-test smoke: startup timed out after {LAUNCH_TIMEOUT:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("web-api-test smoke: {}", cdp.eval(&format!("window.smokeRun(() => {SMOKE_TEST})"))?);
+    let mut previous_image = Vec::new();
+    for (index, yaw) in [0.3, 0.8, 1.3].into_iter().enumerate() {
+        let name = format!("smoke-{index}.png");
+        // ui.screenshot's token is queued after this camera command. The app answers only
+        // with that request's frame, after at least three paints and its GPU readback.
+        let shot = cdp.eval(&format!(
+            "window.smokeRun(async () => {{
+                await window.solidcraft.request('ui.camera', {{yaw: {yaw}, fit: true}});
+                const shot = await window.solidcraft.request('ui.screenshot', {{path: '/downloads/{name}'}});
+                const ui = await window.solidcraft.request('ui.inspect');
+                if (!Number.isFinite(ui.camera.yaw) || Math.abs(ui.camera.yaw - {yaw}) > 1e-6) throw new Error('camera did not reach yaw {yaw}');
+                return shot;
+            }})"
+        ))?;
+        if shot["width"] != 1280 || shot["height"] != 720 {
+            return Err(format!("web-api-test smoke: unexpected captured frame: {shot}"));
+        }
+        let frame_started = Instant::now();
+        let image = loop {
+            if let Some(error) = cdp.eval("window.smokeError")?.as_str() {
+                return Err(format!("web-api-test smoke: frame: {error}"));
+            }
+            if let Ok(bytes) = std::fs::read(downloads.join(&name))
+                && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                && bytes.ends_with(b"\0\0\0\0IEND\xaeB`\x82")
+            {
+                break bytes;
+            }
+            if frame_started.elapsed() > Duration::from_secs(30) {
+                return Err(format!("web-api-test smoke: captured frame {name} was not downloaded"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        if image == previous_image {
+            return Err(format!("web-api-test smoke: the captured image did not change at yaw {yaw}"));
+        }
+        previous_image = image;
+    }
+    println!("web-api-test smoke: three token-correlated model frames; passed in {:.1}s", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+// Installed before navigation, so a panic in the first app frame cannot escape the test.
+const SMOKE_ERRORS: &str = r#"
+window.smokeError = null;
+const reportError = console.error;
+console.error = (...args) => {
+    window.smokeError ||= args.map(String).join(' ');
+    reportError.apply(console, args);
+};
+addEventListener('error', e => { window.smokeError ||= String(e.error?.stack || e.message); });
+addEventListener('unhandledrejection', e => { window.smokeError ||= String(e.reason?.stack || e.reason); });
+window.smokeRun = async run => {
+    let timer;
+    const failed = new Promise((_, reject) => {
+        const deadline = performance.now() + 60_000;
+        timer = setInterval(() => {
+            if (window.smokeError) reject(new Error(window.smokeError));
+            else if (performance.now() > deadline) reject(new Error('browser smoke commands timed out'));
+        }, 100);
+    });
+    try { return await Promise.race([run(), failed]); }
+    finally { clearInterval(timer); }
+};
+"#;
+
+const SMOKE_TEST: &str = r#"(async () => {
+    const app = window.solidcraft;
+    const check = (ok, message) => { if (!ok) throw new Error(message); };
+    await app.request('ui.home', {open: false});
+    await app.execute('solid.box', {length: 30, width: 20, height: 10, body_name: 'Browser smoke box'});
+    const kept = await app.request('document.export');
+    await app.execute('file.new');
+    check((await app.inspect()).bodies.length === 0, 'new design is empty');
+    check((await app.request('document.import', {text: kept.text})).errors === 0, 'saved design opens without feature errors');
+    const opened = await app.inspect({measure: true});
+    check(opened.bodies.length === 1, 'opened design has one body');
+    check(Math.abs(opened.bodies[0].volume_mm3 - 6000) < 0.001, 'opened box volume is 6000 mm³');
+    const ui = await app.request('ui.inspect');
+    check(ui.home === false && ui.viewport[2] > 600 && ui.viewport[3] > 200, 'model viewport is visible');
+    return 'opened a saved 30 × 20 × 10 mm box; volume 6000 mm³';
+})()"#;
+
+/// The drawing milestone's plate (#4894 W23, acceptance case 84) made and checked by commands
+/// alone in a tab of its own, so the steps before leave nothing in it. Kept as a host keeps a
+/// design (`document.export`), the app started again in that tab and the design put back
+/// (`document.import`), its drawing reads the same, its SVG is the same byte for byte, and its PNG
+/// (written to a file, #19897) has the same size in bytes and pixels.
+fn drawing_test(browser: &Chrome, port: u16) -> Result<String, String> {
+    let mut tab = browser.new_tab()?;
+    tab.call("Page.bringToFront", json!({}))?;
+    tab.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}))?;
+    let made = start_and_run(&mut tab, port, "made", &Value::Null)?;
+    let kept = json!({"text": made["text"], "drawing": made["drawing"], "dimensions": made["dimensions"]});
+    let opened = start_and_run(&mut tab, port, "opened", &kept)?;
+    if let Some(key) = ["read", "svg", "png"].into_iter().find(|&key| opened[key] != made[key]) {
+        return Err(format!("web-api-test: the plate's drawing changed once the app started again: its {key}"));
+    }
+    Ok("the M2 plate's drawing made by commands, and the same SVG, PNG size and dimensions after the app started again".into())
+}
+
+/// The app started afresh at `?drawing={step}`, then [`DRAWING_TEST`] run in it with `kept`.
+fn start_and_run(tab: &mut Cdp, port: u16, step: &str, kept: &Value) -> Result<Value, String> {
+    tab.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}{PREFIX}?drawing={step}")}))?;
+    let ready = format!("location.search === '?drawing={step}' && !!window.solidcraft && !document.getElementById('solidcraft_loading')");
+    wait_for(tab, &ready, &format!("the app starts ({step})"), |v| v == true)?;
+    tab.eval(&format!("{DRAWING_TEST}({PLATE}, {kept})"))
+}
+
+/// "Reopen a design's views next time it opens" in the browser (#23271), in a tab of its own: a box
+/// saved in the browser's storage and turned to a camera of its own, the page left (as a person
+/// closes or reloads it: the app never quits), the app started again and the design opened: it
+/// shows that camera exactly, the direction, the zoom and the centre.
+fn views_test(browser: &Chrome, port: u16) -> Result<String, String> {
+    let mut tab = browser.new_tab()?;
+    tab.call("Page.bringToFront", json!({}))?;
+    let left = start_views_step(&mut tab, port, "left", &Value::Null)?;
+    let back = start_views_step(&mut tab, port, "back", &left)?;
+    Ok(format!("a design opened again after the page was left shows the camera it was left with: {back}"))
+}
+
+/// The app started afresh at `?views={step}`, then [`VIEWS_TEST`] run in it with `left`.
+fn start_views_step(tab: &mut Cdp, port: u16, step: &str, left: &Value) -> Result<Value, String> {
+    tab.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}{PREFIX}?views={step}")}))?;
+    let ready = format!("location.search === '?views={step}' && !!window.solidcraft && !document.getElementById('solidcraft_loading')");
+    wait_for(tab, &ready, &format!("the app starts ({step})"), |v| v == true)?;
+    tab.eval(&format!("{VIEWS_TEST}({left})"))
+}
+
+/// With `left` null: the setting turned on, a box saved as `Views test.sc` in the browser's storage
+/// (waited for until the browser has the file) and turned to a camera; that camera is the answer.
+/// Else that design opened again, its camera compared with `left`, and the setting turned off.
+const VIEWS_TEST: &str = r#"(async (left) => {
+    const app = window.solidcraft;
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const path = '/opfs/Views test.sc';
+    const deadline = performance.now() + 120_000;
+    const until = async (ready, message) => {
+        while (!(await ready())) {
+            check(performance.now() < deadline, message);
+            await new Promise(done => setTimeout(done, 100));
+        }
+    };
+    if ((await app.request('ui.recover')).dialog) await app.request('ui.recover', {action: 'later'});
+    await app.request('ui.home', {open: false});
+    if (left === null) {
+        await app.request('ui.prefs', {design_reopen_views: true});
+        await app.execute('solid.box', {length: 40, width: 30, height: 20, body_name: 'Views box'});
+        await app.execute('file.save_as', {path});
+        // The page goes next: only once the browser holds the file.
+        const stored = async () => {
+            const root = await navigator.storage.getDirectory();
+            const dirs = [root];
+            for await (const [name, handle] of root.entries()) if (handle.kind === 'directory') dirs.push(handle);
+            for (const dir of dirs) {
+                try { await dir.getFileHandle('Views test.sc'); return true; } catch (_) {}
+            }
+            return false;
+        };
+        await until(stored, 'the design reaches the browser storage');
+        await app.request('ui.camera', {yaw: 2.3, pitch: 0.25, distance: 150, target: [5, -3, 8]});
+        const ui = await app.request('ui.inspect');
+        return ui.camera;
+    }
+    const kept = Object.keys(localStorage).filter(key => key.endsWith('view-memory'));
+    check(kept.some(key => localStorage.getItem(key).includes('Views test.sc')), 'the views were kept when the page was left');
+    const shown = async () => (await app.execute('document.list', {})).documents.some(d => d.active && d.path === path);
+    if (!(await shown())) await app.execute('doc.open', {path});
+    await until(shown, 'the design opens again');
+    // Its parts meshed and every framing the open makes done.
+    for (let frame = 0; frame < 30; frame++) await app.request('ui.inspect');
+    const camera = (await app.request('ui.inspect')).camera;
+    const near = (a, b) => Math.abs(a - b) < 1e-6;
+    const same = ['yaw', 'pitch', 'distance'].every(key => near(camera[key], left[key])) && [0, 1, 2].every(i => near(camera.target[i], left.target[i]));
+    await app.request('ui.prefs', {design_reopen_views: false});
+    check(same, 'the camera came back as it was left: ' + JSON.stringify(camera) + ' instead of ' + JSON.stringify(left));
+    return {yaw: camera.yaw, pitch: camera.pitch, distance: camera.distance, target: camera.target};
+})"#;
+
+/// The script that models the plate and puts a top view at 1:2 on its A3 sheet.
+const PLATE: &str = include_str!("../../examples/acceptance/drawing_m2.json");
+
+/// With `kept` null: the plate made from [`PLATE`], the views projected below and right of its top
+/// view, and its length, width and first bore dimensioned. Else the design `kept.text` put back and
+/// its drawing `kept.drawing` opened. Then, as the engine's checkpoint test checks it
+/// (`drawing_export_tests.rs`): each dimension reads as the sheet shows it, and Sheet 1 exports as
+/// A3, 420 x 297 mm in SVG and 2481 x 1754 pixels in PNG at 150 dpi, with every view drawn and
+/// nothing out of date. Last the host keeps the design and says it saved it, so the next start
+/// has nothing to recover. Wasm aborts reject at once instead of leaving the reply unsettled.
+const DRAWING_TEST: &str = r#"(async (plate, kept) => {
+    const app = window.solidcraft;
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const crashed = new Promise((_, reject) => {
+        window.addEventListener('error', event => reject(event.error || new Error(event.message)), {once: true});
+    });
+    const run = (command, params) => Promise.race([app.execute(command, params), crashed]);
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    // Work left unsaved in another tab is kept for later, not recovered here.
+    if ((await app.request('ui.recover')).dialog) await app.request('ui.recover', {action: 'later'});
+    await app.request('ui.home', {open: false});
+    let drawing, dimensions;
+    if (kept === null) {
+        const made = await Promise.race([app.request('engine.script', plate), crashed]);
+        // The drawing the script left open, by its own list rather than by the script's order.
+        const open = (await run('drawing.list')).drawings.filter(d => d.open);
+        check(open.length === 1, 'the plate script leaves one drawing open, not ' + open.length);
+        drawing = open[0].id;
+        const top = made[made.length - 1];
+        const below = await run('drawing.view.projected', {parent: top.view, side: 'below'});
+        const right = await run('drawing.view.projected', {parent: top.view, side: 'right'});
+        // At 1:2, in sheet mm: length by width, length by thickness, thickness by width.
+        const views = [[top, [50, 40]], [below, [50, 10]], [right, [10, 40]]];
+        for (const [view, size] of views) {
+            const box = view.boundary_mm;
+            check(Math.abs(box.max[0] - box.min[0] - size[0]) < 1e-6 && Math.abs(box.max[1] - box.min[1] - size[1]) < 1e-6,
+                'view ' + view.view + ' is ' + JSON.stringify(box) + ', not ' + size);
+        }
+        dimensions = [];
+        for (const [kind, value] of [[{length: {edge: [50, 0, 20]}}, 100], [{length: {edge: [0, 40, 20]}}, 80], [{radial: {edge: [25, 20, 20]}}, 10]]) {
+            const added = await run('drawing.dimension.add', {view: top.view, kind});
+            check(Math.abs(added.value - value) < 1e-9, 'a dimension reads ' + added.value + ', not ' + value);
+            dimensions.push(added.dimension);
+        }
+    } else {
+        check((await app.request('document.import', {text: kept.text})).errors === 0, 'the kept design evaluates');
+        const listed = (await run('drawing.list')).drawings;
+        check(listed.some(d => d.id === kept.drawing && !d.open), 'the drawing comes back with its design, closed');
+        await run('drawing.open', {drawing: kept.drawing});
+        ({drawing, dimensions} = kept);
+    }
+    const read = [];
+    for (const dimension of dimensions) read.push((await run('drawing.dimension.inspect', {dimension})).text);
+    check(same(read, ['100.00', '80.00', 'Ø10.00']), 'the dimensions read ' + JSON.stringify(read));
+    // The text each dimension's group sets in the scene every export writes. Groups name their
+    // objects by number, past what a JavaScript number holds exactly, so they are matched as a set.
+    const groups = (await run('drawing.scene', {sheet: 'Sheet 1'})).scene.groups.filter(g => g.kind === 'dimension');
+    const shown = groups.map(g => g.items.filter(item => item.kind === 'text').map(item => item.text).join(''));
+    check(same([...shown].sort(), [...read].sort()), 'the sheet shows ' + JSON.stringify(shown));
+    const svg = await run('drawing.export', {sheet: 'Sheet 1'});
+    // A PNG is written to a file (#19897), here in the browser's file storage.
+    const pngPath = '/upload/plate-sheet-1.png';
+    const png = await run('drawing.export', {sheet: 'Sheet 1', format: 'png', dpi: 150, path: pngPath});
+    check(svg.svg.includes('width="420mm" height="297mm"'), 'the SVG is A3');
+    check(png.path === pngPath && png.bytes > 0, 'the PNG is written to ' + pngPath + ', not ' + JSON.stringify(png.path));
+    check(same(png.report.pixels, [2481, 1754]), 'the PNG is ' + JSON.stringify(png.report.pixels) + ' pixels');
+    // An export leaves out_of_date out of its reply when nothing is out of date.
+    check([svg, png].every(e => (e.out_of_date || []).length === 0 && e.views.length === 3 && e.views.every(v => v.status === 'drawn')),
+        'every view is drawn and nothing is out of date');
+    const exported = await app.request('document.export');
+    await app.request('document.saved', {revision: exported.revision});
+    return {drawing, dimensions, text: exported.text, read, svg: svg.svg, png: {bytes: png.bytes, pixels: png.report.pixels}};
+})"#;
+
 /// The app's mouse buttons follow the browser's: a chord leaves none held (a second button
 /// pressed while one is held fires `pointermove`, not `pointerdown`), and so do a drag let go
-/// outside the window, a release the page never heard of and the window losing focus.
+/// outside the window, a release the page never heard of and the window losing focus. The focus
+/// moving inside the page lets go of none (#16209).
 fn mouse_test(cdp: &mut Cdp) -> Result<String, String> {
     // The model viewport, not the start page, under the pointer.
     let ui = cdp.eval("window.solidcraft.request('ui.home', {open: false}).then(() => window.solidcraft.request('ui.inspect'))")?;
@@ -175,6 +476,26 @@ fn mouse_test(cdp: &mut Cdp) -> Result<String, String> {
     mouse(cdp, "mouseMoved", (x + 10.0, y), "none", 0)?;
     expect(cdp, 0, "a move with no buttons after a lost release")?;
     mouse(cdp, "mouseReleased", (x + 10.0, y), "right", 0)?;
+    // The focus moves inside the page with a button held, as when a value box takes the keyboard
+    // while its manipulator is dragged (#16209): eframe gives it to its hidden text input, the
+    // canvas's next sibling, and back to the canvas, and the window hears each blur too.
+    let focus = |cdp: &mut Cdp, to: &str| -> Result<(), String> {
+        let js = format!(
+            "(() => {{ const c = document.getElementById('solidcraft_canvas'), t = c && c.nextElementSibling; if (!t || t.tagName !== 'INPUT') return 'no hidden text input after the canvas'; const e = {to}; e.focus(); return document.activeElement === e ? 'ok' : 'the focus did not move to ' + e.tagName; }})()"
+        );
+        match cdp.eval(&js)? {
+            Value::String(s) if s == "ok" => Ok(()),
+            v => Err(format!("web-api-test: {v}")),
+        }
+    };
+    focus(cdp, "c")?;
+    mouse(cdp, "mousePressed", c, "middle", 4)?;
+    focus(cdp, "t")?;
+    expect(cdp, 4, "the focus moved to the hidden text input")?;
+    focus(cdp, "c")?;
+    expect(cdp, 4, "the focus came back to the canvas")?;
+    mouse(cdp, "mouseReleased", c, "middle", 0)?;
+    expect(cdp, 0, "let go after the focus moved inside the page")?;
     // The window loses focus with a button held.
     mouse(cdp, "mousePressed", c, "middle", 4)?;
     cdp.eval("window.dispatchEvent(new Event('blur'))")?;
@@ -182,8 +503,136 @@ fn mouse_test(cdp: &mut Cdp) -> Result<String, String> {
     mouse(cdp, "mouseReleased", c, "middle", 0)?;
     cdp.call("Input.dispatchKeyEvent", json!({"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}))?;
     cdp.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}))?;
-    Ok("chords, a drag let go outside, a lost release and blur leave none held".into())
+    Ok("chords, a drag let go outside, a lost release and blur leave none held; focus moving inside the page lets go of none".into())
 }
+
+// Drive the normal Form panel and hold one *real worker reply* to make
+// supersession deterministic without depending on the time spent fitting.
+const FORM_CHECK_TEST: &str = r#"(async () => {
+    const app = window.solidcraft;
+    const Worker = window.Worker;
+    let hold = false;
+    let withheld;
+    let completed = 0;
+    window.Worker = class extends Worker {
+        constructor(...args) {
+            super(...args);
+            this.addEventListener('message', event => {
+                if (!event.isTrusted || !(event.data instanceof Uint8Array) || event.data[4] !== 2) return;
+                completed++;
+                if (hold) {
+                    event.stopImmediatePropagation();
+                    withheld = [this, event.data];
+                }
+            }, {capture: true});
+        }
+    };
+    const inspect = async () => (await app.request('ui.inspect')).forms_prototype.diagnostics;
+    const wait = async (read, done, label) => {
+        const deadline = performance.now() + 60000;
+        do {
+            const value = await read();
+            if (done(value)) return value;
+        } while (performance.now() < deadline);
+        throw new Error(label);
+    };
+    const create = async () => {
+        await app.execute('form.prototype.create', {primitive:'face', segments:[1,1,1], levels:0});
+        await app.execute('form.prototype.refine', {faces:[0], counts:[2,2]});
+    };
+    const openCheck = async () => {
+        const handles = await wait(
+            () => app.request('ui.handles', {prefix:'forms_check_cad'}),
+            values => values.some(h => h.name === 'forms_check_cad'),
+            'Form CAD check button did not appear',
+        );
+        const {x, y} = handles.find(h => h.name === 'forms_check_cad');
+        await app.request('ui.click', {x, y});
+    };
+    const current = () => wait(inspect, value => !value.pending && (value.report || value.error), 'Form CAD check did not settle');
+    try {
+        await app.request('ui.prefs', {forms_compact_editor:false, forms_cad_tolerance:0.05});
+        await app.execute('file.new');
+        await create();
+        const source = JSON.stringify(await app.execute('form.prototype.inspect'));
+        const canonical = await app.execute('form.prototype.validate', {tolerance:0.05});
+        await openCheck();
+        const checked = await current();
+        if (checked.error || completed !== 1 || JSON.stringify(checked.report) !== JSON.stringify(canonical)) {
+            throw new Error('Form browser worker disagreed with the canonical check: ' + JSON.stringify(checked));
+        }
+        if (JSON.stringify(await app.execute('form.prototype.inspect')) !== source) {
+            throw new Error('browser CAD check changed the Form source/history');
+        }
+        hold = true;
+        await openCheck();
+        await wait(async () => { await inspect(); return withheld; }, Boolean, 'expected a withheld worker reply');
+        if (!(await inspect()).pending) throw new Error('withheld check is not pending');
+        await app.execute('file.new');
+        await create(); // same parameters, new document and draft identities
+        await inspect();
+        hold = false;
+        withheld[0].dispatchEvent(new MessageEvent('message', {data:withheld[1]}));
+        for (let frame = 0; frame < 4; frame++) {
+            const state = await inspect();
+            if (state.report || state.error || state.pending) throw new Error('stale worker reply reached the replacement Form');
+        }
+        await openCheck();
+        const replacement = await current();
+        if (replacement.error || completed !== 3 || !replacement.report) throw new Error('replacement check did not acquire the drained worker');
+        return 'Refined Form CAD worker result, read-only source and stale-reply drain passed';
+    } finally {
+        window.Worker = Worker;
+        await app.execute('file.new');
+    }
+})()"#;
+
+/// Hold the worker's message after it computes the real Boolean. The page must still answer
+/// inspect while the preview waits, then display the result without committing the Form.
+const FORM_PREVIEW_TEST: &str = r#"(async () => {
+    const app = window.solidcraft;
+    const Worker = window.Worker;
+    let withheld;
+    window.Worker = class extends Worker {
+        constructor(...args) {
+            super(...args);
+            this.addEventListener('message', event => {
+                if (!event.isTrusted || !(event.data instanceof Uint8Array) || event.data[4] !== 5) return;
+                event.stopImmediatePropagation();
+                withheld = [this, event.data];
+            }, {capture: true});
+        }
+    };
+    const wait = async (read, done, label) => {
+        const deadline = performance.now() + 60000;
+        do {
+            const value = await read();
+            if (done(value)) return value;
+        } while (performance.now() < deadline);
+        throw new Error(label);
+    };
+    try {
+        await app.request('ui.prefs', {forms_compact_editor:false});
+        await app.execute('file.new');
+        await app.execute('solid.box', {corner:[-0.5,-0.5,-0.5], length:1, width:1, height:1, body_name:'Base'});
+        await app.execute('form.prototype.create', {size:8, segments:[1,1,1], levels:2});
+        await app.execute('form.prototype.finish_options', {operation:'join', tolerance:'0.05 mm'});
+        const original = JSON.stringify(await app.execute('form.prototype.inspect'));
+        // The fresh editor has Show combined result enabled by default.
+        const inspect = async () => (await app.request('ui.inspect')).forms_prototype.combination;
+        await wait(async () => { await inspect(); return withheld; }, Boolean, 'expected a worker reply for the combined preview');
+        const waiting = await inspect();
+        if (!waiting.busy || waiting.ready || waiting.error) throw new Error('combined preview did not wait for its worker');
+        withheld[0].dispatchEvent(new MessageEvent('message', {data:withheld[1]}));
+        const result = await wait(inspect, state => state.ready || state.error, 'combined preview did not settle');
+        if (result.error || !result.ready) throw new Error('combined preview did not display: ' + JSON.stringify(result));
+        if (JSON.stringify(await app.execute('form.prototype.inspect')) !== original) throw new Error('combined preview changed its source');
+        return 'Combined Form CAD preview used a worker and preserved its source';
+    } finally {
+        window.Worker = Worker;
+        await app.execute('file.new');
+    }
+})()"#;
 
 /// The browser's own tab switching keys reach it while the app has the keyboard (#5227): their
 /// default action isn't cancelled, while Tab's is (the app moves between its fields with it).
@@ -206,6 +655,12 @@ const KEYS_TEST: &str = r#"(async () => {
 const API_TEST: &str = r#"(async () => {
     const app = window.solidcraft;
     const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const waitForUi = async (ready, message) => {
+        const deadline = performance.now() + 120_000;
+        while (!ready(await app.request('ui.inspect'))) {
+            check(performance.now() < deadline, message);
+        }
+    };
     const rejects = async (call, message) => {
         try { await call(); } catch (error) {
             check(error instanceof Error, 'rejections must be Error objects');
@@ -274,15 +729,104 @@ const API_TEST: &str = r#"(async () => {
     await app.request('ui.inspect');
     const [x, y] = await app.request('ui.at', {handle: 'dialog:Export DXF…'});
     await app.request('ui.click', {x, y});
+    // The click is queued for a later frame. Keep this design until the export has finished.
+    await waitForUi(ui => !ui.dialog && !ui.file_picker_busy && !ui.file_busy, 'view export finishes');
+    // An export to the same explicit path can publish newer virtual bytes while Save is waiting.
+    {
+        const handle = FileSystemFileHandle.prototype;
+        const createWritable = handle.createWritable;
+        const sharedPath = '/opfs/concurrent-write.sc';
+        let opened, finish;
+        const opening = new Promise(resolve => { opened = resolve; });
+        const allowWrite = new Promise(resolve => { finish = resolve; });
+        handle.createWritable = function (...args) {
+            if (this.name !== 'concurrent-write.sc') return createWritable.apply(this, args);
+            opened();
+            return allowWrite.then(() => createWritable.apply(this, args));
+        };
+        await app.execute('parameters.add', {name: 'newer_value', expression: '5 mm'});
+        const saving = app.execute('file.save_as', {path: sharedPath});
+        try {
+            await Promise.race([opening, saving.then(() => { throw new Error('save completed before storage opened'); })]);
+            await app.execute('parameters.export', {path: sharedPath, format: 'json'});
+            finish();
+            await saving;
+        } finally {
+            finish();
+            handle.createWritable = createWritable;
+        }
+        await app.execute('parameters.delete', {name: 'newer_value'});
+        const imported = await app.execute('parameters.import', {path: sharedPath});
+        check(imported.imported.includes('newer_value'), 'save completion preserves the newer virtual file');
+    }
+    // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
+    await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
-    await app.execute('file.save', {path: '/upload/linked-part.sc'});
+    await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');
-    const linked = await app.execute('component.insert_design', {path: '/upload/linked-part.sc'});
+    const linked = await app.execute('component.insert_design', {path: '/opfs/linked-part.sc'});
+    // The browser's persistence promise controls when Save can acknowledge this revision.
+    const handle = FileSystemFileHandle.prototype;
+    const createWritable = handle.createWritable;
+    let reached, release;
+    const writing = new Promise(resolve => { reached = resolve; });
+    const fail = new Promise(resolve => { release = resolve; });
+    handle.createWritable = function (...args) {
+        if (this.name !== 'linked-assembly.sc') return createWritable.apply(this, args);
+        reached();
+        return fail.then(() => { throw new Error('test OPFS write failed'); });
+    };
+    try {
+        const saving = rejects(() => app.execute('file.save', {path: '/opfs/linked-assembly.sc'}), 'test OPFS write failed');
+        await writing;
+        check((await app.request('document.export')).dirty, 'pending OPFS save leaves the design unsaved');
+        release();
+        await saving;
+        check((await app.request('document.export')).dirty, 'failed OPFS save leaves the design unsaved');
+    } finally {
+        release();
+        handle.createWritable = createWritable;
+    }
+    // Fail after opening a real writable stream. The failed save must abort it and
+    // keep the original error, rather than leave the browser's temporary copy open.
+    for (const phase of ['write throw', 'write rejection', 'close rejection', 'abort rejection']) {
+        let aborted = 0;
+        handle.createWritable = async function (...args) {
+            const stream = await createWritable.apply(this, args);
+            if (this.name !== 'linked-assembly.sc') return stream;
+            const abort = stream.abort.bind(stream);
+            stream.abort = async (...args) => {
+                aborted++;
+                await abort(...args);
+                if (phase === 'abort rejection') throw new Error('test abort failed');
+            };
+            if (phase === 'write throw') {
+                stream.write = () => { throw new Error('test write failed'); };
+            } else if (phase === 'write rejection' || phase === 'abort rejection') {
+                stream.write = () => Promise.reject(new Error('test write failed'));
+            } else {
+                stream.close = () => Promise.reject(new Error('test close failed'));
+            }
+            return stream;
+        };
+        try {
+            await rejects(() => app.execute('file.save', {path: '/opfs/linked-assembly.sc'}),
+                phase === 'close rejection' ? 'test close failed' : 'test write failed');
+            check(aborted === 1, phase + ' aborts the opened stream once');
+            check((await app.request('document.export')).dirty, phase + ' leaves the design unsaved');
+        } finally {
+            handle.createWritable = createWritable;
+        }
+    }
     await app.execute('file.save', {path: '/opfs/linked-assembly.sc'});
+    const dir = await navigator.storage.getDirectory();
+    const savedHandle = await dir.getFileHandle('linked-assembly.sc');
+    check((await savedHandle.getFile()).size > 0, 'successful save is already readable in OPFS');
+    check(!(await app.request('document.export')).dirty, 'successful OPFS save acknowledges its design');
     const links = await app.execute('component.links');
     check(links.links[0].found === true, 'linked part is found in browser storage');
-    check(links.links[0].path === '../upload/linked-part.sc', 'assembly stores a relative link');
-    check(links.links[0].file === '/upload/linked-part.sc', 'relative link resolves to a browser storage key');
+    check(links.links[0].path === 'linked-part.sc', 'assembly stores a relative link');
+    check(links.links[0].file === '/opfs/linked-part.sc', 'relative link resolves to a browser storage key');
     await app.request('ui.menu', {x: 200, y: 300, target: {type: 'occurrence', path: [linked.occurrence]}});
     let menu;
     for (let frame = 0; frame < 120; frame++) {
@@ -291,6 +835,8 @@ const API_TEST: &str = r#"(async () => {
     }
     check(menu.items?.some(item => item.id === 'ui.openLinkedDesign'), 'occurrence menu offers the source design');
     await app.request('ui.menuPick', {item: 'ui.openLinkedDesign'});
+    // The menu starts a staged file load; its reply does not mean the source tab is ready.
+    await waitForUi(ui => !ui.file_busy, 'linked source finishes loading');
     const tabs = await app.request('ui.documents');
     check(tabs.documents.length === 2 && tabs.active === 1, 'linked source opens in another tab');
     check((await app.inspect()).bodies[0].name === 'Browser API box', 'source design is active');
@@ -336,9 +882,11 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
         }
         None => {
             let registration = registration_script(root)?;
+            let loader = root.join("apps/solidcraft-web/compute-worker.js");
+            let loader = std::fs::read_to_string(&loader).map_err(|e| format!("{}: {e}", loader.display()))?;
             for (to, build) in &builds {
                 // The site without the app doesn't register a worker.
-                stand_in(to, build, if *build == "gone" { "" } else { &registration })?;
+                stand_in(to, build, if *build == "gone" { "" } else { &registration }, &loader)?;
             }
             "['started', 'shared'].every((k) => document.documentElement.dataset[k] === document.documentElement.dataset.build)"
         }
@@ -407,13 +955,20 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     };
     let step = |what: &str, t: Duration| println!("ok    {what} ({:.1}s)", t.as_secs_f64());
 
-    server.set(Mode::Serve(v1));
+    server.set(Mode::Serve(v1.clone()));
     let t = launch(&mut cdp, "v1")?;
     wait_for(&mut cdp, &state_js, "the worker keeps build v1", keeps(0))?;
-    step("online: build v1 starts and is kept for offline use", t);
+    // The worker kept the page's own download of the app's wasm instead of asking again.
+    if site.is_none() && server.app_wasm.load(Ordering::SeqCst) != 1 {
+        return Err(format!("app-v1.wasm was asked for {} times, not once (by the page)", server.app_wasm.load(Ordering::SeqCst)));
+    }
+    step("online: build v1 starts and is kept for offline use, the app downloaded once", t);
 
     server.set(Mode::Refuse);
     step("offline: build v1 starts from the kept copy", launch(&mut cdp, "v1")?);
+    if site.is_none() {
+        check_compute_bundle(&mut cdp, "v1")?;
+    }
 
     // The other copy is always online, with build v2.
     let t = launch_at(&mut cdp, ELSEWHERE, "v2")?;
@@ -442,8 +997,10 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     // The other files of v2 are asked for (and held) around the page's failure; let them go.
     // Only as many as the browser sends at once (less the page's connection) are sure to be
     // asked for: the page's failure cancels the download, and with it the files still waiting
-    // for a connection (a real build has more files than that).
-    let others = kept.get(1).map_or(0, |(_, n)| n.saturating_sub(1));
+    // for a connection (a real build has more files than that). And only the files v1 doesn't
+    // have with the same bytes: the worker takes the others from the browser's HTTP cache, as a
+    // real build's copies share most files. All of them but `index.html`, which fails at once.
+    let others = changed_by(&v2, &v1)?.saturating_sub(1);
     server.wait_asked_slowly(asked + others.min(CONNECTIONS_PER_SERVER - 1))?;
     server.release();
     wait_for(&mut cdp, &state_js, "no download is left marked in progress", |s| s["caches"].get(&name2_).is_some() && s["filling"] == json!([]))?;
@@ -545,6 +1102,9 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
             .unwrap_or_default();
         return Err(format!("the open v3 page was given another build's file after the update: {shared}; page records: {records}; request: {how}"));
     }
+    if site.is_none() {
+        check_compute_bundle(&mut cdp, "v3")?;
+    }
     // A page whose record is lost never gets the worker's build instead: its request fails visibly.
     let lost = cdp.eval(
         "caches.keys().then(async (ks) => {
@@ -573,13 +1133,16 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "v5's worker starts downloading", |s| s["caches"].get(&name5).is_some())?;
     // Chrome sends a server at most six requests at once: a build with more files has the rest
-    // wait for the first ones. v6 is deployed once all of v5's are asked for (any asked later
-    // would get v6's file, which rightly ends v5's download, but that isn't this step).
-    server.wait_asked_slowly(asked + file_count(&v5)?)?;
+    // wait for the first ones. v6 is deployed once all of v5's files that v6 changes are asked for
+    // (any asked later would get v6's file, which rightly ends v5's download, but that isn't this
+    // step). The others may never be asked for: the worker takes a copy from the browser's HTTP
+    // cache when its SHA-256 is v5's, as a real build's copies share most files.
+    server.wait_asked_slowly(asked + changed_by(&v5, &v6)?)?;
     server.set(Mode::Serve(v6));
     // v5's files are still held while v6 launches; they come once v6 has started.
     let t = launch(&mut cdp, "v6")?;
     server.release();
+    // The app and its Forms worker are one wasm (#24433), so a finished download is a complete build.
     wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["complete"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "the worker keeps build v6", keeps(5))?;
@@ -657,13 +1220,18 @@ const STATE_JS: &str = "(async () => {
       && !r.installing && !r.waiting && navigator.serviceWorker.controller && navigator.serviceWorker.controller.state === 'activated')) };
 })()";
 
-/// Every file this build downloads, including names shared with the next build.
-fn file_count(build: &Path) -> Result<usize, String> {
+/// How many files of `build` `next` changes: has with other bytes, or doesn't have.
+fn changed_by(build: &Path, next: &Path) -> Result<usize, String> {
     let path = build.join("build.json");
     let json: Value =
         std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| format!("{}: not readable", path.display()))?;
     let files = json["files"].as_array().into_iter().flatten().filter_map(|f| f["file"].as_str());
-    Ok(files.count())
+    Ok(files.filter(|f| changes(build, next, f)).count())
+}
+
+/// `next` has `file` with other bytes than `build`, or doesn't have it.
+fn changes(build: &Path, next: &Path, file: &str) -> bool {
+    std::fs::read(next.join(file)).ok() != std::fs::read(build.join(file)).ok()
 }
 
 /// The worker's cache for a build of the copy at `path` (sw.js's CACHE_PREFIX + version).
@@ -720,16 +1288,52 @@ fn registration_script(root: &Path) -> Result<String, String> {
     html.get(start..end).map(str::to_string).ok_or_else(|| "index.html: bad registration script".into())
 }
 
+/// The stand-in's script and wasm for the compute worker, named as Trunk names the app's.
+const STAND_IN_GLUE: &str = "solidcraft-web-0123456789abcdef.js";
+const STAND_IN_WASM: &str = "solidcraft-web-0123456789abcdef_bg.wasm";
+
+/// Start the stand-in's compute worker as the app does (`compute-worker.js`, sent the app's script
+/// and wasm) and read which build's script it ran.
+fn check_compute_bundle(cdp: &mut Cdp, build: &str) -> Result<(), String> {
+    let result = cdp.eval(&format!(
+        "new Promise((resolve, reject) => {{
+            const worker = new Worker('compute-worker.js', {{type: 'module'}});
+            const timeout = setTimeout(() => {{ worker.terminate(); reject(new Error('compute worker timed out')); }}, 15000);
+            worker.onmessage = e => {{ clearTimeout(timeout); worker.terminate(); resolve(e.data); }};
+            worker.onerror = e => {{ clearTimeout(timeout); worker.terminate(); reject(new Error(e.message || 'compute worker could not start')); }};
+            worker.postMessage({{glue: './{STAND_IN_GLUE}', wasm: './{STAND_IN_WASM}'}});
+        }})"
+    ))?;
+    if result != build {
+        return Err(format!("the compute worker for {build} returned {result}"));
+    }
+    Ok(())
+}
+
 /// A stand-in app: a page and a content-named script, as Trunk builds them.
-fn stand_in(dir: &Path, build: &str, registration: &str) -> Result<(), String> {
+fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result<(), String> {
     let write = |name: &str, text: String| std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"));
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let page = format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Offline test</title></head>\n<body>\n<script src=\"app-{build}.js\"></script>\n<script src=\"shared.js\"></script>\n{registration}\n</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Offline test</title></head>\n<body>\n<script src=\"app-{build}.js\"></script>\n<script src=\"shared.js\"></script>\n{registration}\n<script type=\"module\">await WebAssembly.instantiateStreaming(fetch(\"app-{build}.wasm\"));</script>\n</body>\n</html>\n"
     );
     write("index.html", mark(&page, build)?)?;
     write(&format!("app-{build}.js"), format!("document.documentElement.dataset.started = \"{build}\";\n"))?;
     write("shared.js", format!("document.documentElement.dataset.shared = \"{build}\";\n"))?;
+    // The app's wasm, which the page fetches itself (as Trunk's loader does) and keeps for the worker.
+    std::fs::write(dir.join(format!("app-{build}.wasm")), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
+    if matches!(build, "v1" | "v3" | "v4") {
+        write("compute-worker.js", loader.to_string())?;
+        // As wasm-bindgen's script: `init` instantiates the wasm (the app's `main` then runs).
+        write(
+            STAND_IN_GLUE,
+            format!(
+                "export default async function init({{ module_or_path }}) {{\n  const wasm = module_or_path instanceof WebAssembly.Module ? module_or_path : await (await fetch(module_or_path)).arrayBuffer();\n  await WebAssembly.instantiate(wasm);\n  self.postMessage(\"{build}\");\n}}\n"
+            ),
+        )?;
+        // A valid empty module: the Wasm magic bytes followed by binary format version 1.
+        std::fs::write(dir.join(STAND_IN_WASM), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
+    }
     // More files than the browser asks for at once, as in a real build (icons, styles, wasm).
     std::fs::create_dir_all(dir.join("icons")).map_err(|e| format!("icons: {e}"))?;
     for i in 0..CONNECTIONS_PER_SERVER {
@@ -804,10 +1408,12 @@ enum Mode {
 struct Server {
     port: u16,
     mode: Arc<Mutex<Mode>>,
-    /// How many files were asked for in Mode::SlowFiles.
+    /// How many files that the next build changes were asked for in Mode::SlowFiles (and files in Mode::FailFast).
     slow: Arc<AtomicUsize>,
     /// How many `build.json` requests were held in Mode::SlowCheck.
     checks: Arc<AtomicUsize>,
+    /// How many times the stand-in's own wasm (`app-<build>.wasm`) was asked for at PREFIX.
+    app_wasm: Arc<AtomicUsize>,
     /// Closed by Mode::SlowFiles, Mode::FailFast and Mode::SlowCheck: their held files wait until it opens
     /// (`Server::release`, or the first held `build.json`).
     gate: Arc<Gate>,
@@ -847,15 +1453,19 @@ impl Server {
         let mode = Arc::new(Mutex::new(Mode::Refuse));
         let slow = Arc::new(AtomicUsize::new(0));
         let checks = Arc::new(AtomicUsize::new(0));
+        let app_wasm = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(Gate { open: Mutex::new(true), changed: Condvar::new() });
-        let (shared, asked, held, door) = (mode.clone(), slow.clone(), checks.clone(), gate.clone());
+        let (shared, asked, held, wasm, door) = (mode.clone(), slow.clone(), checks.clone(), app_wasm.clone(), gate.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (shared, asked, held, door, elsewhere) = (shared.clone(), asked.clone(), held.clone(), door.clone(), elsewhere.clone());
-                std::thread::spawn(move || answer(stream, &shared, &Counters { slow: &asked, checks: &held, gate: &door }, &elsewhere));
+                let (shared, asked, held, wasm, door, elsewhere) =
+                    (shared.clone(), asked.clone(), held.clone(), wasm.clone(), door.clone(), elsewhere.clone());
+                std::thread::spawn(move || {
+                    answer(stream, &shared, &Counters { slow: &asked, checks: &held, app_wasm: &wasm, gate: &door }, &elsewhere)
+                });
             }
         });
-        Ok(Server { port, mode, slow, checks, gate })
+        Ok(Server { port, mode, slow, checks, app_wasm, gate })
     }
 
     /// Wait until `n` files in all were asked for in Mode::SlowFiles.
@@ -898,6 +1508,7 @@ fn hold(shared: &Mutex<Mode>, still: impl Fn(&Mode) -> bool) {
 struct Counters<'a> {
     slow: &'a AtomicUsize,
     checks: &'a AtomicUsize,
+    app_wasm: &'a AtomicUsize,
     gate: &'a Gate,
 }
 
@@ -938,6 +1549,10 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
         None => (path.strip_prefix(PREFIX), false),
     };
     let file = file.map(|f| if f.is_empty() { "index.html" } else { f }).filter(|f| !f.contains(".."));
+    let app_wasm = file.is_some_and(|f| f.starts_with("app-") && f.ends_with(".wasm"));
+    if app_wasm && !other {
+        seen.app_wasm.fetch_add(1, Ordering::SeqCst);
+    }
     // The mode when the request comes, not when the connection was opened: Chrome opens
     // connections ahead of use.
     let mode = if other { Mode::Serve(elsewhere.to_path_buf()) } else { shared.lock().map(|m| m.clone()).unwrap_or(Mode::Refuse) };
@@ -947,11 +1562,14 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
         Mode::Flaky(dir) => (dir, true, false),
         Mode::SlowCheck(dir) => (dir, false, true),
         Mode::SlowFiles(dir, next) => {
-            if !small && file.is_some() {
+            if let Some(f) = file.filter(|_| !small) {
                 // Count shared names too: switching builds before their requests arrive would
-                // serve the next build's bytes and correctly cancel this download's hash check.
-                seen.slow.fetch_add(1, Ordering::SeqCst);
-                if file.is_some_and(|f| !next.join(f).exists()) {
+                // serve the next build's other bytes and correctly cancel this download's hash
+                // check. A file with the same bytes in both is served the same either way.
+                if changes(&dir, &next, f) {
+                    seen.slow.fetch_add(1, Ordering::SeqCst);
+                }
+                if !next.join(f).exists() {
                     seen.gate.pass();
                 }
             }
@@ -1003,7 +1621,15 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     // GitHub Pages caches everything for ten minutes. The stand-in's shared.js is the exception:
     // with that, the browser would reuse an older build's copy without asking the worker (a real
     // build names its files after their contents), and the test checks the worker's choice.
-    let cache = if file == Some("shared.js") { "no-cache" } else { "max-age=600" };
+    // The stand-in's wasm isn't kept by the browser at all, as Firefox keeps no file over 50 MB
+    // (a real build's wasm is 80): the worker can only get it from the page or the network.
+    let cache = if file == Some("shared.js") {
+        "no-cache"
+    } else if app_wasm {
+        "no-store"
+    } else {
+        "max-age=600"
+    };
     let head =
         format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
@@ -1174,7 +1800,13 @@ impl Cdp {
         let mut message = Vec::new();
         loop {
             let mut h = [0u8; 2];
-            self.stream.read_exact(&mut h).map_err(|e| format!("DevTools: {e}"))?;
+            self.stream.read_exact(&mut h).map_err(|e| match e.kind() {
+                // The read timeout ran out: Linux reports it as EAGAIN, which reads as a socket fault.
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                    format!("DevTools: the page sent no reply within {LAUNCH_TIMEOUT:?}; the app may have stopped (a wasm panic shows in the browser console)")
+                }
+                _ => format!("DevTools: {e}"),
+            })?;
             let (fin, opcode) = (h[0] & 0x80 != 0, h[0] & 0x0f);
             let len = match h[1] & 0x7f {
                 126 => {

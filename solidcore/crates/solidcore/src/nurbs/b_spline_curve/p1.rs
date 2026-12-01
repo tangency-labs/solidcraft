@@ -84,7 +84,7 @@
 //! - **Missing NURB.** Upstream callers of `GetOrCreateGwNurbPointer` dereference
 //!   the `NULL` it returns for a curve built without NURB data (the
 //!   `SmBSplineCurve(ULONG)` constructor) and crash; here they return
-//!   [`SolidError::Upstream`] `SM_ERR` (the status of the failed `MakeNurb`).
+//!   [`BSplineFailure::NoNurbsForm`] with `SM_ERR` (the status of the failed `MakeNurb`).
 //!   `GetNaturalInterval` returns `[0, 0]` and `RemoveExtraKnots` succeeds there, as
 //!   upstream.
 //! - **Ownership.** The NURB is owned ([`Curve`]); the "borrowed" flag of the fast
@@ -95,9 +95,10 @@
 //!   new object and are dropped. Arguments upstream marks `NotUsed`
 //!   (`CreateArcFromPoints`' dimension, `EditEndPoint`'s end type and heal flag) are
 //!   dropped too.
-//! - **Errors.** Out-params become return values. A failing NLib routine becomes
-//!   `SM_ERR` ([`SolidError::Upstream`], code 1001), as upstream's
-//!   `if(NL_YES == ...) SER(SM_ERR)`; `SM_ERR_INVALID_INPUT` checks are
+//! - **Errors.** Out-params become return values. A failing NLib routine becomes a
+//!   [`BSplineFailure::RoutineFailed`] with `SM_ERR` (code 1001) that keeps the routine's
+//!   error as its cause, as upstream's `if(NL_YES == ...) SER(SM_ERR)`; the other checks
+//!   name their cause with `SM_ERR`; `SM_ERR_INVALID_INPUT` checks are
 //!   [`SolidError::InvalidInput`]. Where upstream would index outside its arrays
 //!   (fewer multiplicities than knots in `CreateCanonical`, too few control points
 //!   or knots for the constructor) the port returns `InvalidInput`.
@@ -124,6 +125,7 @@
 //!   `IsKindOf` adds `SmBSplineCurve_TYPE` to `SmCurve::IsKindOf`.
 
 use crate::curve::curve::p2::BSPLINE_CURVE_TYPE;
+use crate::error::nurbs::BSplineFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
@@ -155,13 +157,11 @@ const OP_CIRCLE: &str = "nurbs::b_spline_curve::p1::BSplineCurve::create_circle_
 const OP_DEGEN: &str = "nurbs::b_spline_curve::p1::BSplineCurve::create_degenerate_curve";
 const OP_LINE: &str = "nurbs::b_spline_curve::p1::BSplineCurve::create_line_segment";
 const OP_PROJ: &str = "nurbs::b_spline_curve::p1::BSplineCurve::create_plane_projection";
-const OP_REPARAM: &str = "nurbs::b_spline_curve::p1::BSplineCurve::edit_parameterization";
 const OP_EDIT_END: &str = "nurbs::b_spline_curve::p1::BSplineCurve::edit_end_point";
 const OP_EVAL: &str = "nurbs::b_spline_curve::p1::BSplineCurve::evaluate";
 const OP_EVAL_PT: &str = "nurbs::b_spline_curve::p1::BSplineCurve::evaluate_point";
 const OP_FAIR: &str = "nurbs::b_spline_curve::p1::BSplineCurve::fair_blend_curve_derivatives";
 const OP_GREVILLE: &str = "nurbs::b_spline_curve::p1::BSplineCurve::greville_abscissa";
-const OP_XFORM: &str = "nurbs::b_spline_curve::p1::BSplineCurve::transform";
 
 /// `SmKnotType`: the STEP knot type of a B-spline curve; discriminants are the
 /// upstream values.
@@ -325,6 +325,27 @@ fn invalid(operation: &'static str, reason: &'static str) -> SolidError {
     SolidError::InvalidInput { operation, reason }
 }
 
+/// The curve holds no NURB to work on ([`BSplineFailure::NoNurbsForm`], `SM_ERR`), as the
+/// other B-spline methods report it. A plain B-spline cannot make its NURB (`MakeNurb`): a
+/// curve built empty ([`BSplineCurve::new`]) gets here, and so does the base of an analytic
+/// curve whose NURB could not be made for its degenerate input (a hyperbola over an empty
+/// domain), so it is not always the kernel's fault.
+fn no_nurb() -> SolidError {
+    SolidError::b_spline(OP_NURB, BSplineFailure::NoNurbsForm)
+}
+
+/// The curve's NURB has no control point to evaluate at an end: a defect, as a NURB is built
+/// only with counts that agree, which give it at least one.
+fn no_control_point() -> SolidError {
+    SolidError::b_spline(
+        OP_EVAL_PT,
+        BSplineFailure::Defect {
+            why: "the curve's NURB has no control point, and a NURB is built only with counts \
+                  that agree, which give it at least one",
+        },
+    )
+}
+
 /// `InvalidInput` unless `ok` (upstream's `*_ER` input checks, which fail for NaN).
 fn check(ok: bool, operation: &'static str, reason: &'static str) -> Result<()> {
     if ok {
@@ -423,6 +444,195 @@ fn tessellate_by_bisection(
         angle_tol_deg,
         max_length,
     )
+}
+
+// Canonical optional-proof accounting only: no curve values are computed here.
+// Native D0/D1 fit inside the verified D2 capsule; D1(nonzero) can call D2 once.
+fn proof_native_evaluation_work(
+    knots: u64,
+    degree: u64,
+    order: usize,
+    nonzero: bool,
+) -> Option<u64> {
+    if degree >= 32 || order > 3 {
+        return None;
+    }
+    let d = if order < 2 {
+        2
+    } else {
+        u64::try_from(order).ok()?
+    };
+    let w = if degree < 8 { 8_u64 } else { 32 };
+    let q = degree.checked_add(1)?;
+    let m = degree.min(d);
+    let triangular = degree.checked_mul(q)?.checked_div(2)?;
+    let rows = m
+        .checked_mul(m.checked_add(1)?)?
+        .checked_div(2)?
+        .checked_add(m.checked_mul(5)?)?
+        .checked_add(2)?
+        .checked_add(d.checked_add(1)?.checked_mul(3)?)?
+        .checked_add(d.checked_mul(d.checked_add(1)?)?.checked_div(2)?)?
+        .checked_add(d.saturating_sub(degree))?;
+    let events = knots
+        .checked_add(1)?
+        .checked_add(triangular)?
+        .checked_add(q.checked_mul(rows)?)?
+        .checked_add(1)?;
+    let storage = w
+        .checked_mul(w)?
+        .checked_mul(8)?
+        .checked_add(w.checked_mul(152)?)?
+        .checked_add(256)?
+        .checked_add(d.checked_add(1)?.checked_mul(48)?)?
+        .checked_add(24)?;
+    let one = storage.checked_add(events)?;
+    if order == 1 && nonzero {
+        one.checked_mul(2)
+    } else {
+        Some(one)
+    }
+}
+
+// These are the exact two inner-knot reads used by Point's rare derivative
+// fallback. Keep its lazy lower/upper order unchanged.
+fn point_start_knot(knots: &[f64], degree: usize) -> Option<&f64> {
+    knots.get(degree)
+}
+
+fn point_end_knot(knots: &[f64], degree: usize) -> Option<&f64> {
+    knots.iter().rev().nth(degree)
+}
+
+impl BSplineCurve {
+    /// Prepays the header classification before reserving a native Point call.
+    /// General Evaluate/Into calls retain their conservative derivative credit.
+    pub(crate) fn charge_query_point(
+        &self,
+        k: &crate::kernel::Kernel,
+        operation: &'static str,
+    ) -> Result<()> {
+        if let Some(work) = k.context.proof_work() {
+            if !work.charge(self.proof_native_point_work(work)) {
+                return Err(work.stopped(operation));
+            }
+        }
+        Ok(())
+    }
+
+    /// Debits 32 header slots FIRST, then returns only the remaining Point fee.
+    /// Aggregate no-Kernel callers must charge the returned remainder once.
+    pub(crate) fn proof_native_point_work(
+        &self,
+        work: &crate::geom::context::ProofWork,
+    ) -> Option<u64> {
+        if !work.charge(Some(32)) {
+            return None;
+        }
+        let nurb = self.nurb.as_ref()?;
+        let knots = nurb.knots();
+        let degree = nurb.degree();
+        let full = self.proof_native_work(0, false)?;
+        let clamped = degree < 32
+            && knots.first().is_some_and(|first| {
+                first.is_finite()
+                    && knots.last().is_some_and(|last| {
+                        last.is_finite()
+                            && point_start_knot(knots, degree) == Some(first)
+                            && point_end_knot(knots, degree) == Some(last)
+                    })
+            });
+        if !clamped {
+            return Some(full);
+        }
+        // The inner knot values equal the outer bounds: Point returns their
+        // endpoint controls before its derivative fallback can be selected.
+        // crv_eval owns three [f64;32] arrays and a CPoint. Retain all existing
+        // D2 event credit and the old spare/output/header allowance unchanged.
+        let width = if degree < 8 { 8_u64 } else { 32 };
+        let old_storage = width
+            .checked_mul(width)?
+            .checked_mul(8)?
+            .checked_add(width.checked_mul(152)?)?
+            .checked_add(256 + 48 * 3 + 24)?;
+        full.checked_sub(old_storage)?
+            .checked_add(3 * 32 * 8 + 32 + 256 + 48 * 3 + 24)
+    }
+
+    /// Debits native work only for a private query-owned Kernel view.
+    pub(crate) fn charge_query_native(
+        &self,
+        k: &crate::kernel::Kernel,
+        order: usize,
+        nonzero: bool,
+        operation: &'static str,
+    ) -> Result<()> {
+        if let Some(work) = k.context.proof_work() {
+            if !work.charge(self.proof_native_work(order, nonzero)) {
+                return Err(work.stopped(operation));
+            }
+        }
+        Ok(())
+    }
+
+    /// Complete existing native evaluator credit, before a query-owned call.
+    pub(crate) fn proof_native_work(&self, order: usize, nonzero: bool) -> Option<u64> {
+        let nurb = self.nurb.as_ref()?;
+        proof_native_evaluation_work(
+            u64::try_from(nurb.knots().len()).ok()?,
+            u64::try_from(nurb.degree()).ok()?,
+            order,
+            nonzero,
+        )
+    }
+
+    /// Existing natural-domain degeneracy check's polygon allocation and scan.
+    pub(crate) fn proof_degenerate_work(&self) -> Option<u64> {
+        let n = u64::try_from(self.nurb.as_ref()?.cpts().len()).ok()?;
+        n.checked_mul(24)?
+            .checked_add(24)?
+            .checked_add(256)?
+            .checked_add(n)?
+            .checked_add(n.saturating_sub(1))?
+            .checked_add(1)
+    }
+
+    /// One actual base copy, including compact copy, knot COW and fix-up arrays.
+    pub(crate) fn proof_base_copy_work(&self) -> Option<u64> {
+        let Some(nurb) = self.nurb.as_ref() else {
+            return Some(1);
+        };
+        let n = u64::try_from(nurb.cpts().len()).ok()?;
+        let k = u64::try_from(nurb.knots().len()).ok()?;
+        let growth = k.checked_mul(2)?.checked_add(8)?;
+        208_u64
+            .checked_add(n.checked_mul(32)?)?
+            .checked_add(k.checked_mul(16)?)?
+            .checked_add(growth.checked_mul(48)?)?
+            .checked_add(k.checked_mul(4)?)?
+            .checked_add(16)?
+            .checked_add(n.checked_add(k)?)?
+            .checked_add(1)
+    }
+
+    /// One compact exact base copy, with no knot fix-up or Polar table work.
+    pub(crate) fn proof_exact_copy_work(&self) -> Option<u64> {
+        let Some(nurb) = self.nurb.as_ref() else {
+            return Some(0);
+        };
+        let n = u64::try_from(nurb.cpts().len()).ok()?;
+        let k = u64::try_from(nurb.knots().len()).ok()?;
+        120_u64
+            .checked_add(n.checked_mul(32)?)?
+            .checked_add(k.checked_mul(8)?)?
+            .checked_add(n.checked_add(k)?)
+    }
+
+    /// Actual discarded derived-Clone base plus its exact replacement.
+    pub(crate) fn proof_evaluation_clone_work(&self) -> Option<u64> {
+        self.proof_base_copy_work()?
+            .checked_add(self.proof_exact_copy_work()?)
+    }
 }
 
 impl BSplineCurve {
@@ -527,19 +737,64 @@ impl BSplineCurve {
     /// up; the copy owns its NURB.
     #[must_use]
     pub fn copy(&self) -> Self {
+        self.copy_impl(false).0
+    }
+
+    /// The same copy, returning source-frame evidence from its actual fix-up.
+    pub(crate) fn copy_with_source(
+        &self,
+    ) -> (Self, crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome) {
+        self.copy_impl(true)
+    }
+
+    fn copy_impl(
+        &self,
+        collect_source: bool,
+    ) -> (Self, crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome) {
+        let mut unchanged = true;
         let nurb = self.nurb.as_ref().map(|src| {
             let mut nurb = copy_nurb_curve(src);
-            fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
+            if collect_source {
+                unchanged =
+                    crate::nurbs::nurbs_crv::fixup_knot_vector_observed(nurb.knots_mut(), EFF_ZERO);
+            } else {
+                fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
+            }
             nurb
         });
-        Self {
-            dim: self.dim,
-            nurb,
-            nurb_is_borrowed: false,
-            out_of_bounds_enabled: self.out_of_bounds_enabled,
-            knot_type: self.knot_type,
-            form: self.form,
-        }
+        let outcome = if collect_source && unchanged {
+            crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome::Preserved
+        } else {
+            crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome::Uncertified
+        };
+        (
+            Self {
+                dim: self.dim,
+                nurb,
+                nurb_is_borrowed: false,
+                out_of_bounds_enabled: self.out_of_bounds_enabled,
+                knot_type: self.knot_type,
+                form: self.form,
+            },
+            outcome,
+        )
+    }
+
+    /// Not upstream: the same curve by definition. The dimension, the out-of-bounds
+    /// switch, the STEP knot type and form are equal, and both have no NURB or NURBs of
+    /// the same definition ([`Curve::same_definition`]): exact, unlike
+    /// [`approx_eq`](Self::approx_eq).
+    #[must_use]
+    pub fn same_definition(&self, other: &Self) -> bool {
+        self.dim == other.dim
+            && self.out_of_bounds_enabled == other.out_of_bounds_enabled
+            && self.knot_type == other.knot_type
+            && self.form == other.form
+            && match (&self.nurb, &other.nurb) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_definition(b),
+                _ => false,
+            }
     }
 
     /// Upstream `operator==`: same dimension and either both without NURB or NURBs
@@ -600,24 +855,18 @@ impl BSplineCurve {
             // A plain B-spline cannot make its NURB; the status is ignored upstream.
             let _ = self.make_nurb();
         }
-        self.nurb
-            .as_mut()
-            .ok_or_else(|| SolidError::sm_err(OP_NURB))
+        self.nurb.as_mut().ok_or_else(no_nurb)
     }
 
     /// The NURB for read-only callers (`GetOrCreateGwNurbPointer` through a const
     /// cast), or `SM_ERR` without one (upstream dereferences `NULL`).
-    pub(super) fn nurb_ref(&self) -> Result<&Curve> {
-        self.nurb
-            .as_ref()
-            .ok_or_else(|| SolidError::sm_err(OP_NURB))
+    pub(crate) fn nurb_ref(&self) -> Result<&Curve> {
+        self.nurb.as_ref().ok_or_else(no_nurb)
     }
 
     /// The NURB for editing, or `SM_ERR` without one (upstream dereferences `NULL`).
     pub(super) fn nurb_ref_mut(&mut self) -> Result<&mut Curve> {
-        self.nurb
-            .as_mut()
-            .ok_or_else(|| SolidError::sm_err(OP_NURB))
+        self.nurb.as_mut().ok_or_else(no_nurb)
     }
 
     /// Makes the NURB from the analytic data (`MakeNurb`); a plain B-spline has none.
@@ -627,7 +876,7 @@ impl BSplineCurve {
     /// `SM_ERR` when there is no NURB.
     pub fn make_nurb(&mut self) -> Result<()> {
         if self.nurb.is_none() {
-            return Err(SolidError::sm_err(OP_NURB));
+            return Err(no_nurb());
         }
         Ok(())
     }
@@ -836,6 +1085,17 @@ impl BSplineCurve {
         crate::nurbs::nurbs_crv::crv_hull_points(self.nurb_ref().ok()?, ivl)
     }
 
+    /// The Euclidean control points of the piece over `ivl` alone, each with the error
+    /// bound of its coordinates; the first and last are the piece's end points
+    /// ([`crv_piece_hull_points`](crate::nurbs::nurbs_crv::crv_piece_hull_points)). `None`
+    /// without a NURB or when no such piece is certain.
+    ///
+    /// Not upstream.
+    #[must_use]
+    pub(crate) fn piece_hull_points(&self, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
+        crate::nurbs::nurbs_crv::crv_piece_hull_points(self.nurb_ref().ok()?, ivl)
+    }
+
     /// The unique knots and their multiplicities, optionally only those in `ivl`
     /// (`GetKnots`, through `sm_GetKnots`).
     ///
@@ -895,6 +1155,19 @@ impl BSplineCurve {
         k: &crate::kernel::Kernel,
         angle_tol: f64,
     ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
+        if let Some(work) = k.context.proof_work() {
+            let cost = (|| {
+                let raw = u64::try_from(self.nurb.as_ref()?.knots().len()).ok()?;
+                // Both unique-knot query vectors, then continuity slots and writes.
+                raw.checked_mul(2)?
+                    .checked_add(8)?
+                    .checked_mul(48)?
+                    .checked_add(48)
+            })();
+            if !work.charge(cost) {
+                return Err(work.stopped(OP_CONT));
+            }
+        }
         let (knots, _) = self.knots(None)?;
         let knot_count = knots.len();
         if knot_count == 0 {
@@ -902,11 +1175,20 @@ impl BSplineCurve {
         }
 
         // init output - 1 continuity for each knot, end continuity values discontinuous
+        if let Some(work) = k.context.proof_work() {
+            let cost = u64::try_from(knot_count)
+                .ok()
+                .and_then(|n| n.checked_mul(9)?.checked_add(24));
+            if !work.charge(cost) {
+                return Err(work.stopped(OP_CONT));
+            }
+        }
         let mut continuities = vec![ContinuityType::Discontinuous; knot_count];
         let mut min_continuity = ContinuityType::CInfinity;
 
         // for every internal knot
         for (i, &knot_val) in knots.iter().enumerate().take(knot_count - 1).skip(1) {
+            crate::curve::curve::p3::charge_query_work(k, Some(512), OP_CONT)?;
             let c = evaluate_continuity(k, self, knot_val, true, self, knot_val, false, angle_tol)?;
             if let Some(slot) = continuities.get_mut(i) {
                 *slot = c;
@@ -945,18 +1227,32 @@ impl BSplineCurve {
             return pw
                 .first()
                 .map(|&p| to_euclid(p))
-                .ok_or_else(|| SolidError::sm_err(OP_EVAL_PT));
+                .ok_or_else(no_control_point);
         }
         // low work - end point evaluation
         else if t == natural_interval.max() {
             return pw
                 .last()
                 .map(|&p| to_euclid(p))
-                .ok_or_else(|| SolidError::sm_err(OP_EVAL_PT));
+                .ok_or_else(no_control_point);
+        }
+
+        // The inner ends of an unclamped knot vector are valid parameters.
+        // The legacy point evaluator refuses U[p] and U[m-p], but the
+        // derivative evaluator already evaluates those spans exactly.
+        let knots = cur.knots();
+        let degree = cur.degree();
+        if point_start_knot(knots, degree) == Some(&t) || point_end_knot(knots, degree) == Some(&t)
+        {
+            let mut point = [Vec3::ZERO];
+            crv_derivs_into(cur, t, Side::Left, &mut point)
+                .map_err(SolidError::nurbs_routine(OP_EVAL_PT))?;
+            let [point] = point;
+            return Ok(point);
         }
 
         // LEFT/RIGHT doesn't matter on C0 curves for point evals
-        crv_eval(cur, t, Side::Left).map_err(SolidError::nl_ser(OP_EVAL_PT))
+        crv_eval(cur, t, Side::Left).map_err(SolidError::nurbs_routine(OP_EVAL_PT))
     }
 
     /// The point and derivatives `0..=num_derivs` at `t` (`Evaluate`), from the left
@@ -986,7 +1282,8 @@ impl BSplineCurve {
             // of that size)
             let cur = self.nurb_ref()?;
             let side = if from_left { Side::Left } else { Side::Right };
-            return crv_derivs(cur, t, side, num_derivs).map_err(SolidError::nl_ser(OP_EVAL));
+            return crv_derivs(cur, t, side, num_derivs)
+                .map_err(SolidError::nurbs_routine(OP_EVAL));
         }
         let mut pv = vec![Vec3::ZERO; num_derivs + 1];
         self.evaluate_into(t, from_left, non_zero_tangents, &mut pv)?;
@@ -1010,7 +1307,7 @@ impl BSplineCurve {
         let num_derivs = out
             .len()
             .checked_sub(1)
-            .ok_or_else(|| SolidError::sm_err(OP_EVAL))?;
+            .ok_or_else(|| SolidError::b_spline(OP_EVAL, BSplineFailure::NoOutputSlot))?;
         // pass simple calls along to EvaluatePoint
         if num_derivs == 0 {
             if let Some(slot) = out.first_mut() {
@@ -1031,7 +1328,7 @@ impl BSplineCurve {
         }
 
         let side = if from_left { Side::Left } else { Side::Right };
-        crv_derivs_into(cur, t, side, out).map_err(SolidError::nl_ser(OP_EVAL))?;
+        crv_derivs_into(cur, t, side, out).map_err(SolidError::nurbs_routine(OP_EVAL))?;
 
         // When asked, find a direction for zero-length first derivatives from the
         // 2nd derivative value.
@@ -1153,10 +1450,8 @@ impl BSplineCurve {
             return Ok(());
         }
 
-        // MakeNurb() can fail for degenerate inputs: fail gracefully.
-        let cur = self
-            .get_or_create_gw_nurb()
-            .map_err(|_| SolidError::sm_err(OP_REPARAM))?;
+        // MakeNurb() can fail for degenerate inputs: fail gracefully (with its error).
+        let cur = self.get_or_create_gw_nurb()?;
         let ivl = Interval {
             ul: new_param.min(),
             ur: new_param.max(),
@@ -1199,7 +1494,10 @@ impl BSplineCurve {
         // handle weights
         if let Some(w) = weight {
             if pw.w == NOW {
-                return Err(SolidError::sm_err(OP_EDIT_END));
+                return Err(SolidError::b_spline(
+                    OP_EDIT_END,
+                    BSplineFailure::WeightOnNonRational,
+                ));
             }
             pw.w = w;
         }
@@ -1214,6 +1512,89 @@ impl BSplineCurve {
 
         // Give derived Analytic curves a chance to update their 'step' data
         self.refresh_analytics()
+    }
+
+    /// Not upstream (#21511): makes the curve pass through one control point at `t`
+    /// without changing its shape. An interior `t` is inserted as a knot until its
+    /// multiplicity reaches the degree (knot insertion is exact up to rounding); an end of
+    /// the clamped natural interval already has it. Returns `false`, changing nothing, for
+    /// a `t` outside the natural interval or a curve of degree 0.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without a NURB; those of [`Self::insert_one_knot`].
+    pub(crate) fn make_point_knot(&mut self, t: f64) -> Result<bool> {
+        let natural = self.natural_interval();
+        if !(natural.min() <= t && t <= natural.max()) {
+            return Ok(false);
+        }
+        let nurb = self.get_or_create_gw_nurb()?;
+        let p = nurb.degree();
+        if p == 0 {
+            return Ok(false);
+        }
+        if t == natural.min() || t == natural.max() {
+            return Ok(true);
+        }
+        let r = nurb.knots().iter().filter(|&&u| u == t).count();
+        if r < p {
+            self.insert_one_knot(t, p - r)?;
+        }
+        Ok(true)
+    }
+
+    /// Not upstream (#21511): moves the control point the curve passes through at the knot
+    /// `t` (multiplicity at least the degree, [`Self::make_point_knot`]) to `point`, as
+    /// [`Self::edit_end_point`] moves an end (a rational point is projected with its old
+    /// weight): the right limit's point when `from_right` (where a parameter interval
+    /// starts), else the left limit's. With the multiplicity `r >= p` of `t` starting at
+    /// knot index `s`, that is `P[s + r - p - 1]` from the right and `P[s - 1]` from the
+    /// left (the natural start is `P[0]`, the natural end `P[n]`). The curve then has
+    /// `point` at `t` exactly, before rounding; only spans in that control point's
+    /// support change. Returns `false`, changing nothing, when `t` is not such a knot or
+    /// has no limit on that side.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without a NURB.
+    pub(crate) fn move_point_at_knot(
+        &mut self,
+        t: f64,
+        from_right: bool,
+        point: Point3,
+    ) -> Result<bool> {
+        let nurb = self.get_or_create_gw_nurb()?;
+        let p = nurb.degree();
+        let knots = nurb.knots();
+        let Some(s) = knots.iter().position(|&u| u == t) else {
+            return Ok(false);
+        };
+        let r = knots.iter().skip(s).take_while(|&&u| u == t).count();
+        if p == 0 || r < p {
+            return Ok(false);
+        }
+        let idx = if from_right {
+            (s + r).checked_sub(p + 1)
+        } else {
+            s.checked_sub(1)
+        };
+        let Some(pw) = idx.and_then(|i| nurb.cpts_mut().get_mut(i)) else {
+            return Ok(false);
+        };
+        pw.x = point.x;
+        pw.y = point.y;
+        if pw.z != NOZ {
+            pw.z = point.z;
+        }
+        if pw.w != NOW {
+            pw.x *= pw.w;
+            pw.y *= pw.w;
+            if pw.z != NOZ {
+                pw.z *= pw.w;
+            }
+        }
+        self.refresh_analytics()?;
+        Ok(true)
     }
 
     /// Fixes up the knots with tolerance `tol` (`FixupKnotVector`; upstream default
@@ -1268,8 +1649,9 @@ impl BSplineCurve {
             self.nurb = None;
         }
         let Some(src) = gw_nurb else {
-            return Err(SolidError::sm_err(
+            return Err(SolidError::b_spline(
                 "nurbs::b_spline_curve::p1::BSplineCurve::set_from_gw_nurb",
+                BSplineFailure::NoNurbGiven,
             ));
         };
         self.nurb = Some(copy_nurb_curve(src));
@@ -1302,9 +1684,7 @@ impl BSplineCurve {
             }
         }
 
-        let cur = self
-            .get_or_create_gw_nurb()
-            .map_err(|_| SolidError::sm_err(OP_XFORM))?;
+        let cur = self.get_or_create_gw_nurb()?;
         cur.transform(&rma)
     }
 
@@ -1395,7 +1775,7 @@ impl BSplineCurve {
         let cur = self.nurb_ref()?;
         let projected = cur
             .project_onto_plane(plane_point, plane_normal, dir_or_center, nl_prj)
-            .map_err(SolidError::nl_ser(OP_PROJ))?;
+            .map_err(SolidError::nurbs_routine(OP_PROJ))?;
         Ok(Self::from_gw_nurb(3, &projected))
     }
 
@@ -1482,7 +1862,7 @@ impl BSplineCurve {
             pts: control_points,
             v,
         })
-        .map_err(SolidError::nl_ser(OP_CANON))?;
+        .map_err(SolidError::nurbs_routine(OP_CANON))?;
 
         // when asked - bump 2d curves up to 3d curves
         if dim == 3 && !cur.is_3d() {
@@ -1568,7 +1948,7 @@ impl BSplineCurve {
         } else {
             circ_arc(&arc, ctp)
         };
-        let mut cur = made.map_err(SolidError::nl_ser(OP_CIRCLE))?;
+        let mut cur = made.map_err(SolidError::nurbs_routine(OP_CIRCLE))?;
         if dim == 2 {
             cur.to_2d();
         }
@@ -1608,17 +1988,26 @@ impl BSplineCurve {
 
         // both radii must have same length
         if (radius - radius2).abs() > tol {
-            return Err(SolidError::sm_err(OP_ARC));
+            return Err(SolidError::b_spline(
+                OP_ARC,
+                BSplineFailure::ArcRadiiDiffer {
+                    radius,
+                    other: radius2,
+                    tolerance: tol,
+                },
+            ));
         }
+        let degenerate =
+            |angle: f64| SolidError::b_spline(OP_ARC, BSplineFailure::ArcSweepDegenerate { angle });
 
         // angular sweep must be nonDegenerate
         if angle_rad.abs() < EFF_ZERO_SQRT {
-            return Err(SolidError::sm_err(OP_ARC));
+            return Err(degenerate(angle_rad));
         }
 
         // center, start, and end points can't be colinear
         if angle_rad.abs() > PI - EFF_ZERO_SQRT {
-            return Err(SolidError::sm_err(OP_ARC));
+            return Err(degenerate(angle_rad));
         }
 
         // make sure Z vec is oriented for a counterClockwise arc
@@ -1629,7 +2018,7 @@ impl BSplineCurve {
 
         // arc angular sweep should be positive
         if angle_rad < EFF_ZERO {
-            return Err(SolidError::sm_err(OP_ARC));
+            return Err(degenerate(angle_rad));
         }
 
         // define arc origin, x axis, and y axis placement
@@ -1692,7 +2081,7 @@ impl BSplineCurve {
 
         let line_vec = end - start;
         let mut new_cur =
-            line_from_pt_and_vector(start, line_vec).map_err(SolidError::nl_ser(OP_LINE))?;
+            line_from_pt_and_vector(start, line_vec).map_err(SolidError::nurbs_routine(OP_LINE))?;
         if dim == 2 {
             new_cur.to_2d();
         }
@@ -1720,8 +2109,15 @@ impl BSplineCurve {
         prevent_inflection: bool,
     ) -> Result<()> {
         // check input
+        let given = (points.len(), tangents.len());
         let (&[p0, p1], &mut [t0, t1]) = (points, &mut *tangents) else {
-            return Err(SolidError::sm_err(OP_FAIR));
+            return Err(SolidError::b_spline(
+                OP_FAIR,
+                BSplineFailure::FairBlendInputs {
+                    points: given.0,
+                    tangents: given.1,
+                },
+            ));
         };
 
         let mut scale1 = 1.0;
@@ -1896,9 +2292,33 @@ impl<'a> ExpandedKnots<'a> {
     }
 }
 
+/// Not upstream: the content digest ([`crate::geom::content`]). The NURB is written when
+/// present; whether it is borrowed decides no evaluation.
+impl crate::geom::content::Content for BSplineCurve {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            dim,
+            nurb,
+            nurb_is_borrowed: _,
+            out_of_bounds_enabled,
+            knot_type,
+            form,
+        } = self;
+        d.tag(0xB5C);
+        d.u64(*dim);
+        nurb.content(d)?;
+        d.bool(*out_of_bounds_enabled);
+        d.hashed(knot_type);
+        d.hashed(form);
+        Some(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::nurbs::NurbsFailure;
+    use crate::math::det;
     use crate::Kernel;
 
     fn cubic() -> BSplineCurve {
@@ -1911,6 +2331,41 @@ mod tests {
         ];
         let u = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
         BSplineCurve::from_nurb(Curve::new(pw, 3, u).unwrap(), 3, false)
+    }
+
+    #[test]
+    fn unclamped_curve_evaluates_both_inner_domain_ends() {
+        let knots = vec![0.0, 0.1, 0.2, 0.5, 0.8, 0.9, 1.0];
+        let controls = [(0.1, 0.2), (0.5, 0.9), (0.9, 0.3), (0.6, 0.1)];
+        // At U[2] the nonzero basis weights are 3/4 and 1/4 on P0,P1.
+        // At U[4] they are 1/4 and 3/4 on P2,P3. For a rational curve
+        // multiply these by the control weights, then divide by their sum.
+        for (weights, expected) in [
+            (
+                None,
+                [Vec3::new(0.2, 0.375, 0.0), Vec3::new(0.675, 0.15, 0.0)],
+            ),
+            (
+                Some([2.0, 1.0, 3.0, 1.0]),
+                [Vec3::new(11.0 / 70.0, 0.3, 0.0), Vec3::new(0.75, 0.2, 0.0)],
+            ),
+        ] {
+            let pw = controls
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y))| match weights {
+                    Some(w) => CPoint::new(x * w[i], y * w[i], NOZ, w[i]),
+                    None => CPoint::new(x, y, NOZ, NOW),
+                })
+                .collect();
+            let curve = BSplineCurve::from_nurb(Curve::new(pw, 2, knots.clone()).unwrap(), 2, true);
+            for (t, expected) in [0.2, 0.8].into_iter().zip(expected) {
+                let point = curve.evaluate_point(t).unwrap();
+                assert!((point - expected).length() < 1e-12, "{t}: {point:?}");
+                assert!((point - curve.evaluate(t, 1, true, false).unwrap()[0]).length() < 1e-12);
+            }
+            assert!(curve.evaluate_point(0.5).is_ok());
+        }
     }
 
     #[test]
@@ -1949,7 +2404,12 @@ mod tests {
                 }
             }
         }
-        assert!(cubic().evaluate_into(0.5, true, false, &mut []).is_err());
+        assert_cause(
+            &cubic()
+                .evaluate_into(0.5, true, false, &mut [])
+                .unwrap_err(),
+            BSplineFailure::NoOutputSlot,
+        );
     }
 
     #[test]
@@ -1957,8 +2417,12 @@ mod tests {
         let mut c = BSplineCurve::new(2);
         assert!(c.gw_nurb().is_none());
         assert_eq!(c.natural_interval(), Extent1d::from_min_max(0.0, 0.0));
-        assert!(c.make_nurb().is_err());
-        assert!(c.evaluate_point(0.5).is_err());
+        let e = c.make_nurb().unwrap_err();
+        assert_cause(&e, BSplineFailure::NoNurbsForm);
+        assert_eq!(c.evaluate_point(0.5).unwrap_err(), e);
+        // the methods that made their own status of it now pass it on
+        let ivl = Extent1d::from_min_max(1.0, 2.0);
+        assert_eq!(c.edit_parameterization(&ivl).unwrap_err(), e);
         assert!(c.remove_extra_knots(1e-3).is_ok());
         assert_eq!(c.type_code(), 14033);
         assert_eq!(c.class_string(), "SmBSplineCurve");
@@ -2010,7 +2474,11 @@ mod tests {
         e.edit_end_point(Point3::new(9.0, 9.0, 9.0), true, None)
             .unwrap();
         assert!(!c.approx_eq(&e));
-        assert!(e.edit_end_point(Point3::ZERO, false, Some(2.0)).is_err());
+        assert_cause(
+            &e.edit_end_point(Point3::ZERO, false, Some(2.0))
+                .unwrap_err(),
+            BSplineFailure::WeightOnNonRational,
+        );
         let mut f = BSplineCurve::new(3);
         assert!(!c.approx_eq(&f));
         f.dim = 2;
@@ -2108,9 +2576,55 @@ mod tests {
             .create_plane_projection(ProjectionType::Rotation, Point3::ZERO, Vec3::Z, Vec3::Z)
             .is_err());
         let mut s = BSplineCurve::new(3);
-        assert!(s.set_from_gw_nurb(None).is_err());
+        assert_cause(
+            &s.set_from_gw_nurb(None).unwrap_err(),
+            BSplineFailure::NoNurbGiven,
+        );
         s.set_from_gw_nurb(cubic().gw_nurb()).unwrap();
         assert_eq!(s.number_control_points().unwrap(), 5);
+    }
+
+    #[test]
+    fn arc_from_points_names_unequal_radii() {
+        let e = BSplineCurve::create_arc_from_points(
+            Point3::ZERO,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                e.nurbs_failure(),
+                Some(&NurbsFailure::BSpline(BSplineFailure::ArcRadiiDiffer { radius, other, .. }))
+                    if radius == 1.0 && other == 2.0
+            ),
+            "{e:?}"
+        );
+        assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    /// A sweep of a nanoradian is too small to make an arc of.
+    #[test]
+    fn arc_from_points_names_a_degenerate_sweep() {
+        let t = 1e-9_f64;
+        let e = BSplineCurve::create_arc_from_points(
+            Point3::ZERO,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(det::cos(t), det::sin(t), 0.0),
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                e.nurbs_failure(),
+                Some(&NurbsFailure::BSpline(BSplineFailure::ArcSweepDegenerate { angle }))
+                    if angle.abs() < 1e-6
+            ),
+            "{e:?}"
+        );
+        assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
+        assert_eq!(e.kind(), crate::error::ErrorKind::Degenerate);
     }
 
     #[test]
@@ -2121,7 +2635,50 @@ mod tests {
         BSplineCurve::fair_blend_curve_derivatives(&pts, &mut tans, Some(&mut hi), true).unwrap();
         assert!(tans[0].length() > 0.0);
         let mut bad = [Vec3::X];
-        assert!(BSplineCurve::fair_blend_curve_derivatives(&pts, &mut bad, None, false).is_err());
+        assert_cause(
+            &BSplineCurve::fair_blend_curve_derivatives(&pts, &mut bad, None, false).unwrap_err(),
+            BSplineFailure::FairBlendInputs {
+                points: 2,
+                tangents: 1,
+            },
+        );
+    }
+
+    /// `e` is the B-spline failure `cause` with the status `SM_ERR` the bare status had, of
+    /// the class the cause names.
+    fn assert_cause(e: &SolidError, cause: BSplineFailure) {
+        assert_eq!(
+            e.nurbs_failure(),
+            Some(&NurbsFailure::BSpline(cause)),
+            "{e:?}"
+        );
+        assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR), "{e:?}");
+        assert_eq!(e.kind(), cause.kind(), "{e:?}");
+    }
+
+    #[test]
+    fn evaluate_point_keeps_the_evaluation_failure_as_its_cause() {
+        // degree 3 over two control points, every knot 1e20: at t = NaN with
+        // out-of-bounds evaluation on, `crv_eval` finds span 2 < p (UB-288)
+        let pw = vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(1.0, 0.0, 0.0, NOW),
+        ];
+        let nurb = Curve::new(pw, 3, vec![1e20; 6]).unwrap();
+        let mut c = BSplineCurve::new(3);
+        c.set_from_gw_nurb(Some(&nurb)).unwrap();
+        c.set_out_of_bounds_enabled(true);
+        let e = c.evaluate_point(f64::NAN).unwrap_err();
+        assert_cause(&e, BSplineFailure::RoutineFailed);
+        assert_eq!(e.operation(), OP_EVAL_PT);
+        assert_eq!(
+            e.cause().and_then(SolidError::nurbs_failure),
+            Some(&NurbsFailure::BSpline(BSplineFailure::ControlPointsShort {
+                span: 2,
+                degree: 3,
+                count: 2,
+            }))
+        );
     }
 
     #[test]

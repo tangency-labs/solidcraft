@@ -2,24 +2,24 @@
 //! D6 clips hatch centre-lines and dot centres; explicit physical pen width
 //! paints lines and filled circular dots. No zero becomes a degenerate stroke.
 
-use solidcore_ops::hatch::{Mark, generate};
 use solidcore_record::{Seg2, Vec2};
 use solidcraft_doc::drawing::{Drawing, FillPaint, ResolvedSketchFill};
 use solidcraft_doc::ids;
-use solidcraft_geom::paper::{Grid, GridItem, Group, Item, MAX_RECORDS, ObjectKind, Piece, Scene};
+use solidcraft_geom::paper::{GridItem, Group, Item, MAX_RECORDS, ObjectKind, Piece, Scene};
+use solidcraft_kernel::hatch::Mark;
 
 use crate::Result;
 
 fn dot_item(at: Vec2, width: f64) -> std::result::Result<Item, String> {
-    let region = solidcore_ops::hatch::dot_region(at, width)
+    let region = solidcraft_kernel::hatch::dot_region(at, width)
         .ok_or_else(|| "pen width cannot represent a finite positive filled disk at the dot centre".to_string())?;
     let item = Item::Fill { region };
     let scene = Scene::new(Vec2::new(1.0, 1.0), vec![Group { object: 1, kind: ObjectKind::Fill, items: vec![item.clone()] }]);
     let prepared = scene.prepare().map_err(|error| format!("dot disk: {error}"))?;
-    // SVG/PNG share nanometres; the existing P1 PDF writer uses 10 nm. Refuse
-    // precision loss here while the item is still known to be a hatch dot.
-    let pdf_grid = Grid::new(1e5).ok_or_else(|| "dot disk: invalid PDF precision grid".to_string())?;
-    for grid in [Grid::NANOMETRE, pdf_grid] {
+    // Every paper writer's grid, as io lists them. Refuse precision loss here
+    // while the item is still known to be a hatch dot.
+    let grids = solidcraft_io::paper::writer_grids().map_err(|error| format!("dot disk: {error}"))?;
+    for grid in grids {
         let on = prepared.on_grid(grid).map_err(|error| format!("dot disk on {} steps/mm: {error}", grid.per_mm()))?;
         let survives = on.report.pieces_merged == 0
             && on.groups.first().is_some_and(|group| match group.items.as_slice() {
@@ -58,7 +58,7 @@ pub fn paper_group(drawing: &Drawing, resolved: &ResolvedSketchFill) -> Result<G
     drawing.validate().map_err(|e| error(e.to_string()))?;
     if drawing.id != resolved.drawing
         || !drawing.sheet_fill(resolved.id).is_some_and(|fill| fill.sketch == resolved.sketch && fill.paint == resolved.paint)
-        || !drawing.sheet_sketch(resolved.sketch).is_some_and(|sketch| sketch.sheet == resolved.sheet)
+        || !drawing.sheet_sketch(resolved.sketch).is_some_and(|sketch| drawing.sketch_sheet(sketch) == Some(resolved.sheet))
     {
         return Err(error("resolved fill owner or paint differs from its drawing record".into()));
     }
@@ -67,7 +67,7 @@ pub fn paper_group(drawing: &Drawing, resolved: &ResolvedSketchFill) -> Result<G
         FillPaint::Solid => group.items.push(Item::Fill { region: resolved.region.clone() }),
         FillPaint::Hatch { pattern, pen_width_mm } => {
             let pattern = drawing.hatch_pattern(*pattern).ok_or_else(|| error("pattern snapshot does not exist".into()))?;
-            let marks = generate(&pattern.pattern, &resolved.region).map_err(|e| error(e.to_string()))?;
+            let marks = pattern.pattern.marks(&resolved.region).map_err(|e| error(e.to_string()))?;
             // Count the complete result before growing paper item storage. D6's
             // 40,000-mark cap does not by itself bound four-record filled dots.
             let records = marks.iter().try_fold(1usize, |count, mark| {

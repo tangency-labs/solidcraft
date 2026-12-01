@@ -11,7 +11,8 @@ use solidcraft_doc::BrowserEntry;
 
 use super::canvas::CanvasPlane;
 use super::check::{located, whole};
-use super::types::{FeatureCommon, LengthExpr, feature_common, present};
+use super::types::{CameraParam, FeatureCommon, LengthExpr, feature_common, present};
+use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern, Search};
 
 /// Repair a part the modelling kernel refuses, or an open part that should be a solid: faces
 /// SMLib refuses on their own are rebuilt on their own surfaces (geometry unchanged), free edges
@@ -92,6 +93,21 @@ pub struct RepairDone {
     pub modelling: bool,
     /// Its volume, mm³, when it is a closed solid.
     pub volume: Option<f64>,
+    /// The tolerance-scale defects SMLib's check fails that were healed first (edges shorter
+    /// than their tolerance, sliver faces between coincident edges, curve pieces of no length),
+    /// in a line; face indices in the rest of the report are the healed part's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healed: Option<String>,
+    /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
+    /// repaired within `gap`, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_repaired: Option<String>,
+    /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_failed: Option<String>,
+    /// The part was a closed solid inside out (negative volume) and its faces were turned over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reoriented: bool,
 }
 
 /// What `body.repair` returns.
@@ -114,6 +130,60 @@ pub struct RepairResult {
     /// How long the feature took to evaluate, in milliseconds.
     pub ms: Option<f64>,
     pub repair: RepairDone,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Remove a body's history (#18698): the features that built only this body go, and a base
+/// feature holds its B-rep as it is. Features that also build other bodies stay. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct RemoveHistoryParams {
+    /// The body (its name).
+    pub body: String,
+}
+
+/// A feature that worked before Remove History and fails after it, with why.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemoveHistoryBroken {
+    /// The feature's name.
+    pub feature: String,
+    /// Why it fails now.
+    pub error: String,
+}
+
+/// What `body.remove_history` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemoveHistoryResult {
+    /// The base feature's id.
+    pub feature: u64,
+    /// The base feature's name.
+    pub name: String,
+    /// The features that went: those that built only this body, and the sketches only they used.
+    pub removed: Vec<String>,
+    /// Features that built this body and stay, because they also build or change other bodies.
+    pub kept: Vec<String>,
+    /// The Remove feature added before the base when kept features still build the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
+    /// The body's faces after (the same as before).
+    pub faces: usize,
+    /// The body's edges after (the same as before).
+    pub edges: usize,
+    /// The body's vertices after (the same as before).
+    pub vertices: usize,
+    /// The body's volume before, in mm³.
+    pub volume_before: f64,
+    /// The body's volume after, in mm³ (the same as before, within the kernel's accuracy).
+    pub volume_after: f64,
+    /// Features that worked before and now fail: a reference the base feature's faces do not keep.
+    pub broken: Vec<RemoveHistoryBroken>,
+    /// References to the body's faces (sketch attachments, face appearances, print faces) that
+    /// could not move to the base feature's faces, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -180,12 +250,14 @@ pub struct DocumentUnitsResult {
 
 /// The most keys, entries or paths a browser list may name, as the handlers cap them.
 const MAX_LIST: usize = 10_000;
-/// The longest item key, in bytes.
-const MAX_KEY_BYTES: usize = 256;
+/// The longest item key, in characters (as JSON Schema's `maxLength` counts), so that a body
+/// of any name the rename commands take can be named by its key.
+const MAX_KEY_CHARS: usize = 256;
 /// The deepest placement path, in occurrence ids.
 const MAX_PATH: usize = 64;
-/// The longest group or body name, in bytes.
-const MAX_NAME_BYTES: usize = 128;
+/// The longest name `browser.group`, `view.save`, `browser.rename_group`, `view.rename` and
+/// `body.rename` take, in characters.
+const MAX_NAME_CHARS: usize = 128;
 
 /// The folders the browser lists items in, which a group or a move is in.
 const FOLDERS: [&str; 3] = ["bodies", "sketches", "construction"];
@@ -309,7 +381,7 @@ pub struct GroupName(pub String);
 impl<'de> Deserialize<'de> for GroupName {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(n) if n.trim().len() > MAX_NAME_BYTES => Err(D::Error::custom(whole("`name` is too long"))),
+            Value::String(n) if n.trim().chars().count() > MAX_NAME_CHARS => Err(D::Error::custom(whole("`name` is too long"))),
             Value::String(n) => Ok(GroupName(n)),
             _ => Err(D::Error::custom("must be text")),
         }
@@ -321,19 +393,19 @@ impl JsonSchema for GroupName {
         "GroupName".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A name of at most 128 bytes once surrounding spaces are cut.", "type": "string"})
+        json_schema!({"description": "A name of at most 128 characters once surrounding spaces are cut.", "type": "string"})
     }
 }
 
-/// A name of 1 to 128 bytes once surrounding spaces are cut, as `browser.rename_group` and
-/// `body.rename` read `name`.
+/// A name of 1 to 128 characters once surrounding spaces are cut, as `browser.rename_group`,
+/// `view.rename` and `body.rename` read `name`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewName(pub String);
 
 impl<'de> Deserialize<'de> for NewName {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(n) if !n.trim().is_empty() && n.trim().len() <= MAX_NAME_BYTES => Ok(NewName(n)),
+            Value::String(n) if !n.trim().is_empty() && n.trim().chars().count() <= MAX_NAME_CHARS => Ok(NewName(n)),
             _ => Err(D::Error::custom(whole("`name` must be 1…128 characters"))),
         }
     }
@@ -344,7 +416,7 @@ impl JsonSchema for NewName {
         "NewName".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "Text of 1 to 128 bytes once surrounding spaces are cut.", "type": "string"})
+        json_schema!({"description": "Text of 1 to 128 characters once surrounding spaces are cut.", "type": "string"})
     }
 }
 
@@ -423,7 +495,7 @@ fn some_bodies<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BodyNames>, D::
 }
 
 /// What `entries` in `cmd/browser.rs` reads of a list of groups (numbers) and item keys
-/// (strings): at most 10000, no key empty or over 256 bytes. `key` names the parameter in the
+/// (strings): at most 10000, no key empty or over 256 characters. `key` names the parameter in the
 /// messages.
 fn browser_entries(value: Value, key: &str) -> Result<Vec<BrowserEntry>, String> {
     let list = match value {
@@ -437,7 +509,7 @@ fn browser_entries(value: Value, key: &str) -> Result<Vec<BrowserEntry>, String>
         _ => None,
     };
     let list = list.ok_or_else(|| whole(format!("`{key}` must be a list of item keys (strings) and group ids (numbers)")))?;
-    if list.len() > MAX_LIST || list.iter().any(|e| e.as_item().is_some_and(|k| k.is_empty() || k.len() > MAX_KEY_BYTES)) {
+    if list.len() > MAX_LIST || list.iter().any(|e| e.as_item().is_some_and(|k| k.is_empty() || k.chars().count() > MAX_KEY_CHARS)) {
         return Err(whole(format!("`{key}` has bad keys")));
     }
     Ok(list)
@@ -481,7 +553,7 @@ impl<'de> Deserialize<'de> for GroupedItems {
 }
 
 fn entries_schema(description: &str, group_ids: bool, min_items: u32) -> Schema {
-    let item = json!({"type": "string", "minLength": 1, "maxLength": MAX_KEY_BYTES});
+    let item = json!({"type": "string", "minLength": 1, "maxLength": MAX_KEY_CHARS});
     let entry = if group_ids { json!({"anyOf": [item, {"type": "integer", "minimum": 0}]}) } else { item };
     json_schema!({"description": description, "type": "array", "items": entry, "minItems": min_items, "maxItems": MAX_LIST})
 }
@@ -560,7 +632,7 @@ pub struct BrowserGroupParams {
     /// levels).
     #[serde(default)]
     pub parent: Option<GroupId>,
-    /// The group's name, at most 128 bytes. Default: "Group" and the next number in the folder.
+    /// The group's name, at most 128 characters. Default: "Group" and the next number in the folder.
     #[serde(default)]
     pub name: Option<GroupName>,
     /// The items to put in it, by key; they leave the other groups they were in.
@@ -692,13 +764,13 @@ pub struct BrowserOrdered {
 }
 
 /// A list of item keys (strings, or numbers read as text), as `keys` in `cmd/browser.rs` reads
-/// one: at most 10000, no key empty or over 256 bytes.
+/// one: at most 10000, no key empty or over 256 characters.
 fn item_keys(value: Value, key: &str) -> Result<Vec<Value>, String> {
     let list = match value {
         Value::Array(a) if a.iter().all(|x| x.is_string() || x.as_u64().is_some()) => a,
         _ => return Err(whole(format!("`{key}` must be a list of item keys"))),
     };
-    let bad_key = |x: &Value| x.as_str().is_some_and(|k| k.is_empty() || k.len() > MAX_KEY_BYTES);
+    let bad_key = |x: &Value| x.as_str().is_some_and(|k| k.is_empty() || k.chars().count() > MAX_KEY_CHARS);
     if list.len() > MAX_LIST || list.iter().any(bad_key) { Err(whole(format!("`{key}` has bad keys"))) } else { Ok(list) }
 }
 
@@ -726,7 +798,7 @@ fn keys_schema(description: &str) -> Schema {
     json_schema!({
         "description": description,
         "type": "array",
-        "items": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": MAX_KEY_BYTES}, {"type": "integer", "minimum": 0}]},
+        "items": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": MAX_KEY_CHARS}, {"type": "integer", "minimum": 0}]},
         "maxItems": MAX_LIST
     })
 }
@@ -952,9 +1024,25 @@ fn some_visible<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Visible>, D::E
     Visible::deserialize(d).map(Some)
 }
 
+/// `browser.isolate`: no parameters isolates the selection; `clear: true` ends the Isolate in
+/// effect instead, as the viewport's status pill does (#8120).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserIsolateParams {
+    /// End the Isolate in effect, as `browser.unisolate` does.
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+
+/// `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
+/// parameters: an empty object.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserToggleParams {}
+
 /// Show or hide what is in the Browser: name one kind of target (`items`, `joints`, `features`,
 /// `folder`, `tree_folders` or `paths`). Saved with the design and undone like any other
-/// change; the camera is not. With `isolate`, everything else is hidden.
+/// change; the camera is not. With `isolate`, everything else is hidden; `unisolate` undoes that.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = visible_required)]
 pub struct BrowserVisibilityParams {
@@ -995,6 +1083,12 @@ pub struct BrowserVisibilityParams {
     /// everything else, other placements as placements. Default: false.
     #[serde(default)]
     pub isolate: Option<bool>,
+    /// With `visible: true` and no target: put back what the Isolates since the last Unisolate
+    /// hid, leaving changes made since alone; with none in effect, show every body and placement
+    /// (as `folder: bodies`), leaving sketches, construction items and joints as they are.
+    /// Default: false.
+    #[serde(default)]
+    pub unisolate: Option<bool>,
 }
 
 /// What the browser hides and shows, as the design saves it.
@@ -1031,6 +1125,48 @@ pub struct VisibilityState {
     /// Browser folders and groups hidden themselves, by tree key. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_folders: Vec<String>,
+    /// Placements turned off with Enable/Disable, by occurrence path. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_occurrences: Vec<Vec<u64>>,
+    /// The bodies and placements drawn below 100% opacity (`browser.opacity`). Present when there
+    /// are any.
+    #[serde(default, skip_serializing_if = "OpacityState::is_empty")]
+    pub opacity: OpacityState,
+}
+
+/// How opaque bodies and placements are drawn in the modelling view, where below 100%.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct OpacityState {
+    /// Bodies by name: percent, 0 to 99. Present when there are any.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bodies: std::collections::BTreeMap<String, u8>,
+    /// Placements, each with everything in it. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<PlacementOpacityState>,
+}
+
+/// One placement drawn below 100% opacity.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlacementOpacityState {
+    /// Its occurrence path.
+    pub path: Vec<u64>,
+    /// Percent, 0 to 99.
+    pub percent: u8,
+}
+
+impl OpacityState {
+    fn is_empty(&self) -> bool {
+        self.bodies.is_empty() && self.placements.is_empty()
+    }
+}
+
+impl From<&solidcraft_doc::display_opacity::DisplayOpacity> for OpacityState {
+    fn from(o: &solidcraft_doc::display_opacity::DisplayOpacity) -> Self {
+        OpacityState {
+            bodies: o.bodies().clone(),
+            placements: o.placements().map(|p| PlacementOpacityState { path: p.path, percent: p.percent }).collect(),
+        }
+    }
 }
 
 impl From<&solidcraft_doc::Visibility> for VisibilityState {
@@ -1048,8 +1184,106 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             shown_dimensions: v.shown_dimensions.clone(),
             locked_bodies: v.locked_bodies.clone(),
             hidden_folders: v.hidden_folders.clone(),
+            opacity: OpacityState::from(&*v.opacity),
+            disabled_occurrences: v.disabled_occurrences.clone(),
         }
     }
+}
+
+/// `browser.opacity`'s `percent`: a whole number, 0 to 100.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpacityPercent(pub u8);
+
+impl<'de> Deserialize<'de> for OpacityPercent {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        opacity_percent(&Value::deserialize(d)?)
+            .map(OpacityPercent)
+            .ok_or_else(|| D::Error::custom(whole("`percent` must be a whole number from 0 to 100")))
+    }
+}
+
+/// A percentage as `browser.opacity` reads one.
+pub(crate) fn opacity_percent(value: &Value) -> Option<u8> {
+    value.as_u64().and_then(|p| u8::try_from(p).ok()).filter(|p| *p <= solidcraft_doc::display_opacity::OPAQUE)
+}
+
+impl JsonSchema for OpacityPercent {
+    fn schema_name() -> Cow<'static, str> {
+        "OpacityPercent".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "0 (not drawn) to 100 (as the appearance says), a whole number.", "type": "integer", "minimum": 0, "maximum": 100})
+    }
+}
+
+/// `browser.opacity`'s `bodies`: 1 to 10000 body names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpacityBodies(pub Vec<String>);
+
+impl<'de> Deserialize<'de> for OpacityBodies {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        opacity_bodies(&Value::deserialize(d)?).map(OpacityBodies).ok_or_else(|| D::Error::custom(whole("`bodies` must list 1..10000 body names")))
+    }
+}
+
+/// The body names `browser.opacity` takes. No limit on a name's length: each must be a body's.
+pub(crate) fn opacity_bodies(value: &Value) -> Option<Vec<String>> {
+    let list = value.as_array().filter(|a| !a.is_empty() && a.len() <= MAX_LIST)?;
+    list.iter().map(|b| b.as_str().filter(|b| !b.is_empty()).map(str::to_string)).collect()
+}
+
+impl JsonSchema for OpacityBodies {
+    fn schema_name() -> Cow<'static, str> {
+        "OpacityBodies".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Bodies, by name; a placed copy's name (`KB (K:2)`) is that copy alone.",
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 1,
+            "maxItems": MAX_LIST
+        })
+    }
+}
+
+fn percent_required(schema: &mut Schema) {
+    require(schema, &["percent"]);
+}
+
+/// Set how opaque bodies and placements are drawn in the modelling view, apart from their
+/// appearances, which stay as they are: give `bodies`, `paths` or both. A body's percentage,
+/// those of the placements above it and its appearance's opacity multiply; 100 clears the
+/// target's own. Renders and exports don't use it. Saved with the design and undone like any
+/// other change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = percent_required)]
+pub struct BrowserOpacityParams {
+    // Required in the schema (`percent_required`), optional in the type, as `visible` above.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OpacityPercent")]
+    pub percent: Option<OpacityPercent>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OpacityBodies")]
+    pub bodies: Option<OpacityBodies>,
+    /// Exact placements, each by its occurrence ids: each with everything in it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PlacementPaths")]
+    pub paths: Option<PlacementPaths>,
+}
+
+/// What `browser.opacity` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BrowserOpacityResult {
+    /// What was asked for.
+    pub percent: u8,
+    /// How many bodies and placements it was asked for.
+    pub changed: usize,
+    /// The bodies and placements below 100% now.
+    pub opacity: OpacityState,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What an isolate kept.
@@ -1060,6 +1294,26 @@ pub enum Isolated {
     Bodies(Vec<String>),
     /// The placements kept, by occurrence path (`paths`).
     Paths(Vec<Vec<u64>>),
+}
+
+/// `browser.show_hidden_at` (#24208): a ray in world space, as the view casts it under the
+/// cursor. The app fills it in when the command is started by its key or from command search.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ShowHiddenAtParams {
+    /// Where the ray starts, in mm.
+    pub origin: [f64; 3],
+    /// Which way it runs; any length but zero.
+    pub direction: [f64; 3],
+}
+
+/// What `browser.show_hidden_at` returns: the hidden body it showed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ShownHiddenBody {
+    /// The body shown again.
+    pub body: String,
+    /// Where the ray first meets it, in mm.
+    pub point: [f64; 3],
 }
 
 /// What `browser.visibility` returns.
@@ -1075,6 +1329,33 @@ pub struct BrowserVisibilityResult {
     pub isolated: Option<Isolated>,
     /// What is hidden and shown now.
     pub visibility: VisibilityState,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `occurrence.enable`: turn placements on or off. A disabled placement, with everything inside
+/// it, is drawn see-through; a click on its faces goes through to an enabled part behind it,
+/// while its edges and vertices stay pickable. It still counts in mass, the bill of materials
+/// and joints. Saved with the design and undone like any other change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OccurrenceEnableParams {
+    /// The placements, each by its occurrence ids from the design down.
+    pub paths: PlacementPaths,
+    /// `true` turns them on, `false` off.
+    pub enabled: bool,
+}
+
+/// What `occurrence.enable` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OccurrenceEnableResult {
+    /// What was asked for.
+    pub enabled: bool,
+    /// How many of the placements changed (those already as asked are not counted).
+    pub changed: usize,
+    /// Every placement turned off now, by occurrence path.
+    pub disabled_occurrences: Vec<Vec<u64>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1214,7 +1495,7 @@ fn some_view<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ViewKey>, D::Erro
     ViewKey::deserialize(d).map(Some)
 }
 
-/// The name `view.save` gives a view: at most 128 bytes once surrounding spaces are cut; nothing
+/// The name `view.save` gives a view: at most 128 characters once surrounding spaces are cut; nothing
 /// left means the next free "Named View" number.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedViewName(pub String);
@@ -1222,7 +1503,7 @@ pub struct SavedViewName(pub String);
 impl<'de> Deserialize<'de> for SavedViewName {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(n) if n.trim().len() > MAX_NAME_BYTES => Err(D::Error::custom(whole("`name` is too long"))),
+            Value::String(n) if n.trim().chars().count() > MAX_NAME_CHARS => Err(D::Error::custom(whole("`name` is too long"))),
             Value::String(n) => Ok(SavedViewName(n)),
             _ => Err(D::Error::custom("must be text")),
         }
@@ -1234,7 +1515,7 @@ impl JsonSchema for SavedViewName {
         "SavedViewName".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A name of at most 128 bytes once surrounding spaces are cut.", "type": "string"})
+        json_schema!({"description": "A name of at most 128 characters once surrounding spaces are cut.", "type": "string"})
     }
 }
 
@@ -1266,14 +1547,17 @@ impl JsonSchema for ViewCamera {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "An orbit camera. Angles are in radians, about the up axis.",
+            "description": "An orbit camera. Angles are in radians, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis.",
             "type": "object",
             "properties": {
                 "target": target_schema(),
                 "yaw": {"description": "Turn about the up axis; 0 looks along +Y, from the front.", "type": "number"},
                 "pitch": {"description": "Elevation of the eye above the ground plane.", "type": "number"},
                 "distance": {"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0},
-                "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "default": 0.0}
+                "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "default": 0.0},
+                "roll": {"description": "Rotation about the view direction, in radians. Default: 0.", "type": "number", "default": 0.0},
+                "up": {"description": "The world axis pointing up. Default: z.", "type": "string", "enum": ["z", "y"], "default": "z"},
+                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands give it: {front, top}, two world axes. Omitted or null: the design's current frame.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance"]
         })
@@ -1287,12 +1571,12 @@ impl JsonSchema for ViewCamera {
 pub struct ViewSaveParams {
     // Optional in the type and required in the schema (`camera_required`): left out, the handler
     // refuses it with its own message.
-    /// The camera to keep: `{target: [x, y, z], yaw, pitch, distance, fov?}`, finite, with a
-    /// distance above 0.
+    /// The camera to keep: `{target: [x, y, z], yaw, pitch, distance, fov?, roll?, up?}`,
+    /// finite, with a distance above 0. Up is "z" or "y".
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewCamera")]
     pub camera: Option<ViewCamera>,
-    /// The view's name, at most 128 bytes once surrounding spaces are cut. Default: "Named View"
+    /// The view's name, at most 128 characters once surrounding spaces are cut. Default: "Named View"
     /// and the first number no view's name has. A value that is not text is reported, though the
     /// handler would read it as left out.
     #[serde(default)]
@@ -1304,6 +1588,36 @@ pub struct ViewSaveParams {
 pub struct ViewSaved {
     /// The name the view was kept under.
     pub view: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Make the camera the design's Home view: Home goes to it instead of framing the model from the
+/// iso view (#19972). One undo step. A Home view set before is replaced.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = camera_required)]
+pub struct ViewSetHomeParams {
+    // Optional in the type and required in the schema (`camera_required`), as in `view.save`.
+    /// The camera Home goes to: `{target: [x, y, z], yaw, pitch, distance, fov?, roll?, up?}`,
+    /// finite, with a distance above 0. Up is "z" or "y".
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ViewCamera")]
+    pub camera: Option<ViewCamera>,
+}
+
+/// `view.reset_home` takes no parameters: Home frames the model from the iso view again. One undo
+/// step; refused when the design has no Home view of its own.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ViewResetHomeParams {}
+
+/// What `view.set_home` and `view.reset_home` return.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewHome {
+    /// The camera Home goes to now; none: the iso view framing the model.
+    #[schemars(with = "Option<ViewEntry>")]
+    pub home: Option<solidcraft_doc::NamedView>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1356,6 +1670,30 @@ pub struct ViewDeleted {
     pub param_warnings: Vec<String>,
 }
 
+/// Set the size a construction plane is drawn at. Display only: the plane itself does not
+/// change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneSizeParams {
+    /// The construction plane, by name.
+    pub plane: String,
+    /// `[x0, y0, x1, y1]` in mm, in the plane's own x and y about its origin (x1 > x0, y1 > y0,
+    /// within 10 km), or null: back to a size that follows the zoom.
+    pub extent: Option<[f64; 4]>,
+}
+
+/// What `view.plane_size` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlaneSized {
+    /// The plane, by name.
+    pub plane: String,
+    /// Its drawn rectangle now; null: a square that follows the zoom.
+    pub extent: Option<[f64; 4]>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// `view.list` takes no parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1377,6 +1715,11 @@ pub struct ViewEntry {
     pub distance: f64,
     /// Vertical field of view in radians; 0 is orthographic.
     pub fov: f64,
+    /// Rotation about the view direction in radians.
+    pub roll: f64,
+    /// World axis pointing up, serialized as "z" or "y".
+    #[schemars(with = "String")]
+    pub up: solidcraft_viewport::UpAxis,
 }
 
 /// What `view.list` returns.
@@ -1407,7 +1750,7 @@ impl JsonSchema for ApplyCamera {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "An orbit camera. Angles are in radians, about the up axis, which comes from the design settings.",
+            "description": "An orbit camera. Angles are in radians, about the frame the camera is in: the design's own FRONT and TOP when it has them, else the up axis from the design settings.",
             "type": "object",
             "properties": {
                 "target": target_schema(),
@@ -1415,7 +1758,8 @@ impl JsonSchema for ApplyCamera {
                 "pitch": {"description": "Elevation of the eye above the ground plane, within ±π/2; π/2 is Top.", "type": "number", "minimum": -std::f64::consts::FRAC_PI_2, "maximum": std::f64::consts::FRAC_PI_2},
                 "distance": {"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0},
                 "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "minimum": 0, "default": 0.0},
-                "roll": {"description": "Turn about the viewing direction, clockwise; a finite number, clamped to ±π. Default: 0.", "type": "number", "default": 0.0}
+                "roll": {"description": "Turn about the viewing direction, clockwise; a finite number, clamped to ±π. Default: 0.", "type": "number", "default": 0.0},
+                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands give it: {front, top}, two world axes. Omitted or null: the design's current frame.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance"],
             "not": {"required": ["up"]}
@@ -1471,6 +1815,100 @@ impl JsonSchema for ViewApplyParams {
         schema.insert("not".into(), json!({"required": ["view", "camera"]}));
         schema
     }
+}
+
+/// Which face `view.frame` sets: `front` or `top`, in lower case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameFaceParam(pub solidcraft_viewport::FrameFace);
+
+impl<'de> Deserialize<'de> for FrameFaceParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)?.as_str() {
+            Some("front") => Ok(FrameFaceParam(solidcraft_viewport::FrameFace::Front)),
+            Some("top") => Ok(FrameFaceParam(solidcraft_viewport::FrameFace::Top)),
+            _ => Err(D::Error::custom("must be front or top")),
+        }
+    }
+}
+
+impl JsonSchema for FrameFaceParam {
+    fn schema_name() -> Cow<'static, str> {
+        "FrameFace".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "The face to set: front or top.", "type": "string", "enum": ["front", "top"]})
+    }
+}
+
+/// The current view `view.frame` reads (`cmd::browser::frame_camera_form`): a camera of finite
+/// numbers with a positive distance, and whether it says which frame its angles are in (a `frame`
+/// that is there and not null).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameCamera {
+    pub camera: solidcraft_viewport::Camera,
+    pub framed: bool,
+}
+
+impl<'de> Deserialize<'de> for FrameCamera {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::cmd::browser::frame_camera_form(&Value::deserialize(d)?)
+            .map(|(camera, framed)| FrameCamera { camera, framed })
+            .map_err(|why| D::Error::custom(whole(why)))
+    }
+}
+
+/// Give the design its own FRONT and TOP, or go back to the up axis preference. The principal
+/// axis nearest the view becomes the face that is set; the other face stays where it was when it
+/// is at right angles to it, else it becomes the axis nearest the screen's up. The standard views,
+/// Home and the orbit follow the design's frame; geometry doesn't move. Saved with the design; one
+/// undo step. The viewport turns to the face that was set (Home after a reset). Give `set` or
+/// `reset: true`, not both.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ViewFrameParams {
+    /// The face the view becomes: front or top. Needs `camera`. Refused while the view is midway
+    /// between two principal axes.
+    #[serde(default)]
+    pub set: Option<FrameFaceParam>,
+    /// The current view, as `ui.camera` and the view commands give it. Required with `set`. With
+    /// `reset`, the viewport keeps its projection; without one, it starts from Home.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ViewCamera")]
+    pub camera: Option<FrameCamera>,
+    /// true: the design drops its own frame and follows the up axis preference again. Default:
+    /// false.
+    #[serde(default)]
+    pub reset: Option<bool>,
+}
+
+/// What `view.frame` returns: the design's frame now, and the camera the viewport turned to.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ViewFrameResult {
+    /// After `set`: the design's own frame.
+    Set {
+        /// Out of the FRONT face, a world axis: [x, y, z].
+        front: [f64; 3],
+        /// Out of the TOP face, a world axis: [x, y, z].
+        top: [f64; 3],
+        /// The camera now, looking at the face that was set.
+        #[schemars(with = "CameraParam")]
+        camera: solidcraft_viewport::Camera,
+        /// In the warn parameter-check mode: what the call's parameters got wrong.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        param_warnings: Vec<String>,
+    },
+    /// After `reset`: no frame of its own.
+    Reset {
+        /// Always null: the design follows the up axis preference.
+        frame: (),
+        /// The camera now, at Home.
+        #[schemars(with = "CameraParam")]
+        camera: solidcraft_viewport::Camera,
+        /// In the warn parameter-check mode: what the call's parameters got wrong.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        param_warnings: Vec<String>,
+    },
 }
 
 /// A sketch by id or name, as `sketch.redefine` reads `sketch`.
@@ -1592,16 +2030,36 @@ pub struct RedefineSketchParams {
     /// component's own coordinates. Default: world. A named plane or a face takes none.
     #[serde(default)]
     pub frame: Option<PlaneFrame>,
+    /// Not on a face: `true`, `"x"` or `"y"` turns the new plane half way about that in-plane axis
+    /// (as `sketch.create`'s `flip`), `false` keeps the new plane's own side. Default: when the new
+    /// plane faces the other way, it is turned so the sketch keeps facing the way it did and stays
+    /// upright (the reply's `flip` says about which axis).
+    #[serde(default)]
+    pub flip: Option<SketchFlip>,
+}
+
+/// A sketch plane's half turn: `true` or either in-plane axis.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SketchFlip {
+    Flag(bool),
+    Axis(FlipAxis),
+}
+
+/// The in-plane axis a half turn is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FlipAxis {
+    X,
+    Y,
 }
 
 /// How a redefined sketch is attached to its plane: `exact_face` (to a face of a body, which it
-/// follows), `sheet_face` (to a face of a sheet part) or `fixed` (where it is: an origin,
-/// construction or explicit plane).
+/// follows) or `fixed` (where it is: an origin, construction or explicit plane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RedefineAttachment {
     ExactFace,
-    SheetFace,
     Fixed,
 }
 
@@ -1612,6 +2070,9 @@ pub struct RedefineSketchResult {
     pub sketch: u64,
     /// How it is attached now.
     pub attachment: Option<RedefineAttachment>,
+    /// When the new plane was turned half way: the in-plane axis it was turned about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flip: Option<FlipAxis>,
     /// For an explicit plane: the coordinates it was read in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<PlaneFrame>,
@@ -1635,6 +2096,76 @@ pub struct RenamedBody {
     pub body: String,
     /// Its name now.
     pub name: String,
+}
+
+/// Search the Browser by name, as its search field does. Give `text`, `kinds` or both. Read-only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct FindParams {
+    /// What the names hold. Default: every name of the `kinds` given.
+    #[serde(default)]
+    pub text: Option<FindText>,
+    /// The kinds of thing to list. Default: every kind.
+    #[serde(default)]
+    pub kinds: Option<FindKinds>,
+}
+
+/// `text`, read by the handler's own reader: `None` when blank.
+#[derive(Debug)]
+pub struct FindText(pub Option<Pattern>);
+
+impl<'de> Deserialize<'de> for FindText {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::cmd::find_text(Some(&Value::deserialize(d)?)).map(FindText).map_err(|e| D::Error::custom(whole(e)))
+    }
+}
+
+impl JsonSchema for FindText {
+    fn schema_name() -> Cow<'static, str> {
+        "FindText".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Text anywhere in the name, ignoring case. With `*` (any text) or `?` (any one character) it must match the whole name instead: `*:1` is every name that ends in `:1`. Spaces around it don't count, and blank text counts as none.",
+            "type": "string",
+            "maxLength": MAX_PATTERN_CHARS
+        })
+    }
+}
+
+/// `kinds`, read by the handler's own reader.
+#[derive(Debug)]
+pub struct FindKinds(pub Vec<Kind>);
+
+impl<'de> Deserialize<'de> for FindKinds {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::cmd::find_kinds(Some(&Value::deserialize(d)?)).map(FindKinds).map_err(|e| D::Error::custom(whole(e)))
+    }
+}
+
+impl JsonSchema for FindKinds {
+    fn schema_name() -> Cow<'static, str> {
+        "FindKinds".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let ids: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
+        json_schema!({
+            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint. An empty list means every kind.",
+            "type": "array",
+            "items": {"enum": ids},
+            "maxItems": Kind::ALL.len()
+        })
+    }
+}
+
+/// What `browser.find` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FindResult {
+    #[serde(flatten)]
+    pub search: Search,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 #[cfg(test)]

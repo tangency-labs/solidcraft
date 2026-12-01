@@ -642,9 +642,9 @@ impl<O: LoopObject> HealData<O> {
                 }
             }
 
-            // when needed - compute FaceProps After Fix_SplitEdgesAtSeam() -
-            // SM_PROPSTAGE_3
-            if !p.has_props(PropStage::Stage3, p.face) {
+            // Compute stage 3 or refresh its closure verdicts against the
+            // current tolerances, including when a prior stage 3 was cached.
+            {
                 let Some(face) = p.face else {
                     return Err(no_face());
                 };
@@ -1027,13 +1027,25 @@ mod tests {
         // heal sequence of heal_data_p3 runs past Fix_TolSizes (SmBrep::SetTolerance
         // raises the face's tolerance through SmFace::SetTolerance) past
         // Cache_DegenFaces (SmFace::GetEdges, topology.face_p4) and the SmLockBrepBox
-        // (query.brep) up to the SmStitch of heal.stitch_p1 (SmBrep::HealBrep passes
-        // Unported through, ignoring every other status)
+        // (query.brep) up to stage 2 of the face properties, which refuses the face
+        // without surface
         let mut b = Brep::default();
         let face = b
             .add_face_record(Face::new(ShellId::from_index(0)))
             .unwrap();
-        assert!(api_heal_brep(&mut k, Some(&mut b)).is_ok());
+        // SmBrep::HealBrep ignores the healer's status; the fork passes it on (WR-658,
+        // tangency-labs/smlib 60a8a51): here stage 2's refusal of a face without surface
+        let r = api_heal_brep(&mut k, Some(&mut b));
+        assert!(
+            matches!(
+                &r,
+                Err(SolidError::InvalidInput {
+                    operation: "heal::face_props::FaceProps::set_props_stage2",
+                    reason,
+                }) if *reason == "face without surface"
+            ),
+            "{r:?}"
+        );
         let r = h.heal_brep(
             &mut k,
             Some(&mut b),

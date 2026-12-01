@@ -82,27 +82,38 @@
 //!   [`create_pipe_sweep`] refuses, as `InvalidInput`, a radius that reaches the centre of a
 //!   bend in its path. Upstream checks only that the radius is above zero, and builds that
 //!   pipe with its wall folded through itself.
+//! - **A face swept into its own body (tangency-labs/solidcraft#21673).**
+//!   [`non_manifold_sweep`] sweeps into the B-rep's infinite region, so it refuses, as
+//!   [`SweepFailure::FaceSweptIntoBody`] (`brep` unchanged), a selected planar face of a
+//!   solid that the translation carries against its outward normal, into the body.
+//!   Upstream sweeps it anyway and returns success with a slab inside the body whose side
+//!   faces lie on the body's own faces (`TestSmNonManifoldSweep` sweeps a box's face
+//!   `z = 0` along `+z`).
 
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
+use crate::error::sweep::SweepFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::model::PrimitiveModel;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::primitive::primitive_creation::p3::RepeatedSweepOptions;
 use crate::primitive::primitive_creation::SweepOptions;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::sweep::rotational_sweep_geometry::RotationalSweepGeometry;
 use crate::sweep::topology_sweep::engine::SweepTargets;
 use crate::sweep::topology_sweep::geometry::SweepGeometry;
 use crate::sweep::topology_sweep::{TopologySweep, TopologySweepOptions};
 use crate::sweep::trans_sweep_geometry::TranslationalSweepGeometry;
 use crate::topology::brep::p1::is_live_topology_member;
-use crate::topology::{Brep, EdgeId, FaceId, VertexId};
+use crate::topology::face::p2 as face;
+use crate::topology::{Brep, EdgeId, FaceId, RegionId, VertexId};
 
 const OP_COPY: &str = "sweep::api_brep::copy_curves_for_consuming_sweep";
 const OP_SWEEP: &str = "sweep::api_brep";
@@ -232,13 +243,51 @@ pub fn create_rotational_sweep(
     angle_deg: f64,
     cap_ends: bool,
 ) -> Result<Brep> {
+    rotational_sweep(k, curves_to_sweep, base_pt, axis, angle_deg, cap_ends, None)
+}
+
+/// [`create_rotational_sweep`] for one arc of a closed path of lines and arcs
+///. `feature_scale` is that arc's radius. A plain revolve does not call this.
+///
+/// # Errors
+///
+/// Those of [`create_rotational_sweep`].
+pub(crate) fn create_rotational_sweep_at_scale(
+    k: &mut Kernel,
+    curves_to_sweep: &[Option<&Curve>],
+    base_pt: Point3,
+    axis: Vec3,
+    angle_deg: f64,
+    cap_ends: bool,
+    feature_scale: f64,
+) -> Result<Brep> {
+    rotational_sweep(
+        k,
+        curves_to_sweep,
+        base_pt,
+        axis,
+        angle_deg,
+        cap_ends,
+        Some(feature_scale),
+    )
+}
+
+fn rotational_sweep(
+    k: &mut Kernel,
+    curves_to_sweep: &[Option<&Curve>],
+    base_pt: Point3,
+    axis: Vec3,
+    angle_deg: f64,
+    cap_ends: bool,
+    feature_scale: Option<f64>,
+) -> Result<Brep> {
     crate::profile::profile_scope!(k, "sweep::rotational");
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
 
     let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
-    build(k, |pc, model| {
-        pc.create_partial_rotational_sweep(
+    build(k, |pc, model| match feature_scale {
+        Some(scale) => pc.create_partial_rotational_sweep_at_scale(
             model,
             PrimitiveModel::MAIN,
             &mut curve_copies,
@@ -246,7 +295,17 @@ pub fn create_rotational_sweep(
             axis,
             angle_deg,
             repeated(1, cap_ends),
-        )
+            scale,
+        ),
+        None => pc.create_partial_rotational_sweep(
+            model,
+            PrimitiveModel::MAIN,
+            &mut curve_copies,
+            base_pt,
+            axis,
+            angle_deg,
+            repeated(1, cap_ends),
+        ),
     })
 }
 
@@ -675,9 +734,8 @@ pub fn create_curve_sweep_from_edges(
 ///
 /// # Errors
 ///
-/// `InvalidInput` for no curves or a `None` curve, or for a corner refused under
-/// `fixes.taper_tangent_corner_planes` (WR-521; [`create_taper_extrude_with_corner`]
-/// reports why and where); the error of a failing curve copy; [`SolidError::Unported`]
+/// `InvalidInput` for no curves or a `None` curve, or for a refused tangent corner
+/// (WR-521; [`create_taper_extrude_with_corner`] reports why and where); the error of a failing curve copy; [`SolidError::Unported`]
 /// otherwise (`SmBrep::SmBrep`, until the B-rep constructor is ported).
 pub fn create_taper_extrude(
     k: &mut Kernel,
@@ -704,16 +762,16 @@ pub fn create_taper_extrude(
 /// as part of the result (SolidCraft change, tangency-labs/smlib 54148db: the fork's
 /// `SmApiCreateTaperExtrude(..., eCorner, rpResult, pOptRefusal, pOptRefusedCorner)`).
 ///
-/// - [`OffsetCornerType::LinearExtension`]: tangent lines across a corner's gap; with
-///   `fixes.taper_tangent_corner_planes` (WR-521, off by default) a profile of lines
-///   and circular arcs with a sharp corner continues its walls as their tangent planes
-///   instead (two lines meet at a corner edge) and may be refused.
+/// - [`OffsetCornerType::LinearExtension`]: tangent lines across a corner's gap; a
+///   profile of lines and circular arcs with a sharp corner continues its walls as their
+///   tangent planes instead (two lines meet at a corner edge, WR-521) and may be refused.
 /// - [`OffsetCornerType::FilletCorner`]: an arc about the corner.
 /// - [`OffsetCornerType::CurveExtension`]: each wall continues as itself (a line's
 ///   plane, an arc's cone) to meet its neighbour along their exact seam; a profile with
 ///   a curve that is neither a line nor an arc is refused at a sharp corner
 ///   ([`TaperCornerRefusal::NotExact`]), and so is a corner whose walls do not meet or
-///   a wall that closes before the far end. Without a sharp corner it is
+///   a wall that cannot close before the far end (a section that shrinks to one point,
+///   a pyramid's apex or a ridge's end, closes there). Without a sharp corner it is
 ///   `LinearExtension`.
 /// - [`OffsetCornerType::LinearChamfer`]: as the C++ passes it on to the offsetter.
 ///
@@ -888,6 +946,160 @@ fn selection_is_owned_by(brep: &Brep, selection: &SweepSelection<'_>) -> bool {
         && owned(brep, selection.vertices, EntityRef::Vertex)
 }
 
+/// The outward unit normal of face `f` of `brep` (`infinite` its infinite region), when `f`
+/// is a planar face of a solid: its surface is a plane and exactly one of its face uses
+/// bounds the infinite region (a sheet's face, bounded by the infinite region on both
+/// sides, has no outward side). That face use's normal, the plane's normal signed by its
+/// orientation, points out of the body.
+fn outward_plane_normal(brep: &Brep, f: FaceId, infinite: RegionId) -> Result<Option<Vec3>> {
+    let Some(SurfaceKind::Plane(plane)) = brep.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    let (Some(up), Some(mate)) = face::faceuses(brep, f)? else {
+        return Ok(None);
+    };
+    let outside = |fu| -> Result<bool> {
+        Ok(match brep.faceuse(fu)?.shell {
+            Some(shell) => brep.shell(shell)?.region == Some(infinite),
+            None => false,
+        })
+    };
+    let outer = match (outside(up)?, outside(mate)?) {
+        (true, false) => up,
+        (false, true) => mate,
+        _ => return Ok(None),
+    };
+    let sign = match brep.faceuse(outer)?.orientation {
+        OrientType::Same => 1.0,
+        OrientType::Opposite => -1.0,
+        OrientType::Unknown => return Ok(None),
+    };
+    Ok(Some(plane.evaluate_normal() * sign))
+}
+
+/// The first of `faces` that a translation by `sweep_vec` carries into its own body (not
+/// upstream, #21673), with how far, and the tolerance it was measured against.
+///
+/// A face is checked when it is a planar face of a solid ([`outward_plane_normal`]: a
+/// sheet's face sweeps into the infinite region either way). The translation's component
+/// along its outward normal is exact up to one rounding of a dot product: a component
+/// below `-tolerance` moves the whole face into the body. One within the tolerance slides
+/// the face in its own plane, which this check leaves to the sweep.
+fn face_swept_into_body(
+    brep: &Brep,
+    faces: Option<&[Option<FaceId>]>,
+    sweep_vec: Vec3,
+) -> Result<Option<(FaceId, f64, f64)>> {
+    let Some(infinite) = brep.infinite_region() else {
+        // the sweep refuses a B-rep without infinite region itself
+        return Ok(None);
+    };
+    let tolerance = brep.tolerance();
+    for f in faces.unwrap_or_default().iter().flatten().copied() {
+        let Some(normal) = outward_plane_normal(brep, f, infinite)? else {
+            continue;
+        };
+        let along = sweep_vec.dot(normal);
+        if along < -tolerance {
+            return Ok(Some((f, -along, tolerance)));
+        }
+    }
+    Ok(None)
+}
+
+/// The first of `edges` that a translation by `sweep_vec` carries into its own body or
+/// along one of its faces (not upstream, #22068), with the larger of the translation's
+/// components along its faces' outward normals, and the tolerance it was measured against.
+///
+/// An edge is checked when it bounds exactly two faces and both are planar faces of a
+/// solid ([`outward_plane_normal`]). Near the edge the body lies on the inner side of both
+/// planes where the edge is convex, and of at least one where it is concave: a translation
+/// whose components along both outward normals are at most `tolerance` stays on the inner
+/// side of both, so it moves the edge into the body, or (a component within the tolerance)
+/// along a face, building the swept face on it. A component above the tolerance along
+/// either normal leaves the body at a convex edge; at a concave edge it may still enter
+/// the body, which this check leaves to the sweep.
+fn edge_swept_onto_body(
+    brep: &Brep,
+    edges: Option<&[Option<EdgeId>]>,
+    sweep_vec: Vec3,
+) -> Result<Option<(EdgeId, f64, f64)>> {
+    let Some(infinite) = brep.infinite_region() else {
+        // the sweep refuses a B-rep without infinite region itself
+        return Ok(None);
+    };
+    let tolerance = brep.tolerance();
+    for e in edges.unwrap_or_default().iter().flatten().copied() {
+        let faces = crate::query::edge::edge_faces(brep, e)?;
+        let [first, second] = faces.as_slice() else {
+            continue;
+        };
+        let (Some(n1), Some(n2)) = (
+            outward_plane_normal(brep, *first, infinite)?,
+            outward_plane_normal(brep, *second, infinite)?,
+        ) else {
+            continue;
+        };
+        let outward = sweep_vec.dot(n1).max(sweep_vec.dot(n2));
+        if outward <= tolerance {
+            return Ok(Some((e, outward, tolerance)));
+        }
+    }
+    Ok(None)
+}
+
+/// The first of `faces` that a rotation about the axis through `base_pt` along `axis` turns
+/// in its own plane (not upstream, #22068), with a bound on how far it moves a point of the
+/// face out of that plane, and the tolerance it was measured against.
+///
+/// A face is checked when its surface is a plane (of a solid or a sheet: either sweeps no
+/// volume turned in its plane). A rotation moves a point `p` by a vector `d` perpendicular
+/// to the axis `a`, of length at most twice `p`'s distance `r` from the axis, so `d`'s
+/// component along the plane's unit normal `n` is at most `2 r |n x a|` in size. `r` is
+/// bounded by the farthest corner of the B-rep's box from `base_pt`. Where that bound is
+/// within the tolerance, the whole face stays in its plane.
+fn face_turned_in_its_plane(
+    k: &Kernel,
+    brep: &Brep,
+    faces: Option<&[Option<FaceId>]>,
+    base_pt: Point3,
+    axis: Vec3,
+) -> Result<Option<(FaceId, f64, f64)>> {
+    let faces = faces.unwrap_or_default();
+    if faces.iter().flatten().next().is_none() {
+        return Ok(None);
+    }
+    let Ok(axis) = axis.unitize() else {
+        // the sweep refuses a zero axis itself
+        return Ok(None);
+    };
+    let tolerance = brep.tolerance();
+    let bbox = crate::query::brep::calculate_bounding_box(
+        k,
+        brep,
+        crate::query::brep::BoundingBoxOptions::default(),
+    )?;
+    let mut reach = 0.0_f64;
+    for corner in 0..8_u8 {
+        let at = |bit: u8| if corner & bit == 0 { 0.0 } else { 1.0 };
+        reach = reach.max(bbox.evaluate(at(1), at(2), at(4)).distance(base_pt));
+    }
+    if !reach.is_finite() {
+        return Ok(None);
+    }
+    for f in faces.iter().flatten().copied() {
+        let Some(SurfaceKind::Plane(plane)) = brep.face(f)?.surface.as_ref().map(Surface::kind)
+        else {
+            continue;
+        };
+        let drift = 2.0 * reach * plane.evaluate_normal().cross(axis).length();
+        if drift <= tolerance {
+            return Ok(Some((f, drift, tolerance)));
+        }
+    }
+    Ok(None)
+}
+
 /// `SmTopologySweep sSweep(sSweepGeom, bDoStitching, FALSE, FALSE, bDoMerge)` and
 /// `DoSweep(pBrepToSweep, pBrepToSweep->GetInfiniteRegion(), pOptFaces, pOptEdges,
 /// pOptVertices, NULL, NULL, NULL)` on `brep` in place.
@@ -939,7 +1151,9 @@ fn non_manifold_sweep_with(
 ///
 /// [`SolidError::InvalidInput`] (`brep` unchanged) for a [`RegionBrep::Other`] region,
 /// a selection entry that is `None` or not live topology of `brep`, and for a
-/// zero-length `sweep_dir`; those of the sweep.
+/// zero-length `sweep_dir`; [`SweepFailure::FaceSweptIntoBody`] (`brep` unchanged) for a
+/// selected planar face of a solid the sweep carries into the body rather than into its
+/// infinite region (not upstream, #21673); those of the sweep.
 #[allow(clippy::too_many_arguments)] // upstream's arguments
 pub fn non_manifold_sweep(
     k: &mut Kernel,
@@ -965,8 +1179,34 @@ pub fn non_manifold_sweep(
         .unitize()
         .map_err(|_| SolidError::invalid_input(OP_NON_MANIFOLD, "zero sweep direction"))?
         * sweep_dist;
-    let mut translation = TranslationalSweepGeometry::new(sweep_vec);
-    translation.base.statuses_pass_on = k.fixes.sweep_statuses_pass_on;
+    // (not upstream, #21673) the destination is the infinite region: a face of a solid
+    // swept into the body would build a slab inside it on the body's own faces
+    if let Some((face, depth, tolerance)) = face_swept_into_body(brep, selection.faces, sweep_vec)?
+    {
+        return Err(SolidError::sweep(
+            OP_NON_MANIFOLD,
+            SweepFailure::FaceSweptIntoBody {
+                face,
+                depth,
+                tolerance,
+            },
+        ));
+    }
+    // (not upstream, #22068) an edge swept into the body or along its face builds its
+    // face there, not in the infinite region
+    if let Some((edge, outward, tolerance)) =
+        edge_swept_onto_body(brep, selection.edges, sweep_vec)?
+    {
+        return Err(SolidError::sweep(
+            OP_NON_MANIFOLD,
+            SweepFailure::EdgeSweptOntoBody {
+                edge,
+                outward,
+                tolerance,
+            },
+        ));
+    }
+    let translation = TranslationalSweepGeometry::new(sweep_vec);
     let geometry = SweepGeometry::Translation(translation);
     non_manifold_sweep_with(k, brep, &geometry, do_stitching, do_merge, selection)
 }
@@ -1000,8 +1240,20 @@ pub fn non_manifold_rotational_sweep(
             "selection entry not live topology of the B-rep",
         ));
     }
-    let mut rotation = RotationalSweepGeometry::new(base_pt, axis, angle_deg, ZONE_TOL_3D);
-    rotation.base.statuses_pass_on = k.fixes.sweep_statuses_pass_on;
+    // (not upstream, #22068) a face turned in its own plane sweeps no volume
+    if let Some((face, drift, tolerance)) =
+        face_turned_in_its_plane(k, brep, selection.faces, base_pt, axis)?
+    {
+        return Err(SolidError::sweep(
+            OP_NON_MANIFOLD,
+            SweepFailure::FaceTurnedInItsPlane {
+                face,
+                drift,
+                tolerance,
+            },
+        ));
+    }
+    let rotation = RotationalSweepGeometry::new(base_pt, axis, angle_deg, ZONE_TOL_3D);
     let geometry = SweepGeometry::Rotation(rotation);
     non_manifold_sweep_with(k, brep, &geometry, do_stitching, do_merge, selection)
 }
@@ -1095,6 +1347,9 @@ mod tests {
     use super::*;
     use crate::curve::hermite_curve::HermiteCurve;
     use crate::geom::axis2_placement::Axis2Placement;
+    use crate::geom::geom_utility::p2::ContinuityType;
+    use crate::math::det;
+    use crate::nurbs::b_spline_curve::p1::BSplineCurveForm;
     use crate::primitive::api_curves;
 
     fn circle() -> Curve {
@@ -1130,21 +1385,39 @@ mod tests {
         let ok = [Some(&c), Some(&l)];
         let z = Vec3::new(0.0, 0.0, 1.0);
         let o = Point3::new(0.0, 0.0, 0.0);
-        // the copies are made and the sweep runs (topology.brep_p4 is ported)
-        let b = create_linear_sweep(&mut k, &ok, z, 10.0, true).expect("linear sweep");
-        assert_eq!(
-            (
-                b.face_list().len(),
-                b.edge_list().len(),
-                b.vertex_list().len()
-            ),
-            (2, 7, 6)
-        );
-        // no profile curves: a successful empty sweep, as upstream
-        let b = create_linear_sweep(&mut k, &[], z, 10.0, true).expect("empty sweep");
-        assert!(b.face_list().is_empty());
-        assert!(b.edge_list().is_empty());
-        assert!(b.vertex_list().is_empty());
+        // the copies are made and the sweep runs (topology.brep_p4 is ported). The circle and
+        // the line bound no planar region, so the start cap cannot be made: upstream went on
+        // to the two open walls, the fork returns the cap's failure (c8f6a31, the curve
+        // `CreateLinearSweep`'s `SER( pBrep->CreatePlanarFacesWith3DCurves(m_pRegion,
+        // cr3DCurves, dTol, sStartFaces) )`). The capped body asked for does not exist: the
+        // line is open (its ends differ) and lies inside the circle, so its swept wall is a
+        // fin with a free edge inside the cylinder that no cap closes off. Main returned the
+        // two uncapped walls (2, 7, 6) as a success.
+        // (both centred on the origin: the circle's radius is its start's distance from it)
+        let tolerance = crate::topology::brep::p3::new_brep(
+            &mut k,
+            crate::geom::tol::USE_DEFAULT,
+            crate::geom::tol::USE_DEFAULT,
+        )
+        .expect("brep")
+        .tolerance();
+        let radius = c
+            .evaluate_point(&k, c.natural_interval().min())
+            .expect("circle start")
+            .length();
+        let ends = l.natural_interval();
+        let start = l.evaluate_point(&k, ends.min()).expect("start");
+        let end = l.evaluate_point(&k, ends.max()).expect("end");
+        assert!((end - start).length() > tolerance, "an open line");
+        for p in [start, end] {
+            assert!(p.length() < radius - tolerance, "{p:?} inside the circle");
+        }
+        let e = create_linear_sweep(&mut k, &ok, z, 10.0, true).expect_err("no cap");
+        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
+        // no profile curves and caps: no cap can be made either; upstream returned a
+        // successful empty sweep, the fork returns the cap's failure (the same `SER`)
+        let e = create_linear_sweep(&mut k, &[], z, 10.0, true).expect_err("empty sweep");
+        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
         assert!(invalid(&create_linear_sweep(
             &mut k,
             &[Some(&c), None],
@@ -1215,10 +1488,14 @@ mod tests {
             2,
             false
         )));
-        // capped repeated sweeps need exactly one repetition: SM_ERR
+        // capped repeated sweeps need at least one repetition: SM_ERR, the caller's input
         assert!(
-            create_linear_sweep_with_repetitions(&mut k, &ok, z, 5.0, 0, true)
-                .is_err_and(|e| !e.is_unported())
+            create_linear_sweep_with_repetitions(&mut k, &ok, z, 5.0, 0, true).is_err_and(|e| {
+                e.primitive_failure()
+                    == Some(&crate::error::primitive::PrimitiveFailure::CappedSweepNoRepetition)
+                    && e.upstream_status() == Some(crate::error::SM_ERR)
+                    && e.kind() == crate::error::ErrorKind::InvalidInput
+            })
         );
         assert!(invalid(&create_rotational_sweep_with_repetitions(
             &mut k,
@@ -1267,11 +1544,12 @@ mod tests {
         assert!(invalid(&create_pipe_sweep(&mut k, 1.0, None, true)));
         assert!(invalid(&create_pipe_sweep(&mut k, 0.0, Some(&p), true)));
         assert!(invalid(&create_pipe_sweep(&mut k, -1.0, Some(&p), false)));
-        // a NaN radius passes the API's validation; upstream returns an empty B-rep
-        let b = create_pipe_sweep(&mut k, f64::NAN, Some(&p), false).expect("nan pipe");
-        assert!(b.face_list().is_empty());
-        assert!(b.edge_list().is_empty());
-        assert!(b.vertex_list().is_empty());
+        // a NaN radius passes the API's validation, and the profile circle refuses it:
+        // upstream swept the missing circle to an empty B-rep, the fork returns the
+        // circle's failure (c8f6a31, `CreatePipeSweep`'s `SER( SmCircle::CreateCanonical(
+        // *pContext, sPlace, dPipeRadius, pCircle, &sDomain ) )`)
+        let e = create_pipe_sweep(&mut k, f64::NAN, Some(&p), false).expect_err("nan pipe");
+        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
         let b = create_pipe_sweep(&mut k, 1.0, Some(&p), false).expect("pipe");
         assert_eq!(b.face_list().len(), 1);
         let capped = create_pipe_sweep(&mut k, 1.0, Some(&p), true).expect("capped pipe");
@@ -1401,8 +1679,8 @@ mod tests {
 
     #[test]
     fn a_whole_turn_of_a_profile_gives_each_curve_its_analytic_face() {
-        // Not upstream (WR-448, #545, `fixes.revolve_analytic_profile_faces`): upstream
-        // makes an SmSurfOfRevolution of every curve of a profile longer than one curve
+        // Not upstream (WR-448, #545): upstream makes an SmSurfOfRevolution of every
+        // curve of a profile longer than one curve
         let mut k = Kernel::default();
         let seg =
             |a: Vec3, b: Vec3| Curve::from(BSplineCurve::create_line_segment(3, a, b).unwrap());
@@ -1428,23 +1706,16 @@ mod tests {
         // a torus from two half circles
         let outer = arc(Vec3::new(5.0, 0.0, 0.0), -Vec3::Z, Vec3::X, 1.0, 0.0, 180.0);
         let inner = arc(Vec3::new(5.0, 0.0, 0.0), Vec3::Z, -Vec3::X, 1.0, 0.0, 180.0);
-        // by default (the fix off), upstream's surfaces of revolution
-        for (fix, expected) in [
-            (false, ["revolution", "revolution"]),
-            (true, ["cylinder", "cone"]),
-        ] {
-            k.fixes.revolve_analytic_profile_faces = fix;
-            let b = create_rotational_sweep(
-                &mut k,
-                &[Some(&wall), Some(&point)],
-                Vec3::ZERO,
-                Vec3::Z,
-                360.0,
-                false,
-            )
-            .unwrap();
-            assert_eq!(face_kinds(&b), expected);
-        }
+        let b = create_rotational_sweep(
+            &mut k,
+            &[Some(&wall), Some(&point)],
+            Vec3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(face_kinds(&b), ["cylinder", "cone"]);
         for (curves, expected) in [
             ([Some(&dome), Some(&rim)], ["sphere", "plane"]),
             ([Some(&outer), Some(&inner)], ["torus", "torus"]),
@@ -1461,7 +1732,6 @@ mod tests {
     /// centre (c, 0, c), c = 1.28e-6, is off the axis by far less than the B-rep
     /// tolerance (SolidCraft rig shell/4847, #1123).
     fn rounded_quarter_disc(k: &mut Kernel) -> Brep {
-        k.fixes.revolve_analytic_profile_faces = true;
         let (c, r, a0) = (
             1.2846627950203038e-06,
             19.99999871533725,
@@ -1525,7 +1795,7 @@ mod tests {
                 .iter()
                 .map(|&v| crate::topology::vertex::point(&b, v).unwrap())
                 .filter(|p| p.z > 10.0)
-                .map(|p| p.x.hypot(p.y))
+                .map(|p| det::hypot(p.x, p.y))
                 .fold(0.0, f64::max);
             // the rim vertex's distance from the axis
             let rim = crate::topology::brep::p1::vertices(&b, None)
@@ -1533,13 +1803,13 @@ mod tests {
                 .iter()
                 .map(|&v| crate::topology::vertex::point(&b, v).unwrap())
                 .filter(|p| p.z <= 10.0)
-                .map(|p| p.x.hypot(p.y))
+                .map(|p| det::hypot(p.x, p.y))
                 .fold(0.0, f64::max);
             // the fork's c4209ab test: of the NURB's rows at the ends of v, the one at the
             // top (z 20), its points' farthest from its first
             let surface = b.face(dome).unwrap().surface.as_ref().unwrap();
             let spread = match surface.kind() {
-                crate::surface::surface::SurfaceKind::Sphere(s) => {
+                SurfaceKind::Sphere(s) => {
                     let nurb = s.base().base().gw_nurb().unwrap();
                     let point = |i, j| {
                         let c = nurb.cpt(i, j).unwrap();
@@ -1576,7 +1846,6 @@ mod tests {
     /// turn.
     fn wr471_whole_sphere() -> (Kernel, Brep) {
         let mut k = Kernel::default();
-        k.fixes.revolve_analytic_profile_faces = true;
         let off = 3e-7;
         let half = Curve::from(
             BSplineCurve::create_circle_segment(
@@ -1621,12 +1890,12 @@ mod tests {
         let n = surface.natural_uv_domain_if_built();
         for (u, v) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
             let p = surface.evaluate_point(&k, n.evaluate(u, v)).unwrap();
-            assert!(p.x.hypot(p.y) <= 1e-12, "pole {p:?} off the axis");
+            assert!(det::hypot(p.x, p.y) <= 1e-12, "pole {p:?} off the axis");
         }
         // the two vertices are the poles
         for v in crate::topology::brep::p1::vertices(&b, None).unwrap() {
             let p = crate::topology::vertex::point(&b, v).unwrap();
-            assert!(p.x.hypot(p.y) <= 1e-12, "vertex {p:?} off the axis");
+            assert!(det::hypot(p.x, p.y) <= 1e-12, "vertex {p:?} off the axis");
             assert!(
                 (p.z.abs() - 5.0).abs() <= 1e-12,
                 "vertex {p:?} not at a pole"
@@ -1661,5 +1930,323 @@ mod tests {
                 "accuracy={accuracy}: {volume} vs {want}"
             );
         }
+    }
+
+    /// #21673: the box `[0,10]³`'s face 0 is the plane `z = 0`, whose outward side is
+    /// `-z`. A non-manifold sweep of it along `+z` (upstream's `TestSmNonManifoldSweep`,
+    /// with direction `(0,0,1)` and `(0,0,3)`) would run 5 into the box, not into its
+    /// infinite region, and build the slab `[0,10]² × [0,5]` whose four sides lie on the
+    /// box's own side faces: it is refused, the box unchanged, with or without merging
+    /// (merging builds the same 11-face body), and so is an oblique sweep into the box. Swept the other way, along
+    /// its outward normal, the face builds the slab `[0,10]² × [-5,0]` on the box: 11
+    /// faces, bounding box `[0,10]² × [-5,10]`, and the two solids' volumes add to
+    /// 1000 + 500.
+    #[test]
+    fn issue_21673_a_face_swept_into_its_box_is_refused() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let sweep = |k: &mut Kernel, b: &mut Brep, dir: Vec3, dist: f64, merge: bool| {
+            let face = Some(b.face_list()[0]);
+            let faces = [face];
+            let selection = SweepSelection {
+                faces: Some(&faces),
+                ..SweepSelection::default()
+            };
+            non_manifold_sweep(k, b, None, dir, dist, true, merge, selection)
+        };
+        for (dir, dist, merge) in [
+            (Vec3::new(0.0, 0.0, 1.0), 5.0, false),
+            (Vec3::new(0.0, 0.0, 3.0), 5.0, false),
+            (Vec3::new(0.0, 0.0, -1.0), -5.0, false),
+            (Vec3::new(0.0, 0.0, 1.0), 5.0, true),
+            (Vec3::new(1.0, 0.0, 1.0), 5.0, false),
+        ] {
+            let mut b = create_box(&mut k, origin, 10.0, 10.0, 10.0).unwrap();
+            let face = b.face_list()[0];
+            let r = sweep(&mut k, &mut b, dir, dist, merge);
+            let Err(e) = &r else {
+                panic!("{dir:?} {dist} {merge}: {r:?}")
+            };
+            let Some(&SweepFailure::FaceSweptIntoBody {
+                face: refused,
+                depth,
+                tolerance,
+            }) = e.sweep_failure()
+            else {
+                panic!("{dir:?} {dist} {merge}: {e}")
+            };
+            assert_eq!(refused, face);
+            let want = 5.0 * dir.z.abs() / dir.length();
+            assert!((depth - want).abs() <= 1e-12, "{depth} vs {want}");
+            assert!(tolerance > 0.0 && tolerance < 1e-3);
+            assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+            assert_eq!(b.face_list().len(), 6, "the box is unchanged");
+        }
+        // the outward control
+        let mut b = create_box(&mut k, origin, 10.0, 10.0, 10.0).unwrap();
+        sweep(&mut k, &mut b, Vec3::new(0.0, 0.0, 1.0), -5.0, false).unwrap();
+        assert_eq!(b.face_list().len(), 11);
+        let bbox = crate::query::brep::calculate_bounding_box(
+            &k,
+            &mut b,
+            crate::query::brep::BoundingBoxOptions::default(),
+        )
+        .unwrap();
+        for (got, want) in [
+            (bbox.min(), Point3::new(0.0, 0.0, -5.0)),
+            (bbox.max(), Point3::new(10.0, 10.0, 10.0)),
+        ] {
+            // (the box is padded by the B-rep's tolerance)
+            assert!((got - want).length() <= 1e-4, "{got:?} vs {want:?}");
+        }
+        let volume =
+            crate::mass::integrator::properties::brep_volume_default(&k, &mut b, 1e-9).unwrap();
+        assert!((volume - 1500.0).abs() <= 1e-6, "{volume}");
+    }
+
+    /// #22068: each edge of the box `[0,10]³` swept 5 along `+z` (`boolean.api_brep`'s
+    /// `sweep_edge` sweeps edge 3, a top edge, which builds). A bottom edge (z 0) would build its face on the
+    /// side face beside it, and a vertical edge would slide along itself: both are refused,
+    /// the box unchanged. A top edge (z 10) leaves the box and builds a fin of area 50, a
+    /// seventh face. Swept along `(0,-1,1)`, out through the side `y = 0`, the bottom edge
+    /// on that side builds too.
+    #[test]
+    fn issue_22068_an_edge_swept_along_its_box_face_is_refused() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let sweep = |k: &mut Kernel, b: &mut Brep, edge: EdgeId, dir: Vec3| {
+            let edges = [Some(edge)];
+            let selection = SweepSelection {
+                edges: Some(&edges),
+                ..SweepSelection::default()
+            };
+            non_manifold_sweep(k, b, None, dir, 5.0, true, false, selection)
+        };
+        let midpoint = |b: &Brep, e: EdgeId| {
+            let ends = crate::query::edge::edge_vertices(b, e).unwrap();
+            assert_eq!(ends.len(), 2);
+            (b.vertex(ends[0]).unwrap().point + b.vertex(ends[1]).unwrap().point) * 0.5
+        };
+        let count = create_box(&mut k, origin, 10.0, 10.0, 10.0)
+            .unwrap()
+            .edge_list()
+            .len();
+        assert_eq!(count, 12);
+        // `sweep_edge`'s edge 3 is a top edge: its fin leaves the box, and it builds
+        {
+            let b = create_box(&mut k, origin, 10.0, 10.0, 10.0).unwrap();
+            let mid = midpoint(&b, b.edge_list()[3]);
+            assert!((mid.z - 10.0).abs() < 1e-9, "{mid:?}");
+        }
+        let (mut refused, mut built) = (0, 0);
+        for i in 0..count {
+            let mut b = create_box(&mut k, origin, 10.0, 10.0, 10.0).unwrap();
+            let edge = b.edge_list()[i];
+            let mid = midpoint(&b, edge);
+            let r = sweep(&mut k, &mut b, edge, Vec3::new(0.0, 0.0, 1.0));
+            if mid.z > 9.0 {
+                r.unwrap_or_else(|e| panic!("top edge {i} at {mid:?}: {e}"));
+                assert_eq!(b.face_list().len(), 7, "top edge {i}");
+                built += 1;
+                continue;
+            }
+            let Err(e) = &r else {
+                panic!("edge {i} at {mid:?}: {r:?}")
+            };
+            let Some(&SweepFailure::EdgeSweptOntoBody {
+                edge: named,
+                outward,
+                tolerance,
+            }) = e.sweep_failure()
+            else {
+                panic!("edge {i} at {mid:?}: {e}")
+            };
+            assert_eq!(named, edge);
+            assert!(outward.abs() <= 1e-12, "{outward}");
+            assert!(tolerance > 0.0 && tolerance < 1e-3);
+            assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+            assert_eq!(b.face_list().len(), 6, "the box is unchanged");
+            refused += 1;
+            // the bottom edge on the side y = 0, swept out through that side
+            if mid.z < 1.0 && mid.y < 1.0 {
+                let mut b = create_box(&mut k, origin, 10.0, 10.0, 10.0).unwrap();
+                let edge = b.edge_list()[i];
+                sweep(&mut k, &mut b, edge, Vec3::new(0.0, -1.0, 1.0))
+                    .unwrap_or_else(|e| panic!("edge {i} swept out: {e}"));
+                assert_eq!(b.face_list().len(), 7, "edge {i} swept out");
+            }
+        }
+        assert_eq!((refused, built), (8, 4));
+    }
+
+    /// #22068: `boolean.api_brep`'s `rotational_sweep_face0` turns the box `[0,5]³`'s face
+    /// 0, the plane `z = 0`, 90 degrees about the z axis: in its own plane, so it sweeps no
+    /// volume and its edges' faces lie in that plane. It is refused, the box unchanged, as
+    /// is an axis tilted by 1e-9 (the drift stays within the tolerance). Turned about the x
+    /// axis instead, which lies in its plane, the face sweeps a quarter cylinder.
+    #[test]
+    fn issue_22068_a_face_turned_in_its_own_plane_is_refused() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let turn = |k: &mut Kernel, b: &mut Brep, axis: Vec3, angle: f64| {
+            let faces = [Some(b.face_list()[0])];
+            let selection = SweepSelection {
+                faces: Some(&faces),
+                ..SweepSelection::default()
+            };
+            non_manifold_rotational_sweep(k, b, None, origin, axis, angle, true, false, selection)
+        };
+        for axis in [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(1e-9, 0.0, 1.0),
+        ] {
+            let mut b = create_box(&mut k, origin, 5.0, 5.0, 5.0).unwrap();
+            let face = b.face_list()[0];
+            let r = turn(&mut k, &mut b, axis, 90.0);
+            let Err(e) = &r else {
+                panic!("{axis:?}: {r:?}")
+            };
+            let Some(&SweepFailure::FaceTurnedInItsPlane {
+                face: refused,
+                drift,
+                tolerance,
+            }) = e.sweep_failure()
+            else {
+                panic!("{axis:?}: {e}")
+            };
+            assert_eq!(refused, face);
+            assert!(drift <= tolerance, "{drift} {tolerance}");
+            assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+            assert_eq!(b.face_list().len(), 6, "the box is unchanged");
+        }
+        // the control: about the x axis, out of the box (z below 0)
+        let mut b = create_box(&mut k, origin, 5.0, 5.0, 5.0).unwrap();
+        turn(&mut k, &mut b, Vec3::new(1.0, 0.0, 0.0), -90.0).unwrap();
+        assert!(b.face_list().len() > 6);
+    }
+
+    #[test]
+    fn a_profile_smooth_across_its_joints_sweeps_one_wall() {
+        let mut k = Kernel::default();
+        // Two quadratic spans bending opposite ways: they meet with one tangent and one speed
+        // (C1) and curvature of opposite sides, where upstream cut the profile and made a wall
+        // face per span.
+        let s_curve = api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+            points: &[
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(2.0, 1.0, 0.0),
+                Point3::new(3.0, 2.0, 0.0),
+            ],
+            knots: &[0.0, 1.0, 2.0],
+            knot_multiplicities: &[3, 1, 3],
+            weights: None,
+            degree: 2,
+            form: BSplineCurveForm::Unspecified,
+        })
+        .unwrap();
+        let (_, joints) = s_curve.calculate_continuities(&k, 0.5).unwrap();
+        assert_eq!(joints.get(1), Some(&ContinuityType::C1), "{joints:?}");
+        let profile = Curve::from(s_curve);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 1, "one wall");
+    }
+
+    #[test]
+    fn a_profile_whose_speed_jumps_at_a_tangent_joint_sweeps_one_wall() {
+        let mut k = Kernel::default();
+        // Two cubic pieces along one tangent at their joint, the second three times as fast
+        // there (G1, not C1): the curve is smooth, so the wall is one face.
+        let curve = api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+            points: &[
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+                Point3::new(2.0, 1.0, 0.0),
+                Point3::new(3.0, 1.0, 0.0),
+                Point3::new(6.0, 1.0, 0.0),
+                Point3::new(7.0, 0.0, 0.0),
+                Point3::new(8.0, -1.0, 0.0),
+            ],
+            knots: &[0.0, 1.0, 2.0],
+            knot_multiplicities: &[4, 3, 4],
+            weights: None,
+            degree: 3,
+            form: BSplineCurveForm::Unspecified,
+        })
+        .unwrap();
+        let (_, joints) = curve.calculate_continuities(&k, 0.5).unwrap();
+        assert!(
+            matches!(joints.get(1), Some(c) if (*c as i32) >= (ContinuityType::G1 as i32) && (*c as i32) < (ContinuityType::C1 as i32)),
+            "{joints:?}"
+        );
+        let profile = Curve::from(curve);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 1, "one wall");
+    }
+
+    #[test]
+    fn a_line_and_a_tangent_arc_in_one_spline_still_sweep_a_plane_and_a_cylinder() {
+        let mut k = Kernel::default();
+        // A straight span then a quarter circle of radius 5 leaving along it (G1 at the
+        // joint), in one rational quadratic B-spline: the joint is next to a line and an arc,
+        // so it is cut as before and each sweeps into its own analytic wall.
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let curve = api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+            points: &[
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(2.5, 0.0, 0.0),
+                Point3::new(5.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 5.0, 0.0),
+            ],
+            knots: &[0.0, 1.0, 2.0],
+            knot_multiplicities: &[3, 2, 3],
+            weights: Some(&[1.0, 1.0, 1.0, w, 1.0]),
+            degree: 2,
+            form: BSplineCurveForm::Unspecified,
+        })
+        .unwrap();
+        let profile = Curve::from(curve);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 2, "a plane and a cylinder");
+    }
+
+    #[test]
+    fn a_profile_with_corners_still_sweeps_a_wall_per_side() {
+        let mut k = Kernel::default();
+        // A triangle of three straight cubic pieces: it turns at each joint (C0).
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(9.0, 0.0, 0.0),
+            Point3::new(0.0, 9.0, 0.0),
+        ];
+        let mut points = vec![corners[0]];
+        for i in 0..3 {
+            let (a, b) = (corners[i], corners[(i + 1) % 3]);
+            points.push(a + (b - a) * (1.0 / 3.0));
+            points.push(a + (b - a) * (2.0 / 3.0));
+            points.push(b);
+        }
+        let triangle = Curve::from(
+            api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+                points: &points,
+                knots: &[0.0, 1.0, 2.0, 3.0],
+                knot_multiplicities: &[4, 3, 3, 4],
+                weights: None,
+                degree: 3,
+                form: BSplineCurveForm::Unspecified,
+            })
+            .unwrap(),
+        );
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&triangle)], z, 10.0, true).unwrap();
+        assert_eq!(body.face_list().len(), 5, "three walls and two caps");
     }
 }

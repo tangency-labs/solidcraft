@@ -139,7 +139,7 @@
 //!   null `m_pData`) makes `BranchMayContainAnswers` return
 //!   `SM_ERR_NULL_POINTER`, which callers read as `TRUE`: the port answers `true`;
 //!   in `FindBestSubdivisionNode` a missing child is `SM_ERR_NULL_POINTER`
-//!   ([`SolidError::Upstream`], code 1006). Optional vectors or values a property
+//!   ([`CurveFailure::CurveNodeWithoutChild`]). Optional vectors or values a property
 //!   needs but the caller did not give are [`SolidError::InvalidInput`] (upstream
 //!   reads through a null or short array). By default `SmCurvePropertyGS`'s corner
 //!   loop keeps upstream's `dZV = 1.0 * j` (see `WR-35` below).
@@ -163,12 +163,10 @@
 //!   infallible) when `num_derivs` exceeds [`crate::curve::MAX_EVAL_DERIVS`]; the other
 //!   kinds' evaluators check the bound themselves or fail earlier (B-splines at
 //!   `NL_MAXDER`).
-//! - **No length (WR-663).** With the opt-in `Kernel::fixes.query_statuses_pass_on`,
-//!   `ApproximateLength` is `SM_UNDEF_DOUBLE` (no turn angle) when an evaluation or a
-//!   turn angle fails, as the fork (tangency-labs/smlib 8311f8e).
-//! - **Statuses passed on (WR-663).** With the opt-in
-//!   `Kernel::fixes.query_statuses_pass_on` the statuses SMLib drops are passed on, as the
-//!   fork (tangency-labs/smlib 8311f8e): `CreateBySplitCurve`'s trims,
+//! - **No length (WR-663).** `ApproximateLength` is `SM_UNDEF_DOUBLE` (no turn angle)
+//!   when an evaluation or a turn angle fails, as the fork (tangency-labs/smlib 8311f8e).
+//! - **Statuses passed on (WR-663).** The statuses SMLib drops are passed on, as the
+//!   fork (tangency-labs/smlib 8311f8e):`CreateBySplitCurve`'s trims,
 //!   `SurfaceMaxDistanceBetween`'s samples, `sm_FlushCrv`'s arc `EditParameterization`;
 //!   `SmCurvePropertyGS::BranchMayContainAnswers` rules nothing out (`TRUE`) when an angle
 //!   cannot be measured.
@@ -199,7 +197,8 @@ use crate::curve::offset_curve::OffsetCurve;
 use crate::curve::parabola::Parabola;
 use crate::curve::projected_curve::ProjectedCurve;
 use crate::curve::tangent_field::TangentFieldCurve;
-use crate::error::{ignore_or_pass_on, ignored, ignored_or_pass_on, Result, SolidError};
+use crate::error::curve::{BaseCurveMethod, CurveFailure, FastDropBlock};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::a_object::{self, AObject, CacheStore};
 use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -211,8 +210,7 @@ use crate::geom::geom_utility::p1::{
     line_line_closest_point, point_project_to_plane, segment_point_angle_deg_to_perp,
 };
 use crate::geom::geom_utility::p2::{
-    evaluate_curve_continuity_with, frenet_from_derivatives, ContinuityOptions, ContinuityType,
-    CurveEval,
+    evaluate_curve_continuity, frenet_from_derivatives, ContinuityType, CurveEval,
 };
 use crate::geom::global_solver::{
     resolve_object_zone_tol_3d, Branch, GlobalSolve, GlobalSolver, ObjectZoneTol,
@@ -325,9 +323,9 @@ const OP_READ: &str = "curve::curve::p2::Curve::read_from_db";
 const OP_GS: &str = "curve::curve::p2::CurvePropertyGs";
 const OP_EVAL: &str = "curve::curve::p2::Curve::evaluate";
 
-/// `SM_ERR` of a base-class default.
-fn base_err() -> SolidError {
-    SolidError::curve_failed(OP_BASE, "the curve kind does not implement the method")
+/// `SM_ERR` of a base-class default: the curve kind does not implement `method`.
+fn base_err(method: BaseCurveMethod) -> SolidError {
+    SolidError::curve(OP_BASE, CurveFailure::BaseCurveMethod { method })
 }
 
 // ---- the evaluation interface ---------------------------------------------------------
@@ -384,16 +382,18 @@ impl CurveEvaluate for BSplineCurve {
 
     fn evaluate(
         &self,
-        _k: &Kernel,
+        k: &Kernel,
         t: f64,
         num_derivs: usize,
         from_left: bool,
         non_zero_tangents: bool,
     ) -> Result<Vec<Vec3>> {
+        self.charge_query_native(k, num_derivs, non_zero_tangents, OP_EVAL)?;
         Self::evaluate(self, t, num_derivs, from_left, non_zero_tangents)
     }
 
-    fn evaluate_point(&self, _k: &Kernel, t: f64) -> Result<Point3> {
+    fn evaluate_point(&self, k: &Kernel, t: f64) -> Result<Point3> {
+        self.charge_query_point(k, OP_EVAL)?;
         Self::evaluate_point(self, t)
     }
 }
@@ -600,6 +600,30 @@ pub enum CurveKind {
     Composite(CompositeCurve),
 }
 
+impl CurveKind {
+    /// The kind's name, for a cause that names the curve kind a step cannot handle
+    /// (`"B-spline"`, `"line"`, `"iso-parametric"`, ...).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::BSpline(_) => "B-spline",
+            Self::Line(_) => "line",
+            Self::Ellipse(_) => "ellipse",
+            Self::Parabola(_) => "parabola",
+            Self::Hyperbola(_) => "hyperbola",
+            Self::Hermite(_) => "Hermite",
+            Self::Projected(_) => "projected",
+            Self::Iso(_) => "iso-parametric",
+            Self::Offset(_) => "offset",
+            Self::Conic(_) => "conic",
+            Self::CrvInVolume(_) => "curve-in-volume",
+            Self::CrvOnSurf(_) => "curve-on-surface",
+            Self::TangentField(_) => "tangent-field",
+            Self::Composite(_) => "composite",
+        }
+    }
+}
+
 /// A curve (`SmCurve`): its concrete kind and the object owning it (`m_pOwner`:
 /// an edge, edge use, face or another curve).
 #[derive(Debug)]
@@ -783,16 +807,114 @@ pub struct LineIntersection {
     pub needs_more_intersections: bool,
 }
 
+/// Reserves a query-only vector's logical growth before allocation or moves.
+/// Logical capacity is independent of allocator/pointer width; None is unchanged.
+pub(crate) fn proof_vec_capacity<T>(
+    work: Option<&crate::geom::context::ProofWork>,
+    values: &mut Vec<T>,
+    logical_capacity: &mut usize,
+    additional: usize,
+    cell_bytes: u64,
+    operation: &'static str,
+) -> Result<()> {
+    let Some(work) = work else {
+        return Ok(());
+    };
+    let need = values.len().checked_add(additional);
+    let Some(need) = need else {
+        work.disable();
+        return Err(work.stopped(operation));
+    };
+    if need > *logical_capacity {
+        let grown = logical_capacity.checked_mul(2).map(|n| n.max(need).max(4));
+        let storage = grown
+            .and_then(|n| u64::try_from(n).ok())
+            .and_then(|n| n.checked_mul(cell_bytes))
+            .and_then(|n| n.checked_add(u64::try_from(values.len()).ok()?.checked_mul(cell_bytes)?))
+            .and_then(|n| n.checked_add(24));
+        if !work.charge(storage) {
+            return Err(work.stopped(operation));
+        }
+        let Some(grown) = grown else {
+            return Err(work.stopped(operation));
+        };
+        let Some(extra) = grown.checked_sub(values.len()) else {
+            work.disable();
+            return Err(work.stopped(operation));
+        };
+        if values.try_reserve_exact(extra).is_err() {
+            work.disable();
+            return Err(work.stopped(operation));
+        }
+        *logical_capacity = grown;
+    }
+    let writes = u64::try_from(additional)
+        .ok()
+        .and_then(|n| n.checked_mul(cell_bytes.checked_add(1)?));
+    if !work.charge(writes) {
+        return Err(work.stopped(operation));
+    }
+    Ok(())
+}
+
 impl Curve {
     /// A temporary evaluation copy retaining owners, concrete kinds and exact
     /// NURBS data, without copy-constructor knot fix-up. Notification identity is
     /// not copied: the temporary is not another notification target.
-    pub(crate) fn clone_for_evaluation(&self) -> Result<Self> {
+    pub fn clone_for_evaluation(&self) -> Result<Self> {
         self.clone_for_evaluation_depth(0)
     }
 
     /// Copy every owned geometry branch within Surface's shared `MAX_GEOMETRY_NESTING` (32) bound.
+    /// A supported query-owned copy with a fresh memo from its construction.
+    /// Actual source Polar lengths are charged before derived Clone runs.
+    pub(crate) fn clone_for_optional_proof(
+        &self,
+        work: &crate::geom::context::ProofWork,
+    ) -> Result<Option<Self>> {
+        let (base, polar) = match &self.kind {
+            CurveKind::BSpline(c) => (c, Some(0_u64)),
+            CurveKind::Line(c) => (c.base(), Some(0)),
+            CurveKind::Ellipse(c) => {
+                let source = c.polar_converter();
+                let count = u64::try_from(source.natural_knots.len())
+                    .ok()
+                    .and_then(|n| n.checked_add(u64::try_from(source.angles.len()).ok()?))
+                    .and_then(|n| {
+                        n.checked_add(u64::try_from(source.exact_conversion.len()).ok()?)
+                    });
+                (
+                    c.base(),
+                    count.and_then(|n| n.checked_mul(8)?.checked_add(72)),
+                )
+            }
+            CurveKind::Hyperbola(c) => (c.base(), Some(0)),
+            CurveKind::Parabola(c) => (c.base(), Some(0)),
+            _ => return Ok(None),
+        };
+        // Four fixed supported-leaf record envelopes include temporary base,
+        // exact replacement, kind construction and the final Curve move. NURB
+        // and source Polar payloads are independent, input-sized charges.
+        let cost = base
+            .proof_evaluation_clone_work()
+            .and_then(|n| n.checked_add(polar?))
+            .and_then(|n| n.checked_add(4 * 512));
+        if !work.charge(cost) {
+            return Err(work.stopped("curve::clone_for_optional_proof"));
+        }
+        self.clone_for_evaluation_depth_observed(0, Some(work))
+            .map(Some)
+    }
+
     pub(crate) fn clone_for_evaluation_depth(&self, depth: usize) -> Result<Self> {
+        self.clone_for_evaluation_depth_observed(depth, None)
+    }
+
+    fn clone_for_evaluation_depth_observed(
+        &self,
+        depth: usize,
+        work: Option<&crate::geom::context::ProofWork>,
+    ) -> Result<Self> {
         Surface::check_curve_evaluation_copy_depth(self, depth)?;
         let kind = match &self.kind {
             CurveKind::BSpline(c) => CurveKind::BSpline(c.clone_exact()),
@@ -836,7 +958,11 @@ impl Curve {
             kind,
             owner: self.owner,
             notify_identity: IdentitySlot::new(),
-            memo: self.memo.share(),
+            memo: if work.is_some() {
+                CurveMemo::new()
+            } else {
+                self.memo.share()
+            },
             owner_zone_tol_3d: self.owner_zone_tol_3d,
         })
     }
@@ -896,6 +1022,36 @@ impl Curve {
         &self.kind
     }
 
+    /// Not upstream: the same curve by definition, exactly: the same kind and equal
+    /// defining data (IEEE `==`, so a NaN refuses). Equal definitions give the same
+    /// point and derivatives at every parameter, so this is an identity, not a sample.
+    /// Only the B-spline kinds whose definition is their own data (B-spline, line,
+    /// ellipse and circle, hyperbola, parabola) are compared; every other kind (curves
+    /// on or over other geometry, composites, offsets) answers `false`, which callers
+    /// treat as "not known to be the same".
+    #[must_use]
+    pub fn same_definition(&self, other: &Self) -> bool {
+        match (&self.kind, &other.kind) {
+            (CurveKind::BSpline(a), CurveKind::BSpline(b)) => a.same_definition(b),
+            (CurveKind::Line(a), CurveKind::Line(b)) => a.same_definition(b),
+            (CurveKind::Ellipse(a), CurveKind::Ellipse(b)) => a.same_definition(b),
+            (CurveKind::Hyperbola(a), CurveKind::Hyperbola(b)) => a.same_definition(b),
+            (CurveKind::Parabola(a), CurveKind::Parabola(b)) => a.same_definition(b),
+            _ => false,
+        }
+    }
+
+    /// `GetInsideOut` of a curve derived from `SmBSplineCurve`: only lines and conic
+    /// circles and ellipses have the bit; every other kind is `false`.
+    #[must_use]
+    pub(crate) fn inside_out_bit(&self) -> bool {
+        match &self.kind {
+            CurveKind::Line(l) => l.inside_out(),
+            CurveKind::Ellipse(e) => e.inside_out(),
+            _ => false,
+        }
+    }
+
     /// Not upstream: points whose convex hull holds this curve over `interval`, each with
     /// the error bound of its coordinates: a line's two ends
     /// ([`Line::segment_over`](crate::curve::line::Line::segment_over)), a B-spline's
@@ -907,6 +1063,24 @@ impl Curve {
         match &self.kind {
             CurveKind::Line(l) => l.segment_over(interval).map(Vec::from),
             CurveKind::BSpline(b) => b.hull_points_over(interval),
+            _ => None,
+        }
+    }
+
+    /// Not upstream: the points whose convex hull holds this curve over `interval`, whose
+    /// first and last are the curve's points at `interval`'s ends, each with the error bound
+    /// of its coordinates: a line's two ends, the control points of the piece over
+    /// `interval` of a B-spline or of the B-spline an ellipse, hyperbola or parabola
+    /// evaluates ([`BSplineCurve::piece_hull_points`]). `None` for the other kinds and when
+    /// no such piece is certain.
+    #[must_use]
+    pub(crate) fn piece_hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
+        match &self.kind {
+            CurveKind::Line(l) => l.segment_over(interval).map(Vec::from),
+            CurveKind::BSpline(b) => b.piece_hull_points(interval),
+            CurveKind::Ellipse(e) => e.base().piece_hull_points(interval),
+            CurveKind::Hyperbola(h) => h.base().piece_hull_points(interval),
+            CurveKind::Parabola(p) => p.base().piece_hull_points(interval),
             _ => None,
         }
     }
@@ -942,6 +1116,14 @@ impl Curve {
     pub(crate) fn assign_edited(&mut self, edited: Self) {
         self.kind = edited.kind;
         self.memo = edited.memo;
+    }
+
+    /// Not upstream: the content digest of this curve ([`crate::geom::content`]): equal
+    /// for two curves that evaluate alike bit for bit, whichever objects they are; `None`
+    /// for a kind that has no digest yet.
+    #[must_use]
+    pub fn content_id(&self) -> Option<crate::geom::content::ContentId> {
+        crate::geom::content::content_id(self)
     }
 
     /// The concrete kind, mutable.
@@ -1380,6 +1562,96 @@ impl Curve {
 
     // ---- evaluation -----------------------------------------------------------------
 
+    fn charge_query_knots(&self, k: &Kernel) -> Result<()> {
+        let Some(work) = k.context.proof_work() else {
+            return Ok(());
+        };
+        let base = match &self.kind {
+            CurveKind::BSpline(c) => Some(c),
+            CurveKind::Ellipse(c) => Some(c.base()),
+            CurveKind::Hyperbola(c) => Some(c.base()),
+            CurveKind::Parabola(c) => Some(c.base()),
+            CurveKind::Line(c) => Some(c.base()),
+            _ => None,
+        };
+        let cost = base
+            .and_then(|c| c.gw_nurb())
+            .and_then(|c| u64::try_from(c.knots().len()).ok())
+            .and_then(|n| n.checked_mul(2)?.checked_add(8))
+            .and_then(|n| n.checked_mul(48)?.checked_add(48));
+        if !work.charge(cost) {
+            return Err(work.stopped(OP_BASE));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clone_detached_for_optional_proof(
+        &self,
+        work: &crate::geom::context::ProofWork,
+    ) -> Result<Option<Self>> {
+        let Some(mut copy) = self.clone_for_optional_proof(work)? else {
+            return Ok(None);
+        };
+        copy.owner = None;
+        copy.owner_zone_tol_3d = None;
+        Ok(Some(copy))
+    }
+
+    // Only optional_proof_view attaches work to a modeling Kernel. The real
+    // Boolean Kernel and ordinary cache snapshots keep this attachment absent.
+    fn charge_query_evaluation(&self, k: &Kernel, order: usize, nonzero: bool) -> Result<()> {
+        let Some(work) = k.context.proof_work() else {
+            return Ok(());
+        };
+        if let CurveKind::Line(_) = &self.kind {
+            let cost = u64::try_from(order)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| n.checked_mul(50))
+                .and_then(|n| n.checked_add(25));
+            if order <= 3 && work.charge(cost) {
+                return Ok(());
+            }
+            work.disable();
+            return Err(work.stopped(OP_EVAL));
+        }
+        let base = match &self.kind {
+            CurveKind::BSpline(c) => Some(c),
+            CurveKind::Ellipse(c) => Some(c.base()),
+            CurveKind::Hyperbola(c) => Some(c.base()),
+            CurveKind::Parabola(c) => Some(c.base()),
+            _ => None,
+        };
+        let Some(base) = base else {
+            work.disable();
+            return Err(work.stopped(OP_EVAL));
+        };
+        base.charge_query_native(k, order, nonzero, OP_EVAL)
+    }
+
+    // Point's actual native family differs from Evaluate(order=0). Analytic
+    // Line keeps its existing fixed fee; unsupported query kinds stay unknown.
+    fn charge_query_point(&self, k: &Kernel) -> Result<()> {
+        let Some(work) = k.context.proof_work() else {
+            return Ok(());
+        };
+        if let CurveKind::Line(_) = &self.kind {
+            return self.charge_query_evaluation(k, 0, false);
+        }
+        let base = match &self.kind {
+            CurveKind::BSpline(c) => Some(c),
+            CurveKind::Ellipse(c) => Some(c.base()),
+            CurveKind::Hyperbola(c) => Some(c.base()),
+            CurveKind::Parabola(c) => Some(c.base()),
+            _ => None,
+        };
+        let Some(base) = base else {
+            work.disable();
+            return Err(work.stopped(OP_EVAL));
+        };
+        base.charge_query_point(k, OP_EVAL)
+    }
+
     /// Position and derivatives `0..=num_derivs` at `t` (`Evaluate`).
     ///
     /// # Errors
@@ -1394,8 +1666,12 @@ impl Curve {
         from_left: bool,
         non_zero_tangents: bool,
     ) -> Result<Vec<Vec3>> {
+        self.charge_query_evaluation(k, num_derivs, non_zero_tangents)?;
         match &self.kind {
-            CurveKind::Composite(_) => Err(base_err()),
+            CurveKind::Composite(_) => Err(SolidError::curve(
+                OP_BASE,
+                CurveFailure::NoEvaluationOfItsOwn,
+            )),
             CurveKind::BSpline(c) => c.evaluate(t, num_derivs, from_left, non_zero_tangents),
             CurveKind::Hermite(c) => {
                 // Preserve the dispatcher operation in errors for excessive orders.
@@ -1462,11 +1738,13 @@ impl Curve {
             | CurveKind::Line(_) => None,
         };
         if let Some(b) = base {
+            self.charge_query_evaluation(k, out.len().saturating_sub(1), non_zero_tangents)?;
             return b.evaluate_into(t, from_left, non_zero_tangents, out);
         }
-        let num_derivs = out.len().checked_sub(1).ok_or_else(|| {
-            SolidError::curve_failed(OP_EVAL, "there is no slot to evaluate into")
-        })?;
+        let num_derivs = out
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| SolidError::curve(OP_EVAL, CurveFailure::NoEvaluationSlots))?;
         let pv = self.evaluate(k, t, num_derivs, from_left, non_zero_tangents)?;
         for (i, slot) in out.iter_mut().enumerate() {
             *slot = at(&pv, i);
@@ -1480,8 +1758,12 @@ impl Curve {
     ///
     /// Those of the kind's evaluator.
     pub fn evaluate_point(&self, k: &Kernel, t: f64) -> Result<Point3> {
+        self.charge_query_point(k)?;
         match &self.kind {
-            CurveKind::Composite(_) => Err(base_err()),
+            CurveKind::Composite(_) => Err(SolidError::curve(
+                OP_BASE,
+                CurveFailure::NoEvaluationOfItsOwn,
+            )),
             CurveKind::BSpline(c) => c.evaluate_point(t),
             CurveKind::Hermite(c) => Ok(c.evaluate_point(t)),
             CurveKind::Hyperbola(c) => c.base().evaluate_point(t),
@@ -1510,7 +1792,7 @@ impl Curve {
         angle_tol: f64,
     ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
         match &self.kind {
-            CurveKind::Composite(_) => Err(base_err()),
+            CurveKind::Composite(_) => Err(base_err(BaseCurveMethod::CalculateContinuities)),
             CurveKind::BSpline(c) => c.calculate_continuities(k, angle_tol),
             CurveKind::Hyperbola(c) => c.base().calculate_continuities(k, angle_tol),
             CurveKind::Ellipse(c) => c.base().calculate_continuities(k, angle_tol),
@@ -1560,6 +1842,7 @@ impl Curve {
     ///
     /// `SM_ERR` for a B-spline without NURB.
     pub fn knots(&self, k: &Kernel, interval: Option<&Extent1d>) -> Result<(Vec<f64>, Vec<usize>)> {
+        self.charge_query_knots(k)?;
         match &self.kind {
             CurveKind::Composite(c) => c.knots(k, interval),
             CurveKind::BSpline(c) => c.knots(interval),
@@ -1717,7 +2000,7 @@ impl Curve {
             | CurveKind::CrvInVolume(_)
             | CurveKind::CrvOnSurf(_)
             | CurveKind::TangentField(_)
-            | CurveKind::Composite(_) => Err(base_err()),
+            | CurveKind::Composite(_) => Err(base_err(BaseCurveMethod::StepInversion)),
         }
     }
 
@@ -1753,7 +2036,12 @@ impl Curve {
                 requested,
                 None,
             ),
-            _ => Err(base_err()),
+            _ => Err(SolidError::curve(
+                OP_BASE,
+                CurveFailure::FastDropUnavailable {
+                    reason: FastDropBlock::CurveKind,
+                },
+            )),
         }
     }
 
@@ -1774,8 +2062,16 @@ impl Curve {
     ) -> Result<LineIntersection> {
         match &self.kind {
             CurveKind::Ellipse(c) => {
-                let r =
-                    c.intersect_with_line(k, interval, other, other_interval, tol, None, None)?;
+                let r = c.intersect_with_line(
+                    k,
+                    interval,
+                    other,
+                    other_interval,
+                    tol,
+                    0.0,
+                    None,
+                    None,
+                )?;
                 Ok(LineIntersection {
                     solutions: r.solutions,
                     needs_more_intersections: r.needs_more_intersections,
@@ -1818,7 +2114,7 @@ impl Curve {
             | CurveKind::CrvInVolume(_)
             | CurveKind::CrvOnSurf(_)
             | CurveKind::TangentField(_)
-            | CurveKind::Composite(_) => Err(base_err()),
+            | CurveKind::Composite(_) => Err(base_err(BaseCurveMethod::ConvertTo2d)),
             CurveKind::Line(c) => c.convert_to_2d_owned(self.owner),
         }
     }
@@ -1840,7 +2136,7 @@ impl Curve {
             | CurveKind::Conic(_)
             | CurveKind::Iso(_)
             | CurveKind::Offset(_)
-            | CurveKind::Composite(_) => Err(base_err()),
+            | CurveKind::Composite(_) => Err(base_err(BaseCurveMethod::EditParameterization)),
             CurveKind::Projected(c) => c.edit_parameterization(k, new_param),
             CurveKind::CrvInVolume(c) => c.edit_parameterization(k, new_param),
             CurveKind::CrvOnSurf(c) => c.edit_parameterization(k, new_param),
@@ -1907,7 +2203,7 @@ impl Curve {
             CurveKind::Hermite(_)
             | CurveKind::Conic(_)
             | CurveKind::Iso(_)
-            | CurveKind::Composite(_) => Err(base_err()),
+            | CurveKind::Composite(_) => Err(base_err(BaseCurveMethod::ReverseParameterization)),
             CurveKind::Projected(c) => c.reverse_parameterization(k, old_interval),
             CurveKind::Offset(c) => Ok(c.reverse_parameterization(old_interval)),
             CurveKind::CrvInVolume(c) => c.reverse_parameterization(k, old_interval),
@@ -1950,7 +2246,7 @@ impl Curve {
             CurveKind::Hermite(_)
             | CurveKind::Conic(_)
             | CurveKind::Iso(_)
-            | CurveKind::Offset(_) => Err(base_err()),
+            | CurveKind::Offset(_) => Err(base_err(BaseCurveMethod::Transform)),
             CurveKind::Projected(c) => c.transform_at_depth(k, rotate_n_move, scale, depth),
             CurveKind::CrvInVolume(c) => c.transform_at_depth(rotate_n_move, scale, depth),
             CurveKind::CrvOnSurf(c) => c.transform_at_depth(k, rotate_n_move, scale, depth),
@@ -1984,31 +2280,89 @@ impl Curve {
         mode: TrimMode,
         zone_tol_3d: f64,
     ) -> Result<()> {
+        self.trim_with_zone_tol_impl(k, trim_interval, mode, zone_tol_3d, false)
+            .map(|_| ())
+    }
+
+    /// The same physical trim returning actual source-domain evidence only on success.
+    pub(crate) fn trim_with_source(
+        &mut self,
+        k: &Kernel,
+        trim_interval: &mut Extent1d,
+        mode: TrimMode,
+    ) -> Result<crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome> {
+        self.trim_with_zone_tol_impl(
+            k,
+            trim_interval,
+            mode,
+            crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize),
+            true,
+        )
+    }
+
+    fn trim_with_zone_tol_impl(
+        &mut self,
+        k: &Kernel,
+        trim_interval: &mut Extent1d,
+        mode: TrimMode,
+        zone_tol_3d: f64,
+        collect_source: bool,
+    ) -> Result<crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome> {
+        use crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome;
         self.memo = CurveMemo::new();
         match &mut self.kind {
-            CurveKind::BSpline(c) => c.trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d),
-            CurveKind::Hyperbola(c) => {
-                c.base
-                    .trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d)
+            CurveKind::BSpline(c) => {
+                if collect_source {
+                    c.trim_with_zone_tol_observed(trim_interval, mode, zone_tol_3d)
+                } else {
+                    c.trim_with_zone_tol(trim_interval, mode, zone_tol_3d)
+                        .map(|()| TrimSourceOutcome::Uncertified)
+                }
             }
-            CurveKind::Ellipse(c) => c.trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d),
-            CurveKind::Parabola(c) => {
-                c.base_mut()
-                    .trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d)
+            CurveKind::Hyperbola(c) => c
+                .base
+                .trim_with_zone_tol(trim_interval, mode, zone_tol_3d)
+                .map(|()| TrimSourceOutcome::Uncertified),
+            CurveKind::Ellipse(c) => {
+                if collect_source {
+                    c.trim_with_zone_tol_observed(k, trim_interval, mode, zone_tol_3d)
+                } else {
+                    c.trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d)
+                        .map(|()| TrimSourceOutcome::Uncertified)
+                }
             }
+            CurveKind::Parabola(c) => c
+                .base_mut()
+                .trim_with_zone_tol(trim_interval, mode, zone_tol_3d)
+                .map(|()| TrimSourceOutcome::Uncertified),
             CurveKind::Hermite(_)
             | CurveKind::Conic(_)
             | CurveKind::Iso(_)
-            | CurveKind::Composite(_) => Err(base_err()),
-            CurveKind::Projected(c) => c.trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d),
-            CurveKind::Offset(c) => c.trim(trim_interval, mode == TrimMode::IntervalOnly),
-            CurveKind::CrvInVolume(c) => c.trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d),
-            CurveKind::CrvOnSurf(c) => c.trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d),
-            CurveKind::TangentField(c) => {
-                c.base_mut()
-                    .trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d)
+            | CurveKind::Composite(_) => Err(base_err(BaseCurveMethod::Trim)),
+            CurveKind::Projected(c) => c
+                .trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d)
+                .map(|()| TrimSourceOutcome::Uncertified),
+            CurveKind::Offset(c) => c
+                .trim(trim_interval, mode == TrimMode::IntervalOnly)
+                .map(|()| TrimSourceOutcome::Uncertified),
+            CurveKind::CrvInVolume(c) => c
+                .trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d)
+                .map(|()| TrimSourceOutcome::Uncertified),
+            CurveKind::CrvOnSurf(c) => c
+                .trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d)
+                .map(|()| TrimSourceOutcome::Uncertified),
+            CurveKind::TangentField(c) => c
+                .base_mut()
+                .trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d)
+                .map(|()| TrimSourceOutcome::Uncertified),
+            CurveKind::Line(c) => {
+                if collect_source {
+                    c.trim_owned_observed(self.owner, trim_interval, mode)
+                } else {
+                    c.trim_owned(self.owner, trim_interval, mode)
+                        .map(|()| TrimSourceOutcome::Uncertified)
+                }
             }
-            CurveKind::Line(c) => c.trim_owned(self.owner, trim_interval, mode),
         }
     }
 
@@ -2027,36 +2381,109 @@ impl Curve {
         Ok(true)
     }
 
+    /// Canonical optional output/comparison work; reads lengths, never scans data.
+    pub(crate) fn source_domain_observation_work(&self) -> Option<usize> {
+        let base = match self.kind() {
+            CurveKind::BSpline(c) => c,
+            CurveKind::Line(c) => c.base(),
+            CurveKind::Ellipse(c) => c.base(),
+            _ => return None,
+        };
+        // At most two actual knot-write comparisons per knot; twelve u64
+        // words cover the three tagged ranges and copy/status output state.
+        base.gw_nurb().map_or(Some(12 * 8), |n| {
+            n.knots()
+                .len()
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(12 * 8))
+        })
+    }
+
     /// `Copy` (base: `SM_ERR`): an exact copy without owner.
     ///
     /// # Errors
     ///
     /// `SM_ERR` for kinds without `Copy` (Hermite curves).
     pub fn copy(&self, k: &Kernel) -> Result<Self> {
+        self.copy_impl(k, false).map(|(copied, _)| copied)
+    }
+
+    /// The same copy, returning evidence from its actual native construction only on success.
+    pub(crate) fn copy_with_source(
+        &self,
+        k: &Kernel,
+    ) -> Result<(Self, crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome)> {
+        self.copy_impl(k, true)
+    }
+
+    fn copy_impl(
+        &self,
+        k: &Kernel,
+        collect_source: bool,
+    ) -> Result<(Self, crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome)> {
+        use crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome;
+
         match &self.kind {
-            CurveKind::Composite(c) => c.copy(k).map(Self::from),
-            CurveKind::BSpline(c) => Ok(Self::from(c.copy())),
-            CurveKind::Ellipse(c) => c.copy(k).map(Self::from),
-            CurveKind::Hyperbola(c) => Ok(Self::from(c.copy())),
-            CurveKind::Parabola(c) => Ok(Self::from(c.copy())),
-            CurveKind::Hermite(_) | CurveKind::Conic(_) | CurveKind::Iso(_) => Err(base_err()),
-            CurveKind::Projected(c) => c.copy(k).map(Self::from),
-            CurveKind::Offset(c) => c.copy().map(Self::from),
-            CurveKind::CrvInVolume(c) => c.copy().map(Self::from),
-            CurveKind::CrvOnSurf(c) => c.copy(k).map(Self::from),
+            CurveKind::Composite(c) => c
+                .copy(k)
+                .map(|copied| (Self::from(copied), CopySourceOutcome::Uncertified)),
+            CurveKind::BSpline(c) => {
+                let (copied, outcome) = if collect_source {
+                    c.copy_with_source()
+                } else {
+                    (c.copy(), CopySourceOutcome::Uncertified)
+                };
+                Ok((Self::from(copied), outcome))
+            }
+            CurveKind::Ellipse(c) => {
+                let (copied, outcome) = if collect_source {
+                    c.copy_with_source(k)?
+                } else {
+                    (c.copy(k)?, CopySourceOutcome::Uncertified)
+                };
+                Ok((Self::from(copied), outcome))
+            }
+            CurveKind::Hyperbola(c) => Ok((Self::from(c.copy()), CopySourceOutcome::Uncertified)),
+            CurveKind::Parabola(c) => Ok((Self::from(c.copy()), CopySourceOutcome::Uncertified)),
+            CurveKind::Hermite(_) | CurveKind::Conic(_) | CurveKind::Iso(_) => {
+                Err(base_err(BaseCurveMethod::Copy))
+            }
+            CurveKind::Projected(c) => c
+                .copy(k)
+                .map(|copied| (Self::from(copied), CopySourceOutcome::Uncertified)),
+            CurveKind::Offset(c) => c
+                .copy()
+                .map(|copied| (Self::from(copied), CopySourceOutcome::Uncertified)),
+            CurveKind::CrvInVolume(c) => c
+                .copy()
+                .map(|copied| (Self::from(copied), CopySourceOutcome::Uncertified)),
+            CurveKind::CrvOnSurf(c) => c
+                .copy(k)
+                .map(|copied| (Self::from(copied), CopySourceOutcome::Uncertified)),
             // SmCrvOnSurf::Copy (not overridden): `new SmCrvOnSurf(*this)`, the base only
-            CurveKind::TangentField(c) => c.base().copy(k).map(Self::from),
-            CurveKind::Line(c) => Ok(Self::from(c.copy())),
+            CurveKind::TangentField(c) => c
+                .base()
+                .copy(k)
+                .map(|copied| (Self::from(copied), CopySourceOutcome::Uncertified)),
+            CurveKind::Line(c) => {
+                let (copied, outcome) = if collect_source {
+                    c.copy_with_source()
+                } else {
+                    (c.copy(), CopySourceOutcome::Uncertified)
+                };
+                Ok((Self::from(copied), outcome))
+            }
         }
     }
 
     /// `CreateMirrorCurve` (base: `SM_ERR`): a copy mirrored about the XY plane of
     /// `mirror_plane`.
     ///
-    /// A line gives a line ([`Line::create_mirror_curve`], not upstream, #15862). Every
-    /// other `SmBSplineCurve`-derived kind (ellipse and circle, parabola, hyperbola)
-    /// inherits the B-spline override: the result is a plain B-spline curve over the
-    /// NURB the kind makes first (on a copy here). A curve on a surface and a
+    /// A line gives a line ([`Line::create_mirror_curve`], not upstream, #15862), an
+    /// ellipse or circle an ellipse or circle ([`Ellipse::create_mirror_curve`], not
+    /// upstream, WR-21139). The other `SmBSplineCurve`-derived kinds (parabola,
+    /// hyperbola) inherit the B-spline override: the result is a plain B-spline curve
+    /// over the NURB the kind makes first (on a copy here). A curve on a surface and a
     /// curve in a volume mirror what they wrap.
     ///
     /// # Errors
@@ -2068,15 +2495,9 @@ impl Curve {
             CurveKind::BSpline(c) => c.create_mirror_curve(mirror_plane),
             // (not upstream, #15862: a line stays a line, see `Line::create_mirror_curve`)
             CurveKind::Line(c) => return c.create_mirror_curve(mirror_plane).map(Self::from),
-            CurveKind::Ellipse(c) => {
-                if c.base().gw_nurb().is_some() {
-                    c.base().create_mirror_curve(mirror_plane)
-                } else {
-                    let mut n = c.copy(k)?;
-                    n.make_nurb(k)?;
-                    n.base().create_mirror_curve(mirror_plane)
-                }
-            }
+            // (not upstream, WR-21139: an ellipse stays an ellipse, see
+            // `Ellipse::create_mirror_curve`)
+            CurveKind::Ellipse(c) => return c.create_mirror_curve(k, mirror_plane).map(Self::from),
             CurveKind::Parabola(c) => {
                 if c.base().gw_nurb().is_some() {
                     c.base().create_mirror_curve(mirror_plane)
@@ -2114,7 +2535,7 @@ impl Curve {
             | CurveKind::Projected(_)
             | CurveKind::Iso(_)
             | CurveKind::Offset(_)
-            | CurveKind::Composite(_) => return Err(base_err()),
+            | CurveKind::Composite(_) => return Err(base_err(BaseCurveMethod::CreateMirrorCurve)),
         }
         .map(Self::from)
     }
@@ -2172,9 +2593,13 @@ impl Curve {
         // make sure splitParam is within the parameter range
         let mut ivl = self.natural_interval();
         if !ivl.contains_value(split_param, 0.0) {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_SPLIT,
-                "the split parameter is outside the curve's interval",
+                CurveFailure::SplitOutsideInterval {
+                    split: split_param,
+                    start: ivl.min(),
+                    end: ivl.max(),
+                },
             ));
         }
 
@@ -2184,15 +2609,21 @@ impl Curve {
         let tol_min = EFF_ZERO * 100.0 * (1.0 + min.abs());
         let tol_max = EFF_ZERO * 100.0 * (1.0 + max.abs());
         if split_param < min + tol_min {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_SPLIT,
-                "the split parameter is at the curve's start",
+                CurveFailure::SplitAtEnd {
+                    split: split_param,
+                    end: min,
+                },
             ));
         }
         if split_param > max - tol_max {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_SPLIT,
-                "the split parameter is at the curve's end",
+                CurveFailure::SplitAtEnd {
+                    split: split_param,
+                    end: max,
+                },
             ));
         }
 
@@ -2201,10 +2632,9 @@ impl Curve {
         let mut ivl2 = ivl;
         ivl2.set_min_max(split_param, ivl2.max())?;
         ivl.set_min_max(ivl.min(), split_param)?;
-        // (statuses ignored; passed on with the opt-in fix, tangency-labs/smlib 8311f8e)
-        let pass_on = k.fixes.query_statuses_pass_on;
-        ignore_or_pass_on(self.trim(k, &mut ivl, TrimMode::Notify), pass_on)?;
-        ignore_or_pass_on(copy.trim(k, &mut ivl2, TrimMode::Notify), pass_on)?;
+        // (statuses ignored upstream; passed on as the fork, tangency-labs/smlib 8311f8e)
+        self.trim(k, &mut ivl, TrimMode::Notify)?;
+        copy.trim(k, &mut ivl2, TrimMode::Notify)?;
         Ok(copy)
     }
 
@@ -2256,12 +2686,8 @@ impl Curve {
             let per = ii as f64 / (num_samples as f64 - 1.0);
             let mut param = interval.evaluate(per);
 
-            // (status ignored; passed on with the opt-in fix, tangency-labs/smlib 8311f8e)
-            let crv_pt = ignored_or_pass_on(
-                self.evaluate_point(k, param),
-                k.fixes.query_statuses_pass_on,
-            )?
-            .unwrap_or(Vec3::UNDEF);
+            // (status ignored upstream; passed on as the fork, tangency-labs/smlib 8311f8e)
+            let crv_pt = self.evaluate_point(k, param)?;
             let mut drop = surface_drop_point(k, surface, crv_pt, domain, guess_uv)?;
 
             // If drop failed for first or last point, try moving a small distance from the end.
@@ -2366,9 +2792,9 @@ impl Curve {
             ISO_CURVE_TYPE => IsoCurve::read_from_db(k, db, version).map(Self::from),
             OFFSET_CURVE_TYPE => OffsetCurve::read_from_db(k, db, version).map(Self::from),
             PROJECTED_CURVE_TYPE => ProjectedCurve::read_from_db(k, db, version).map(Self::from),
-            _ => Err(SolidError::curve_failed(
+            _ => Err(SolidError::curve(
                 OP_READ,
-                "the curve type read is not known",
+                CurveFailure::UnknownCurveType { curve_type },
             )),
         };
         db.leave_nested();
@@ -2428,38 +2854,6 @@ pub fn base_ends<C: CurveEvaluate + ?Sized>(k: &Kernel, curve: &C) -> Result<End
     })
 }
 
-/// The outcome of [`ignored_or_soft`].
-#[derive(Debug)]
-pub(crate) enum Soft<T> {
-    /// The call failed and, with the opt-in fix, the caller gives the fork's answer.
-    Failed,
-    /// [`ignored`]'s value: the call's result, `None` for a failure upstream ignores.
-    Kept(Option<T>),
-}
-
-/// [`ignored`] at a site of a status-less predicate or helper where SMLib drops the
-/// status and the fork answers only from what it can show (tangency-labs/smlib
-/// 8311f8e): [`Soft::Failed`] when, with `soft` (the opt-in
-/// [`crate::kernel::UpstreamFixes::query_statuses_pass_on`]), the call failed;
-/// otherwise [`Soft::Kept`] of [`ignored`]'s value.
-pub(crate) fn ignored_or_soft<T>(r: Result<T>, soft: bool) -> Result<Soft<T>> {
-    match ignored(r)? {
-        None if soft => Ok(Soft::Failed),
-        v => Ok(Soft::Kept(v)),
-    }
-}
-
-/// `Unitize` whose status SMLib drops (a zero vector becomes `(0, 0, 1)`) and the fork
-/// passes on (`SER`, tangency-labs/smlib 8311f8e): with `pass_on` (the opt-in
-/// [`crate::kernel::UpstreamFixes::query_statuses_pass_on`]) a zero vector is the
-/// error of [`Vec3::unitize`].
-pub(crate) fn unitize_or_pass_on(v: Vec3, pass_on: bool) -> Result<Vec3> {
-    if pass_on {
-        return v.unitize();
-    }
-    Ok(v.unitize_or_z())
-}
-
 /// Evaluation whose failure upstream ignores: `None` keeps the caller's previous
 /// values; [`SolidError::Unported`] is propagated.
 fn eval_ignored<C: CurveEvaluate + ?Sized>(
@@ -2475,8 +2869,9 @@ fn eval_ignored<C: CurveEvaluate + ?Sized>(
 /// `SmCurve::ApproximateLength`: the length of the polygon through the curve
 /// points at `samples + 1` equally spaced parameters of `interval` and, for a 2D
 /// curve with `want_turn_angle`, the turning angle of its tangent in degrees
-/// (`pOptUVTurnAngDeg`; `None` otherwise). Evaluation statuses are ignored, as
-/// upstream.
+/// (`pOptUVTurnAngDeg`; `None` otherwise). A curve that cannot be evaluated (or
+/// whose turn angle cannot be measured) has no length: `SM_UNDEF_DOUBLE` and no turn
+/// angle, as the fork (tangency-labs/smlib 8311f8e).
 ///
 /// # Errors
 ///
@@ -2491,33 +2886,28 @@ pub fn approximate_length<C: CurveEvaluate + ?Sized>(
     // init output
     let mut ret = 0.0;
 
-    // with the opt-in fix a curve that cannot be evaluated has no length:
-    // SM_UNDEF_DOUBLE (tangency-labs/smlib 8311f8e)
-    let no_length = k.fixes.query_statuses_pass_on;
+    // as the fork, a curve that cannot be evaluated has no length: SM_UNDEF_DOUBLE
+    // (tangency-labs/smlib 8311f8e)
     let undef = Ok((crate::math::UNDEF_DOUBLE, None));
 
     // switch for turning angles
     if curve.dim() == 2 && want_turn_angle {
         let z = Vec3::new(0.0, 0.0, 1.0);
-        let mut last = [Vec3::UNDEF; 2];
-        let mut curr = [Vec3::UNDEF; 2];
         let mut turn_ang_rad = 0.0;
 
         // Get Start and end Points
-        match eval_ignored(k, curve, interval.min(), 1, true)? {
-            Some(v) => last = [at(&v, 0), at(&v, 1)],
-            None if no_length => return undef,
-            None => (),
-        }
-        match eval_ignored(k, curve, interval.max(), 1, true)? {
-            Some(v) => curr = [at(&v, 0), at(&v, 1)],
-            None if no_length => return undef,
-            None => (),
-        }
+        let mut last = match eval_ignored(k, curve, interval.min(), 1, true)? {
+            Some(v) => [at(&v, 0), at(&v, 1)],
+            None => return undef,
+        };
+        let mut curr = match eval_ignored(k, curve, interval.max(), 1, true)? {
+            Some(v) => [at(&v, 0), at(&v, 1)],
+            None => return undef,
+        };
 
         // Get base of ActTurnAngRad = BaseTurnAngRad +- N*2PI
         let base_turn_ang_rad = match z.ccw_angle_between(last[1], curr[1]) {
-            Err(e) if no_length && !e.is_unported_or_cancelled() => return undef,
+            Err(e) if !e.is_unported_or_cancelled() => return undef,
             r => r?,
         };
 
@@ -2533,14 +2923,13 @@ pub fn approximate_length<C: CurveEvaluate + ?Sized>(
             // Evaluate and accumulate distance
             match eval_ignored(k, curve, param, 1, true)? {
                 Some(v) => curr = [at(&v, 0), at(&v, 1)],
-                None if no_length => return undef,
-                None => (),
+                None => return undef,
             }
             ret += curr[0].distance(last[0]);
 
             // accumulate turn angle
             let this_turn_ang_rad = match z.ccw_angle_between(last[1], curr[1]) {
-                Err(e) if no_length && !e.is_unported_or_cancelled() => return undef,
+                Err(e) if !e.is_unported_or_cancelled() => return undef,
                 r => r?,
             };
             turn_ang_rad += this_turn_ang_rad;
@@ -2556,18 +2945,12 @@ pub fn approximate_length<C: CurveEvaluate + ?Sized>(
         let turn_deg = (base_turn_ang_rad + n * 2.0 * PI) * (180.0 / PI);
         Ok((ret, Some(turn_deg)))
     } else {
-        let point = |t: f64, prev: Point3| -> Result<Option<Point3>> {
-            match ignored(curve.evaluate_point(k, t))? {
-                None if no_length => Ok(None),
-                p => Ok(Some(p.unwrap_or(prev))),
-            }
-        };
+        let point = |t: f64| -> Result<Option<Point3>> { ignored(curve.evaluate_point(k, t)) };
 
         // Get Start Point
-        let Some(mut last) = point(interval.min(), Vec3::UNDEF)? else {
+        let Some(mut last) = point(interval.min())? else {
             return undef;
         };
-        let mut curr = Vec3::UNDEF;
 
         // for every sample point
         for ii in 1..=samples {
@@ -2579,10 +2962,9 @@ pub fn approximate_length<C: CurveEvaluate + ?Sized>(
             };
 
             // evaluate and accumulate distance
-            let Some(p) = point(param, curr)? else {
+            let Some(curr) = point(param)? else {
                 return undef;
             };
-            curr = p;
             ret += curr.distance(last);
 
             // next iter
@@ -2651,7 +3033,7 @@ pub struct CurveContinuity {
 ///
 /// # Errors
 ///
-/// Those of the evaluators and of [`evaluate_curve_continuity_with`].
+/// Those of the evaluators and of [`evaluate_curve_continuity`].
 pub fn evaluate_continuity<A, B>(
     k: &Kernel,
     this: &A,
@@ -2682,14 +3064,7 @@ where
         second: at(&right, 2),
         third: Some(at(&right, 3)),
     };
-    let continuity = evaluate_curve_continuity_with(
-        &eval_left,
-        &eval_right,
-        continuity_angle_tol,
-        &ContinuityOptions {
-            geometric_g2: k.fixes.geometric_g2_continuity,
-        },
-    )?;
+    let continuity = evaluate_curve_continuity(&eval_left, &eval_right, continuity_angle_tol)?;
 
     // set outputs
     Ok(CurveContinuity {
@@ -2868,9 +3243,11 @@ pub fn pop_stack(stack: &mut Vec<f64>) -> Result<(f64, [Vec3; 2])> {
 /// `SM_ERR` when the stack holds fewer than 7 values.
 pub fn stack_look(stack: &[f64]) -> Result<(f64, [Vec3; 2])> {
     let Some(&[t, x0, y0, z0, x1, y1, z1]) = stack.last_chunk() else {
-        return Err(SolidError::curve_failed(
+        return Err(SolidError::curve(
             OP_STACK,
-            "the stack holds fewer than 7 values",
+            CurveFailure::StackTooShort {
+                values: stack.len(),
+            },
         ));
     };
     Ok((t, [Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1)]))
@@ -2912,9 +3289,12 @@ pub fn add_to_curve(
             || p1.distance(last_pt) > pnt_scale * EFF_ZERO
         {
             // signal an error for now
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_ADD,
-                "the added piece does not start where the curve ends",
+                CurveFailure::PieceNotContinuous {
+                    knot_gap: (last_knot - last_t).abs(),
+                    point_gap: p1.distance(last_pt),
+                },
             ));
         }
     } else if !knots.is_empty() {
@@ -2953,15 +3333,13 @@ pub fn add_to_curve(
 ///
 /// [`SolidError::InvalidInput`] when the polygon does not have `3 * (knots - 1) + 1`
 /// points (upstream reads past it); those of the vector, frame, arc and canonical
-/// constructions (`SER`). With `pass_on` (the opt-in
-/// [`crate::kernel::UpstreamFixes::query_statuses_pass_on`]) also that of the arc's
-/// `EditParameterization`, which upstream ignores (tangency-labs/smlib 8311f8e).
+/// constructions (`SER`), and that of the arc's `EditParameterization`, which upstream
+/// ignores and the fork passes on (tangency-labs/smlib 8311f8e).
 pub fn flush_crv(
     tol: f64,
     cntrl_poly: &mut Vec<Point3>,
     knots: &mut Vec<f64>,
     create_analytics: bool,
-    pass_on: bool,
 ) -> Result<Option<BSplineCurve>> {
     let (Some(&first_knot), Some(&last_knot)) = (knots.first(), knots.last()) else {
         return Ok(None);
@@ -3033,8 +3411,8 @@ pub fn flush_crv(
                             NurbCircleParam::Quadratic,
                         )?;
                         let ivl = Extent1d::from_min_max(first_knot, last_knot);
-                        // status ignored upstream (passed on with the opt-in fix)
-                        ignore_or_pass_on(arc.edit_parameterization(&ivl), pass_on)?;
+                        // status ignored upstream (passed on as the fork, 8311f8e)
+                        arc.edit_parameterization(&ivl)?;
                         // Check whether the approximation is accurate.
                         let mut good_approximation = true;
                         let tol_sq = tol * tol;
@@ -3586,6 +3964,8 @@ pub struct CcGlobalSolver<'t, O> {
     /// The kernel the local solves run in (upstream reaches it through the curves'
     /// context); `None` until set with [`CcGlobalSolver::with_curves`].
     pub kernel: Option<&'t Kernel>,
+    /// Best feasible distance of a rejected projected-minimum candidate.
+    pub(super) rejected_projected_distance: f64,
 }
 
 impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
@@ -3603,6 +3983,7 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             interval2,
             curves: None,
             kernel: None,
+            rejected_projected_distance: f64::INFINITY,
         }
     }
 
@@ -4045,8 +4426,8 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
     ///
     /// # Errors
     ///
-    /// `SM_ERR_NULL_POINTER` ([`SolidError::Upstream`], code 1006) for a node without
-    /// both children; those of the base choice and of the vector queries.
+    /// `InvalidInput` ([`CurveFailure::CurveNodeWithoutChild`], status
+    /// `SM_ERR_NULL_POINTER`) for a node without both children; those of the base choice and of the vector queries.
     pub fn best_subdivision_node(&self, branch: &Branch) -> Result<(usize, bool)> {
         use CurvePropertyType as P;
         let prop = self.property;
@@ -4065,7 +4446,7 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
         let mut swap = false;
         let curve_node = self.base.branch_node(branch, 0)?;
         let tree = self.base.tree(0)?;
-        let null = || SolidError::curve_missing(OP_GS, "a curve node's child");
+        let null = || SolidError::curve(OP_GS, CurveFailure::CurveNodeWithoutChild);
         let node1 = tree.node(curve_node.child1.ok_or_else(null)?)?;
         let node2 = tree.node(curve_node.child2.ok_or_else(null)?)?;
         let sph1 = node1.bbox.sphere_bound();
@@ -4198,16 +4579,12 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
                                 return Ok(true);
                             }
                             vec = vec.unitize()?;
-                            // with the opt-in fix an angle that cannot be measured
-                            // rules nothing out (tangency-labs/smlib 8311f8e)
+                            // as the fork, an angle that cannot be measured rules
+                            // nothing out (tangency-labs/smlib 8311f8e)
                             let cos_theta = match property_angle(prop, o1, o2, vec) {
-                                Err(e) if self.kernel.fixes.query_statuses_pass_on => {
-                                    if e.is_unported_or_cancelled() {
-                                        return Err(e);
-                                    }
-                                    return Ok(true);
-                                }
-                                r => r?,
+                                Ok(c) => c,
+                                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                                Err(_) => return Ok(true),
                             };
                             if (cos_theta * cos_theta.abs()) + EFF_ZERO_SQRT < best_sq {
                                 return Ok(true);
@@ -4515,6 +4892,48 @@ impl KnotsWithStatus {
 /// [`SolidError::Unported`].
 pub fn knots_ignoring_status(r: Result<KnotsWithStatus>) -> Result<(Vec<f64>, Vec<usize>)> {
     Ok(ignored(r)?.map_or_else(Default::default, |r| (r.knots, r.mults)))
+}
+
+/// Not upstream: the content digest ([`crate::geom::content`]): the kind. The owner, the
+/// tolerance recorded from it (a copy has neither) and the notification identity say which
+/// object the curve is and who owns it, not what it is; a digest of a neighbourhood writes
+/// the owner's tolerance itself. The cache memo is a cache. Kinds that hold surfaces, volumes or other curves with state of their own
+/// have no digest yet.
+impl crate::geom::content::Content for Curve {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            kind,
+            owner: _,
+            notify_identity: _,
+            memo: _,
+            owner_zone_tol_3d: _,
+        } = self;
+        match kind {
+            CurveKind::BSpline(c) => {
+                d.tag(1);
+                c.content(d)
+            }
+            CurveKind::Line(c) => {
+                d.tag(2);
+                c.content(d)
+            }
+            CurveKind::Ellipse(c) => {
+                d.tag(3);
+                c.content(d)
+            }
+            CurveKind::Hermite(_)
+            | CurveKind::Hyperbola(_)
+            | CurveKind::Parabola(_)
+            | CurveKind::Projected(_)
+            | CurveKind::Iso(_)
+            | CurveKind::Offset(_)
+            | CurveKind::Conic(_)
+            | CurveKind::CrvInVolume(_)
+            | CurveKind::CrvOnSurf(_)
+            | CurveKind::TangentField(_)
+            | CurveKind::Composite(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4934,11 +5353,7 @@ mod tests {
         // between unset points.
         let empty = Curve::from(BSplineCurve::new(3));
         let ivl = Extent1d::from_min_max(0.0, 1.0);
-        let off = Kernel::default();
-        let mut on = Kernel::default();
-        on.fixes.query_statuses_pass_on = true;
-        let (len_off, _) = approximate_length(&off, &empty, &ivl, 5, false).unwrap();
-        assert_ne!(len_off, crate::math::UNDEF_DOUBLE);
+        let on = Kernel::default();
         let (len_on, turn) = approximate_length(&on, &empty, &ivl, 5, false).unwrap();
         assert_eq!(len_on, crate::math::UNDEF_DOUBLE);
         assert!(turn.is_none());
@@ -4990,7 +5405,7 @@ mod tests {
         add_to_curve(b, c, 1.0, 2.0, &mut poly, &mut knots).unwrap();
         assert!(add_to_curve(a, b, 5.0, 6.0, &mut poly, &mut knots).is_err());
         assert_eq!((poly.len(), knots.len()), (7, 3));
-        let crv = flush_crv(1e-6, &mut poly, &mut knots, true, false)
+        let crv = flush_crv(1e-6, &mut poly, &mut knots, true)
             .unwrap()
             .unwrap();
         assert!(poly.is_empty() && knots.is_empty());

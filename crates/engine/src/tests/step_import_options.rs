@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
-use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_bodies, step_export_products};
 
 use super::run;
 use crate::*;
@@ -102,22 +102,17 @@ fn a_step_body_the_file_marks_invisible_comes_in_hidden() {
 }
 
 #[test]
-fn imported_joints_do_not_reuse_deleted_ids() {
+fn imported_rigid_groups_do_not_reuse_released_ids() {
     let path = frame_file("joint-ids");
     let mut s = Session::default();
-    run(&mut s, "file.insert_step", json!({"path": path}));
-    let first: Vec<_> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
-    assert!(!first.is_empty());
-    for id in &first {
-        run(&mut s, "joint.delete", json!({"joint": id}));
-    }
+    let first = run(&mut s, "file.insert_step", json!({"path": path}))["component"].clone();
+    let first_group = s.doc.assembly.rigid_groups.first().map(|g| g.id).expect("a rigid group");
+    run(&mut s, "component.unlock", json!({"component": first}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "file.insert_step", json!({"path": path}));
-    assert!(!s.doc.assembly.joints.is_empty());
-    for joint in &s.doc.assembly.joints {
-        assert!(!first.contains(&joint.id), "import reused deleted joint {}", joint.id);
-        assert!(joint.id < s.doc.next_id, "import did not reserve joint {}", joint.id);
-    }
+    let [group] = s.doc.assembly.rigid_groups.as_slice() else { panic!("{:?}", s.doc.assembly.rigid_groups) };
+    assert_ne!(group.id, first_group, "import reused the released group's id");
+    assert!(group.id < s.doc.next_id, "import did not reserve its group's id");
 }
 
 /// `up: "y"` turns the file's bodies a quarter turn about X, Y becoming Z: the frame's height
@@ -260,6 +255,58 @@ fn the_bodies_are_named_after_the_solid_the_product_or_the_instance() {
     assert_eq!(body_names(&again), ["Plate-1", "Post-1"]);
 }
 
+/// A synthetic surface export with two separate bodies labelled `NONE`, whose face labels
+/// carry the useful name. The duplicate label exercises normal body-name disambiguation.
+fn face_labelled_surface_file() -> String {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-face-labels-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bodies: Vec<_> = (0..2).map(|i| box_solid(Vec3::new(i as f64 * 4.0, 0.0, 0.0), Vec3::new(i as f64 * 4.0 + 2.0, 3.0, 4.0)).unwrap()).collect();
+    let exported: Vec<_> = bodies.iter().map(|body| ExportBody { name: "NONE".into(), body, color: None }).collect();
+    let text = step_export_bodies(&exported, &StepHeader::default()).unwrap();
+    let mut surfaces = String::new();
+    for line in text.lines() {
+        if let Some((before, after)) = line.split_once("MANIFOLD_SOLID_BREP(") {
+            let (name, shell) = after.strip_suffix(");").unwrap().split_once(',').unwrap();
+            surfaces += &format!("{before}SHELL_BASED_SURFACE_MODEL({name},({shell}));\n");
+        } else {
+            surfaces += line;
+            surfaces.push('\n');
+        }
+    }
+    assert_eq!(surfaces.matches("SHELL_BASED_SURFACE_MODEL").count(), 2);
+    let named = surfaces.replace("ADVANCED_FACE('',", "ADVANCED_FACE('Inspection surface',");
+    assert_ne!(named, surfaces, "the fixture has face labels");
+    let path = dir.join("labelled-surfaces.step");
+    std::fs::write(&path, named).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+#[test]
+fn original_step_face_labels_name_none_bodies_when_opened_and_inserted() {
+    let path = face_labelled_surface_file();
+    let original = std::fs::read(&path).unwrap();
+    let expected = ["Inspection surface", "Inspection surface (2)"];
+    for command in ["doc.open", "file.insert_step"] {
+        let mut s = Session::default();
+        run(&mut s, command, json!({"path": path, "up": "z"}));
+        assert_eq!(body_names(&s), expected, "ordinary {command} uses automatic names");
+        assert_eq!(s.model.state().bodies.len(), 2);
+        assert!(near(extent(&s).0, [0.0, 0.0, 0.0]));
+        assert!(near(extent(&s).1, [6.0, 3.0, 4.0]));
+
+        let design = std::path::Path::new(&path).with_file_name(format!("{command}.solidcraft"));
+        run(&mut s, "file.save_as", json!({"path": design.to_string_lossy()}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": design.to_string_lossy()}));
+        assert_eq!(body_names(&again), expected, "chosen names survive reopening");
+        assert_eq!(std::fs::read(&path).unwrap(), original, "the original STEP is read only");
+    }
+
+    let mut exact = Session::default();
+    run(&mut exact, "doc.open", json!({"path": path, "names": "solid", "up": "z"}));
+    assert_eq!(body_names(&exact), ["NONE", "NONE (2)"], "explicit source names remain available");
+}
+
 /// `matrix` places the inserted file's component, after `up`, in the same command (one undo
 /// step); a matrix that is not rigid is refused before anything is added.
 #[test]
@@ -368,4 +415,159 @@ fn step_replies_name_a_y_up_exporter() -> std::result::Result<(), Box<dyn std::e
     assert_eq!(reply.get("exporter_up").and_then(Value::as_str), Some("y"), "{reply}");
     std::fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+/// The index counts placed bodies, including the two occurrences of the same post.
+fn check_step_body_index(command: &str, tag: &str) {
+    let path = frame_file(tag);
+    let mut full = Session::default();
+    run(&mut full, command, json!({"path": path}));
+    assert_eq!(body_names(&full), ["Cut-Extrude3", "Boss-Extrude1"]);
+    assert!((total_volume(&mut full) - 4160.0).abs() < 1e-6);
+
+    for (index, name, min, max, volume) in [
+        (0, "Cut-Extrude3", [0.0, 0.0, 0.0], [40.0, 4.0, 20.0], 3200.0),
+        (1, "Boss-Extrude1", [10.0, 4.0, 8.0], [14.0, 34.0, 12.0], 480.0),
+        (2, "Boss-Extrude1", [26.0, 4.0, 8.0], [30.0, 34.0, 12.0], 480.0),
+    ] {
+        let mut s = Session::default();
+        let reply = run(&mut s, command, json!({"path": path, "body_index": index}));
+        assert_eq!(body_names(&s), [name], "{command}, body_index {index}: {reply}");
+        let (lo, hi) = extent(&s);
+        assert!(near(lo, min) && near(hi, max), "{command}, body_index {index}: {lo:?} {hi:?}");
+        assert!((total_volume(&mut s) - volume).abs() < 1e-6, "{command}, body_index {index}");
+
+        let point = [(min[0] + max[0]) / 2.0, max[1], (min[2] + max[2]) / 2.0];
+        let selected = run(&mut s, "select.set", json!({"items": [{"type": "face", "body": name, "point": point}]}));
+        assert_eq!(selected["selected"], 1, "{selected}");
+        let selection = run(&mut s, "selection.get", json!({}));
+        let face = &selection["items"][0];
+        assert_eq!(face["surface"]["type"], "plane", "{selection}");
+        let area = (max[0] - min[0]) * (max[2] - min[2]);
+        assert!((face["area_mm2"].as_f64().unwrap() - area).abs() < 1e-6, "{selection}");
+    }
+}
+
+#[test]
+fn inserting_a_step_body_by_index_keeps_its_placement_and_faces() {
+    check_step_body_index("file.insert_step", "body-index-insert");
+}
+
+#[test]
+fn opening_a_step_body_by_index_keeps_its_placement_and_faces() {
+    check_step_body_index("doc.open", "body-index-open");
+}
+
+#[test]
+fn invalid_step_body_indices_leave_the_design_untouched() {
+    let path = frame_file("body-index-refused");
+    for command in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        let before = s.doc.clone();
+        let undo = s.undo.len();
+        for index in [json!(-1), json!(1.5), json!("1"), json!(true), json!(3)] {
+            let result = s.execute(command, &json!({"path": path, "body_index": index}));
+            let error = result.expect_err(&format!("{command} should refuse body_index {index}")).to_string();
+            assert!(error.contains("body_index"), "{command}, body_index {index}: {error}");
+            assert!(std::sync::Arc::ptr_eq(&s.doc, &before), "{command}, body_index {index} changed the design");
+            assert_eq!(s.undo.len(), undo, "{command}, body_index {index} changed the undo history");
+        }
+    }
+}
+
+#[test]
+fn the_indexed_step_body_rebuilds_without_the_source_file() {
+    let path = frame_file("body-index-save");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path, "body_index": 2}));
+    let design = std::path::Path::new(&path).with_file_name("indexed.sc");
+    run(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "cache": false}));
+    std::fs::remove_file(&path).unwrap();
+
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": design.to_string_lossy()}));
+    assert_eq!(body_names(&reopened), ["Boss-Extrude1"]);
+    let (lo, hi) = extent(&reopened);
+    assert!(near(lo, [26.0, 4.0, 8.0]) && near(hi, [30.0, 34.0, 12.0]), "{lo:?} {hi:?}");
+    assert!((total_volume(&mut reopened) - 480.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_timeline_edit_cannot_change_the_imported_step_body_index() {
+    let path = frame_file("body-index-edit");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path, "body_index": 2}));
+    assert_eq!(body_names(&s), ["Boss-Extrude1"]);
+    let (lo, hi) = extent(&s);
+    assert!(near(lo, [26.0, 4.0, 8.0]) && near(hi, [30.0, 34.0, 12.0]), "{lo:?} {hi:?}");
+
+    let before = s.doc.clone();
+    let feature = s.doc.features[0].id;
+    let result = s.execute("timeline.edit", &json!({"feature": feature, "set": {"body_index": 0}}));
+    assert!(result.is_err(), "timeline.edit accepted a different STEP body index: {result:?}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &before));
+    assert_eq!(body_names(&s), ["Boss-Extrude1"]);
+    let (new_lo, new_hi) = extent(&s);
+    assert!(near(new_lo, lo) && near(new_hi, hi), "{new_lo:?} {new_hi:?}");
+}
+
+/// A file with independent products keeps each selected product below the import component.
+#[test]
+fn an_indexed_step_body_keeps_its_named_root_component() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-options-independent-roots-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("independent.step");
+    let left = box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+    let right = box_solid(Vec3::new(12.0, 7.0, 5.0), Vec3::new(17.0, 13.0, 12.0)).unwrap();
+    let product = |name: &str, label: &str, body| ExportProduct {
+        name: name.into(),
+        bodies: vec![ExportBody { name: label.into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let products = [
+        ExportProduct {
+            name: "Container".into(),
+            bodies: Vec::new(),
+            children: vec![(1, solidcraft_doc::IDENTITY, "Left occurrence".into()), (2, solidcraft_doc::IDENTITY, "Right occurrence".into())],
+        },
+        product("Left product", "Left block", &left),
+        product("Right product", "Right block", &right),
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    // Remove the assembly occurrences and their STEP relationships, leaving the products and
+    // their shapes independently rooted. The exporter writes these relationships last.
+    let first_link = text.lines().find(|line| line.contains("=NEXT_ASSEMBLY_USAGE_OCCURRENCE(")).unwrap();
+    let (definitions, links) = text.split_once(first_link).unwrap();
+    let (_, end) = links.split_once("ENDSEC;").unwrap();
+    std::fs::write(&path, format!("{definitions}ENDSEC;{end}")).unwrap();
+
+    for command in ["file.insert_step", "doc.open"] {
+        let mut full = Session::default();
+        let imported = run(&mut full, command, json!({"path": path}));
+        let names = body_names(&full);
+        assert_eq!(names.len(), 2, "{command}: {imported}");
+        let full_tree = run(&mut full, "component.list", json!({}));
+        let full_components = full_tree["components"].as_array().unwrap();
+        let (index, _) = names.iter().enumerate().find(|(_, name)| *name == "Right block").unwrap();
+        let full_product = full_components.iter().find(|node| node["name"] == "Right product").expect("independent product in full import");
+        assert_eq!(full_product["parent"], imported["component"], "{command}: {full_tree}");
+        assert_eq!(full_product["bodies"], json!(["Right block"]), "{command}: {full_tree}");
+
+        let mut selected = Session::default();
+        let imported = run(&mut selected, command, json!({"path": path, "body_index": index}));
+        assert_eq!(body_names(&selected), ["Right block"], "{command}: {imported}");
+        let (lo, hi) = extent(&selected);
+        assert!(near(lo, [12.0, 7.0, 5.0]) && near(hi, [17.0, 13.0, 12.0]), "{command}: {lo:?} {hi:?}");
+        assert!((total_volume(&mut selected) - 210.0).abs() < 1e-6, "{command}: {imported}");
+
+        let selected_tree = run(&mut selected, "component.list", json!({}));
+        let selected_components = selected_tree["components"].as_array().unwrap();
+        let selected_product = selected_components.iter().find(|node| node["name"] == "Right product");
+        let selected_product = selected_product.unwrap_or_else(|| panic!("{command}: selected product missing in {selected_tree}"));
+        assert_eq!(selected_product["parent"], imported["component"], "{command}: {selected_tree}");
+        assert_eq!(selected_product["bodies"], json!(["Right block"]), "{command}: {selected_tree}");
+        assert!(selected_components.iter().all(|node| node["name"] != "Left product"), "{command}: {selected_tree}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

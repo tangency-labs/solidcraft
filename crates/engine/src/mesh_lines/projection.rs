@@ -26,12 +26,16 @@ pub(crate) struct Drawing {
 #[derive(Clone, Debug)]
 pub(crate) struct Path {
     pub points: Vec<Vec2>,
+    /// The complete run of a closed source curve, rather than a clipped fragment.
+    pub closed: bool,
     pub hidden: bool,
 }
 
 /// One connected run of a sketch curve in world coordinates.
 pub(crate) struct Part {
     pub points: Vec<Vec3>,
+    /// Closed in the source sketch, independent of sampled endpoint rounding.
+    pub closed: bool,
     /// Drawn over the bodies (the sketch being edited) rather than hidden behind them.
     pub on_top: bool,
 }
@@ -83,7 +87,7 @@ impl View {
         Ok(projected)
     }
 
-    /// The direction from `p` toward the eye: `back` itself in an orthographic view.
+    /// The direction from `p` toward the eye, not normalised: `back` itself in an orthographic view.
     pub(super) fn toward(&self, p: Vec3) -> Vec3 {
         self.perspective.map_or(self.back, |distance| self.origin + self.back * distance - p)
     }

@@ -99,6 +99,21 @@ pub(crate) fn krawczyk<const N: usize>(
     value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
     jacobian: &dyn Fn([Ivl; N]) -> Result<Option<[[Ivl; N]; N]>>,
 ) -> Result<Option<[Ivl; N]>> {
+    Ok(krawczyk_region(mid, c, value, jacobian)?.map(|(root, _)| root))
+}
+
+/// [`krawczyk`]'s box and the box its test ran on, `Y`, in which the root it holds is the
+/// only one (Krawczyk's strict inclusion `K(Y) ⊂ int Y` proves it unique there).
+///
+/// # Errors
+///
+/// As [`krawczyk`].
+pub(crate) fn krawczyk_region<const N: usize>(
+    mid: [f64; N],
+    c: [[f64; N]; N],
+    value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
+    jacobian: &dyn Fn([Ivl; N]) -> Result<Option<[[Ivl; N]; N]>>,
+) -> Result<Option<([Ivl; N], [Ivl; N])>> {
     let Some(f) = value(mid.map(Ivl::from))? else {
         return Ok(None);
     };
@@ -136,7 +151,7 @@ pub(crate) fn krawczyk<const N: usize>(
             for (o, b) in out.iter_mut().zip(&y) {
                 *o = Ivl::new(o.lo.max(b.lo), o.hi.min(b.hi));
             }
-            return Ok(Some(out));
+            return Ok(Some((out, y)));
         }
         for ((r, ki), &m) in radius.iter_mut().zip(&k).zip(&mid) {
             let reach = (ki.lo - m).abs().max((ki.hi - m).abs());
@@ -173,6 +188,107 @@ pub(crate) fn contraction<T: KNumber, const N: usize>(
         q = cmax(q, row);
     }
     (cm, q)
+}
+
+/// The column scales of a Jacobian `jm` (rows: equations, columns: unknowns): `d_j = 1 /
+/// max_k |jm_kj|`, the step in unknown `j` that moves the system by about one unit
+/// (tangency-labs/solidcraft#13692). `None` where an entry is not finite, or a scale is not
+/// a positive normal number (a zero column).
+pub(crate) fn column_scales<const N: usize>(jm: &[[f64; N]; N]) -> Option<[f64; N]> {
+    let mut d = [0.0_f64; N];
+    for (j, dj) in d.iter_mut().enumerate() {
+        let mut big = 0.0_f64;
+        for row in jm {
+            let v = row.get(j).copied().unwrap_or(f64::NAN).abs();
+            if !v.is_finite() {
+                return None;
+            }
+            big = cmax(big, v);
+        }
+        let scale = 1.0 / big;
+        if !(scale.is_normal() && scale > 0.0) {
+            return None;
+        }
+        *dj = scale;
+    }
+    Some(d)
+}
+
+/// An upper bound on the norm of `C` induced by the scaled maximum norm `|x|_d = max_i
+/// |x_i| / d_i` (every `d_i` positive): `max_i sum_j |C_ij| d_j / d_i`, each ratio, product
+/// and sum rounded up (tangency-labs/solidcraft#13692). Krawczyk's theorem holds in any
+/// norm [Moore 1977; Neumaier 1990]: with this bound below 1, `I - C` is invertible,
+/// the root in a box that `K` maps inside itself is unique, and `x = b + C x` has `|x|_d
+/// <= |b|_d / (1 - q)`.
+pub(crate) fn scaled_contraction<T: KNumber, const N: usize>(c: &[[T; N]; N], d: &[f64; N]) -> f64 {
+    let mut q = 0.0_f64;
+    for (ci, &di) in c.iter().zip(d) {
+        let mut row = 0.0_f64;
+        for (cij, &dj) in ci.iter().zip(d) {
+            row = round_up(row + round_up(cij.hull().mag() * round_up(dj / di)));
+        }
+        q = cmax(q, row);
+    }
+    q
+}
+
+/// [`contraction`], with the norm its `q` is taken in (tangency-labs/solidcraft#13692):
+/// the maximum norm (`None`, bit for bit [`contraction`]'s) where that is below 1; else
+/// the maximum norm scaled by the columns of `jm` (the Jacobian the preconditioner `y`
+/// inverts; [`column_scales`], `Some(d)`) where that is smaller. The unknowns of one system
+/// can be on very different scales (a torus's parameter normalised to a whole turn of a
+/// 1100 mm circle beside a plane's in millimetres): the plain row sums of `C` then add an
+/// entry in millimetres per turn to one in turns per turn, and come out over 1 however
+/// narrow the box, while `C` contracts by far less than 1 in the norm that weighs each
+/// unknown by its own scale. Both are norms, so either proves the theorem; a caller bounds
+/// `x = b + C x` in the norm `q` was taken in ([`radii_in`]).
+pub(crate) fn contraction_in<T: KNumber, const N: usize>(
+    y: &[[f64; N]; N],
+    jac: &[[T; N]; N],
+    jm: &[[f64; N]; N],
+) -> ([[T; N]; N], f64, Option<[f64; N]>) {
+    let (cm, q) = contraction(y, jac);
+    if q < 1.0 {
+        return (cm, q, None);
+    }
+    let Some(d) = column_scales(jm) else {
+        return (cm, q, None);
+    };
+    let qd = scaled_contraction(&cm, &d);
+    if qd < q {
+        (cm, qd, Some(d))
+    } else {
+        (cm, q, None)
+    }
+}
+
+/// Radii `r_j >= |x_j|` for the solution of `x = b + C x`, from `b_mag[i] >= |b_i|` and
+/// `gap <= 1 - q`, `q` the norm of `C` in the norm [`contraction_in`] gave (`scales`): in
+/// the maximum norm (`None`) every radius is `max_i |b_i| / gap`, the certificate's and the
+/// tube's bound as before; in the scaled one `r_j = d_j max_i (|b_i| / d_i) / gap`. Every
+/// operation is rounded up.
+pub(crate) fn radii_in<const N: usize>(
+    b_mag: &[f64; N],
+    gap: f64,
+    scales: Option<&[f64; N]>,
+) -> [f64; N] {
+    match scales {
+        None => {
+            let mut rho = 0.0_f64;
+            for &b in b_mag {
+                rho = cmax(rho, b);
+            }
+            [round_up(rho / gap); N]
+        }
+        Some(d) => {
+            let mut rho = 0.0_f64;
+            for (&b, &di) in b_mag.iter().zip(d) {
+                rho = cmax(rho, round_up(b / di));
+            }
+            let rho = round_up(rho / gap);
+            d.map(|dj| round_up(rho * dj))
+        }
+    }
 }
 
 /// `start_i − Σ_j y_ij g_j`, each term subtracted from `start_i` in `j`'s order: the first
@@ -301,4 +417,126 @@ pub(crate) fn inverse_of_columns2(j: &[[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
     }
     let inv = [[d / det, -b / det], [-c / det, a / det]];
     inv.iter().flatten().all(|x| x.is_finite()).then_some(inv)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Closed forms of the one operator (#15140): `x² − 2` has its root √2 bracketed;
+    //! over `[2, 3]` its operator lies wholly below the box, so the box holds no root; a
+    //! singular Jacobian has no inverse, and Newton refuses it.
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)] // test
+
+    use super::*;
+    use crate::blend::fillet_section::interval::round_down;
+
+    /// `x² − 2` at a point box.
+    fn value(x: [Ivl; 1]) -> [Ivl; 1] {
+        [x[0] * x[0] - Ivl::from(2.0)]
+    }
+
+    /// Its derivative `2x` over a box, as columns.
+    fn jacobian(x: [Ivl; 1]) -> [[Ivl; 1]; 1] {
+        [[Ivl::from(2.0) * x[0]]]
+    }
+
+    #[test]
+    fn the_root_of_x_squared_minus_two_is_proved_in_a_box_about_root_two() {
+        let mid = core::f64::consts::SQRT_2;
+        let c = [[1.0 / (2.0 * mid)]];
+        let f = |x| -> Result<Option<[Ivl; 1]>> { Ok(Some(value(x))) };
+        let j = |x| -> Result<Option<[[Ivl; 1]; 1]>> { Ok(Some(jacobian(x))) };
+        let b = krawczyk([mid], c, &f, &j).unwrap().unwrap()[0];
+        // the box holds √2 (its square brackets 2) and is no wider than the first box
+        assert!(b.lo * b.lo < 2.0 && 2.0 < b.hi * b.hi, "{b:?}");
+        assert!(b.hi - b.lo < 1e-10, "{b:?}");
+    }
+
+    #[test]
+    fn a_box_whose_operator_lies_outside_it_holds_no_root() {
+        // over X = [2, 3] about 2.5, with y = 1 / (2 · 2.5): C = 1 − y [4, 6] = [−0.2, 0.2],
+        // q = 0.2, and K = 2.5 − y · 4.25 + C · [−0.5, 0.5] = [1.55, 1.75], below X
+        let (mid, y) = ([2.5], [[0.2]]);
+        let x = [Ivl::new(2.0, 3.0)];
+        let (c, q) = contraction(&y, &jacobian(x));
+        // the closed forms, to the operations' outward rounding
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(near(c[0][0].lo, -0.2) && near(c[0][0].hi, 0.2), "{c:?}");
+        assert!(near(q, 0.2), "{q}");
+        let g = value([Ivl::from(2.5)]);
+        let k = k_operator(&mid, &y, &g, &c, &x)[0];
+        assert!(near(k.lo, 1.55) && near(k.hi, 1.75), "{k:?}");
+        // K misses X: by Krawczyk's theorem every root in X lies in K ∩ X, which is empty
+        assert!(k.hi < x[0].lo);
+    }
+
+    #[test]
+    fn a_singular_jacobian_has_no_inverse_and_newton_refuses_it() {
+        assert_eq!(inverse_of_columns2(&[[1.0, 2.0], [2.0, 4.0]]), None);
+        assert_eq!(
+            inverse_of_columns3(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]),
+            None
+        );
+        // F(x, y) = (x + y − 1, 2x + 2y − 2): its Jacobian's columns are dependent everywhere
+        let at = |p: [f64; 2]| -> Result<Linearised<2>> {
+            Ok(Some((
+                [p[0] + p[1] - 1.0, 2.0 * p[0] + 2.0 * p[1] - 2.0],
+                [[1.0, 2.0], [1.0, 2.0]],
+            )))
+        };
+        assert_eq!(newton([0.0, 0.0], &at, &inverse_of_columns2).unwrap(), None);
+    }
+
+    /// Two unknowns on scales 1000 apart (#13692): a turn's parameter `u`, moving the
+    /// system 1000 per unit, beside a length `p`, moving it 1 per unit. Over a box whose
+    /// Jacobian is `[[1000 ± 1.5, -1], [±1.5, -1]]` (`Y` its middle's inverse), `C = I - Y
+    /// J` is `[[±0.003, 0], [±1.5, 0]]`: its plain row sums are 1.5, which proves nothing,
+    /// while in the norm scaled by the columns (`d = (1/1000, 1)`) they are 0.003 and
+    /// 0.0015. The radii of `x = b + C x` in that norm hold the exact solution for every
+    /// `C` and `b` in their intervals (a grid of corners and middles).
+    #[test]
+    fn a_contraction_over_unknowns_of_different_scales_is_taken_in_their_own() {
+        let jac = [
+            [Ivl::new(998.5, 1001.5), Ivl::from(-1.0)],
+            [Ivl::new(-1.5, 1.5), Ivl::from(-1.0)],
+        ];
+        let jm = jac.map(|row| row.map(Ivl::mid));
+        let y = [[1.0e-3, -1.0e-3], [0.0, -1.0]];
+        let (_, plain) = contraction(&y, &jac);
+        assert!(plain >= 1.5, "{plain}");
+        let (c, q, scales) = contraction_in(&y, &jac, &jm);
+        let d = scales.unwrap();
+        assert_eq!(d, [1.0e-3, 1.0]);
+        assert!(q < 0.0031, "{q}");
+        // where the plain row sums contract, they are kept, bit for bit
+        let narrow = [
+            [Ivl::new(999.9, 1000.1), Ivl::from(-1.0)],
+            [Ivl::new(-0.1, 0.1), Ivl::from(-1.0)],
+        ];
+        let (c0, q0) = contraction(&y, &narrow);
+        assert_eq!(contraction_in(&y, &narrow, &jm), (c0, q0, None));
+        // x = b + C x: x0 = b0 / (1 - c00), x1 = b1 + c10 x0, within the radii
+        let b_mag = [1.0e-4, 0.5];
+        let gap = round_down(1.0 - q);
+        let r = radii_in(&b_mag, gap, Some(&d));
+        let plain_r = radii_in(&b_mag, round_down(1.0 - q0), None);
+        assert_eq!(plain_r[0], plain_r[1]);
+        let at = |iv: Ivl, t: f64| iv.lo + (iv.hi - iv.lo) * t;
+        let ts = [0.0, 0.25, 0.5, 0.75, 1.0];
+        for &t00 in &ts {
+            for &t10 in &ts {
+                for &tb0 in &ts {
+                    for &tb1 in &ts {
+                        let (c00, c10) = (at(c[0][0], t00), at(c[1][0], t10));
+                        let b0 = b_mag[0] * (2.0 * tb0 - 1.0);
+                        let b1 = b_mag[1] * (2.0 * tb1 - 1.0);
+                        let x0 = b0 / (1.0 - c00);
+                        let x1 = b1 + c10 * x0;
+                        assert!(x0.abs() <= r[0] && x1.abs() <= r[1], "{x0} {x1} {r:?}");
+                    }
+                }
+            }
+        }
+        // the scale-blind radius of the turn's unknown is a thousand times the scaled one
+        assert!(r[0] < 1.0e-3 * plain_r[0] * 1.01, "{r:?} {plain_r:?}");
+    }
 }

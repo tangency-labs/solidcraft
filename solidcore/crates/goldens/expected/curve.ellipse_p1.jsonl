@@ -138,12 +138,12 @@
 {"case":"gen0104","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[31861.395487636855,31937.1386439057,896014.6148869297]],"n":130}}}
 {"case":"gen0105","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[13405.276401356256,15183.86372687099,67166.83897249687]],"n":95}}}
 {"case":"gen0106","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[43961.37493351372,44005.75730842012,765082.5428319226]],"n":95}}}
-{"case":"gen0107","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15036.192136497506,16169.969457461113,213958.21990977484]],"n":101}}}
+{"case":"gen0107","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15034.776087837523,16171.385506121094,213952.5557151349]],"n":101}}}
 {"case":"gen0108","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14243.726929909002,14300.068366990794,119750.52496165164]],"n":56}}}
 {"case":"gen0109","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":[1001.0]}}
 {"case":"gen0110","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15348.616132451949,15407.645499431921,189229.08658654036]],"n":58}}}
 {"case":"gen0111","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[13117.767878707999,15042.86690020397,69888.56193722715]],"n":69}}}
-{"case":"gen0112","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[118678.9708112273,119582.50169279137,3122185.023248186]],"n":136}}}
+{"case":"gen0112","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[118680.33210580268,119583.86298736675,3122204.009952436]],"n":136}}}
 {"case":"gen0113","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":59}}}
 {"case":"gen0114","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":89}}}
 {"case":"gen0115","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[13555.31963138713,14655.895027213734,122890.42078092086]],"n":71}}}
@@ -262,7 +262,7 @@
 {"case":"gen0228","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":53}}}
 {"case":"gen0229","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[13010.866409498794,15397.123160835654,67643.64462713453]],"n":97}}}
 {"case":"gen0230","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14899.062194550237,15269.937430499596,158763.93962735977]],"n":59}}}
-{"case":"gen0231","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[33894.03773870715,33901.391269098145,1027168.9393523808]],"n":132}}}
+{"case":"gen0231","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[33894.07673936216,33901.43026975315,1027172.63480438]],"n":132}}}
 {"case":"gen0232","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15213.02871650069,15249.616106649804,101729.18040463413]],"n":53}}}
 {"case":"gen0233","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14754.596184965927,14757.945609110806,123131.78472410534]],"n":68}}}
 {"case":"gen0234","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[30832.22754438739,30912.821267807965,1697147.3382634744]],"n":165}}}
@@ -286,7 +286,7 @@
 {"case":"gen0252","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[13567.954969645793,15150.275149631792,93402.42042867953]],"n":96}}}
 {"case":"gen0253","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[16113.318733582484,16133.50808584518,267317.7056108045]],"n":88}}}
 {"case":"gen0254","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15514.576208145889,15606.037583084326,218674.9668194889]],"n":96}}}
-{"case":"gen0255","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15415.668915064878,15452.387764613031,131108.78769018617]],"n":54}}}
+{"case":"gen0255","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15415.555886931063,15452.274736479216,131105.00115437253]],"n":54}}}
 {"case":"gen0256","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":54}}}
 {"case":"gen0257","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":54}}}
 {"case":"gen0258","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":56}}}
@@ -425,15 +425,15 @@
 {"case":"gen0391","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[16312.936125905124,16468.920604716765,250051.7615300945]],"n":98}}}
 {"case":"gen0392","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15464.049191726674,15465.473070356995,225424.6011484917]],"n":63}}}
 {"case":"gen0393","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":59}}}
-{"case":"gen0394","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[31923.59496508658,31972.19639658796,1084994.8143342654]],"n":106}}}
+{"case":"gen0394","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[31922.66314548115,31971.26457698253,1084962.2006480754]],"n":106}}}
 {"case":"gen0395","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15504.121058614148,15598.086990505226,314244.0700530042]],"n":102}}}
 {"case":"gen0396","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14076.36637288425,15097.094049998903,143285.3243611358]],"n":97}}}
 {"case":"gen0397","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14630.210914665413,14633.321079032647,240567.2542175587]],"n":76}}}
 {"case":"gen0398","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":98}}}
 {"case":"gen0399","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14348.682688749337,14546.396654847707,154886.9384227334]],"n":71}}}
 {"case":"gen0400","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":92}}}
-{"case":"gen0401","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15369.83972051838,15418.716245287116,98516.07391325387]],"n":52}}}
-{"case":"gen0402","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[90967.56422499483,91004.94996911337,1966801.8778822327]],"n":96}}}
+{"case":"gen0401","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15369.359950716651,15418.236475485388,98500.96116449941]],"n":52}}}
+{"case":"gen0402","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[91355.77835500239,91977.20636405238,1950096.1680546098]],"n":124}}}
 {"case":"gen0403","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15373.631020212406,15437.593059881345,172191.3265497193]],"n":93}}}
 {"case":"gen0404","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14325.41030874945,15290.501461018097,105181.99297299642]],"n":94}}}
 {"case":"gen0405","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15911.684892061903,15958.235056986001,140667.6831663943]],"n":66}}}
@@ -1061,7 +1061,7 @@
 {"case":"gen1027","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15708.126224700965,15748.75445830913,266852.4258923009]],"n":99}}}
 {"case":"gen1028","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[13469.651115244382,16731.62788776,83430.32060268761]],"n":71}}}
 {"case":"gen1029","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14113.156128029503,14381.761172065551,87310.16309670385]],"n":67}}}
-{"case":"gen1030","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15674.761284148663,15832.142403694772,219364.5134548012]],"n":96}}}
+{"case":"gen1030","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15674.719181859151,15832.10030140526,219364.17663648512]],"n":96}}}
 {"case":"gen1031","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14286.897970630256,14291.938308485216,92448.79776490862]],"n":54}}}
 {"case":"gen1032","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15054.326392572135,15108.296886003789,119810.72381241042]],"n":56}}}
 {"case":"gen1033","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15330.16718510204,15370.53902146143,186240.1367173375]],"n":60}}}
@@ -1105,7 +1105,7 @@
 {"case":"gen1071","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[39614.67458428674,39747.22171628301,644142.7436820089]],"n":81}}}
 {"case":"gen1072","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[16336.917294982144,16408.57620950895,141528.8745164221]],"n":91}}}
 {"case":"gen1073","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":[1001.0]}}
-{"case":"gen1074","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[39899.262543583296,39931.6641043615,535909.484785077]],"n":89}}}
+{"case":"gen1074","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[39899.26216374225,39931.663724520455,535909.4794673024]],"n":89}}}
 {"case":"gen1075","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[12581.851885685654,15674.396991766873,118599.9730043147]],"n":60}}}
 {"case":"gen1076","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14122.023994425082,15047.996763897589,162182.9760786513]],"n":98}}}
 {"case":"gen1077","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[30942.169764908434,30993.236891877266,682652.7873617547]],"n":111}}}
@@ -1918,7 +1918,7 @@
 {"case":"gen1884","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15980.21604013165,16776.63607966583,88604.9186162232]],"n":80}}}
 {"case":"gen1885","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[30086.010098895797,30147.848155591015,756132.8199451896]],"n":91}}}
 {"case":"gen1886","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[47051.73035471239,47083.89135191693,1911506.8766507164]],"n":137}}}
-{"case":"gen1887","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[62367.66971496097,63245.98131066536,971120.1882627589]],"n":85}}}
+{"case":"gen1887","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[62015.381590674464,62893.693186378856,966188.1545227478]],"n":85}}}
 {"case":"gen1888","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15544.52596277546,15556.302890500272,138465.81530079164]],"n":69}}}
 {"case":"gen1889","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14157.621131275377,15114.349111922216,117941.02894696168]],"n":95}}}
 {"case":"gen1890","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14089.032814961574,14116.233128160831,183841.5932961714]],"n":61}}}
@@ -1990,7 +1990,7 @@
 {"case":"gen1956","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[38564.72896969822,38571.04248153244,557055.62206544]],"n":71}}}
 {"case":"gen1957","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[42175.83131268349,42319.25700484451,662039.8093819497]],"n":69}}}
 {"case":"gen1958","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14124.511708222031,15098.867612415415,61319.831578754805]],"n":91}}}
-{"case":"gen1959","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[28915.30349387547,31126.92476759598,1411281.6430352814]],"n":183}}}
+{"case":"gen1959","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[28911.017464296925,31122.56011529231,1410999.2811352704]],"n":183}}}
 {"case":"gen1960","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[["inf","inf","inf"]],"n":96}}}
 {"case":"gen1961","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14547.327915804508,14584.933677801015,135408.86522778845]],"n":69}}}
 {"case":"gen1962","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14853.250284812995,14927.47951227976,332795.72029074415]],"n":82}}}
@@ -2060,7 +2060,7 @@
 {"case":"inc_circle_scale_arc_0","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[2558000.720610729,3675493.4544399036,195070784.64804965]],"n":158}}}
 {"case":"inc_circle_scale_arc_1","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14348843.754510073,14348844.101806428,1100216879.8253293]],"n":158}}}
 {"case":"inc_circle_scale_arc_2","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[42671.49998372551,42671.847280080845,2548437.2106298767]],"n":158}}}
-{"case":"inc_circle_scale_arc_3","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[28508.747132650245,28508.747132650245,993892.575080466]],"n":107}}}
+{"case":"inc_circle_scale_arc_3","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[28510.74713282572,28510.74713282572,994057.5750916053]],"n":107}}}
 {"case":"inc_circle_scale_arc_4","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[36174.469687109544,36174.469687109544,1402170.006642945]],"n":107}}}
 {"case":"inc_circle_scale_arc_5","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[28487.686782904224,28487.686782904224,992806.423931387]],"n":107}}}
 {"case":"inc_ellipse_equal_radii","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[45209.97056274847,45253.42640687116,4526419.374167429],[922.5,922.5,11910.5]],"n":275}}}
