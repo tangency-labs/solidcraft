@@ -1,0 +1,140 @@
+//! A fillet between two parts that do not quite touch: an 8 mm plate standing on a 5 mm base, legs
+//! 6 along its 40 mm side. Touching, a gap within the silent band, a gap past it (legs grown by
+//! the whole gap), a gap past the standard's limit (ISO 5817 level D; AWS's 5 mm), an overlap,
+//! a leg off its face; volumes against (legs² / 2) × 40; the parts unchanged; the weld moving
+//! and turning with the parts (T216).
+
+use std::f64::consts::SQRT_2;
+
+use solidcore_record::Vec3;
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::{Contour, PointClass, SmlibCheck, box_solid, transform_matrix, validity};
+
+use super::*;
+use crate::weld_joints::{DEFAULT_REACH_MM, find_joints};
+
+fn cuboid(a: [f64; 3], b: [f64; 3]) -> Body {
+    box_solid(a.into(), b.into()).unwrap()
+}
+
+/// The 5 mm base and an 8 mm plate standing on it, `h` high, its foot at height `z`.
+fn parts(z: f64, h: f64) -> [Body; 2] {
+    [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), cuboid([-4.0, -20.0, z], [4.0, 20.0, h + z])]
+}
+
+/// The joint along the plate's 40 mm side facing +x.
+fn joint(p: &[Body; 2], reach: f64) -> FoundJoint {
+    let joints = find_joints([&p[0], &p[1]], reach).unwrap();
+    joints
+        .into_iter()
+        .find(|j| {
+            let n = p[1].face_plane_normal(j.faces[1].face).unwrap().unwrap().value;
+            n[0] > 0.5 && Vec3::from(j.path[0]).dist(Vec3::from(j.path[1])) > 39.0
+        })
+        .unwrap()
+}
+
+fn flat() -> FillOptions {
+    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+}
+
+fn iso() -> WeldSettings {
+    WeldSettings::default()
+}
+
+fn aws() -> WeldSettings {
+    WeldSettings { symbol_standard: "aws_a2_4_2020".into(), ..Default::default() }
+}
+
+fn weld(p: &[Body; 2], j: &FoundJoint, settings: &WeldSettings) -> Result<FilletBetween> {
+    fillet_weld_between([&p[0], &p[1]], j, 6.0, &flat(), settings, Level::C)
+}
+
+fn check(w: &FilletBetween, legs: f64, what: &str) {
+    let v = validity(&w.body);
+    assert!(v.record.is_ok() && matches!(v.smlib, Some(SmlibCheck::Valid)), "{what}: {v:?}");
+    let (got, want) = (w.body.volume_at(1e-9).unwrap(), legs * legs / 2.0 * 40.0);
+    assert!((got - want).abs() <= 1e-6 * want, "{what}: volume {got} against {want}");
+    assert!((w.legs - legs).abs() < 1e-9, "{what}: legs {}", w.legs);
+}
+
+#[test]
+fn touching_and_within_the_silent_band_the_legs_are_as_asked_with_no_notice() {
+    // ISO 5817 level C, t 5 > 3, a = 6 / √2: silent up to 0.5 + 0.2a = 1.35
+    for z in [0.0, 0.5, 1.3] {
+        let p = parts(z, 40.0);
+        let (ra, rb) = (p[0].record().clone(), p[1].record().clone());
+        let w = weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap();
+        check(&w, 6.0, &format!("gap {z}"));
+        assert!(w.notices.is_empty(), "gap {z}: {:?}", w.notices);
+        assert_eq!((p[0].record(), p[1].record()), (&ra, &rb), "gap {z}: a part changed");
+    }
+}
+
+#[test]
+fn past_the_silent_band_both_legs_grow_by_the_whole_gap_with_a_notice() {
+    let p = parts(2.0, 40.0);
+    let w = weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap();
+    check(&w, 8.0, "ISO gap 2");
+    let silent = 0.5 + 0.2 * 6.0 / SQRT_2;
+    assert!(
+        matches!(w.notices.as_slice(), [FilletNotice::Gap { largest, band, asked, legs, .. }]
+            if (largest - 2.0).abs() < 1e-6 && (band - silent).abs() < 1e-9 && *asked == 6.0 && (legs - 8.0).abs() < 1e-6),
+        "{:?}",
+        w.notices
+    );
+    // AWS D1.1 7.21.1: past 1.6 the legs grow by the whole gap, up to 5 mm
+    let p = parts(3.0, 40.0);
+    check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &aws()).unwrap(), 9.0, "AWS gap 3");
+}
+
+#[test]
+fn past_the_standard_s_limit_the_gap_is_refused_naming_how_far_to_close_it() {
+    // ISO: past level D, 1 + 0.3a = 2.27
+    let p = parts(3.0, 40.0);
+    let d = 1.0 + 0.3 * 6.0 / SQRT_2;
+    match weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()) {
+        Err(e @ FilletRefusal::GapPastStandard { gap, limit, .. }) => {
+            assert!((gap - 3.0).abs() < 1e-6 && (limit - d).abs() < 1e-9, "{e:?}");
+            assert!(e.to_string().contains(&format!("close it by {:.2}", 3.0 - d)), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // AWS: past 5 mm
+    let p = parts(5.5, 40.0);
+    assert!(matches!(weld(&p, &joint(&p, 6.0), &aws()), Err(FilletRefusal::GapPastStandard { limit, .. }) if limit == 5.0));
+}
+
+#[test]
+fn an_overlap_builds_on_the_outer_faces_with_a_notice() {
+    let p = parts(-0.3, 40.0);
+    let w = weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap();
+    check(&w, 6.0, "overlap 0.3");
+    assert!(matches!(w.notices.as_slice(), [FilletNotice::Overlap { by }] if (by - 0.3).abs() < 1e-6), "{:?}", w.notices);
+}
+
+#[test]
+fn a_leg_off_its_face_is_refused() {
+    // a plate 4 mm high: the leg up it (6) runs off its face
+    let p = parts(0.0, 4.0);
+    assert!(matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()), Err(FilletRefusal::LegPastFace { part: 1, .. })));
+}
+
+#[test]
+fn the_weld_moves_and_turns_with_the_parts() {
+    let p = parts(2.0, 40.0);
+    let m = affine::rotation([7.0, -3.0, 11.0], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
+    let moved = [transform_matrix(&p[0], m).unwrap(), transform_matrix(&p[1], m).unwrap()];
+    let before = weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap();
+    // the joint along the side that was facing +x, now turned
+    let side = joint(&p, DEFAULT_REACH_MM);
+    let after_joint =
+        find_joints([&moved[0], &moved[1]], DEFAULT_REACH_MM).unwrap().into_iter().find(|j| j.edge == side.edge && j.faces == side.faces).unwrap();
+    let after = weld(&moved, &after_joint, &iso()).unwrap();
+    check(&after, 8.0, "turned");
+    assert_eq!(after.notices.len(), before.notices.len());
+    // a point inside the weld before (a third of the legs out from C, mid-run) is inside it after
+    let inside = [4.0 + 8.0 / 3.0, 0.0, 8.0 / 3.0];
+    assert_eq!(before.body.classify_point(Vec3::from(inside)).unwrap(), PointClass::Inside);
+    assert_eq!(after.body.classify_point(Vec3::from(affine::apply_point(&m, inside))).unwrap(), PointClass::Inside);
+}
