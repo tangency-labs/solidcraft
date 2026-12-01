@@ -6262,7 +6262,6 @@ dependencies = [
 name = "solidcraft-develop"
 version = "0.53.0"
 dependencies = [
- "solidcore-record",
  "solidcraft-kernel",
  "thiserror 2.0.21",
 ]
