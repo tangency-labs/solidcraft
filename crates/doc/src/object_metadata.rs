@@ -15,9 +15,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::metadata::{
-    MAX_KEY_BYTES, MAX_KEYS, MAX_TOTAL_BYTES, MAX_VALUE_BYTES, MAX_VALUE_DEPTH, Metadata, check_text,
-};
+use crate::metadata::{MAX_KEY_BYTES, MAX_KEYS, MAX_TOTAL_BYTES, MAX_VALUE_BYTES, MAX_VALUE_DEPTH, Metadata, check_text};
 use crate::{DocError, Result};
 
 /// Longest category/namespace label, in bytes.
@@ -592,7 +590,7 @@ fn days_in_month(year: u32, month: u32) -> u32 {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+            if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) {
                 29
             } else {
                 28
@@ -702,13 +700,9 @@ mod tests {
         }
         assert!(check_unit(&"u".repeat(MAX_UNIT_BYTES + 1)).is_err());
 
-        for ok_ts in [
-            "2026-12-01T10:00:00Z",
-            "2026-12-01t10:00:00z",
-            "2024-02-29T23:59:59+02:30",
-            "2026-06-15T00:00:00.123456-07:00",
-            "2026-12-31T23:59:60Z",
-        ] {
+        for ok_ts in
+            ["2026-12-01T10:00:00Z", "2026-12-01t10:00:00z", "2024-02-29T23:59:59+02:30", "2026-06-15T00:00:00.123456-07:00", "2026-12-31T23:59:60Z"]
+        {
             assert!(check_timestamp(ok_ts).is_ok(), "{ok_ts}");
         }
         for bad_ts in [
@@ -801,10 +795,7 @@ mod tests {
 
         let view = legacy.to_metadata_map();
         assert_eq!(view.get(AUTHOR).unwrap().value, MetadataValue::string("Jane"));
-        assert_eq!(
-            view.get("com.acme.woodwork").unwrap().value,
-            MetadataValue::json(json!({"role": "board", "cabinet": "Base 1"}))
-        );
+        assert_eq!(view.get("com.acme.woodwork").unwrap().value, MetadataValue::json(json!({"role": "board", "cabinet": "Base 1"})));
 
         let mut override_map = MetadataMap::new();
         override_map.set(MetadataEntry::new(AUTHOR, MetadataValue::string("Bob"))).unwrap();
@@ -813,10 +804,7 @@ mod tests {
         let merged = override_map.merged_over(&view);
         assert_eq!(merged.get(AUTHOR).unwrap().value, MetadataValue::string("Bob"));
         assert_eq!(merged.get("instance_tag").unwrap().value, MetadataValue::string("L-01"));
-        assert_eq!(
-            merged.get("com.acme.woodwork").unwrap().value,
-            MetadataValue::json(json!({"role": "board", "cabinet": "Base 1"}))
-        );
+        assert_eq!(merged.get("com.acme.woodwork").unwrap().value, MetadataValue::json(json!({"role": "board", "cabinet": "Base 1"})));
     }
 
     #[test]
@@ -824,7 +812,7 @@ mod tests {
         let mut doc = crate::Document::new("cabinet");
         doc.metadata.set(Owner::Design, AUTHOR, json!("Jane")).unwrap();
 
-        let comp_id = doc.add_component("Panel", 0).unwrap();
+        let comp_id = doc.add_component(Some("Panel"), 0).unwrap();
         doc.components
             .iter_mut()
             .find(|c| c.id == comp_id)
@@ -843,37 +831,27 @@ mod tests {
 
         let sketch_id = doc
             .add_feature(
-                crate::FeatureKind::Sketch {
-                    plane: crate::PlaneRef::Origin { name: "XY".into() },
-                    sketch: crate::sketch::Sketch::new(),
-                },
+                crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: crate::sketch::Sketch::new() },
                 Some("Profile"),
             )
             .unwrap();
-        doc.feature_mut(sketch_id)
-            .unwrap()
-            .metadata
-            .set(MetadataEntry::new("source", MetadataValue::string("template")))
-            .unwrap();
+        doc.feature_mut(sketch_id).unwrap().metadata.set(MetadataEntry::new("source", MetadataValue::string("template"))).unwrap();
 
         let datum_id = doc
             .add_feature(
                 crate::FeatureKind::ConstructionPlane {
-                    plane: crate::PlaneRef::Offset { base: "XY".into(), distance: crate::Expr::num(18.0), placement: None },
+                    plane: crate::PlaneRef::Offset {
+                        base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }),
+                        distance: crate::Expr::new("18"),
+                    },
                 },
                 Some("TopFace"),
             )
             .unwrap();
-        doc.feature_mut(datum_id)
-            .unwrap()
-            .metadata
-            .set(MetadataEntry::new("datum_tag", MetadataValue::string("A")))
-            .unwrap();
+        doc.feature_mut(datum_id).unwrap().metadata.set(MetadataEntry::new("datum_tag", MetadataValue::string("A"))).unwrap();
 
         let mut body_meta = MetadataMap::new();
-        body_meta
-            .set(MetadataEntry::new("woodwork", MetadataValue::json(json!({"role": "board", "cabinet": "Base 1"}))))
-            .unwrap();
+        body_meta.set(MetadataEntry::new("woodwork", MetadataValue::json(json!({"role": "board", "cabinet": "Base 1"})))).unwrap();
         doc.body_metadata.insert("Body1".into(), body_meta);
 
         let saved = doc.to_json();
@@ -903,10 +881,7 @@ mod tests {
             reopened.object_metadata(&MetadataTarget::Feature(sketch_id)).unwrap().get("source").unwrap().value,
             MetadataValue::string("template")
         );
-        assert_eq!(
-            reopened.object_metadata(&MetadataTarget::Feature(datum_id)).unwrap().get("datum_tag").unwrap().value,
-            MetadataValue::string("A")
-        );
+        assert_eq!(reopened.object_metadata(&MetadataTarget::Feature(datum_id)).unwrap().get("datum_tag").unwrap().value, MetadataValue::string("A"));
         assert!(reopened.object_metadata(&MetadataTarget::Body("Missing".into())).unwrap().is_empty());
         assert!(reopened.object_metadata(&MetadataTarget::Feature(999_999)).is_none());
         assert!(reopened.object_metadata(&MetadataTarget::Occurrence(999_999)).is_none());
@@ -920,14 +895,11 @@ mod tests {
     #[test]
     fn body_rename_preserves_body_metadata_and_object_metadata_edits_skip_eval() {
         let mut before = crate::Document::new("board");
-        let comp_id = before.add_component("Panel", 0).unwrap();
+        let comp_id = before.add_component(Some("Panel"), 0).unwrap();
         let occ_id = before.occurrences.iter().find(|o| o.component == comp_id).unwrap().id;
         let feat_id = before
             .add_feature(
-                crate::FeatureKind::Sketch {
-                    plane: crate::PlaneRef::Origin { name: "XY".into() },
-                    sketch: crate::sketch::Sketch::new(),
-                },
+                crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: crate::sketch::Sketch::new() },
                 Some("S1"),
             )
             .unwrap();
@@ -956,12 +928,7 @@ mod tests {
         assert!(after_occ.differs_only_in_part_properties(&before));
 
         let mut after_feat = before.clone();
-        after_feat
-            .feature_mut(feat_id)
-            .unwrap()
-            .metadata
-            .set(MetadataEntry::new("note", MetadataValue::string("profile")))
-            .unwrap();
+        after_feat.feature_mut(feat_id).unwrap().metadata.set(MetadataEntry::new("note", MetadataValue::string("profile"))).unwrap();
         assert!(after_feat.differs_only_in_part_properties(&before));
     }
 }
