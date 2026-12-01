@@ -461,17 +461,21 @@ What moves, one landable pull request each, with no path change for any caller:
    the neutral crate. App crates that use only values (the shared display crates, layer-0 crates
    that cannot depend on kernel-api) depend on `cad-values` instead of solidcore-record, and their
    lines in `xtask/kernel-coupling.txt` fall.
-3. **Per-feature data.** The plain data kernel-api's operation families take and give: frame
-   stock, sheet development, cell grids, tube copes, shaft splines, hole stacks, projections and
-   outlines, curve-query answers, round-face ends, hatch line families, the mesh shape. One module
-   per pull request, re-exported by the record.
+3. **Feature data leaves kernel-api; it does not come here.** Feature and product maths is not
+   the kernel's (owner, 2026-12-01): sheet development and flat patterns, shaft splines, cams,
+   dogbones, weld marks, embossing, hole stacks, tube copes and frame members move out of
+   kernel-api into SolidCraft's feature crates, with their data types. They are not moved into
+   `cad-values`, which holds only values a kernel itself takes or gives (and the mesh shape),
+   and `HeldKernel` gains no feature-level operation: only kernel operations (extrude, revolve,
+   booleans, sweep, loft, blends, offsets, queries, tessellation, mass).
 4. **The exchange record's schema.** The body record (`brep`: `Brep`, `Surface`, `Curve`,
    `Curve2`, the history records) is exact data with no kernel inside (§3, "The record as the
    exchange format"), so its types move too. solidcore-record keeps what is solidcore's about it:
    structural validation, the native body file and the STEP model and parser. A schema change is
    still made in the solidcore tree, and still updates every adapter (as above).
-5. **kernel-api drops solidcore-record.** Its only geometry dependency is `cad-values`, and a
-   `cargo xtask layers` rule keeps it that way: kernel-api may depend on no `solidcore*` crate.
+5. **kernel-api drops solidcore-record.** Once the feature modules have left (step 3), its only
+   geometry dependency is `cad-values`, and a `cargo xtask layers` rule keeps it that way:
+   kernel-api may depend on no `solidcore*` crate.
 
 Steps 1 and 2 change no type and no behaviour, so they need no rig or ladder run (gates: the
 naming corpus on solidcore and through the loopback, the app tests of the crates touched).
