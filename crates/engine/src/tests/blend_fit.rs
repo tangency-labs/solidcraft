@@ -321,10 +321,10 @@ fn a_saved_fit_keep_edge_reads_as_exact_builds_the_same_and_saves_without_fit() 
     let bytes = crate::io::write_design_container(&old.doc).unwrap();
     let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
     assert!((volume(&mut reopened) - after).abs() < 1e-9);
-    run(&mut old, "edit.undo", json!({}));
-    assert!((volume(&mut old) - before).abs() < 1e-9);
-    run(&mut old, "edit.redo", json!({}));
-    assert!((volume(&mut old) - after).abs() < 1e-9);
+    run(&mut plain, "edit.undo", json!({}));
+    assert!((volume(&mut plain) - before).abs() < 1e-9);
+    run(&mut plain, "edit.redo", json!({}));
+    assert!((volume(&mut plain) - after).abs() < 1e-9);
     // A script's `fit: keep_edge` is accepted as a synonym of the default fit, and not saved.
     let mut script = rib_on_plate(1.0);
     run(&mut script, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25, "fit": "keep_edge", "tangent_chain": false}));
