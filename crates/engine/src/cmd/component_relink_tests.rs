@@ -2503,10 +2503,14 @@ fn designs_saved_without_linked_bodies_that_link_each_other_open_with_the_loop_r
     let mut second = Session::default();
     run(&mut second, "component.insert_design", json!({"path": a}));
     run(&mut second, "file.save", json!({"path": b, "linked_bodies": false}));
+    // Linking `b` into `a` itself is refused now, so the loop is made by saving the design that
+    // links `b` under another name and putting that file in `a`'s place.
     let mut first = Session::default();
-    run(&mut first, "doc.open", json!({"path": a}));
+    run(&mut first, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0,0,0]}));
     run(&mut first, "component.insert_design", json!({"path": b}));
-    run(&mut first, "file.save", json!({"linked_bodies": false}));
+    let aside = dir.join("a-aside.json");
+    run(&mut first, "file.save", json!({"path": aside, "linked_bodies": false}));
+    std::fs::copy(&aside, &a).unwrap();
     let mut opened = Session::default();
     let reply = run(&mut opened, "doc.open", json!({"path": a}));
     assert!(reply["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{reply}");
@@ -2635,10 +2639,14 @@ fn designs_linked_in_a_loop_by_two_links_each_open_after_a_bounded_number_of_rea
         twice(&mut s, &file(if n == 8 { 1 } else { n + 1 }));
         run(&mut s, "file.save", json!({"path": file(n), "linked_bodies": false}));
     }
+    // Linking the second design into the first itself is refused now, so the loop is made by
+    // saving a new design with the first one's box under another name and putting that file in its place.
     let mut first = Session::default();
-    run(&mut first, "doc.open", json!({"path": file(1)}));
+    run(&mut first, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0,0,0]}));
     twice(&mut first, &file(2));
-    run(&mut first, "file.save", json!({"linked_bodies": false}));
+    let aside = dir.join("d1-aside.json");
+    run(&mut first, "file.save", json!({"path": aside, "linked_bodies": false}));
+    std::fs::copy(&aside, file(1)).unwrap();
     assert_eq!(linked_payloads(&file(1)), [false, false]);
 
     let read = || super::EVALUATED.with(|n| n.replace(0));
@@ -3385,5 +3393,611 @@ fn between_faces_midplane_origin_survives_component_relink() {
     assert_eq!(relink["joint_errors"], json!([]), "{relink}");
     let after = pin_mid(&asm);
     assert!((after.x - 16.0).abs() < 1e-6 && (after.y - 20.0).abs() < 1e-6 && (after.z - 20.0).abs() < 1e-6, "{after:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn link_status_ignores_cache_only_resaves_and_detects_design_edits() {
+    let dir = folder("cache-only-resave");
+    let source = dir.join("source.sc");
+    let assembly = dir.join("assembly.sc");
+    part(&source, 10);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": source}));
+    run(&mut s, "file.save", json!({"path": assembly}));
+    let changed = |session: &mut Session| run(session, "component.links", json!({}))["links"][0]["changed"].clone();
+    assert_eq!(changed(&mut s), false);
+
+    let cached = std::fs::read(&source).unwrap();
+    let mut opened_source = Session::default();
+    run(&mut opened_source, "doc.open", json!({"path": source}));
+    run(&mut opened_source, "file.save", json!({"cache": false}));
+    let uncached = std::fs::read(&source).unwrap();
+    assert_ne!(cached, uncached, "the cache toggle must change the saved container");
+    assert_eq!(
+        solidcraft_io::write_design(&solidcraft_io::read_design(&cached).unwrap()).unwrap(),
+        solidcraft_io::write_design(&solidcraft_io::read_design(&uncached).unwrap()).unwrap(),
+        "the cache toggle must preserve the design"
+    );
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": assembly}));
+    assert_eq!(changed(&mut reopened), false);
+
+    part(&source, 20);
+    assert_eq!(changed(&mut reopened), true);
+    assert_eq!(run(&mut reopened, "component.update_links", json!({}))["updated"], json!(["source"]));
+    assert_eq!(changed(&mut reopened), false);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A links to B. C links to A. All three files are initially acyclic.
+fn link_chain(dir: &Path) -> (Session, Value) {
+    let (a, b, c) = (dir.join("a.sc"), dir.join("b.sc"), dir.join("c.sc"));
+    part(&b, 10);
+    let mut assembly = Session::default();
+    let b_component = run(&mut assembly, "component.insert_design", json!({"path": b}))["component"].clone();
+    run(&mut assembly, "file.save", json!({"path": a}));
+    let mut outer = Session::default();
+    run(&mut outer, "component.insert_design", json!({"path": a}));
+    run(&mut outer, "file.save", json!({"path": c}));
+    (assembly, b_component)
+}
+
+fn names_link_cycle(message: &str, files: &[&str]) -> bool {
+    let mentions_cycle =
+        message.to_ascii_lowercase().split(|ch: char| !ch.is_ascii_alphabetic()).any(|word| matches!(word, "cycle" | "cyclic" | "circular"));
+    let chain = message.replace('→', "->");
+    let paths: Vec<_> = chain.split("->").collect();
+    mentions_cycle
+        && paths.windows(files.len() + 1).any(|route| {
+            // Any rotation of the same closed chain is an equivalent diagnostic.
+            (0..files.len()).any(|start| {
+                route.iter().zip(files.iter().cycle().skip(start)).all(|(path, file)| {
+                    path.trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '`' | '"' | '\'' | ')' | ']' | '.')).ends_with(file)
+                })
+            })
+        })
+}
+
+#[test]
+fn inserting_a_design_refuses_a_transitive_link_cycle() {
+    let dir = folder("insert-transitive");
+    link_chain(&dir);
+    let mut leaf = Session::default();
+    run(&mut leaf, "doc.open", json!({"path": dir.join("b.sc")}));
+    let before = leaf.doc.to_json();
+    let undo = leaf.undo.len();
+    // The proposed B → C edge closes B → C → A → B.
+    let error = leaf.execute("component.insert_design", &json!({"path": dir.join("c.sc"), "reuse": true})).unwrap_err().to_string();
+    assert!(names_link_cycle(&error, &["a.sc", "b.sc", "c.sc"]), "{error}");
+    assert_eq!(leaf.doc.to_json(), before);
+    assert_eq!(leaf.undo.len(), undo);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn inserting_a_design_refuses_a_transitive_cycle_through_a_path_alias() {
+    let dir = folder("insert-transitive-alias");
+    let original_dir = dir.join("original");
+    let alias_dir = dir.join("alias");
+    std::fs::create_dir_all(&original_dir).unwrap();
+    std::fs::create_dir_all(&alias_dir).unwrap();
+    let a = original_dir.join("a.sc");
+    let a_alias = alias_dir.join("a.sc");
+    let b = dir.join("b.sc");
+    part(&a, 10);
+    std::os::unix::fs::symlink(&a, &a_alias).unwrap();
+
+    let mut source = Session::default();
+    run(&mut source, "component.insert_design", json!({"path": a_alias}));
+    run(&mut source, "file.save", json!({"path": b}));
+    let mut destination = Session::default();
+    run(&mut destination, "doc.open", json!({"path": a}));
+    let before = destination.doc.to_json();
+    let undo = destination.undo.len();
+
+    // From either directory, ../b.sc is the same design. It already links to A's alias.
+    let error = destination.execute("component.insert_design", &json!({"path": b})).unwrap_err().to_string();
+    assert!(names_link_cycle(&error, &["a.sc", "b.sc"]), "{error}");
+    assert_eq!(destination.doc.to_json(), before);
+    assert_eq!(destination.undo.len(), undo);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relinking_refuses_a_link_cycle_without_replacing_the_source() {
+    let dir = folder("relink-transitive");
+    let (mut assembly, b_component) = link_chain(&dir);
+    let before = assembly.doc.to_json();
+    let undo = assembly.undo.len();
+    // Replacing A → B with A → C would leave C → A in place.
+    let error = assembly.execute("component.relink", &json!({"component": b_component, "path": dir.join("c.sc")})).unwrap_err().to_string();
+    assert!(names_link_cycle(&error, &["a.sc", "c.sc"]), "{error}");
+    assert_eq!(assembly.doc.to_json(), before);
+    assert_eq!(assembly.undo.len(), undo);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn updating_refuses_a_cycle_introduced_while_the_assembly_is_open() {
+    let dir = folder("update-transitive");
+    let (mut assembly, b_component) = link_chain(&dir);
+    let before = assembly.doc.to_json();
+    let undo = assembly.undo.len();
+    // Simulate an external change to B. Its replacement has the relative link to A from C.
+    std::fs::copy(dir.join("c.sc"), dir.join("b.sc")).unwrap();
+    let error = assembly.execute("component.update_links", &json!({"component": b_component})).unwrap_err().to_string();
+    assert!(names_link_cycle(&error, &["a.sc", "b.sc"]), "{error}");
+    assert_eq!(assembly.doc.to_json(), before);
+    assert_eq!(assembly.undo.len(), undo);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn opening_a_saved_cyclic_design_warns_and_keeps_its_cached_bodies() {
+    let dir = folder("open-transitive");
+    link_chain(&dir);
+    // Reproduce a cycle already present on disk, without asking a command to create one.
+    std::fs::copy(dir.join("c.sc"), dir.join("b.sc")).unwrap();
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": dir.join("a.sc")}));
+    assert!(
+        reply["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings.iter().filter_map(Value::as_str).any(|warning| names_link_cycle(warning, &["a.sc", "b.sc"]))),
+        "{reply}"
+    );
+    assert!((volume(&mut opened) - 2000.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn updating_a_list_keeps_the_cyclic_link_and_updates_the_valid_link() {
+    let dir = folder("update-list-transitive");
+    let (mut assembly, b_component) = link_chain(&dir);
+    let valid = dir.join("valid.sc");
+    part(&valid, 10);
+    let valid_component = run(&mut assembly, "component.insert_design", json!({"path": valid, "translate": [20,0,0]}))["component"].clone();
+    let b_key = b_component.as_u64().unwrap();
+    let before = assembly.doc.links[&b_key].clone();
+    std::fs::copy(dir.join("c.sc"), dir.join("b.sc")).unwrap();
+    part(&valid, 20);
+
+    let reply = run(&mut assembly, "component.update_links", json!({"components": [b_component, valid_component]}));
+    assert_eq!(reply["updated"], json!(["valid"]), "{reply}");
+    assert_eq!(reply["failed"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_eq!(reply["failed"][0]["component"], b_component, "{reply}");
+    let reason = reply["failed"][0]["error"].as_str().unwrap();
+    assert!(names_link_cycle(reason, &["a.sc", "b.sc"]), "{reply}");
+    assert_eq!(assembly.doc.links.get(&b_key), Some(&before));
+    assert!((volume(&mut assembly) - 6000.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reusing_a_linked_definition_refuses_a_cycle_introduced_in_its_source() {
+    let dir = folder("reuse-transitive");
+    let (mut assembly, _) = link_chain(&dir);
+    let occurrences = assembly.doc.occurrences.len();
+    let undo = assembly.undo.len();
+    let source = dir.join("b.sc");
+    std::fs::copy(dir.join("c.sc"), &source).unwrap();
+
+    let error = assembly.execute("component.insert_design", &json!({"path": source, "reuse": true})).unwrap_err().to_string();
+    assert!(names_link_cycle(&error, &["a.sc", "b.sc"]), "{error}");
+    assert_eq!(assembly.doc.occurrences.len(), occurrences);
+    assert_eq!(assembly.undo.len(), undo);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn without_design_format(bytes: &[u8]) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(bytes).unwrap();
+    let fields = value.as_object_mut().unwrap();
+    fields.remove("format");
+    fields.remove("format_pending");
+    serde_json::to_vec(&value).unwrap()
+}
+
+fn damage_unused_blob(bytes: Vec<u8>) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+
+    // Leave the ZIP headers and CRC untouched so a reader using the blob sees a bad checksum.
+    let marker = b"unused payload to damage after writing the ZIP";
+    let mut zip = zip::ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("blobs/unused.bin", options).unwrap();
+    zip.write_all(marker).unwrap();
+    let mut bytes = zip.finish().unwrap().into_inner();
+    let offset = bytes.windows(marker.len()).position(|window| window == marker).unwrap();
+    bytes[offset] ^= 1;
+    bytes
+}
+
+fn replace_with_fallback_source(path: &Path) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    let bytes = if path.extension().unwrap() == "json" { without_design_format(&bytes) } else { damage_unused_blob(bytes) };
+    solidcraft_io::read_design(&bytes).unwrap();
+    let digest = solidcraft_doc::DesignLink::file_digest(&bytes);
+    std::fs::write(path, bytes).unwrap();
+    digest
+}
+
+fn assert_fallback_link(s: &mut Session, component: u64, digest: &str) {
+    assert_eq!(s.doc.links[&component].file_sha256.as_deref(), Some(digest));
+    assert_eq!(run(s, "component.links", json!({}))["links"][0]["changed"], false);
+    assert!((volume(s) - 4000.0).abs() < 1e-6);
+}
+
+fn assert_insert_fingerprint_fallback(name: &str) {
+    let dir = folder(name);
+    let source = dir.join(name);
+    part(&source, 20);
+    let digest = replace_with_fallback_source(&source);
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": source}))["component"].as_u64().unwrap();
+    assert_fallback_link(&mut s, component, &digest);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn insert_design_uses_a_whole_file_digest_for_untagged_json() {
+    assert_insert_fingerprint_fallback("insert-untagged.json");
+}
+
+#[test]
+fn insert_design_uses_a_whole_file_digest_for_a_damaged_unused_blob() {
+    assert_insert_fingerprint_fallback("insert-damaged.sc");
+}
+
+fn assert_update_fingerprint_fallback(name: &str) {
+    let dir = folder(name);
+    let source = dir.join(name);
+    part(&source, 10);
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": source}))["component"].as_u64().unwrap();
+    part(&source, 20);
+    let digest = replace_with_fallback_source(&source);
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["changed"], true);
+    let reply = run(&mut s, "component.update_links", json!({"component": component}));
+    assert_eq!(reply["updated"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_fallback_link(&mut s, component, &digest);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn update_links_uses_a_whole_file_digest_for_untagged_json() {
+    assert_update_fingerprint_fallback("update-untagged.json");
+}
+
+#[test]
+fn update_links_uses_a_whole_file_digest_for_a_damaged_unused_blob() {
+    assert_update_fingerprint_fallback("update-damaged.sc");
+}
+
+fn assert_relink_fingerprint_fallback(name: &str) {
+    let dir = folder(name);
+    let previous = dir.join("previous.sc");
+    part(&previous, 10);
+    let source = dir.join(name);
+    part(&source, 20);
+    let digest = replace_with_fallback_source(&source);
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": previous}))["component"].as_u64().unwrap();
+    run(&mut s, "component.relink", json!({"component": component, "path": source}));
+    assert_fallback_link(&mut s, component, &digest);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relink_uses_a_whole_file_digest_for_untagged_json() {
+    assert_relink_fingerprint_fallback("relink-untagged.json");
+}
+
+#[test]
+fn relink_uses_a_whole_file_digest_for_a_damaged_unused_blob() {
+    assert_relink_fingerprint_fallback("relink-damaged.sc");
+}
+
+#[test]
+fn cycle_walk_follows_links_in_untagged_json_dependencies() {
+    let dir = folder("untagged-link-cycle");
+    let (assembly, _) = link_chain(&dir);
+    let untagged = without_design_format(&solidcraft_io::write_design(&assembly.doc).unwrap());
+    assert_eq!(solidcraft_io::read_design(&untagged).unwrap().links.len(), 1);
+    std::fs::write(dir.join("a.sc"), untagged).unwrap();
+
+    let mut leaf = Session::default();
+    run(&mut leaf, "doc.open", json!({"path": dir.join("b.sc")}));
+    let error = leaf.execute("component.insert_design", &json!({"path": dir.join("c.sc")})).unwrap_err();
+    assert!(matches!(error, crate::EngineError::LinkCycle { .. }), "{error}");
+    assert!(names_link_cycle(&error.to_string(), &["a.sc", "b.sc", "c.sc"]), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_long_acyclic_link_graph_opens_and_can_be_inserted() {
+    let dir = folder("long-link-chain");
+    let source = dir.join("source.sc");
+    part(&source, 10);
+    let mut assembly = Session::default();
+    run(&mut assembly, "component.insert_design", json!({"path": source}));
+    let entry = dir.join("entry.sc");
+    run(&mut assembly, "file.save", json!({"path": entry}));
+    let mut doc = (*assembly.doc).clone();
+    doc.links.values_mut().next().unwrap().path = "node0.sc".into();
+    std::fs::write(&entry, solidcraft_io::write_design(&doc).unwrap()).unwrap();
+
+    // The descendants need only link metadata. The entry retains the real body's snapshot.
+    let mut node = solidcraft_doc::Document::new("Dependency");
+    for i in 0..4_097 {
+        if i < 4_096 {
+            node.links.insert(1, solidcraft_doc::DesignLink { path: format!("node{}.sc", i + 1), ..Default::default() });
+        } else {
+            node.links.clear();
+        }
+        std::fs::write(dir.join(format!("node{i}.sc")), solidcraft_io::write_design(&node).unwrap()).unwrap();
+    }
+
+    let mut opened = Session::default();
+    let open = run(&mut opened, "doc.open", json!({"path": entry}));
+    let mut top = Session::default();
+    let insert = top.execute("component.insert_design", &json!({"path": entry}));
+    assert!(open["link_warning"].is_null() && insert.is_ok(), "open replied {open}; insert returned {insert:?}");
+    assert!((volume(&mut top) - 2000.0).abs() < 1e-6);
+    // A loop at the far end, node4095 <-> node4096, does not pass through the unsaved session
+    // the entry is linked into: nothing can link back to a design that has no file, so the new
+    // edge closes no loop and the insert is valid. Opening the entry still warns about the loop.
+    node.links.insert(1, solidcraft_doc::DesignLink { path: "node4095.sc".into(), ..Default::default() });
+    std::fs::write(dir.join("node4096.sc"), solidcraft_io::write_design(&node).unwrap()).unwrap();
+    let inserted = Session::default().execute("component.insert_design", &json!({"path": entry}));
+    assert!(inserted.is_ok(), "{}", inserted.unwrap_err());
+    let reopened = run(&mut Session::default(), "doc.open", json!({"path": entry}));
+    let warning = reopened["link_warning"].as_str().unwrap_or_default();
+    assert!(names_link_cycle(warning, &["node4095.sc", "node4096.sc"]), "{reopened}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn assert_filing_cycle(error: crate::EngineError) {
+    assert!(matches!(error, crate::EngineError::LinkCycle { .. }), "{error}");
+    assert!(names_link_cycle(&error.to_string(), &["a.sc", "b.sc"]), "{error}");
+}
+
+fn assert_save_as_preserves_session_on_link_cycle(dir: &Path, destination: &Path) {
+    let original = dir.join("c.sc");
+    let original_bytes = std::fs::read(&original).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": original}));
+    let before = s.doc.to_json();
+    let path = s.path.clone();
+    let undo = s.undo.len();
+    let error = s.execute("file.save_as", &json!({"path": destination})).unwrap_err();
+    assert_filing_cycle(error);
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.path, path);
+    assert_eq!(s.undo.len(), undo);
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+    assert!(!destination.exists());
+    assert!(!dir.join("b.sc").exists());
+}
+
+#[test]
+fn save_as_refuses_to_close_a_link_cycle_without_changing_the_session_or_disk() {
+    let dir = folder("save-as-link-cycle");
+    link_chain(&dir);
+    let destination = dir.join("b.sc");
+    std::fs::remove_file(&destination).unwrap();
+    assert_save_as_preserves_session_on_link_cycle(&dir, &destination);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_as_refuses_a_link_cycle_at_a_missing_destination_through_a_directory_alias() {
+    let dir = folder("save-as-directory-alias-link-cycle");
+    let target_dir = dir.join("project");
+    let alias_dir = dir.join("alias");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    link_chain(&target_dir);
+    std::fs::remove_file(target_dir.join("b.sc")).unwrap();
+    std::os::unix::fs::symlink(&target_dir, &alias_dir).unwrap();
+
+    assert_save_as_preserves_session_on_link_cycle(&target_dir, &alias_dir.join("b.sc"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_as_refuses_a_link_cycle_at_the_missing_target_of_a_symbolic_link() {
+    let dir = folder("save-as-dangling-link-cycle");
+    link_chain(&dir);
+    std::fs::remove_file(dir.join("b.sc")).unwrap();
+    let alias_dir = dir.join("alias");
+    std::fs::create_dir_all(&alias_dir).unwrap();
+    let alias = alias_dir.join("b.sc");
+    let target = Path::new("../b.sc");
+    std::os::unix::fs::symlink(target, &alias).unwrap();
+
+    assert_save_as_preserves_session_on_link_cycle(&dir, &alias);
+    assert_eq!(std::fs::read_link(alias).unwrap(), target);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn assert_transfer_preserves_files_on_link_cycle(command: &str, case: &str) {
+    let dir = folder(case);
+    link_chain(&dir);
+    let (original, destination) = (dir.join("c.sc"), dir.join("b.sc"));
+    std::fs::remove_file(&destination).unwrap();
+    let original_bytes = std::fs::read(&original).unwrap();
+    let error = Session::default().execute(command, &json!({"path": original, "destination": destination})).unwrap_err();
+    assert_filing_cycle(error);
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+    assert!(!destination.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn move_refuses_to_close_a_link_cycle_without_removing_the_source() {
+    assert_transfer_preserves_files_on_link_cycle("file.move", "move-link-cycle");
+}
+
+#[test]
+fn copy_refuses_to_close_a_link_cycle_without_creating_the_destination() {
+    assert_transfer_preserves_files_on_link_cycle("file.copy", "copy-link-cycle");
+}
+
+/// Saves `design` with a link to each of `links` (a file name, kept as written), by hand: linking
+/// into a loop is refused, so the files the loop is built from are written, not inserted.
+fn design_linking(path: &Path, links: &[&str]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [100, 0, 0]}));
+    let mut doc = (*s.doc).clone();
+    for (id, link) in (1u64..).zip(links) {
+        doc.links.insert(id, solidcraft_doc::DesignLink { path: (*link).into(), feature: 1, ..Default::default() });
+    }
+    std::fs::write(path, solidcraft_io::write_design(&doc).unwrap()).unwrap();
+}
+
+/// B links C and C links B, both saved: a loop on disk below B.
+fn loop_below_b(dir: &Path) -> PathBuf {
+    design_linking(&dir.join("b.sc"), &["c.sc"]);
+    design_linking(&dir.join("c.sc"), &["b.sc"]);
+    dir.join("b.sc")
+}
+
+#[test]
+fn a_loop_below_b_does_not_block_linking_b_into_an_unrelated_design() {
+    let dir = folder("loop-below-insert");
+    let b = loop_below_b(&dir);
+    let a = dir.join("a.sc");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [100, 0, 0]}));
+    run(&mut s, "file.save", json!({"path": a}));
+    // A has no links, so the new edge A -> B closes no loop: B never reaches A.
+    let inserted = s.execute("component.insert_design", &json!({"path": b}));
+    assert!(inserted.is_ok(), "{}", inserted.unwrap_err());
+    assert_eq!(s.doc.links.len(), 1);
+    // An unsaved session has nothing that could link to it.
+    let fresh = Session::default().execute("component.insert_design", &json!({"path": b}));
+    assert!(fresh.is_ok(), "{}", fresh.unwrap_err());
+    // A loop through the target still refuses: C is linked from B and links B.
+    let mut in_loop = Session::default();
+    run(&mut in_loop, "doc.open", json!({"path": dir.join("c.sc")}));
+    let error = in_loop.execute("component.insert_design", &json!({"path": b})).unwrap_err();
+    assert!(matches!(error, crate::EngineError::LinkCycle { .. }), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn save_as_and_copy_of_a_design_linking_into_a_loop_are_not_refused() {
+    let dir = folder("loop-below-save-as");
+    loop_below_b(&dir);
+    let x = dir.join("x.sc");
+    design_linking(&x, &["b.sc"]);
+    let mut open = Session::default();
+    let opened = run(&mut open, "doc.open", json!({"path": x}));
+    assert!(opened["link_warning"].is_string(), "{opened}");
+    let (y, z) = (dir.join("y.sc"), dir.join("z.sc"));
+    let saved = open.execute("file.save_as", &json!({"path": y}));
+    assert!(saved.is_ok(), "{}", saved.unwrap_err());
+    let copied = Session::default().execute("file.copy", &json!({"path": x, "destination": z}));
+    assert!(copied.is_ok(), "{}", copied.unwrap_err());
+    for file in [&y, &z] {
+        let doc = solidcraft_io::read_design(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(doc.links.len(), 1, "{}", file.display());
+    }
+    // Writing into the loop itself is still refused: C -> B -> C.
+    let error = Session::default().execute("file.copy", &json!({"path": x, "destination": dir.join("c.sc")}));
+    assert!(error.is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_loop_past_the_edge_limit_is_never_silent_on_insert_or_open() {
+    let dir = folder("loop-past-limit");
+    let (a, b) = (dir.join("a.sc"), dir.join("b.sc"));
+    // B: 65,537 links to a missing file (one past the walk limit), then a link back to A.
+    let mut bs = Session::default();
+    run(&mut bs, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [0, 0, 0]}));
+    let mut doc = (*bs.doc).clone();
+    for id in 0..=65_536u64 {
+        doc.links.insert(id, solidcraft_doc::DesignLink { path: "missing.sc".into(), feature: 1, ..Default::default() });
+    }
+    doc.links.insert(65_537, solidcraft_doc::DesignLink { path: "a.sc".into(), feature: 1, ..Default::default() });
+    std::fs::write(&b, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+    part(&a, 10);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": a}));
+    let inserted = run(&mut s, "component.insert_design", json!({"path": b}));
+    let warnings = inserted["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("b.sc") && w.contains("reached its limit"))), "{inserted}");
+    run(&mut s, "file.save", json!({}));
+    let reopened = run(&mut Session::default(), "doc.open", json!({"path": a}));
+    assert!(reopened["link_warning"].as_str().is_some_and(|w| w.contains("a.sc") && w.contains("reached its limit")), "{reopened}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn transfer_with_missing_links(command: &str, filename: &str, link_count: u64) -> Value {
+    let dir = folder(&format!("{command}-{filename}-{link_count}"));
+    let source = dir.join("assembly.sc");
+    let destination = dir.join(filename);
+    let mut assembly = solidcraft_doc::Document::new("Assembly");
+    assembly.links =
+        (1..=link_count).map(|id| (id, solidcraft_doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    let bytes = solidcraft_io::write_design(&assembly).unwrap();
+    std::fs::write(&source, &bytes).unwrap();
+
+    let reply = Session::default().execute(command, &json!({"path": source, "destination": destination}));
+    let source_exists = source.exists();
+    let copied = std::fs::read(&destination);
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(source_exists, command == "file.copy");
+    assert_eq!(copied.unwrap(), bytes);
+    reply.unwrap()
+}
+
+#[test]
+fn copy_names_the_destination_in_the_headless_link_check_warning() {
+    let reply = transfer_with_missing_links("file.copy", "copy.sc", 65_537);
+    assert_eq!(
+        reply["warnings"],
+        json!(["The link check for copy.sc reached its limit. No cycle was found in the links checked. You can continue using the design."])
+    );
+}
+
+#[test]
+fn move_names_the_destination_in_the_headless_link_check_warning() {
+    let reply = transfer_with_missing_links("file.move", "moved.sc", 65_537);
+    assert_eq!(
+        reply["warnings"],
+        json!(["The link check for moved.sc reached its limit. No cycle was found in the links checked. You can continue using the design."])
+    );
+}
+
+#[test]
+fn transfers_have_no_warnings_when_the_link_check_finishes() {
+    for command in ["file.copy", "file.move"] {
+        let reply = transfer_with_missing_links(command, "destination.sc", 10);
+        assert!(reply.get("warnings").is_none_or(|warnings| warnings.as_array().is_some_and(Vec::is_empty)), "{reply}");
+    }
+}
+
+#[test]
+fn move_can_break_an_existing_link_cycle_when_the_source_path_disappears() {
+    let dir = folder("move-breaks-link-cycle");
+    link_chain(&dir);
+    let (original, destination) = (dir.join("b.sc"), dir.join("moved.sc"));
+    // A already names B. Replace B out of band with a saved design that names A.
+    std::fs::copy(dir.join("c.sc"), &original).unwrap();
+    let mut s = Session::default();
+    let open = run(&mut s, "doc.open", json!({"path": original}));
+    assert!(names_link_cycle(open["link_warning"].as_str().unwrap(), &["a.sc", "b.sc"]), "{open}");
+
+    let mut fresh = Session::default();
+    run(&mut fresh, "file.move", json!({"path": original, "destination": destination}));
+    assert!(!original.exists());
+    assert!(run(&mut fresh, "doc.open", json!({"path": destination}))["link_warning"].is_null());
+    assert!((volume(&mut fresh) - 2000.0).abs() < 1e-6);
     let _ = std::fs::remove_dir_all(dir);
 }

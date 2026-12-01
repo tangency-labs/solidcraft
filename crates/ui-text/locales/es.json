@@ -1,4 +1,5 @@
 {
+  "policy.set_by_organization": "Definido por tu organización",
   "prefs.anti_aliasing_amd_dx12": "El antialiasing usa 1× porque la comprobación de inicio no dibujó nada con multisampling y pasó en 1×. Puedes elegir otro ajuste arriba; reinicia para aplicarlo si la comprobación pasa.",
   "prefs.appearance.colour_vision_help": "Cambia los colores que tienen significado: estados de boceto, ejes, pliegues, análisis e iconos.",
   "prefs.appearance.interface_scale": "Escala de interfaz",
@@ -252,5 +253,12 @@
   "prefs.windows_smooth_window_drag_help": "Mientras arrastras la ventana por su barra de título, SolidCraft no dibuja nada y la ventana sigue al puntero con fluidez. Las animaciones y el progreso se pausan hasta que sueltas. Desactivado: SolidCraft sigue dibujando durante el arrastre y la ventana puede moverse de forma irregular.",
   "prefs.zoom_stop_at_model": "Detener zoom en el modelo",
   "prefs.zoom_stop_at_model_tip": "El ratón 3D y el zoom de la app del dispositivo van hacia la superficie central de la vista; el zoom por arrastre mantiene el punto donde empezó el arrastre. Desactivado: el zoom puede atravesar el modelo. Rueda y pellizco usan Zoom al cursor por separado",
-  "prefs.zoom_toward_cursor": "Zoom hacia el cursor"
+  "prefs.zoom_toward_cursor": "Zoom hacia el cursor",
+  "ui.colour_vision": "Visión del color",
+  "ui.colour_vision_deutan": "Deuteranopía",
+  "ui.colour_vision_mode": "Modo",
+  "ui.colour_vision_off": "Desactivado",
+  "ui.colour_vision_protan": "Protanopía",
+  "ui.colour_vision_tritan": "Tritanopía",
+  "ui.theme": "Tema"
 }

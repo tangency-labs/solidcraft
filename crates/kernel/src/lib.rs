@@ -93,6 +93,7 @@ mod issue_851_tests;
 mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
+pub use solidcore_ops::joint_offset;
 mod lip;
 pub mod loft_blend;
 mod loft_rails;
@@ -105,6 +106,7 @@ pub mod loopback;
 mod matchsurf;
 mod measure;
 mod memory;
+mod mesh_cache;
 mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
@@ -145,6 +147,7 @@ mod prism_curve;
 mod prism_measure;
 pub mod profile;
 pub mod provenance;
+mod ray_pick;
 mod record;
 #[cfg(test)]
 mod record_eval_tests;
@@ -194,6 +197,7 @@ mod thread_display_tests;
 mod thread_tests;
 mod tolerance_heal;
 mod topo;
+pub mod topology;
 mod tspline;
 #[cfg(test)]
 mod untouched_faces_tests;
@@ -247,6 +251,8 @@ pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
+pub use body::EdgeCurve;
+pub use body::EdgeCurveKind;
 pub use body::EdgeInfo;
 pub use body::EdgeLines;
 pub use body::FaceInfo;
@@ -395,7 +401,9 @@ pub use helix::sweep_helix_mesh;
 pub use iges_in::MAX_IGES_BYTES;
 pub use iges_in::iges_import;
 pub use iges_in::iges_native_system;
+pub use iges_in::iges_native_system_bytes;
 pub use iges_in::iges_to_step;
+pub use iges_in::iges_to_step_bytes;
 pub use iges_in::max_bytes as iges_max_bytes;
 pub use iges_in::set_max_bytes as set_iges_max_bytes;
 pub use iges_out::iges_export_bodies;
@@ -472,6 +480,8 @@ pub use prism_curve::PlanarSpline;
 pub use prism_measure::PrismSection;
 pub use prism_measure::certified_prism_equivalent;
 pub use prism_measure::certified_prism_section;
+pub use ray_pick::BodyRayHit;
+pub use ray_pick::fire_rays_at;
 pub use repair::Hole;
 pub use repair::RebuiltFace;
 pub use repair::RefusedFace;
@@ -581,6 +591,7 @@ pub use sew::sew;
 pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
+pub use solidcore_ops::affine::direction_cosine;
 pub use solidcore_ops::dome::DomeRefusal;
 pub use solidcore_ops::dome::DomeShape;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
@@ -601,6 +612,9 @@ pub use solidcraft_kernel_api::{GussetFailure, MemberRefusal, PathFailure, PathR
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::start;
 pub use solidcraft_smlib::stop::Stop;
+/// A limit on the kernel work of a call, in the kernel's checks for a stop (a count of work, the
+/// same on every machine): for work that may go nowhere, stopped rather than left to run.
+pub use solidcraft_smlib::stop::within_polls;
 
 pub use route::runtime::stop_token;
 pub use solidcraft_smlib::trace as smlib_trace;
@@ -667,6 +681,7 @@ pub use step_in::records::records_noted;
 pub use step_in::records::records_text;
 pub use step_in::step_cache_alive;
 pub use step_in::step_import;
+pub use step_in::step_import_selection_shared;
 pub use step_in::step_import_shared;
 pub use step_in::step_import_shared_with_workers;
 pub use step_in::step_import_unchecked;
@@ -691,12 +706,16 @@ pub use surface_kind::EdgeCircle;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::axial_face_section;
+pub use surface_kind::bore_copies;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
 pub use surface_kind::face_edge_indices;
+pub use surface_kind::face_neighbours;
 pub use surface_kind::face_surface;
 pub use surface_kind::face_surface_kind;
+pub use surface_kind::meeting_levels;
+pub use surface_kind::meeting_levels_on_axis;
 pub use surface_kind::revolved_face_section;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
@@ -762,6 +781,7 @@ pub use tolerance_heal::heal_tolerance_defects;
 pub use tolerance_heal::heals_tolerance_defects;
 pub use tolerance_heal::set_heals_tolerance_defects;
 pub use topo::CylinderFace;
+pub use topo::RunningOn;
 pub use topo::TopoCounts;
 pub use topo::cone_face;
 pub use topo::cylinder_between_rims;
@@ -770,6 +790,7 @@ pub use topo::cylinder_face;
 pub use topo::cylinder_face_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
+pub use topo::running_on_vertices;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
 pub use tspline::fitted_nurbs_region_sheet;
@@ -1036,6 +1057,31 @@ mod trimmed_face_mesh_tests;
 // A second kernel compiled in beside solidcore, for measurement (`backend-occt`): choosing it.
 #[cfg(feature = "backend-occt")]
 pub use route::foreign;
+
+/// The selected geometry backend for this process, including the opt-in measurement backend.
+pub fn active_backend() -> &'static str {
+    #[cfg(feature = "backend-occt")]
+    {
+        foreign::kernel().name()
+    }
+    #[cfg(not(feature = "backend-occt"))]
+    {
+        "solidcore"
+    }
+}
+
+/// The backend whose persistent geometry caches can be trusted. An experimental
+/// process that explicitly changes kernels cannot safely label older geometry.
+pub fn persistent_cache_backend() -> Option<&'static str> {
+    #[cfg(feature = "backend-occt")]
+    {
+        foreign::cache_kernel().map(|k| k.name())
+    }
+    #[cfg(not(feature = "backend-occt"))]
+    {
+        Some("solidcore")
+    }
+}
 
 /// Shared compile-time input: `tests/step-regressions/block_edge_off_its_face.step`.
 pub const STEP_BLOCK_EDGE_OFF_ITS_FACE: &str =
