@@ -104,12 +104,22 @@ impl Entry {
 /// A shape the host draws over the model for one entry, in design coordinates (mm).
 #[derive(Clone, Debug, PartialEq)]
 pub enum OverlayShape {
-    /// Filled triangles, drawn translucent.
-    Triangles(Vec<[[f64; 3]; 3]>),
+    /// Exact solids, drawn translucent: the view tessellates them as it does any model body.
+    Solid(Solids),
     /// A line through points, closed back to the first when `closed`.
     Polyline { points: Vec<[f64; 3]>, closed: bool },
     /// A short text at a point.
     Label { at: [f64; 3], text: String },
+}
+
+/// The solids of an overlay shape, handed to the view as model bodies (exact B-reps).
+#[derive(Clone, Debug)]
+pub struct Solids(pub Vec<std::sync::Arc<solidcraft_doc::ModelBody>>);
+
+impl PartialEq for Solids {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+    }
 }
 
 /// What one entry draws.

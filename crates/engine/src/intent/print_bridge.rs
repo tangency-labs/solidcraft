@@ -16,7 +16,7 @@ use solidcraft_kernel::EdgeCurveKind;
 use solidcraft_kernel::api::hole_stacks::{Finding, Kind};
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
-use super::{Ctx, Entry, ExportCopy, IntentKind, OverlayShape, Suggestion};
+use super::{Ctx, Entry, ExportCopy, IntentKind, OverlayShape, Solids, Suggestion};
 
 /// The kind's id in the design file and the commands.
 pub const ID: &str = "print_bridge";
@@ -386,17 +386,13 @@ impl IntentKind for PrintBridge {
         }
         let body = cx.state.bodies.iter().find(|b| b.name == entry.instance);
         let Ok(made) = slabs(floor, body, style_of(cx.doc, entry, floor), fdm.direction, layer) else { return Vec::new() };
-        let mut triangles = Vec::new();
-        for body in made.bodies {
-            let mesh = ModelBody::new("Print bridge".into(), body, 0).mesh();
-            triangles.extend(mesh.triangles.iter().filter_map(|t| mesh.tri(t)).map(|[a, b, c]| [[a.x, a.y, a.z], [b.x, b.y, b.z], [c.x, c.y, c.z]]));
-        }
-        if triangles.is_empty() {
+        let solids: Vec<_> = made.bodies.into_iter().map(|body| std::sync::Arc::new(ModelBody::new("Print bridge".into(), body, 0))).collect();
+        if solids.is_empty() {
             return Vec::new();
         }
         // The floor is a solid: its faces, and a darker line along its rims (and between the two
         // slabs of a criss-cross).
-        let mut shapes = vec![OverlayShape::Triangles(triangles)];
+        let mut shapes = vec![OverlayShape::Solid(Solids(solids))];
         if let Some(n) = unit(cross(arr(floor.finding.plane.x), arr(floor.finding.plane.y))) {
             let first = thickness(floor, fdm.direction, layer);
             let mut offsets = vec![0.0, made.height];

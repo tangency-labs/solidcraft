@@ -161,10 +161,14 @@ pub(crate) fn scene(app: &SolveApp, sc: &mut crate::gpu::GpuScene) {
     for item in computed(app, mode).overlays.items.iter().filter(|i| i.active) {
         for shape in &item.shapes {
             match shape {
-                OverlayShape::Triangles(triangles) => {
-                    for tri in triangles {
-                        for p in tri {
-                            sc.trans_tri([p[0] as f32, p[1] as f32, p[2] as f32], [0.0; 3], fill);
+                OverlayShape::Solid(solids) => {
+                    // The exact floor, tessellated here as any model body is for display.
+                    for body in &solids.0 {
+                        let mesh = body.mesh();
+                        for corners in mesh.triangle_indices().iter().filter_map(|t| mesh.tri(t)) {
+                            for p in corners {
+                                sc.trans_tri([p.x as f32, p.y as f32, p.z as f32], [0.0; 3], fill);
+                            }
                         }
                     }
                 }
