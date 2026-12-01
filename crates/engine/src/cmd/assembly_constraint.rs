@@ -18,7 +18,7 @@ const CREATE_CONTRACT: TypedContract<CreateConstraintParams> = TypedContract::ne
 const EDIT_CONTRACT: TypedContract<EditConstraintParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("assembly.constraint.create", "Constrain", crate::checked!("assembly.constraint.create", create))
+    CommandSpec::new("assembly.constraint.create", "Mate", crate::checked!("assembly.constraint.create", create))
         .at("SOLID", "ASSEMBLE")
         .icon("constrain")
         .contract(&CREATE_CONTRACT)
