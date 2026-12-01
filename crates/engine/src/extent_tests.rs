@@ -1288,6 +1288,31 @@ fn extrude_from_a_split_face_whose_new_letter_covers_its_point_starts_at_the_sam
     assert!((top - 13.0).abs() < 1e-6, "the post ends at {top}");
 }
 
+/// An extrude up to a piece of a face that only its number told from another piece (two cuts
+/// across a disc's top leave two quarters that the same faces bound, `top#2#1` and `top#2#2`)
+/// still ends at that face's level once an edit leaves the face whole again: the face of that
+/// stem its saved point lies on.
+#[test]
+fn extrude_to_a_numbered_piece_of_a_face_made_whole_again_ends_at_its_level() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "base": [0, 0, 0], "body_name": "Disc"}));
+    let cut = |axis: [f64; 3], base: [Value; 3], radius: f64, height: f64| json!({"radius": radius, "height": height, "base": base, "axis": axis, "operation": "cut", "targets": ["Disc"]});
+    run(&mut s, "solid.cylinder", cut([1., 0., 0.], [json!(-12), json!(0), json!("h")], 2., 24.));
+    run(&mut s, "solid.cylinder", cut([0., 1., 0.], [json!(0), json!(0), json!("h")], 1.5, 12.));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"to": [5, 5, 10], "body_name": "Post", "name": "Post"}));
+    let to = s.doc.find_feature("Post").and_then(|f| f.face_names.first().cloned()).unwrap_or_default();
+    assert!(to.ends_with("#2"), "the To face is a numbered piece: {to}");
+    let post = (4. * PI * 10., 0., 10.);
+    assert_block(&mut s, "Post", post);
+    // The cuts sink below the top, which is whole again.
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "5 mm"}));
+    assert_block(&mut s, "Post", post);
+}
+
 /// A 20 × 10 mm rectangle on XY, from the origin, in a sketch named `Base`, and the parameter
 /// `H` = 25 mm.
 fn base_rectangle() -> Session {
