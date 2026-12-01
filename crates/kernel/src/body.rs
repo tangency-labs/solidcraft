@@ -1867,6 +1867,12 @@ impl Body {
             return EdgeLines::default();
         }
         let chord = (self.size() * 1e-3).max(1e-4);
+        if self.held_body().is_some() {
+            // Each edge on the exact curve its kernel gives ([`Body::edge_exact`]).
+            let edges = self.topology().edge_count();
+            let line = |i: usize| edge_points(&edge_of_exact(self.edge_exact(i)?), chord).ok().map(|pts| (i, pts));
+            return EdgeLines((0..edges).filter_map(line).collect());
+        }
         EdgeLines(self.record.edges.iter().enumerate().filter_map(|(i, e)| edge_points(e, chord).ok().map(|pts| (i, pts))).collect())
     }
 
@@ -3713,6 +3719,11 @@ impl Body {
     /// with the body.
     pub fn ray_tolerance(&self) -> f64 {
         *self.ray_tolerance.get_or_init(|| {
+            if self.held_body().is_some() {
+                // The tolerances its kernel gives ([`Body::edge_tolerance`], [`Body::tolerance`]).
+                let edges = self.topology().edge_count();
+                return (0..edges).filter_map(|e| self.edge_tolerance(e)).fold(self.tolerance(), f64::max);
+            }
             let rec = self.record();
             rec.edges.iter().map(|e| e.tolerance).fold(rec.tolerance, f64::max)
         })
@@ -3910,8 +3921,8 @@ impl Body {
         if self.is_mesh() || self.material_region_count() < 2 {
             return Ok(vec![self.clone()]);
         }
-        let regions = self.record.material_regions();
-        self.parts(&(0..regions.len()).map(|k| vec![k]).collect::<Vec<_>>())
+        let regions = self.material_region_count();
+        self.parts(&(0..regions).map(|k| vec![k]).collect::<Vec<_>>())
     }
 
     /// How the body's lumps meet (positions as in [`Body::lumps`]): each pair that shares a face,
@@ -3921,14 +3932,17 @@ impl Body {
         if self.is_mesh() {
             return Ok(Vec::new());
         }
-        self.record.region_contacts().map_err(|e| KernelError::Invalid(format!("region contacts: {e}")))
+        // Cutting a body into its lumps is solidcore's operation, on its own form of the body.
+        self.kernel_record().region_contacts().map_err(|e| KernelError::Invalid(format!("region contacts: {e}")))
     }
 
     /// The body cut into parts: one per group of its lumps (positions as in [`Body::lumps`]),
     /// each the lumps listed with the voids inside them. The parts carry their history over
     /// `[self]`, as lumps do.
     pub fn parts(&self, groups: &[Vec<usize>]) -> Result<Vec<Body>> {
-        let regions = self.record.material_regions();
+        // Solidcore's operation, on its own form of the body ([`Body::kernel_record`]).
+        let record = self.kernel_record();
+        let regions = record.material_regions();
         let counts = [(self.face_count(), self.edge_count())];
         // Sources are by face position: a table of another length belongs to another body.
         if self.face_sources.as_ref().is_some_and(|all| all.len() != self.face_count()) {
@@ -3941,7 +3955,7 @@ impl Body {
                     .iter()
                     .map(|&k| regions.get(k).copied().ok_or_else(|| KernelError::Invalid(format!("no lump {k}"))))
                     .collect::<Result<Vec<_>>>()?;
-                let part = self.record.part(&picked).map_err(|e| KernelError::Failed(format!("lump: {e}")))?;
+                let part = record.part(&picked).map_err(|e| KernelError::Failed(format!("lump: {e}")))?;
                 let sources = self
                     .face_sources
                     .as_ref()
