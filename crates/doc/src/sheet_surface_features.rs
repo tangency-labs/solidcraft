@@ -5832,7 +5832,7 @@ mod tests {
             v(-10.0, -20.0),
         ]);
         let region = Region2 { outer: outline, holes: vec![slot.reversed()] };
-        let (mut sheet, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, region, &[], 1).unwrap();
+        let (mut sheet, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, Plane::XY, region, &[], 1).unwrap();
         let point = |y| Vec3::new(-7.0, y, 2.0);
         let fixed = Some(Vec3::new(-40.0, 0.0, 2.0));
         let angle = std::f64::consts::FRAC_PI_2;
