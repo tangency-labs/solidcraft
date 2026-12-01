@@ -10,9 +10,11 @@
 //! What a viewport needs of a body, the kernel answers itself on its own form: its box, its
 //! triangles ([`HeldBody::tessellate`]), the faces a ray meets and which side of the body a
 //! point is ([`HeldBody::ray`], [`HeldBody::classify`]). Each answer is optional: a kernel
-//! that gives `None` has the router read the record and answer as for a solidcore body. Faces
-//! and edges are numbered in every answer as in the record the body exports, so a pick names
-//! the face the record has, should the record be made later (to store the pick, say).
+//! that gives `None` has the router read the record and answer as for a solidcore body. A
+//! kernel that gives its topology names faces by its own ids in the rays and points it answers,
+//! and the router numbers them into the record's order; the triangles' faces and edges are
+//! numbered as in the record the body exports, so a pick names the face the record has, should
+//! the record be made later (to store the pick, say).
 
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
@@ -299,14 +301,17 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
-    /// The faces the ray from `origin` along `direction` meets, nearest first. `None`: the
+    /// The faces the ray from `origin` along `direction` meets, nearest first. A kernel that
+    /// gives its topology ([`HeldBody::topology`]) names each face by its id there, which the
+    /// router numbers; one that gives none, by its index in the record it exports. `None`: the
     /// router asks the record.
     fn ray(&self, _origin: [f64; 3], _direction: [f64; 3]) -> Option<Result<Vec<FaceHit>, BackendError>> {
         None
     }
 
     /// Where `point` is: in the material, outside it, or on a face within the body's
-    /// tolerance. `None`: the router asks the record.
+    /// tolerance, the face named as [`HeldBody::ray`] names it. `None`: the router asks the
+    /// record.
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         None
     }

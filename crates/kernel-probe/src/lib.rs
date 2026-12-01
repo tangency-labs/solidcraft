@@ -23,8 +23,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigin, FaceProv, Side};
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, BoolOp, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel,
-    HeldLoop, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody, Validity,
+    BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind, HeldEdge,
+    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody, UnitNormal,
+    Validity,
 };
 
 /// The probe kernel's name.
@@ -289,6 +290,54 @@ impl HeldBody for ProbeBox {
 
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
         self.history.clone().map(Ok)
+    }
+
+    fn ray(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<Result<Vec<FaceHit>, BackendError>> {
+        // Each face's plane met ahead of the origin, where the point lies on the face.
+        let mut hits = Vec::new();
+        for f in 0..6 {
+            let (k, s) = axis_side(f);
+            let at = if s == 1 { self.max[k] } else { self.min[k] };
+            let d = direction[k];
+            if d == 0.0 || !d.is_finite() {
+                continue;
+            }
+            let t = (at - origin[k]) / d;
+            if !(t >= 0.0 && t.is_finite()) {
+                continue;
+            }
+            let p = [0, 1, 2].map(|i| origin[i] + direction[i] * t);
+            let on = (0..3).filter(|&i| i != k).all(|i| p[i] >= self.min[i] - TOLERANCE && p[i] <= self.max[i] + TOLERANCE);
+            let len = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
+            if on {
+                hits.push(FaceHit { face: face_id(f) as usize, point: p, distance: t * len });
+            }
+        }
+        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        Some(Ok(hits))
+    }
+
+    fn classify(&self, point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
+        if (0..3).any(|k| !point[k].is_finite()) {
+            return Some(Err(BackendError::Invalid("a point that is not finite".into())));
+        }
+        let near = |a: f64, b: f64| (a - b).abs() <= TOLERANCE;
+        let inside = (0..3).all(|k| point[k] >= self.min[k] - TOLERANCE && point[k] <= self.max[k] + TOLERANCE);
+        if !inside {
+            return Some(Ok(ClassifiedPoint::Outside));
+        }
+        let on = (0..6).find(|&f| {
+            let (k, s) = axis_side(f);
+            near(point[k], if s == 1 { self.max[k] } else { self.min[k] })
+        });
+        Some(Ok(match on {
+            Some(f) => {
+                let (k, side) = axis_side(f);
+                let normal = UnitNormal { value: axis(k, if side == 1 { 1.0 } else { -1.0 }), bound: 0.0 };
+                ClassifiedPoint::On { face: face_id(f) as usize, normal }
+            }
+            None => ClassifiedPoint::Inside,
+        }))
     }
 }
 
