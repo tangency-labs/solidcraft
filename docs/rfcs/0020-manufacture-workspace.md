@@ -5,7 +5,7 @@
 | Status | Draft, open for comment |
 | Discussion | the pull request that adds this file, then an issue per phase |
 | Revises | RFC 0001 (2026-11-07), for CAM and additive only; its PCBCraft parts are unchanged |
-| Builds on | RFC 0002 (plugins), RFC 0015 (plugin panels, workspaces) |
+| Builds on | RFC 0002 (plugins), RFC 0015 (plugin panels, workspaces), RFC 0023 (manufacturing intent and setups, #24834) |
 | Apps | SolidCraft (host), CamCraft (subtractive), a new powder-bed sibling (proposed name PowderCraft) |
 | Proposer | BT-USA |
 
@@ -21,11 +21,13 @@ The case that matters most: one base model in one design, carried through every 
 
 | Owner | Owns |
 |---|---|
-| SolidCraft | Manufacture workspace shell, change-set events, persistent references, staleness detection, background regeneration, the plugin seam, save-format hooks, API versioning, manufacturing variants |
-| CamCraft | Setups, stock, tools, operations, toolpaths, simulation, posts |
+| SolidCraft | Manufacture workspace shell (with panels keyed by a setup's process kind), setups and their process settings (from RFC 0023), change-set events, persistent references, staleness detection, background regeneration, the plugin seam, save-format hooks, API versioning, manufacturing variants |
+| CamCraft | Stock, tools, operations, toolpaths, simulation, posts |
 | PowderCraft | Orientation, PBF-LB/P nesting, PBF-LB/M overhangs and supports, slicing, distortion compensation, 3MF builds |
 
 CamCraft and PowderCraft depend on SolidCraft's public API only. SolidCraft depends on neither. Both run as `craft:plugin` workbench components (RFC 0015), shown as *Manufacture › Subtractive* and *Manufacture › Additive*.
+
+Setups come from RFC 0023 (#24834): each setup is a process with its settings, holds manufacturing intent attached to faces, and applies it on an export copy. This RFC builds the Manufacture workspace shell, and RFC 0023's setups panel (the setups list, process settings and export from a setup) registers into it beside the CAM and powder-bed panels. Until the shell exists, RFC 0023's setup tools stay in the Design workspace. Process plans refer to a setup by its id; this RFC asks RFC 0023 for an id that stays the same when the setup is renamed.
 
 ## 3. What the user sees
 

@@ -21,8 +21,8 @@ Nothing here is built. Every behaviour below is described from first principles 
 
 | Piece | Owner | Depends on |
 |---|---|---|
-| Manufacture workspace shell, change-set events, persistent geometry references, staleness detection, background-regenerate framework, plugin seam, save-format hooks, API versioning | **SolidCraft** | nothing below |
-| Setups, stock, tools, operations, toolpaths, simulation, post-processing | **CamCraft** | SolidCraft's public host API only |
+| Manufacture workspace shell (with panels keyed by a setup's process kind), setups and their process settings (from RFC 0023, #24834), change-set events, persistent geometry references, staleness detection, background-regenerate framework, plugin seam, save-format hooks, API versioning | **SolidCraft** | nothing below |
+| Stock, tools, operations, toolpaths, simulation, post-processing, within a setup | **CamCraft** | SolidCraft's public host API only |
 | Build orientation, powder-bed nesting, overhang and support analysis, distortion compensation, 3MF build output | **PowderCraft** (new sibling of CamCraft) | SolidCraft's public host API only |
 
 The dependency arrow points one way. SolidCraft never depends on CamCraft or PowderCraft code. Both plug into the same seam, and both appear under one Manufacture entry: *Manufacture › Subtractive* and *Manufacture › Additive*.
@@ -57,6 +57,8 @@ Design ▾
   Manufacture  ›  Subtractive   (CamCraft)
                   Additive      (PowderCraft)
 ```
+
+**Setups (RFC 0023).** Setups are host data from RFC 0023 (#24834): each is a process with its settings, holds manufacturing intent attached to faces (print bridges, insert bores, hole fits), and applies it on an export copy, never changing the model. RFC 0023's setups panel (the setups list, process settings and export from a setup) registers into this shell like the process plugins' panels, keyed by the setup's process kind. Until the shell lands, RFC 0023's setup tools stay in the Design workspace. CamCraft and PowderCraft read a setup and add their own panels to it; a process plan refers to a setup by its id, and this RFC asks RFC 0023 for an id that stays the same when the setup is renamed.
 
 If no process plugin is installed, Manufacture still opens and shows one line: which plugins provide processes, and that nothing is downloaded or run without the user's approval (RFC 0002 rules unchanged).
 
@@ -307,7 +309,7 @@ The host API never exposes truck or any other kernel internal. Exact geometry cr
 
 | Data | Where | Format change |
 |---|---|---|
-| Plugin data (setups, tools, operations, nests, supports) | `plugins/<id>/data.json` in the `.sc` container | none: RFC 0015 `storage@0.1` exists |
+| Plugin data (tools, operations, nests, supports; setups are host data from RFC 0023) | `plugins/<id>/data.json` in the `.sc` container | none: RFC 0015 `storage@0.1` exists |
 | Cached results | `plugins/<id>/blobs/...`, `cache: true` | none |
 | Derived-item registry and footprints (host-owned) | `manufacture/derived.json` | **one new file:** `crates/doc/src/format/pending/manufacture-derived-items.rs` |
 | Manufacturing variants (section 5) | timeline data of the design | **one new file:** `crates/doc/src/format/pending/manufacturing-variants.rs` |
