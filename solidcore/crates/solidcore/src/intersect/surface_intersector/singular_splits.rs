@@ -356,26 +356,31 @@ const PIECES: usize = 4096;
 /// `false`, meaning not proved, for a curve that is not a B-spline, has no NURB form, is not
 /// clamped at both ends, has a weight that is not finite and positive or a coordinate that is
 /// not finite, for one that leaves the domain, and for one not decided within the budget.
-fn uv_curve_in_domain(c: &Curve, domain: &Extent2d) -> bool {
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`] when the kernel is cancelled: the cancel token is polled at each
+/// knot insertion and each piece.
+fn uv_curve_in_domain(k: &Kernel, c: &Curve, domain: &Extent2d) -> Result<bool> {
     let CurveKind::BSpline(b) = c.kind() else {
-        return false;
+        return Ok(false);
     };
     let Some(nurb) = b.nurb.as_ref() else {
-        return false;
+        return Ok(false);
     };
     let (p, knots, cpts) = (nurb.degree(), nurb.knots(), nurb.cpts());
     let Some(n) = cpts.len().checked_sub(1) else {
-        return false;
+        return Ok(false);
     };
     if p == 0 || nonempty_spans(knots, p, n).is_none() || !is_clamped(knots, p) {
-        return false;
+        return Ok(false);
     }
     let rational = cpts.iter().any(|cp| cp.w != NOW);
     let mut homogeneous = Vec::new();
     for cp in cpts {
         let w = if rational { cp.w } else { 1.0 };
         if !(w.is_finite() && w > 0.0 && cp.x.is_finite() && cp.y.is_finite()) {
-            return false;
+            return Ok(false);
         }
         homogeneous.push((cp.x, cp.y, w));
     }
@@ -405,11 +410,11 @@ fn uv_curve_in_domain(c: &Curve, domain: &Extent2d) -> bool {
                 side.sub_ulp(x)
             }
         });
-        if !spline_non_negative(p, knots, coefs.collect()) {
-            return false;
+        if !spline_non_negative(k, p, knots, coefs.collect())? {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// `a x + (1 - a) y` for `a` in `[0, 1]`, enclosed: the rounded intervals, held to the hull of
@@ -421,17 +426,23 @@ fn between(a: Ivl, x: Ivl, y: Ivl) -> Ivl {
 }
 
 /// Whether the spline of degree `p` on the clamped `knots` with the enclosed coefficients
-/// `coefs` is proved non-negative over its whole domain ([`uv_curve_in_domain`]).
-fn spline_non_negative(p: usize, knots: &[f64], mut coefs: Vec<Ivl>) -> bool {
+/// `coefs` is proved non-negative over its whole domain ([`uv_curve_in_domain`]). The
+/// kernel's cancel token is polled at each knot insertion and each piece.
+fn spline_non_negative(
+    kernel: &Kernel,
+    p: usize,
+    knots: &[f64],
+    mut coefs: Vec<Ivl>,
+) -> Result<bool> {
     if coefs.iter().all(|c| c.lo >= 0.0) {
-        return true;
+        return Ok(true);
     }
     let mut knots = knots.to_vec();
     let (Some(&first), Some(&last)) = (
         knots.get(p),
         knots.len().checked_sub(p + 1).and_then(|i| knots.get(i)),
     ) else {
-        return false;
+        return Ok(false);
     };
     let mut inner: Vec<f64> = knots
         .iter()
@@ -442,11 +453,12 @@ fn spline_non_negative(p: usize, knots: &[f64], mut coefs: Vec<Ivl>) -> bool {
     for tau in inner {
         // Boehm's insertion of `tau` into the span `[U_k, U_k+1)` that holds it, up to the degree
         while knots.iter().filter(|&&t| t == tau).count() < p {
+            kernel.check_cancelled(OP)?;
             let Some(k) = knots.iter().rposition(|&t| t <= tau) else {
-                return false;
+                return Ok(false);
             };
             let Some(from) = k.checked_sub(p) else {
-                return false;
+                return Ok(false);
             };
             let mut next = Vec::new();
             for i in 0..=coefs.len() {
@@ -461,7 +473,7 @@ fn spline_non_negative(p: usize, knots: &[f64], mut coefs: Vec<Ivl>) -> bool {
                         coefs.get(i),
                         coefs.get(i - 1),
                     ) else {
-                        return false;
+                        return Ok(false);
                     };
                     let a = Ivl::from(tau)
                         .sub_ulp(Ivl::from(u_i))
@@ -470,7 +482,7 @@ fn spline_non_negative(p: usize, knots: &[f64], mut coefs: Vec<Ivl>) -> bool {
                     continue;
                 };
                 let Some(&c) = c else {
-                    return false;
+                    return Ok(false);
                 };
                 next.push(c);
             }
@@ -491,20 +503,21 @@ fn spline_non_negative(p: usize, knots: &[f64], mut coefs: Vec<Ivl>) -> bool {
         .checked_sub(1)
         .and_then(|n| nonempty_spans(&knots, p, n))
     else {
-        return false;
+        return Ok(false);
     };
     let mut stack = Vec::new();
     for i in spans {
         let Some(piece) = i.checked_sub(p).and_then(|from| coefs.get(from..=i)) else {
-            return false;
+            return Ok(false);
         };
         stack.push((piece.to_vec(), 0));
     }
     let mut tried = 0;
     while let Some((piece, depth)) = stack.pop() {
+        kernel.check_cancelled(OP)?;
         tried += 1;
         if tried > PIECES {
-            return false;
+            return Ok(false);
         }
         if piece.iter().all(|c| c.lo >= 0.0) {
             continue;
@@ -512,7 +525,7 @@ fn spline_non_negative(p: usize, knots: &[f64], mut coefs: Vec<Ivl>) -> bool {
         // a piece's end coefficients are the curve's own values there
         let ends = [piece.first(), piece.last()];
         if depth >= HALVINGS || ends.iter().any(|e| e.is_none_or(|e| e.hi < 0.0)) {
-            return false;
+            return Ok(false);
         }
         // de Casteljau at 1/2
         let (mut left, mut right, mut row) = (Vec::new(), Vec::new(), piece);
@@ -531,7 +544,7 @@ fn spline_non_negative(p: usize, knots: &[f64], mut coefs: Vec<Ivl>) -> bool {
         stack.push((left, depth + 1));
         stack.push((right, depth + 1));
     }
-    true
+    Ok(true)
 }
 
 fn at(v: &[f64], i: usize) -> Result<f64> {
@@ -763,15 +776,16 @@ pub(crate) fn split_curves_at_singular_points(
             let uv_tol = EFF_ZERO * (1.0 + dom.max_dimension());
             *dom.expand_absolute(uv_tol)
         });
-        let inside = |uv1: Option<&Curve>, uv2: Option<&Curve>| {
-            uv1.is_some_and(|c| uv_curve_in_domain(c, &dom1))
-                && uv2.is_some_and(|c| uv_curve_in_domain(c, &dom2))
+        let inside = |uv1: Option<&Curve>, uv2: Option<&Curve>| -> Result<bool> {
+            let (Some(uv1), Some(uv2)) = (uv1, uv2) else {
+                return Ok(false);
+            };
+            Ok(uv_curve_in_domain(k, uv1, &dom1)? && uv_curve_in_domain(k, uv2, &dom2)?)
         };
-        ended = ended
-            && inside(uv1_curves.get(ii), uv2_curves.get(ii))
-            && tails
-                .iter()
-                .all(|(_, uv1, uv2, _)| inside(Some(uv1), Some(uv2)));
+        ended = ended && inside(uv1_curves.get(ii), uv2_curves.get(ii))?;
+        for (_, uv1, uv2, _) in &tails {
+            ended = ended && inside(Some(uv1), Some(uv2))?;
+        }
         let deviation = deviations
             .get(ii)
             .copied()
@@ -1407,14 +1421,15 @@ mod tests {
     /// proved through the knot insertion. A negative weight proves nothing.
     #[test]
     fn a_uv_curve_is_proved_in_its_domain_by_its_refined_control_points() {
+        let k = Kernel::default();
         let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
         let pts = [(0.0, 0.5, 0.0), (0.5, 1.2, 0.0), (1.0, 0.5, 0.0)];
         let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        assert!(uv_curve_in_domain(&spline(2, 2, &pts, &[], knots()), &dom));
+        assert!(uv_curve_in_domain(&k, &spline(2, 2, &pts, &[], knots()), &dom).unwrap());
         let rational = spline(2, 2, &pts, &[1.0, 2.0, 1.0], knots());
-        assert!(uv_curve_in_domain(&rational, &dom));
+        assert!(uv_curve_in_domain(&k, &rational, &dom).unwrap());
         let side = [(0.0, 1.0, 0.0), (0.5, 1.0, 0.0), (1.0, 1.0, 0.0)];
-        assert!(uv_curve_in_domain(&spline(2, 2, &side, &[], knots()), &dom));
+        assert!(uv_curve_in_domain(&k, &spline(2, 2, &side, &[], knots()), &dom).unwrap());
         let dip = [
             (1.0, 0.2, 0.0),
             (0.495, 0.4, 0.0),
@@ -1423,9 +1438,9 @@ mod tests {
         ];
         let u = vec![0.0, 0.0, 0.0, 1.25, 2.5, 2.5, 2.5];
         let half = Extent2d::from_bounds(0.5, 0.0, 1.0, 1.0);
-        assert!(uv_curve_in_domain(&spline(2, 2, &dip, &[], u), &half));
+        assert!(uv_curve_in_domain(&k, &spline(2, 2, &dip, &[], u), &half).unwrap());
         let negative = spline(2, 2, &side, &[1.0, -0.5, 1.0], knots());
-        assert!(!uv_curve_in_domain(&negative, &dom));
+        assert!(!uv_curve_in_domain(&k, &negative, &dom).unwrap());
     }
 
     /// A UV curve out of its domain is not proved in it. The parabola of
@@ -1441,11 +1456,11 @@ mod tests {
         let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
         let pts = [(0.0, 0.5, 0.0), (0.5, 1.2, 0.0), (1.0, 0.5, 0.0)];
         let mut out = spline(2, 2, &pts, &[], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
-        assert!(uv_curve_in_domain(&out, &dom));
+        assert!(uv_curve_in_domain(&k, &out, &dom).unwrap());
         move_end(&mut out, true, 0.0, 1.0, None, Some(dom)).unwrap();
         assert_eq!(top_control_point(&out), 1.2);
         assert!(top(&k, &out) > 1.044, "{}", top(&k, &out));
-        assert!(!uv_curve_in_domain(&out, &dom));
+        assert!(!uv_curve_in_domain(&k, &out, &dom).unwrap());
         let dip = [
             (1.0, 0.2, 0.0),
             (0.495, 0.4, 0.0),
@@ -1454,7 +1469,29 @@ mod tests {
         ];
         let u = vec![0.0, 0.0, 0.0, 1.25, 2.5, 2.5, 2.5];
         let past = Extent2d::from_bounds(0.5005, 0.0, 1.0, 1.0);
-        assert!(!uv_curve_in_domain(&spline(2, 2, &dip, &[], u), &past));
+        assert!(!uv_curve_in_domain(&k, &spline(2, 2, &dip, &[], u), &past).unwrap());
+    }
+
+    /// A cancelled kernel stops the proof: the quadratic of
+    /// `a_uv_curve_is_proved_in_its_domain_by_its_refined_control_points` in `[0.5, 1] x
+    /// [0, 1]`, whose second control point is outside, needs its inner knot inserted, and the
+    /// cancel token is polled there.
+    #[test]
+    fn a_cancelled_kernel_stops_the_proof_of_a_uv_curve_in_its_domain() {
+        let dip = [
+            (1.0, 0.2, 0.0),
+            (0.495, 0.4, 0.0),
+            (0.5052, 0.6, 0.0),
+            (1.0, 0.8, 0.0),
+        ];
+        let u = vec![0.0, 0.0, 0.0, 1.25, 2.5, 2.5, 2.5];
+        let half = Extent2d::from_bounds(0.5, 0.0, 1.0, 1.0);
+        let mut k = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        k.set_cancel_token(token.clone());
+        token.cancel();
+        let r = uv_curve_in_domain(&k, &spline(2, 2, &dip, &[], u), &half);
+        assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
     }
 
     /// The crossing of `a_curve_whose_first_move_fails_is_put_back` (the plane and the trough,
