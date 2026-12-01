@@ -2215,7 +2215,7 @@
 {"case":"swung_empty","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":[0.0,1.0,0.0,0.0,0.0]}}
 {"case":"torus_10_5","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[99.01736737352836,188.20768388245233,2406.451719543441]],"n":63}}}
 {"case":"torus_brep_copy","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[56.92518922668999,93.55446245231796,1453.0243412069683]],"n":63}}}
-{"case":"torus_minor0","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":[1001.0]}}
+{"case":"torus_minor0","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":[1007.0]}}
 {"case":"torus_surface_10_2","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15887.012193308821,16498.624458405127,39819.82678111399],[113.556349186104,580.8355697996827,14606.842204860337]],"n":479}}}
 {"case":"torus_surface_10_5","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[15890.012193308825,16604.778787337687,37866.659033383396],[119.556349186104,668.0487732352791,14756.893936688444]],"n":479}}}
 {"case":"torus_surface_far","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[4479914875.334524,13039712845.736546,626545695368.5424],[4248528252.9802065,13145584532.07056,520532308978.3569]],"n":479}}}

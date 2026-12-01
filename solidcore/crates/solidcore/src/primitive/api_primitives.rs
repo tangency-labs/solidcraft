@@ -53,12 +53,13 @@
 //!   ordinary sphere of the radius's magnitude, from the mirrored profile (positive
 //!   volume, clean at check level 2), so the sign asks for nothing a caller gets.
 //!   [`PrimitiveCreation::create_partial_sphere`] itself is unchanged.
-//! - **A torus whose tube crosses its axis.** [`create_torus`] and
-//!   [`create_partial_torus`] (no validation upstream) refuse a minor radius above the
-//!   major radius: a spindle torus, whose body upstream builds and its own check then
+//! - **A torus's radii.** [`create_torus`] and [`create_partial_torus`] (no validation
+//!   upstream) refuse a major or minor radius that is not finite and above
+//!   `SM_EFF_ZERO`, naming it, where upstream leaves it to `SmTorus::CreateCanonical`
+//!   (`SM_ERR`, which does not say which radius). They also refuse a minor radius above
+//!   the major radius: a spindle torus, whose body upstream builds and its own check then
 //!   fails (the loop's ends on the folded part of the tube are a gap apart in U). The
-//!   horn torus (minor equal to major) is built, and a radius that is not above
-//!   `SM_EFF_ZERO` is refused by [`Torus::create_canonical`] as before.
+//!   horn torus (minor equal to major) is built.
 //! - [`create_sphere_no_pole_with_tolerance`] additionally exposes an explicit
 //!   B-rep tolerance and the native constructor's boundary-fitting tolerance.
 //! - **Context.** The B-rep entry points take the caller's [`Kernel`] (upstream's API
@@ -113,12 +114,23 @@ fn is_positive_dim(value: f64) -> bool {
     is_valid_double(value) && value > EFF_ZERO
 }
 
-/// A solid torus's tube must not cross its axis: with both radii finite and above
-/// `SM_EFF_ZERO`, the minor radius is not above the major radius (equal is the horn
-/// torus, which is built). Other radii pass, for [`Torus::create_canonical`] to refuse.
-fn torus_tube_clears_axis(op: &'static str, radius_major: f64, radius_minor: f64) -> Result<()> {
-    if is_positive_dim(radius_major) && is_positive_dim(radius_minor) && radius_minor > radius_major
-    {
+/// A solid torus's radii: each finite and above `SM_EFF_ZERO` (the refusal names the
+/// radius, major first), and the tube must not cross the axis: the minor radius is not
+/// above the major radius (equal is the horn torus, which is built).
+fn torus_radii_valid(op: &'static str, radius_major: f64, radius_minor: f64) -> Result<()> {
+    if !is_positive_dim(radius_major) {
+        return Err(SolidError::invalid_input(
+            op,
+            "radius_major must be finite and above zero",
+        ));
+    }
+    if !is_positive_dim(radius_minor) {
+        return Err(SolidError::invalid_input(
+            op,
+            "radius_minor must be finite and above zero",
+        ));
+    }
+    if radius_minor > radius_major {
         return Err(SolidError::invalid_input(
             op,
             "radius_minor must not be above radius_major (the tube would cross the axis)",
@@ -374,16 +386,17 @@ pub fn create_cone_surface(
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a minor radius above the major radius (the tube
-/// would cross the axis); those of [`Torus::create_canonical`] for a radius not above
-/// `SM_EFF_ZERO`; then [`SolidError::Unported`] (`SmBrep::SmBrep`).
+/// [`SolidError::InvalidInput`] for a radius that is not finite and above `SM_EFF_ZERO`
+/// (naming it) or a minor radius above the major radius (the tube would cross the
+/// axis); those of [`Torus::create_canonical`]; then [`SolidError::Unported`]
+/// (`SmBrep::SmBrep`).
 pub fn create_torus(
     k: &mut Kernel,
     origin: Point3,
     radius_major: f64,
     radius_minor: f64,
 ) -> Result<Brep> {
-    torus_tube_clears_axis(OP_TORUS, radius_major, radius_minor)?;
+    torus_radii_valid(OP_TORUS, radius_major, radius_minor)?;
     partial_torus(k, origin, radius_major, radius_minor, 0.0, 360.0)
 }
 
@@ -834,9 +847,10 @@ fn partial_torus(
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a minor radius above the major radius (the tube
-/// would cross the axis); those of [`Torus::create_canonical`] for a radius not above
-/// `SM_EFF_ZERO`; then [`SolidError::Unported`] (`SmBrep::SmBrep`).
+/// [`SolidError::InvalidInput`] for a radius that is not finite and above `SM_EFF_ZERO`
+/// (naming it) or a minor radius above the major radius (the tube would cross the
+/// axis); those of [`Torus::create_canonical`]; then [`SolidError::Unported`]
+/// (`SmBrep::SmBrep`).
 pub fn create_partial_torus(
     k: &mut Kernel,
     origin: Point3,
@@ -845,7 +859,7 @@ pub fn create_partial_torus(
     start_angle_deg: f64,
     end_angle_deg: f64,
 ) -> Result<Brep> {
-    torus_tube_clears_axis(OP_PARTIAL_TORUS, radius_major, radius_minor)?;
+    torus_radii_valid(OP_PARTIAL_TORUS, radius_major, radius_minor)?;
     partial_torus(
         k,
         origin,
@@ -1002,6 +1016,11 @@ mod tests {
         assert!(sphere_radius_valid(OP_SPHERE, 5.0).is_ok());
         assert!(sphere_radius_valid(OP_SPHERE, -5.0).is_err());
         assert!(sphere_radius_valid(OP_SPHERE, 0.0).is_err());
+        assert!(torus_radii_valid(OP_TORUS, 10.0, 2.0).is_ok());
+        assert!(torus_radii_valid(OP_TORUS, 2.0, 2.0).is_ok());
+        assert!(torus_radii_valid(OP_TORUS, 10.0, 0.0).is_err());
+        assert!(torus_radii_valid(OP_TORUS, 0.0, 2.0).is_err());
+        assert!(torus_radii_valid(OP_TORUS, 1.0, 2.0).is_err());
         assert!(cone_dims_valid(0.0, 1.0, 1.0));
         assert!(!cone_dims_valid(0.0, 0.0, 1.0));
         assert!(!cone_dims_valid(-1.0, 10.0, 20.0));
@@ -1130,10 +1149,9 @@ mod tests {
 
     /// The horn torus (minor radius equal to the major radius) is still built, as before:
     /// its tube touches the axis at one point and does not cross it, and its volume is
-    /// the closed form `2 pi^2 R r^2`. A radius that is not above `SM_EFF_ZERO` is still
-    /// refused where it was, by the torus surface, and not as a tube across the axis.
+    /// the closed form `2 pi^2 R r^2`.
     #[test]
-    fn the_horn_torus_is_still_built_and_a_radius_not_above_zero_still_refused() {
+    fn the_horn_torus_is_still_built() {
         let k = &mut Kernel::default();
         let mut whole = create_torus(k, o(), 2.0, 2.0).unwrap();
         let volume =
@@ -1142,14 +1160,60 @@ mod tests {
         assert!((volume - exact).abs() <= 1e-6 * exact, "{volume} {exact}");
         let part = create_partial_torus(k, o(), 2.0, 2.0, 0.0, 90.0).unwrap();
         assert!(!part.face_list().is_empty());
-        for (major, minor) in [(5.0, 0.0), (5.0, -1.0), (-1.0, 0.5), (0.0, 0.5)] {
-            let error = create_torus(k, o(), major, minor).expect_err("a radius not above zero");
-            assert_eq!(
-                error.operation(),
-                "surface::torus::Torus::create_canonical",
-                "{major} {minor}: {error:?}"
-            );
+    }
+
+    /// Both torus builders refuse a major or minor radius that is not finite and above
+    /// `SM_EFF_ZERO` as invalid input naming that radius, at the entry point: the
+    /// issue's (5, 0), (5, -1), (-1, 0.5) and (0, 0.5), which the torus surface used to
+    /// refuse with a status that named neither, the limit itself, and the non-finite
+    /// values. When both are wrong the major radius is named.
+    #[test]
+    fn a_torus_radius_not_above_zero_is_refused_naming_the_radius() {
+        let k = &mut Kernel::default();
+        let major_wrong = [
+            (-1.0, 0.5),
+            (0.0, 0.5),
+            (-EFF_ZERO, 0.5),
+            (EFF_ZERO, 0.5),
+            (f64::NAN, 0.5),
+            (f64::INFINITY, 0.5),
+            (f64::NEG_INFINITY, 0.5),
+            (0.0, 0.0),
+        ];
+        let minor_wrong = [
+            (5.0, 0.0),
+            (5.0, -1.0),
+            (5.0, -EFF_ZERO),
+            (5.0, EFF_ZERO),
+            (5.0, 0.5 * EFF_ZERO),
+            (5.0, f64::NAN),
+            (5.0, f64::INFINITY),
+            (5.0, f64::NEG_INFINITY),
+        ];
+        for (cases, named, other) in [
+            (&major_wrong[..], "radius_major", "radius_minor"),
+            (&minor_wrong[..], "radius_minor", "radius_major"),
+        ] {
+            for &(major, minor) in cases {
+                for built in [
+                    create_torus(k, o(), major, minor),
+                    create_partial_torus(k, o(), major, minor, 0.0, 90.0),
+                ] {
+                    match built {
+                        Err(SolidError::InvalidInput { reason, .. }) => assert!(
+                            reason.contains(named) && !reason.contains(other),
+                            "{major} {minor}: {reason}"
+                        ),
+                        Err(other) => panic!("{major} {minor}: refused as {other:?}"),
+                        Ok(_) => panic!("{major} {minor}: built a body"),
+                    }
+                }
+            }
         }
+        // the least radius above the limit is not refused for its radius
+        let least = EFF_ZERO * (1.0 + 2.0 * f64::EPSILON);
+        assert!(torus_radii_valid(OP_TORUS, 5.0, least).is_ok());
+        assert!(torus_radii_valid(OP_TORUS, least, least).is_ok());
     }
 
     #[test]
