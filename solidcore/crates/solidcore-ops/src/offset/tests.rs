@@ -6790,3 +6790,46 @@ fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
         assert!(d < 1e-6, "{p:?} at {d} from the shell's faces");
     }
 }
+
+/// #25015: a 1000 x 200 x 1 plate with a 0.48 cube on top turned 45 degrees about its vertical
+/// axis, its +X corner 0.00001 past the plate's +X edge, split at z = 0.5, the upper part
+/// shelled closed at 0.24, half the cube's width. The upper part is a 1000 x 200 x 0.5 slab with
+/// the cube on it: at that wall the cube holds no cavity (#22783), and the void is the slab
+/// inset by the wall, 999.52 x 199.52 x 0.02 = 3988.484608, so the shell is 100000.110592 -
+/// 3988.484608 = 96011.625984 (the corner past the edge adds about 5e-11), what the same part
+/// built without the split gives. The shell proves its result a valid solid.
+#[test]
+fn a_split_slab_with_a_turned_pad_overhanging_its_edge_shells_as_the_unsplit_one() {
+    use crate::boolean::{boolean, BooleanOp};
+    use crate::split::{split_body, Tool};
+    let plate = make_box([-500.0, -100.0, 0.0], [1000.0, 200.0, 1.0]).unwrap();
+    let pad = make_box([499.420_598_745_030_4, -0.24, 1.0], [0.48, 0.48, 0.48]).unwrap();
+    let pivot = [499.660_598_745_030_4, 0.0, 1.0];
+    let (c, s) = (
+        std::f64::consts::FRAC_1_SQRT_2,
+        std::f64::consts::FRAC_1_SQRT_2,
+    );
+    pad.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [pivot[0] - pivot[0] * c, -pivot[0] * s, 0.0, 1.0],
+    ])
+    .unwrap();
+    let part = boolean(plate, pad, BooleanOp::Union).unwrap().unwrap();
+    let tool = Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 0.5],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-1000.0, 1000.0], [-1000.0, 1000.0]],
+    };
+    // the part in front of the plane, z > 0.5
+    let (_, upper) = split_body(&part, &tool).unwrap().unwrap();
+    let o = upper.own_order();
+    shell(&upper, &o, &[], -0.24).unwrap();
+    let want = 100_000.110_592 - 999.52 * 199.52 * 0.02;
+    let got = volume(&upper);
+    assert!(rel(got, want) < 1e-8, "{got} vs {want}");
+}
