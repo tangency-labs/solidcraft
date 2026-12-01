@@ -34,4 +34,4 @@ jobs:
         run: cargo check -p solidcraft-io --locked
 
       - name: Run Parasolid extension recognition test
-        run: cargo test -p solidcraft-io --lib parasolid::tests::recognizes_transmit_extensions_without_claiming_other_formats --locked
+        run: cargo test -p solidcraft-io --lib parasolid::tests --locked
