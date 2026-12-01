@@ -20,6 +20,11 @@
 //!   blend corner, from the edge's blend edge use, as fillet construction asks it.
 //! - [`tangent_face_chain_ordered`]: the picked faces, then every face across a smooth edge
 //!   from one of them, and so on.
+//! - [`curve_chain_ordered`]: the picked edges, then every edge that continues one of them
+//!   within `angle` at a shared vertex, as curves alone: a path, a rail or a boundary to run
+//!   along, not a corner to blend. The faces play no part (a one-face edge or a smooth edge
+//!   joins like any other); the walk stops at a vertex where more than one edge continues
+//!   (a branch: which way the path goes is not the walk's to choose).
 //!
 //! An edge whose smoothness the kernel leaves undecided (a blend's net within its margin of
 //! the angle, [`solidcore::query::tangent_edge::Tangency::Undecided`]) joins nothing and is
@@ -30,8 +35,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcore::query::edge_turn::{convex_at, turn_at};
 use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
 use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
+use solidcore::topology::VertexId;
 use solidcore::topology::{edge, face, vertex};
-use solidcore::{Brep, EdgeId, FaceId, Kernel};
+use solidcore::{Brep, EdgeId, FaceId, Kernel, SolidError};
 
 use crate::session::with_body;
 use crate::{Body, Error, Order, Result};
@@ -178,6 +184,212 @@ pub(crate) fn edge_walk(
         (Some(members), Some(undecided)) => Ok(Chain { members, undecided }),
         _ => Err(Error::Exception),
     })
+}
+
+/// Which of the edges `edges` (indices into `list`, the body's edges in record order) a blend of
+/// them all reaches only by turning over: each concave one that a convex one of them meets
+/// tangentially at a shared vertex, folding back on it (the one turns more than `folded`, which the
+/// caller sets to pi less `angle`, from running straight on into the other: the two leave the
+/// vertex in one direction, so the face between them narrows to a point there), convex on one side
+/// of the vertex and concave on the other, as the kernel's
+/// [`solidcore::query::edge_turn::convex_at`] decides at that vertex with `angle` as its smooth
+/// angle; then each concave one of them that runs on from one of those within `angle` at a vertex,
+/// concave there too, and so on. A slot's convex top rim and the concave foot of a post standing on
+/// the slot's rounded end, coaxial with it, meet so where the rim reaches the post: the top face
+/// between them ends in a point. One flag per edge of `edges`; `None` for an index past `list` or
+/// an edge the body does not have. The edges' faces are given the UV trims they lack
+/// ([`give_trims`]), so the caller runs this on a copy.
+///
+/// # Errors
+/// The kernel's, from the measures and the trims it builds.
+pub(crate) fn turned_over(
+    k: &Kernel,
+    b: &mut Brep,
+    list: &[EdgeId],
+    edges: &[usize],
+    angle: f64,
+    folded: f64,
+) -> solidcore::Result<Option<Vec<bool>>> {
+    let mut picked: Vec<EdgeId> = Vec::with_capacity(edges.len());
+    for &i in edges {
+        match list.get(i) {
+            Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+            _ => return Ok(None),
+        }
+    }
+    // each picked edge's two ends (one for a closed edge, none for a ring)
+    let mut ends: Vec<Vec<VertexId>> = Vec::with_capacity(picked.len());
+    for &e in &picked {
+        let mut at: Vec<VertexId> = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]
+            .into_iter()
+            .flatten()
+            .collect();
+        at.dedup();
+        ends.push(at);
+    }
+    // whether `f` meets `e` at `v` as `pair` asks: folding back on it (turning more than
+    // `folded`), `e` convex there and `f` concave, when `pair` is true;
+    // running on from it (within the angle), both concave there, when it is false
+    let meets = |b: &mut Brep, e: EdgeId, f: EdgeId, v: VertexId, pair: bool| {
+        let tangent =
+            turn_at(k, b, e, f, v)?.is_some_and(|t| if pair { t > folded } else { t < angle });
+        if e == f || !tangent {
+            return Ok::<_, SolidError>(false);
+        }
+        give_trims(k, b, e)?;
+        give_trims(k, b, f)?;
+        Ok(convex_at(k, b, e, v, angle)? == Some(pair)
+            && convex_at(k, b, f, v, angle)? == Some(false))
+    };
+    let mut second = vec![false; picked.len()];
+    for (a, (&e, at)) in picked.iter().zip(&ends).enumerate() {
+        for &v in at {
+            for (c, (&f, other)) in picked.iter().zip(&ends).enumerate() {
+                if c != a && other.contains(&v) && meets(b, e, f, v, true)? {
+                    if let Some(s) = second.get_mut(c) {
+                        *s = true;
+                    }
+                }
+            }
+        }
+    }
+    // the concave chains they start, along the picked edges
+    let mut grown = true;
+    while grown {
+        grown = false;
+        for (a, (&e, at)) in picked.iter().zip(&ends).enumerate() {
+            if !second.get(a).copied().unwrap_or(false) {
+                continue;
+            }
+            for &v in at {
+                for (c, (&f, other)) in picked.iter().zip(&ends).enumerate() {
+                    if second.get(c).copied().unwrap_or(true) || !other.contains(&v) {
+                        continue;
+                    }
+                    if meets(b, e, f, v, false)? {
+                        if let Some(s) = second.get_mut(c) {
+                            *s = true;
+                            grown = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(second))
+}
+
+/// The edges of `body` at record indices `edges` (through `order`), each once in order, then
+/// every edge that continues one of them within `angle` radians at a shared vertex, and so on
+/// (module documentation): the curve chain a path, rail or boundary pick stands for. At a
+/// vertex where more than one other edge continues the edge arriving there the chain does not
+/// go on (a branch). A closed edge (a whole circle) continues nothing. Every measure is the
+/// kernel's ([`solidcore::query::edge_turn::turn_at`]). [`Chain::undecided`] stays empty.
+///
+/// # Errors
+/// [`Error::Argument`] for no edges, an angle as for [`crate::blend::tangent_chain`], or an
+/// index past the order or naming an edge the body does not have; the kernel's refusals (an
+/// edge's curve that cannot be evaluated).
+pub fn curve_chain_ordered(
+    body: &Body,
+    order: &Order,
+    edges: &[usize],
+    angle: f64,
+) -> Result<Chain> {
+    if edges.is_empty() || !angle_ok(angle) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("curve_chain_ordered", &copy, |k, b| {
+        let list = mapped.edges.clone();
+        let mut chain: Vec<EdgeId> = Vec::new();
+        for &i in edges {
+            match list.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => {
+                    if !chain.contains(&e) {
+                        chain.push(e);
+                    }
+                }
+                _ => return Ok(Err(Error::Argument)),
+            }
+        }
+        let index: BTreeMap<EdgeId, usize> =
+            list.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+        let mut next = 0;
+        while let Some(&e) = chain.get(next) {
+            next += 1;
+            let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+            if ends[0].is_some() && ends[0] == ends[1] {
+                continue; // a closed edge: no end to run on from
+            }
+            for v in ends.into_iter().flatten() {
+                // the edges at the vertex, in record order
+                let mut at: Vec<EdgeId> = vertex::edges(b, v, None)?;
+                at.sort_by_key(|f| index.get(f).copied().unwrap_or(usize::MAX));
+                at.dedup();
+                let mut onward: Vec<EdgeId> = Vec::new();
+                for f in at {
+                    if f != e && turn_at(k, b, e, f, v)?.is_some_and(|turn| turn < angle) {
+                        onward.push(f);
+                    }
+                }
+                if let [f] = onward[..] {
+                    if !chain.contains(&f) {
+                        chain.push(f);
+                    }
+                }
+            }
+        }
+        let members: Option<Vec<usize>> = chain.iter().map(|&e| index_of(&list, e)).collect();
+        Ok(match members {
+            Some(members) => Ok(Chain {
+                members,
+                undecided: Vec::new(),
+            }),
+            None => Err(Error::Exception),
+        })
+    })?
+}
+
+/// Whether each of `body`'s edges at record indices `edges` (through `order`) is smooth: its
+/// faces meet within `angle` all along it, the kernel's exact test
+/// ([`solidcore::query::tangent_edge::tangent_all_along`]) as the tangent chains read it.
+/// `Some(false)` for an edge not between two face uses, `None` for one the kernel leaves
+/// undecided.
+///
+/// # Errors
+/// [`Error::Argument`] for an angle as for [`crate::blend::tangent_chain`] or an index past the
+/// order; the kernel's refusals as for [`crate::blend::tangent_chain`].
+pub fn edges_smooth_ordered(
+    body: &Body,
+    order: &Order,
+    edges: &[usize],
+    angle: f64,
+) -> Result<Vec<Option<bool>>> {
+    if !angle_ok(angle) {
+        return Err(Error::Argument);
+    }
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("edges_smooth_ordered", &copy, |k, b| {
+        let mut smooth = Smooth {
+            known: BTreeMap::new(),
+        };
+        let mut out = Vec::with_capacity(edges.len());
+        for &i in edges {
+            let Some(&e) = mapped.edges.get(i) else {
+                return Ok(Err(Error::Argument));
+            };
+            out.push(match smooth.of(k, b, e, angle)? {
+                Some(Tangency::Tangent) => Some(true),
+                Some(Tangency::NotTangent) | None => Some(false),
+                Some(Tangency::Undecided { .. }) => None,
+            });
+        }
+        Ok(Ok(out))
+    })?
 }
 
 /// The faces of `body` at record indices `faces` (through `order`), then every face across a

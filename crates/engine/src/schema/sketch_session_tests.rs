@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     ChainParams, ChainResult, ConstructionParams, ConstructionResult, CreateParams, CreateResult, DeleteParams, DeleteResult, DimensionTextParams,
@@ -842,6 +843,7 @@ fn edit_start_metadata_is_semantic_and_mixed_setters_preserve_visibility() {
         "body.repair",
         "timeline.paste",
         "sheet.flange",
+        "sheet.hardware",
         "plastic.boss",
         "frame.member",
         "frame.end_cap",

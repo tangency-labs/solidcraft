@@ -1,0 +1,567 @@
+//! Raw pointer input with its source kept: mouse, pen, eraser or touch, with everything the
+//! platform says about each contact (pressure, tilt, twist, contact size, coalesced and
+//! predicted samples).
+//!
+//! The rule (docs/input-sources.md): never normalize the source away. egui gets its usual events
+//! for widgets; beside them each platform fills a [`PointerFrame`] from its own events (the web
+//! app from the canvas's PointerEvents, the desktop app from winit) and hands it to the app before
+//! each frame (`SolveApp::raw_input_hook_with_input`). Tools and navigation read the source from
+//! here instead of guessing it from egui's merged pointer.
+//!
+//! Everything here comes from the platform and is treated as hostile: positions that are not
+//! finite drop the event, numbers are clamped to their documented ranges, and the frame keeps at
+//! most [`MAX_EVENTS`] events with at most [`MAX_SAMPLES`] coalesced and [`MAX_PREDICTED`]
+//! predicted samples each.
+
+use egui::{Event, PointerButton, Pos2, Vec2};
+
+use crate::pencil::PlatformTaps;
+
+/// The most events one frame keeps. Moves past it are dropped (and counted); downs, ups and
+/// cancels have [`MAX_STATE_EVENTS`] more room, so a contact's start and end survive a flood.
+pub const MAX_EVENTS: usize = 1024;
+/// Extra room for state changes (down, up, cancel, enter, leave) once [`MAX_EVENTS`] is reached.
+pub const MAX_STATE_EVENTS: usize = 256;
+/// The most coalesced samples kept with one event.
+pub const MAX_SAMPLES: usize = 64;
+/// The most predicted samples kept with one event.
+pub const MAX_PREDICTED: usize = 16;
+/// The most contacts followed at once.
+pub const MAX_CONTACTS: usize = 32;
+/// The most touches the platform names with a source in one frame.
+pub const MAX_TOUCH_SOURCES: usize = 32;
+/// The largest coordinate, in points, a position may have.
+const MAX_COORD: f32 = 1.0e6;
+/// The largest contact width or height, in points.
+const MAX_CONTACT: f32 = 1.0e4;
+
+/// What made the input. Kept as the platform said: a pen is never turned into a mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    Mouse,
+    /// A pen's tip (or its barrel buttons).
+    Pen,
+    /// A pen's eraser end, or its eraser button held.
+    Eraser,
+    Touch,
+    /// The platform did not say.
+    Unknown,
+}
+
+/// What happened to the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// A button went down or a contact touched.
+    Down,
+    /// It moved, held or hovering.
+    Move,
+    /// A button was let go or a contact lifted.
+    Up,
+    /// The platform took the contact back (a system gesture, a lost capture): no `Up` follows.
+    Cancel,
+    /// A hovering pointer came over the canvas.
+    Enter,
+    /// It left the canvas.
+    Leave,
+}
+
+/// A pen's angle, both ways the platforms report it. Each part is `None` when the platform
+/// didn't say.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tilt {
+    /// Degrees from the screen's normal toward +x, -90..=90.
+    pub x: Option<f32>,
+    /// Degrees from the screen's normal toward +y (down the screen), -90..=90.
+    pub y: Option<f32>,
+    /// Radians between the pen and the screen, 0 (flat) ..= pi/2 (upright).
+    pub altitude: Option<f32>,
+    /// Radians around the screen's normal from +x, 0..2 pi.
+    pub azimuth: Option<f32>,
+}
+
+/// Where the pointer was and how it touched, at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sample {
+    /// In canvas points (egui's coordinates).
+    pub pos: Pos2,
+    /// Seconds on the platform's own monotonic clock.
+    pub time: f64,
+    /// 0..=1; `None` when the device has no pressure (a mouse, most touchscreens).
+    pub pressure: Option<f32>,
+    /// A pen barrel's wheel or finger pressure, -1..=1.
+    pub tangential_pressure: Option<f32>,
+    pub tilt: Tilt,
+    /// Degrees of rotation about the pen's own axis, 0..360.
+    pub twist: Option<f32>,
+    /// The contact's width and height in points.
+    pub contact: Option<Vec2>,
+}
+
+/// One pointer event from the platform.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointerEvent {
+    pub source: Source,
+    /// The platform's id for this pointer, stable from its `Down` to its `Up`.
+    pub id: i64,
+    /// The platform's primary pointer of its kind (the first finger, the mouse).
+    pub is_primary: bool,
+    pub phase: Phase,
+    /// The buttons held now, as a bitmask: 1 primary (or the pen's tip), 2 secondary, 4 middle,
+    /// 8 back, 16 forward, 32 the pen's eraser.
+    pub buttons: u16,
+    /// The button that changed for `Down` and `Up` (0 primary, 1 middle, 2 secondary, 3 back,
+    /// 4 forward, 5 eraser), as the web numbers them.
+    pub button: Option<u8>,
+    /// The event happened on the app's canvas (not on other page content or outside the window).
+    pub on_canvas: bool,
+    /// The event's own sample.
+    pub sample: Sample,
+    /// Samples the platform joined into this event since the last one, oldest first.
+    pub coalesced: Vec<Sample>,
+    /// Where the platform expects the pointer next, soonest first.
+    pub predicted: Vec<Sample>,
+}
+
+impl PointerEvent {
+    /// A plain event with no detail beyond position and time, for platforms and tests that have
+    /// nothing more.
+    pub fn new(source: Source, id: i64, phase: Phase, pos: Pos2, time: f64) -> Self {
+        Self {
+            source,
+            id,
+            is_primary: true,
+            phase,
+            buttons: 0,
+            button: None,
+            on_canvas: true,
+            sample: Sample { pos, time, ..Default::default() },
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+        }
+    }
+
+    /// The pen's tip or its eraser.
+    pub fn is_pen(&self) -> bool {
+        matches!(self.source, Source::Pen | Source::Eraser)
+    }
+}
+
+fn clamp_opt(v: Option<f32>, lo: f32, hi: f32) -> Option<f32> {
+    v.filter(|v| v.is_finite()).map(|v| v.clamp(lo, hi))
+}
+
+impl Sample {
+    /// The sample with hostile values made safe; `None` when its position is not usable.
+    pub fn sanitized(self) -> Option<Self> {
+        let finite = self.pos.is_finite() && self.pos.x.abs() <= MAX_COORD && self.pos.y.abs() <= MAX_COORD;
+        if !finite {
+            return None;
+        }
+        let tau = std::f32::consts::TAU;
+        Some(Self {
+            pos: self.pos,
+            time: if self.time.is_finite() { self.time } else { 0.0 },
+            pressure: clamp_opt(self.pressure, 0.0, 1.0),
+            tangential_pressure: clamp_opt(self.tangential_pressure, -1.0, 1.0),
+            tilt: Tilt {
+                x: clamp_opt(self.tilt.x, -90.0, 90.0),
+                y: clamp_opt(self.tilt.y, -90.0, 90.0),
+                altitude: clamp_opt(self.tilt.altitude, 0.0, std::f32::consts::FRAC_PI_2),
+                azimuth: self.tilt.azimuth.filter(|a| a.is_finite()).map(|a| a.rem_euclid(tau)),
+            },
+            twist: self.twist.filter(|t| t.is_finite()).map(|t| t.rem_euclid(360.0)),
+            contact: self.contact.filter(|c| c.is_finite()).map(|c| Vec2::new(c.x.clamp(0.0, MAX_CONTACT), c.y.clamp(0.0, MAX_CONTACT))),
+        })
+    }
+}
+
+impl PointerEvent {
+    /// The event with hostile values made safe and its samples capped; `None` when its own
+    /// position is not usable. Unusable coalesced or predicted samples are left out.
+    pub fn sanitized(mut self) -> Option<Self> {
+        self.sample = self.sample.sanitized()?;
+        self.button = self.button.filter(|b| *b <= 31);
+        self.coalesced = self.coalesced.into_iter().filter_map(Sample::sanitized).take(MAX_SAMPLES).collect();
+        self.predicted = self.predicted.into_iter().filter_map(Sample::sanitized).take(MAX_PREDICTED).collect();
+        Some(self)
+    }
+}
+
+/// What the platform said about the pointers since the last frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PointerFrame {
+    pub events: Vec<PointerEvent>,
+    /// egui touches (by the id eframe gave them) whose source the platform named. Safari sends
+    /// touch events for an Apple Pencil (`touchType: "stylus"`) as well as its pen pointer events,
+    /// and eframe hands those on as egui touches.
+    pub touch_sources: Vec<(egui::TouchId, Source)>,
+    /// Every contact was lost (the window lost the focus, the page was hidden): none of them will
+    /// be heard lifted.
+    pub lost: bool,
+    /// Events left out because the frame was full.
+    pub dropped: u32,
+}
+
+impl PointerFrame {
+    /// Add an event, sanitized; returns whether it was kept.
+    pub fn push(&mut self, event: PointerEvent) -> bool {
+        let Some(event) = event.sanitized() else {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        };
+        let room = if event.phase == Phase::Move { MAX_EVENTS } else { MAX_EVENTS + MAX_STATE_EVENTS };
+        if self.events.len() >= room {
+            self.dropped = self.dropped.saturating_add(1);
+            // A contact's end that doesn't fit must not leave the contact reported down: every
+            // contact is let go instead, as when the window loses the focus.
+            if matches!(event.phase, Phase::Up | Phase::Cancel) {
+                self.lost = true;
+            }
+            return false;
+        }
+        self.events.push(event);
+        true
+    }
+
+    /// Name the source of an egui touch.
+    pub fn note_touch_source(&mut self, id: egui::TouchId, source: Source) {
+        if self.touch_sources.len() < MAX_TOUCH_SOURCES && !self.touch_sources.iter().any(|(t, _)| *t == id) {
+            self.touch_sources.push((id, source));
+        }
+    }
+
+    /// Nothing happened.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.touch_sources.is_empty() && !self.lost
+    }
+}
+
+/// A contact that is down now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Contact {
+    pub source: Source,
+    pub id: i64,
+    /// Where it went down.
+    pub start: Pos2,
+    /// Its latest sample.
+    pub last: Sample,
+    /// It went down on the canvas.
+    pub on_canvas: bool,
+}
+
+/// The pointers as the platform reports them, followed from frame to frame.
+#[derive(Clone, Debug, Default)]
+pub struct Pointers {
+    contacts: Vec<Contact>,
+    /// The pen tip that pressed the primary button on the canvas, until it lifts.
+    pen_contact: Option<i64>,
+    /// The latest hovering or held pointer's source, for tools that change with it.
+    latest: Option<(Source, Pos2)>,
+    /// This frame's events, kept for tools to read.
+    frame: PointerFrame,
+}
+
+impl Pointers {
+    /// The contacts down now.
+    pub fn contacts(&self) -> &[Contact] {
+        &self.contacts
+    }
+
+    /// A pen tip is on the screen now.
+    pub fn pen_down(&self) -> bool {
+        self.pen_contact.is_some() || self.contacts.iter().any(|c| c.source == Source::Pen)
+    }
+
+    /// The source and position of the latest pointer event, hovering or held.
+    pub fn latest(&self) -> Option<(Source, Pos2)> {
+        self.latest
+    }
+
+    /// This frame's events.
+    pub fn frame(&self) -> &PointerFrame {
+        &self.frame
+    }
+
+    /// Take in a frame's pointer events and work out what Pencil mode and the click logic need
+    /// to know about this frame's taps. `events` is egui's input for the frame so far: a pen's
+    /// lift is matched to the primary release eframe made for it.
+    pub fn begin_frame(&mut self, frame: PointerFrame, events: &[Event]) -> PlatformTaps {
+        let mut taps = PlatformTaps::default();
+        let mut pen_lift = None;
+        let mut pen_seen = false;
+        for e in &frame.events {
+            let pos = e.sample.pos;
+            if e.phase != Phase::Leave {
+                self.latest = Some((e.source, pos));
+            }
+            pen_seen |= e.source == Source::Pen && e.phase == Phase::Down && e.button == Some(0) && e.on_canvas;
+            match e.phase {
+                Phase::Down => {
+                    if e.source == Source::Touch && e.on_canvas {
+                        taps.finger_down = Some(pos);
+                    }
+                    if e.source == Source::Pen && e.button == Some(0) && e.on_canvas {
+                        self.pen_contact = Some(e.id);
+                        taps.pen_press = Some(pos);
+                    }
+                    let first_press = !self.contacts.iter().any(|c| same(c, e));
+                    if first_press && self.contacts.len() < MAX_CONTACTS {
+                        self.contacts.push(Contact { source: e.source, id: e.id, start: pos, last: e.sample, on_canvas: e.on_canvas });
+                    }
+                }
+                Phase::Move => {
+                    if let Some(c) = self.contacts.iter_mut().find(|c| same(c, e)) {
+                        c.last = e.sample;
+                    }
+                    // The tip lifted while a barrel button stays held: browsers report a change
+                    // within a chord as a move.
+                    if e.is_pen() && self.pen_contact == Some(e.id) && e.buttons & 1 == 0 {
+                        self.pen_contact = None;
+                        pen_lift = Some(pos);
+                    }
+                }
+                Phase::Up => {
+                    if e.is_pen() && self.pen_contact == Some(e.id) && (e.button == Some(0) || e.buttons & 1 == 0) {
+                        self.pen_contact = None;
+                        pen_lift = Some(pos);
+                    }
+                    // A mouse or pen lets go of one button of several: the contact stays while any is held.
+                    if e.buttons == 0 || e.source == Source::Touch {
+                        self.contacts.retain(|c| !same(c, e));
+                    }
+                }
+                Phase::Cancel => {
+                    if self.pen_contact == Some(e.id) {
+                        self.pen_contact = None;
+                        pen_lift = None;
+                    }
+                    self.contacts.retain(|c| !same(c, e));
+                }
+                Phase::Enter | Phase::Leave => {}
+            }
+        }
+        // After the events, so a press heard before the loss can't bring its contact back.
+        if frame.lost {
+            self.contacts.clear();
+            self.pen_contact = None;
+            pen_lift = None;
+            pen_seen = false;
+            taps.pen_press = None;
+            taps.lost = true;
+        }
+        taps.pen_release = pen_lift.and_then(|at| matched_release(at, events));
+        taps.pen_down = self.pen_contact.is_some() || pen_seen;
+        taps.stylus = frame.touch_sources.iter().filter(|(_, s)| matches!(s, Source::Pen | Source::Eraser)).map(|(id, _)| *id).collect();
+        self.frame = frame;
+        taps
+    }
+}
+
+/// Whether a contact and an event are the same pointer: the same id from the same kind of device
+/// (a pen's tip and its eraser button are one pen).
+fn same(c: &Contact, e: &PointerEvent) -> bool {
+    let kind = |s: Source| if matches!(s, Source::Eraser) { Source::Pen } else { s };
+    c.id == e.id && kind(c.source) == kind(e.source)
+}
+
+/// The frame's last primary release when it is near the pen's lift at `at`: that release is the
+/// pen's. Safari reports an Apple Pencil's lift twice (`pointerup` and `touchend`), a few points
+/// apart, and eframe makes a release of each.
+fn matched_release(at: Pos2, events: &[Event]) -> Option<Pos2> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        })
+        .filter(|pos| crate::pencil::is_pen_release(Some(at), *pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Modifiers, pos2, vec2};
+
+    const P: Pos2 = Pos2::new(10.0, 20.0);
+
+    fn release(pos: Pos2) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }
+    }
+
+    fn pen(id: i64, phase: Phase, pos: Pos2, buttons: u16, on_canvas: bool) -> PointerEvent {
+        let button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
+        PointerEvent { buttons, button, on_canvas, ..PointerEvent::new(Source::Pen, id, phase, pos, 0.0) }
+    }
+
+    fn frame(events: Vec<PointerEvent>) -> PointerFrame {
+        let mut f = PointerFrame::default();
+        for e in events {
+            f.push(e);
+        }
+        f
+    }
+
+    /// Positions that are not numbers drop the event; every other number is clamped to its range
+    /// and coalesced and predicted samples are capped.
+    #[test]
+    fn hostile_values_are_dropped_or_clamped() {
+        let mut f = PointerFrame::default();
+        assert!(!f.push(PointerEvent::new(Source::Pen, 1, Phase::Move, pos2(f32::NAN, 0.0), 0.0)));
+        assert!(!f.push(PointerEvent::new(Source::Pen, 1, Phase::Move, pos2(1.0e9, 0.0), 0.0)));
+        let wild = Sample {
+            pos: P,
+            time: f64::NAN,
+            pressure: Some(7.0),
+            tangential_pressure: Some(f32::NEG_INFINITY),
+            tilt: Tilt { x: Some(400.0), y: Some(-400.0), altitude: Some(-1.0), azimuth: Some(-1.0) },
+            twist: Some(725.0),
+            contact: Some(vec2(-3.0, 1.0e9)),
+        };
+        let mut e = PointerEvent::new(Source::Pen, 1, Phase::Move, P, 0.0);
+        e.sample = wild;
+        e.button = Some(200);
+        e.coalesced = vec![wild; 500];
+        e.coalesced.push(Sample { pos: pos2(f32::INFINITY, 0.0), ..wild });
+        e.predicted = vec![wild; 500];
+        assert!(f.push(e));
+        let kept = &f.events[0];
+        let s = kept.sample;
+        assert_eq!(s.time, 0.0);
+        assert_eq!(s.pressure, Some(1.0));
+        assert_eq!(s.tangential_pressure, None);
+        assert_eq!((s.tilt.x, s.tilt.y, s.tilt.altitude), (Some(90.0), Some(-90.0), Some(0.0)));
+        assert!(s.tilt.azimuth.is_some_and(|a| (0.0..std::f32::consts::TAU).contains(&a)));
+        assert_eq!(s.twist, Some(5.0));
+        assert_eq!(s.contact, Some(vec2(0.0, MAX_CONTACT)));
+        assert_eq!(kept.button, None);
+        assert_eq!(kept.coalesced.len(), MAX_SAMPLES);
+        assert_eq!(kept.predicted.len(), MAX_PREDICTED);
+        assert_eq!(f.dropped, 2);
+    }
+
+    /// A flood of moves fills the frame; a contact's start and end still get in, and the frame
+    /// never grows past its caps.
+    #[test]
+    fn a_flood_keeps_state_changes_within_the_caps() {
+        let mut f = PointerFrame::default();
+        for _ in 0..(MAX_EVENTS * 3) {
+            f.push(PointerEvent::new(Source::Touch, 1, Phase::Move, P, 0.0));
+        }
+        assert_eq!(f.events.len(), MAX_EVENTS);
+        assert!(f.push(PointerEvent::new(Source::Touch, 2, Phase::Down, P, 0.0)));
+        assert!(f.push(PointerEvent::new(Source::Touch, 2, Phase::Up, P, 0.0)));
+        for _ in 0..(MAX_STATE_EVENTS * 3) {
+            f.push(PointerEvent::new(Source::Touch, 3, Phase::Down, P, 0.0));
+        }
+        assert_eq!(f.events.len(), MAX_EVENTS + MAX_STATE_EVENTS);
+        assert!(!f.lost);
+        f.push(PointerEvent::new(Source::Touch, 3, Phase::Up, P, 0.0));
+        assert!(f.lost, "an end that doesn't fit lets every contact go, so none stays down");
+        for i in 0..100 {
+            f.note_touch_source(egui::TouchId(i), Source::Pen);
+        }
+        assert_eq!(f.touch_sources.len(), MAX_TOUCH_SOURCES);
+        let mut pointers = Pointers::default();
+        for i in 0..(MAX_CONTACTS as i64 * 4) {
+            let mut many = PointerFrame::default();
+            many.push(PointerEvent::new(Source::Touch, i, Phase::Down, P, 0.0));
+            pointers.begin_frame(many, &[]);
+        }
+        assert_eq!(pointers.contacts().len(), MAX_CONTACTS);
+    }
+
+    /// The pen's press and lift on the canvas become Pencil mode's taps; its lift is matched to
+    /// eframe's release, the last one when Safari reports two a few points apart.
+    #[test]
+    fn a_pen_tap_is_reported_from_the_stream() {
+        let mut p = Pointers::default();
+        let taps = p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true)]), &[]);
+        assert_eq!(taps.pen_press, Some(P));
+        assert!(taps.pen_down && p.pen_down());
+        let taps = p.begin_frame(frame(vec![pen(7, Phase::Move, P + vec2(1.0, 0.0), 1, true)]), &[]);
+        assert!(taps.pen_down && taps.pen_press.is_none());
+        let (up, end) = (pos2(197.0, 272.0), pos2(199.5, 274.0));
+        let taps = p.begin_frame(frame(vec![pen(7, Phase::Up, up, 0, true)]), &[release(up + vec2(40.0, 0.0))]);
+        assert_eq!(taps.pen_release, None, "a release far from the lift is not the pen's");
+        p.begin_frame(frame(vec![pen(8, Phase::Down, up, 1, true)]), &[]);
+        let taps = p.begin_frame(frame(vec![pen(8, Phase::Up, up, 0, true)]), &[release(up), Event::PointerGone, release(end)]);
+        assert_eq!(taps.pen_release, Some(end));
+        assert!(!taps.pen_down && !p.pen_down());
+    }
+
+    /// A pen press off the canvas, a cancelled contact, a lost window and another pen's lift are
+    /// never a pen tap.
+    #[test]
+    fn cancelled_or_foreign_pen_lifts_are_not_taps() {
+        let mut p = Pointers::default();
+        let taps = p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, false), pen(7, Phase::Up, P, 0, false)]), &[release(P)]);
+        assert_eq!((taps.pen_press, taps.pen_release), (None, None));
+        p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true)]), &[]);
+        let taps = p.begin_frame(frame(vec![pen(8, Phase::Up, P, 0, true)]), &[release(P)]);
+        assert_eq!(taps.pen_release, None);
+        let taps = p.begin_frame(frame(vec![pen(7, Phase::Cancel, P, 0, true)]), &[release(P)]);
+        assert_eq!(taps.pen_release, None);
+        assert!(!p.pen_down());
+        p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true)]), &[]);
+        let taps = p.begin_frame(PointerFrame { lost: true, ..Default::default() }, &[release(P)]);
+        assert!(!taps.pen_down && taps.pen_release.is_none() && taps.lost);
+        // A press heard just before the window lost the focus, in the same frame, is lost too.
+        let mut f = frame(vec![pen(7, Phase::Down, P, 1, true)]);
+        f.lost = true;
+        let taps = p.begin_frame(f, &[]);
+        assert!(!taps.pen_down && !p.pen_down() && p.contacts().is_empty());
+    }
+
+    /// Tip down, barrel button pressed, tip lifted, barrel let go: the browser reports the two
+    /// changes in the chord as moves. The tip's lift still ends the pen's contact.
+    #[test]
+    fn a_tip_lifted_within_a_chord_ends_the_contact() {
+        let mut p = Pointers::default();
+        p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true)]), &[]);
+        let chord = PointerEvent { buttons: 3, ..PointerEvent::new(Source::Pen, 7, Phase::Move, P, 0.0) };
+        p.begin_frame(frame(vec![chord]), &[]);
+        assert!(p.pen_down());
+        let lifted = PointerEvent { buttons: 2, ..PointerEvent::new(Source::Pen, 7, Phase::Move, P, 0.0) };
+        let taps = p.begin_frame(frame(vec![lifted]), &[release(P)]);
+        assert!(!taps.pen_down && taps.pen_release == Some(P));
+        let up = PointerEvent { buttons: 0, button: Some(2), ..PointerEvent::new(Source::Pen, 7, Phase::Up, P, 0.0) };
+        p.begin_frame(frame(vec![up]), &[]);
+        assert!(!p.pen_down() && p.contacts().is_empty());
+    }
+
+    /// A finger down on the canvas is reported once; stylus touches the platform named come
+    /// through as such.
+    #[test]
+    fn fingers_and_stylus_touches_are_reported() {
+        let mut p = Pointers::default();
+        let finger = PointerEvent::new(Source::Touch, 3, Phase::Down, P, 0.0);
+        let mut f = frame(vec![finger.clone()]);
+        f.note_touch_source(egui::TouchId(9), Source::Pen);
+        f.note_touch_source(egui::TouchId(10), Source::Touch);
+        let taps = p.begin_frame(f, &[]);
+        assert_eq!(taps.finger_down, Some(P));
+        assert_eq!(taps.stylus, vec![egui::TouchId(9)]);
+        assert_eq!(p.begin_frame(PointerFrame::default(), &[]).finger_down, None);
+        let off = PointerEvent { on_canvas: false, ..finger };
+        assert_eq!(p.begin_frame(frame(vec![off]), &[]).finger_down, None);
+    }
+
+    /// The source is kept as the platform said: a mouse stays a mouse, a pen a pen, an eraser an
+    /// eraser, and the latest one is known for tools.
+    #[test]
+    fn the_source_is_never_normalized() {
+        let mut p = Pointers::default();
+        for source in [Source::Mouse, Source::Pen, Source::Eraser, Source::Touch, Source::Unknown] {
+            let taps = p.begin_frame(frame(vec![PointerEvent::new(source, 1, Phase::Move, P, 0.0)]), &[]);
+            assert_eq!(p.latest(), Some((source, P)));
+            assert_eq!(p.frame().events[0].source, source);
+            assert_eq!(taps, PlatformTaps::default(), "hovering taps nothing");
+        }
+        let mut eraser = pen(4, Phase::Down, P, 32, true);
+        eraser.source = Source::Eraser;
+        eraser.button = Some(5);
+        let taps = p.begin_frame(frame(vec![eraser]), &[]);
+        assert!(taps.pen_press.is_none(), "the eraser is not the pen's tip");
+    }
+}

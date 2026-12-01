@@ -268,6 +268,9 @@ fn origin(
                     remap(datum)?;
                 }
             }
+            solidcraft_doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } => {
+                datum_side(inner, occurrences, doc)?;
+            }
             _ => {}
         }
         Some(())
@@ -278,6 +281,9 @@ fn origin(
     datum_side(&mut out.snap, occurrences, doc)?;
     if let Some(feature) = out.snap.secondary_axis_feature_mut() {
         *feature = *features.get(feature)?;
+    }
+    if let Some(sketch) = out.snap.sketch_feature_mut() {
+        *sketch = *features.get(sketch)?;
     }
     for face in out.snap.face_names_mut() {
         *face = face_name(face, features, bodies)?;
@@ -357,7 +363,17 @@ pub(super) fn clone_assembly_with_joint_ids(
     let mut joint_names = a.joints.iter().map(|j| j.name.clone()).collect();
     let mut joints = BTreeMap::new();
     let mut touched_joints = BTreeSet::new();
-    for old in &source.assembly.joints {
+    // The joints a flexible occurrence of a linked subassembly has from its linked design, and
+    // its pose, are that link's: a copy that is no occurrence of the link is rigid, as the
+    // linked design was saved.
+    let linked: BTreeSet<u64> = source
+        .links
+        .values()
+        .filter_map(|link| link.tree.as_ref())
+        .flat_map(|tree| tree.flexible.values())
+        .flat_map(|joints| joints.values().copied())
+        .collect();
+    for old in source.assembly.joints.iter().filter(|old| !linked.contains(&old.id)) {
         if !occurrences.contains_key(&old.a.occurrence) && !occurrences.contains_key(&old.b.occurrence) {
             continue;
         }

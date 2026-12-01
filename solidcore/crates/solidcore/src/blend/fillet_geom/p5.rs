@@ -102,8 +102,9 @@
 //!   [`BlendFailure::Defect`] whose reason (one of the named `const`s at the end of the
 //!   file) says why, built where it happens (its origin is that file and line) and keeping
 //!   upstream's status for the goldens: `SM_ERR_NULL_POINTER` for a `NER`, `SM_ERR`
-//!   otherwise. A curved support at a bevel's split end, which is cut by a plane, is a
-//!   refusal at the face ([`BlendFailure::SplitEndSupportNotPlanar`],
+//!   otherwise. A bevel's split end on a curved support is cut by that face's own
+//!   surface; a side edge with one end off that face is a refusal at the face
+//!   ([`BlendFailure::SplitEndSupportNotPlanar`],
 //!   [`crate::error::ErrorKind::SplitEndNotPlanar`]). A kind of the body's geometry the
 //!   routine cannot handle is an unsupported kind at that face or edge
 //!   ([`crate::error::ErrorKind::Unsupported`]): an extended edge's face whose surface has no
@@ -150,6 +151,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -425,7 +427,7 @@ fn may_meet_tangentially(
         return Ok(true);
     }
     let cos = (n1.dot(n2) / (l1 * l2)).abs().min(1.0);
-    Ok(crate::math::rad_to_deg(cos.acos()) <= bound_deg)
+    Ok(crate::math::rad_to_deg(det::acos(cos)) <= bound_deg)
 }
 const OP_MAKE_EDGE: &str = "blend::fillet_geom::p5::FilletBrep::make_fillet_edge";
 const OP_COPY: &str = "blend::fillet_geom::p5::FilletBrep::copy_fillet_geom";
@@ -615,6 +617,7 @@ pub(crate) fn turned_back_arc(
             skip_two_pnts_intersection: false,
             ref_point: None,
             closed_by_start_direction: true,
+            heading_side_only: false,
         },
     )?
     .curve_3d;
@@ -834,38 +837,47 @@ impl FilletBrep {
         Ok((start, end))
     }
 
+    /// Whether fillet edge `e` runs along an extended edge (`SM_FE_ON_EXTEND_EDGE`) from a
+    /// vertex not yet placed: a rail's end on the end face's surface
+    /// (`SM_FV_RAIL_X_EXTENDED_EDGEUSE`), which [`Self::calc_rail_int_end_surface`] places
+    /// only once the blend is traced. Its curve cannot be computed before then.
+    ///
+    /// # Errors
+    /// `SM_ERR_NULL_POINTER` for an edge without both vertices; those of the lookups.
+    pub(crate) fn extended_edge_awaits_rail(&self, e: EdgeId) -> Result<bool> {
+        if self.fillet_edge(e)?.fillet_edge_type() != FilletEdgeType::OnExtendEdge {
+            return Ok(false);
+        }
+        let (start, end) = self.edge_ends(e, OP_EXT_EDGE)?;
+        for v in [start, end] {
+            let fv = self.fillet_vertex(v)?;
+            if !fv.is_processed()
+                && fv.fillet_vertex_type() == FilletVertexType::RailXExtendedEdgeuse
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// `pEdgeuse->SetUVCurve(pCurve)` with its defaults.
     fn set_uv(&mut self, eu: EdgeuseId, curve: Option<Curve>) -> Result<()> {
         self.set_edgeuse_uv_curve(eu, curve, false, true)
     }
 
-    /// The remaining rail of a split bevel end, and its geometry. The side-gap cut
-    /// uses the plane through the corner, its side edge and this rail end, so the
-    /// support must be planar for that cut to remain exactly on the support.
-    fn planar_split_end_rail(
-        &self,
-        k: &Kernel,
-        v: VertexId,
-        target: &Brep,
-    ) -> Result<(EdgeId, FilletGeomId)> {
+    /// The remaining rail of a split bevel end, and its geometry. The end sits on a
+    /// support face; the side cut stays on that face whether it is planar (the plane
+    /// through the corner) or curved (the face's own surface, see
+    /// [`FilletBrep::curved_split_end_support`]).
+    fn split_end_rail(&self, v: VertexId, target: &Brep) -> Result<(EdgeId, FilletGeomId)> {
         let Some(EntityRef::Face(face)) = self.fillet_vertex(v)?.point_class_object() else {
             return Err(broken_link(OP_INT_FILLET, SPLIT_END_OFF_FACE));
         };
-        let support = target
+        target
             .face(face)?
             .surface
             .as_ref()
             .ok_or_else(|| broken_link(OP_INT_FILLET, SUPPORT_NO_SURFACE))?;
-        if crate::blend::fillet_cliff_overflow::plane_of(k, support)?.is_none() {
-            // the split end's cut is a plane through the corner, which stays on the support
-            // only where the support is that plane: a fact of the body's support face
-            return Err(Failure::new(
-                OP_INT_FILLET,
-                BlendFailure::SplitEndSupportNotPlanar { face },
-            )
-            .at(EntityRef::Face(face))
-            .into_error());
-        }
         let mut rail = None;
         for incident in vertex::edges(self.brep(), v, None)? {
             if self.fillet_edge(incident)?.fillet_edge_type() == FilletEdgeType::Rail
@@ -881,6 +893,49 @@ impl FilletBrep {
             .or(self.eu_geom(mate)?)
             .ok_or_else(|| broken_link(OP_INT_FILLET, EU_NO_GEOM))?;
         Ok((rail, own))
+    }
+
+    /// The curved face a split end of a side edge sits on: the face the side curve
+    /// must stay on (#23831). None where no end is classified on a curved face (the
+    /// plane through the corner then holds the curve).
+    ///
+    /// # Errors
+    ///
+    /// A refusal at the face ([`BlendFailure::SplitEndSupportNotPlanar`]) when an end
+    /// of the edge is off that curved face; those of the face queries.
+    fn curved_split_end_support(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        ends: [VertexId; 2],
+        tol: f64,
+    ) -> Result<Option<FaceId>> {
+        for v in ends {
+            let Some(EntityRef::Face(face)) = self.fillet_vertex(v)?.point_class_object() else {
+                continue;
+            };
+            let Some(surface) = target.face(face)?.surface.as_ref() else {
+                continue;
+            };
+            if crate::blend::fillet_cliff_overflow::plane_of(k, surface)?.is_some() {
+                continue;
+            }
+            for end in ends {
+                let point = self.vertex_point(end)?;
+                if crate::query::face::p1::point_on_face(k, target, face, point, tol)?.is_none() {
+                    // neither the plane through the corner nor the face's own surface
+                    // holds the side curve: a fact of the body's support face
+                    return Err(Failure::new(
+                        OP_SIDE,
+                        BlendFailure::SplitEndSupportNotPlanar { face },
+                    )
+                    .at(EntityRef::Face(face))
+                    .into_error());
+                }
+            }
+            return Ok(Some(face));
+        }
+        Ok(None)
     }
 
     /// A bevel whose two side-edge rail crossings both split has no known end of its
@@ -925,7 +980,7 @@ impl FilletBrep {
         let angle_tol = smin(fs1.ang_tol_rad, fs2.ang_tol_rad);
         let mut points = [self.vertex_point(start)?, self.vertex_point(end)?];
         for (v, point) in [start, end].into_iter().zip(points.iter_mut()) {
-            let (rail, own) = self.planar_split_end_rail(k, v, target)?;
+            let (rail, own) = self.split_end_rail(v, target)?;
             let opposite = if own == g1 {
                 &s2
             } else if own == g2 {
@@ -1313,6 +1368,8 @@ impl FilletBrep {
         let mut surface1: Surface;
         // the other geometry, its solver's tolerance and its fillet surface, together
         let mut second: Option<(FilletGeomId, f64, Surface)> = None;
+        // the round the section runs across short of its end (#23151)
+        let mut crossed: Option<FilletGeomId> = None;
         let tol: f64;
         if let Some(g1) = g1 {
             let sid1 = self.geom(g1)?.fillet_solver();
@@ -1386,7 +1443,7 @@ impl FilletBrep {
                         };
                         let solvers = [solver_of(g1)?, solver_of(g2)?];
                         // fork 9b7cd48 passes this on (SER)
-                        super::p1::examine_n_fix_fillet_geoms_with_solvers(
+                        crossed = super::p1::examine_n_fix_fillet_geoms_with_solvers(
                             k,
                             self,
                             g1,
@@ -1434,6 +1491,21 @@ impl FilletBrep {
             surface1_face = Some(orig_face);
             tol = crate::topology::face::p2::tolerance(target.brep(), orig_face)?;
         }
+
+        // Not upstream (#23151): the section is the end row of one round and runs across
+        // the other. Its curve is the first one's, so that round is taken first whichever
+        // use of the edge is the primary one; the other's trim is the curve lifted onto it.
+        let (prim, mate, g1, g2, tol) = match (crossed, g1, second.as_mut()) {
+            (Some(across), Some(first), Some((other, other_tol, other_surface)))
+                if across == first =>
+            {
+                std::mem::swap(&mut surface1, other_surface);
+                let owner = std::mem::replace(other, first);
+                let owner_tol = std::mem::replace(other_tol, tol);
+                (mate, prim, Some(owner), Some(first), owner_tol)
+            }
+            _ => (prim, mate, g1, g2, tol),
+        };
 
         // Drop start & end points onto pFilletSurface1, then join them with a uv-curve
         let mut create_two_boundary_curves = false;
@@ -1512,17 +1584,39 @@ impl FilletBrep {
 
         // See if we need to add side curve for the other solver
         if let Some((g2, tol, surface2)) = second {
-            let uv = super::p4::create_uv_curve(
-                k,
-                self,
-                start_fv,
-                end_fv,
-                false,
-                &surface2,
-                50.0 * tol,
-            )?;
-            // the duplicate 3D curve and an unexpected second UV curve are deleted
-            self.set_uv(mate, uv.uv_curve1)?;
+            let trim = if crossed == Some(g2) {
+                // Not upstream (#23151): two vertices do not say where the section runs
+                // between them on a round it crosses; the edge's own curve does
+                let section = self
+                    .brep()
+                    .edge(e)?
+                    .curve
+                    .clone()
+                    .ok_or_else(|| broken_link(OP_CROSS, SECTION_NO_CURVE))?;
+                let lifted = crate::blend::blend_corner::proved_trim::lifted_trim(
+                    k, &surface2, &section, tol,
+                )?
+                .ok_or(SolidError::Unsupported {
+                    operation: OP_CROSS,
+                    reason: "two rounds that meet at a corner apart by more than the \
+                             tolerance: the section they share is not proved to lie on \
+                             the round it runs across",
+                })?;
+                Some(lifted)
+            } else {
+                let uv = super::p4::create_uv_curve(
+                    k,
+                    self,
+                    start_fv,
+                    end_fv,
+                    false,
+                    &surface2,
+                    50.0 * tol,
+                )?;
+                // the duplicate 3D curve and an unexpected second UV curve are deleted
+                uv.uv_curve1
+            };
+            self.set_uv(mate, trim)?;
             self.geom_mut(g2)?.add_side_fillet_edgeuse(mate);
         } else if g2.is_none() {
             self.rolled_piece_side_curve(k, mate, g1, start_fv, end_fv, resolve)?;
@@ -1736,6 +1830,26 @@ impl FilletBrep {
                             });
                         (orig, id)
                     }
+                } else if let Some(face) =
+                    self.curved_split_end_support(k, target, [start_fv, end_fv], approx_tol)?
+                {
+                    // Not upstream (#23831): a split end on a curved support face. The
+                    // plane through the corner leaves that face between the edge's ends,
+                    // so the side curve is the fillet's crossing with the face's own
+                    // surface, which both ends lie on
+                    let own = target
+                        .face(face)?
+                        .surface
+                        .as_ref()
+                        .map(exact_surface)
+                        .transpose()?;
+                    let id = own
+                        .as_ref()
+                        .map(|_| ExecutiveErrorObject::TargetFaceSurface {
+                            face,
+                            extended: false,
+                        });
+                    (own, id)
                 } else {
                     // endFace->Surface = plane through corner->OriginalVertex,
                     // edge->EndPoints
@@ -3239,7 +3353,11 @@ impl FilletBrep {
         let mut rails: Vec<EdgeId> = vec![rail];
         rails.extend([geom.rail(0), geom.rail(1)].into_iter().flatten());
         rails.extend(geom.other_rails1.iter().chain(&geom.other_rails2));
-        let mut uses = geom.side_eus.clone();
+        let side = geom.side_eus.clone();
+        let mut uses = side.clone();
+        // (a side curve's pseudo edge use has no loop use, so no face: its UV curve is on the
+        // fillet surface, where its end move is judged, #21226)
+        let fillet_surface = geom.fillet_surface(None)?.map(exact_surface).transpose()?;
         for &eu in &geom.ref_eus {
             if !uses.contains(&eu) {
                 uses.push(eu);
@@ -3265,10 +3383,24 @@ impl FilletBrep {
                 // a closed edge at v, or one not at v
                 _ => continue,
             };
+            // (the move judged on the use's face's surface too, #21226)
+            let surface = match crate::topology::face::p2::edgeuse_surface_copy(self.brep(), eu)? {
+                Some(s) => Some(s),
+                None if side.contains(&eu) => {
+                    fillet_surface.as_ref().map(exact_surface).transpose()?
+                }
+                None => None,
+            };
             let Some(curve) = self.brep_mut().edgeuse_mut(eu)?.uv_trim_curve.as_mut() else {
                 continue;
             };
-            crate::topology::face::p2::edit_uv_end_point(k, curve, uv, edit_start)?;
+            crate::topology::face::p2::edit_uv_end_point(
+                k,
+                curve,
+                uv,
+                edit_start,
+                surface.as_ref(),
+            )?;
         }
         Ok(())
     }
@@ -3995,6 +4127,84 @@ mod tests {
         (fb, ids)
     }
 
+    /// #21226 review: a side curve's pseudo edge use has no loop use, so no face to read a
+    /// surface from; its UV curve is on the fillet surface, and the end move that follows the
+    /// rail's end is judged there. On a fillet surface `(u, 100 v, 0)` a two-piece trim (end
+    /// legs 4e-5, then 0.0156) whose start moves by a 32nd of its end leg across it: in (u, v)
+    /// alone the start control point moves alone; judged on the fillet surface the move is
+    /// spread to the first control point past the short piece, as `spread_end_move` spreads
+    /// it on that surface.
+    #[test]
+    fn a_side_curves_end_move_is_judged_on_the_fillet_surface() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::topology::edge::primary_edgeuse;
+        let k = kernel();
+        let (mut fb, v) = fb_with_points(
+            &k,
+            &[
+                Point3::ZERO,
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            ],
+        );
+        let g = fb.add_geom(FilletGeom::new(&k, None, FilletGeomType::Default).unwrap());
+        fb.geom_mut(g)
+            .unwrap()
+            .set_fillet_surface(Some(Surface::from(Plane::new(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec2::new(1.0, 100.0),
+                &Extent2d::from_bounds(-1.0, -1.0, 1.0, 1.0),
+            ))));
+        let side = fb.make_fillet_edge(Some(v[0]), Some(v[1]), None).unwrap();
+        let rail = fb.make_fillet_edge(Some(v[2]), Some(v[3]), None).unwrap();
+        let eu = primary_edgeuse(fb.brep(), side).unwrap().unwrap();
+        assert!(
+            crate::topology::face::p2::edgeuse_surface_copy(fb.brep(), eu)
+                .unwrap()
+                .is_none()
+        );
+        let (s, l) = (4e-5, 0.0156);
+        let mut x = vec![0.0];
+        for leg in [s, s, s, l, l, l] {
+            x.push(x.last().unwrap() + leg);
+        }
+        let pw: Vec<CPoint> = x.iter().map(|&x| CPoint::new(x, 0.0, 0.0, NOW)).collect();
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.01, 1.0, 1.0, 1.0, 1.0];
+        let trim = Curve::from(BSplineCurve::from_data(2, 6, 10, 3, &pw, &knots).unwrap());
+        fb.set_uv(eu, Some(trim)).unwrap();
+        fb.geom_mut(g).unwrap().side_eus.push(eu);
+        let start_at_v0 = eu_vertex(fb.brep(), eu, "test").unwrap() == v[0];
+        let same = fb.brep().edgeuse(eu).unwrap().orientation == OrientType::Same;
+        assert!(start_at_v0 && same, "the use runs from v0 along its trim");
+        let gap = s / 32.0;
+        fb.end_curves_follow_rail_end(&k, g, rail, v[0], Point2::new(0.0, gap))
+            .unwrap();
+        let curve = fb
+            .brep()
+            .edgeuse(eu)
+            .unwrap()
+            .uv_trim_curve
+            .clone()
+            .unwrap();
+        let CurveKind::BSpline(c) = curve.kind() else {
+            panic!()
+        };
+        let p = c.control_polygon().unwrap().0;
+        let d_j = 3.0 * s + l;
+        for (i, d) in [0.0, s, 2.0 * s, 3.0 * s].into_iter().enumerate() {
+            assert!(
+                (p[i].y - gap * (1.0 - d / d_j)).abs() < 1e-18,
+                "{i}: {:?}",
+                p[i]
+            );
+        }
+        assert!(p[4..].iter().all(|q| q.y == 0.0), "{p:?}");
+    }
+
     /// The copies stand for upstream's pointers (`pFace->GetSurface()`,
     /// `GetFilletSurface()`), so they keep the surface's owner.
     #[test]
@@ -4189,12 +4399,13 @@ mod tests {
             .unwrap()
     }
 
-    /// A bevel's split end on a support that is not planar: the split end is cut by a plane,
-    /// so the construction is not built there. A refusal at the support face, no size
-    /// deciding it, keeping upstream's `SM_ERR`; a planar support passes the check (and
-    /// then fails on the missing rail, a defect).
+    /// A split end on a curved support is cut by that face's surface, so a side edge
+    /// whose other end is off the face cannot be built there: a refusal at the support
+    /// face, no size deciding it, keeping upstream's `SM_ERR`. A planar support keeps
+    /// the plane through the corner (and the rail search then fails on the missing
+    /// rail, a defect).
     #[test]
-    fn a_split_end_on_a_curved_support_is_refused_at_the_face() {
+    fn a_side_edge_leaving_a_curved_split_end_support_is_refused_at_the_face() {
         use crate::intersect::point_class::PointClassType;
         use crate::nurbs::b_spline_surface::BSplineSurface;
         let k = kernel();
@@ -4216,11 +4427,14 @@ mod tests {
         )
         .unwrap();
         let planar = face_with(&mut target, Surface::from(flat));
-        let (mut fb, v) = fb_with_points(&k, &[Point3::ZERO]);
+        // one end on the twisted face, the other far above it
+        let (mut fb, v) = fb_with_points(&k, &[Point3::ZERO, p(0.5, 0.5, 3.0)]);
         fb.fillet_vertex_mut(v[0])
             .unwrap()
             .set_point_class(PointClassType::Face, Some(EntityRef::Face(curved)));
-        let err = fb.planar_split_end_rail(&k, v[0], &target).unwrap_err();
+        let err = fb
+            .curved_split_end_support(&k, &mut target, [v[0], v[1]], 1e-3)
+            .unwrap_err();
         assert_eq!(
             err.blend_failure(),
             Some(&BlendFailure::SplitEndSupportNotPlanar { face: curved }),
@@ -4231,10 +4445,16 @@ mod tests {
         assert_eq!(err.upstream_status(), Some(SM_ERR));
         assert_eq!(err.entity(), Some(EntityRef::Face(curved)));
 
+        // a planar support keeps the plane through the corner
         fb.fillet_vertex_mut(v[0])
             .unwrap()
             .set_point_class(PointClassType::Face, Some(EntityRef::Face(planar)));
-        let err = fb.planar_split_end_rail(&k, v[0], &target).unwrap_err();
+        assert_eq!(
+            fb.curved_split_end_support(&k, &mut target, [v[0], v[1]], 1e-3)
+                .unwrap(),
+            None
+        );
+        let err = fb.split_end_rail(v[0], &target).unwrap_err();
         assert_eq!(
             failure(&err),
             (
@@ -4463,8 +4683,8 @@ mod tests {
         let t = seam_deg.to_radians();
         let frame = Axis2Placement::new(
             Point3::new(0.0, 0.0, 0.0),
-            Vec3::new(t.cos(), t.sin(), 0.0),
-            Vec3::new(-t.sin(), t.cos(), 0.0),
+            Vec3::new(det::cos(t), det::sin(t), 0.0),
+            Vec3::new(-det::sin(t), det::cos(t), 0.0),
         );
         let mut cylinder = Cone::create_canonical_cylinder(k, &frame, 10.0).unwrap();
         let mut domain = Extent2d::default();
@@ -4485,7 +4705,7 @@ mod tests {
     /// The point at `deg` degrees on the circle of [`boss_and_floor`].
     fn on_foot(deg: f64) -> Point3 {
         let t = deg.to_radians();
-        Point3::new(10.0 * t.cos(), 10.0 * t.sin(), 5.0)
+        Point3::new(10.0 * det::cos(t), 10.0 * det::sin(t), 5.0)
     }
 
     /// A turned-back rail's cap edge (`turned_back_arc`, not upstream) continues the foot edge
@@ -4543,7 +4763,7 @@ mod tests {
                             let p = curve
                                 .evaluate_point(&k, ivl.evaluate(f64::from(i) / f64::from(n)))
                                 .unwrap();
-                            let off = (p.x.hypot(p.y) - 10.0).abs().max((p.z - 5.0).abs());
+                            let off = (det::hypot(p.x, p.y) - 10.0).abs().max((p.z - 5.0).abs());
                             assert!(off <= 1e-9, "{what}: {p:?} off the circle by {off}");
                             length += p.distance(last);
                             last = p;

@@ -5,6 +5,7 @@ use serde_json::Value;
 use solidcore_record::Plane;
 use solidcraft_doc::{EmbossFace, PlaneRef, apply_point, apply_vector, mat_inverse, mat_mul};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::SketchPlane;
 
 pub(in crate::cmd) fn is_face(p: &Value) -> bool {
     p.get("plane").and_then(|plane| plane.get("face")).is_some()
@@ -97,6 +98,11 @@ const NO_SUCH_FACE: &str = "the selected planar face no longer exists; choose an
 /// index is retried after, told apart from every other by its type. Holds the refusal.
 struct NoSuchFace(crate::EngineError);
 
+/// A sketch on a face is built where the design has the face. On the copy that a flexible
+/// occurrence of a linked subassembly has in another pose than its linked design was saved in,
+/// that is not where the face is shown, so the sketch would not be on the face picked.
+const POSED: &str = "that face is inside a flexible occurrence of a linked subassembly that does not stand as its design has it: make the occurrence rigid (component.link_mode) first, or sketch in the linked design";
+
 fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode) -> Result<PlaneRef> {
     let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true)? {
         Ok(plane) => return Ok(plane),
@@ -113,6 +119,10 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
     Err(refused)
 }
 
+/// Finds the one planar face a pick names, among the placements that show it, and gives the
+/// plane to sketch on in the active component's frame: attached to the face, which it then
+/// follows, or with `fixed` as the plane is now. `internal` lets a face that cannot keep an
+/// attachment through without one, for `capture_internal` alone.
 fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index: bool) -> Result<std::result::Result<PlaneRef, NoSuchFace>> {
     let FacePickForm { point, fixed, body: requested_body, index: requested_index, path: requested_path } =
         face_pick_form(value).map_err(|why| bad(cmd, why))?;
@@ -132,8 +142,12 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
             .map(|occurrence| occurrence.component)
             .unwrap_or(0);
         let frame = EmbossFace::component_frame(&doc, component, &path)?;
+        if doc.path_is_posed(&path) {
+            return Err(bad(cmd, POSED));
+        }
         vec![(component, path, frame)]
     } else {
+        // Every placement, where the world shows it: the pick is a point on what is seen.
         crate::cmd::component::properties::placements(&doc, cmd)?
     };
     let mut by_component: std::collections::BTreeMap<u64, Vec<_>> = std::collections::BTreeMap::new();
@@ -145,6 +159,8 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
     let mut curved = false;
     // The first body whose faces the kernel could not be asked, for when no other body has the face.
     let mut unread: Option<String> = None;
+    // A flat face that a default placement cannot anchor: refused only when no other face is chosen.
+    let mut needs_fixed: Option<String> = None;
     let mut work = state.bodies.len().saturating_add(doc.occurrences.len());
     for (component, path, placement) in placements {
         let Some(bodies) = by_component.get(&component) else {
@@ -196,18 +212,43 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
                 if requested_index.is_some_and(|requested| requested != index) {
                     continue;
                 }
-                let Some(exact_plane) = (if fixed {
+                let known = if fixed {
                     body.body.planar_face(index).or_else(|| body.body.face_plane(index))
                 } else {
                     body.body.face_plane(index).or_else(|| body.body.planar_face(index))
-                }) else {
-                    curved = true;
-                    continue;
+                };
+                // A blend or a revolution the kernel finds flat is a plane too, as New Sketch's
+                // picker takes it (`Body::sketch_plane_of_face`); the other faces are as before.
+                let exact_plane = match known {
+                    Some(plane) => plane,
+                    None => match body.body.sketch_plane_of_face(index) {
+                        SketchPlane::Flat(plane) => {
+                            // A default placement anchors to the face's history, which a flat blend
+                            // or revolution gives no exact anchor for; a fixed plane takes the plane.
+                            if !fixed {
+                                needs_fixed
+                                    .get_or_insert_with(|| "this face is flat but has no exact plane it can follow; use a fixed plane".to_string());
+                                continue;
+                            }
+                            plane
+                        }
+                        SketchPlane::NotFlat => {
+                            curved = true;
+                            continue;
+                        }
+                        SketchPlane::Undecided => {
+                            unread.get_or_insert_with(|| "the kernel could not decide this face just now".to_string());
+                            continue;
+                        }
+                    },
                 };
                 let normal = exact_plane.normal();
                 let on_plane = exact_plane.origin;
                 if chosen.is_some() {
                     return Err(bad(cmd, "face point is ambiguous; pick an exact body and face index"));
+                }
+                if doc.path_is_posed(&path) {
+                    return Err(bad(cmd, POSED));
                 }
                 let relative = mat_mul(&author_inverse, &frame);
                 let normal = apply_vector(&relative, normal).normalized().ok_or_else(|| bad(cmd, "invalid planar face normal"))?;
@@ -224,6 +265,9 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
         }
     }
     let Some((body, index, path, plane)) = chosen else {
+        if let Some(message) = needs_fixed {
+            return Err(bad(cmd, message));
+        }
         if curved {
             return Err(bad(cmd, "the selected face is curved or is not an exact plane; choose a flat face or an explicit fixed plane"));
         }
@@ -263,10 +307,10 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
                 cmd,
                 "this face can't keep an attachment: its history can't tell it apart from other faces (an edit reshaped it, \
                  or more than one face could claim its name). \
-                 Pick another face, or use a fixed plane here (fixed:true), which won't follow later changes to the face",
+                 Pick another face, or use a fixed plane here (add \"fixed\": true to the face pick), which won't follow later changes to the face",
             ));
         }
-        Err(error) => return Err(bad(cmd, format!("{error}; choose a supported exact face or explicitly use fixed:true"))),
+        Err(error) => return Err(bad(cmd, format!("{error}; choose a supported exact face or add \"fixed\": true to the face pick"))),
     };
     Ok(Ok(PlaneRef::Face { plane, at, name, anchor }))
 }

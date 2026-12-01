@@ -1,7 +1,8 @@
 //! Profile picks survive recomputes (#30): picked by index, they are kept by the curves around
 //! them, so a face sketch whose projected outline is rebuilt still extrudes the same region.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
 use crate::Session;
@@ -94,7 +95,7 @@ fn a_lost_profile_is_an_error_not_another_pick() {
     // Delete the picked circle: the extrude fails with a message instead of taking the square.
     let sk = s.doc.find_feature("S").unwrap().id;
     let picked = match &s.doc.features.last().unwrap().kind {
-        solidcraft_doc::FeatureKind::Extrude { profiles: solidcraft_doc::ProfileSel::Curves { loops }, .. } => loops[0].clone(),
+        solidcraft_doc::FeatureKind::Extrude { profiles: solidcraft_doc::ProfileSel::Curves { loops, .. }, .. } => loops[0].clone(),
         k => panic!("{k:?}"),
     };
     run(&mut s, "sketch.edit", json!({"sketch": sk}));

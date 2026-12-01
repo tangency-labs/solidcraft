@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -817,6 +818,101 @@ fn motion_list_round_trips_key_units_through_motion_study() {
 }
 
 #[test]
+fn automatic_explode_preview_matches_saved_views_at_each_scale() {
+    let mut s = rail();
+    run(&mut s, "explode.create", json!({"name": "__preview", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.show", json!({"view": "__preview"}));
+    let doc = s.doc.clone();
+    let pending = s.pending_moves.clone();
+    let undo = s.undo.len();
+    let preview = s.prepare_automatic_explode().unwrap();
+    for scale in [0.0, 0.125, 1.0, 2.0] {
+        let mut copy = s.scratch();
+        let saved = run(&mut copy, "explode.create", json!({"scale": scale}));
+        run(&mut copy, "explode.show", json!({"view": saved["view"]}));
+        assert_eq!(preview.placements(scale).unwrap(), copy.pending_moves, "scale {scale}");
+    }
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &doc));
+    assert_eq!(s.pending_moves, pending);
+    assert_eq!(s.undo.len(), undo);
+}
+
+#[test]
+fn automatic_explode_separates_nested_siblings_and_previews_the_saved_moves() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    for (name, x) in [("Left", 0), ("Right", 40)] {
+        run(&mut s, "component.create", json!({"name": name, "parent": "Frame"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let frame = occ(&s, "Frame");
+    run(&mut s, "occurrence.ground", json!({"occurrence": frame, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": frame, "space": "world", "axis": [0, 0, 1], "angle": "90 deg"}));
+    let before = s.doc.occurrences.clone();
+    let preview = s.prepare_automatic_explode().unwrap();
+    for scale in [0.0, 0.5, 1.0, 2.0] {
+        let saved = run(&mut s, "explode.create", json!({"scale": scale}));
+        let moves = saved["moves"].as_array().unwrap();
+        assert_eq!(moves.len(), 2, "{saved}");
+        for (name, y) in [("Left", -20.0 * scale), ("Right", 20.0 * scale)] {
+            let item = moves.iter().find(|item| item["occurrence"] == occ(&s, name)).unwrap();
+            let t = &item["translate"];
+            assert!(t[0].as_f64().unwrap().abs() < 1e-6, "{item}");
+            assert!((t[1].as_f64().unwrap() - y).abs() < 1e-6, "{item}");
+            assert!(t[2].as_f64().unwrap().abs() < 1e-6, "{item}");
+        }
+        run(&mut s, "explode.show", json!({"view": saved["view"]}));
+        assert_eq!(preview.placements(scale).unwrap(), s.pending_moves);
+        assert_eq!(s.doc.occurrences, before);
+        run(&mut s, "explode.show", json!({"view": null}));
+    }
+}
+
+/// A STEP round trip places both parts below the imported assembly's single wrapper.
+#[test]
+fn automatic_explode_separates_parts_in_an_imported_step_assembly() {
+    let dir = out_dir("explode-step-assembly");
+    let path = dir.join("demo-assembly.step").to_string_lossy().into_owned();
+    let mut source = Session::default();
+    for (name, x) in [("Left", 0), ("Right", 40)] {
+        run(&mut source, "component.activate", json!({"component": "root"}));
+        run(&mut source, "component.create", json!({"name": name}));
+        run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut source, "component.activate", json!({"component": "root"}));
+    run(&mut source, "file.export_step", json!({"path": path}));
+
+    let mut s = Session::default();
+    let imported = run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(imported["subcomponents"], 2, "{imported}");
+    assert_eq!(s.doc.occurrences.iter().filter(|o| o.parent == 0).count(), 1);
+    assert_eq!(s.doc.occurrences.len(), 3);
+    let before = s.doc.occurrences.clone();
+    let spec = crate::cmd::find_command("explode.create").unwrap();
+    for component in [imported["component"].clone(), json!("root")] {
+        run(&mut s, "component.activate", json!({"component": component}));
+        assert!(spec.info(&s).enabled);
+        let preview = s.prepare_automatic_explode().unwrap();
+        let saved = run(&mut s, "explode.create", json!({}));
+        let moves = saved["moves"].as_array().unwrap();
+        assert_eq!(moves.len(), 2, "{saved}");
+        // The box centres are at x = 5 and 45 mm, with mean x = 25 mm.
+        for (name, x) in [("Left", -20.0), ("Right", 20.0)] {
+            let item = moves.iter().find(|item| item["occurrence"] == occ(&s, name)).unwrap();
+            let t = &item["translate"];
+            assert!((t[0].as_f64().unwrap() - x).abs() < 1e-6, "{item}");
+            assert!(t[1].as_f64().unwrap().abs() < 1e-6 && t[2].as_f64().unwrap().abs() < 1e-6, "{item}");
+        }
+        run(&mut s, "explode.show", json!({"view": saved["view"]}));
+        assert_eq!(preview.placements(1.0).unwrap(), s.pending_moves);
+        assert_eq!(s.doc.occurrences, before);
+        run(&mut s, "explode.show", json!({"view": null}));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn exploded_views_show_without_changing_the_design() {
     let mut s = rail();
     let before = s.doc.occurrences.clone();
@@ -966,6 +1062,12 @@ fn an_animation_has_the_frames_and_the_size_asked_for() {
     let bytes = std::fs::read(&gif).unwrap();
     assert_eq!(r["bytes"].as_u64(), Some(bytes.len() as u64));
     assert_eq!(gif_frames(&bytes), (64, 40, 6));
+    // 24 and 30 aren't a whole number of hundredths a frame: they play at 24 and 30, not 25 and 33.
+    for fps in [24.0, 30.0] {
+        let p = json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 6, "width": 16, "height": 16, "fps": fps});
+        let r = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
+        assert_eq!(r["fps"], fps, "{r}");
+    }
     // Without samples: the study's steps + 1.
     let r =
         super::animation::export_with(&s, &json!({"study": "Push", "path": gif.to_string_lossy(), "width": 32, "height": 32}), Some(&cpu)).unwrap();
@@ -1188,13 +1290,13 @@ fn hostile_animation_params_are_refused() {
         json!({"study": null, "view": [1]}),
         json!({"study": null, "view": "Apart", "back": "yes"}),
         json!({"study": null, "view": "Apart", "joint": "Rail", "from": 0, "to": 1}),
-        // 4096 × 4096 frames: a GIF holds four of them.
-        json!({"width": 4096, "height": 4096, "samples": 5}),
+        // 4096 × 4096 frames: a GIF holds 64 of them.
+        json!({"width": 4096, "height": 4096, "samples": 65}),
     ] {
         assert!(refused(change.clone()).is_some(), "{change} was accepted");
     }
-    let e = refused(json!({"width": 4096, "height": 4096, "samples": 5})).unwrap();
-    assert!(e.contains("2…4 for 4096 × 4096"), "{e}");
+    let e = refused(json!({"width": 4096, "height": 4096, "samples": 65})).unwrap();
+    assert!(e.contains("2…64 for 4096 × 4096"), "{e}");
     assert!(super::animation::export_with(&s, &base, None).unwrap_err().to_string().contains("no renderer"));
     assert!(!std::path::Path::new(&gif).exists(), "nothing refused was written");
     // An agent's export lands only inside its folders.
@@ -1220,6 +1322,620 @@ fn hostile_animation_params_are_refused() {
     super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
     run(&mut s, "explode.show", json!({"view": "Bad"}));
     assert!(s.pending_moves.is_empty(), "{:?}", s.pending_moves);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_animation_reuses_sequence_with_slot_motions_for_study_and_explode() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
+    let dir = out_dir("seq_reuse");
+    let gif = dir.join("seq.gif");
+
+    #[derive(Default)]
+    struct Log {
+        begins: usize,
+        slots: Vec<u32>,
+        frames: Vec<Vec<crate::capture::SlotMotion>>,
+    }
+    struct MockSeq {
+        log: Arc<Mutex<Log>>,
+        w: u32,
+        h: u32,
+    }
+    impl crate::capture::Sequence for MockSeq {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            self.log.lock().unwrap().frames.push(motions.to_vec());
+            Ok(crate::capture::Picture { rgba: vec![200; (self.w * self.h * 4) as usize], renderer: "gpu" })
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let log = Arc::clone(&log);
+        move |scene, w, h| {
+            let mut g = log.lock().unwrap();
+            g.begins += 1;
+            g.slots = scene.meshes.iter().map(|m| m.motion_slot).collect();
+            Ok(Some(Box::new(MockSeq { log: Arc::clone(&log), w, h })))
+        }
+    });
+
+    // Study playback: 1 sequence begin, 3 frames; B slides -10 mm along X.
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    {
+        let mut g = log.lock().unwrap();
+        assert_eq!(g.begins, 1);
+        assert!(g.slots.iter().all(|&slot| slot > 0), "both occurrences get slots: {:?}", g.slots);
+        assert_eq!(g.frames.len(), 3);
+        assert!(g.frames[0].is_empty(), "frame 0 is unmoved");
+        let last_dx: Vec<f32> = g.frames[2].iter().map(|(_, m)| m[0][3]).collect();
+        assert!(last_dx.iter().any(|&dx| (dx + 10.0).abs() < 1e-3), "B moved -10 mm: {last_dx:?}");
+        g.begins = 0;
+        g.frames.clear();
+    }
+
+    // Exploded view: 1 sequence begin, 3 frames; A and B move apart and back together.
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"view": "Apart", "back": true, "path": gif.to_string_lossy(), "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    {
+        let g = log.lock().unwrap();
+        assert_eq!(g.begins, 1);
+        assert_eq!(g.frames.len(), 3);
+        assert!(g.frames[0].is_empty());
+        assert_eq!(g.frames[1].len(), 2, "both A and B move at the middle exploded frame");
+        assert!(g.frames[2].is_empty(), "assembled again at the end");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_animation_falls_back_on_sequence_setup_or_frame_error() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("seq_fallback");
+
+    let fallback_calls = Arc::new(Mutex::new(0usize));
+    let counted_cpu = {
+        let calls = Arc::clone(&fallback_calls);
+        move |scene: &solidcraft_viewport::Scene, cam: &solidcraft_viewport::Camera, w: u32, h: u32| {
+            *calls.lock().unwrap() += 1;
+            cpu(scene, cam, w, h)
+        }
+    };
+    let assert_visible_pngs = |folder: &std::path::Path, count: usize| -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(count);
+        for k in 1..=count {
+            let bytes = std::fs::read(folder.join(format!("frame-{k:04}.png"))).unwrap();
+            let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(img.dimensions(), (32, 32));
+            let raw = img.into_raw();
+            let (pixels, _) = raw.as_chunks::<4>();
+            assert!(pixels.iter().all(|px| px[3] > 0), "frame {k} must be opaque");
+            let colors: BTreeSet<[u8; 4]> = pixels.iter().copied().collect();
+            assert!(colors.len() > 2, "frame {k} should show rendered geometry, got {} colors", colors.len());
+            out.push(raw);
+        }
+        assert_ne!(out[0], out[out.len() - 1], "motion should advance across fallback frames");
+        out
+    };
+
+    // 1) Sequence creation error (device lost) falls back to CPU renderer for all frames.
+    let setup_dir = dir.join("setup_device_lost");
+    let fail_setup = |_scene: &solidcraft_viewport::Scene,
+                      _w: u32,
+                      _h: u32|
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Err("GPU device lost".into()) };
+    let r = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": setup_dir.to_string_lossy(), "samples": 3, "width": 32, "height": 32}),
+        Some(&counted_cpu),
+        Some(&fail_setup),
+    )
+    .unwrap();
+    assert_eq!(r["frames"], 3, "{r}");
+    assert_eq!(*fallback_calls.lock().unwrap(), 3);
+    assert_visible_pngs(&setup_dir, 3);
+
+    // 2) A sequence that rejects a fully transparent readback drops the sequence and renders visible CPU frames.
+    *fallback_calls.lock().unwrap() = 0;
+    let transparent_dir = dir.join("transparent_frame");
+    struct TransparentFrameSeq;
+    impl crate::capture::Sequence for TransparentFrameSeq {
+        fn render(
+            &mut self,
+            _cam: &solidcraft_viewport::Camera,
+            _motions: &[crate::capture::SlotMotion],
+        ) -> std::result::Result<crate::capture::Picture, String> {
+            Err("GPU picture was fully transparent".into())
+        }
+    }
+    let fail_transparent = |_scene: &solidcraft_viewport::Scene,
+                            _w: u32,
+                            _h: u32|
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Ok(Some(Box::new(TransparentFrameSeq))) };
+    let r_trans = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": transparent_dir.to_string_lossy(), "samples": 3, "width": 32, "height": 32}),
+        Some(&counted_cpu),
+        Some(&fail_transparent),
+    )
+    .unwrap();
+    assert_eq!(r_trans["frames"], 3, "{r_trans}");
+    assert_eq!(*fallback_calls.lock().unwrap(), 3);
+    assert_visible_pngs(&transparent_dir, 3);
+
+    // 3) Mid-export DeviceLost on frame 1 drops the sequence and renders remaining frames visibly via fallback.
+    *fallback_calls.lock().unwrap() = 0;
+    let mid_dir = dir.join("mid_device_lost");
+    struct FailSecondFrame(usize);
+    impl crate::capture::Sequence for FailSecondFrame {
+        fn render(
+            &mut self,
+            cam: &solidcraft_viewport::Camera,
+            motions: &[crate::capture::SlotMotion],
+        ) -> std::result::Result<crate::capture::Picture, String> {
+            let _ = (cam, motions);
+            self.0 += 1;
+            if self.0 >= 2 {
+                Err("GPU device lost".into())
+            } else {
+                // Non-zero-alpha sentinel pixel mixed with opaque shades for frame 0; frames 1+ fall back to CPU.
+                let mut rgba = vec![120u8; 32 * 32 * 4];
+                rgba[0] = 200;
+                rgba[4] = 80;
+                Ok(crate::capture::Picture { rgba, renderer: "gpu" })
+            }
+        }
+    }
+    let fail_mid = |_scene: &solidcraft_viewport::Scene,
+                    _w: u32,
+                    _h: u32|
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Ok(Some(Box::new(FailSecondFrame(0)))) };
+    let r2 = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": mid_dir.to_string_lossy(), "samples": 3, "width": 32, "height": 32}),
+        Some(&counted_cpu),
+        Some(&fail_mid),
+    )
+    .unwrap();
+    assert_eq!(r2["frames"], 3, "{r2}");
+    assert_eq!(*fallback_calls.lock().unwrap(), 2, "frame 0 used sequence, frames 1 and 2 fell back");
+    let mid_frames = assert_visible_pngs(&mid_dir, 3);
+    assert_ne!(mid_frames[1], mid_frames[2], "fallback frames 1 and 2 should advance motion");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn png_dir_sequence_only_section_preserves_existing_frames() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    s.section.push(crate::SectionPlane { id: 1, origin: Vec3::new(0.0, 0.0, 5.0), normal: Vec3::Z });
+    let dir = out_dir("png_preserve");
+    std::fs::create_dir_all(&dir).unwrap();
+    let existing = dir.join("frame-0001.png");
+    std::fs::write(&existing, b"keep-me").unwrap();
+
+    struct NoopSeq;
+    impl crate::capture::Sequence for NoopSeq {
+        fn render(
+            &mut self,
+            _cam: &solidcraft_viewport::Camera,
+            _motions: &[crate::capture::SlotMotion],
+        ) -> std::result::Result<crate::capture::Picture, String> {
+            Ok(crate::capture::Picture { rgba: vec![200u8; 16 * 16 * 4], renderer: "gpu" })
+        }
+    }
+    let seq_only = |_scene: &solidcraft_viewport::Scene,
+                    _w: u32,
+                    _h: u32|
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Ok(Some(Box::new(NoopSeq))) };
+    let err = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": dir.to_string_lossy(), "samples": 2, "width": 16, "height": 16}),
+        None,
+        Some(&seq_only),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no renderer is installed"), "{err}");
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_animation_streams_gif_in_two_passes_above_palette_budget() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("gif_stream");
+    let gif = dir.join("stream.gif");
+
+    #[derive(Default)]
+    struct Log {
+        begins: usize,
+        frames: Vec<Vec<crate::capture::SlotMotion>>,
+    }
+    struct MockSeq {
+        log: Arc<Mutex<Log>>,
+        w: u32,
+        h: u32,
+    }
+    impl crate::capture::Sequence for MockSeq {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            let mut g = self.log.lock().unwrap();
+            let shade = (180 + (g.frames.len() * 7) % 60) as u8;
+            g.frames.push(motions.to_vec());
+            Ok(crate::capture::Picture { rgba: vec![shade; (self.w * self.h * 4) as usize], renderer: "gpu" })
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let log = Arc::clone(&log);
+        move |_scene, w, h| {
+            log.lock().unwrap().begins += 1;
+            Ok(Some(Box::new(MockSeq { log: Arc::clone(&log), w, h })))
+        }
+    });
+
+    // 5 frames of 16x16 = 1280 pixels > 768 budget: Pass 1 samples 3 frames (0, 2, 4), Pass 2 writes all 5.
+    let reply = super::animation::export_with_budget(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 5, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+        16 * 16 * 3,
+    )
+    .unwrap();
+    assert_eq!(reply["frames"], 5, "{reply}");
+    assert_eq!(gif_frames(&std::fs::read(&gif).unwrap()), (16, 16, 5));
+    let g = log.lock().unwrap();
+    assert_eq!(g.begins, 1, "one GPU sequence reused across both passes");
+    assert_eq!(g.frames.len(), 3 + 5, "3 sampled frames in Pass 1 + 5 encoded frames in Pass 2");
+    assert!(g.frames[0].is_empty() && g.frames[3].is_empty());
+    drop(g);
+
+    // Even when the budget holds fewer than 2 full frames, strided sampling preserves later hues (frame 1 blue).
+    let red_to_blue = |_scene: &solidcraft_viewport::Scene, _cam: &solidcraft_viewport::Camera, w: u32, h: u32| {
+        static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let idx = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Calls: Pass 1 frame 0 (red), Pass 1 frame 1 (blue), Pass 2 frame 0 (red), Pass 2 frame 1 (blue).
+        let px = if idx.is_multiple_of(2) { [230u8, 20, 20, 255] } else { [20u8, 20, 230, 255] };
+        Ok(crate::capture::Picture { rgba: px.repeat(w as usize * h as usize), renderer: "cpu" })
+    };
+    let tight_gif = dir.join("tight.gif");
+    let tight_reply = super::animation::export_with_budget(
+        &s,
+        &json!({"study": "Push", "path": tight_gif.to_string_lossy(), "samples": 2, "width": 16, "height": 16}),
+        Some(&red_to_blue),
+        None,
+        16 * 16,
+    )
+    .unwrap();
+    assert_eq!(tight_reply["frames"], 2);
+    let bytes = std::fs::read(&tight_gif).unwrap();
+    assert_eq!(gif_frames(&bytes), (16, 16, 2));
+    assert_ne!(bytes[10] & 0x80, 0, "expected global color table");
+    let gct_len = 3 << ((bytes[10] & 7) + 1);
+    let has_blue = bytes[13..13 + gct_len].as_chunks::<3>().0.iter().any(|c| c[2] > 180 && c[0] < 60);
+    assert!(has_blue, "expected blue in global palette under tight budget");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn export_animation_camera_keys_orbit_easing_and_grid_sequence_guard() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("cam_keys");
+    let gif = dir.join("orbit.gif");
+
+    let cams: Arc<Mutex<Vec<solidcraft_viewport::Camera>>> = Arc::new(Mutex::new(Vec::new()));
+    let cam_rec: Box<crate::capture::Renderer> = Box::new({
+        let cams = Arc::clone(&cams);
+        move |scene, cam, w, h| {
+            cams.lock().unwrap().push(*cam);
+            cpu(scene, cam, w, h)
+        }
+    });
+
+    // Camera-only 360-degree turntable orbit without wrapping yaw modulo 2*PI.
+    let tau = std::f64::consts::TAU;
+    let r = super::animation::export_with(
+        &s,
+        &json!({
+            "path": gif.to_string_lossy(),
+            "camera_keys": [{"at": 0.0, "yaw": 0.0}, {"at": 1.0, "yaw": tau}],
+            "samples": 5,
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*cam_rec),
+    )
+    .unwrap();
+    assert_eq!(r["frames"], 5);
+    {
+        let mut recorded = cams.lock().unwrap();
+        let yaws: Vec<f64> = recorded.iter().map(|c| c.yaw).collect();
+        assert_eq!(yaws.len(), 5);
+        for (i, y) in yaws.iter().enumerate() {
+            let expected = tau * i as f64 / 4.0;
+            assert!((y - expected).abs() < 1e-9, "frame {i}: got {y}, want {expected}");
+        }
+        recorded.clear();
+    }
+
+    // Camera-only default sample count is 61.
+    let r_def = super::animation::export_with(
+        &s,
+        &json!({
+            "path": gif.to_string_lossy(),
+            "camera_keys": [{"at": 0.0, "yaw": 0.0}, {"at": 1.0, "yaw": 1.0}],
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*cam_rec),
+    )
+    .unwrap();
+    assert_eq!(r_def["frames"], 61);
+    cams.lock().unwrap().clear();
+
+    // Study + camera_keys with step and ease_in_out segments.
+    super::animation::export_with(
+        &s,
+        &json!({
+            "study": "Push",
+            "path": gif.to_string_lossy(),
+            "camera_keys": [
+                {"at": 0.0, "yaw": 0.0, "easing": "step"},
+                {"at": 0.5, "yaw": 2.0, "easing": "ease_in_out"},
+                {"at": 1.0, "yaw": 4.0}
+            ],
+            "samples": 5,
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*cam_rec),
+    )
+    .unwrap();
+    {
+        let recorded = cams.lock().unwrap();
+        let yaws: Vec<f64> = recorded.iter().map(|c| c.yaw).collect();
+        assert!((yaws[0] - 0.0).abs() < 1e-9);
+        assert!((yaws[1] - 0.0).abs() < 1e-9, "step segment holds key 0 until at=0.5: {yaws:?}");
+        assert!((yaws[2] - 2.0).abs() < 1e-9);
+        assert!((yaws[3] - 3.0).abs() < 1e-9, "ease_in_out(0.5) == 0.5: {yaws:?}");
+        assert!((yaws[4] - 4.0).abs() < 1e-9);
+    }
+
+    // Sequence reuse is skipped when guides.grid == true + camera_keys, and active when grid == false.
+    let seq_begins = Arc::new(Mutex::new(0usize));
+    struct DummySeq {
+        w: u32,
+        h: u32,
+    }
+    impl crate::capture::Sequence for DummySeq {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, _motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            Ok(crate::capture::Picture { rgba: vec![200; (self.w * self.h * 4) as usize], renderer: "gpu" })
+        }
+    }
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let seq_begins = Arc::clone(&seq_begins);
+        move |_scene, w, h| {
+            *seq_begins.lock().unwrap() += 1;
+            Ok(Some(Box::new(DummySeq { w, h })))
+        }
+    });
+    let ck = json!([{"at": 0.0, "yaw": 0.0}, {"at": 1.0, "yaw": 1.0}]);
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "camera_keys": ck, "grid": true, "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    assert_eq!(*seq_begins.lock().unwrap(), 0, "grid + camera_keys must skip sequence reuse");
+
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "camera_keys": ck, "grid": false, "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    assert_eq!(*seq_begins.lock().unwrap(), 1, "!grid + camera_keys reuses GPU sequence");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_animation_camera_keys_exact_time_axes_zoom_and_sequence_upfront() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("cam_keys_edge");
+    let gif = dir.join("edge.gif");
+
+    // 1. Exact key timestamp hit + interior ease_out keeps k0.cam.up strictly before end key.
+    let cams: Arc<Mutex<Vec<solidcraft_viewport::Camera>>> = Arc::new(Mutex::new(Vec::new()));
+    let cam_rec: Box<crate::capture::Renderer> = Box::new({
+        let cams = Arc::clone(&cams);
+        move |scene, cam, w, h| {
+            cams.lock().unwrap().push(*cam);
+            cpu(scene, cam, w, h)
+        }
+    });
+    super::animation::export_with(
+        &s,
+        &json!({
+            "path": gif.to_string_lossy(),
+            "camera_keys": [
+                {"at": 0.0, "yaw": 0.0, "up": "z", "easing": "ease_out"},
+                {"at": 0.5, "yaw": 1.0, "up": "y"},
+                {"at": 1.0, "yaw": 2.0, "up": "z"}
+            ],
+            "samples": 5,
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*cam_rec),
+    )
+    .unwrap();
+    {
+        let recorded = cams.lock().unwrap();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded[1].up, solidcraft_viewport::UpAxis::Z);
+        assert!((recorded[2].yaw - 1.0).abs() < 1e-9);
+        assert_eq!(recorded[2].up, solidcraft_viewport::UpAxis::Y);
+        assert_eq!(recorded[4].up, solidcraft_viewport::UpAxis::Z);
+    }
+
+    // 2. axes: true + zooming camera_keys (distance changes) skips sequence reuse, whereas axes: false reuses it.
+    let seq_begins = Arc::new(Mutex::new(0usize));
+    struct DummySeq {
+        w: u32,
+        h: u32,
+    }
+    impl crate::capture::Sequence for DummySeq {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, _motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            Ok(crate::capture::Picture { rgba: vec![200; (self.w * self.h * 4) as usize], renderer: "gpu" })
+        }
+    }
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let seq_begins = Arc::clone(&seq_begins);
+        move |_scene, w, h| {
+            *seq_begins.lock().unwrap() += 1;
+            Ok(Some(Box::new(DummySeq { w, h })))
+        }
+    });
+    let zoom_ck = json!([{"at": 0.0, "distance": 100.0}, {"at": 1.0, "distance": 200.0}]);
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "camera_keys": zoom_ck, "grid": false, "axes": true, "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    assert_eq!(*seq_begins.lock().unwrap(), 0, "axes + zoom must skip sequence reuse");
+
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "camera_keys": zoom_ck, "grid": false, "axes": false, "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    assert_eq!(*seq_begins.lock().unwrap(), 1, "!grid && !axes reuses sequence even when zooming");
+
+    // 3. Sequence-only (renderer = None) + grid: true + camera_keys fails upfront and preserves existing PNGs.
+    let png_dir = dir.join("pngs");
+    std::fs::create_dir_all(&png_dir).unwrap();
+    let keep = png_dir.join("frame-0001.png");
+    std::fs::write(&keep, b"existing").unwrap();
+    let err = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": png_dir.to_string_lossy(), "camera_keys": zoom_ck, "grid": true, "samples": 3, "width": 16, "height": 16}),
+        None,
+        Some(&*sr),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no renderer"), "expected no renderer error, got: {err}");
+    assert_eq!(std::fs::read(&keep).unwrap(), b"existing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_animation_supports_backgrounds_and_apng_streaming() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("bg_apng");
+    let apng_path = dir.join("push.apng");
+
+    // 1. Dark theme palette populates scene background with Palette::DARK.
+    let seen_bg: Arc<Mutex<Option<solidcraft_viewport::Rgb>>> = Arc::new(Mutex::new(None));
+    let bg_rec: Box<crate::capture::Renderer> = Box::new({
+        let seen_bg = Arc::clone(&seen_bg);
+        move |scene, cam, w, h| {
+            *seen_bg.lock().unwrap() = scene.background.map(|(top, _)| top);
+            cpu(scene, cam, w, h)
+        }
+    });
+    let r = super::animation::export_with(
+        &s,
+        &json!({"study": "Push", "path": apng_path.to_string_lossy(), "background": "dark", "samples": 3, "width": 16, "height": 16, "fps": 25}),
+        Some(&*bg_rec),
+    )
+    .unwrap();
+    assert_eq!(r["format"], "apng");
+    assert_eq!(r["frames"], 3);
+    assert_eq!(r["fps"], 25.0);
+    assert_eq!(*seen_bg.lock().unwrap(), Some(crate::view::Palette::DARK.background.0));
+    let bytes = std::fs::read(&apng_path).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    // 2. Gradient + middle colour passes through to Scene.
+    let seen_mid: Arc<Mutex<Option<solidcraft_viewport::Rgb>>> = Arc::new(Mutex::new(None));
+    let grad_rec: Box<crate::capture::Renderer> = Box::new({
+        let seen_mid = Arc::clone(&seen_mid);
+        move |scene, cam, w, h| {
+            *seen_mid.lock().unwrap() = scene.background_middle;
+            cpu(scene, cam, w, h)
+        }
+    });
+    super::animation::export_with(
+        &s,
+        &json!({
+            "study": "Push",
+            "path": apng_path.to_string_lossy(),
+            "background": {"top": [10, 20, 30], "bottom": [40, 50, 60], "middle": [25, 35, 45]},
+            "samples": 2,
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*grad_rec),
+    )
+    .unwrap();
+    assert_eq!(*seen_mid.lock().unwrap(), Some(solidcraft_viewport::Rgb(25, 35, 45)));
+
+    // 3. Transparent APNG produces alpha 0 corners in decoded frames; transparent GIF is refused.
+    let gif_path = dir.join("nope.gif");
+    let err = super::animation::export_with(
+        &s,
+        &json!({"study": "Push", "path": gif_path.to_string_lossy(), "background": "transparent", "samples": 2, "width": 16, "height": 16}),
+        Some(&cpu),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("transparent background"), "{err}");
+
+    super::animation::export_with(
+        &s,
+        &json!({"study": "Push", "path": apng_path.to_string_lossy(), "background": "transparent", "grid": false, "axes": false, "samples": 2, "width": 32, "height": 32}),
+        Some(&cpu),
+    )
+    .unwrap();
+    let decoder = png::Decoder::new(std::io::Cursor::new(std::fs::read(&apng_path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    assert_eq!(reader.info().animation_control().unwrap().num_frames, 2);
+    let mut frame0 = vec![0u8; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut frame0).unwrap();
+    assert_eq!(frame0[3], 0, "corner pixel should be transparent");
+    assert!(frame0.as_chunks::<4>().0.iter().any(|px| px[3] > 200), "model pixels should be opaque");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1828,4 +2544,416 @@ fn motion_play_same_value_after_cp1_creates_cp2_and_prevents_expr_resurrection()
     run(&mut s, "timeline.suppress", json!({"feature": cp_cleared, "suppressed": true}));
     assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
     assert!((s.doc.assembly.joints[0].values[0] - 20.0).abs() < 1e-6);
+}
+
+fn slider_and_hinge_with_params() -> Session {
+    let mut s = rail();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Door"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [0, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "name": "Hinge",
+            "flip": true,
+            "a": {"occurrence": "A", "point": [0, 30, 0], "z": [0, 0, 1]},
+            "b": {"occurrence": "Door", "point": [0, 30, 0], "z": [0, 0, 1]}
+        }),
+    );
+    run(&mut s, "parameters.add", json!({"name": "stroke", "expression": "20 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "sweep", "expression": "60 deg"}));
+    s
+}
+
+#[test]
+fn motion_study_key_expressions_follow_parameters_and_configurations() {
+    let mut s = slider_and_hinge_with_params();
+    let hinge_deg = |s: &mut Session| {
+        run(s, "joint.list", json!({}))["joints"]
+            .as_array()
+            .and_then(|a| a.iter().find(|j| j["name"] == "Hinge").cloned())
+            .and_then(|j| j["values"][0]["value"].as_f64())
+            .unwrap_or(f64::NAN)
+    };
+    // Out-of-order points must stay aligned with their sorted expressions.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Travel",
+            "steps": 10,
+            "keys": [
+                {"joint": "Rail", "points": [[10, "stroke"], [0, 0], [5, "stroke / 2"]]},
+                {"joint": "Hinge", "points": [[0, 0], [10, "sweep"]]}
+            ]
+        }),
+    );
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "stroke / 2", "stroke"]), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [5.0, 10.0], [10.0, 20.0]]), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][1]["expressions"], json!([null, "sweep"]), "{listed}");
+    let hinge_listed = |l: &Value| l["studies"][0]["keys"][1]["points"][1][1].as_f64().unwrap_or(f64::NAN);
+    assert!((hinge_listed(&listed) - 60.0).abs() < 1e-9, "{listed}");
+
+    // Changing parameters updates list, play, export, plot, interference and trace.
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "40 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "90 deg"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [5.0, 20.0], [10.0, 40.0]]), "{listed}");
+    assert!((hinge_listed(&listed) - 90.0).abs() < 1e-9, "{listed}");
+
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 5}));
+    assert!((b_x(&s) - 30.0).abs() < 1e-6, "step 5 expected 30, got {}", b_x(&s));
+    assert!((hinge_deg(&mut s) - 45.0).abs() < 1e-6);
+
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 50.0).abs() < 1e-6, "step 10 expected 50, got {}", b_x(&s));
+    assert!((hinge_deg(&mut s) - 90.0).abs() < 1e-6);
+
+    let exported = run(&mut s, "motion.export", json!({"study": "Travel", "samples": 3}));
+    let bx_last = exported["samples"][2]["positions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| p["occurrence"] == "B:1"))
+        .and_then(|p| p["pose"]["origin"][0].as_f64())
+        .unwrap_or(f64::NAN);
+    let bx_first = exported["samples"][0]["positions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| p["occurrence"] == "B:1"))
+        .and_then(|p| p["pose"]["origin"][0].as_f64())
+        .unwrap_or(f64::NAN);
+    assert!((bx_last - bx_first - 40.0).abs() < 1e-6, "{exported}");
+
+    let plotted = run(&mut s, "motion.plot", json!({"study": "Travel", "samples": 3}));
+    let rail_vals = &plotted["joints"][0]["value"];
+    assert!((rail_vals[2].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{plotted}");
+    let hinge_vals = &plotted["joints"][1]["value"];
+    assert!((hinge_vals[2].as_f64().unwrap_or(f64::NAN) - 90.0).abs() < 1e-6, "{plotted}");
+
+    let start_x = b_x(&s);
+    let traced = run(&mut s, "motion.trace", json!({"occurrence": "B", "point": [start_x, 0, 0], "study": "Travel", "samples": 3}));
+    let pts = traced["points"].as_array().unwrap();
+    assert!((pts[2][0].as_f64().unwrap() - pts[0][0].as_f64().unwrap() - 40.0).abs() < 1e-6, "{traced}");
+
+    // Add a stop block at x 45..55 to check `motion.interference` sees the updated stroke.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Stop"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [45, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let inter_long = run(&mut s, "motion.interference", json!({"study": "Travel", "occurrences": ["B", "Stop"], "samples": 5}));
+    assert_eq!(inter_long["clear"], false, "{inter_long}");
+
+    // Configuration rows switch parameter values and the study follows immediately.
+    run(&mut s, "config.configure", json!({"params": ["stroke", "sweep"]}));
+    run(&mut s, "config.row", json!({"name": "Short", "values": {"param:stroke": "12 mm", "param:sweep": "30 deg"}}));
+    run(&mut s, "config.row", json!({"name": "Long", "values": {"param:stroke": "50 mm", "param:sweep": "120 deg"}}));
+    run(&mut s, "config.activate", json!({"row": "Short"}));
+    let listed_short = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed_short["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [5.0, 6.0], [10.0, 12.0]]), "{listed_short}");
+    assert!((hinge_listed(&listed_short) - 30.0).abs() < 1e-9, "{listed_short}");
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 22.0).abs() < 1e-6);
+    assert!((hinge_deg(&mut s) - 30.0).abs() < 1e-6);
+    let inter_short = run(&mut s, "motion.interference", json!({"study": "Travel", "occurrences": ["B", "Stop"], "samples": 5}));
+    assert_eq!(inter_short["clear"], true, "{inter_short}");
+
+    run(&mut s, "config.activate", json!({"row": "Long"}));
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 60.0).abs() < 1e-6);
+    assert!((hinge_deg(&mut s) - 120.0).abs() < 1e-6);
+}
+
+#[test]
+fn motion_study_plain_values_omit_exprs_and_editing_drops_exprs() {
+    let mut s = slider_and_hinge_with_params();
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Plain",
+            "steps": 10,
+            "keys": [
+                {"joint": "Rail", "points": [[0, 0], [10, "10 mm"]]},
+                {"joint": "Hinge", "points": [[0, 0], [10, "45 deg"]]}
+            ]
+        }),
+    );
+    assert!(s.doc.assembly.studies[0].keys.iter().all(|k| !k.has_exprs()));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0]["keys"][0].get("expressions").is_none(), "{listed}");
+    assert!(listed["studies"][0]["keys"][1].get("expressions").is_none(), "{listed}");
+
+    // Make it parametric, then overwrite with a plain number: expression must drop.
+    run(&mut s, "motion.study", json!({"study": "Plain", "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    assert!(s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "motion.study", json!({"study": "Plain", "keys": [{"joint": "Rail", "points": [[0, 0], [10, 15]]}]}));
+    assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "50 mm"}));
+    run(&mut s, "motion.play", json!({"study": "Plain", "step": 10}));
+    assert!((b_x(&s) - 25.0).abs() < 1e-6);
+}
+
+#[test]
+fn motion_study_parameter_rename_users_and_delete_protection() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    let users = run(&mut s, "parameters.users", json!({"name": "stroke"}));
+    assert!(
+        users["users"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|u| u["type"] == "joint" && u["input"].as_str().is_some_and(|i| i.contains("motion study Travel")))),
+        "{users}"
+    );
+    let err = s.execute("parameters.delete", &json!({"name": "stroke"})).unwrap_err().to_string();
+    assert!(err.contains("motion study Travel"), "{err}");
+
+    run(&mut s, "parameters.rename", json!({"name": "stroke", "new_name": "travel_dist"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "travel_dist"]), "{listed}");
+    run(&mut s, "parameters.change", json!({"name": "travel_dist", "expression": "35 mm"}));
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 45.0).abs() < 1e-6);
+}
+
+#[test]
+fn motion_study_broken_expression_errors_on_eval_and_reports_in_list() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "30 deg", "unit": "deg"}));
+
+    for (cmd, p) in [
+        ("motion.play", json!({"study": "Travel", "step": 10})),
+        ("motion.export", json!({"study": "Travel", "samples": 2})),
+        ("motion.plot", json!({"study": "Travel", "samples": 3})),
+        ("motion.interference", json!({"study": "Travel", "samples": 2})),
+        ("motion.trace", json!({"occurrence": "B", "point": [20, 0, 0], "study": "Travel", "samples": 2})),
+    ] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains("Travel") && err.contains("Rail") && err.contains("stroke"), "{cmd}: {err}");
+    }
+
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0]["errors"].as_array().is_some_and(|e| !e.is_empty()), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 20.0]]), "{listed}");
+
+    // Fixing the unit restores normal evaluation.
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "16 mm", "unit": "mm"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0].get("errors").is_none(), "{listed}");
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 26.0).abs() < 1e-6);
+}
+
+#[test]
+fn associative_trace_follows_parametric_study_and_warns_when_broken() {
+    let mut s = hinged_plates(0.0);
+    run(&mut s, "parameters.add", json!({"name": "sweep", "expression": "60 deg"}));
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 6, "keys": [{"joint": "Hinge", "points": [[0, 0], [6, "sweep"]]}]}));
+    let kept = run(&mut s, "motion.trace.keep", json!({"occurrence": "Lid", "point": [0, 30, 3], "study": "Turn", "samples": 7}));
+    let sketch_id = kept["sketch"].as_u64().unwrap();
+    let end_point = |s: &Session| s.doc.sketch(sketch_id).unwrap().wires[0].fit.last().copied().unwrap();
+    let before = end_point(&s);
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "120 deg"}));
+    let after = end_point(&s);
+    assert!(before.dist(after) > 10.0, "expected trace endpoint to move: {before:?} -> {after:?}");
+    assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
+
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "10 mm", "unit": "mm"}));
+    let warn = s.model.result(sketch_id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warn.contains("Motion Trace:") && warn.contains("last successful"), "{warn}");
+    assert_eq!(end_point(&s), after, "last successful curve must be retained");
+
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "90 deg", "unit": "deg"}));
+    assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
+}
+
+#[test]
+fn motion_study_exprs_survive_save_open_and_reject_mismatched_lengths() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap();
+    let mut s2 = Session::new(reopened);
+    run(&mut s2, "parameters.change", json!({"name": "stroke", "expression": "28 mm"}));
+    let listed = run(&mut s2, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 28.0]]), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "stroke"]), "{listed}");
+    run(&mut s2, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s2) - 38.0).abs() < 1e-6);
+
+    let mut damaged: Value = serde_json::from_str(&saved).unwrap();
+    damaged["assembly"]["studies"][0]["keys"][0]["exprs"] = json!([null, "stroke", "stroke"]);
+    let err = solidcraft_doc::format::read(&damaged.to_string()).unwrap_err().to_string();
+    assert!(err.contains("more expressions than points"), "{err}");
+}
+
+#[test]
+fn joint_edit_type_change_across_units_drops_study_exprs() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    assert!(s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "revolute"}));
+    assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+}
+#[test]
+fn motion_list_round_trips_expressions_through_motion_study() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    let study_id = listed["studies"][0]["id"].clone();
+    let listed_keys = listed["studies"][0]["keys"].clone();
+    assert_eq!(listed_keys[0]["points"], json!([[0.0, 0.0], [10.0, 20.0]]), "{listed}");
+    assert_eq!(listed_keys[0]["expressions"], json!([null, "stroke"]), "{listed}");
+
+    // Resubmitting `motion.list` keys unchanged preserves parameter links.
+    run(&mut s, "motion.study", json!({"study": study_id, "keys": listed_keys.clone()}));
+    run(&mut s, "motion.study", json!({"name": "TravelCopy", "steps": 10, "keys": listed_keys}));
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "42 mm"}));
+    let after = run(&mut s, "motion.list", json!({}));
+    assert_eq!(after["studies"][0]["keys"][0]["expressions"], json!([null, "stroke"]), "{after}");
+    assert_eq!(after["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 42.0]]), "{after}");
+    assert_eq!(after["studies"][1]["keys"][0]["expressions"], json!([null, "stroke"]), "{after}");
+    assert_eq!(after["studies"][1]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 42.0]]), "{after}");
+    run(&mut s, "motion.play", json!({"study": "TravelCopy", "step": 10}));
+    assert!((b_x(&s) - 52.0).abs() < 1e-6);
+
+    // Inline string values in `points` override parallel `expressions`.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"study": "Travel", "keys": [{"joint": "Rail", "points": [[0, 0], [10, "15 mm"]], "expressions": [null, "stroke"]}]}),
+    );
+    let overridden = run(&mut s, "motion.list", json!({}));
+    assert!(overridden["studies"][0]["keys"][0].get("expressions").is_none(), "{overridden}");
+    assert_eq!(overridden["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 15.0]]), "{overridden}");
+
+    // Invalid parallel `expressions` fail clearly.
+    for bad_exprs in [json!("stroke"), json!([null]), json!([null, 20])] {
+        assert!(
+            s.execute(
+                "motion.study",
+                &json!({"study": "Travel", "keys": [{"joint": "Rail", "points": [[0, 0], [10, 20]], "expressions": bad_exprs}]}),
+            )
+            .is_err(),
+            "{bad_exprs}"
+        );
+    }
+}
+
+#[test]
+fn motion_study_easings_and_step_t_curve_formulas_drive_and_round_trip() {
+    let mut s = slider_and_hinge_with_params();
+    // 1. Easing segments (`ease_in` and `step`).
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Eased",
+            "steps": 20,
+            "keys": [{
+                "joint": "Rail",
+                "points": [[0, 0], [10, 40], [20, 0]],
+                "easings": ["ease_in", "step"]
+            }]
+        }),
+    );
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["easings"], json!(["ease_in", "step"]), "{listed}");
+    run(&mut s, "motion.play", json!({"study": "Eased", "step": 5}));
+    // ease_in(0.5) = 0.25 => 10 mm displacement on B starting at x = 10 => x = 20.
+    assert!((b_x(&s) - 20.0).abs() < 1e-6, "got {}", b_x(&s));
+    run(&mut s, "motion.play", json!({"study": "Eased", "step": 15}));
+    // step holds 40 mm until step == 20 => x = 50.
+    assert!((b_x(&s) - 50.0).abs() < 1e-6, "got {}", b_x(&s));
+
+    // 2. Continuous `curves` formula using local `t` and `step` plus design parameter `stroke`.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "CurveFormula",
+            "steps": 10,
+            "keys": [{
+                "joint": "Rail",
+                "points": [[0, 0], [10, 20]],
+                "curves": ["stroke * t^2 + step * 0.5 mm"]
+            }]
+        }),
+    );
+    let listed2 = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed2["studies"][1]["keys"][0]["curves"], json!(["stroke * t^2 + step * 0.5 mm"]), "{listed2}");
+    // stroke = 20 mm; at step = 5 (t = 0.5): 20 * 0.25 + 5 * 0.5 = 7.5 mm -> b_x = 17.5.
+    run(&mut s, "motion.play", json!({"study": "CurveFormula", "step": 5}));
+    assert!((b_x(&s) - 17.5).abs() < 1e-6, "got {}", b_x(&s));
+
+    // Export across 3 steps and confirm curves evaluate live against parameter edits.
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "40 mm"}));
+    let exported = run(&mut s, "motion.export", json!({"study": "CurveFormula", "samples": 3}));
+    let rows = exported["samples"].as_array().unwrap();
+    let x_at = |idx: usize| {
+        rows[idx]["positions"].as_array().unwrap().iter().find(|p| p["occurrence"] == "B:1").unwrap()["pose"]["origin"][0].as_f64().unwrap()
+    };
+    assert!((x_at(1) - x_at(0) - (40.0 * 0.25 + 2.5)).abs() < 1e-6, "got 0={}, 1={}", x_at(0), x_at(1));
+    assert!((x_at(2) - x_at(0) - (40.0 + 5.0)).abs() < 1e-6, "got 0={}, 2={}", x_at(0), x_at(2));
+    let plotted = run(&mut s, "motion.plot", json!({"study": "CurveFormula", "samples": 3}));
+    let vals = &plotted["joints"][0]["value"];
+    assert!((vals[0].as_f64().unwrap() - 0.0).abs() < 1e-6, "{plotted}");
+    assert!((vals[1].as_f64().unwrap() - 12.5).abs() < 1e-6, "{plotted}");
+    assert!((vals[2].as_f64().unwrap() - 45.0).abs() < 1e-6, "{plotted}");
+
+    // 3. Mid-interval curve evaluation error (e.g. divide by zero at t = 0.25, missed by endpoint/midpoint check)
+    // propagates cleanly across play, export, trace, plot, and export_animation instead of falling back silently.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Singularity",
+            "steps": 4,
+            "keys": [{
+                "joint": "Rail",
+                "points": [[0, 0], [4, 20]],
+                "curves": ["10 mm / (t - 0.25)"]
+            }]
+        }),
+    );
+    assert!(s.execute("motion.play", &json!({"study": "Singularity", "step": 1})).is_err());
+    assert!(s.execute("motion.export", &json!({"study": "Singularity", "samples": 5})).is_err());
+    assert!(s.execute("motion.trace", &json!({"study": "Singularity", "occurrence": "B", "point": [20, 5, 5], "samples": 5})).is_err());
+    assert!(s.execute("motion.plot", &json!({"study": "Singularity", "samples": 5})).is_err());
+    let anim_dir = out_dir("curve_err");
+    let anim_gif = anim_dir.join("err.gif");
+    assert!(
+        super::animation::export_with(
+            &s,
+            &json!({"study": "Singularity", "path": anim_gif.to_string_lossy(), "samples": 5, "width": 16, "height": 16}),
+            Some(&cpu),
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&anim_dir);
+
+    // 4. Unsorted or duplicate points are rejected when per-segment easings or curves are supplied,
+    // while unsorted points without segment metadata still sort as before.
+    let err_easing = s
+        .execute(
+            "motion.study",
+            &json!({"name": "BadOrderE", "steps": 20, "keys": [{"joint": "Rail", "points": [[20, 0], [0, 1], [10, 2]], "easings": ["step", "linear"]}]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err_easing.contains("strictly increasing"), "{err_easing}");
+    let err_curve = s
+        .execute(
+            "motion.study",
+            &json!({"name": "BadOrderC", "steps": 20, "keys": [{"joint": "Rail", "points": [[0, 0], [0, 5], [10, 10]], "curves": [null, "step * 1 mm"]}]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err_curve.contains("strictly increasing"), "{err_curve}");
+    assert!(
+        s.execute("motion.study", &json!({"name": "PlainUnsorted", "steps": 20, "keys": [{"joint": "Rail", "points": [[20, 10], [0, 0]]}]}),).is_ok()
+    );
 }
