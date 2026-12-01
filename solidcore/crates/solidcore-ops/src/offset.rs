@@ -482,7 +482,9 @@ fn replace_closed(
 /// [`Error::Argument`] for a thickness not finite, zero or past 1e6, an index past the faces,
 /// repeated or naming a face the body does not have, or a closed manifold body that is not a
 /// valid solid facing out (facing in, or invalid); [`Error::NoRoom`] for an inward wall of a solid the kernel's room test shows no
-/// cavity for; the kernel's refusals; those of [`finish`].
+/// cavity for; the kernel's refusals; those of [`finish_closed`]. The result is checked by its topology
+/// alone, as every plain call's is ([`Contract::Closed`]): a caller that wants it proved asks
+/// ([`Body::check_solid`]).
 pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
@@ -509,7 +511,7 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
             }
         }
         match shell_brep_full(k, b, thickness, &open) {
-            Ok(made) => replace(k, b, made, expect),
+            Ok(made) => replace_closed(k, b, made, expect),
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
     })?
