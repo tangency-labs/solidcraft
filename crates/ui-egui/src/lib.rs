@@ -312,6 +312,8 @@ pub mod plugin_install;
 pub(crate) mod plugin_menu;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_panels;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_screen_shader;
 pub(crate) mod plugin_screens;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_shaders;
@@ -2093,6 +2095,9 @@ impl SolveApp {
         }
         if id == "document.close" {
             return documents::close_clean(self, &params);
+        }
+        if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
+            return Err(documents::per_tab_cycle_refusal(id));
         }
         // `new_tab`: the design opens in a tab of its own and the active one stays as it was.
         if matches!(id, "file.new" | "doc.open") && documents::take_new_tab(&mut params) {
@@ -5230,6 +5235,7 @@ impl SolveApp {
         // A plugin screen with the keys takes them before any shortcut sees them.
         plugin_screens::tick(self, ctx);
         render_ui::focus_shortcut(self, ctx);
+        sketch_modify_ui::tab_between_picks(self, ctx);
         // Sleep/wake often skips frames without a device-lost signal; refresh egui GPU textures
         // when the frame clock jumps so the chrome is not stuck blank (#8749).
         let frame_time = ctx.input(|i| i.time);
@@ -5819,8 +5825,7 @@ impl SolveApp {
 
         control_joint_drive::poll(self, ctx);
         agent_chat::bridge::poll_waits(self, ctx);
-        let has_background_chat =
-            !self.preferences.agent_shared_session && self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
+        let has_background_chat = self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
         // Held requests (and the agent chat's, which it hands over here) run even when the app
         // has no control channel of its own.
         if self.control_rx.is_none() && self.control_held.is_empty() && self.chat_jobs.held.is_empty() && !has_background_chat {
@@ -5866,6 +5871,7 @@ impl SolveApp {
                 continue;
             }
             if (waits && control_job::changes_the_design(&req.method) && !control_job::lists_designs(&req))
+                || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
                 || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
                 // A screenshot shows the whole design: it waits until an opened one is meshed.
                 || (open_meshing::active(self) && req.method == "ui.screenshot")
@@ -5954,9 +5960,7 @@ impl SolveApp {
             self.run_control(ctx, req);
             control::post_request_open_close(self);
         }
-        if !self.preferences.agent_shared_session {
-            self.drain_background_chat_jobs(ctx);
-        }
+        self.drain_background_chat_jobs(ctx);
     }
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).

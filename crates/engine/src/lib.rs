@@ -53,6 +53,7 @@ pub mod recovery;
 pub mod render_jobs;
 pub mod render_lights;
 pub mod render_preparation;
+pub mod render_screens;
 pub mod report_issue;
 pub mod sample;
 pub mod schema;
@@ -998,6 +999,9 @@ pub struct Session {
     /// agent or control-channel caller cannot make the engine sign with a keyring key on its own.
     /// Not saved and not copied by [`Session::scratch`].
     pub signing_allowed: bool,
+    /// The pictures the app's live plugin screens show now, for ray-traced renders
+    /// ([`render_screens`]). Set by the app as it draws them; never saved. A scratch copy keeps them.
+    pub screen_pictures: Arc<Vec<render_screens::ScreenPicture>>,
     /// Whether the design's name is one its user chose for it (`file.new {name}`) rather than
     /// one it borrowed — from a file's name, a sample's name, or a file that stored another
     /// design's name. A borrowed name follows Save As to the new file's name (#4907); a name
@@ -1683,6 +1687,7 @@ impl Session {
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
+            screen_pictures: Arc::default(),
             user_named: false,
             open_preview: None,
             open_stale: None,
@@ -4318,6 +4323,7 @@ impl Session {
             provenance_chain: self.provenance_chain.clone(),
             provenance: self.provenance.clone(),
             signing_allowed: false,
+            screen_pictures: self.screen_pictures.clone(),
             user_named: self.user_named,
             open_preview: None,
             open_stale: None,

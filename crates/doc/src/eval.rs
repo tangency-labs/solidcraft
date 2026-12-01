@@ -64,8 +64,14 @@ pub struct ModelBody {
     pub name: String,
     /// Definition identity for a computed placement; never parsed from its display name.
     pub source_name: Option<String>,
-    /// Definition geometry coordinates to this computed body's frame.
+    /// Definition geometry coordinates to this computed body's frame: where a placement, a
+    /// component frame or a transfer puts the body. It stays as it was through Move, Mirror and
+    /// Pattern (frame_earlier.rs): a lineage sketch frame and saved face points are measured in it.
     pub source_transform: crate::Mat,
+    /// [`Self::source_transform`] with the in-place Moves made since composed in, where a Form's
+    /// support definition lies in this body's frame; `None` until a Move moves the body in place.
+    /// Kept apart so a Move never shifts sketches already drawn on the body's faces (T-2073).
+    pub(crate) support_frame: Option<crate::Mat>,
     pub body: Body,
     /// Feature that created it.
     pub feature: u64,
@@ -316,6 +322,7 @@ impl ModelBody {
         let section = intersect()?.map(|body| ModelBody {
             source_name: self.source_name.clone(),
             source_transform: self.source_transform,
+            support_frame: self.support_frame,
             component: self.component,
             transferred: self.transferred,
             imported: self.imported.clone(),
@@ -339,6 +346,7 @@ impl ModelBody {
             name,
             source_name: None,
             source_transform: crate::IDENTITY,
+            support_frame: None,
             body,
             feature,
             frame_member_line: None,
@@ -527,6 +535,11 @@ impl ModelBody {
         key.hash(&mut h);
         self.source_transform.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
         Some(h.finish())
+    }
+    /// Where a Form's support definition lies in this body's frame: [`Self::source_transform`]
+    /// with the in-place Moves made since composed in.
+    pub fn support_frame(&self) -> crate::Mat {
+        self.support_frame.unwrap_or(self.source_transform)
     }
     pub fn definition_name(&self) -> &str {
         self.source_name.as_deref().unwrap_or(&self.name)
@@ -1701,10 +1714,11 @@ impl ModelState {
             {
                 b.transferred = true;
                 b.component = old.component;
-                // Move has already composed the source frame in its result;
+                b.source_transform = old.source_transform;
+                // Move has already composed the support frame in its result;
                 // retaining ownership must not replace it with the input frame.
                 if !matches!(f.kind, FeatureKind::Move { copy: false, .. }) {
-                    b.source_transform = old.source_transform;
+                    b.support_frame = old.support_frame;
                 }
             }
             // An in-place operation can replace the solid while keeping its producer.
@@ -11025,6 +11039,7 @@ fn named_pieces_of(
         // Every piece is in the whole's frame. `lineage::order_lumps` may then hand the first
         // piece's body a later piece's name and mark, so the first carries the frame too.
         piece.source_transform = mb.source_transform;
+        piece.support_frame = mb.support_frame;
         if k > 0 {
             piece.split_from = Some(mb.name.clone());
             // A piece stays with the body, in its component and its frame, as Split Body's pieces
@@ -11419,37 +11434,104 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
 /// the hole's own bodies (`scope`, see [`hole_drill_scope`]) pass through the spot, only they
 /// count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
-fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Vec3 {
+fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Result<Vec3> {
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let tol = size * 1e-5;
-    // Fast path without tessellating display meshes: if `p` already lies on an exact planar face
-    // of a body in scope whose outward normal opposes `dir`, `dir` already enters that face.
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
-        let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
-        if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(p) {
-            continue;
+    // The face's own outward normal, not a display facet. A revolved face's mesh is a coarse
+    // polygon inside the true surface, so a point on that surface is within `tol` of a facet
+    // only near a mesh vertex.
+    let raw = if scope.is_empty() {
+        hole_faces_outward(st, p, tol, scope)?
+    } else {
+        match hole_faces_outward(st, p, tol, scope)? {
+            Some(own) => Some(own),
+            None => hole_faces_outward(st, p, tol, &[])?,
         }
-        for face in 0..b.body.face_count() {
-            if kernel::face_label(&b.body, face) != kernel::FaceLabel::Plane {
-                continue;
-            }
-            let Some(face_plane) = b.body.planar_face(face) else { continue };
-            let n = face_plane.normal();
-            if n.dot(dir) >= -1e-9 || (p - face_plane.origin).dot(n).abs() > tol {
-                continue;
-            }
-            if matches!(b.body.point_lies_on_face(face, p, tol), Ok(Some(_))) {
-                return dir;
-            }
-        }
+    };
+    // Every face at the spot that has a normal counts, whatever body it is on; a face with none
+    // (an apex, a pole) adds nothing and never refuses the hole.
+    let normals: Vec<Vec3> = raw.unwrap_or_default().into_iter().filter_map(|n| n.normalized()).collect();
+    if normals.is_empty() || normals.iter().any(|n| n.dot(dir) < -1e-9) {
+        return Ok(dir);
     }
-    let faces: Vec<_> = hole_faces_near(st, p, tol, tol, scope).into_iter().map(|c| face_through(st, p, c)).collect();
-    if faces.is_empty() || faces.iter().any(|(_, n, _)| n.dot(dir) < -1e-9) {
-        return dir;
-    }
-    match faces.iter().map(|(_, n, _)| *n).max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir))) {
+    Ok(match normals.into_iter().max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir))) {
         Some(n) if n.dot(dir) > 1e-9 => (dir - n * (2.0 * n.dot(dir))).normalized().unwrap_or(dir),
         _ => dir,
+    })
+}
+
+/// Exact outward normals of the faces within `tol` of `p` on the bodies in `scope` (every
+/// non-mesh body when `scope` is empty). `None` when no
+/// such face is that close. A face with no normal at the spot (an apex, a pole) adds none: the
+/// faces that have one decide. A body whose exact box misses `p` is skipped. A body the kernel
+/// can't answer for at `p` fails the hole, naming the body: skipping it would drill the saved
+/// direction past a face it never looked at.
+fn hole_faces_outward(st: &ModelState, p: Vec3, tol: f64, scope: &[String]) -> Result<Option<Vec<Vec3>>> {
+    let mut on_face = false;
+    let mut normals = Vec::new();
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
+        let found = hole_body_normals(b.body.exact_bounds(), || b.body.faces_within(p, tol), |face| hole_face_normal(&b.body, face, p, tol), p, tol)
+            .map_err(|e| DocError::Invalid(format!("the hole can't tell which way the faces of {} face at its point: {e}", b.name)))?;
+        if let Some(found) = found {
+            on_face = true;
+            normals.extend(found);
+        }
+    }
+    Ok(on_face.then_some(normals))
+}
+
+/// One body's outward normals at the faces within `tol` of `p`: `None` when its exact box
+/// rules `p` out or no face is that close. A box the kernel can't measure only loses that
+/// shortcut, so the faces are still asked for; a refusal to name the faces, or the normal of
+/// one of them, is the error.
+fn hole_body_normals(
+    bounds: kernel::Result<solidcraft_geom::Aabb3>,
+    faces: impl FnOnce() -> kernel::Result<Vec<(usize, f64)>>,
+    mut normal: impl FnMut(usize) -> kernel::Result<Option<Vec3>>,
+    p: Vec3,
+    tol: f64,
+) -> kernel::Result<Option<Vec<Vec3>>> {
+    if let Ok(bb) = bounds
+        && !bb.is_empty()
+        && bb.min.is_finite()
+        && bb.max.is_finite()
+        && !bb.inflated(tol).contains(p)
+    {
+        return Ok(None);
+    }
+    let faces = faces()?;
+    if faces.is_empty() {
+        return Ok(None);
+    }
+    let mut normals = Vec::new();
+    for (face, _) in faces {
+        if let Some(n) = normal(face)? {
+            normals.push(n);
+        }
+    }
+    Ok(Some(normals))
+}
+
+/// The outward normal of `face` at `p`, or at the nearest point of the face when `p` is within
+/// `tol` of it but outside the band [`Body::face_normal_at`] samples. `Ok(None)` when the face
+/// has no normal there (an apex); `Err` when the kernel refuses.
+fn hole_face_normal(body: &Body, face: usize, p: Vec3, tol: f64) -> kernel::Result<Option<Vec3>> {
+    match normal_if_the_face_has_one(body.face_normal_at(face, p))? {
+        Some(n) => Ok(Some(n)),
+        None => match body.point_lies_on_face(face, p, tol)? {
+            Some(foot) => normal_if_the_face_has_one(body.face_normal_at(face, foot)),
+            None => Ok(None),
+        },
+    }
+}
+
+/// A face's normal at a point, where the face has none there (a sphere's pole, a cone's apex,
+/// a face with material on both sides) read as no normal from that face: the other faces at
+/// the point still answer. Only a kernel that fails to answer fails the hole.
+fn normal_if_the_face_has_one(found: kernel::Result<Option<Vec3>>) -> kernel::Result<Option<Vec3>> {
+    match found {
+        Err(kernel::KernelError::Invalid(_)) => Ok(None),
+        other => other,
     }
 }
 
@@ -12971,7 +13053,7 @@ pub(crate) fn hole_spots<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st:
             let dir = self::direction(vals, direction, "direction")?;
             let at = hole_start(st, f, single_hole_position(vals, st, position, at, points)?, dir);
             let at = with_references(vals, st, f, at, dir, true)?;
-            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f));
+            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f))?;
             return Ok((vec![HoleSpot { at: hole_start(st, f, at, dir), point: None }], dir));
         }
     };
@@ -13065,7 +13147,7 @@ fn hole_spots_raw<'a>(
                 Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false)?,
                 None => with_references(vals, st, f, p, dir, false)?,
             };
-            Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))))
+            Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))?))
         }
     }
 }
@@ -23120,6 +23202,7 @@ fn eval_feature_kind(
                 piece.component = mb.component;
                 piece.transferred = true;
                 piece.source_transform = mb.source_transform;
+                piece.support_frame = mb.support_frame;
                 st.bodies.push(piece);
             }
             Ok(())
@@ -24356,12 +24439,13 @@ fn eval_sketch(
     Ok(())
 }
 
-/// `body` moved in place to `moved` by `motion`: it keeps where its definition came from, carried
-/// by the same motion.
+/// `body` moved in place to `moved` by `motion`: a Form on it follows, its support frame carried
+/// by the same motion. Its source frame stays: sketches drawn on its faces after earlier Moves are
+/// measured in it (T-2073).
 fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
     let mut out = body.remade(Traced::step(moved, &[&body.traced()]));
     out.source_name = body.source_name.clone();
-    out.source_transform = crate::mat_mul(motion, &body.source_transform);
+    out.support_frame = Some(crate::mat_mul(motion, &body.support_frame()));
     out
 }
 
@@ -25285,6 +25369,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.transferred = b.transferred;
     moved.source_name = b.source_name.clone();
     moved.source_transform = crate::mat_mul(m, &b.source_transform);
+    moved.support_frame = b.support_frame.map(|s| crate::mat_mul(m, &s));
     moved.imported = b.imported.clone();
     // Moving a body keeps its faces (and their order): it keeps their names, and each face's
     // sketch frame moves with it.
@@ -25447,6 +25532,7 @@ fn world_state_placed(
             placed.source_key = b.geometry_key().unwrap_or(0);
             placed.source_name = Some(b.definition_name().to_string());
             placed.source_transform = crate::mat_mul(&bm, &b.source_transform);
+            placed.support_frame = b.support_frame.map(|s| crate::mat_mul(&bm, &s));
             placed.component = comp;
             placed.transferred = b.transferred;
             placed.imported = b.imported.clone();
@@ -25719,8 +25805,10 @@ mod world_placement_cache_tests {
             let original = model.state();
             let point = kernel::edge_geometry(&original.bodies[0].body, &[0]).unwrap()[0].at(0.25).unwrap().0;
             let mut expected = crate::IDENTITY;
+            let mut transfer = crate::IDENTITY;
             if transferred {
                 expected = crate::rigid(Vec3::new(3.0, -2.0, 1.0), Vec3::ZERO, Vec3::Z, 0.3);
+                transfer = expected;
                 doc.add_feature(
                     FeatureKind::BodyTransfer { bodies: vec!["Support".into()], from: component, to: component, transform: expected },
                     None,
@@ -25754,7 +25842,9 @@ mod world_placement_cache_tests {
                 assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
                 let state = model.state();
                 let body = &state.bodies[0];
-                assert_eq!(body.source_transform, expected, "ordinary Move discarded its support source frame (transferred={transferred})");
+                assert_eq!(body.support_frame(), expected, "ordinary Move discarded its support source frame (transferred={transferred})");
+                // The source frame is the transfer's alone: sketches on the faces stay put (T-2073).
+                assert_eq!(body.source_transform, transfer, "an in-place Move changed the source frame (transferred={transferred})");
                 assert_eq!(body.transferred, transferred);
                 assert_eq!(doc.model_body_component(body), component);
                 let physical = kernel::edge_geometry(&body.body, &[0]).unwrap()[0].at(0.25).unwrap().0;
@@ -25766,12 +25856,13 @@ mod world_placement_cache_tests {
             let world = world_state(&doc, &state).unwrap();
             let world_body = &world.bodies[0];
             let world_frame = crate::mat_mul(&placement, &expected);
-            assert_eq!(world_body.source_transform, world_frame);
+            assert_eq!(world_body.support_frame(), world_frame);
+            assert_eq!(world_body.source_transform, crate::mat_mul(&placement, &transfer));
             let physical = kernel::edge_geometry(&world_body.body, &[0]).unwrap()[0].at(0.25).unwrap().0;
             assert!(physical.dist(crate::apply_point(&world_frame, point)) < 1e-9);
             // Component-local support resolution also uses the real frame path.
             let local = state_in_frame(&doc, &state, component).unwrap();
-            assert!(local.bodies[0].source_transform.iter().flatten().zip(expected.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-12));
+            assert!(local.bodies[0].support_frame().iter().flatten().zip(expected.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-12));
         }
     }
 
