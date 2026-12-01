@@ -164,14 +164,17 @@ fn load(app: &mut SolveApp, library: &mut LocalLibrary) -> Result<String, String
     Ok(note)
 }
 
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInput]) {
+pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInput]) -> bool {
     // Before the section: a collapsed section skips its body, and Favorites still needs the
     // remembered library's looks.
     #[cfg(not(target_arch = "wasm32"))]
     restore(app, k);
+    let mut applied = false;
     ui_kit::section(ui, "local_library", "Local library", true, |ui| {
         #[cfg(not(target_arch = "wasm32"))]
-        import_rows(app, ui, k, inputs);
+        {
+            applied = import_rows(app, ui, k, inputs);
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = inputs;
@@ -197,10 +200,11 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInpu
             ui_kit::Text::Note("library_export"),
         );
     });
+    applied
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInput]) {
+fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInput]) -> bool {
     let path = ui_kit::row(ui, "Library file", |ui| {
         let id = ui.make_persistent_id("library_path");
         ui_kit::cell_editor(ui, id, &mut k.local.path, "Library file", false)
@@ -229,6 +233,7 @@ fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelI
     if keep_box.changed() {
         app.preferences.appearance_library = if keep { k.local.path.clone() } else { String::new() };
     }
+    let mut cancel_live = false;
     if let Some(catalog) = &k.local.catalog {
         ui_kit::text(ui, &catalog.name, ui_kit::Text::Report("library_name", false));
         let mode = ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Physical material definitions"), &mut k.local.materials);
@@ -236,6 +241,7 @@ fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelI
         if mode.changed() {
             k.local.selected = None;
             k.local.material_name.clear();
+            cancel_live = k.local.materials;
         }
         let search = ui_kit::row(ui, "Search this library", |ui| {
             let id = ui.make_persistent_id("library_search");
@@ -295,12 +301,25 @@ fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelI
                             if button.clicked() {
                                 k.local.selected = Some(entry.id.clone());
                                 k.local.material_name = entry.definition.name().to_string();
+                                if !k.local.materials
+                                    && let Definition::Appearance(look) = &entry.definition
+                                {
+                                    k.color = look.color;
+                                    k.opacity = look.opacity;
+                                    k.pbr = look.pbr;
+                                    k.look = Some(look.name.clone());
+                                    k.preset_id = None;
+                                    k.remove_override = false;
+                                }
                             }
                         });
                     }
                 },
             );
         });
+    }
+    if cancel_live {
+        crate::dialogs_appearance::cancelled(app, k);
     }
     let entry = k
         .local
@@ -351,12 +370,13 @@ fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelI
                 },
             );
         }
-        return;
+        return false;
     }
     let picked = inputs.first().map(|input| input.items.as_slice()).unwrap_or(&[]);
     let selected = selected_params(k, picked);
     let apply = ui_kit::button(ui, "Apply library appearance", ui_kit::Button::Enabled(entry.is_some() && selected.is_some()));
     crate::scenario::publish_handle("library:apply", apply.rect.center());
+    let mut applied = false;
     if apply.clicked()
         && let (Some(entry), Some(selected)) = (entry, selected)
     {
@@ -366,6 +386,7 @@ fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelI
                 targets.insert(key.into(), value.clone());
             }
         }
+        crate::dialogs_appearance::cancelled(app, k);
         k.note = Some(match app.run("library.apply", json!({"path":k.local.path,"entry":entry.id,"revision":entry.revision,"targets":targets})) {
             Ok(_) => {
                 if let Definition::Appearance(look) = entry.definition {
@@ -375,7 +396,9 @@ fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelI
                     k.look = Some(look.name.clone());
                     k.preset_id = None;
                     k.remove_override = false;
+                    k.touched = false;
                     k.applied = selected_params(k, picked);
+                    applied = true;
                     format!("{} copied into this design", look.name)
                 } else {
                     "This panel applies appearance presets only".into()
@@ -384,6 +407,7 @@ fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelI
             Err(error) => error,
         });
     }
+    applied
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

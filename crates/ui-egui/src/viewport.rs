@@ -381,6 +381,13 @@ pub struct ViewportState {
     pub(crate) hl_key: u64,
     /// Browser/timeline body feedback, independent of the camera and reference widget scale.
     hover_block: std::sync::Mutex<Option<HoverBlock>>,
+    /// Prepared silhouette edges per edgeless mesh for outline-only highlight during Appearance.
+    appearance_silhouettes: std::sync::Mutex<
+        std::collections::HashMap<
+            usize,
+            (std::sync::Weak<solidcraft_engine::geom::Mesh>, std::sync::Arc<solidcraft_engine::render::PreparedSilhouettes>),
+        >,
+    >,
     /// A component's Move triad drag drawn as a layer of its own (`viewport_drag_layer.rs`),
     /// the world the last whole model scene was built from (where such a drag begins), and the
     /// dragged bodies' scene.
@@ -7805,7 +7812,32 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     // And whether they are tinted at all: only while Send to Slicer is open, unless kept (#11512).
     crate::print_face_ui::shown(app).hash(&mut h);
     image_target_outlines(app).hash(&mut h);
+    let appearance_only = appearance_outlines(app);
+    appearance_only.hash(&mut h);
+    if appearance_only {
+        let cam = drawn_camera(app);
+        let st = interaction_state(app);
+        let mut by_name = BodiesByName::new(&st);
+        let edgeless = |body: &str, by_name: &mut BodiesByName<'_>| by_name.get(body).is_some_and(|b| !has_pickable_outline(&drawn_mesh(app, b)));
+        let needs_silhouette = selected.iter().any(|s| match s {
+            Sel::Body { name } | Sel::Face { body: name, .. } => edgeless(name, &mut by_name),
+            Sel::Occurrence { .. } | Sel::Feature { .. } => true,
+            _ => false,
+        }) || matches!(&app.viewport.hover, Some(Hit::Face { body, .. }) if edgeless(body, &mut by_name))
+            || app.viewport.hover_bodies.iter().any(|name| edgeless(name, &mut by_name));
+        if needs_silhouette {
+            (cam.fov > 0.0).hash(&mut h);
+            let dir = if cam.fov > 0.0 { cam.eye() } else { cam.back() };
+            [dir.x.to_bits(), dir.y.to_bits(), dir.z.to_bits()].hash(&mut h);
+        }
+    }
     h.finish()
+}
+
+/// While the Appearance dialog is open, selection and hover draw as edge/contour outlines only so
+/// no opaque selection tint obscures live color, opacity, or PBR material feedback.
+fn appearance_outlines(app: &SolveApp) -> bool {
+    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Appearance(_)))
 }
 
 /// Product pixels must stay visible while their appearance target is selected.
@@ -7817,6 +7849,82 @@ fn image_target_outlines(app: &SolveApp) -> bool {
 /// drawable pickable boundaries keep their existing face/body fill feedback.
 fn has_pickable_outline(mesh: &solidcraft_engine::geom::Mesh) -> bool {
     mesh.edges.iter().enumerate().any(|(index, edge)| edge.len() >= 2 && mesh.edge_pickable(index))
+}
+
+fn prepared_silhouettes(
+    app: &SolveApp,
+    m: &std::sync::Arc<solidcraft_engine::geom::Mesh>,
+) -> Option<std::sync::Arc<solidcraft_engine::render::PreparedSilhouettes>> {
+    let key = std::sync::Arc::as_ptr(m) as usize;
+    if let Ok(cache) = app.viewport.appearance_silhouettes.lock()
+        && let Some((held, prepared)) = cache.get(&key)
+        && held.upgrade().is_some_and(|arc| std::sync::Arc::ptr_eq(&arc, m))
+    {
+        return Some(prepared.clone());
+    }
+    let mut builder = solidcraft_engine::render::SilhouetteBuilder::new(250_000);
+    let mut budget = 250_000;
+    if !builder.advance(m, &mut budget) {
+        return None;
+    }
+    let prepared = std::sync::Arc::new(builder.finish()?);
+    if let Ok(mut cache) = app.viewport.appearance_silhouettes.lock() {
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, (std::sync::Arc::downgrade(m), prepared.clone()));
+    }
+    Some(prepared)
+}
+
+fn emit_edgeless_outline(
+    sc: &mut GpuScene,
+    app: &SolveApp,
+    m: &std::sync::Arc<solidcraft_engine::geom::Mesh>,
+    cam: &Camera,
+    cols: EdgeColours,
+    width: f32,
+) {
+    let mut emitted = false;
+    for (ei, e) in m.edges.iter().enumerate() {
+        if m.shaded_edge_visible(ei) && e.len() >= 2 {
+            seen_edge_lines(sc, e, cols, width, &[]);
+            emitted = true;
+        }
+    }
+    if let Some(prepared) = prepared_silhouettes(app, m) {
+        let view = if cam.fov > 0.0 {
+            solidcraft_engine::render::SilhouetteView::Perspective { eye: cam.eye() }
+        } else {
+            solidcraft_engine::render::SilhouetteView::Orthographic { toward_eye: cam.back() }
+        };
+        for edge in prepared.candidates() {
+            if let Some(segment) = edge.segment(view) {
+                seen_edge_lines(sc, &segment, cols, width, &[]);
+                emitted = true;
+            }
+        }
+    }
+    if !emitted {
+        let bounds = m.bounds();
+        if !bounds.is_empty() {
+            let [x0, y0, z0] = [bounds.min.x, bounds.min.y, bounds.min.z];
+            let [x1, y1, z1] = [bounds.max.x, bounds.max.y, bounds.max.z];
+            let corners = [
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x0, y1, z1),
+            ];
+            for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)] {
+                seen_edge_lines(sc, &[corners[a], corners[b]], cols, width, &[]);
+            }
+        }
+    }
 }
 
 pub(crate) fn highlight_key(app: &SolveApp) -> u64 {
@@ -8318,7 +8426,8 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     let gpu_lit = |b: &solidcraft_engine::doc::ModelBody| !dragged.contains(b.name.as_str());
     // Faces lit over the model use the triangles the model shows them with.
     let product = crate::render_workspace::active(app);
-    let outlines = image_target_outlines(app);
+    let appearance_only = appearance_outlines(app);
+    let outlines = appearance_only || image_target_outlines(app);
     // Bodies a Move dialog moves are lit where they stand (as they are picked). While its triad
     // is dragged they aren't lit at all, so the highlight is built again once, when it lets go,
     // rather than every frame.
@@ -8671,6 +8780,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     // translucent themes, and the list's drawing order for multiple face or body fills
     // and for projected sketch fills. Render's live image uses its own feedback pass.
     let reuse_selected_face = !product
+        && !appearance_only
         && app.viewport.gpu.is_some()
         && app.ui.visual_style != 2
         && t.sel_face.a() == 255
@@ -8700,11 +8810,16 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                             continue;
                         }
                         let m = shown(b);
-                        if outlines && has_pickable_outline(&m) {
+                        if appearance_only || (outlines && has_pickable_outline(&m)) {
+                            let mut emitted = false;
                             for (ei, e) in m.edges.iter().enumerate() {
                                 if m.edge_pickable(ei) && m.edge_faces.get(ei).is_some_and(|ef| ef.iter().any(|f| faces.contains(&(*f as usize)))) {
                                     edge_lines(&mut feedback, e, selected_edge, 2.0, &[]);
+                                    emitted = true;
                                 }
+                            }
+                            if appearance_only && !emitted {
+                                emit_edgeless_outline(&mut feedback, app, &m, &proj.cam, selected_edge, 2.0);
                             }
                         } else {
                             mesh_tris(&mut feedback, &m, c4(t.sel_face), true, |f| faces.contains(&(f as usize)));
@@ -8735,11 +8850,16 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                         continue;
                     }
                     let m = shown(b);
-                    if outlines && has_pickable_outline(&m) {
+                    if appearance_only || (outlines && has_pickable_outline(&m)) {
+                        let mut emitted = false;
                         for (ei, e) in m.edges.iter().enumerate() {
                             if m.edge_pickable(ei) && m.edge_faces.get(ei).is_some_and(|faces| faces.iter().any(|f| *f as usize == *index)) {
                                 edge_lines(&mut feedback, e, selected_edge, 2.0, &[]);
+                                emitted = true;
                             }
+                        }
+                        if appearance_only && !emitted {
+                            emit_edgeless_outline(&mut feedback, app, &m, &proj.cam, selected_edge, 2.0);
                         }
                     } else {
                         face_tris(&mut feedback, &m, *index, c4(t.sel_face), true);
@@ -8764,7 +8884,16 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                             continue;
                         }
                     }
-                    if let Some(m) = outlines.then(|| shown(b)).filter(|mesh| has_pickable_outline(mesh)) {
+                    if appearance_only {
+                        let m = shown(b);
+                        if has_pickable_outline(&m) {
+                            for (_, e) in m.edges.iter().enumerate().filter(|(ei, _)| m.edge_pickable(*ei)) {
+                                edge_lines(&mut feedback, e, selected_edge, 2.0, &[]);
+                            }
+                        } else {
+                            emit_edgeless_outline(&mut feedback, app, &m, &proj.cam, selected_edge, 2.0);
+                        }
+                    } else if let Some(m) = outlines.then(|| shown(b)).filter(|mesh| has_pickable_outline(mesh)) {
                         for (_, e) in m.edges.iter().enumerate().filter(|(ei, _)| m.edge_pickable(*ei)) {
                             edge_lines(&mut feedback, e, selected_edge, 2.0, &[]);
                         }
@@ -9003,7 +9132,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             continue;
         }
         let m = if outlines { shown(b) } else { drawn(b) };
-        let use_outlines = outlines && has_pickable_outline(&m);
+        let use_outlines = appearance_only || (outlines && has_pickable_outline(&m));
         let base = body_color(&s.doc, b).unwrap_or(t.body);
         let k = t.hover_face_lift;
         let hover_col = [base.r().saturating_add(k), base.g().saturating_add(k), base.b().saturating_add(k), 255];
@@ -9047,15 +9176,21 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             }
             continue;
         }
+        let mut emitted = false;
         for (ei, e) in m.edges.iter().enumerate() {
             if !m.edge_pickable(ei) {
                 continue;
             }
             if whole {
                 whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
+                emitted = true;
             } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| faces.contains(&(*f as usize)))) {
                 edge_lines(&mut feedback, e, hover_edge, 1.5, &[]);
+                emitted = true;
             }
+        }
+        if appearance_only && !emitted && !selected_body {
+            emit_edgeless_outline(&mut feedback, app, &m, &proj.cam, hover_edge, 1.5);
         }
     }
     // Hover (pre-highlight). In a joint origin input, the face whose point or edge is under the
@@ -9089,7 +9224,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                 // An imported mesh has one display face. Tint its existing instance using the
                 // face's palette slot so hovering can reuse its triangles.
                 let own = highlight_opaque(app, b, &active_bodies).then(|| body_slots.slots(&b.name)).flatten();
-                let draw_fill = !(outlines && has_pickable_outline(&m));
+                let draw_fill = !appearance_only && !(outlines && has_pickable_outline(&m));
                 let reused = draw_fill
                     && *index == 0
                     && !selected
@@ -9124,12 +9259,17 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                         }
                     }
                 }
+                let mut emitted = false;
                 for e in patch_edges(&m, &patch) {
                     if let Some(p) = m.edges.get(e) {
                         let edge_sel = selected && items.iter().any(|x| matches!(x, Sel::Edge { body: eb, index: ei, .. } if eb == body && *ei == e));
                         let (cols, w) = if edge_sel { (selected_edge, 4.0) } else { (hover_edge, 1.5) };
                         edge_lines(&mut feedback, p, cols, w, &[]);
+                        emitted = true;
                     }
+                }
+                if appearance_only && !emitted && !selected {
+                    emit_edgeless_outline(&mut feedback, app, &m, &proj.cam, hover_edge, 1.5);
                 }
             }
         }
