@@ -266,7 +266,7 @@ pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
 // Raw EDGE_CURVE endpoints are independent of the reader's units. Index
 // them once, lazily, for all bodies in an exchange. Exact coincidence is
 // still checked in each builder's own geometry context.
-type EdgePartners = OnceCell<HashMap<u64, Vec<u64>>>;
+type EdgePartners = OnceCell<HashMap<u64, HashSet<u64>>>;
 
 fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
     let edge_partners = EdgePartners::new();
@@ -656,6 +656,8 @@ struct Builder<'b, 'a> {
     vertex_step: HashMap<u32, u64>,
     /// The file's raw EDGE_CURVE partners, shared by all builders of this read.
     edge_partners: &'b EdgePartners,
+    #[cfg(test)]
+    edge_partner_probes: usize,
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
@@ -680,6 +682,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             vertex_members: HashMap::new(),
             vertex_step: HashMap::new(),
             edge_partners,
+            #[cfg(test)]
+            edge_partner_probes: 0,
         }
     }
 
@@ -864,9 +868,10 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// set to one of `other`'s (both roots). An EDGE_CURVE whose two ends are at one point
     /// ([`Builder::at_one_point`]) does not count: its ends are one vertex, not apart.
     fn edge_between(&mut self, small: u32, other: u32) -> bool {
-        let partners = self.edge_partners.get_or_init(|| {
+        let index = self.edge_partners;
+        let partners = index.get_or_init(|| {
             let ex = self.ex;
-            let mut partners: HashMap<u64, Vec<u64>> = HashMap::new();
+            let mut partners: HashMap<u64, HashSet<u64>> = HashMap::new();
             for e in ex.entities.values() {
                 if e.name() != "EDGE_CURVE" {
                     continue;
@@ -875,23 +880,47 @@ impl<'b, 'a> Builder<'b, 'a> {
                 if let (Some(a), Some(z)) = (p.get(1).and_then(Param::as_ref_id), p.get(2).and_then(Param::as_ref_id))
                     && a != z
                 {
-                    partners.entry(a).or_default().push(z);
-                    partners.entry(z).or_default().push(a);
+                    partners.entry(a).or_default().insert(z);
+                    partners.entry(z).or_default().insert(a);
                 }
             }
             partners
         });
-        let mut ends = Vec::new();
+        // Intersect the raw partners with the other joined set, walking
+        // whichever is smaller. A STEP vertex shared by many bodies can
+        // have many foreign partners, but a local corner still needs only
+        // its own member count in membership probes. For large joined sets
+        // with low-degree vertices, retain the cheaper partner walk.
+        let mut other_ids = None;
         for id in self.member_ids(small) {
-            for p in partners.get(&id).into_iter().flatten() {
-                if let Some(&v) = self.vertex_ids.get(p)
-                    && !self.at_one_point(id, *p)
-                {
-                    ends.push(v);
+            let Some(neighbours) = partners.get(&id) else { continue };
+            if neighbours.len() <= self.members(other) {
+                for p in neighbours {
+                    #[cfg(test)]
+                    {
+                        self.edge_partner_probes += 1;
+                    }
+                    if let Some(&v) = self.vertex_ids.get(p)
+                        && self.find(v) == other
+                        && !self.at_one_point(id, *p)
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                let members = other_ids.get_or_insert_with(|| self.member_ids(other));
+                for p in members {
+                    #[cfg(test)]
+                    {
+                        self.edge_partner_probes += 1;
+                    }
+                    if neighbours.contains(p) && !self.at_one_point(id, *p) {
+                        return true;
+                    }
                 }
             }
         }
-        ends.into_iter().any(|v| self.find(v) == other)
+        false
     }
 
     /// Whether vertices `a` and `b` are one: the same vertex, or two whose points coincide

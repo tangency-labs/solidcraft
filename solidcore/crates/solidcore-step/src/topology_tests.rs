@@ -384,7 +384,7 @@ fn edge_partners_are_indexed_once_for_multiple_bodies() {
 
         let partners = edge_partners.get().expect("duplicate corner initializes the index");
         // Each of the 36 authored edges has two distinct endpoint IDs.
-        assert_eq!(partners.values().map(Vec::len).sum::<usize>(), 72);
+        assert_eq!(partners.values().map(HashSet::len).sum::<usize>(), 72);
         if let Some(index) = first {
             assert!(std::ptr::eq(index, partners));
         } else {
@@ -397,6 +397,80 @@ fn edge_partners_are_indexed_once_for_multiple_bodies() {
     for solid in all.solids {
         assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
     }
+}
+
+/// Separate triangular sheets share two STEP vertex ids at their common
+/// corner. Each sheet has its own incident edges, so each shared id has
+/// one distinct neighbour per sheet. Closing a sheet's loop must not
+/// visit the other sheets' neighbours.
+#[test]
+fn shared_corner_partner_probes_are_bounded_by_local_members() {
+    for n in [1, 32, 128] {
+        let mut w = W::default();
+        let origin = [0.0; 3];
+        let (start, end) = (w.vertex(origin), w.vertex(origin));
+        let mut bounds = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..n {
+            let p = [10.0 + f64::from(i), 0.0, 0.0];
+            let q = [0.0, 20.0, 0.0];
+            let (p, q) = ((w.vertex(p), p), (w.vertex(q), q));
+            let edges = [w.line_edge((start, origin), p, true, 1.0), w.line_edge(p, q, true, 1.0), w.line_edge(q, (end, origin), true, 1.0)];
+            let oes = edges.map(|edge| w.oe(edge, true));
+            let bound = w.bound(&oes, true, true);
+            bounds.push(bound);
+            let plane = w.plane(origin, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            let face = w.face(&[bound], plane, true);
+            let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+            items.push(w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))")));
+        }
+        let ex = w.file(&items);
+        let partners = EdgePartners::new();
+        let mut budget = MAX_FILE_FACES;
+        for bound in bounds {
+            let mut reader = Reader::new(&ex, crate::read::Units::default());
+            let mut b = Builder::new(&ex, &mut reader, 1e-7, &mut budget, None, &partners);
+            let mut edges = 0;
+            b.bound(bound, &mut edges).unwrap();
+            let (a, z) = (b.vertex(start).unwrap(), b.vertex(end).unwrap());
+            assert_eq!(b.find(a), b.find(z), "the duplicate corner joins");
+            assert_eq!(b.edge_partner_probes, 1, "{n} sheets: one local membership probe");
+        }
+        let all = read_solids(&ex);
+        assert!(all.failures.is_empty(), "{:?}", all.failures);
+        assert_eq!(all.solids.len(), n as usize);
+        for s in all.solids {
+            assert!(s.sheet);
+            assert_eq!(counts(&s.brep), [1, 1, 1, 3, 3]);
+            solidcore_ops::record_check::validate(&s.brep).unwrap();
+            solidcore_ops::record_check::agreement(&s.brep).unwrap();
+        }
+    }
+}
+
+/// With many foreign partners, a short edge whose endpoints are within
+/// tolerance but not exactly coincident must still keep its two vertices.
+#[test]
+fn shared_partner_index_keeps_a_short_edge_between_joined_sets() {
+    let mut w = W::default();
+    let p = [0.0; 3];
+    let q = [1.5e-7, 0.0, 0.0];
+    let (a, b, z) = (w.vertex(p), w.vertex(p), w.vertex(q));
+    let circle = w.circle([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 1.0);
+    w.add(format!("EDGE_CURVE('',#{a},#{b},#{circle},.T.)"));
+    w.line_edge((b, p), (z, q), true, 1.0);
+    for i in 0..32 {
+        let r = [10.0 + f64::from(i), 5.0, 0.0];
+        let v = w.vertex(r);
+        w.line_edge((z, q), (v, r), true, 1.0);
+    }
+    let ex = w.file(&[]);
+    with_builder(&ex, |builder| {
+        let (ia, ib, iz) = (builder.vertex(a).unwrap(), builder.vertex(b).unwrap(), builder.vertex(z).unwrap());
+        assert!(builder.meet(ia, ib).unwrap());
+        assert!(!builder.meet(iz, ia).unwrap());
+        assert_ne!(builder.find(iz), builder.find(ib));
+    });
 }
 
 /// Two vertices that really are apart (1 mm, against tolerances of 1e-7 mm) are never one: the
