@@ -1,0 +1,37 @@
+name: Parasolid preflight adapter
+
+on:
+  push:
+    branches:
+      - migration/solidcraft-0.53.0-release
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "crates/io/**"
+      - ".github/workflows/parasolid-preflight.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parasolid-preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  io-check:
+    name: Compile SolidCraft IO and run parser adapter test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out migration branch
+        uses: actions/checkout@v4
+
+      - name: Install the repository Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Check the IO crate
+        run: cargo check -p solidcraft-io --locked
+
+      - name: Run Parasolid extension recognition test
+        run: cargo test -p solidcraft-io --lib parasolid::tests::recognizes_transmit_extensions_without_claiming_other_formats --locked
