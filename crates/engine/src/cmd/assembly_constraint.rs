@@ -132,6 +132,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(t) => Some(Constraint::parse(t).ok_or_else(|| bad(cmd, CONSTRAINT_MESSAGE))?),
         None => None,
     };
+    if c.is_none() && was == Constraint::Mate && j.kind == JointKind::Ball && p.get("offset").is_some() {
+        return Err(bad(cmd, "a point-to-point mate cannot have an offset"));
+    }
     for (key, angle) in [("offset", false), ("angle", true)] {
         if let Some(v) = p.get(key) {
             value(s, v, angle, cmd)?;
@@ -181,7 +184,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         q.insert("flip".into(), json!(flip));
         // A point-to-point mate has no gap; other rules keep the previous gap when omitted.
         if rule.kind == JointKind::Ball {
-            q.remove("offset");
+            // A previous planar mate's gap must not survive when the joint becomes point-to-point.
+            q.insert("offset".into(), json!(0.0));
         } else if p.get("offset").is_none() {
             q.insert("offset".into(), gap(&j));
         }
