@@ -79,8 +79,9 @@ fn edit(s: &mut Session) {
     }
 }
 
-/// When another kernel holds the bodies (`SOLIDCRAFT_KERNEL=loopback`, say), where saving and
-/// opening `name` still read a held body's record: the lines read since `before`, most first.
+/// When another kernel holds the bodies (`SOLIDCRAFT_KERNEL=loopback`, say), where saving,
+/// opening and then editing `name` still read a held body's record: the lines read since
+/// `before`, most first.
 /// Printed (run with `--nocapture --test-threads 1`, the counts are the process's), never failed.
 #[allow(clippy::print_stderr)] // the report is for the person running the test
 fn report_reads(name: &str, phase: &str, before: &solidcraft_kernel::RecordReads) -> solidcraft_kernel::RecordReads {
@@ -119,7 +120,9 @@ fn check(name: &str, mut built: Session) {
     let mut rebuilt = Session::new(solidcraft_engine::io::read_design(&bytes).unwrap());
     assert!(rebuilt.model.last_recomputed > 0);
     assert_eq!(model(name, &cached), model(name, &rebuilt), "{name}: opened from the file's model");
+    let reads = solidcraft_kernel::record_reads();
     edit(&mut cached);
+    report_reads(name, "editing after opening", &reads);
     edit(&mut rebuilt);
     assert_eq!(model(name, &cached), model(name, &rebuilt), "{name}: after the same edit");
     cached.execute("edit.undo", &json!({})).unwrap();
