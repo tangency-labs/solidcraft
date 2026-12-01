@@ -6680,7 +6680,7 @@ fn circular_pattern_of_rectangular_body_pattern_duplicates_all_bodies() {
 
 #[test]
 fn circular_pattern_of_rectangular_feature_pattern_duplicates_patterned_cuts() {
-    use solidcore_record::Vec3;
+    use crate::Vec3;
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [-50, -50, 0], "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
