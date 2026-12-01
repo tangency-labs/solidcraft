@@ -44,6 +44,8 @@ impl Kernel {
 const UNREAD: u8 = 0;
 const SOLIDCORE: u8 = 1;
 const OCCT: u8 = 2;
+// An explicit override can leave geometry from an earlier choice alive in the process.
+const EXPLICIT_CHOICE: u8 = 4;
 
 static CHOICE: AtomicU8 = AtomicU8::new(UNREAD);
 
@@ -64,7 +66,7 @@ pub fn occt_version() -> &'static str {
 /// The kernel chosen: [`set_kernel`]'s, else `SOLIDCRAFT_KERNEL`'s, else Open CASCADE (the build
 /// asked for it). An unknown name is logged and ignored.
 pub fn kernel() -> Kernel {
-    match CHOICE.load(Ordering::Relaxed) {
+    match CHOICE.load(Ordering::Relaxed) & !EXPLICIT_CHOICE {
         SOLIDCORE => Kernel::Solidcore,
         OCCT => Kernel::Occt,
         _ => {
@@ -83,9 +85,20 @@ pub fn kernel() -> Kernel {
     }
 }
 
-/// Chooses the kernel from now on, for every thread.
+/// Chooses the kernel from now on, for every thread. Persistent geometry caches are
+/// no longer trusted in this process: previously evaluated models may still be alive.
 pub fn set_kernel(k: Kernel) {
-    CHOICE.store(code(k), Ordering::Relaxed);
+    CHOICE.store(code(k) | EXPLICIT_CHOICE, Ordering::Relaxed);
+}
+
+/// The fixed process backend, if no experimental runtime override has been used.
+pub(crate) fn cache_kernel() -> Option<Kernel> {
+    let _ = kernel();
+    match CHOICE.load(Ordering::Relaxed) {
+        SOLIDCORE => Some(Kernel::Solidcore),
+        OCCT => Some(Kernel::Occt),
+        _ => None,
+    }
 }
 
 /// Held by every test that chooses a kernel or counts [`fell_back`]: both are the process's, so
@@ -122,24 +135,16 @@ pub(crate) fn run<B: Backend>(
     }
     let what = op.name();
     let answer = crate::guard(what, || {
-        let forms = match operands.iter().map(|b| backend.import(b.record())).collect::<std::result::Result<Vec<_>, _>>() {
+        let forms = match import_all(backend, operands)? {
             Ok(forms) => forms,
-            Err(e) => return Ok(Err(e.into())),
+            Err(e) => return Ok(Err(e)),
         };
         let made = match run(backend, &forms) {
             Ok(Some(form)) => form,
             Ok(None) => return Ok(Ok(None)),
             Err(e) => return Ok(Err(e.into())),
         };
-        let out = match backend.export(&made) {
-            Ok(out) => out,
-            Err(e) => return Ok(Err(e.into())),
-        };
-        let body = Body::from_record(out.record)?;
-        Ok(Ok(Some(match out.history {
-            Some(h) => body.with_history(h, operands)?,
-            None => body,
-        })))
+        Ok(export_one(backend, &made, Some(operands))?.map(Some))
     });
     match answer {
         Ok(Ok(body)) => Some(Ok(body)),
@@ -208,9 +213,9 @@ pub(crate) fn run_parts<B: Backend>(
     }
     let what = op.name();
     let answer = crate::guard(what, || {
-        let forms = match operands.iter().map(|b| backend.import(b.record())).collect::<std::result::Result<Vec<_>, _>>() {
+        let forms = match import_all(backend, operands)? {
             Ok(forms) => forms,
-            Err(e) => return Ok(Err(e.into())),
+            Err(e) => return Ok(Err(e)),
         };
         let made = match run(backend, &forms) {
             Ok(made) => made,
@@ -218,11 +223,11 @@ pub(crate) fn run_parts<B: Backend>(
         };
         let mut bodies = Vec::with_capacity(made.len());
         for form in &made {
-            let out = match backend.export(form) {
-                Ok(out) => out,
-                Err(e) => return Ok(Err(e.into())),
-            };
-            bodies.push(Body::from_record(out.record)?);
+            // Each piece's order is `finish`'s to settle, so it is brought back without history.
+            match export_one(backend, form, None)? {
+                Ok(body) => bodies.push(body),
+                Err(e) => return Ok(Err(e)),
+            }
         }
         Ok(finish(bodies))
     });
@@ -252,6 +257,51 @@ pub(crate) fn run_parts<B: Backend>(
     }
 }
 
+/// `operands` as `backend`'s forms: handed over as exact bodies to a kernel that takes them
+/// ([`Backend::takes_exact`]), else, and for a record no exact body holds (a face used on both
+/// sides, wire edges), as their records.
+fn import_all<B: Backend>(backend: &B, operands: &[&Body]) -> Result<std::result::Result<Vec<B::Form>, BackendError>> {
+    let mut forms = Vec::with_capacity(operands.len());
+    for b in operands {
+        let exact = if backend.takes_exact() { crate::exact::exact_body(b).ok() } else { None };
+        let form = match exact.and_then(|e| backend.import_exact(&e)) {
+            Some(form) => form,
+            None => backend.import(b.record()),
+        };
+        match form {
+            Ok(form) => forms.push(form),
+            Err(e) => return Ok(Err(e.into())),
+        }
+    }
+    Ok(Ok(forms))
+}
+
+/// `form` brought back from `backend` as a body made from `operands`, with its history where the
+/// backend gives one (none where `operands` is `None`): assembled from an exact body where the
+/// backend gives one ([`Backend::export_exact`]), else read from its record.
+fn export_one<B: Backend>(backend: &B, form: &B::Form, operands: Option<&[&Body]>) -> Result<std::result::Result<Body, BackendError>> {
+    if let Some(exact) = backend.export_exact(form) {
+        return match exact {
+            Ok(mut exact) => {
+                if operands.is_none() {
+                    exact.history = None;
+                }
+                crate::exact::body_from_exact(exact, operands.unwrap_or_default()).map(Ok)
+            }
+            Err(e) => Ok(Err(e.into())),
+        };
+    }
+    let out = match backend.export(form) {
+        Ok(out) => out,
+        Err(e) => return Ok(Err(e.into())),
+    };
+    let body = Body::from_record(out.record)?;
+    Ok(Ok(match (out.history, operands) {
+        (Some(h), Some(operands)) => body.with_history(h, operands)?,
+        _ => body,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,8 +311,10 @@ mod tests {
         let _chosen = choosing();
         set_kernel(Kernel::Solidcore);
         assert_eq!(kernel(), Kernel::Solidcore);
+        assert!(cache_kernel().is_none());
         set_kernel(Kernel::Occt);
         assert_eq!(kernel(), Kernel::Occt);
+        assert!(cache_kernel().is_none());
     }
 
     #[test]

@@ -359,6 +359,14 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     }
 }
 
+/// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
+/// it. The neighbouring faces extend or trim to meet it.
+pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+    match which(OpKind::TransformFace) {
+        Which::Solidcore => Solidcore.transform_face(b, at, translate, origin, axis, angle),
+    }
+}
+
 /// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they
 /// lean in (positive angle) going along `pull`.
 pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
@@ -557,6 +565,14 @@ pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
 /// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).
 pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
     loft_to_point_with_rails(plane, lp, apex, &[], RailFit::Scale)
+}
+
+/// [`loft_to_point`] with a tangent tip: the solid closes in a dome instead of a point, its walls
+/// reaching the apex tangent to the plane through it parallel to `plane`.
+pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
+    match which(OpKind::Loft) {
+        Which::Solidcore => Solidcore.loft_to_point_tangent(plane, lp, apex),
+    }
 }
 
 /// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),

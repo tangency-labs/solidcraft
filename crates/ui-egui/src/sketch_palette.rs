@@ -116,6 +116,11 @@ pub fn mode(app: &SolveApp) -> u8 {
 /// Switch the drawing line type (with a status hint).
 pub fn set_mode(app: &mut SolveApp, m: u8) {
     MODE.with(|c| c.set((m, app.session.active_sketch)));
+    if let Some(d) = app.dialog.as_mut()
+        && let crate::dialogs::Kind::SketchProject { construction, .. } | crate::dialogs::Kind::SketchIntersect { construction, .. } = &mut d.kind
+    {
+        *construction = m == 1;
+    }
     let hint = match m {
         1 => "Construction mode: new curves are construction geometry (X or the palette's Normal to leave)",
         2 => "Centerline mode: new lines are centerlines",
@@ -155,13 +160,29 @@ pub fn toggle_construction(app: &mut SolveApp) {
     }
 }
 
+/// Commands that create sketch curves and inherit the drawing line type.
+fn takes_drawing_line_type(id: &str) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|c| c.tab == "SKETCH" && c.panel == "CREATE")
+        || matches!(
+            id,
+            "sketch.project"
+                | "sketch.intersect"
+                | "sketch.include_3d"
+                | "sketch.project_to_surface"
+                | "sketch.intersection_curve"
+                | "sketch.spun_profile"
+                | "sketch.isoparametric_curve"
+                | "sketch.fit_curves_to_section"
+        )
+}
+
 /// Curves a drawing command just made take the drawing line type.
 pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     if solidcraft_engine::cmd::construction_line_mode(id).is_some() {
         return;
     }
     let m = mode(app);
-    if m == 0 || !solidcraft_engine::find_command(id).is_some_and(|c| c.tab == "SKETCH" && c.panel == "CREATE") {
+    if m == 0 || !takes_drawing_line_type(id) {
         return;
     }
     // Drawing reports its curves as `curves`; Project and the other link commands report them per
@@ -313,13 +334,14 @@ fn image_tool_presentation(app: &SolveApp) -> Option<crate::panel_runtime::Panel
         status: None,
         attention: false,
         actions: Vec::new(),
+        menu_heading: None,
     })
 }
 
 /// The frame mode as a Feature Options checkbox; whether it was clicked.
 fn frame_mode_row(ui: &mut egui::Ui, framing: bool) -> bool {
     let section = crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
-        crate::ui_kit::checkbox_row(ui, "frame_image", solidcraft_ui_text::tr("ui.palette_frame_image"), framing)
+        crate::ui_kit::checkbox_row(ui, "frame_image", tr!("ui.palette_frame_image"), framing)
     });
     section_alias("sketch_palette:feature_fold", "Feature Options");
     section.unwrap_or(false)
@@ -351,6 +373,20 @@ fn active_feature(app: &SolveApp) -> Option<(&'static crate::sketch_families::Fa
     let id = app.tool.as_ref()?.cmd;
     let family = crate::sketch_families::family(id)?;
     (family.commands.len() > 1).then_some((family, id))
+}
+
+/// The tool whose degree the Feature Options' Degree row sets (#12323).
+const SPLINE_WITH_DEGREE: &str = "sketch.spline.control_point";
+
+/// A Degree row's text as a degree: a whole number from 1 to 9, else none.
+fn degree_of(text: &str) -> Option<u8> {
+    text.trim().parse::<u8>().ok().filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+}
+
+/// The degree Control Point Spline starts at (#12323): the palette's Degree row, or the last
+/// degree it held while it holds text that is no degree from 1 to 9.
+pub fn spline_degree(app: &SolveApp) -> u8 {
+    degree_of(&app.ui.spline_degree).unwrap_or(app.ui.spline_degree_last)
 }
 
 fn section_alias(name: &str, title: &str) {
@@ -400,6 +436,16 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     if !editing(app) {
         return image_tool_presentation(app);
     }
+    if crate::brush_3d::active(app) {
+        return Some(crate::panel_runtime::PanelPresentation {
+            title: tr!(app, "cmd.sketch.brush_3d").into(),
+            icon: "spline".into(),
+            status: None,
+            attention: false,
+            actions: Vec::new(),
+            menu_heading: None,
+        });
+    }
     let active = app.session.active_sketch?;
     let world = crate::open_meshing::session_world(&app.session);
     let sketch = world.sketch(active)?;
@@ -407,7 +453,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     // A default name such as `Sketch1` reads as the browser shows it (`Esquisse1` in French); a
     // name the user gave stays as typed.
     let title = if sketch.name.trim().is_empty() || sketch.name.len() > 256 {
-        app.tr("ui.palette_sketch_options").to_owned()
+        tr!(app, "ui.palette_sketch_options").to_owned()
     } else {
         solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&sketch.name)
     };
@@ -417,6 +463,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
         status: Some(constraint_status(sketch.report.shown_dof(), solved, has_geometry(&sketch.sketch))),
         attention: !solved,
         actions: Vec::new(),
+        menu_heading: None,
     })
 }
 
@@ -426,6 +473,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !editing(app) {
         if image_tool(app) {
             image_tool_body(app, ui);
+        }
+        return;
+    }
+    if crate::brush_3d::active(app) {
+        let width_range = crate::brush_3d::width_range(app);
+        let done = crate::ui_kit::scope(ui, |ui| {
+            let top = ui.cursor().top();
+            crate::brush_3d::width_slider(ui, &mut app.ink_diameter, width_range);
+            crate::brush_3d::palette(app, ui);
+            let done = crate::ui_kit::button(ui, tr!("sketch.brush_3d.done"), crate::ui_kit::Button::Primary);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &done);
+            crate::panel_runtime::report_content_extent(ui, top, done.rect.bottom() - top, false);
+            done.clicked()
+        });
+        if done {
+            crate::tools::finish(app);
         }
         return;
     }
@@ -446,9 +509,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let status = constraint_status(remaining, solved, geometry);
     let fraction = constrained_fraction(remaining, total, solved && geometry);
     let option_label = |label: &'static str| {
-        if matches!(label, "ui.profile" | "ui.points" | "sketch.show_control_polygons") { solidcraft_ui_text::tr(label) } else { app.tr_label(label) }
+        if matches!(label, "ui.profile" | "ui.points" | "sketch.show_control_polygons") {
+            solidcraft_ui_text::tr_by_id(label)
+        } else {
+            app.tr_label(label)
+        }
     };
-    let more = solidcraft_ui_text::tr("ui.palette_more");
+    let more = tr!("ui.palette_more");
     let shown = |key: &str| match key {
         "grid" => !opts.hide_grid,
         "snap" => !opts.no_snap,
@@ -464,6 +531,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         _ => false,
     };
     let mut set: Option<(String, bool)> = None;
+    let hide_design_unit = app.ui.dimension_hide_design_unit;
+    let mut toggle_hide_design_unit = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
     let open_view = app.ui.sketch_open_view;
@@ -491,6 +560,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // (#22247): a mode of the shape tools, so it is here and not in Preferences; kept.
     let listed = app.preferences.shortcut_starts_listed_tool;
     let mut listed_clicked = false;
+    // Control Point Spline's Degree row edits a copy, as the panel only reads `app` (#12323).
+    let mut degree_text = app.ui.spline_degree.clone();
     let has_curves = !selected_curves(app).is_empty();
     let selected_types = if has_curves { selected_linetypes(app) } else { std::array::from_fn(|i| mode(app) == i as u8) };
     // A construction line tool that takes a length has a line type of its own, which the Line
@@ -513,15 +584,15 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
         crate::scenario::publish_count("sketch_palette:constrained_fraction", f64::from(fraction));
         if open_ends > 0 {
-            let text = solidcraft_ui_text::format("sketch.open_ends", &[("count", &open_ends.to_string())]);
-            ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(app.tr("ui.open_ends_tip"));
+            let text = tr!("sketch.open_ends", count = &open_ends.to_string());
+            ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.open_ends_tip"));
         }
         if untied_ends > 0 {
             ui.horizontal(|ui| {
-                let text = solidcraft_ui_text::format("sketch.untied_ends", &[("count", &untied_ends.to_string())]);
-                ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(app.tr("ui.untied_ends_tip"));
-                let button =
-                    crate::ui_kit::button(ui, app.tr("ui.tie_ends"), crate::ui_kit::Button::Normal).backing_on_hover_text(app.tr("ui.tie_ends_tip"));
+                let text = tr!("sketch.untied_ends", count = &untied_ends.to_string());
+                ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.untied_ends_tip"));
+                let button = crate::ui_kit::button(ui, tr!(app, "ui.tie_ends"), crate::ui_kit::Button::Normal)
+                    .backing_on_hover_text(tr!(app, "ui.tie_ends_tip"));
                 crate::panel_runtime::register_content_focus(ui.ctx(), &button);
                 crate::scenario::publish_handle("sketch_palette:tie_ends", button.rect.center());
                 tie = button.clicked();
@@ -544,17 +615,25 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let section = ui.vertical(|ui| crate::ui_kit::tool_choices(ui, app.tr_label(family.label), current, &choices));
                 crate::scenario::publish_rect("sketch_palette:feature_options", section.response.rect);
                 if current == "sketch.arc.three_point" {
-                    arc_snap_clicked =
-                        crate::ui_kit::checkbox_row(ui, "arc_tangent_snap", solidcraft_ui_text::tr("ui.palette_arc_tangent_snap"), arc_snap);
+                    arc_snap_clicked = crate::ui_kit::checkbox_row(ui, "arc_tangent_snap", tr!("ui.palette_arc_tangent_snap"), arc_snap);
+                }
+                // Control Point Spline draws at the degree set here, 3 (a cubic) unless changed;
+                // the canvas takes its clicks as before (#12323).
+                if current == SPLINE_WITH_DEGREE {
+                    let label = tr!("ui.spline_degree");
+                    let eval = |text: &str| degree_of(text).map(f64::from);
+                    let limits = crate::ui_kit::Count { min: 1, max: i64::from(solidcore_record::MAX_BEZIER_DEGREE as u8), eval: &eval };
+                    crate::ui_kit::with_row_label_tooltip(ui, tr!("ui.spline_degree_tip"), |ui| {
+                        crate::ui_kit::count_row(ui, label, &mut degree_text, &limits)
+                    });
+                    if degree_of(&degree_text).is_none() {
+                        crate::ui_kit::warning_caption(ui, label, tr!("ui.spline_degree_tip"));
+                    }
                 }
                 // Only for a family whose tools a key starts.
                 if family.commands.iter().any(|id| crate::keymap::display_for(app, id).is_some()) {
-                    listed_clicked = crate::ui_kit::checkbox_row(
-                        ui,
-                        "shortcut_starts_listed_tool",
-                        solidcraft_ui_text::tr("ui.palette_shortcut_starts_listed_tool"),
-                        listed,
-                    );
+                    listed_clicked =
+                        crate::ui_kit::checkbox_row(ui, "shortcut_starts_listed_tool", tr!("ui.palette_shortcut_starts_listed_tool"), listed);
                 }
                 section.inner
             });
@@ -572,11 +651,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             // selection a click converts it; without, it picks the mode new curves use.
             let segments = LINE_TYPES.map(|(key, icon, name)| {
                 let name = app.tr_label(name);
-                let tip = if has_curves {
-                    solidcraft_ui_text::format("sketch.make_selection", &[("linetype", name)])
-                } else {
-                    solidcraft_ui_text::format("sketch.draw_curves", &[("linetype", name)])
-                };
+                let tip = if has_curves { tr!("sketch.make_selection", linetype = name) } else { tr!("sketch.draw_curves", linetype = name) };
                 crate::ui_kit::IconSegment { key, icon, tip }
             });
             let mut selected = row_types.iter().position(|on| *on).unwrap_or(usize::MAX);
@@ -594,21 +669,21 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             {
                 set = Some((key.to_string(), !shown(key)));
             }
+            if key == "show_dimensions" {
+                toggle_hide_design_unit = crate::ui_kit::checkbox_row(
+                    ui,
+                    "dimension_hide_design_unit",
+                    solidcraft_ui_text::tr("ui.palette_hide_design_unit"),
+                    hide_design_unit,
+                );
+            }
         }
-        construction = crate::ui_kit::checkbox_row(
-            ui,
-            "construction_mode",
-            solidcraft_ui_text::tr("ui.palette_construction_mode"),
-            row_types.get(1).copied().unwrap_or(false),
-        );
+        construction =
+            crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
         crate::ui_kit::section(ui, "more", more, false, |ui| {
             // Keep the normal palette height and canvas click area unchanged.
-            toggle_selected_only = crate::ui_kit::checkbox_row(
-                ui,
-                "constraint_glyphs_selected_only",
-                solidcraft_ui_text::tr("ui.palette_constraint_glyphs_selected_only"),
-                selected_only,
-            );
+            toggle_selected_only =
+                crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
                     && crate::ui_kit::checkbox_row(ui, key, option_label(label), shown(key))
@@ -618,11 +693,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             // A tool option, not a Preferences row. Face preserves the existing
             // reopen behaviour; remembered cameras are only kept while the design is open.
-            crate::ui_kit::row(ui, solidcraft_ui_text::tr("ui.palette_sketch_open_view"), |ui| {
+            crate::ui_kit::row(ui, tr!("ui.palette_sketch_open_view"), |ui| {
                 let mut selected = SketchOpenView::ALL.iter().position(|choice| *choice == open_view).unwrap_or(0);
-                let choices = SketchOpenView::ALL.map(|choice| solidcraft_ui_text::tr(choice.label_id()));
+                let choices = SketchOpenView::ALL.map(|choice| solidcraft_ui_text::tr_by_id(choice.label_id()));
                 let response = crate::ui_kit::dropdown(ui, "sketch_open_view", &mut selected, &choices)
-                    .backing_on_hover_text(solidcraft_ui_text::tr("ui.palette_sketch_open_view_note"));
+                    .backing_on_hover_text(tr!("ui.palette_sketch_open_view_note"));
                 crate::scenario::publish_target("sketch_palette:open_view", response.rect);
                 if let Some(&choice) = SketchOpenView::ALL.get(selected)
                     && choice != open_view
@@ -637,7 +712,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Cancel Sketch beside Finish Sketch, Cancel left of OK as in every dialog footer; the same
         // discard as the ribbon's X (#19961). "Cancel Sketch", not "Cancel": an open dialog's Cancel
         // stays the only one.
-        let (cancel_button, button) = crate::ui_kit::wide_secondary_and_primary(ui, solidcraft_ui_text::tr("cmd.sketch_cancel"), "Finish Sketch");
+        let (cancel_button, button) = crate::ui_kit::wide_secondary_and_primary(ui, tr!("cmd.sketch_cancel"), "Finish Sketch");
         crate::panel_runtime::register_content_focus(ui.ctx(), &cancel_button);
         crate::panel_runtime::register_content_focus(ui.ctx(), &button);
         for (name, response) in [("sketch_palette:finish", &button), ("sketch_palette:cancel", &cancel_button)] {
@@ -651,7 +726,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             "sketch_palette",
             [false, opts.slice],
             [
-                crate::ui_kit::PairButton { key: "look_at", label: solidcraft_ui_text::tr("ui.look_at"), icon: Some("lookat") },
+                crate::ui_kit::PairButton { key: "look_at", label: tr!("ui.look_at"), icon: Some("lookat") },
                 crate::ui_kit::PairButton { key: "slice", label: "Slice", icon: None },
             ],
         );
@@ -679,6 +754,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     if set.is_none() && slice_changed {
         set = Some(("slice".into(), !opts.slice));
+    }
+    if toggle_hide_design_unit {
+        // A view-only palette choice; never modify the sketch or its undo history.
+        app.ui.dimension_hide_design_unit = !hide_design_unit;
     }
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
@@ -728,6 +807,16 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if listed_clicked {
         app.preferences.shortcut_starts_listed_tool = !listed;
     }
+    if degree_text != app.ui.spline_degree {
+        // Text that is no degree yet (an emptied row, 12) keeps the last degree the tool had.
+        if let Some(degree) = degree_of(&degree_text) {
+            app.ui.spline_degree_last = degree;
+            if let Some(t) = app.tool.as_mut() {
+                t.spline_degree = degree;
+            }
+        }
+        app.ui.spline_degree = degree_text;
+    }
     if let Some(id) = start {
         app.start(id);
     }
@@ -751,6 +840,23 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sketch_palette_controls_dimension_unit_suffix_without_a_saved_preference() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.settle();
+        assert!(!h.app.ui.dimension_hide_design_unit, "old label display stays the default");
+        let undo = h.app.session.undo.len();
+        let at = crate::scenario::handle_at("sketch_palette:toggle:dimension_hide_design_unit")
+            .expect("Sketch Palette exposes the display choice beside Dimensions");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.ui.dimension_hide_design_unit);
+        assert_eq!(h.app.session.undo.len(), undo, "changing a view label never edits geometry");
+        let at = crate::scenario::handle_at("sketch_palette:toggle:dimension_hide_design_unit").unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(!h.app.ui.dimension_hide_design_unit);
+    }
 
     #[test]
     fn existing_sketch_open_view_is_a_palette_option_with_face_default() {
@@ -973,6 +1079,23 @@ mod tests {
             assert!(h.app.session.world_state().unwrap().sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty());
             set_mode(&mut h.app, 0);
         }
+    }
+
+    #[test]
+    fn reference_curve_commands_keep_the_drawing_line_type_policy() {
+        for id in [
+            "sketch.project",
+            "sketch.intersect",
+            "sketch.include_3d",
+            "sketch.project_to_surface",
+            "sketch.intersection_curve",
+            "sketch.spun_profile",
+            "sketch.isoparametric_curve",
+            "sketch.fit_curves_to_section",
+        ] {
+            assert!(takes_drawing_line_type(id), "{id}");
+        }
+        assert!(!takes_drawing_line_type("surface.trim"));
     }
 
     /// Project gives the curves it makes the drawing line type, as drawing does (#9945): its
@@ -1242,6 +1365,134 @@ mod tests {
         assert_eq!(rect.commands.len(), 5);
         assert_eq!(pressed_modes(&h, rect), ["sketch.rectangle.two_point"]);
         assert!(crate::scenario::handle_at("sketch_palette:feature:sketch.circle.center").is_none(), "only the running family is shown");
+    }
+
+    /// The control point splines of the sketch being edited: their point counts, degrees and
+    /// whether they are closed.
+    fn control_splines(h: &crate::scenario::Harness) -> Vec<(usize, u8, bool)> {
+        let state = h.app.session.model.state();
+        let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        sketch
+            .curves
+            .iter()
+            .filter_map(|c| match &c.kind {
+                solidcraft_engine::sketch::CurveKind::Spline { pts, control: true, degree, periodic, .. } => Some((pts.len(), *degree, *periodic)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #12323: while Control Point Spline runs, Feature Options has a Degree row. The tool draws
+    /// the cubic until a degree is set there; the canvas takes every click as before (no box sits
+    /// on it); a degree set mid-spline changes the spline being drawn and stays for the next one;
+    /// text that is no degree keeps the last degree.
+    #[test]
+    fn control_point_spline_draws_at_the_degree_in_feature_options() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.start("sketch.spline.control_point");
+        h.settle();
+        assert!(h.widget("Degree").is_some(), "Feature Options has a Degree row");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.spline_degree), Some(3), "the cubic by default");
+        for other in ["sketch.spline.fit_point", "sketch.spline.control_point_5"] {
+            h.app.start(other);
+            h.settle();
+            assert!(h.widget("Degree").is_none(), "{other} has no Degree row");
+        }
+        h.app.start("sketch.spline.control_point");
+        h.settle();
+        // The canvas places a point anywhere, also just left of and below the first one.
+        h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+        h.step(&json!({"click": {"sketch": [-4, -3]}})).unwrap();
+        assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(2));
+        h.step(&json!({"key": "Backspace"})).unwrap();
+        // Three steps up the Degree row's arrows: 6.
+        for _ in 0..3 {
+            h.step(&json!({"click": {"handle": "dialog:Degree up"}})).unwrap();
+        }
+        h.settle();
+        assert_eq!(h.app.ui.spline_degree, "6");
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.spline_degree, t.pts.len())), Some((6, 1)), "the degree changes, the points stay");
+        for x in [10, 20, 30, 40, 50, 60] {
+            h.step(&json!({"click": {"sketch": [x, (x / 10 % 2) * 10]}})).unwrap();
+        }
+        h.step(&json!({"click": {"sketch": [60, 0]}, "button": "right"})).unwrap();
+        h.settle();
+        assert_eq!(control_splines(&h), [(7, 6, false)], "one control point spline, seven points at degree 6");
+        // The next spline starts at 6 too; 12 is no degree and keeps 6.
+        h.app.start("sketch.spline.control_point");
+        h.settle();
+        assert_eq!(h.app.tool.as_ref().map(|t| t.spline_degree), Some(6));
+        let up = crate::scenario::handle_at("dialog:Degree up").expect("the Degree row's arrows");
+        h.call("ui.click", json!({"x": up.x - 30.0, "y": up.y + 4.0}));
+        h.settle();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "12"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.ui.spline_degree, "12", "the typing reaches the row");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.spline_degree), Some(6));
+        // A restarted tool starts at the last degree too, not at the cubic.
+        h.app.start("sketch.spline.control_point");
+        h.settle();
+        assert_eq!(h.app.tool.as_ref().map(|t| t.spline_degree), Some(6), "12 is no degree: the restarted tool keeps 6");
+        let up = crate::scenario::handle_at("dialog:Degree up").expect("the Degree row's arrows");
+        h.call("ui.click", json!({"x": up.x - 30.0, "y": up.y + 4.0}));
+        h.settle();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "7"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.tool.as_ref().map(|t| t.spline_degree), Some(7));
+    }
+
+    /// #12323: a click on the first point closes a Control Point Spline at the row's degree once
+    /// it has degree + 1 points; at degree 2, which a closed control spline cannot have, it does
+    /// not close.
+    #[test]
+    fn control_point_spline_closes_at_the_degree_in_feature_options() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.ui.spline_degree = "6".into();
+        h.app.start("sketch.spline.control_point");
+        h.settle();
+        let ring: Vec<[f64; 2]> = (0..7)
+            .map(|i| {
+                let a = f64::from(i) * std::f64::consts::TAU / 7.0;
+                [(15.0 * a.cos()).round(), (15.0 * a.sin()).round()]
+            })
+            .collect();
+        for p in &ring {
+            h.step(&json!({"click": {"sketch": p}})).unwrap();
+        }
+        h.step(&json!({"click": {"sketch": ring[0]}})).unwrap();
+        h.settle();
+        assert_eq!(control_splines(&h), [(7, 6, true)], "closed at degree 6 over seven points");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(0), "the tool is ready for the next spline");
+
+        h.app.ui.spline_degree = "2".into();
+        h.app.start("sketch.spline.control_point");
+        h.settle();
+        let square = [[25.0, -8.0], [40.0, -8.0], [40.0, 8.0], [25.0, 8.0]];
+        for p in &square {
+            h.step(&json!({"click": {"sketch": p}})).unwrap();
+        }
+        h.step(&json!({"click": {"sketch": square[0]}})).unwrap();
+        h.settle();
+        // At degree 3 this click closes the spline and empties the tool; at degree 2 it closes
+        // nothing: it places a fifth point.
+        assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(5), "at degree 2 the click closes nothing");
+        assert_eq!(control_splines(&h), [(7, 6, true)], "no closed degree-2 spline");
+        // The same four clicks and the click on the first point close the cubic.
+        h.app.ui.spline_degree = "3".into();
+        h.app.start("sketch.spline.control_point");
+        h.settle();
+        let square = square.map(|[x, y]| [-x, y]);
+        for p in square.iter().chain([&square[0]]) {
+            h.step(&json!({"click": {"sketch": p}})).unwrap();
+        }
+        h.settle();
+        assert_eq!(control_splines(&h), [(7, 6, true), (4, 3, true)], "the same clicks close the cubic");
     }
 
     #[test]

@@ -10,11 +10,53 @@ pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, Matrix, Offs
 use super::{Which, which};
 use crate::backend::Solidcore;
 
+/// Signed volume scale of the linear part.
+pub fn linear_determinant(matrix: &Matrix) -> f64 {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.linear_determinant(matrix),
+    }
+}
+
+/// Unit direction with the input's sense.
+pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.directed_unit(axis),
+    }
+}
+
+/// Point carried by a displacement in the same frame.
+pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.translated_point(point, by),
+    }
+}
+
+/// Apply the first turn and then the world-space turn.
+pub fn compose_turn(first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -> Option<([f64; 3], f64)> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.compose_turn(first, radians, world, turn),
+    }
+}
+
+/// The move by `by`.
+pub fn translation(by: [f64; 3]) -> Result<Matrix, AffineRefused> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.translation(by),
+    }
+}
+
 /// The turn by `angle` radians, right-handed about `axis` (any length but none), about the
 /// line through `point` along it.
 pub fn rotation(point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.rotation(point, axis, angle),
+    }
+}
+
+/// The uniform scale by `factor`, keeping `center` in place.
+pub fn scaling(center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.scaling(center, factor),
     }
 }
 
@@ -36,6 +78,13 @@ pub fn inverse(matrix: &Matrix) -> Result<Matrix, AffineRefused> {
 pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.apply_point(matrix, point),
+    }
+}
+
+/// The translation that brings `from` to `to`.
+pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.translation_between(from, to),
     }
 }
 
@@ -173,6 +222,34 @@ pub fn rect_of_aspect(bl: [f64; 2], br: [f64; 2], top_left: Option<[f64; 2]>, as
 pub fn plane_onto_line(origin: [f64; 3], x: [f64; 3], y: [f64; 3], at: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], [[f64; 3]; 2])> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.plane_onto_line(origin, x, y, at, dir),
+    }
+}
+
+/// The opposite corner of an axis-aligned rectangle from its anchor `a` and cursor `h`.
+/// Width and height are full side lengths, also when `centered`. A square uses the larger
+/// cursor extent or one supplied size; two sizes override it. `None` for invalid sizes,
+/// non-finite or overflowing numbers, or a collapsed square. A normal rectangle may have
+/// a collapsed extent during placement.
+pub fn rectangle_corner(a: [f64; 2], h: [f64; 2], centered: bool, square: bool, width: Option<f64>, height: Option<f64>) -> Option<[f64; 2]> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.rectangle_corner(a, h, centered, square, width, height),
+    }
+}
+
+/// A rectangle's base length and signed perpendicular cursor height. A zero height is valid;
+/// a zero base, non-finite input or overflowing arithmetic returns `None`.
+pub fn rectangle_three_point_dimensions(a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<(f64, f64)> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.rectangle_three_point_dimensions(a, b, h),
+    }
+}
+
+/// The corners `[a, b, far_from_b, far_from_a]` on an edge and the cursor's side. A square keeps
+/// the first edge's length; otherwise the cursor sets the perpendicular height. A cursor on
+/// the edge chooses its left for a square. `None` for collapsed or bad geometry.
+pub fn rectangle_three_point(a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool) -> Option<[[f64; 2]; 4]> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.rectangle_three_point(a, b, h, square),
     }
 }
 
