@@ -127,10 +127,13 @@ fn what_cannot_be_cut_is_refused_and_leaves_the_block() {
         (json!({"vertices": [[0, 0]], "distance": 1}), ""),
         (json!({"distance": 1}), ""),
         (json!({"vertices": [[0, 0, 0]]}), ""),
-        (json!({"vertices": [[0, 0, 0]], "distance": 1, "angle": 30}), ""),
     ] {
         let e = refused(&mut s, p.clone());
         assert!(e.contains(why), "{p}: {e}");
     }
+    // Unknown keys are refused under strict contract checking.
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let e = refused(&mut s, json!({"vertices": [[0, 0, 0]], "distance": 1, "angle": 30}));
+    assert!(e.contains("angle"), "unknown key should be refused under strict mode: {e}");
     assert!(rel(volume(&mut s), BLOCK) < 1e-12);
 }
