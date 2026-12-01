@@ -266,6 +266,7 @@ pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
 #[cfg(test)]
 mod kernel_heal_tests;
+mod package_flatten;
 mod panels;
 mod parameter_sweep;
 mod parameters;

@@ -218,6 +218,7 @@ file.insert_gerber                board import, tested in crates/engine/src/cmd/
 file.locks                        lists a folder's design lock files and deletes the stale ones: tested in crates/engine/src/schema/file_locks_tests.rs
 file.move                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.open_in_easyprint            hands the file to another program
+file.package                     one .sc with every linked design, with or without history: tested in crates/engine/src/cmd/component_extract.rs and crates/engine/src/cmd/edit_tests.rs
 file.revert_saved                 reads the open design again from its file: tested in crates/engine/src/cmd/file.rs tests
 file.save                         saving the design
 file.save_as                      saving the design

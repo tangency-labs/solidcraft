@@ -731,6 +731,11 @@ pub struct BreakLinkResult {
     pub notices: Vec<String>,
     /// What went wrong: a linked file that could not be read, so its history did not come in.
     pub warnings: Vec<String>,
+    /// Those of `warnings` that say a link's history did not come in (File → Package reports
+    /// them apart). Not part of the reply.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub missed: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

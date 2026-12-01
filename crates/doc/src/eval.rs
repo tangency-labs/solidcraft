@@ -13494,14 +13494,23 @@ const RUN_ON_CLEAR: f64 = 0.2;
 /// effort: where the kernel cannot answer for a body (or for the column), that body keeps the
 /// run-on in its way as before, so a hole that drilled before never fails over a neighbour.
 fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Vec<(Body, f64)>) {
+    hole_run_on_clearing(st, plane, reach, top, 0.0)
+}
+
+/// [`hole_run_on`] when the entry face itself already rises `rise` above `plane` within `reach`:
+/// overhanging material at least `rise + RUN_ON_CLEAR` above `plane` shortens `top` to
+/// `rise + (lowest - rise) / 2.0` (preserving clearance over the entire entry rise), and nearer
+/// overhanging material is returned to be cut out of the tools. When `piece` touches the entry
+/// point `o` inside `b`, only disconnected overhanging lumps of `b` inside the column are kept.
+fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, rise: f64) -> (f64, Vec<(Body, f64)>) {
     let disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, reach, 0.0), holes: vec![] };
     let Some(column) = kernel::extrude(plane, &[disc], 0.0, top).ok().and_then(|mut c| c.pop()) else { return (top, Vec::new()) };
     let column_box = more::exact_box(&column);
     let (o, n, x) = (plane.origin, plane.normal(), plane.x);
-    let y = n.cross(x);
     // Into the hole's frame: x and y across the axis, z the height above the face.
-    let frame = [[x.x, y.x, n.x, 0.0], [x.y, y.y, n.y, 0.0], [x.z, y.z, n.z, 0.0], [-x.dot(o), -y.dot(o), -n.dot(o), 1.0]];
+    let frame = kernel::entry_rise::hole_frame(o, n, x);
     let mut lowest = f64::INFINITY;
+    let mut cap_top = f64::INFINITY;
     let mut near = Vec::new();
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let slack = 2.0 * b.body.tolerance() + 1e-6;
@@ -13511,17 +13520,10 @@ fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Ve
         if more::boxes_apart(&bb, &column_box) {
             continue;
         }
-        if let Some(bb) = bb {
-            let corner = |i: u8| {
-                Vec3::new(
-                    if i & 1 == 0 { bb.min.x } else { bb.max.x },
-                    if i & 2 == 0 { bb.min.y } else { bb.max.y },
-                    if i & 4 == 0 { bb.min.z } else { bb.max.z },
-                )
-            };
-            if (0..8).all(|i| (corner(i) - o).dot(n) <= 2.0 * slack) {
-                continue;
-            }
+        if let Some(bb) = bb
+            && kernel::entry_rise::box_all_corners_below(bb.min, bb.max, o, n, 2.0 * slack)
+        {
+            continue;
         }
         // The same in the hole's frame, where the box is tight about its axis: a convex face (a
         // radial hole into a round bar) has all its body below the face's plane. Much cheaper
@@ -13529,39 +13531,107 @@ fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Ve
         // corners above already gave that top, so the body is not moved into the frame for it:
         // a moved copy is a new record, read into the kernel again with every blend face of it
         // proved again (a filleted part paid that on every hole drilled into it).
-        let below_in_frame = || {
+        let mut body_z = None;
+        let mut below_in_frame = || {
             #[cfg(test)]
             cost_tests::count(|c| c.run_on_frames += 1);
-            kernel::transform_matrix(&b.body, frame).and_then(|t| t.exact_bounds()).is_ok_and(|t| t.max.z <= 2.0 * slack)
+            body_z = kernel::transform_matrix(&b.body, frame).and_then(|t| t.exact_bounds()).ok();
+            body_z.is_some_and(|t| t.max.z <= 2.0 * slack)
         };
         if !(bb.is_some() && along_an_axis(n)) && below_in_frame() {
             continue;
         }
-        // The piece of the body in the column and how high its lowest point is, or nothing.
-        let found = || -> Result<Option<(Body, f64)>> {
-            let Some(piece) = kernel::boolean(&b.body, &column, BoolOp::Intersect)? else { return Ok(None) };
+        // The piece(s) of the body in the column and how high each piece's lowest point is.
+        let mut reentry_floor = f64::INFINITY;
+        let found = |reentry_floor: &mut f64| -> Result<Vec<(Body, f64)>> {
+            let Some(piece) = kernel::boolean(&b.body, &column, BoolOp::Intersect)? else { return Ok(Vec::new()) };
             // The body being drilled, around the entry point: drilled as before. The entry point
-            // lies on the face, or just inside the body under a curved face's rim (a counterbore
-            // on a round bar measures from the rim's lowest point): the piece over it is the
-            // face's own rise, the hole's to cut.
-            if piece.classify_point(o)? != kernel::PointClass::Outside {
+            // lies on the face, or just inside the body under a curved face's rim: the entry face's
+            // own rise stays drilled, while any disconnected lump higher in the column or any
+            // re-entry / upper material (an opposite bore wall or connected overhanging flange)
+            // above `rise` stays protected.
+            let mut pieces = Vec::new();
+            let touches_entry = piece.classify_point(o)? != kernel::PointClass::Outside && {
                 let probe = (b.body.size() * 1e-5).max(10.0 * slack);
-                if b.body.classify_point(o - n * probe)? == kernel::PointClass::Inside {
-                    return Ok(None);
+                b.body.classify_point(kernel::entry_rise::offset_point(o, n, -probe))? == kernel::PointClass::Inside
+            };
+            if touches_entry {
+                let mut entry_lumps = Vec::new();
+                if piece.material_region_count() > 1
+                    && let Ok(lumps) = piece.lumps()
+                {
+                    for lump in lumps {
+                        if lump.classify_point(o).is_ok_and(|c| c == kernel::PointClass::Outside) {
+                            pieces.push(lump);
+                        } else {
+                            entry_lumps.push(lump);
+                        }
+                    }
+                } else {
+                    entry_lumps.push(piece);
+                }
+                for lump in entry_lumps {
+                    let reentry = kernel::entry_rise::entry_lump_reentry(&lump, o, n, reach, top, slack);
+                    if reentry.is_none() {
+                        continue;
+                    }
+                    let upper_lo = rise + slack;
+                    if top > upper_lo {
+                        let upper_disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, reach, 0.0), holes: vec![] };
+                        if let Some(upper_col) = kernel::extrude(plane, &[upper_disc], upper_lo, top).ok().and_then(|mut c| c.pop())
+                            && let Ok(Some(upper_piece)) = kernel::boolean(&lump, &upper_col, BoolOp::Intersect)
+                        {
+                            pieces.push(upper_piece);
+                            continue;
+                        }
+                    }
+                    if let Some(z_reenter) = reentry
+                        && z_reenter > rise
+                    {
+                        *reentry_floor = reentry_floor.min(z_reenter);
+                    }
+                }
+            } else {
+                pieces.push(piece);
+            }
+            let mut out = Vec::with_capacity(pieces.len());
+            for p in pieces {
+                let low = kernel::transform_matrix(&p, frame)?.exact_bounds()?.min.z;
+                out.push((p, low));
+            }
+            Ok(out)
+        };
+        let Ok(pieces) = found(&mut reentry_floor) else {
+            // If the boolean failed for a body wholly above `rise`, still keep its run-on below it.
+            let body_z = body_z.or_else(|| kernel::transform_matrix(&b.body, frame).and_then(|t| t.exact_bounds()).ok());
+            if let Some(tz) = body_z
+                && tz.min.z > rise
+            {
+                if tz.min.z >= rise + RUN_ON_CLEAR {
+                    lowest = lowest.min(tz.min.z);
+                } else {
+                    cap_top = cap_top.min(rise + (tz.min.z - rise) * 0.5);
                 }
             }
-            let low = kernel::transform_matrix(&piece, frame)?.exact_bounds()?.min.z;
-            Ok(Some((piece, low)))
+            continue;
         };
-        // A kernel error for this body: it keeps the run-on in its way, as before.
-        let Ok(Some((piece, low))) = found() else { continue };
-        if low >= RUN_ON_CLEAR {
-            lowest = lowest.min(low);
-        } else {
-            near.push((piece, low));
+        if reentry_floor.is_finite() {
+            if reentry_floor >= rise + RUN_ON_CLEAR {
+                lowest = lowest.min(reentry_floor);
+            } else {
+                cap_top = cap_top.min(rise + (reentry_floor - rise) * 0.5);
+            }
+        }
+        for (piece, low) in pieces {
+            if low >= rise + RUN_ON_CLEAR {
+                lowest = lowest.min(low);
+            } else {
+                near.push((piece, low));
+            }
         }
     }
-    (if lowest.is_finite() { top.min(lowest / 2.0) } else { top }, near)
+    let shortened = if lowest.is_finite() { top.min(rise + (lowest - rise) / 2.0) } else { top };
+    (shortened.min(cap_top), near)
 }
 
 /// Whether `n` is a world axis, either way (one component non-zero): a box's extent along it is
@@ -13603,6 +13673,7 @@ fn hole_tools_and_prisms(
 struct HoleReach {
     size: f64,
     top: f64,
+    rise: f64,
     above: Vec<(Body, f64)>,
     full_run_on: bool,
     exits: bool,
@@ -13619,6 +13690,7 @@ struct HoleReach {
 struct FarReach {
     exit: f64,
     top: f64,
+    rise: f64,
     above: Vec<(Body, f64)>,
 }
 
@@ -13668,7 +13740,8 @@ fn hole_reach(
     // #11538) starts there: the reach above a face, there so the tool's top never lies on that
     // face, would cut the material above the plane. Judged at the spot itself, so a plane just
     // under a face keeps the thin roof above it.
-    if kept_inside && hole_point_classes(st, *position, mesh_scope).any(|c| matches!(c, Ok(kernel::PointClass::Inside))) {
+    let inside = kept_inside && hole_point_classes(st, *position, mesh_scope).any(|c| matches!(c, Ok(kernel::PointClass::Inside)));
+    if inside {
         top = size * 1e-4;
     }
     // Tools are cylinders and cones made by (tapered) extrudes along the axis, cut one
@@ -13682,11 +13755,12 @@ fn hole_reach(
         HoleKind::Simple | HoleKind::Drilled { .. } => r,
     };
     let wide = if wide.is_finite() { wide } else { r };
-    // The entry face may slant across the axis: it then rises above the entry point within the
-    // tools' reach, and the tools must start clear of all of it, or a wedge of it is left over the
-    // low side (#20045).
-    let column_top = top + entry_face_rise(st, position, &plane, wide);
-    let (top, above) = hole_run_on(st, &plane, wide, column_top);
+    // The entry face may slant or curve across the axis: it then rises above the entry point within
+    // the tools' reach, and the tools must start clear of all of it, or a wedge or lip of it is
+    // left over the mouth (#20045, #10696).
+    let rise = if inside { 0.0 } else { entry_face_rise(st, position, &plane, wide) };
+    let column_top = top + rise;
+    let (top, above) = hole_run_on_clearing(st, &plane, wide, column_top, rise);
     let bottom = match depth {
         Some(d) => -val(vals, d, Kind::Length)?,
         None => -(size * 2.0 + 1.0),
@@ -13742,14 +13816,15 @@ fn hole_reach(
             let wide = if wide.is_finite() { wide } else { r };
             let exit_at = at(-exit);
             let exit_plane = Plane::from_normal(exit_at, dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-            // As at the entry: clear of a slanted exit face, and never into what lies beyond it.
-            let column = (size * 0.01).max(0.1) + entry_face_rise(st, &exit_at, &exit_plane, wide);
-            let (top, above) = hole_run_on(st, &exit_plane, wide, column);
-            Some(FarReach { exit, top, above })
+            // As at the entry: clear of a slanted or curved exit face, and never into what lies beyond it.
+            let far_rise = entry_face_rise(st, &exit_at, &exit_plane, wide);
+            let column = (size * 0.01).max(0.1) + far_rise;
+            let (top, above) = hole_run_on_clearing(st, &exit_plane, wide, column, far_rise);
+            Some(FarReach { exit, top, rise: far_rise, above })
         }
         _ => None,
     };
-    Ok(HoleReach { size, top, above, full_run_on: top == column_top, exits, bore_end, far })
+    Ok(HoleReach { size, top, rise, above, full_run_on: top == column_top, exits, bore_end, far })
 }
 
 /// A hole's far-side seat (#17908) as [`hole_reach`] takes it: the seat, and the bodies the hole
@@ -13806,85 +13881,18 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
     if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
 }
 
-/// Whether the control-point hull of a B-spline surface (inflated by `tol`) contains `p`: a point
-/// outside the convex hull of positive-weight control points cannot lie on the surface within `tol`.
-fn spline_hull_contains(surface: &solidcore_record::brep::Surface, p: Vec3, tol: f64) -> bool {
-    use solidcore_record::brep::Surface;
-    let mut bb = solidcraft_geom::Aabb3::EMPTY;
-    match surface {
-        Surface::Spline { points, .. } => {
-            for q in points.iter().flatten() {
-                bb.add(Vec3::new(q[0], q[1], q[2]));
-            }
-        }
-        Surface::RationalSpline { homogeneous, .. } => {
-            for h in homogeneous.iter().flatten() {
-                if !(h[3] > 0.0 && h[3].is_finite()) {
-                    return true;
-                }
-                bb.add(Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
-            }
-        }
-        _ => return true,
-    }
-    bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() || bb.inflated(tol).contains(p)
-}
-
-/// How far a planar face the hole enters by at `position` rises above `plane` (the hole's frame
-/// at the entry point, its normal out of the material) within `reach` of the axis: `reach` times
-/// the tangent of the face's tilt from square to the axis. Zero for an entry face square to the
-/// axis, a curved one (a round bar's: its rim is where the hole starts), or none. A face within 6°
-/// of running along the axis is not one the hole enters by, and adds nothing. Exact: decided
-/// directly on the B-rep's planar and flat-spline faces ([`solidcraft_kernel::Body::planar_face`]
-/// and [`solidcraft_kernel::Body::point_lies_on_face`]) without tessellating display meshes.
+/// How far a planar or curved face the hole enters by at `position` rises above `plane` (the
+/// hole's frame at the entry point, its normal out of the material) within `reach` of the axis.
+/// Exact: decided in the kernel (`solidcore`) directly on the B-rep's surfaces and trims without
+/// tessellating display meshes.
 fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) -> f64 {
+    if !(reach > 0.0 && reach.is_finite()) {
+        return 0.0;
+    }
     let n = plane.normal();
     let mut best = 0.0_f64;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-        let tol = b.display_tol();
-        let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
-        if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(*position) {
-            continue;
-        }
-        for face in 0..b.body.face_count() {
-            match kernel::face_label(&b.body, face) {
-                kernel::FaceLabel::Plane => {
-                    let Some(face_plane) = b.body.planar_face(face) else { continue };
-                    let c = face_plane.normal().dot(n);
-                    if !(c > 0.1) {
-                        continue;
-                    }
-                    let rise = reach * (1.0 - c * c).max(0.0).sqrt() / c;
-                    if !rise.is_finite() || rise <= best {
-                        continue;
-                    }
-                    if (*position - face_plane.origin).dot(face_plane.normal()).abs() > tol {
-                        continue;
-                    }
-                    if matches!(b.body.point_lies_on_face(face, *position, tol), Ok(Some(_))) {
-                        best = rise;
-                    }
-                }
-                kernel::FaceLabel::Spline => {
-                    // The spline's control hull, a quick reject read from the record.
-                    if !b.body.record().faces.get(face).is_some_and(|rec| spline_hull_contains(&rec.surface, *position, tol)) {
-                        continue;
-                    }
-                    if matches!(b.body.point_lies_on_face(face, *position, tol), Ok(Some(_)))
-                        && let Some(face_plane) = b.body.planar_face(face)
-                    {
-                        let c = face_plane.normal().dot(n);
-                        if c > 0.1 {
-                            let rise = reach * (1.0 - c * c).max(0.0).sqrt() / c;
-                            if rise.is_finite() && rise > best {
-                                best = rise;
-                            }
-                        }
-                    }
-                }
-                kernel::FaceLabel::Other => {}
-            }
-        }
+        best = best.max(kernel::entry_rise::body_entry_rise(&b.body, *position, n, reach, b.display_tol()));
     }
     best
 }
@@ -13904,7 +13912,7 @@ fn hole_tools_reaching(
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
     #[cfg(test)]
     cost_tests::count(|c| c.hole_tools += 1);
-    let HoleReach { size, top, ref above, full_run_on, exits, bore_end, far: ref far_reach } = *reach;
+    let HoleReach { size, top, rise, ref above, full_run_on, exits, bore_end, far: ref far_reach } = *reach;
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     let plane = Plane::from_normal(*position, -dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
     let bottom = match depth {
@@ -14007,25 +14015,31 @@ fn hole_tools_reaching(
             tools.extend(bore(tip_angle.as_ref())?);
         }
     }
-    let mut tools = leave_out_above(tools, above, full_run_on, *position);
+    let mut tools = leave_out_above(tools, above, full_run_on, &plane, rise);
     // The far-side seat (#17908) at the face the hole comes out of, built as the entry's seats
     // are in a frame turned about: its run-on goes on past that face, never into what lies beyond.
     if let (Some(seat), Some(fr)) = (far, far_reach) {
         let exit_at = *position + dir * fr.exit;
         let far_tools = far_seat_tools(vals, &exit_at, dir, r, seat, fr)?;
-        tools.extend(leave_out_above(far_tools, &fr.above, false, exit_at));
+        if let Some(far_plane) = Plane::from_normal(exit_at, dir) {
+            tools.extend(leave_out_above(far_tools, &fr.above, false, &far_plane, fr.rise));
+        } else {
+            tools.extend(far_tools);
+        }
     }
     Ok(tools)
 }
 
-/// `tools` with the material `above` their face (at `position`) left out, as [`hole_run_on`]
+/// `tools` with the material `above` their face (at `plane.origin`) left out, as [`hole_run_on`]
 /// found it; `full_run_on` when nothing shortened the run-on, so the first (widest) tool holds
-/// the whole column.
+/// the whole column. If masking fails on a piece above `rise`, the tool is stopped cleanly below
+/// that piece instead of cutting it.
 fn leave_out_above(
     tools: Vec<(Traced, Option<more::PrimitivePrism>)>,
     above: &[(Body, f64)],
     full_run_on: bool,
-    position: Vec3,
+    plane: &Plane,
+    rise: f64,
 ) -> Vec<(Traced, Option<more::PrimitivePrism>)> {
     if above.is_empty() {
         return tools;
@@ -14036,26 +14050,41 @@ fn leave_out_above(
     // that much, all it drills in the material it enters, and sheet metal drills only that. The
     // whole cylinder stays its reach (it takes a drill that meets one panel and nothing else of
     // the sheet).
+    let position = plane.origin;
     let mut kept = Vec::with_capacity(tools.len());
     for (tool_index, (mut tool, mut prism)) in tools.into_iter().enumerate() {
         for (piece_index, (piece, low)) in above.iter().enumerate() {
-            // Best effort: where the kernel cannot answer, the tool stays as it was before.
             // The first (widest) tool contains the entire column above the face when nothing
             // shortened its run-on. Each piece is already an intersection with that column.
             // After a cut, some of a later piece might already have been removed.
             if !(tool_index == 0 && piece_index == 0 && full_run_on) {
                 #[cfg(test)]
                 cost_tests::count(|c| c.run_on_probes += 1);
-                if !matches!(kernel::boolean(&tool.body, piece, BoolOp::Intersect), Ok(Some(_))) {
+                if let Ok(None) = kernel::boolean(&tool.body, piece, BoolOp::Intersect) {
                     continue;
                 }
             }
-            let Ok(Some(cut)) = kernel::boolean(&tool.body, piece, BoolOp::Cut) else { continue };
-            tool = Traced::step(cut, &[&tool, &Traced::unnamed(piece.clone())]);
-            // The face lies `(position - base) · axis` along the cylinder from its base, and what
-            // was left out lies in the run-on's column, at or above it.
-            if let Some(more::PrimitivePrism::Cylinder { base, axis, height, .. }) = &mut prism {
-                *height = height.min((position - *base).dot(*axis) + low.max(0.0));
+            if let Ok(Some(cut)) = kernel::boolean(&tool.body, piece, BoolOp::Cut) {
+                tool = Traced::step(cut, &[&tool, &Traced::unnamed(piece.clone())]);
+                // The face lies `(position - base) · axis` along the cylinder from its base, and what
+                // was left out lies in the run-on's column, at or above it.
+                if let Some(more::PrimitivePrism::Cylinder { base, axis, height, .. }) = &mut prism {
+                    *height = kernel::entry_rise::prism_min_height(*height, position, *base, *axis, *low);
+                }
+            } else if *low > rise {
+                // Masking failed on material strictly above `rise` (e.g. within `RUN_ON_CLEAR`):
+                // stop the tool cleanly below `low` (while still clearing `rise`) instead of cutting it.
+                let cap = rise + (*low - rise) * 0.5;
+                let bound = tool.body.size().max(1.0) * 2.0 + 10.0;
+                let cap_disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, bound, 0.0), holes: vec![] };
+                if let Some(cap_body) = kernel::extrude(plane, &[cap_disc], -bound, cap).ok().and_then(|mut v| v.pop())
+                    && let Ok(Some(capped)) = kernel::boolean(&tool.body, &cap_body, BoolOp::Intersect)
+                {
+                    tool = Traced::step(capped, &[&tool]);
+                    if let Some(more::PrimitivePrism::Cylinder { base, axis, height, .. }) = &mut prism {
+                        *height = kernel::entry_rise::prism_min_height(*height, position, *base, *axis, cap);
+                    }
+                }
             }
         }
         kept.push((tool, prism));
