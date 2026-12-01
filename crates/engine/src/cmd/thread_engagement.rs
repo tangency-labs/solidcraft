@@ -5,7 +5,7 @@
 //! A pair is a thread engagement when one body carries an external cosmetic thread and the other
 //! an internal one ([`solidcraft_doc::ThreadInfo`], in the world state: `ModelState::threads`,
 //! recorded by `parts.insert` for a screw and by `solid.hole` with `thread` for a tapped hole,
-//! placed with their bodies), the two are the same thread (form, hand, starts, nominal diameter
+//! placed with their bodies), the two are the same thread (series, hand, starts, nominal diameter
 //! and pitch: so `M6` and `M6x1` are one) and lie on one axis (`solidcraft_kernel::coaxial_overlap`). The
 //! engagement length is how far the two threaded stretches overlap along that axis. A thread
 //! cut into the body (`thread: modeled`) is not recorded, so such a pair is not recognised.
@@ -100,7 +100,7 @@ impl<'a> ThreadIndex<'a> {
 /// How far an external thread `screw` and an internal thread `hole` overlap along their axis:
 /// 0 when they are not the same thread, or not on one axis.
 fn engaged_length(screw: &ThreadInfo, hole: &ThreadInfo) -> f64 {
-    let same = screw.form == hole.form
+    let same = screw.series == hole.series
         && screw.hand == hole.hand
         && screw.starts == hole.starts
         && (screw.major_diameter - hole.major_diameter).abs() <= SIZE_TOL
