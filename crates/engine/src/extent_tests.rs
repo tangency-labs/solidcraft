@@ -214,15 +214,17 @@ fn revolve_to_a_plane_or_planar_face_ends_on_its_support() {
     }
 }
 
-fn check_revolve_stop(s: &Session, target: &str, normal: solidcore_record::Vec3, distance: f64, want: f64) {
-    use solidcraft_geom::{PlaneGeom, Vec3Geom};
+fn check_revolve_stop(s: &Session, target: &str, nx: f64, ny: f64, nz: f64, distance: f64, want: f64) {
+    use solidcraft_geom::PlaneGeom;
 
+    let along = |x: f64, y: f64, z: f64| x * nx + y * ny + z * nz;
     let state = s.model.state();
     let swept = &state.body("B").unwrap().body;
     assert!(
-        (0..swept.face_count()).any(|i| swept
-            .planar_face(i)
-            .is_some_and(|p| { p.normal().dot(normal).abs() > 1.0 - EXACT && (p.origin.dot(normal) - distance).abs() < EXACT })),
+        (0..swept.face_count()).any(|i| swept.planar_face(i).is_some_and(|p| {
+            let n = p.normal();
+            along(n.x, n.y, n.z).abs() > 1.0 - EXACT && (along(p.origin.x, p.origin.y, p.origin.z) - distance).abs() < EXACT
+        })),
         "To {target}: missing the end face on the target plane"
     );
     let volume = solidcraft_kernel::measure(swept).unwrap().volume;
@@ -237,12 +239,11 @@ fn revolve_to_yz_stops_at_a_quarter_turn() {
 
     // Every radius reaches x = 0 at π/2. The annular sector has volume
     // (θ/2) · (8² − 5²) · 4.
-    check_revolve_stop(&s, "YZ", solidcore_record::Vec3::X, 0.0, 39.0 * PI);
+    check_revolve_stop(&s, "YZ", 1.0, 0.0, 0.0, 0.0, 39.0 * PI);
 }
 
 #[test]
 fn revolve_to_an_angled_plane_through_the_axis_stops_at_its_first_crossing() {
-    use solidcore_record::Vec3;
     use std::f64::consts::FRAC_1_SQRT_2;
 
     for (angle, normal_x, volume_factor) in [(45, -FRAC_1_SQRT_2, 19.5), (-45, FRAC_1_SQRT_2, 58.5)] {
@@ -254,7 +255,7 @@ fn revolve_to_an_angled_plane_through_the_axis_stops_at_its_first_crossing() {
         // Starting on +X, positive rotation about +Z moves toward +Y. The plane y = x
         // is first crossed at π/4; y = −x is first crossed at 3π/4. For each crossing
         // the sector has volume (θ/2) · (8² − 5²) · 4.
-        check_revolve_stop(&s, &format!("{angle}°"), Vec3::new(normal_x, FRAC_1_SQRT_2, 0.0), 0.0, volume_factor * PI);
+        check_revolve_stop(&s, &format!("{angle}°"), normal_x, FRAC_1_SQRT_2, 0.0, 0.0, volume_factor * PI);
     }
 }
 
@@ -274,8 +275,6 @@ fn revolve_to_its_sketch_plane_reports_that_the_profile_lies_in_the_plane() {
 
 #[test]
 fn revolve_to_offset_planes_matches_the_first_crossing_volume() {
-    use solidcore_record::Vec3;
-
     for (offset, half_turn) in [(-2.0_f64, PI), (5.0, 0.0)] {
         let mut s = Session::default();
         run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": offset, "name": "Stop"}));
@@ -286,15 +285,12 @@ fn revolve_to_offset_planes_matches_the_first_crossing_volume() {
         // or π + asin(2/r) for y = −2. Integrate 4rθ from 5 to 8.
         let h = offset.abs();
         let primitive = |r: f64| 2.0 * (r * r * (half_turn + (h / r).asin()) + h * (r * r - h * h).sqrt());
-        check_revolve_stop(&s, &format!("y = {offset}"), Vec3::Y, offset, primitive(8.0) - primitive(5.0));
+        check_revolve_stop(&s, &format!("y = {offset}"), 0.0, 1.0, 0.0, offset, primitive(8.0) - primitive(5.0));
     }
 }
 
 #[test]
 fn revolve_to_a_tilted_plane_matches_the_first_crossing_volume() {
-    use solidcore_record::Vec3;
-    use solidcraft_geom::Vec3Geom;
-
     let mut s = Session::default();
     run(
         &mut s,
@@ -308,8 +304,11 @@ fn revolve_to_a_tilted_plane_matches_the_first_crossing_volume() {
     // with dz = 4 dh. This is the antiderivative in both r and h.
     let primitive = |r: f64, h: f64| h * r * r / 2.0 * (h / r).asin() + (2.0 * r * r + h * h) / 6.0 * (r * r - h * h).sqrt();
     let want = 4.0 * (primitive(8.0, 2.0) - primitive(5.0, 2.0) - primitive(8.0, 1.0) + primitive(5.0, 1.0));
-    let normal = Vec3::new(0.0, 1.0, -0.25).normalized().unwrap();
-    check_revolve_stop(&s, "Tilted", normal, 2.0 * normal.y, want);
+    // Unit normal of (0, 1, −1/4): length √(1 + 1/16) = √(17/16).
+    let len = (1.0_f64 + 0.0625).sqrt();
+    let ny = 1.0 / len;
+    let nz = -0.25 / len;
+    check_revolve_stop(&s, "Tilted", 0.0, ny, nz, 2.0 * ny, want);
 }
 
 #[test]
@@ -372,7 +371,7 @@ fn revolve_to_plane_offset_range_allows_reachable_offsets() {
         run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": offset, "name": "P"}));
         revolve_stop_profile(&mut s);
         run(&mut s, "solid.revolve", revolve_stop_params(json!("P")));
-        check_revolve_stop(&s, &offset.to_string(), solidcore_record::Vec3::Y, 2.0, want);
+        check_revolve_stop(&s, &offset.to_string(), 0.0, 1.0, 0.0, 2.0, want);
     }
 }
 
@@ -395,7 +394,7 @@ fn revolve_to_a_plane_builds_for_a_profile_far_from_the_origin() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.revolve", revolve_stop_params(json!("P")));
         let want = revolve_to_offset_plane_volume(1.0, r0, r1);
-        check_revolve_stop(&s, &format!("{r0}"), solidcore_record::Vec3::Y, 1.0, want);
+        check_revolve_stop(&s, &format!("{r0}"), 0.0, 1.0, 0.0, 1.0, want);
     }
 }
 
@@ -530,7 +529,7 @@ fn revolve_to_a_plane_one_degree_off_stops_at_one_degree() {
         revolve_stop_profile(&mut s);
         run(&mut s, "solid.revolve", revolve_stop_params(json!("Turn")));
         let phi = f64::from(angle) * PI / 180.0;
-        check_revolve_stop(&s, &format!("{angle}°"), solidcore_record::Vec3::new(-phi.sin(), phi.cos(), 0.0), 0.0, want);
+        check_revolve_stop(&s, &format!("{angle}°"), -phi.sin(), phi.cos(), 0.0, 0.0, want);
     }
 }
 
@@ -544,13 +543,12 @@ fn revolve_to_yz_from_either_quarter_stops_at_a_quarter_turn() {
         revolve_stop_profile(&mut s);
         run(&mut s, "solid.revolve", revolve_stop_params(json!("Turn")));
         let phi = f64::from(angle) * PI / 180.0;
-        check_revolve_stop(&s, &format!("{angle}°"), solidcore_record::Vec3::new(-phi.sin(), phi.cos(), 0.0), 0.0, want);
+        check_revolve_stop(&s, &format!("{angle}°"), -phi.sin(), phi.cos(), 0.0, 0.0, want);
     }
 }
 
 #[test]
 fn revolve_of_a_negative_x_profile_stops_on_the_first_half_plane() {
-    use solidcore_record::Vec3;
     use std::f64::consts::FRAC_1_SQRT_2;
 
     // The mirror of the +X profile: +45° is the long way (3π/4), −45° the short way (π/4).
@@ -561,7 +559,7 @@ fn revolve_of_a_negative_x_profile_stops_on_the_first_half_plane() {
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-8, 0], "p1": [-5, 4]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.revolve", revolve_stop_params(json!("Diagonal")));
-        check_revolve_stop(&s, &format!("{angle}°"), Vec3::new(normal_x, FRAC_1_SQRT_2, 0.0), 0.0, volume_factor * PI);
+        check_revolve_stop(&s, &format!("{angle}°"), normal_x, FRAC_1_SQRT_2, 0.0, 0.0, volume_factor * PI);
     }
 }
 
@@ -571,7 +569,7 @@ fn revolve_to_a_face_of_another_body_uses_that_faces_plane() {
     fence_beside_profile(&mut s);
     run(&mut s, "solid.revolve", revolve_stop_params(json!({"face": [0, 11, 0]})));
     // The x = 0 face is the YZ plane: a quarter turn, V = 39·π.
-    check_revolve_stop(&s, "x = 0", solidcore_record::Vec3::X, 0.0, 39.0 * PI);
+    check_revolve_stop(&s, "x = 0", 1.0, 0.0, 0.0, 0.0, 39.0 * PI);
 
     let mut s = Session::default();
     fence_beside_profile(&mut s);
@@ -583,7 +581,6 @@ fn revolve_to_a_face_of_another_body_uses_that_faces_plane() {
 
 #[test]
 fn revolve_of_a_profile_touching_the_axis_stops_on_the_plane() {
-    use solidcore_record::Vec3;
     use std::f64::consts::FRAC_1_SQRT_2;
 
     let touching = |s: &mut Session| {
@@ -595,13 +592,13 @@ fn revolve_of_a_profile_touching_the_axis_stops_on_the_plane() {
     touching(&mut s);
     run(&mut s, "solid.revolve", revolve_stop_params(json!("YZ")));
     // Quarter turn of the disc r = 0..8, height 4: (π/4) · 64 · 4 = 64·π.
-    check_revolve_stop(&s, "YZ", Vec3::X, 0.0, 64.0 * PI);
+    check_revolve_stop(&s, "YZ", 1.0, 0.0, 0.0, 0.0, 64.0 * PI);
 
     let mut s = Session::default();
     run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": "Z", "angle": "45 deg", "name": "Diagonal"}));
     touching(&mut s);
     run(&mut s, "solid.revolve", revolve_stop_params(json!("Diagonal")));
-    check_revolve_stop(&s, "45°", Vec3::new(-FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0), 0.0, 32.0 * PI);
+    check_revolve_stop(&s, "45°", -FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0, 0.0, 32.0 * PI);
 }
 
 #[test]
@@ -628,7 +625,7 @@ fn revolve_to_a_plane_joins_cuts_and_intersects_an_existing_block() {
 
 #[test]
 fn revolve_of_two_regions_stops_each_on_the_plane() {
-    use solidcraft_geom::{PlaneGeom, Vec3Geom};
+    use solidcraft_geom::PlaneGeom;
 
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "R"}));
@@ -640,12 +637,13 @@ fn revolve_of_two_regions_stops_each_on_the_plane() {
     assert_eq!(state.bodies.len(), 2, "two regions");
     // Each band is 1 tall: (π/4) · (8² − 5²) · 1 = 39·π/4.
     let want = 39.0 * PI / 4.0;
-    let x = solidcore_record::Vec3::X;
     for mb in &state.bodies {
         let swept = &mb.body;
         assert!(
-            (0..swept.face_count())
-                .any(|i| swept.planar_face(i).is_some_and(|p| p.normal().dot(x).abs() > 1.0 - EXACT && p.origin.dot(x).abs() < EXACT)),
+            (0..swept.face_count()).any(|i| swept.planar_face(i).is_some_and(|p| {
+                let n = p.normal();
+                n.x.abs() > 1.0 - EXACT && p.origin.x.abs() < EXACT
+            })),
             "{}: missing the end face on x = 0",
             mb.name
         );
@@ -696,7 +694,6 @@ fn revolve_about_a_sketch_line_to_an_axis_point_plane_keeps_volume() {
 
 #[test]
 fn revolve_to_a_forty_five_degree_plane_survives_reload_undo_and_redo() {
-    use solidcore_record::Vec3;
     use std::f64::consts::FRAC_1_SQRT_2;
 
     let mut s = Session::default();
@@ -705,14 +702,14 @@ fn revolve_to_a_forty_five_degree_plane_survives_reload_undo_and_redo() {
     run(&mut s, "solid.revolve", revolve_stop_params(json!("Diagonal")));
     // +45° is first crossed at π/4: V = 19.5·π.
     let want = 19.5 * PI;
-    let normal = Vec3::new(-FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0);
-    check_revolve_stop(&s, "after creation", normal, 0.0, want);
+    let stop = |s: &Session, stage: &str| check_revolve_stop(s, stage, -FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0, 0.0, want);
+    stop(&s, "after creation");
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    check_revolve_stop(&Session::new(doc), "after reopening", normal, 0.0, want);
+    stop(&Session::new(doc), "after reopening");
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.state().body("B").is_none(), "undo kept B");
     run(&mut s, "edit.redo", json!({}));
-    check_revolve_stop(&s, "after redo", normal, 0.0, want);
+    stop(&s, "after redo");
 }
 
 #[test]
@@ -2518,12 +2515,12 @@ fn revolve_to_a_right_angle_stops_at_the_plane_not_at_a_body_in_the_way() {
     let mut clear = Session::default();
     revolve(&mut clear);
     // A quarter turn: (π/4) * (4² − 2²) * 2 = 6π. The end face lies in YZ (normal +X).
-    check_revolve_stop(&clear, "YZ", solidcore_record::Vec3::X, 0.0, want);
+    check_revolve_stop(&clear, "YZ", 1.0, 0.0, 0.0, 0.0, want);
 
     let mut blocked = Session::default();
     run(&mut blocked, "solid.box", json!({"corner": [0.5, 0.5, -2.5], "length": 2, "width": 2, "height": 3, "body_name": "Box"}));
     revolve(&mut blocked);
-    check_revolve_stop(&blocked, "YZ", solidcore_record::Vec3::X, 0.0, want);
+    check_revolve_stop(&blocked, "YZ", 1.0, 0.0, 0.0, 0.0, want);
     let state = blocked.model.state();
     let kept = &state.body("Box").unwrap().body;
     let box_volume = solidcraft_kernel::measure(kept).unwrap().volume;

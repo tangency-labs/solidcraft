@@ -26,7 +26,6 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 mod build;
-pub mod revolve_plane;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -54,6 +53,7 @@ mod fill;
 mod fillet_setback_tests;
 pub mod finger_joint;
 mod form_cell;
+pub mod revolve_plane;
 pub use solidcore_ops::form_curves;
 mod freeform;
 pub mod fuzz;

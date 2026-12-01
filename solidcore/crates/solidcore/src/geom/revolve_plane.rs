@@ -101,6 +101,10 @@ pub enum Fallback {
     Extremum(Extremum),
     /// The plane is nearer the profile than a revolve can build.
     TooClose,
+    /// The profile already lies in the plane.
+    ProfileInPlane,
+    /// The orbit never meets the plane.
+    OutOfReach,
 }
 
 /// How to revolve one outer loop onto `target`.
@@ -176,7 +180,9 @@ pub fn sweep_to_plane(
     if world.through_axis {
         through_axis(&world, radial, radial_hat, side, segments)
     } else {
-        extremum_result(&world, radial, radial_hat, side, segments, true)
+        // An offset plane the orbit never meets still returns the extremum. The caller trims
+        // to the plane and only then tells a miss from a plane past the build limit.
+        extremum_result(&world, radial, radial_hat, side, segments)
     }
 }
 
@@ -255,10 +261,8 @@ struct World {
     origin: Vec3,
     x: Vec3,
     y: Vec3,
-    axis: Vec3,
     tangent: Vec3,
     r0: Vec3,
-    pivot: Vec3,
     normal: Vec3,
     target_origin: Vec3,
     ou: f64,
@@ -304,10 +308,8 @@ impl World {
             origin,
             x,
             y,
-            axis,
             tangent,
             r0,
-            pivot,
             normal,
             target_origin,
             ou,
@@ -334,25 +336,6 @@ impl World {
             c: d.dot(self.normal),
             su: self.x.dot(self.normal),
             sv: self.y.dot(self.normal),
-        }
-    }
-
-    /// Signed distance after a right-handed turn of `theta` about the axis. Affine on the sketch.
-    fn revolved_height(&self, theta: f64) -> Aff {
-        let (s, c) = det::sin_cos(theta);
-        let h = |u: f64, v: f64| {
-            let p = self.origin + self.x * u + self.y * v;
-            let d = p - self.pivot;
-            let axial = d.dot(self.axis);
-            let perp = d - self.axis * axial;
-            let rot = perp * c + self.axis.cross(perp) * s;
-            (self.pivot + self.axis * axial + rot - self.target_origin).dot(self.normal)
-        };
-        let h00 = h(0.0, 0.0);
-        Aff {
-            c: h00,
-            su: h(1.0, 0.0) - h00,
-            sv: h(0.0, 1.0) - h00,
         }
     }
 }
@@ -382,29 +365,28 @@ fn through_axis(
             fallback: Fallback::TooClose,
         };
     }
-    match extremum_result(world, radial, radial_hat, side, segments, false) {
-        SweepToPlane::Extremum(end) => SweepToPlane::ThroughAxis {
-            attempts,
-            fallback: Fallback::Extremum(end),
-        },
-        SweepToPlane::TooClose => SweepToPlane::ThroughAxis {
-            attempts,
-            fallback: Fallback::TooClose,
-        },
-        other => other,
-    }
+    // Both crossings stay available. A shallow plane is refused only after the caller has
+    // tried each end cap, the same order as sweeping to the extremum.
+    let fallback = match extremum_result(world, radial, radial_hat, side, segments) {
+        SweepToPlane::Extremum(end) => Fallback::Extremum(end),
+        SweepToPlane::TooClose => Fallback::TooClose,
+        SweepToPlane::ProfileInPlane => Fallback::ProfileInPlane,
+        SweepToPlane::OutOfReach
+        | SweepToPlane::OnAxis
+        | SweepToPlane::Invalid
+        | SweepToPlane::ThroughAxis { .. } => Fallback::OutOfReach,
+    };
+    SweepToPlane::ThroughAxis { attempts, fallback }
 }
 
-/// The extremum sweep. `reach_checked` turns an extremum whose every point is still on the
-/// start side into [`SweepToPlane::OutOfReach`]; a through-axis fallback keeps the extremum and
-/// lets the trim decide.
+/// The extremum of signed distance. A plane the orbit never meets is still this angle: the
+/// caller trims, and reports a miss only when the trimmed body has no cap on the plane.
 fn extremum_result(
     world: &World,
     radial: Aff,
     radial_hat: Vec3,
     side: f64,
     segments: &[ProfileSeg],
-    reach_checked: bool,
 ) -> SweepToPlane {
     let height = world.height();
     let Some(h_sign) = first_outside_sign(segments, height, WITNESS) else {
@@ -439,26 +421,10 @@ fn extremum_result(
             SweepToPlane::OutOfReach
         };
     }
-    let end = Extremum {
+    SweepToPlane::Extremum(Extremum {
         radians: sweep,
         start_positive,
-    };
-    if reach_checked && still_on_start_side(world, segments, end) {
-        return SweepToPlane::OutOfReach;
-    }
-    SweepToPlane::Extremum(end)
-}
-
-/// Every point, revolved to `end`, is still strictly on the start side of the plane.
-fn still_on_start_side(world: &World, segments: &[ProfileSeg], end: Extremum) -> bool {
-    let sigma = if end.start_positive { 1.0 } else { -1.0 };
-    let revolved = world.revolved_height(end.radians);
-    let on_start = Aff {
-        c: sigma * revolved.c,
-        su: sigma * revolved.su,
-        sv: sigma * revolved.sv,
-    };
-    scalar_min(segments, on_start) > ON_PLANE
+    })
 }
 
 fn dominant_sign(segments: &[ProfileSeg], aff: Aff, tol: f64) -> Option<f64> {
@@ -505,16 +471,6 @@ fn first_on_segment(seg: &ProfileSeg, aff: Aff, tol: f64) -> Option<f64> {
         }
     }
     None
-}
-
-fn scalar_min(segments: &[ProfileSeg], aff: Aff) -> f64 {
-    let mut lo = f64::INFINITY;
-    for seg in segments {
-        for t in critical_times(seg, aff) {
-            lo = lo.min(eval_scalar(seg, aff, t));
-        }
-    }
-    lo
 }
 
 fn scalar_max(segments: &[ProfileSeg], aff: Aff) -> f64 {

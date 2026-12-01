@@ -20805,10 +20805,7 @@ fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec
     }
     let normal = target.normal();
     // The axis is the same for every region, including when none is selected.
-    if matches!(
-        kernel::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, &Region2::default(), target.origin, normal),
-        SweepToPlane::Invalid
-    ) {
+    if matches!(kernel::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, &Region2::default(), target.origin, normal), SweepToPlane::Invalid) {
         return Err(DocError::Invalid("the revolve axis has no direction".into()));
     }
     let misses = || DocError::Invalid("the plane is out of reach for the revolved profile".into());
@@ -20875,6 +20872,10 @@ fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec
                 match fallback {
                     Fallback::TooClose => return Err(too_close()),
                     Fallback::Extremum(end) => out.push(finish(end.radians, end.start_positive)?),
+                    Fallback::ProfileInPlane => {
+                        return Err(DocError::Invalid("the starting profile lies in the target plane".into()));
+                    }
+                    Fallback::OutOfReach => return Err(misses()),
                 }
             }
         }

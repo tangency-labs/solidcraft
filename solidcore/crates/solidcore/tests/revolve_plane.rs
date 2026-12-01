@@ -8,7 +8,7 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
 use solidcore::geom::revolve_plane::{
-    sweep_end_cap_faces, sweep_to_plane, Extremum, Frame, ProfileSeg, StopPlane, SweepToPlane,
+    Extremum, Frame, ProfileSeg, StopPlane, SweepToPlane, sweep_end_cap_faces, sweep_to_plane,
 };
 
 const CLOSE: f64 = 1e-12;
@@ -114,10 +114,13 @@ fn a_plane_thirty_degrees_toward_positive_y_is_through_the_axis() {
     );
 }
 
-/// `y = 10` is parallel to the profile plane and 10 from the axis. The square's farthest
-/// corner has radius 4, so no orbit reaches the plane.
+/// `y = 10` is parallel to XZ. The nearest point of an orbit is a quarter turn from the
+/// profile plane, the same angle as a reachable offset: signed height is `r sin θ − 10`,
+/// and `sin θ` is greatest at π/2. The profile starts at y = 0, on the negative side.
+/// The caller trims that sweep; this function does not refuse a plane the orbit merely
+/// stays short of, because a plane past the build limit is a different refusal.
 #[test]
-fn a_parallel_plane_beyond_the_outer_radius_is_out_of_reach() {
+fn a_parallel_plane_beyond_the_outer_radius_is_a_quarter_turn_extremum() {
     let got = ask(
         axis(),
         &square(),
@@ -127,8 +130,27 @@ fn a_parallel_plane_beyond_the_outer_radius_is_out_of_reach() {
         },
     );
     assert!(
+        matches!(got, SweepToPlane::Extremum(Extremum { radians, start_positive: false })
+            if (radians - FRAC_PI_2).abs() < CLOSE),
+        "y = 10 is still the quarter-turn extremum"
+    );
+}
+
+/// A plane of constant z is parallel to the axis. Revolving about Z never changes z, so
+/// the profile's height above the plane does not turn: there is no sweep that meets it.
+#[test]
+fn a_plane_normal_along_the_axis_is_out_of_reach() {
+    let got = ask(
+        axis(),
+        &square(),
+        StopPlane {
+            origin: [0.0, 0.0, 1.0],
+            normal: [0.0, 0.0, 1.0],
+        },
+    );
+    assert!(
         matches!(got, SweepToPlane::OutOfReach),
-        "y = 10 is past radius 4"
+        "z = 1 is parallel to the axis"
     );
 }
 

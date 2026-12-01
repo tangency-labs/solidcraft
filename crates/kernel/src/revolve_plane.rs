@@ -17,12 +17,5 @@ pub fn sweep_to_plane(
     target_origin: solidcore_record::Vec3,
     target_normal: solidcore_record::Vec3,
 ) -> SweepToPlane {
-    solidcore_ops::revolve_plane::sweep_to_plane(
-        sketch,
-        axis_origin,
-        axis_dir,
-        region,
-        target_origin,
-        target_normal,
-    )
+    solidcore_ops::revolve_plane::sweep_to_plane(sketch, axis_origin, axis_dir, region, target_origin, target_normal)
 }

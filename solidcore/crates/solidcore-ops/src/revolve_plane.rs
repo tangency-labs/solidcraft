@@ -96,6 +96,10 @@ pub enum Fallback {
     Extremum(Extremum),
     /// The plane is nearer the profile than a revolve can build.
     TooClose,
+    /// The profile already lies in the plane.
+    ProfileInPlane,
+    /// The orbit never meets the plane.
+    OutOfReach,
 }
 
 /// How to revolve one outer loop onto the target plane.
@@ -202,6 +206,8 @@ fn map_fallback(f: revolve_plane::Fallback) -> Fallback {
     match f {
         revolve_plane::Fallback::Extremum(e) => Fallback::Extremum(map_end(e)),
         revolve_plane::Fallback::TooClose => Fallback::TooClose,
+        revolve_plane::Fallback::ProfileInPlane => Fallback::ProfileInPlane,
+        revolve_plane::Fallback::OutOfReach => Fallback::OutOfReach,
     }
 }
 
