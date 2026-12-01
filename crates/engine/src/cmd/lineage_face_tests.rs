@@ -83,22 +83,126 @@ fn a_cut_wall_and_floor_take_a_sketch_that_follows_the_cut() {
     assert!((healthy(&t, "Floor").0.origin.z - 5.).abs() < 1e-9);
 }
 
-/// T-2073: a Move in place before a sketch leaves the sketch's frame where it was, its origin over
-/// the design origin. Composing the Move into the body's source frame put the frame of every
-/// sketch on a moved body's face that far off, so a design saved earlier rebuilt it there.
-#[test]
-fn a_move_before_a_sketch_leaves_its_frame_over_the_design_origin() {
+/// T-2073: the slotted block moved (100, 50, 0) in place, then a sketch on its slot floor with a
+/// 4 x 20 rectangle at x 118..122, y 55..75 and a 3 mm pad from it.
+fn pad_on_a_moved_floor() -> Session {
     let mut s = slotted_block();
     let body = s.model.state().bodies[0].name.clone();
     run(&mut s, "solid.move", json!({"bodies": [body], "translate": [100, 50, 0]}));
     no_errors(&s);
-    sketch_on(&mut s, [120., 65., 5.], "Floor");
-    let (floor, certificate) = healthy(&s, "Floor");
+    run(&mut s, "sketch.create", json!({"plane": {"face": [120., 65., 5.]}, "name": "Floor"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [118, 55], "p1": [122, 75]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Floor", "distance": 3, "operation": "new_body", "name": "Pad"}));
+    no_errors(&s);
+    s
+}
+
+/// Where the pad stands: its x and y spans.
+fn pad_spans(s: &Session) -> [f64; 4] {
+    let state = s.model.state();
+    let pad = state.bodies.iter().find(|b| b.feature == s.doc.find_feature("Pad").unwrap().id).unwrap();
+    let b = pad.outline_bounds();
+    [b.min.x, b.max.x, b.min.y, b.max.y]
+}
+
+fn assert_spans(s: &Session, expected: [f64; 4]) {
+    let spans = pad_spans(s);
+    assert!(spans.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "pad spans {spans:?}, expected {expected:?}");
+}
+
+/// The floor sketch's frame: its origin, with a +Z normal.
+fn floor_origin(s: &Session) -> [f64; 3] {
+    let (floor, certificate) = healthy(s, "Floor");
     assert_eq!(certificate, Some(FaceCertificate::Lineage));
-    for floor in [floor, healthy(&reopened(&s), "Floor").0] {
-        let (o, n) = (floor.origin, floor.normal());
-        assert!((n.z - 1.).abs() < 1e-9 && o.x.abs() < 1e-9 && o.y.abs() < 1e-9 && (o.z - 5.).abs() < 1e-9, "{floor:?}");
+    assert!((floor.normal().z - 1.).abs() < 1e-9, "{floor:?}");
+    [floor.origin.x, floor.origin.y, floor.origin.z]
+}
+
+fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9)
+}
+
+/// `s` saved as a build of design format `format` saved it, opened again.
+fn saved_as_format(s: &Session, format: u32, edit: impl FnOnce(&mut Value)) -> Session {
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["format"] = json!(solidcraft_doc::format::format_string(format));
+    file.as_object_mut().unwrap().remove("format_pending");
+    edit(&mut file);
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    t
+}
+
+/// T-2073: a Move in place before a sketch leaves the sketch's frame where it was, its origin over
+/// the design origin, so the pad stands where it was drawn, now and after a save.
+#[test]
+fn a_move_before_a_sketch_leaves_its_frame_over_the_design_origin() {
+    let s = pad_on_a_moved_floor();
+    assert!(near(floor_origin(&s), [0., 0., 5.]));
+    assert_spans(&s, [118., 122., 55., 75.]);
+    let t = reopened(&s);
+    assert!(near(floor_origin(&t), [0., 0., 5.]));
+    assert_spans(&t, [118., 122., 55., 75.]);
+}
+
+/// T-2073: 0.51 (format 74) measured the frame without the Move, as this build does: its design
+/// opens with the pad where it was drawn. 0.52 and 0.53 had put the pad 100, 50 mm off.
+#[test]
+fn a_sketch_on_a_moved_body_saved_before_0_52_opens_where_it_was_drawn() {
+    let t = saved_as_format(&pad_on_a_moved_floor(), 74, |_| {});
+    assert!(near(floor_origin(&t), [0., 0., 5.]));
+    assert_spans(&t, [118., 122., 55., 75.]);
+}
+
+/// The floor sketch's saved attachment.
+fn floor_anchor(s: &Session) -> &solidcraft_doc::FaceAnchor {
+    let floor = s.doc.find_feature("Floor").unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { anchor: Some(anchor), .. }, .. } = &floor.kind else {
+        panic!("the floor sketch lost its attachment")
+    };
+    anchor
+}
+
+/// T-2073: 0.52 and 0.53 (formats 75, 76) measured the frame with the Move: a sketch drawn there
+/// has its points 100, 50 mm nearer the frame's origin, and the design saved its plane there.
+/// It keeps that frame and opens unchanged, saved again too.
+#[test]
+fn a_sketch_drawn_on_a_moved_body_by_0_52_or_0_53_opens_unchanged() {
+    for format in [75, 76] {
+        let t = saved_as_format(&pad_on_a_moved_floor(), format, |file| {
+            let floor = file["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Floor").unwrap();
+            for point in floor["sketch"]["points"].as_array_mut().unwrap() {
+                if point["id"] != "origin" {
+                    let pos = point["pos"].as_array_mut().unwrap();
+                    pos[0] = json!(pos[0].as_f64().unwrap() - 100.);
+                    pos[1] = json!(pos[1].as_f64().unwrap() - 50.);
+                }
+            }
+            floor["plane"]["plane"]["origin"] = json!([100., 50., 5.]);
+        });
+        assert!(floor_anchor(&t).moved_frame, "format {format}");
+        assert!(near(floor_origin(&t), [100., 50., 5.]), "format {format}");
+        assert_spans(&t, [118., 122., 55., 75.]);
+        let u = reopened(&t);
+        assert!(near(floor_origin(&u), [100., 50., 5.]), "format {format}");
+        assert_spans(&u, [118., 122., 55., 75.]);
     }
+}
+
+/// T-3665: a sketch drawn by 0.51 or earlier, in a design 0.52 or 0.53 opened and saved again. Its
+/// points and its saved plane are still in the frame without the Move, so it takes that frame and
+/// its pad comes back where it was drawn.
+#[test]
+fn a_sketch_drawn_before_0_52_in_a_design_saved_again_by_0_53_opens_where_it_was_drawn() {
+    let t = saved_as_format(&pad_on_a_moved_floor(), 76, |_| {});
+    assert!(floor_anchor(&t).moved_frame);
+    assert!(near(floor_origin(&t), [0., 0., 5.]));
+    assert_spans(&t, [118., 122., 55., 75.]);
+    let u = reopened(&t);
+    assert!(near(floor_origin(&u), [0., 0., 5.]));
+    assert_spans(&u, [118., 122., 55., 75.]);
 }
 
 #[test]

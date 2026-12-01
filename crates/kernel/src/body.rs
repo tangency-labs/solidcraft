@@ -1164,6 +1164,20 @@ impl Body {
         }
     }
 
+    /// Which way face `face` (canonical index) faces: `true` when its normal out of the
+    /// material is the normal of its surface ([`Body::face_exact`]'s `surface`), `false` when
+    /// the reverse. `None` past the body's faces, or when the side cannot be read. A body
+    /// another kernel holds asks its kernel ([`solidcraft_kernel_api::HeldBody::face_sense`])
+    /// and reads its record (counted here) only when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn face_sense(&self, face: usize) -> Option<bool> {
+        match self.held_item_answer("face sense", face, crate::topology::Numbering::face_id, |b, id| b.face_sense(id)) {
+            Err(()) => None,
+            Ok(Some(sense)) => Some(sense),
+            Ok(None) => crate::offset::record_face_sense(self.record(), face),
+        }
+    }
+
     /// The record to read edge `edge` (canonical index) exactly in a plane from, and the edge's
     /// index in it: the body's own record for a body solidcore holds. For a body another kernel
     /// holds, a record of that edge alone, made from the exact curve, vertices, tolerance and
@@ -1216,7 +1230,19 @@ impl Body {
                         loops: Vec::new(),
                     });
                 }
-                HeldSurface::Other => return None,
+                // A surface its kernel holds by its definition (a blend, a sweep, a placed
+                // revolution): its exact surface says whether it is a cylinder.
+                HeldSurface::Other => {
+                    if let Surface::Cylinder { frame, radius } = self.face_exact(face)?.surface {
+                        uses.push(brep::EdgeUseRef { face: u32::try_from(faces.len()).ok()?, r#loop: 0, position: 0, upper: false });
+                        faces.push(brep::Face {
+                            surface: Surface::Cylinder { frame, radius },
+                            nurbs: None,
+                            domain: [[0.0, std::f64::consts::TAU], [0.0, 0.0]],
+                            loops: Vec::new(),
+                        });
+                    }
+                }
             }
         }
         let [v0, v1] = topology.edge_vertices(edge)?;
@@ -1869,6 +1895,12 @@ impl Body {
             return EdgeLines::default();
         }
         let chord = (self.size() * 1e-3).max(1e-4);
+        if self.held_body().is_some() {
+            // Each edge on the exact curve its kernel gives ([`Body::edge_exact`]).
+            let edges = self.topology().edge_count();
+            let line = |i: usize| edge_points(&edge_of_exact(self.edge_exact(i)?), chord).ok().map(|pts| (i, pts));
+            return EdgeLines((0..edges).filter_map(line).collect());
+        }
         EdgeLines(self.record.edges.iter().enumerate().filter_map(|(i, e)| edge_points(e, chord).ok().map(|pts| (i, pts))).collect())
     }
 
@@ -2814,15 +2846,15 @@ impl Body {
                 (d.dot(u), d.dot(v))
             };
             // The face's boundary segments, in its plane: each edge followed at its own chord
-            // ([`edge_chord`]), or, where that is more than the cap, at the body's chord. A face
-            // too large for either is not checked.
-            let segments = |fine: bool| -> Result<Option<Vec<((f64, f64), (f64, f64))>>> {
+            // ([`edge_chord`]) over `fine`, or, where that is more than the cap, at the body's
+            // chord. A face too large for either is not checked.
+            let segments = |fine: f64| -> Result<Option<Vec<((f64, f64), (f64, f64))>>> {
                 let mut segs = Vec::new();
                 for l in &f.loops {
                     let Loop::Edges { edges } = l else { continue };
                     for use_ in edges {
                         let e = self.record.edges.get(use_.edge as usize).ok_or_else(|| KernelError::Invalid("edge reference".into()))?;
-                        let pts = edge_points(e, if fine { edge_chord(e, chord) } else { chord })?;
+                        let pts = edge_points(e, if fine > 0.0 { edge_chord(e, chord) / fine } else { chord })?;
                         segs.extend(pts.windows(2).filter_map(|q| Some((flat(*q.first()?), flat(*q.get(1)?)))));
                         if segs.len() > MAX_SEGMENTS {
                             return Ok(None);
@@ -2830,13 +2862,6 @@ impl Body {
                     }
                 }
                 Ok(Some(segs))
-            };
-            let all = match segments(true)? {
-                Some(s) => s,
-                None => match segments(false)? {
-                    Some(s) => s,
-                    None => continue,
-                },
             };
             // Proper crossings only: each segment's ends strictly on either side of the other.
             let side = |a: (f64, f64), b: (f64, f64), p: (f64, f64)| {
@@ -2852,21 +2877,49 @@ impl Body {
             // Two segments cross only where their spans in u and in v overlap: sweep them in
             // order of their lowest u, keeping those still open there.
             let span = |s: &((f64, f64), (f64, f64))| (s.0.0.min(s.1.0), s.0.0.max(s.1.0), s.0.1.min(s.1.1), s.0.1.max(s.1.1));
-            let mut order: Vec<usize> = (0..all.len()).collect();
-            order.sort_by(|a, b| span(&all[*a]).0.total_cmp(&span(&all[*b]).0));
-            let mut open: Vec<usize> = Vec::new();
-            let mut bad = false;
-            'sweep: for &i in &order {
-                let (u0, _, v0, v1) = span(&all[i]);
-                open.retain(|&j| span(&all[j]).1 >= u0 - tol);
-                for &j in &open {
-                    let (_, _, w0, w1) = span(&all[j]);
-                    if w0 <= v1 + tol && v0 <= w1 + tol && cross(&all[i], &all[j]) {
-                        bad = true;
-                        break 'sweep;
+            let crosses = |all: &[((f64, f64), (f64, f64))]| {
+                let mut order: Vec<&((f64, f64), (f64, f64))> = all.iter().collect();
+                order.sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
+                let mut open: Vec<&((f64, f64), (f64, f64))> = Vec::new();
+                for s in order {
+                    let (u0, _, v0, v1) = span(s);
+                    open.retain(|t| span(t).1 >= u0 - tol);
+                    for t in &open {
+                        let (_, _, w0, w1) = span(t);
+                        if w0 <= v1 + tol && v0 <= w1 + tol && cross(s, t) {
+                            return true;
+                        }
                     }
+                    open.push(s);
                 }
-                open.push(i);
+                false
+            };
+            let Some(all) = (match segments(1.0)? {
+                Some(s) => Some(s),
+                None => segments(0.0)?,
+            }) else {
+                continue;
+            };
+            if !crosses(&all) {
+                continue;
+            }
+            // Polylines a chord off their curves can cross where the curves are less than two
+            // chords apart: two rims of a 1 mm wide face on a 1000 mm ring, followed at a
+            // thousandth of their size (#24998). Follow the edges ever closer, and the face is
+            // crossed only when its boundary still crosses with every edge within the tolerance
+            // of its curve (or when following it closer would pass the cap).
+            let mut fine = 1.0;
+            let mut bad = true;
+            while chord / fine > tol {
+                fine *= 8.0;
+                match segments(fine)? {
+                    Some(closer) if !crosses(&closer) => {
+                        bad = false;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
             }
             if bad {
                 let k = all.len().max(1) as f64;
@@ -3739,6 +3792,11 @@ impl Body {
     /// with the body.
     pub fn ray_tolerance(&self) -> f64 {
         *self.ray_tolerance.get_or_init(|| {
+            if self.held_body().is_some() {
+                // The tolerances its kernel gives ([`Body::edge_tolerance`], [`Body::tolerance`]).
+                let edges = self.topology().edge_count();
+                return (0..edges).filter_map(|e| self.edge_tolerance(e)).fold(self.tolerance(), f64::max);
+            }
             let rec = self.record();
             rec.edges.iter().map(|e| e.tolerance).fold(rec.tolerance, f64::max)
         })
@@ -3936,8 +3994,8 @@ impl Body {
         if self.is_mesh() || self.material_region_count() < 2 {
             return Ok(vec![self.clone()]);
         }
-        let regions = self.record.material_regions();
-        self.parts(&(0..regions.len()).map(|k| vec![k]).collect::<Vec<_>>())
+        let regions = self.material_region_count();
+        self.parts(&(0..regions).map(|k| vec![k]).collect::<Vec<_>>())
     }
 
     /// How the body's lumps meet (positions as in [`Body::lumps`]): each pair that shares a face,
@@ -3947,14 +4005,17 @@ impl Body {
         if self.is_mesh() {
             return Ok(Vec::new());
         }
-        self.record.region_contacts().map_err(|e| KernelError::Invalid(format!("region contacts: {e}")))
+        // Cutting a body into its lumps is solidcore's operation, on its own form of the body.
+        self.kernel_record().region_contacts().map_err(|e| KernelError::Invalid(format!("region contacts: {e}")))
     }
 
     /// The body cut into parts: one per group of its lumps (positions as in [`Body::lumps`]),
     /// each the lumps listed with the voids inside them. The parts carry their history over
     /// `[self]`, as lumps do.
     pub fn parts(&self, groups: &[Vec<usize>]) -> Result<Vec<Body>> {
-        let regions = self.record.material_regions();
+        // Solidcore's operation, on its own form of the body ([`Body::kernel_record`]).
+        let record = self.kernel_record();
+        let regions = record.material_regions();
         let counts = [(self.face_count(), self.edge_count())];
         // Sources are by face position: a table of another length belongs to another body.
         if self.face_sources.as_ref().is_some_and(|all| all.len() != self.face_count()) {
@@ -3967,7 +4028,7 @@ impl Body {
                     .iter()
                     .map(|&k| regions.get(k).copied().ok_or_else(|| KernelError::Invalid(format!("no lump {k}"))))
                     .collect::<Result<Vec<_>>>()?;
-                let part = self.record.part(&picked).map_err(|e| KernelError::Failed(format!("lump: {e}")))?;
+                let part = record.part(&picked).map_err(|e| KernelError::Failed(format!("lump: {e}")))?;
                 let sources = self
                     .face_sources
                     .as_ref()
