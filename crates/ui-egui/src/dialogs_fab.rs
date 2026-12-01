@@ -38,6 +38,10 @@ const AXES: [&str; 3] = ["X", "Y", "Z"];
 /// The machines, as `fab.slice` names them, and their labels.
 const MACHINES: [&str; 2] = ["laser", "cnc"];
 const MACHINE_LABELS: [&str; 2] = ["fab.machine_laser", "fab.machine_cnc"];
+/// What happens to loose pieces, as `fab.slice` names it, and the labels.
+const LOOSE: [&str; 3] = ["keep", "drop_below", "drop_all"];
+const LOOSE_LABELS: [&str; 3] = ["fab.loose_keep", "fab.loose_drop_below", "fab.loose_drop_all"];
+const DROP_BELOW: usize = 1;
 /// How long the settings stay still before they are sliced again (seconds).
 pub(crate) const DEBOUNCE_S: f64 = 0.3;
 /// Most dowel holes the form offers: the recipe's.
@@ -84,6 +88,10 @@ pub struct Fab {
     pub sheet_height: String,
     pub gap: String,
     pub labels: bool,
+    /// Index into [`LOOSE`].
+    pub loose: usize,
+    /// The area under which a loose piece is left out (read with "Drop below an area" only).
+    pub loose_area: String,
     /// 0: the parts assembled in the viewport, 1: the sheets.
     pub view: usize,
     /// The design has several bodies, so one is picked.
@@ -116,6 +124,8 @@ impl Fab {
             sheet_height: len(S.height),
             gap: len(S.gap),
             labels: S.labels,
+            loose: 0,
+            loose_area: "100 mm²".into(),
             view: 0,
             picks_body: false,
         }
@@ -194,6 +204,11 @@ pub(crate) fn params(app: &SolveApp, k: &Fab, inputs: &[SelInput]) -> Result<Val
             .map_err(|e| field(label, &e))
             .and_then(|v| if v.is_finite() { Ok(v) } else { Err(field(label, &"not a number")) })
     };
+    let area = |label: &str, text: &str| -> Result<f64, Problem> {
+        crate::length_input::eval(doc, text, ValueKind::Area)
+            .map_err(|e| field(label, &e))
+            .and_then(|v| if v.is_finite() { Ok(v) } else { Err(field(label, &"not a number")) })
+    };
     let count = |label: &str, text: &str, max: i64| -> Result<u32, Problem> {
         let v = doc.eval(text, ValueKind::Unitless).map_err(|e| field(label, &e))?;
         let n = v.round();
@@ -244,6 +259,15 @@ pub(crate) fn params(app: &SolveApp, k: &Fab, inputs: &[SelInput]) -> Result<Val
         ROD => p["rod_diameter"] = json!(length("fab.rod_diameter", &k.rod_diameter)?),
         WAFFLE => {}
         _ => p["plate_margin"] = json!(length("fab.plate_margin", &k.plate_margin)?),
+    }
+    // only a choice other than the default is sent, and the area only where it is read
+    match k.loose {
+        0 => {}
+        DROP_BELOW => {
+            p["loose"] = json!(LOOSE[DROP_BELOW]);
+            p["loose_area"] = json!(area("fab.loose_area", &k.loose_area)?);
+        }
+        _ => p["loose"] = json!(LOOSE[2]),
     }
     if k.machine == 1 {
         p["tool_diameter"] = json!(length("fab.tool_diameter", &k.tool_diameter)?);
@@ -304,6 +328,12 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Fab) -> bool {
     enter |= ui_kit::expr_row(ui, tr!(app, "fab.wall"), &mut k.wall);
     if matches!(k.style, BASE | BACK) {
         enter |= ui_kit::expr_row(ui, tr!(app, "fab.plate_margin"), &mut k.plate_margin);
+    }
+    let loose: Vec<&str> = LOOSE_LABELS.iter().map(|l| app.tr_by_id(l)).collect();
+    ui_kit::choice_row(ui, tr!(app, "fab.loose"), "fab_loose", &mut k.loose, &loose);
+    k.loose = k.loose.min(LOOSE.len() - 1);
+    if k.loose == DROP_BELOW {
+        enter |= ui_kit::expr_row(ui, tr!(app, "fab.loose_area"), &mut k.loose_area);
     }
 
     ui_kit::section_heading(ui, "fab.group_sheets");
@@ -508,6 +538,14 @@ pub(crate) fn warnings(app: &SolveApp, v: &Value) -> Vec<String> {
                 .collect();
                 locale.format("fab.warn_mesh_repaired", &[("defects", &defects.join(", "))])
             }
+            "loose_dropped" => locale.format(
+                if w["pieces"].as_u64() == Some(1) { "fab.warn_loose_dropped_one" } else { "fab.warn_loose_dropped_many" },
+                &[
+                    ("part", &text(w, "part")),
+                    ("pieces", &text(w, "pieces")),
+                    ("area", &w["area"].as_f64().map_or_else(|| text(w, "area"), |mm2| crate::prefs::show_mm(app, mm2, 2))),
+                ],
+            ),
             "gaps_closed" => locale.format(
                 if w["gaps"].as_u64() == Some(1) { "fab.warn_gaps_closed_one" } else { "fab.warn_gaps_closed_many" },
                 &[("axis", &text(w, "axis")), ("at", &length(w, "at")), ("gaps", &text(w, "gaps")), ("widest", &length(w, "widest"))],
