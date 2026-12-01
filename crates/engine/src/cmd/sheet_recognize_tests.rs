@@ -426,3 +426,33 @@ fn a_tongue_bent_up_from_an_opening_is_recognized() {
     run(&mut s, "sheet.unfold", json!({}));
     assert!(rel(volume(&mut s) / 2.0, area) < 1e-9, "flat {} vs {area}", volume(&mut s) / 2.0);
 }
+
+/// A collar modelled as a plain solid, as #11903's B_SOLID: a 200 x 150 plate 2 thick with a
+/// 100 x 80 opening, and a wall 2 thick and 22 high standing on each edge of the opening, on the
+/// plate's side, the walls closed where they meet at its corners, every bend sharp. Laid flat in
+/// the opening, the walls run into each other at its corners: it is refused, naming the corner,
+/// as Convert refuses it, and the body is left as it was. Read from the plate's outside face (the
+/// opening there 100 x 80, its edges at the bends' sharps), each bend's zone runs from 3 (the
+/// outside setback, R + T) short of its sharp for 2.953 (the allowance), wholly on the plate's
+/// side of the opening's edge: before, no wall counted as laid out in the opening, and it built
+/// in pieces (8 shells, 54049 mm³) with no warning.
+#[test]
+fn a_collar_closed_at_its_corners_is_refused_not_built_in_pieces() {
+    let mut s = Session::default();
+    let rule = json!({"name": "Collar", "thickness": "2 mm", "bend_radius": "1 mm", "k_factor": 0.44, "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 2, "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"corner": [-50, -40, -1], "length": 100, "width": 80, "height": 4, "operation": "cut"}));
+    for (corner, length, width) in [([-52, -42, 0], 104, 2), ([-52, 40, 0], 104, 2), ([-52, -42, 0], 2, 84), ([50, -42, 0], 2, 84)] {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 22, "operation": "join"}));
+    }
+    // The plate less the opening, and the walls' 104 x 84 less 100 x 80 above it, 20 high.
+    let solid = 200.0 * 150.0 * 2.0 - 100.0 * 80.0 * 2.0 + (104.0 * 84.0 - 100.0 * 80.0) * 20.0;
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+    let bends = json!([[0, -40, 0], [0, 40, 0], [-50, 0, 0], [50, 0, 0]]);
+    let e = s.execute("sheet.recognize", &json!({"body": "Part", "face": [-80, 0, 0], "bends": bends, "rule": "Collar"})).unwrap_err().to_string();
+    assert!(e.contains("two flanges that meet at a corner of a hole run into each other when laid flat"), "{e}");
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+}
