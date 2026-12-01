@@ -12,8 +12,10 @@
 //! [`MeshSection::cut`] cuts those triangles into [`Segment`]s between [`Node`]s, a node being
 //! the crossed edge (its welded ids in ascending order), by a sign rule that never leaves a
 //! vertex on the plane. As a [`Sectioner`], the segments are chained into closed rings through
-//! their shared nodes and filled even-odd, like the B-rep sectioner's outlines; an open end
-//! refuses the section ([`FlatError::MeshOpen`]).
+//! their shared nodes and filled even-odd, like the B-rep sectioner's outlines. Open ends are
+//! paired closest first and joined by straight lines: silently within [`JOIN`], counted
+//! ([`Bridged`]) within the `mesh_gap` setting; an end left farther refuses the section
+//! ([`FlatError::MeshOpen`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -42,6 +44,13 @@ const MIN_AUTO_GAP: f64 = 1.0;
 
 /// The automatic `mesh_gap` as a share of the mesh's largest bounds side.
 const AUTO_GAP_SHARE: f64 = 0.05;
+
+/// Open ends at most this far apart (mm) are joined silently: the micro gaps a weld cell
+/// boundary or a dropped sliver triangle leaves.
+pub const JOIN: f64 = 1e-3;
+
+/// The most open ends a section may have; more refuse it (the mesh is mostly holes there).
+pub const MAX_OPEN_ENDS: usize = 2_000;
 
 /// The most slabs a per-axis bucket index has.
 const MAX_SLABS: usize = 4096;
@@ -86,6 +95,17 @@ pub struct MeshSection {
     mesh_gap: f64,
     /// The bucket index along X, Y and Z, each built on the first query along its axis.
     buckets: [Option<Buckets>; 3],
+    /// The gaps wider than [`JOIN`] the last section bridged.
+    bridged: Bridged,
+}
+
+/// The gaps wider than [`JOIN`] a section bridged with straight lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bridged {
+    /// How many.
+    pub gaps: usize,
+    /// The widest (mm); 0 when none.
+    pub widest: f64,
 }
 
 /// The triangles of a mesh sorted into equal slabs along one axis: each triangle is in every
@@ -266,6 +286,7 @@ impl MeshSection {
             chord,
             mesh_gap,
             buckets: [None, None, None],
+            bridged: Bridged::default(),
         })
     }
 
@@ -314,6 +335,12 @@ impl MeshSection {
     #[must_use]
     pub fn chord(&self) -> f64 {
         self.chord
+    }
+
+    /// The gaps wider than [`JOIN`] the last successful section bridged (none before the first).
+    #[must_use]
+    pub fn bridged(&self) -> Bridged {
+        self.bridged
     }
 
     /// The widest gap (mm) bridged in an open mesh (the automatic one when none was given).
@@ -374,7 +401,8 @@ impl Sectioner for MeshSection {
     ///
     /// # Errors
     /// [`FlatError::Setting`] for `at` not finite or a million mm or more from the origin;
-    /// [`FlatError::MeshOpen`] when an open end is left (no gap is bridged yet).
+    /// [`FlatError::MeshOpen`] when an open end is left farther than `mesh_gap` from any other
+    /// unpaired one, or there are more than [`MAX_OPEN_ENDS`].
     fn section(&mut self, axis: Axis, at: f64) -> FlatResult<Region> {
         if !(at.is_finite() && at.abs() < region::KM) {
             return Err(FlatError::Setting {
@@ -384,12 +412,14 @@ impl Sectioner for MeshSection {
         }
         let plane = self.nudged(axis, at);
         let segments = self.cut(axis, plane);
-        let rings = chain(&segments).map_err(|gap| FlatError::MeshOpen {
-            axis,
-            at,
-            gap,
-            limit: self.mesh_gap,
-        })?;
+        let (rings, bridged) =
+            chain(&segments, self.mesh_gap).map_err(|gap| FlatError::MeshOpen {
+                axis,
+                at,
+                gap,
+                limit: self.mesh_gap,
+            })?;
+        self.bridged = bridged;
         Ok(region::from_rings(&rings, true))
     }
 }
@@ -400,13 +430,13 @@ type Joint = (P2, Vec<usize>);
 /// `segments` chained into closed rings through their shared nodes (found by sorting the ends
 /// by edge, no hashing). The pairing at a node with more than two segments (a non-manifold
 /// edge) is arbitrary: the even-odd region of closed rings depends only on the segments, not on
-/// how they are chained. Repeated points (zero-length segments) are dropped after the walk, and
-/// rings left with fewer than 3 points.
+/// how they are chained. Open ends (nodes with an odd number of segments) are paired first
+/// ([`pair_open_ends`]) and each pair joined by a straight segment. Repeated points
+/// (zero-length segments) are dropped after the walk, and rings left with fewer than 3 points.
 ///
 /// # Errors
-/// The distance from the first open end (a node with an odd number of segments) to the nearest
-/// other one; infinite when it is the only one.
-fn chain(segments: &[Segment]) -> Result<Vec<Ring>, f64> {
+/// The gap (mm) of an open end left unpaired ([`pair_open_ends`]).
+fn chain(segments: &[Segment], mesh_gap: f64) -> Result<(Vec<Ring>, Bridged), f64> {
     let mut ends: Vec<(Node, usize, usize)> = segments
         .iter()
         .enumerate()
@@ -433,20 +463,25 @@ fn chain(segments: &[Segment]) -> Result<Vec<Ring>, f64> {
             *slot = id;
         }
     }
-    let odd: Vec<P2> = nodes
+    let odd: Vec<(usize, P2)> = nodes
         .iter()
-        .filter(|(_, segs)| segs.len() & 1 == 1)
-        .map(|(p, _)| *p)
+        .enumerate()
+        .filter(|(_, (_, segs))| segs.len() & 1 == 1)
+        .map(|(id, (p, _))| (id, *p))
         .collect();
-    if let Some((&[x, y], rest)) = odd.split_first() {
-        let gap = rest
-            .iter()
-            .map(|&[qx, qy]| det::hypot(qx - x, qy - y))
-            .fold(f64::INFINITY, f64::min);
-        return Err(gap);
+    let (pairs, bridged) = pair_open_ends(&odd, mesh_gap)?;
+    // each pair becomes a straight segment after the cut ones
+    for [a, b] in pairs {
+        let s = node_of.len();
+        node_of.push([a, b]);
+        for id in [a, b] {
+            if let Some((_, segs)) = nodes.get_mut(id) {
+                segs.push(s);
+            }
+        }
     }
     let point = |id: usize| nodes.get(id).map(|(p, _)| *p);
-    let mut used = vec![false; segments.len()];
+    let mut used = vec![false; node_of.len()];
     let mut cursor = vec![0usize; nodes.len()];
     let mut rings = Vec::new();
     for (s0, &[start, first]) in node_of.iter().enumerate() {
@@ -478,7 +513,76 @@ fn chain(segments: &[Segment]) -> Result<Vec<Ring>, f64> {
             rings.push(ring);
         }
     }
-    Ok(rings)
+    Ok((rings, bridged))
+}
+
+/// The open ends `odd` (node id and point) paired greedily, closest pair first, over the pairs
+/// at most `max(mesh_gap, JOIN)` apart, with the count and widest of the pairs wider than
+/// [`JOIN`]. Pairs within [`JOIN`] are the micro gaps of welding and dropped slivers.
+///
+/// # Errors
+/// The gap (mm) between the closest two ends left unpaired (both farther than `mesh_gap` from
+/// any other unpaired end); for more than [`MAX_OPEN_ENDS`] ends, the gap from the first one
+/// to its nearest other end.
+fn pair_open_ends(odd: &[(usize, P2)], mesh_gap: f64) -> Result<(Vec<[usize; 2]>, Bridged), f64> {
+    let dist = |[x, y]: P2, [qx, qy]: P2| det::hypot(qx - x, qy - y);
+    if odd.len() > MAX_OPEN_ENDS {
+        let gap = odd.split_first().map_or(f64::INFINITY, |(&(_, p), rest)| {
+            rest.iter()
+                .map(|&(_, q)| dist(p, q))
+                .fold(f64::INFINITY, f64::min)
+        });
+        return Err(gap);
+    }
+    let limit = mesh_gap.max(JOIN);
+    // (distance, index in `odd`, index in `odd`), in a fixed order for equal distances
+    let mut near_pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, &(_, p)) in odd.iter().enumerate() {
+        for (j, &(_, q)) in odd.iter().enumerate().skip(i + 1) {
+            let d = dist(p, q);
+            if d <= limit {
+                near_pairs.push((d, i, j));
+            }
+        }
+    }
+    near_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut paired = vec![false; odd.len()];
+    let mut pairs = Vec::new();
+    let mut bridged = Bridged::default();
+    for (d, i, j) in near_pairs {
+        if paired.get(i).copied().unwrap_or(true) || paired.get(j).copied().unwrap_or(true) {
+            continue;
+        }
+        for k in [i, j] {
+            if let Some(f) = paired.get_mut(k) {
+                *f = true;
+            }
+        }
+        if let (Some(&(a, _)), Some(&(b, _))) = (odd.get(i), odd.get(j)) {
+            pairs.push([a, b]);
+        }
+        if d > JOIN {
+            bridged.gaps += 1;
+            bridged.widest = bridged.widest.max(d);
+        }
+    }
+    let left: Vec<P2> = odd
+        .iter()
+        .zip(&paired)
+        .filter(|(_, &f)| !f)
+        .map(|(&(_, p), _)| p)
+        .collect();
+    let mut gap = None::<f64>;
+    for (i, &p) in left.iter().enumerate() {
+        for &q in left.iter().skip(i + 1) {
+            let d = dist(p, q);
+            gap = Some(gap.map_or(d, |g| g.min(d)));
+        }
+    }
+    match (left.is_empty(), gap) {
+        (true, _) => Ok((pairs, bridged)),
+        (false, g) => Err(g.unwrap_or(f64::INFINITY)),
+    }
 }
 
 /// The next unused segment at node `at`, marked used; `None` when all are used.
@@ -1202,23 +1306,129 @@ mod tests {
     }
 
     #[test]
-    fn mesh_section_fin_is_refused_until_gaps_close() {
+    fn mesh_section_fin_is_bridged_onto_itself() {
         // an outward fin on the edge x = y = 10: its section is a dangling segment from that
-        // edge's node (3 segments) to (12.5, 12.5) (1 segment); without gap closing (T6) the
-        // layer is refused with the distance between the two open ends
+        // edge's node (3 segments) to (12.5, 12.5) (1 segment), 3.54 mm; the auto gap (1.25 mm)
+        // refuses the layer, a mesh_gap of 3.6 bridges it back onto itself where the fin is
+        // that short: the plain square
         let (mut p, mut t) = cube(20.0);
         p.push([15.0, 15.0, 0.0]);
         t.push([2, 6, 8]);
         let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
         assert_eq!(m.report().non_manifold_edges, 1);
+        assert_eq!(m.mesh_gap(), 1.25);
         match m.section(Axis::Z, 5.0) {
-            Err(FlatError::MeshOpen { axis, at, gap, .. }) => {
-                assert_eq!((axis, at), (Axis::Z, 5.0));
+            Err(FlatError::MeshOpen {
+                axis,
+                at,
+                gap,
+                limit,
+            }) => {
+                assert_eq!((axis, at, limit), (Axis::Z, 5.0, 1.25));
                 assert!((gap - det::hypot(2.5, 2.5)).abs() < 1e-12, "{gap}");
             }
             other => panic!("{other:?}"),
         }
         // a plane that misses the fin is the plain square
         assert!((region::area(&m.section(Axis::X, -5.0).unwrap()) - 400.0).abs() < 1e-9);
+        let mut m = MeshSection::new(&p, &t, 0.01, Some(3.6)).unwrap();
+        for at in [-5.0, 5.0, 7.5] {
+            let r = m.section(Axis::Z, at).unwrap();
+            assert!((region::area(&r) - 400.0).abs() < 1e-9, "{at}: {r:?}");
+            assert_eq!(region::bounds(&r), Some([-10.0, -10.0, 10.0, 10.0]));
+            let b = m.bridged();
+            assert_eq!(b.gaps, 1, "{at}");
+            // the fin's tip at Z = at is 5 * (1 - |at| / 10) mm out along the diagonal
+            let reach = 5.0 * (1.0 - at.abs() / 10.0);
+            assert!(
+                (b.widest - det::hypot(reach, reach)).abs() < 1e-9,
+                "{at}: {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_section_missing_triangle_is_bridged_within_mesh_gap() {
+        // the side x = 10 lost its triangle (1, 2, 6): at Z = z the open ends are (10, z) and
+        // (10, 10) on that side, joined by a straight line along it
+        let (p, t) = cube(20.0);
+        let mut open = t.clone();
+        open.remove(6);
+        let mut plain = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let mut m = MeshSection::new(&p, &open, 0.01, Some(25.0)).unwrap();
+        for axis in [Axis::X, Axis::Y, Axis::Z] {
+            for at in PLANES {
+                let got = m.section(axis, at).unwrap();
+                let want = plain.section(axis, at).unwrap();
+                same_section(&got, &want, 1e-9, &format!("{axis} = {at}"));
+            }
+        }
+        m.section(Axis::Z, 0.0).unwrap();
+        assert_eq!(
+            m.bridged(),
+            Bridged {
+                gaps: 1,
+                widest: 10.0
+            }
+        );
+        // mesh_gap 0 never bridges: the layer is refused, naming the position asked for
+        let mut m = MeshSection::new(&p, &open, 0.01, Some(0.0)).unwrap();
+        match m.section(Axis::Z, 7.5) {
+            Err(FlatError::MeshOpen {
+                axis,
+                at,
+                gap,
+                limit,
+            }) => {
+                assert_eq!((axis, at, limit), (Axis::Z, 7.5, 0.0));
+                assert!((gap - 2.5).abs() < 1e-12, "{gap}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn mesh_section_open_base_refused_by_default_bridged_when_raised() {
+        // a cube without its bottom, sliced along X: each section is a U whose ends are 20 mm
+        // apart, wider than the auto gap (1 mm)
+        let (p, mut t) = cube(20.0);
+        t.drain(0..2);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        match m.section(Axis::X, -3.0) {
+            Err(FlatError::MeshOpen {
+                axis,
+                at,
+                gap,
+                limit,
+            }) => {
+                assert_eq!((axis, at, limit), (Axis::X, -3.0, 1.0));
+                assert!((gap - 20.0).abs() < 1e-12, "{gap}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut m = MeshSection::new(&p, &t, 0.01, Some(25.0)).unwrap();
+        for at in [-9.999, -3.0, 0.0, 7.5] {
+            let r = m.section(Axis::X, at).unwrap();
+            assert!((region::area(&r) - 400.0).abs() < 1e-9, "{at}: {r:?}");
+            assert_eq!(m.bridged().gaps, 1);
+            assert!((m.bridged().widest - 20.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn mesh_section_micro_gap_joined_silently() {
+        // triangle (1, 6, 5) uses its own copy of corner 6, 1e-4 mm off: the two crossings of
+        // edge 1-6 differ by less than JOIN, joined even with mesh_gap 0 and not counted
+        let (mut p, mut t) = cube(20.0);
+        p.push([10.0, 10.0, 10.0 - 1e-4]);
+        if let Some(tri) = t.get_mut(7) {
+            *tri = [1, 8, 5];
+        }
+        let mut m = MeshSection::new(&p, &t, 0.01, Some(0.0)).unwrap();
+        for at in [-3.0, 0.0, 7.5] {
+            let r = m.section(Axis::Z, at).unwrap();
+            assert!((region::area(&r) - 400.0).abs() < 1e-3, "{at}: {r:?}");
+            assert_eq!(m.bridged(), Bridged::default(), "{at}");
+        }
     }
 }
