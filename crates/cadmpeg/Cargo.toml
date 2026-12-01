@@ -1,0 +1,27 @@
+[package]
+name = "solidcraft-cadmpeg"
+description = "SolidCraft's one boundary to cadmpeg (RFC 0021): FreeCAD, Rhino, OpenUSD and IGES files read into B-rep records and SolidCraft's own types, with no cadmpeg type in its API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcraft-color = { workspace = true }
+solidcraft-doc = { workspace = true }
+solidcraft-kernel = { workspace = true }
+solidcraft-profile = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# cadmpeg (Apache-2.0), pinned in the workspace: the registry decodes the files, the model is
+# read into records through solidcore-cadir.
+cadmpeg-core = { workspace = true }
+cadmpeg-ir = { workspace = true }
+cadmpeg-registry = { workspace = true }
+
+# cadmpeg's own example model (a unit cube) as the input its IGES and OpenUSD writers write, for
+# the tests that read those formats.
+[dev-dependencies]
+cadmpeg-ir = { workspace = true, features = ["examples"] }
