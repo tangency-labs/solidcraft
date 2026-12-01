@@ -85,7 +85,8 @@ fn edit(s: &mut Session) {
 fn report_reads(name: &str, phase: &str, before: &solidcraft_kernel::RecordReads) -> solidcraft_kernel::RecordReads {
     let now = solidcraft_kernel::record_reads();
     if now.reads > before.reads {
-        let earlier = |file: &str, line: u32| before.sites.iter().find(|s| s.file == file && s.line == line).map_or((0, 0), |s| (s.reads, s.conversions));
+        let earlier =
+            |file: &str, line: u32| before.sites.iter().find(|s| s.file == file && s.line == line).map_or((0, 0), |s| (s.reads, s.conversions));
         let mut sites: Vec<(u64, u64, String)> = now
             .sites
             .iter()
