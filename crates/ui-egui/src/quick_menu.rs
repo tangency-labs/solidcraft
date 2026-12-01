@@ -34,12 +34,67 @@ const CLICK: f32 = 6.0;
 pub struct Watch {
     /// The selection last seen: a different one is a change.
     seen: Vec<Sel>,
-    /// Where the primary button went down in the viewport, while it is down.
+    /// Where the primary button went down, while it was down.
     press: Option<Pos2>,
-    /// The last viewport click that did not move (where and when it was let go).
+    /// Whether that press began over the 3D viewport rather than a side panel.
+    press_in_view: bool,
+    /// The last click that did not move (where and when it was let go).
     click: Option<(Pos2, f64)>,
+    /// Whether the last click began in the viewport.
+    click_in_view: bool,
     /// A selection made by a click: the menu opens at this point at this time.
     due: Option<(Pos2, f64)>,
+    /// True while the automatic selection toolbar, rather than the full quick menu, is open.
+    pub(crate) compact: bool,
+}
+
+impl Watch {
+    /// A breadcrumb click changes selection intentionally; do not treat it as a fresh viewport pick.
+    pub(crate) fn remember_selection(&mut self, selection: &[Sel]) {
+        self.seen = selection.to_vec();
+        self.click = None;
+        self.due = None;
+    }
+}
+
+/// Breadcrumbs follow the actual placement, including when several copies share a part.
+pub(crate) fn breadcrumbs(app: &SolveApp) -> Vec<(String, Sel)> {
+    let [picked] = app.session.selection.as_slice() else { return Vec::new() };
+    let body = match picked {
+        Sel::Body { name } => Some(name),
+        Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => Some(body),
+        _ => None,
+    };
+    let path = match picked {
+        Sel::Occurrence { path } => path.clone(),
+        _ => body.and_then(|name| crate::browser::placed_body_path(app, name)).unwrap_or_default(),
+    };
+    let mut crumbs = Vec::new();
+    for count in 1..=path.len() {
+        let prefix = &path[..count];
+        if let Ok(placement) = app.session.occurrence_placement(prefix) {
+            crumbs.push((placement.name, Sel::Occurrence { path: prefix.to_vec() }));
+        }
+    }
+    if let Some(name) = body {
+        crumbs.push((name.clone(), Sel::Body { name: name.clone() }));
+        let kind = match picked {
+            Sel::Face { .. } => "ui.selection_crumb_face",
+            Sel::Edge { .. } => "ui.selection_crumb_edge",
+            Sel::Vertex { .. } => "ui.selection_crumb_vertex",
+            _ => return crumbs,
+        };
+        crumbs.push((app.tr(kind).into(), picked.clone()));
+    }
+    crumbs
+}
+
+/// The selection toolbar is intentionally limited to the SolidWorks navigation preset.
+pub(crate) fn supports_selection_toolbar(app: &SolveApp) -> bool {
+    app.preferences.nav == crate::mouse_gesture::MOUSE_MODE
+        && app.session.active_sketch.is_none()
+        && !crate::render_workspace::active(app)
+        && !crate::drawing_workspace::active(app)
 }
 
 /// The commands that take the session's selection, in toolbar order: constraints with the
@@ -70,6 +125,7 @@ pub(crate) fn items(app: &SolveApp) -> Vec<Item> {
 
 /// Opens the quick menu at `at`.
 pub fn open(app: &mut SolveApp, at: Pos2) {
+    app.menu.quick.compact = false;
     crate::context_menu::open_for(app, at, Target::Quick);
 }
 
@@ -83,13 +139,15 @@ pub(crate) fn left(rect: Rect, pointer: Option<Pos2>) -> bool {
 pub(crate) fn watch(app: &mut SolveApp, ctx: &egui::Context) {
     let (pressed, released, pos, now) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.latest_pos(), i.time));
     if pressed {
-        app.menu.quick.press = pos.filter(|_| app.viewport.mouse.is_some());
+        app.menu.quick.press = pos;
+        app.menu.quick.press_in_view = app.viewport.mouse.is_some();
     }
     if released
         && let (Some(p0), Some(p)) = (app.menu.quick.press.take(), pos)
         && p0.distance(p) <= CLICK
     {
         app.menu.quick.click = Some((p, now));
+        app.menu.quick.click_in_view = app.menu.quick.press_in_view;
     }
     if app.session.selection != app.menu.quick.seen {
         app.menu.quick.seen = app.session.selection.clone();
@@ -98,8 +156,10 @@ pub(crate) fn watch(app: &mut SolveApp, ctx: &egui::Context) {
             crate::context_menu::close(app);
         }
         // Only a click's own selection: not a box selection, a browser pick or a script's.
-        // The click is used up here, so a later change of the selection can't take it again.
+        // An occurrence row is also accepted when the selection toolbar is enabled.
         if let Some((p, t)) = app.menu.quick.click.take()
+            && (app.menu.quick.click_in_view
+                || (supports_selection_toolbar(app) && matches!(app.session.selection.as_slice(), [Sel::Occurrence { .. }])))
             && now - t < 0.5
             && after_selection_ready(app)
         {
@@ -111,8 +171,15 @@ pub(crate) fn watch(app: &mut SolveApp, ctx: &egui::Context) {
         app.menu.quick.due = None;
     } else if now >= t {
         app.menu.quick.due = None;
-        if !fitting(app).is_empty() {
+        crate::browser::prepare_body_paths_with(app, Some(ctx));
+        let crumbs = breadcrumbs(app);
+        let compact = supports_selection_toolbar(app)
+            && app.preferences.selection_breadcrumbs
+            && app.preferences.selection_breadcrumbs_at_pointer
+            && !crumbs.is_empty();
+        if !fitting(app).is_empty() || compact {
             open(app, p);
+            app.menu.quick.compact = compact;
         }
     } else {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64((t - now).max(0.01)));
@@ -121,7 +188,11 @@ pub(crate) fn watch(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// The preference is on and nothing else has the pointer: no menu, tool or dialog.
 fn after_selection_ready(app: &SolveApp) -> bool {
-    app.preferences.quick_menu_after_selection && app.viewport.context_menu.is_none() && app.tool.is_none() && app.dialog.is_none()
+    (app.preferences.quick_menu_after_selection
+        || (supports_selection_toolbar(app) && app.preferences.selection_breadcrumbs && app.preferences.selection_breadcrumbs_at_pointer))
+        && app.viewport.context_menu.is_none()
+        && app.tool.is_none()
+        && app.dialog.is_none()
 }
 
 #[cfg(test)]
