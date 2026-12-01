@@ -80,6 +80,11 @@ pub fn hold(body: Body) -> Body {
     held
 }
 
+/// solidcore's own body behind `body`, when the loopback kernel holds it ([`Body::own`]).
+pub(crate) fn own(body: &Body) -> Option<&Body> {
+    body.held_body()?.as_any().downcast_ref::<Loopback>().map(|l| &l.body)
+}
+
 /// The loopback kernel's version, as it tags the bodies it stores
 /// ([`solidcraft_kernel_api::HeldBody::store`]).
 const VERSION: &str = concat!("loopback (solidcraft-kernel ", env!("CARGO_PKG_VERSION"), ")");
@@ -225,6 +230,11 @@ impl HeldBody for Loopback {
         let motion = crate::placement::Rigid::of_matrix(&matrix)?;
         let body = self.body.moved_lazily(motion, matrix)?;
         Some(Ok(Arc::new(Loopback { body })))
+    }
+
+    fn check(&self) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
+        // solidcore's check of its own form of the body, as a feature's end checks a body it keeps.
+        Some(crate::validation::validity(&self.body).map_err(BackendError::from))
     }
 
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
@@ -477,6 +487,56 @@ mod tests {
             for b in [&held, &placed, &placed_twice] {
                 assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
             }
+        }
+    }
+
+    /// The check at the end of a feature asks the kernel holding the body: a step's result left
+    /// unchecked passes or is refused, naming the step, as solidcore's own body is, with no record
+    /// of the result or of its operands read (the operands' only when the result fails). A box
+    /// with an edge stored as a cubic that stops half way fails the check (Bad SpeedPt).
+    #[test]
+    fn a_held_body_is_checked_by_its_kernel_with_no_record() {
+        use solidcore_record::brep::Curve;
+        let good = boxed();
+        let mut record = good.record().clone();
+        let edge = &mut record.edges[0];
+        let Curve::Line { start, end } = edge.curve else { panic!("a box edge is a line: {:?}", edge.curve) };
+        let at = |t: f64| std::array::from_fn::<f64, 3, _>(|i| start[i] + t * (end[i] - start[i]));
+        let [t0, t1] = edge.interval;
+        let (a, b) = (at(t0), at(t1));
+        edge.curve = Curve::Spline { knots: vec![t0, t0, t0, t0, t1, t1, t1, t1], points: vec![a, b, a, b] };
+        let bad = Body::from_record_unheld(record).unwrap();
+        let operand = hold(Body::from_record_unheld(good.record().clone()).unwrap());
+        let held_good = hold(Body::from_record_unheld(good.record().clone()).unwrap()).left_unchecked("SMLib chamfer", &[&operand]);
+        assert!(crate::validation::check_kept(&held_good).is_ok());
+        assert!(crate::validation::detach_kept(&held_good).run().is_ok());
+        let plain = hold(Body::from_record_unheld(good.record().clone()).unwrap());
+        assert!(crate::validation::check_kept(&plain).is_ok() && crate::validation::detach_kept(&plain).run().is_ok());
+        for b in [&held_good, &operand, &plain] {
+            assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+        let solid_bad = bad.clone().left_unchecked("SMLib chamfer", &[&good]);
+        let held_bad = hold(bad.clone()).left_unchecked("SMLib chamfer", &[&operand]);
+        let want = crate::validation::check_kept(&solid_bad).unwrap_err().to_string();
+        assert!(want.contains("SMLib chamfer") && want.contains("Bad SpeedPt"), "{want}");
+        assert_eq!(crate::validation::check_kept(&held_bad).unwrap_err().to_string(), want);
+        let held_bad = hold(bad).left_unchecked("SMLib chamfer", &[&operand]);
+        assert_eq!(crate::validation::detach_kept(&held_bad).run().unwrap_err().to_string(), want);
+    }
+
+    /// An operation on bodies the loopback kernel holds runs on its own form of them (as a kernel
+    /// operates on the bodies it holds): the same result as on solidcore's bodies, and no record
+    /// of an operand made for it.
+    #[test]
+    fn an_operation_on_held_bodies_reads_no_record_of_them() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let held_box = hold(Body::from_record_unheld(boxed().record().clone()).unwrap());
+        let held_rod = hold(Body::from_record_unheld(rod.record().clone()).unwrap());
+        let made = crate::boolean(&held_box, &held_rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(made.record(), want.record());
+        for b in [&held_box, &held_rod] {
+            assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
         }
     }
 
