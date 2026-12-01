@@ -1620,10 +1620,13 @@ fn a_plugin_that_keeps_design_data_names_storage_and_its_data_format() {
     importing["capabilities"] = json!(["formats@0.1", "storage@0.1"]);
     importing["runtime"]["data_format"] = json!(1);
     assert!(matches!(parse(&importing), Err(HostError::InvalidManifest { field, .. }) if field == "capabilities"));
-    // An exporter only reads the open design and keeps no data there.
+    // An exporter whose slot reads the design's plugin data may declare storage to read it.
     let mut exporting = exporter();
     exporting["capabilities"] = json!(["formats@0.1", "storage@0.1"]);
     exporting["runtime"]["data_format"] = json!(1);
+    assert_eq!(parse(&exporting).unwrap().runtime.unwrap().data_format, Some(1));
+    // Without a slot that reads plugin data, an exporter keeps and reads none: storage is refused.
+    exporting["runtime"]["entries"][0]["needs_plugin_data"] = json!(false);
     assert!(matches!(parse(&exporting), Err(HostError::InvalidManifest { field, .. }) if field == "capabilities"));
 }
 
