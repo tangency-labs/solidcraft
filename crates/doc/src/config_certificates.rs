@@ -211,7 +211,7 @@ pub enum FaceCertificate {
     },
     /// A flat face known by its exact history name (the target's `name`, without piece
     /// numbers): what the kernel's face history says it came from, followed through every
-    /// feature since (a cut wall `F5:side:l1`, a chamfer `F7:blend(â€¦)`, a pattern copy
+    /// feature since (a cut wall `F5:side:l1`, a chamfer `F7:blend(…)`, a pattern copy
     /// `F4:top@F6.2`, a face a join merged from two features). Used where no construction
     /// certificate above names the face uniquely. Its plane is the face's exact current plane in
     /// the frame [`lineage_frame`] gives it. See docs/face-attachments.md.
@@ -828,7 +828,7 @@ impl Document {
     /// ([`FaceCertificate::Lineage`]), when that name follows exact history, names a feature of
     /// the design and finds this face (with its other pieces, all on one oriented plane). Where
     /// the face's pieces no longer share a plane (Offset Face moved one of them), the piece by
-    /// its own name: the face's name qualified by the faces around it (`F2:top#[F2:side:l4,â€¦]`).
+    /// its own name: the face's name qualified by the faces around it (`F2:top#[F2:side:l4,…]`).
     /// Checks whether `index` is the output face of an `OffsetFace` feature, by verifying that
     /// an `OffsetFace` feature's recorded pick point lies at `offset_dist` from the face's current
     /// plane (the offset moves the face by `offset_dist`, so the original pick point is `offset_dist`
@@ -929,8 +929,8 @@ impl Document {
         // Bodies are named in today's form; a design saved before format 52 holds the older one.
         let name = &*crate::persistent_name::written_now(name);
         let names = crate::naming::names(body);
-        // `face` is `name` itself or a piece of it (a piece of a piece, â€¦). Compare the
-        // identities in either saved spelling: 0.40 rc.3 wrote `blend:â€¦`, now `blend(â€¦)`.
+        // `face` is `name` itself or a piece of it (a piece of a piece, …). Compare the
+        // identities in either saved spelling: 0.40 rc.3 wrote `blend:…`, now `blend(…)`.
         let piece_of = |face: &str| {
             let mut n = face;
             loop {
@@ -1013,7 +1013,7 @@ impl Document {
 
     /// Of several faces carrying one construction certificate of feature `origin`, the pieces of
     /// that feature's own face: copies a pattern or mirror made carry their seed's certificate
-    /// but are named as copies (`â€¦@F<pattern>.<instance>`, docs/face-attachments.md), and pieces
+    /// but are named as copies (`…@F<pattern>.<instance>`, docs/face-attachments.md), and pieces
     /// a later feature split the face into share its exact name and plane.
     pub(crate) fn certified_pieces(&self, body: &ModelBody, indices: Vec<usize>, origin: u64) -> Result<Vec<usize>> {
         if indices.len() < 2 {
@@ -1039,7 +1039,7 @@ impl Document {
     }
 
     /// Of several faces carrying one certificate of feature `origin`, those that are not a
-    /// pattern's or mirror's copies (named `â€¦@F<pattern>.<instance>`), when any is not.
+    /// pattern's or mirror's copies (named `…@F<pattern>.<instance>`), when any is not.
     pub(crate) fn without_copies(&self, body: &ModelBody, indices: Vec<usize>) -> Vec<usize> {
         if indices.len() < 2 {
             return indices;
