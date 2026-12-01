@@ -214,6 +214,15 @@ pub struct FaceExact {
     pub form: Option<Surface>,
 }
 
+/// What a kernel's own validity check says of a body it holds ([`HeldBody::check`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Validity {
+    /// The body passes: every face, edge and vertex holds together within its tolerances.
+    Valid,
+    /// The body fails, and why, in the check's own words (the tests that failed).
+    Invalid(String),
+}
+
 /// A held body in its kernel's own serialised form, for the model cache ([`HeldBody::store`]),
 /// which the router tags with the kernel's name. A build reads it back only through that kernel,
 /// and only from the same version of it; any other build replays the design's timeline.
@@ -370,6 +379,12 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// body exactly (a placed copy of a part reads as the part read, moved). `None`: the router
     /// moves the record.
     fn moved(&self, _matrix: [[f64; 4]; 4]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The kernel's own full validity check of the body: what the router asks of a body a
+    /// feature keeps (the check at the end of a feature). `None`: the router checks the record.
+    fn check(&self) -> Option<Result<Validity, BackendError>> {
         None
     }
 }
