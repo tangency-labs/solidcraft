@@ -829,3 +829,120 @@ fn loft_sheet_space_follows_one_two_and_three_rails() {
         assert!(worst < 0.05, "mixed rail {idx}: worst {worst}");
     }
 }
+
+/// The largest angle (degrees) between the normals either side of any interior knot line of
+/// `b`'s spline faces, and between the normals of two faces where they meet: where a loft's
+/// walls crease. A smooth B-spline surface can turn a corner only on a knot line.
+fn worst_crease(b: &crate::Body) -> f64 {
+    use solidcore_record::brep as rb;
+    use solidcraft_geom::brep::eval::SurfaceEval;
+    let normal = |e: &SurfaceEval, u: f64, v: f64| e.derivs(u, v).and_then(|(_, du, dv)| du.cross(dv).normalized());
+    let angle = |a: Vec3, b: Vec3| a.dot(b).abs().min(1.0).acos().to_degrees();
+    let mut worst = 0.0f64;
+    let mut evals = Vec::new();
+    for f in &b.record().faces {
+        let s = f.nurbs.as_ref().unwrap_or(&f.surface);
+        let (uk, vk, rows, cols) = match s {
+            rb::Surface::Spline { u_knots, v_knots, points } => (u_knots, v_knots, points.len(), points[0].len()),
+            rb::Surface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.len(), homogeneous[0].len()),
+            other => panic!("a loft face that is not a spline: {other:?}"),
+        };
+        let e = SurfaceEval::new(s).unwrap();
+        let range = |k: &Vec<f64>, n: usize| (k[k.len() - n - 1], k[n]);
+        let (u0, u1) = range(uk, rows);
+        let (v0, v1) = range(vk, cols);
+        for (knots, lo, hi, across) in [(uk, u0, u1, (v0, v1)), (vk, v0, v1, (u0, u1))] {
+            let mut lines: Vec<f64> = knots.iter().copied().filter(|k| *k > lo && *k < hi).collect();
+            lines.dedup();
+            let eps = 1e-7 * (hi - lo);
+            for k in lines {
+                for j in 1..64 {
+                    let t = across.0 + (across.1 - across.0) * f64::from(j) / 64.0;
+                    let (a, c) = if std::ptr::eq(knots, uk) { ((k - eps, t), (k + eps, t)) } else { ((t, k - eps), (t, k + eps)) };
+                    if let (Some(na), Some(nc)) = (normal(&e, a.0, a.1), normal(&e, c.0, c.1)) {
+                        worst = worst.max(angle(na, nc));
+                    }
+                }
+            }
+        }
+        evals.push(e);
+    }
+    // Where two faces meet: each edge's points with the normals of the faces they lie on.
+    for edge in &b.record().edges {
+        let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+        let Ok(c) = solidcraft_geom::brep::eval::CurveEval::new(curve) else { continue };
+        for j in 1..32 {
+            let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * f64::from(j) / 32.0;
+            let Some(p) = c.point(t) else { continue };
+            let ns: Vec<Vec3> = evals
+                .iter()
+                .filter_map(|e| {
+                    let uv = e.project(p, None, 1e-3)?;
+                    (e.point(uv)?.dist(p) < 1e-3).then(|| normal(e, uv[0], uv[1])).flatten()
+                })
+                .collect();
+            for (i, a) in ns.iter().enumerate() {
+                for c in &ns[i + 1..] {
+                    worst = worst.max(angle(*a, *c));
+                }
+            }
+        }
+    }
+    worst
+}
+
+/// The bow, middle and stern sections of a 10 m hull half (the reporter's design, #17014): the
+/// bow one cubic of a control point spline, the middle a fit point spline through four points
+/// (three spans), the stern one through three (two spans), on the planes x = 0, 5000 and 10000
+/// mm. The sheer and the keel, fit point splines through three points each, are its rails.
+const HULL_BOW: [[[f64; 2]; 4]; 1] = [[[73.46852648625567, 1200.0], [55.963416745851866, -59.9165686106924], [49.436456481958885, -160.0], [0.0, -160.0]]];
+const HULL_MID: [[[f64; 2]; 4]; 3] = [
+    [[0.0, -598.2672636640214], [223.18523582208115, -598.267263663996], [446.3704716441623, -598.2672636639707], [677.7819068022229, -566.2054570569107]],
+    [[677.7819068022229, -566.2054570569107], [870.6172209512551, -539.488330718556], [1069.164726315147, -490.5078039259713], [1217.1323203107595, -396.47147747198653]],
+    [[1217.1323203107595, -396.47147747198653], [1649.999999999049, -121.37552342306236], [1649.9999999995246, 539.3122382884688], [1650.0, 1200.0]],
+];
+const HULL_STERN: [[[f64; 2]; 4]; 2] = [
+    [[0.0, 0.0], [597.0850021228213, 1.7053025658242404e-10], [1194.1700042456423, 3.410605131648481e-10], [1403.0067277448377, 341.9896159153306]],
+    [[1403.0067277448377, 341.9896159153306], [1527.878325104152, 546.4785051492572], [1513.939162552076, 873.2392525746286], [1500.0, 1200.0]],
+];
+const HULL_SHEER: [[[f64; 3]; 4]; 2] = [
+    [[0.0, 73.46852648625567, 1200.0], [1646.1718182804846, 746.8477244249918, 1200.0], [3292.3436365609696, 1420.2269223637281, 1200.0], [5000.0, 1650.0, 1200.0]],
+    [[5000.0, 1650.0, 1200.0], [6629.350027062898, 1869.2365971752206, 1200.0], [8314.675013531449, 1684.6182985876103, 1200.0], [10000.0, 1500.0, 1200.0]],
+];
+const HULL_KEEL: [[[f64; 3]; 4]; 2] = [
+    [[0.0, 0.0, -160.0], [1627.7635723078345, 0.0, -388.7205147027603], [3255.5271446156685, 0.0, -617.4410294055206], [4880.0, 0.0, -600.0]],
+    [[4880.0, 0.0, -600.0], [6589.094991330999, 0.0, -581.650431460377], [8294.5474956655, 0.0, -290.8252157301885], [10000.0, 0.0, 0.0]],
+];
+
+/// Each of the hull's sections is one drawn spline: every span after the first joins the one
+/// before.
+fn hull_joins() -> Vec<Vec<bool>> {
+    hull_sections().iter().map(|(_, segs)| (0..segs.len()).map(|i| i > 0).collect()).collect()
+}
+
+fn hull_sections() -> Vec<(Plane, Vec<Seg2>)> {
+    let station = |x: f64| Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    vec![(station(0.0), cubics(&HULL_BOW)), (station(5000.0), cubics(&HULL_MID)), (station(10000.0), cubics(&HULL_STERN))]
+}
+
+/// A surface loft through sections drawn as one spline each is one face, as smooth as its
+/// sections, with its rails and without (#17014): each spline's spans are one curve for the loft.
+/// Before, the spans paired one by one (the bow's one span halved to match), the skin creased
+/// between the sections where their spans' speed ratios differ, and the hull came out in three
+/// faces meeting at 10.5° and 16.7°.
+#[test]
+fn a_loft_through_one_spline_a_section_is_one_smooth_face() {
+    let sections = hull_sections();
+    let rails = [cubic_rail(&HULL_SHEER), cubic_rail(&HULL_KEEL)];
+    for rails in [&rails[..], &[]] {
+        let b = crate::loft_sheet_with_rails_joined(&sections, &hull_joins(), rails, RailFit::Scale).unwrap();
+        let crease = worst_crease(&b);
+        eprintln!("rails {}: {} faces, worst crease {crease:.3e} deg", rails.len(), b.face_count());
+        assert_eq!(b.face_count(), 1, "{} rails", rails.len());
+        assert!(crease < 1e-3, "{} rails: the walls crease by {crease}°", rails.len());
+        for r in rails {
+            let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+            assert!(worst < 1.0, "a rail is {worst} mm off the loft");
+        }
+    }
+}
