@@ -138,6 +138,33 @@ fn constrain_dialog_opens_in_standard_mate_workspace() {
 /// The rules offered are those the commands accept (the engine's one table), the likeliest first:
 /// every rule offered for a pair of shapes is one `fit` keeps, and every other one it refuses.
 #[test]
+fn mate_workspace_switches_analysis_and_starts_limited_revolute_joint() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    h.app.start("assembly.constraint.create");
+    h.frames(3);
+
+    h.step(&json!({"click": {"handle": "dialog:mate_analysis"}})).unwrap();
+    h.frames(2);
+    assert!(form(&mut h.app).analyze_saved, "Analysis enables saved assembly analysis");
+
+    h.step(&json!({"click": {"handle": "dialog:mate_standard"}})).unwrap();
+    h.frames(2);
+    assert!(!form(&mut h.app).analyze_saved, "Standard turns saved analysis off");
+
+    h.step(&json!({"click": {"handle": "dialog:mate_advanced"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:mate_limit_angle"}})).unwrap();
+    h.frames(2);
+    let Some(Kind::Assembly(Asm::Joint(joint))) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+        panic!("Hinge with Angle Limits opens the existing Joint form");
+    };
+    assert_eq!(joint.kind, crate::dialogs_assembly::TYPES.iter().position(|t| *t == "revolute").unwrap());
+    assert!(joint.show_limits, "the Advanced route opens the limits section");
+    assert_eq!(h.app.dialog.as_ref().unwrap().mate_group, Some(crate::dialogs_assembly::MateGroup::Advanced));
+}
+
+#[test]
 fn the_type_row_offers_the_rules_the_references_fit() {
     use Constraint::*;
     use RefShape::*;
