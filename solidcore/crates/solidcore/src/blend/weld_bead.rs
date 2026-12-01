@@ -1315,6 +1315,10 @@ fn beads_together(
     Ok(body)
 }
 
+/// A joint as [`beads_together`] builds it: its legs, its foot blend and its spans as leader
+/// parameters.
+type JointBlend = ([f64; 2], crate::blend::foot_blend::FootBlend, Vec<[f64; 2]>);
+
 /// `refused` as it is, unless it names a sagitta that fits and, at that sagitta, a span of
 /// one of `joints` (each its legs, foot blend and spans as leader parameters) is too short
 /// for its shaped `ends`: then that span's refusal, the one a retry at the fit would meet, in
@@ -1323,7 +1327,7 @@ fn beads_together(
 /// checked: a retry builds them all at the fit.
 fn ends_at_sagitta_fit(
     k: &Kernel,
-    joints: &[([f64; 2], crate::blend::foot_blend::FootBlend, Vec<[f64; 2]>)],
+    joints: &[JointBlend],
     sagitta: f64,
     ends: [BeadEnd; 2],
     refused: SolidError,
