@@ -1854,7 +1854,14 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             if *slice {
                 enter |= expr_row(ui, "Thickness", thickness);
             }
-            ui_kit::options(ui, "feature_options", &mut [(tr!("section.hatch_lines"), hatch)]);
+            // Show Planes: the see-through squares where it cuts (only the view, not the cut).
+            let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
+            ui_kit::options(ui, "feature_options", &mut [(tr!("section.hatch_lines"), hatch), ("Show Planes", &mut planes)]);
+            if planes {
+                d.extra.remove("planes_hidden");
+            } else {
+                d.extra.insert("planes_hidden".into(), json!(true));
+            }
             // One section: a new one joins those on show, one opened again moves in place.
             if edit.is_some() {
                 ui_kit::text(ui, tr!("section.edit_hint"), ui_kit::Text::Hint("section_edit"));

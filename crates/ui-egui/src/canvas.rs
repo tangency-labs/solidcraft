@@ -1142,11 +1142,51 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
     }
     // A section shows the plane it places or moves as a see-through white square where it cuts,
-    // centred where the view looks.
-    if let Some((centre, n)) = crate::dialogs::section_shown(app, d)
-        && let Some(q) = offset_plane_quad(proj, centre, n, half_height * 0.4)
+    // centred on the rings; a slice shows its two walls. Show Planes off hides them.
+    let slice = match &d.kind {
+        Kind::Section { slice: true, thickness, .. } => {
+            crate::length_input::eval(&app.session.doc, thickness, ValueKind::Length).ok().filter(|t| t.is_finite() && *t >= 0.0)
+        }
+        _ => None,
+    };
+    let planes_shown = d.extra.get("planes_hidden").and_then(serde_json::Value::as_bool) != Some(true);
+    if planes_shown && let Some((centre, n)) = crate::dialogs::section_shown(app, d) {
+        let walls = match slice {
+            Some(t) => {
+                let half = t.max(solidcraft_engine::SLICE_MIN_MM) / 2.0;
+                vec![half, -half]
+            }
+            None => vec![0.0],
+        };
+        for wall in walls {
+            if let Some(q) = offset_plane_quad(proj, centre + n * wall, n, half_height * 0.4) {
+                painter.extend(projected_polygon(&q, Color32::from_white_alpha(22), Stroke::new(1.2, Color32::from_white_alpha(110))));
+            }
+        }
+    }
+    // A slice: an arrow from its middle to a wall drags its thickness; both walls move, the
+    // slab staying centred on the plane.
+    if let Some(t) = slice
+        && let Some((centre, n)) = crate::dialogs::section_shown(app, d)
+        && let Some(cs) = proj.to_screen(centre)
     {
-        painter.extend(projected_polygon(&q, Color32::from_white_alpha(22), Stroke::new(1.2, Color32::from_white_alpha(110))));
+        let half = t / 2.0;
+        let mut text = format!("{half} mm");
+        let before = text.clone();
+        let id = egui::Id::unique("sc_slice_thickness");
+        let tip = drag_arrow(&app.session.doc, ui, painter, proj, centre, cs, n, half, false, id, half_height, 0.0, decimals, &mut text);
+        if text != before
+            && let Ok(h) = crate::length_input::eval(&app.session.doc, &text, ValueKind::Length)
+            && h.is_finite()
+            && let Kind::Section { thickness, .. } = &mut d.kind
+        {
+            let s = format!("{:.4}", (2.0 * h).max(0.0));
+            let s = s.trim_end_matches('0').trim_end_matches('.');
+            *thickness = format!("{} mm", if s.is_empty() { "0" } else { s });
+        }
+        if let Some(tip) = tip {
+            handles.push(arrow_grab(cs, tip));
+        }
     }
     // Holes: the depth arrow points into the material (empty depth: through all); the
     // diameter is typed in the box.
