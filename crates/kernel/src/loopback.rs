@@ -131,6 +131,41 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         })
     }
 
+    fn fillet_removing(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+        turn: solidcraft_kernel_api::FilletTurn,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
+        let (made, gone) = match crate::fillet_removing(Self::own(body)?, edges, radius, turn) {
+            Ok((made, gone)) => (Ok(made), gone),
+            Err(e) => (Err(e), Vec::new()),
+        };
+        Some(Self::held(made)?.map(|b| (b, gone)))
+    }
+
+    fn fillet_each(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radii: &[f64],
+        turn: solidcraft_kernel_api::FilletTurn,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_each(Self::own(body)?, edges, radii, turn))
+    }
+
+    fn chamfer_sides(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        d1: f64,
+        side: solidcraft_kernel_api::ChamferSide,
+        flip: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_sides(Self::own(body)?, edges, d1, side, flip))
+    }
+
     fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::chamfer(Self::own(body)?, edges, distance))
     }
@@ -610,9 +645,28 @@ mod tests {
         let (rounded, chamfered) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             (crate::fillet(&held, &edge, 2.0).unwrap(), crate::chamfer(&held, &edge, 2.0).unwrap())
         });
+        let turn = solidcraft_kernel_api::FilletTurn::Mitre;
+        let want_each = crate::fillet_each(&solid, &edge, &[1.5], turn).unwrap();
+        let want_removing = crate::fillet_removing(&solid, &edge, 2.0, turn).unwrap().0;
+        let side = solidcraft_kernel_api::ChamferSide::Distance(1.0);
+        let want_sides = crate::chamfer_sides(&solid, &edge, 2.0, side, false).unwrap();
+        let (each, removing, sides) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (
+                crate::fillet_each(&held, &edge, &[1.5], turn).unwrap(),
+                crate::fillet_removing(&held, &edge, 2.0, turn).unwrap().0,
+                crate::chamfer_sides(&held, &edge, 2.0, side, false).unwrap(),
+            )
+        });
         let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
         let shelled = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::shell(&held, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap());
-        for (what, got, want) in [("fillet", &rounded, &want_fillet), ("chamfer", &chamfered, &want_chamfer), ("shell", &shelled, &want_shell)] {
+        for (what, got, want) in [
+            ("fillet", &rounded, &want_fillet),
+            ("chamfer", &chamfered, &want_chamfer),
+            ("shell", &shelled, &want_shell),
+            ("fillet_each", &each, &want_each),
+            ("fillet_removing", &removing, &want_removing),
+            ("chamfer_sides", &sides, &want_sides),
+        ] {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
