@@ -7032,3 +7032,88 @@ fn a_tilted_extrusion_cuts_the_tube_just_off_its_seam() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A bored and coned body revolved about z (bore r 5 from z 0 to -4, a cone out to r 6.5 at
+/// z = -20, outer r 9), cut by a ball-ended hole of radius 4 revolved about the line
+/// (x, y) = (0, -2.5): a cylinder from the bottom face up to its ball centre at
+/// z = -(4 + sqrt 9.75) + d, and the half ball above it. At d = 0 the ball touches the circle
+/// where the bore turns into the cone, at (0, -5, -4): the centre is 2.5 from that point in y
+/// and sqrt 9.75 in z, and 2.5² + 9.75 = 4². The ball's seam (the profile's plane) passes
+/// through that point, and a ball lifted by d > 0 cuts across the circle a cap of height about
+/// d over a width of about 5e-5 at d = 2e-10.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn ball_hole_cut(d: f64) -> Result<Body, String> {
+    let line = |s: [f64; 3], e: [f64; 3]| Curve::Line { start: s, end: e };
+    let body_profile = [
+        line([0.0, 9.0, 0.0], [0.0, 5.0, 0.0]),
+        line([0.0, 5.0, 0.0], [0.0, 5.0, -4.0]),
+        line([0.0, 5.0, -4.0], [0.0, 6.5, -20.0]),
+        line([0.0, 6.5, -20.0], [0.0, 9.0, -20.0]),
+        line([0.0, 9.0, -20.0], [0.0, 9.0, 0.0]),
+    ];
+    let body = revolve(&body_profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap();
+    let zc = -(4.0 + 9.75f64.sqrt()) + d;
+    let hole_profile = [
+        Curve::Arc {
+            center: [0.0, -2.5, zc],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: 4.0,
+            start: PI,
+            end: 1.5 * PI,
+        },
+        line([0.0, -6.5, zc], [0.0, -6.5, -20.0]),
+        line([0.0, -6.5, -20.0], [0.0, -2.5, -20.0]),
+        line([0.0, -2.5, -20.0], [0.0, -2.5, zc + 4.0]),
+    ];
+    let hole = revolve(&hole_profile, [0.0, -2.5, 0.0], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    match boolean(body, hole, BooleanOp::Subtract) {
+        Ok(Some(b)) => Ok(b),
+        other => Err(format!(
+            "{:?}; {:?}",
+            other.err(),
+            session::take_failure_detail()
+        )),
+    }
+}
+
+/// A ball-ended hole whose ball touches a circular edge of the body, or cuts across it by a
+/// hair (1e-10 or 2e-10, where the crossing near the ball's seam is known only to far more than
+/// its width), builds one valid solid at every lift d, with the volume the touch bounds.
+/// Lifting the hole by d adds to the tool exactly a slab of its cylinder, radius 4 and height
+/// d, so the cut's volume differs from the touch's by at most 16π|d|, and falls as d grows;
+/// 1e-12 of the volume (3e-9) covers the volume integration's rounding.
+#[test]
+fn a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch() {
+    all_fixes();
+    let mut failures = Vec::new();
+    let mut volumes = Vec::new();
+    for d in [-1e-9, 0.0, 1e-10, 2e-10, 1e-9] {
+        match ball_hole_cut(d) {
+            Ok(b) => {
+                let report = b.check(CheckLevel::All).unwrap();
+                if !report.is_valid() || b.solid_count().unwrap() != 1 {
+                    failures.push(format!("d {d}: {}", report.text));
+                }
+                volumes.push((d, volume(&b)));
+            }
+            Err(e) => failures.push(format!("d {d}: {e}")),
+        }
+    }
+    if let Some(&(_, touch)) = volumes.iter().find(|(d, _)| *d == 0.0) {
+        let rounding = 1e-12 * touch;
+        for &(d, v) in &volumes {
+            if (v - touch).abs() > 16.0 * PI * d.abs() + rounding {
+                failures.push(format!("d {d}: volume {v} against the touch's {touch}"));
+            }
+        }
+        for pair in volumes.windows(2) {
+            if let [(d0, v0), (d1, v1)] = pair {
+                if *v1 > *v0 + rounding {
+                    failures.push(format!("volume {v1} at d {d1} above {v0} at d {d0}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

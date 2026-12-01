@@ -15,6 +15,6 @@ pub mod p3;
 pub use p1::{
     DeclaredContact, EdgeDefId, EdgeDefinition, OwningRecords, OwningTopology, ProtoEdge,
     ProtoEdgeId, ProtoFace, ProtoFaceId, ProtoGeometry, ProtoTopologyManager, ProtoVertex,
-    ProtoVertexId, VertexDefId, VertexDefinition,
+    ProtoVertexId, SeamStraddle, VertexDefId, VertexDefinition,
 };
 pub use p2::ProtoBrep;

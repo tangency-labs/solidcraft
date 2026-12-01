@@ -15,6 +15,7 @@ mod duplicate_edge_run;
 pub mod p1;
 pub mod p2;
 pub mod p3;
+mod seam_straddle;
 
 pub use p1::{
     EdgeFaceIntersect, ExistingSsi, FaceFaceCoincidence, FaceFaceIntersect, ImprintFace,

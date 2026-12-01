@@ -2065,6 +2065,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // Not upstream: proto vertices that a point's uncertainty region does not tell
         // apart are one (docs/booleans.md, "One point or two")
         mgr.combine_proto_vertices_with_incidence(k, &*brep)?;
+        // Not upstream: a proto vertex on a face on both sides of its seam is on the seam
+        // (module docs of `seam_straddle`)
+        super::seam_straddle::define_proto_vertices_on_seams(k, brep, mgr)?;
 
         // 1. for every ProtoEdge pair - split ProtoEdges at ProtoEdge/ProtoEdge XSects
         // (the list is re-read after each split: splitting appends proto edges).
@@ -2398,9 +2401,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// lying on that stretch is on both faces, and each face pair through it imprints its
     /// own vertex. The pair is combined only when each of the two relations would hold on
     /// its own (each vertex within the larger tolerance of it and `v1`, the distance a
-    /// relation accepts once `Relate` gives both the larger tolerance), and when the two
-    /// vertices share no edge, so the combination deletes no edge and no relation.
-    /// Otherwise nothing changes and `Relate` refuses the pair as before.
+    /// relation accepts once `Relate` gives both the larger tolerance). An edge the two
+    /// vertices share is squeezed away with any relation it has, and only when the whole of
+    /// it lies within the largest of the three tolerances of `v1`'s point (near a tangent
+    /// touch, an edge's crossing and a seam's definition of one proto vertex imprint two
+    /// vertices that far apart on that edge). Otherwise nothing changes and `Relate`
+    /// refuses the pair as before.
     ///
     /// # Errors
     ///
@@ -2448,27 +2454,26 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
         }
 
-        // a common edge would be squeezed away, with any relation it has
-        let survivor_edges = brep.vertex_edges(survivor)?;
-        if brep
-            .vertex_edges(deleted)?
-            .iter()
-            .any(|e| survivor_edges.contains(e))
-        {
-            return Ok(false);
+        // A common edge is squeezed away, with any relation it has, only when the whole of
+        // it lies within that distance of the shared vertex (a bounding box of its curve
+        // over its interval): it is then a piece of the one point, as a proto edge between
+        // two combined proto vertices is a self-loop dropped within its ends' reach. A
+        // longer edge between the two keeps them two vertices.
+        let reach = max3(shared_tol, tol_of(brep, survivor)?, tol_of(brep, deleted)?);
+        for e in brep.vertex_common_edges(survivor, deleted)? {
+            if !edge_within(k, &*brep, e, at, reach) {
+                return Ok(false);
+            }
         }
-
-        if brep
-            .brep_combine_coincident_vertices(k, body, survivor, deleted)?
-            .is_some()
-        {
-            // (only a common edge is ever deleted, and there is none)
-            return Err(SolidError::boolean_defect(
-                OP_SET_RELS,
-                BooleanStage::Relate,
-                "combining two images of one vertex deleted an edge, though combining deletes \
-                 only an edge common to both, and the check above found none",
-            ));
+        let deleted_edge = brep.brep_combine_coincident_vertices(k, body, survivor, deleted)?;
+        if let Some(e) = deleted_edge {
+            // (the squeezed edge has no other face of its own to keep: drop its mate)
+            if let Some(m) = self.other_mate(Some(e)) {
+                self.remove_relationship(Some(e), Some(m))?;
+            }
+            if let Some(m) = self.brep_mate(Some(e)) {
+                self.remove_relationship(Some(m), Some(e))?;
+            }
         }
 
         // the survivor's relation again: both vertices get the larger tolerance
@@ -3533,6 +3538,36 @@ fn spans_apart(
 
 /// How many pieces [`edge_piece_boxes`] cuts each edge's interval into.
 const EDGE_PIECES: usize = 16;
+
+/// Not upstream: whether the whole of `edge` lies within `reach` of `at`, by a bounding
+/// box of its curve over its interval (false when there is no box; a NaN is not within).
+fn edge_within<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    brep: &impl IntersectorBrepP2<O>,
+    edge: O,
+    at: Point3,
+    reach: f64,
+) -> bool {
+    let request = crate::nurbs::b_spline_curve::p2::BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+    let Some(curve) = ProtoBrep::edge_curve(brep, edge)
+        .flatten()
+        .and_then(|c| ClassGeometry::curve(brep, c))
+    else {
+        return false;
+    };
+    let Some(interval) = ProtoBrep::edge_interval(brep, edge) else {
+        return false;
+    };
+    curve
+        .calculate_bounding_box(k, &interval, request, true)
+        .ok()
+        .and_then(|b| b.normal)
+        .is_some_and(|b| b.max_distance_to_point(at) <= reach)
+}
 
 /// Not upstream: boxes around the edges of `face`, each edge's interval cut into
 /// [`EDGE_PIECES`] equal pieces, each piece's curve box grown by the edge's tolerance.
