@@ -2535,7 +2535,7 @@ struct PickRow {
 
 /// What one body's edges near a pick are: the point in its frame, its distance from the pick on
 /// the exact curves and the edge there, whether any edge within reach is not a seam, and the
-/// edges within reach (polyline distance, seam, the direction leaving).
+/// edges within reach (curve-refined distance, seam, the direction leaving).
 struct RowHit {
     row: usize,
     q: Vec3,
@@ -2551,7 +2551,7 @@ struct RowHit {
 pub(crate) const NAMED_BODIES: usize = 8;
 
 /// A body's size, its edges' polylines and which of them are seams.
-type EdgeShape = (f64, Vec<Vec<Vec3>>, Vec<bool>, Option<solidcraft_geom::Mesh>);
+type EdgeShape = (f64, Vec<Vec<Vec3>>, Vec<bool>, Option<std::sync::Arc<solidcraft_geom::Mesh>>);
 
 /// How far a polyline is from `q`.
 fn polyline_dist(points: &[Vec3], q: Vec3) -> f64 {
@@ -2627,19 +2627,22 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
         let Some(b) = st.bodies.get(i) else { return };
         let size = b.body.size();
-        let tol = (size * 2e-3).max(1e-3);
-        // The display mesh flags seams (a smooth surface meeting itself, as down the side
-        // of a cylinder), which nobody means by a pick where they end.
-        let shape = match b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tol)) {
-            // An edge where the faces meet tangentially (the spans of a spline wall
-            // meeting) can't be blended either: nobody means it by a pick.
-            Ok(m) => Some((
+        // Use the display mesh (chord tolerance + DISPLAY_ANGLE) that viewport picking and the
+        // Fillet/Chamfer dialogs read, so small curved blends keep their interior arc points.
+        let m = b.mesh();
+        let shape = if !m.edges.is_empty() || !m.triangles.is_empty() {
+            // The display mesh flags seams (a smooth surface meeting itself, as down the side
+            // of a cylinder) and edges where faces meet tangentially, neither of which is meant
+            // by a pick.
+            Some((
                 size,
                 Vec::new(),
                 m.seams.iter().zip(&m.smooth_edges).map(|(s, t)| *s || *t).chain(m.seams.iter().skip(m.smooth_edges.len()).copied()).collect(),
                 Some(m),
-            )),
-            Err(_) => b.body.edges(tol).ok().map(|edges| (size, edges.into_iter().map(|e| e.points).collect(), Vec::new(), None)),
+            ))
+        } else {
+            let tol = (size * 2e-3).max(1e-3);
+            b.body.edges(tol).ok().map(|edges| (size, edges.into_iter().map(|e| e.points).collect(), Vec::new(), None))
         };
         if let Some(shape) = shape {
             shapes.insert(i, shape);
@@ -2718,7 +2721,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                     // Decided only for the edges near the pick: it reads the faces' normals.
                     let seam =
                         seams.get(i).copied().unwrap_or(false) || mesh.as_ref().is_some_and(|m| m.tangent_join(i, solidcraft_geom::TANGENT_CHAIN));
-                    near.push((d, seam, leaving(points, q), i));
+                    near.push((i, d, seam, leaving(points, q)));
                     candidates.push((i, d, seam));
                 }
             }
@@ -2728,11 +2731,24 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             // Seams count only where nothing else is near.
             let edge_like = candidates.iter().any(|(_, _, seam)| !seam);
             let candidates: Vec<(usize, f64)> = candidates.into_iter().filter(|(_, _, seam)| !edge_like || !seam).map(|(i, d, _)| (i, d)).collect();
+            let near_poly = near.iter().map(|(_, d, ..)| *d).fold(f64::INFINITY, f64::min);
             let polyline = candidates.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
+            let foot_limit = if polyline.is_finite() { polyline.max(near_poly) } else { near_poly } + 2.0 * chord + 1e-3;
+            let mut foots: std::collections::BTreeMap<usize, (f64, Vec3)> = std::collections::BTreeMap::new();
+            for &(i, d, ..) in &near {
+                if d <= foot_limit
+                    && let Some(foot) = edge_foot(&b.body, i, q)
+                {
+                    foots.insert(i, foot);
+                }
+            }
+            // Refine near-pick distances to the exact curves so a small or shallow curved edge
+            // isn't tied with an adjacent tangent edge by chord sag.
+            let near = near.into_iter().map(|(i, d, seam, dir)| (foots.get(&i).map_or(d, |(exact, _)| *exact), seam, dir)).collect();
             let (d, edge) = candidates
                 .iter()
                 .filter(|(_, d)| *d <= polyline + 2.0 * chord)
-                .map(|(i, d)| (edge_foot(&b.body, *i, q).map_or(*d, |(_, foot)| solidcraft_doc::apply_point(&r.frame, foot).dist(w)), *i))
+                .map(|(i, d)| (foots.get(i).map_or(*d, |(_, foot)| solidcraft_doc::apply_point(&r.frame, *foot).dist(w)), *i))
                 .fold((f64::INFINITY, None), |best, (d, i)| if d < best.0 { (d, Some(i)) } else { best });
             hits.push(RowHit { row: k, q, d, edge, edge_like, near });
         }
@@ -7422,6 +7438,72 @@ mod corner_tests {
         let e = s.execute("solid.fillet", &json!({"edges": picks, "radius": 1, "edge_radii": 1, "tangent_chain": false})).unwrap_err().to_string();
         assert!(e.contains("one per picked edge"), "{e}");
         assert!(s.execute("solid.fillet", &json!({"edges": picks, "radius": 1, "edge_radii": [1, "30 deg"], "tangent_chain": false})).is_err());
+    }
+
+    #[test]
+    fn small_fillet_arc_midpoint_on_a_large_stepped_block_is_accepted_for_fillet_and_chamfer() {
+        use solidcore_record::Vec3;
+        use solidcraft_geom::prelude::*;
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"corner": [15, 0, -40], "length": 400, "width": 60, "height": 40, "body_name": "B"}));
+        run(&mut s, "solid.box", &json!({"corner": [0, 20, -20], "length": 30, "width": 40, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.chamfer", &json!({"body": "B", "edges": [[7.5, 20, 0]], "distance": 5, "tangent_chain": false}));
+        run(&mut s, "solid.fillet", &json!({"body": "B", "edges": [[7.5, 25, 0]], "radius": 2, "tangent_chain": false}));
+
+        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.tan() - std::f64::consts::FRAC_PI_8.sin());
+        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.cos() - 1.0);
+        let want_mid = Vec3::new(15.0, y_mid, z_mid);
+
+        let st = s.world_state().unwrap();
+        let mb = st.body("B").unwrap();
+        let before = solidcraft_kernel::measure(&mb.body).unwrap().volume;
+        let mesh = mb.mesh();
+        let arc_mid =
+            mesh.edges.iter().map(|pts| crate::pick_pieces::polyline_mid(pts)).min_by(|a, b| a.dist(want_mid).total_cmp(&b.dist(want_mid))).unwrap();
+        assert!(arc_mid.dist(want_mid) < 1e-6, "arc_mid {arc_mid:?} vs {want_mid:?}");
+
+        let edges = json!([[15.0, 12.0, 0.0], [arc_mid.x, arc_mid.y, arc_mid.z], [15.0, 22.0, -2.5]]);
+        for (cmd, size_key, pick, chain) in
+            [("solid.fillet", "radius", edges.clone(), true), ("solid.chamfer", "distance", json!([[arc_mid.x, arc_mid.y, arc_mid.z]]), false)]
+        {
+            let mut copy = s.scratch();
+            let reply = run(&mut copy, cmd, &json!({"body": "B", "edges": pick, size_key: 0.3, "tangent_chain": chain}));
+            if chain {
+                assert_eq!(reply["warning"], json!(null), "{cmd}: {reply}");
+            }
+            let body = copy.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{cmd}: {:?}", body.validity());
+            let after = solidcraft_kernel::measure(&body).unwrap().volume;
+            assert!((after - before).abs() > 0.01, "{cmd}: {after} vs {before}");
+        }
+    }
+
+    #[test]
+    fn shallow_tangent_arc_midpoint_on_a_large_body_is_not_confused_with_its_tangent_edge() {
+        let end_x = 380.0 + 10.0 * 12f64.to_radians().sin();
+        let end_y = 10.0 - 10.0 * 12f64.to_radians().cos();
+        let mid_x = 380.0 + 10.0 * 6f64.to_radians().sin();
+        let mid_y = 10.0 - 10.0 * 6f64.to_radians().cos();
+
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", &json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", &json!({"points": [[0.0, 0.0], [380.0, 0.0]], "closed": false}));
+        run(&mut s, "sketch.arc.center_point", &json!({"center": [380.0, 10.0], "start": [380.0, 0.0], "end": [end_x, end_y]}));
+        run(&mut s, "sketch.line", &json!({"points": [[end_x, end_y], [end_x, 40.0], [0.0, 40.0], [0.0, 0.0]], "closed": false}));
+        run(&mut s, "sketch.finish", &json!({}));
+        run(&mut s, "solid.extrude", &json!({"distance": 10.0, "body_name": "B"}));
+
+        let before = solidcraft_kernel::measure(&s.world_state().unwrap().body("B").unwrap().body).unwrap().volume;
+        for (cmd, size_key) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+            let mut copy = s.scratch();
+            let reply = run(&mut copy, cmd, &json!({"body": "B", "edges": [[mid_x, mid_y, 10.0]], size_key: 0.5, "tangent_chain": true}));
+            assert_eq!(reply["warning"], json!(null), "{cmd}: {reply}");
+            let body = copy.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{cmd}: {:?}", body.validity());
+            let after = solidcraft_kernel::measure(&body).unwrap().volume;
+            assert!((after - before).abs() > 0.01, "{cmd}: {after} vs {before}");
+        }
     }
 }
 #[cfg(test)]

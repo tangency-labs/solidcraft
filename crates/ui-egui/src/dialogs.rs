@@ -13717,3 +13717,59 @@ mod section_plane_tests {
         assert_eq!(p["plane"], json!("XY"), "the design's own plane goes to the command by name: {p}");
     }
 }
+
+#[cfg(test)]
+mod fillet_chain_pick_tests {
+    use super::*;
+    use crate::scenario::Harness;
+
+    #[test]
+    fn fillet_and_chamfer_dialogs_accept_tangent_chain_through_a_small_chamfer_fillet_arc() {
+        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.tan() - std::f64::consts::FRAC_PI_8.sin());
+        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.cos() - 1.0);
+        let want_arc_mid = Vec3::new(15.0, y_mid, z_mid);
+
+        for (command, expect_chamfer) in [("solid.fillet", false), ("solid.chamfer", true)] {
+            let mut h = Harness::new();
+            h.app.run("solid.box", json!({"corner": [15, 0, -40], "length": 400, "width": 60, "height": 40, "body_name": "B"})).unwrap();
+            h.app.run("solid.box", json!({"corner": [0, 20, -20], "length": 30, "width": 40, "height": 20, "operation": "join"})).unwrap();
+            h.app.run("solid.chamfer", json!({"body": "B", "edges": [[7.5, 20, 0]], "distance": 5, "tangent_chain": false})).unwrap();
+            h.app.run("solid.fillet", json!({"body": "B", "edges": [[7.5, 25, 0]], "radius": 2, "tangent_chain": false})).unwrap();
+
+            let slope_guess = Vec3::new(15.0, 22.0, -2.5);
+            let slope_edge = {
+                let st = h.app.session.world_state().unwrap();
+                let mesh = st.body("B").unwrap().mesh();
+                mesh.edges
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| polyline_mid(a).dist(slope_guess).total_cmp(&polyline_mid(b).dist(slope_guess)))
+                    .map(|(i, _)| i)
+                    .unwrap()
+            };
+
+            h.app.session.selection = vec![Sel::Edge { body: "B".into(), index: slope_edge, point: slope_guess }];
+            h.step(&json!({"start": command})).unwrap();
+            h.frames(2);
+
+            let d = h.app.dialog.as_mut().expect("the dialog opens");
+            assert!(d.inputs[0].items.len() >= 2, "{command}: expected chained edges, got {:?}", d.inputs[0].items);
+            assert!(
+                d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(want_arc_mid) < 1e-4)),
+                "{command}: expected arc midpoint near {want_arc_mid:?} in {:?}",
+                d.inputs[0].items
+            );
+            if let Kind::Fillet { radius, .. } = &mut d.kind {
+                *radius = "0.3 mm".into();
+            }
+            let before_features = h.app.session.doc.features.len();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+
+            assert!(h.app.dialog.is_none(), "{command}: dialog stayed open with error {:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+            assert_eq!(h.app.session.doc.features.len(), before_features + 1, "{command}: feature created");
+            let created = &h.app.session.doc.features.last().unwrap().kind;
+            assert_eq!(matches!(created, FeatureKind::Chamfer { .. }), expect_chamfer, "{command}: {created:?}");
+        }
+    }
+}
