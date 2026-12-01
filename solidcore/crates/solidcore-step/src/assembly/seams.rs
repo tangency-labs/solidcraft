@@ -1276,10 +1276,12 @@ impl Assembly<'_> {
         Ok(false)
     }
 
-    /// Face `gi`, on a plane, has its loops the right way round: every use has its closed-form
-    /// pcurve on the plane, and the loop that certainly encloses the most, by the areas integrated
-    /// along the pcurves (the measure and the choice the reader makes of every face's outer loop,
-    /// [`super::largest_loop`]), runs counter-clockwise about the plane's natural normal.
+    /// Face `gi`, on a plane, has its loops the right way round: the loop that certainly encloses
+    /// the most, by the areas integrated along the pcurves (the measure and the choice the reader
+    /// makes of every face's outer loop, [`super::largest_loop`]), runs counter-clockwise about
+    /// the plane's natural normal. The pcurves are those of the edges' NURBS forms
+    /// ([`nurbs_form`]), whose control points the plane's affine parameters map exactly (a circle
+    /// on a plane has no closed form of its own); a use with none settles nothing.
     fn plane_settled(&self, gi: usize) -> R<bool> {
         let Some(g) = self.faces.get(gi) else { return Ok(false) };
         let edge_loops: Vec<Vec<(u32, bool)>> = g
@@ -1290,8 +1292,32 @@ impl Assembly<'_> {
                 Bound::Vertex(_) => None,
             })
             .collect();
-        let exact = pcurve::exact_pcurves(&g.surface, &super::uses_of(&self.edges, &edge_loops, None)?, self.pcurve_tolerance(), None)
-            .map_err(|e| e.to_string())?;
+        let mut forms: Vec<Vec<(BCurve, [f64; 2], u32, bool, f64)>> = Vec::new();
+        for l in &edge_loops {
+            let mut loop_forms = Vec::new();
+            for &(e, way) in l {
+                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                let Some((curve, interval)) = nurbs_form(&edge.curve, edge.interval) else { return Ok(false) };
+                loop_forms.push((curve, interval, e, way, edge.pcurve_tolerance));
+            }
+            forms.push(loop_forms);
+        }
+        let uses: Vec<Vec<pcurve::EdgeUse<'_>>> = forms
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|(curve, interval, edge, forward, tolerance)| pcurve::EdgeUse {
+                        edge: *edge,
+                        curve,
+                        interval: *interval,
+                        forward: *forward,
+                        tolerance: *tolerance,
+                        given: None,
+                    })
+                    .collect()
+            })
+            .collect();
+        let exact = pcurve::exact_pcurves(&g.surface, &uses, self.pcurve_tolerance(), None).map_err(|e| e.to_string())?;
         let Some(pcs) = exact.into_iter().map(|l| l.into_iter().collect::<Option<Vec<Curve2>>>()).collect::<Option<Vec<_>>>() else {
             return Ok(false);
         };
