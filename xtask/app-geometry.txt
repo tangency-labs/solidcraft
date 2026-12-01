@@ -1017,7 +1017,7 @@ crates/kernel/src/meshbody.rs:weld_mesh normalized,triangles
 crates/kernel/src/native/preview.rs:native_preview_mesh triangles
 crates/kernel/src/offset.rs:Surf::same dot
 crates/kernel/src/offset.rs:axes cross,normalized
-crates/kernel/src/offset.rs:surf_of cross,dot,normalized
+crates/kernel/src/offset.rs:surf_from cross,dot,normalized
 crates/kernel/src/offset_backend.rs:area cross
 crates/kernel/src/offset_backend.rs:draft dot,normalized
 crates/kernel/src/offset_backend.rs:face_points triangles
