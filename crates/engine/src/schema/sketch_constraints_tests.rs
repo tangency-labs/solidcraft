@@ -88,6 +88,60 @@ fn a_saved_auto_constrained_sketch_reopens_the_same_though_text_for_the_toleranc
     assert!(e.is_err_and(|e| e.to_string().contains("`tolerance`")));
 }
 
+/// A number of 0 or less given where a positive one is needed was given and cannot be used: it is
+/// refused naming the command, the key and the range at every check level, never replaced by the
+/// default as if it were left out. A key left out keeps its default.
+#[test]
+fn a_number_of_zero_or_less_for_a_tolerance_or_a_radius_is_refused_at_every_level() {
+    for (id, key, base) in [
+        ("sketch.auto_constrain", "tolerance", json!({})),
+        ("sketch.auto_constrain", "angle_tolerance", json!({})),
+        ("sketch.snap", "radius", json!({"at": [1, 1]})),
+    ] {
+        for given in [json!(0), json!(-1), json!(-0.5), json!(-1e-12)] {
+            let mut p = base.clone();
+            p[key] = given.clone();
+            for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+                let mut s = editing(level);
+                let before = s.doc.to_json();
+                let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(e.contains(&format!("`{key}`")) && e.contains(id) && e.contains("greater than 0"), "{level:?} {id} {p}: {e}");
+                assert!(!e.contains("f64") && !e.contains("invalid parameters for ``"), "{level:?} {id} {p}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{level:?} {id} {p} changed the design");
+            }
+        }
+        // A positive number and a key left out (or null) still work.
+        for given in [Some(json!(0.5)), Some(Value::Null), None] {
+            let mut p = base.clone();
+            if let Some(g) = given {
+                p[key] = g;
+            }
+            for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+                assert!(editing(level).execute(id, &p).is_ok(), "{level:?} {id} {p}");
+            }
+        }
+    }
+}
+
+/// Auto Constrain and Snap store neither the tolerance nor the radius: a design saved with them
+/// reopens identically, so refusing a number of 0 or less changes new calls only.
+#[test]
+fn a_saved_auto_constrained_and_snapped_sketch_reopens_the_same_after_tolerances_are_refused() {
+    let mut old = editing(ParamCheck::Off);
+    old.execute("sketch.auto_constrain", &json!({"tolerance": 0.05, "angle_tolerance": 2})).unwrap_or_else(|e| panic!("{e}"));
+    old.execute("sketch.snap", &json!({"at": [0.2, 0.1], "radius": 2})).unwrap_or_else(|e| panic!("{e}"));
+    let saved = old.doc.to_json();
+    for key in ["tolerance", "angle_tolerance", "radius"] {
+        assert!(!saved.contains(&format!("\"{key}\"")), "{key} is stored: {saved}");
+    }
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reopened.to_json(), saved);
+    // Opening again and rebuilding gives the same sketch, with the refusals in place.
+    let mut again = Session { doc: reopened.into(), ..Session::default() };
+    assert!(again.execute("sketch.auto_constrain", &json!({"tolerance": 0})).is_err());
+    assert_eq!(again.doc.to_json(), saved);
+}
+
 /// The same refusals in a sketch being edited, where the handlers go on to read the sketch, the
 /// curves and the points: strict says what the handler says.
 #[test]

@@ -376,8 +376,59 @@ fn plain_number(cmd: &str, p: &Value, k: &str, optional: bool) -> Result<Option<
         // Any other text was given and is no number to an optional parameter, whatever it spells
         // (`"2"` for a scale read as left out was a scale of 1): refused naming the parameter, not
         // read as left out. A required number refuses a text too, in its contract's words.
-        (Given::Text(_), _) if optional => Err(bad(cmd, format!("`{k}` must be a number, not a text"))),
+        (Given::Text(s), _) if optional => {
+            Err(text_number_problem(cmd, k, s, false).unwrap_or_else(|| bad(cmd, format!("`{k}` must be a number, not a text"))))
+        }
         _ => Ok(None),
+    }
+}
+
+/// An optional number that must be greater than 0 (a tolerance, a radius): `Ok(None)` when left
+/// out, the number when it is positive, and a refusal naming the command and the key for a
+/// number of 0 or less, which was given and cannot be used, so it is never replaced by the
+/// default.
+pub fn opt_positive(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
+    match opt_num(cmd, p, k)? {
+        Some(x) if x <= 0.0 => Err(bad(cmd, format!("`{k}` must be greater than 0 ({x} was given)"))),
+        other => Ok(other),
+    }
+}
+
+/// An optional number that must be 0 or more (a distance 0 leaves off).
+pub fn opt_non_negative(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
+    match opt_num(cmd, p, k)? {
+        Some(x) if x < 0.0 => Err(bad(cmd, format!("`{k}` must be 0 or more ({x} was given)"))),
+        other => Ok(other),
+    }
+}
+
+/// Why `v` is not a joint value, in words. A number out of range names its `key`; a value of
+/// another kind (null, a boolean, a list) keeps the contract's words, "a joint value must be ...",
+/// which the schema tests pin.
+pub fn joint_value_words(key: Option<&str>, v: &Value) -> String {
+    let why = expr_problem(Some(v));
+    match (key, v) {
+        (Some(k), Value::Number(_)) => format!("`{k}` {why}"),
+        _ => format!("a joint value {why}"),
+    }
+}
+
+/// The refusal of a text that spells no usable number: `NaN` is not a number, `inf` and a number
+/// of 1e9 or more in size are out of range. `None` for any other text (an expression, a name),
+/// and for a text that names a parameter (`is_parameter`), which is the parameter, not a number.
+pub fn text_number_problem(cmd: &str, k: &str, text: &str, is_parameter: bool) -> Option<EngineError> {
+    let t = text.trim();
+    if is_parameter || t.bytes().any(|b| b.is_ascii_digit()) && !text_out_of_range(t) {
+        return None;
+    }
+    if text_out_of_range(t) {
+        return Some(bad(cmd, format!("`{k}` must be a number between -1e9 and 1e9 ({t} is out of range)")));
+    }
+    let word = t.trim_start_matches(['+', '-']).to_ascii_lowercase();
+    match word.as_str() {
+        "nan" => Some(bad(cmd, format!("`{k}` must be a number: {t} is not a number"))),
+        "inf" | "infinity" => Some(bad(cmd, format!("`{k}` must be a number between -1e9 and 1e9 ({t} is out of range)"))),
+        _ => None,
     }
 }
 

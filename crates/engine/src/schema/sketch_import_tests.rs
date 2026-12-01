@@ -679,3 +679,25 @@ fn an_at_point_that_cannot_be_used_is_refused_naming_the_key() {
     let error = refused(&mut s, "sketch.insert_airfoil", &json!({"chord": 100, "text": DAT, "at": ["1e300", 50]}));
     assert!(error.contains("`at`") && error.contains("sketch.insert_airfoil"), "{error}");
 }
+
+/// A `tolerance` of 0 or less, and a negative `simplify`, were given and cannot be used: they are
+/// refused naming the command and the key, never read as the default or as left out.
+#[test]
+fn a_tolerance_of_zero_or_less_and_a_negative_simplify_are_refused_naming_the_key() {
+    for (id, text) in [("sketch.insert_dxf", DXF), ("sketch.insert_svg", SVG)] {
+        for (key, given) in [("tolerance", json!(0)), ("tolerance", json!(-1)), ("simplify", json!(-1))] {
+            for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+                let (mut s, sketch) = editing();
+                s.param_check = level;
+                let mut p = json!({"text": text});
+                p[key] = given.clone();
+                let error = refused(&mut s, id, &p);
+                assert!(error.contains(&format!("`{key}`")) && error.contains(id), "{level:?} {id} {p}: {error}");
+                assert!(placed(&mut s, sketch).is_none(), "{level:?} {id} {p}");
+            }
+        }
+        // Left out, and a simplify of 0 (every edge as drawn), are used.
+        let (mut s, _) = editing();
+        put(&mut s, id, json!({"text": text, "simplify": 0}));
+    }
+}

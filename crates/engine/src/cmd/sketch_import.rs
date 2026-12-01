@@ -556,8 +556,8 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     if reach + off.x.abs().max(off.y.abs()) >= crate::params::MAX_MAGNITUDE {
         return Err(bad(cmd, "`at` would put the drawing beyond 1e9 mm"));
     }
-    let tol = opt_num(cmd, p, "tolerance")?.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
-    let simplify = opt_num(cmd, p, "simplify")?.filter(|s| *s > 0.0).map(|s| s.clamp(0.0, MAX_SIMPLIFY_MM)).unwrap_or(0.0);
+    let tol = crate::params::opt_positive(cmd, p, "tolerance")?.unwrap_or(1e-4).clamp(1e-9, 10.0);
+    let simplify = crate::params::opt_non_negative(cmd, p, "simplify")?.map(|s| s.clamp(0.0, MAX_SIMPLIFY_MM)).unwrap_or(0.0);
     let mut created = None;
     if s.active_sketch.is_none() {
         let mut cp = json!({"plane": p.get("plane").cloned().unwrap_or(json!("XY")), "project_edges": false});
@@ -726,7 +726,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => Some(v.as_str().and_then(AirfoilFormat::parse).ok_or_else(|| bad(cmd, "`format` must be \"selig\" or \"lednicer\""))?),
     };
-    let tol = opt_num(cmd, p, "tolerance")?.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
+    let tol = crate::params::opt_positive(cmd, p, "tolerance")?.unwrap_or(1e-4).clamp(1e-9, 10.0);
     let off = crate::params::opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let airfoil = solidcraft_io::read_airfoil(&text, format).map_err(|e| airfoil_error(p, e.to_string()))?;
     if airfoil.points.len() > solidcraft_sketch::MAX_SPLINE_POINTS {

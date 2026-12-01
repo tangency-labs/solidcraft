@@ -115,6 +115,35 @@ fn strict_keeps_todays_errors_in_a_sketch() {
     }
 }
 
+/// A dimension value that is the text of NaN, infinity or a number out of range is refused
+/// naming the command and `value`, saying not a number or out of range, at every check level.
+#[test]
+fn a_value_that_spells_no_usable_number_is_refused_naming_its_key_at_every_level() {
+    for (given, words) in [
+        (json!("NaN"), "not a number"),
+        (json!("nan"), "not a number"),
+        (json!("inf"), "1e9"),
+        (json!("-inf"), "1e9"),
+        (json!("Infinity"), "1e9"),
+        (json!("1e10"), "1e9"),
+        (json!("-1e10"), "1e9"),
+        (json!(1e10), "1e9"),
+    ] {
+        let p = json!({"entities": ["l1"], "value": given.clone()});
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let mut s = editing(level);
+            let before = s.doc.to_json();
+            let e = s.execute("sketch.dimension", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("sketch.dimension") && e.contains("`value`") && e.contains(words), "{level:?} {p}: {e}");
+            assert!(
+                !e.contains("unknown parameter") && !e.contains("invalid value") && !e.contains("f64") && !e.contains("``"),
+                "{level:?} {p}: {e}"
+            );
+            assert_eq!(s.doc.to_json(), before, "{level:?} {p} changed the design");
+        }
+    }
+}
+
 /// What strict refuses on purpose: a value of the wrong type that the handler reads as if the key
 /// were left out. Warn names each one and the call still runs.
 #[test]

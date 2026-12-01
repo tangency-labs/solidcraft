@@ -1641,18 +1641,36 @@ pub(crate) fn joint_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result<u64>
 
 /// A joint value: numbers are degrees for angles and mm for distances; text is an expression.
 pub(crate) fn value(s: &Session, v: &Value, angle: bool, cmd: &str) -> Result<f64> {
+    keyed_value(s, v, angle, cmd, None)
+}
+
+/// [`value`] for a value given under `key`: a refusal names the command and the key. NaN, infinity
+/// and a number out of range given as text are refused as what they are, and a null is refused
+/// rather than read as left out.
+pub(crate) fn keyed_value(s: &Session, v: &Value, angle: bool, cmd: &str, key: Option<&str>) -> Result<f64> {
     let kind = if angle { Kind::Angle } else { Kind::Length };
+    if let (Some(k), Value::String(t)) = (key, v)
+        && let Some(e) = crate::params::text_number_problem(cmd, k, t, s.doc.param(t.trim()).is_some())
+    {
+        return Err(e);
+    }
     // A number out of range says so, rather than that it is not a number (#9625).
     let e = match v {
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite() && x.abs() < 1e9).map(|x| x.to_string()),
         Value::String(t) => Some(t.clone()),
         _ => None,
     }
-    .ok_or_else(|| bad(cmd, format!("a joint value {}", crate::params::expr_problem(Some(v)))))?;
-    let x = s.doc.eval(&e, kind).map_err(|e| bad(cmd, e.to_string()))?;
+    .ok_or_else(|| bad(cmd, crate::params::joint_value_words(key, v)))?;
+    let x = s.doc.eval(&e, kind).map_err(|e| match key {
+        Some(k) => bad(cmd, format!("`{k}`: {e}")),
+        None => bad(cmd, e.to_string()),
+    })?;
     // An expression gets the bound a number has, or the design would save and not open again.
     if x.abs() >= solidcraft_doc::format::MAX_REAL {
-        return Err(bad(cmd, "values must be within ±1e9"));
+        return Err(match key {
+            Some(k) => bad(cmd, format!("`{k}` must be within ±1e9")),
+            None => bad(cmd, "values must be within ±1e9"),
+        });
     }
     Ok(x)
 }
@@ -1723,9 +1741,9 @@ fn values_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
     Ok(out)
 }
 
-fn limit_pair(s: &Session, lo: &Value, hi: &Value, angle: bool, cmd: &str) -> Result<(f64, f64)> {
-    let lo = value(s, lo, angle, cmd)?;
-    let hi = value(s, hi, angle, cmd)?;
+fn limit_pair(s: &Session, lo: &Value, hi: &Value, angle: bool, cmd: &str, keyed: bool) -> Result<(f64, f64)> {
+    let lo = keyed_value(s, lo, angle, cmd, keyed.then_some("min"))?;
+    let hi = keyed_value(s, hi, angle, cmd, keyed.then_some("max"))?;
     if lo > hi {
         return Err(bad(cmd, "joint limit minimum must not exceed maximum"));
     }
@@ -1743,7 +1761,7 @@ fn limits_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
             if let (Some(lo), Some(hi)) = (l.get(0), l.get(1))
                 && let Some(slot) = out.get_mut(i)
             {
-                *slot = Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd)?);
+                *slot = Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd, false)?);
             }
         }
     }
@@ -3250,7 +3268,7 @@ fn limits(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "no such value"));
     }
     let lim = match (p.get("min"), p.get("max")) {
-        (Some(lo), Some(hi)) => Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd)?),
+        (Some(lo), Some(hi)) => Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd, true)?),
         (None, None) => None,
         _ => return Err(bad(cmd, "give both `min` and `max`, or neither to clear")),
     };

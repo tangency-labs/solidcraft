@@ -460,6 +460,40 @@ fn hinged(level: ParamCheck) -> Session {
     s
 }
 
+/// A limit that is not a number or is out of range is refused naming the command and the key
+/// (`min` or `max`) in words, at every check level. A null or a boolean keeps the contract's
+/// words, which `the_types_read_each_key_as_the_handlers_do` pins: still refused, at every level.
+#[test]
+fn a_limit_that_is_no_usable_number_is_refused_naming_its_key_at_every_level() {
+    for (key, other, given, words) in [
+        ("min", "max", json!("NaN"), "not a number"),
+        ("min", "max", json!("nan"), "not a number"),
+        ("max", "min", json!("NaN"), "not a number"),
+        ("max", "min", json!("inf"), "1e9"),
+        ("max", "min", json!("-inf"), "1e9"),
+        ("min", "max", json!("-Infinity"), "1e9"),
+        ("min", "max", json!("1e10"), "1e9"),
+        ("max", "min", json!("-1e10"), "1e9"),
+        ("max", "min", json!(1e10), "1e9"),
+    ] {
+        let mut p = json!({"joint": "Hinge", "index": 0});
+        p[key] = given.clone();
+        p[other] = json!(if key == "min" { 10 } else { -10 });
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let e = hinged(level).execute("joint.limits", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("joint.limits") && e.contains(&format!("`{key}`")) && e.contains(words), "{level:?} {p}: {e}");
+            assert!(!e.contains("expression:") && !e.contains("unknown parameter") && !e.contains("f64") && !e.contains("``"), "{level:?} {p}: {e}");
+        }
+    }
+    for given in [Value::Null, json!(true)] {
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let p = json!({"joint": "Hinge", "min": -10, "max": given.clone()});
+            let e = hinged(level).execute("joint.limits", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("joint.limits") && e.contains("a joint value must be a number or an expression"), "{level:?} {p}: {e}");
+        }
+    }
+}
+
 /// What the handlers refuse, with a joint in the design to refuse it for: strict says the same.
 #[test]
 fn strict_keeps_todays_errors_with_joints() {

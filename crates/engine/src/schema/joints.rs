@@ -429,6 +429,13 @@ impl JointValue {
     fn read(v: &Value) -> Result<Self, String> {
         Self::check(v).map(|()| JointValue(v.clone()))
     }
+    /// As [`read`](Self::read), a refusal naming the key as the handler does.
+    fn read_keyed(key: &str, v: &Value) -> Result<Self, String> {
+        match Self::check(v) {
+            Ok(()) => Ok(JointValue(v.clone())),
+            Err(_) => Err(params::joint_value_words(Some(key), v)),
+        }
+    }
 }
 
 impl JsonSchema for JointValue {
@@ -1204,8 +1211,8 @@ impl<'de> Deserialize<'de> for JointLimitsParams {
         // Both or neither, `null` counted as given; the minimum is read first.
         let (min, max) = match (m.get("min"), m.get("max")) {
             (Some(lo), Some(hi)) => {
-                let lo = JointValue::read(lo).map_err(|e| D::Error::custom(whole(e)))?;
-                (Some(lo), Some(JointValue::read(hi).map_err(|e| D::Error::custom(whole(e)))?))
+                let lo = JointValue::read_keyed("min", lo).map_err(|e| D::Error::custom(whole(e)))?;
+                (Some(lo), Some(JointValue::read_keyed("max", hi).map_err(|e| D::Error::custom(whole(e)))?))
             }
             (None, None) => (None, None),
             _ => return Err(D::Error::custom(whole("give both `min` and `max`, or neither to clear"))),
