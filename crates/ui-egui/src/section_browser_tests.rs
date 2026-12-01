@@ -267,10 +267,14 @@ fn apply_keeps_the_section_and_the_dialog_open_for_the_next() {
     h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into() }];
     h.app.start("inspect.section");
     h.frames(3);
+    if let Some(crate::dialogs::Kind::Section { rx, ry, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (*rx, *ry) = ("20 deg".into(), "10 deg".into());
+    }
     h.step(&json!({"widget":"Apply"})).unwrap();
     h.frames(3);
     assert_eq!(h.app.session.section.len(), 1, "the first section cuts");
     assert!(h.app.dialog.is_some() && section_dialog(&h).2.is_empty(), "the dialog stays, its plane cleared");
+    assert_eq!(section_angles(&h), ("0 deg".to_string(), "0 deg".to_string()), "the next one starts unturned");
     if let Some(d) = h.app.dialog.as_mut() {
         d.inputs[0].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
     }

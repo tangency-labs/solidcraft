@@ -5998,6 +5998,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.error = None;
         d.refused = None;
         d.repeat_after_apply = false;
+        // The next section starts square to its plane, turning about the view's centre.
+        if let Kind::Section { rx, ry, .. } = &mut d.kind {
+            (*rx, *ry) = ("0 deg".into(), "0 deg".into());
+            for key in ["turn0", "pivot", "pivot_grab"] {
+                d.extra.remove(key);
+            }
+        }
         let _ = app.session.execute("select.clear", &json!({}));
     }
     if applied && d.editing.is_none() {
