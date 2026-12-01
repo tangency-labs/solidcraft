@@ -45,7 +45,7 @@ mod normal;
 pub use differential::{CurveJet, SurfaceJet};
 
 /// Most knots in one evaluable knot vector (bounds the shader's span search). A record spline
-/// of 131_072 controls has at most degree 16, so at most 131_089 knots; 262_144 covers that.
+/// of `131_072` controls has at most degree 16, so at most `131_089` knots; `262_144` covers that.
 pub const MAX_EVAL_KNOTS: usize = 1 << 18;
 /// Most control points in one evaluable surface.
 pub const MAX_EVAL_POINTS: usize = 1 << 18;
