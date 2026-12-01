@@ -2840,6 +2840,69 @@ fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
     }
 }
 
+/// The Ø40 x 60 cylinder of #24995, its top rim rounded R2, a Ø4.8 notch 20 deep cut into the
+/// rim at +y (90 degrees from the seam), and the tangent chain of the notch's edge in the top
+/// face: that edge, the two on the round and the two down the side, all on the notch's wall.
+fn notched_rounded_rim() -> (Body, Vec<usize>) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let c = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let rim = nearest_edge(&c, [0.0, -20.0, 60.0]);
+    blend(&c, Blend::Round, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    let notch = make_cylinder([0.0, 20.0, 40.0], 2.4, 20.0).unwrap();
+    let b = boolean(c, notch, BooleanOp::Subtract).unwrap().unwrap();
+    let top = nearest_edge(&b, [0.0, 17.6, 60.0]);
+    let chain = tangent_chain(&b, None, &[top], &[], PI / 90.0).unwrap();
+    (b, chain.members)
+}
+
+/// #24995: a chamfer by two distances along a tangent chain keeps its sides all along it. On
+/// the notch cut through the rounded rim, the chain's edges in the top face and on the round
+/// take the first distance on the top and the round (they face up more than the vertical
+/// wall), but down the side both faces are vertical and lean alike, and each side edge used to
+/// take whichever face came first: one the outer side, the other the wall. The sides swapped at
+/// that edge's end and no size built. Now the side is carried on from the edge above: 1 on the
+/// top, round and side and 0.5 on the wall (and with the direction down, 1 on the wall).
+///
+/// Expected, by containment: in each wedge the 1 x 0.5 triangle contains the 0.5 x 0.5 one and
+/// lies within the 1 x 1 one (each leg along its face no longer than the larger's), so the body
+/// lies strictly between the equal chamfers of 1 and of 0.5 along the same chain, whichever
+/// face takes the 1; the two unequal ones differ (the 1 on other faces). Each result is a valid
+/// solid.
+#[test]
+fn a_chamfer_by_sides_keeps_its_sides_along_a_notch_through_a_rounded_rim() {
+    all_fixes();
+    let (b, chain) = notched_rounded_rim();
+    assert_eq!(chain.len(), 5);
+    // down the side the two faces lean alike along up: the case the sides were left to chance
+    let alike = chain
+        .iter()
+        .filter(|&&e| {
+            let [(_, l0), (_, l1)] = edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap();
+            l0.abs() < 1e-12 && l1.abs() < 1e-12
+        })
+        .count();
+    assert_eq!(alike, 2);
+    let chamfered = |d1: f64, d2: f64, up: f64| {
+        let (b, chain) = notched_rounded_rim();
+        chamfer_sides_facing(&b, &chain, d1, ChamferSecond::Distance(d2), [0.0, 0.0, up])
+            .unwrap_or_else(|e| panic!("{d1} / {d2}, up {up}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d1} / {d2}");
+        volume(&b)
+    };
+    let (outer, inner) = (chamfered(1.0, 1.0, 1.0), chamfered(0.5, 0.5, 1.0));
+    assert!(outer < inner, "{outer} {inner}");
+    let mut unequal = Vec::new();
+    for up in [1.0, -1.0] {
+        let v = chamfered(1.0, 0.5, up);
+        assert!(
+            outer < v && v < inner,
+            "up {up}: {v} not between {outer} and {inner}"
+        );
+        unequal.push(v);
+    }
+    assert!(rel(unequal[0], unequal[1]) > 1e-6, "{unequal:?}");
+}
+
 /// The chamfers by sides and the variable rounds take the contract in their `_with` forms: on
 /// the block, whose results are valid solids facing out, [`Contract::Proved`] builds the body
 /// [`Contract::Closed`] does (the plain call's), each of the six calls.
@@ -3347,6 +3410,53 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
             "memo {memo}: an unrelated kernel took the blends as certified"
         );
     }
+}
+
+/// A record's blend face keeps the UV trims the record gives its uses: the blend is its net with
+/// the definition over it, on the net's parameters, so the trims the record holds on the net (the
+/// blend's own, as written) are its trims still. Giving the face its definition back on read
+/// (`adopt_definitions`, `SetSurface`) dropped them, and the first check or bounds of each body
+/// read made them again, dropping points on the definition S and measuring each edge's gap on S
+/// for the fit (T-1613: a fifth of a fillet feature's work).
+#[test]
+fn a_records_blend_faces_keep_their_uv_trims_on_read() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (mut made, _) = solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+    let blends: Vec<FaceId> = made
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            made.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::ProceduralBlend(_)))
+        })
+        .collect();
+    assert!(
+        !blends.is_empty(),
+        "the variable round was read without its definition"
+    );
+    let before = k.work_counters.uv_trim_builds();
+    for f in blends {
+        solidcore::topology::face::p3::create_uv_trim_curves(&k, &mut made, f, false, None)
+            .unwrap();
+    }
+    assert_eq!(
+        k.work_counters.uv_trim_builds() - before,
+        0,
+        "a blend face read from its record made its UV trims again"
+    );
 }
 
 /// A law with a corner rounds its edge as the union of its balls (`docs/generic-blend.md` §3.2,
@@ -11481,5 +11591,201 @@ fn tight_corner_testfillet01_r4_and_seam_continuity_report() {
         let straight = (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0;
         let corners = 4.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
         check_seams("convex box R=5", &part, 4, base_r2 - straight - corners);
+    }
+}
+
+/// #24997: a round of a block's top front edge that a boss on the top face stands too near is
+/// refused, naming the face it runs off and the point where its rail meets the boss, not only
+/// the edge's middle (which, on a closed rim, can be the far side of the part). The block is
+/// 40 x 20 x 10, the boss a cylinder R2, 3 tall, about (8, 2.7) on the top, so its base circle
+/// comes within 2.7 - 2 = 0.7 of the front face at (8, 0.7, 10). An R1 round's rail on the
+/// top runs 1 in from the edge, so it meets the boss: a ball touching the front face and the
+/// top at the circle's nearest point has radius 0.7, the largest that fits (open, so less the
+/// fit margin), and that point limits it. The round's own middle is (20, 0, 10). At the size
+/// named the round builds, removing (1 - pi/4) r^2 along the 40-long edge.
+#[test]
+fn a_round_running_into_a_boss_names_where_it_meets_the_boss() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let block = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();
+    let boss = make_cylinder([8.0, 2.7, 10.0], 2.0, 3.0).unwrap();
+    let body = boolean(block, boss, BooleanOp::Union).unwrap().unwrap();
+    let edge = edge_at(&body, [20.0, 0.0, 10.0]);
+    let before = 8_000.0 + PI * 4.0 * 3.0;
+    let refused = blend(&body, Blend::Round, &[edge], &[1.0], &[], Corners::Filled);
+    let Err(Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        at: Some(at),
+        face: Some(face),
+        ..
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert!(size > 0.68 && size < 0.7, "{size}");
+    assert!(
+        (at[0] - 20.0).abs() < 1e-6 && at[1].abs() < 1e-6 && (at[2] - 10.0).abs() < 1e-6,
+        "{at:?}"
+    );
+    // the boss circle's point nearest the front face, within the search's resolution
+    assert!(
+        (face[0] - 8.0).abs() < 1e-3
+            && (face[1] - 0.7).abs() < 1e-6
+            && (face[2] - 10.0).abs() < 1e-9,
+        "{face:?}"
+    );
+    assert!(rel(volume(&body), before) < 1e-7);
+    let made = blend(&body, Blend::Round, &[edge], &[size], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, [false]);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        rel(
+            volume(&body),
+            before - 40.0 * (1.0 - PI / 4.0) * size * size
+        ) < 1e-7
+    );
+}
+
+// core#3429: a chamfer on a corner of an open square tube that shares its sheet body with a
+// separate circular tube, whose closed rims the chamfer does not touch.
+
+const TUBE_Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+fn tube_line(a: [f64; 2], b: [f64; 2]) -> Curve {
+    Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    }
+}
+
+fn tube_arc(center: [f64; 2], radius: f64, start: f64, end: f64) -> Curve {
+    Curve::Arc {
+        center: [center[0], center[1], 0.0],
+        axis: TUBE_Z,
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    }
+}
+
+fn tube_walls(profile: &[Curve]) -> Body {
+    extrude(profile, TUBE_Z, 10.0, 0.0, DraftCorner::default(), false).unwrap()
+}
+
+fn tube_sheet(with_circle: bool) -> Body {
+    let p = [[0.0, 0.0], [80.0, 0.0], [80.0, 80.0], [0.0, 80.0]];
+    let square: Vec<Curve> = (0..4).map(|i| tube_line(p[i], p[(i + 1) % 4])).collect();
+    let b = tube_walls(&square);
+    if !with_circle {
+        return b;
+    }
+    let tube = tube_walls(&[tube_arc([35.0, 35.0], 15.0, 0.0, std::f64::consts::TAU)]);
+    solidcore_ops::stitch::sew(&[&b, &tube], 1e-6).unwrap().body
+}
+
+fn tube_faces(b: &Body) -> usize {
+    kernel_copy(b).1.face_list().len()
+}
+
+fn tube_level2_clean(b: &Body) {
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel as Level};
+    let (mut k, mut brep): (Kernel, _) = kernel_copy(b);
+    let check = check_brep(&mut k, &mut brep, Level::Level2).unwrap();
+    assert!(check.lines().is_empty(), "{:?}", check.lines());
+}
+
+fn tube_chamfered(b: &Body, before: usize, area: f64, d: f64, how: &str) {
+    assert_eq!(tube_faces(b), before + 1, "{how} {d}");
+    tube_level2_clean(b);
+    let (_, order) = b.to_record().unwrap();
+    let bevel = b
+        .planar_face_areas(&order)
+        .unwrap()
+        .into_iter()
+        .find(|(n, _)| n[0].abs() > 0.5 && n[1].abs() > 0.5)
+        .unwrap_or_else(|| panic!("{how} {d}: no bevel"))
+        .1;
+    assert!(
+        rel(bevel, d * std::f64::consts::SQRT_2 * 10.0) < 1e-6,
+        "{how} {d}: {bevel}"
+    );
+    let want = area - 2.0 * d * 10.0 + d * std::f64::consts::SQRT_2 * 10.0;
+    assert!(rel(b.area(1e-8).unwrap(), want) < 1e-6, "{how} {d}");
+}
+
+#[test]
+fn a_corner_of_a_two_shell_sheet_chamfers_beside_a_closed_rim() {
+    let input = tube_sheet(true);
+    let before = tube_faces(&input);
+    let area = input.area(1e-8).unwrap();
+    for d in [2.0, 5.0, 9.0, 20.0] {
+        let b = tube_sheet(true);
+        let e = edge_at(&b, [0.0, 0.0, 5.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|error| panic!("equal {d}: {error}"));
+        tube_chamfered(&b, before, area, d, "equal");
+
+        let b = tube_sheet(true);
+        let e = edge_at(&b, [0.0, 0.0, 5.0]);
+        chamfer_sides_facing(&b, &[e], d, ChamferSecond::Distance(d), [1.0, 0.0, 0.0])
+            .unwrap_or_else(|error| panic!("two distances {d}: {error}"));
+        tube_chamfered(&b, before, area, d, "two distances");
+    }
+    let b = tube_sheet(true);
+    let e = edge_at(&b, [0.0, 0.0, 5.0]);
+    blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap();
+    assert_eq!(tube_faces(&b), before + 1);
+    tube_level2_clean(&b);
+    let want = area - 2.0 * 5.0 * 10.0 + std::f64::consts::FRAC_PI_2 * 5.0 * 10.0;
+    assert!(rel(b.area(1e-8).unwrap(), want) < 1e-6, "round 5");
+}
+
+#[test]
+fn an_oversize_chamfer_on_the_two_shell_sheet_refuses_with_a_size() {
+    let b = tube_sheet(true);
+    let e = edge_at(&b, [0.0, 0.0, 5.0]);
+    let error = blend(&b, Blend::Chamfer, &[e], &[85.0], &[], Corners::Filled)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("too large"), "{error}");
+}
+
+#[test]
+fn the_square_tube_alone_still_chamfers() {
+    let input = tube_sheet(false);
+    let before = tube_faces(&input);
+    let area = input.area(1e-8).unwrap();
+    for d in [2.0, 5.0, 9.0, 20.0] {
+        let b = tube_sheet(false);
+        let e = edge_at(&b, [0.0, 0.0, 5.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled).unwrap();
+        tube_chamfered(&b, before, area, d, "square");
+    }
+}
+
+#[test]
+fn a_one_shell_sheet_with_an_arc_rim_chamfers() {
+    let chain = [
+        tube_line([0.0, 80.0], [0.0, 0.0]),
+        tube_line([0.0, 0.0], [80.0, 0.0]),
+        tube_arc(
+            [80.0, 40.0],
+            40.0,
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::FRAC_PI_2,
+        ),
+    ];
+    let input = tube_walls(&chain);
+    let before = tube_faces(&input);
+    let area = input.area(1e-8).unwrap();
+    for d in [2.0, 5.0, 9.0, 20.0] {
+        let b = tube_walls(&chain);
+        let e = edge_at(&b, [0.0, 0.0, 5.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|error| panic!("arc rim {d}: {error}"));
+        tube_chamfered(&b, before, area, d, "arc rim");
     }
 }

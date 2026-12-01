@@ -308,6 +308,9 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     if let Some(w) = crate::viewport::joint_motions::world(app) {
         return w;
     }
+    if let Some(w) = crate::dialogs_motion::preview_world(app) {
+        return w;
+    }
     let world = session_world(&app.session);
     let Some(m) = app.open_meshing.as_ref() else { return world };
     if !Arc::ptr_eq(&world, &m.world) {

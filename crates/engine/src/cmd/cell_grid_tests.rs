@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -862,4 +863,64 @@ fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
     for label in ["Seed", "Irregularity", "Corner radius"] {
         assert!(!after[label].is_empty() && !before.values().any(|n| *n == after[label]), "{label}: {after:?}");
     }
+}
+
+/// A Cell Grid cut drawn on a plate's top face in the outward (positive) direction touches the
+/// face without removing material and must warn, including with `through_all: true` and alongside
+/// the >100-cell warning (#25112).
+#[test]
+fn a_cell_grid_cut_touching_a_face_without_removing_material_warns() {
+    let make_plate_with_top_sketch = || {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Plate", "body_name": "Plate", "corner": [0, 0, 0], "length": 200, "width": 120, "height": 4, "operation": "new_body"}),
+        );
+        run(&mut s, "sketch.create", json!({"name": "Field", "plane": "XY", "offset": 4}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [10, 10], "p1": [190, 110], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+
+    // Default positive direction cuts upward into air from z = 4: warns and leaves volume intact.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
+    );
+    let w = r["warning"].as_str().unwrap_or("");
+    assert!(w.contains("the cut removes no material"), "expected no-material warning, got {r}");
+    assert!((volume(&s) - 96_000.0).abs() < 1e-6, "{}", volume(&s));
+
+    // Cutting into the plate (negative direction) removes material with no warning.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "direction": "negative", "clip": "whole", "targets": ["Plate"]}),
+    );
+    assert!(r["warning"].is_null(), "a cut that removes material must not warn: {r}");
+    assert!(volume(&s) < 96_000.0 - 100.0, "{}", volume(&s));
+
+    // `through_all: true` cutting upward into air also warns.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "through_all": true, "clip": "whole", "targets": ["Plate"]}),
+    );
+    let w = r["warning"].as_str().unwrap_or("");
+    assert!(w.contains("the cut removes no material"), "through_all into air must warn: {r}");
+
+    // Over 100 cells into air keeps both the large-count warning and the no-material warning.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Dense", "sketch": "Field", "size": 10, "web": 2, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
+    );
+    let w = r["warning"].as_str().unwrap_or("");
+    assert!(w.contains("takes a while") && w.contains("the cut removes no material"), "both warnings expected, got {r}");
 }

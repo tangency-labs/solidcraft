@@ -85,6 +85,7 @@
 //! places a fixed count of stations evenly and does not bound the skin between them; here they
 //! are placed where the certificate asks. No recursion: the refinement is a loop.
 
+pub mod centerline;
 mod warp;
 
 use warp::{refine_column, warp_station, WARP_SPANS};
@@ -419,6 +420,124 @@ fn take_partner_weights(sections: &mut [Vec<(Plain, NurbCurve)>]) -> Result<()> 
     Ok(())
 }
 
+/// The sections' curves (`given`: each section's, in order) as plain curves, a straight curve
+/// given its partner's weights ([`take_partner_weights`]). Refused as `unpaired` unless every
+/// section's k-th curve pairs with the others' ([`Plain::pairs`]).
+fn paired_sections(
+    given: &[&[&Curve]],
+    unpaired: &'static str,
+) -> Result<Vec<Vec<(Plain, NurbCurve)>>> {
+    let mut sections = Vec::new();
+    for s in given {
+        if s.is_empty() || s.len() > MAX_CURVES {
+            return Err(invalid("a section has 1 to 1000 curves"));
+        }
+        let mut curves = Vec::new();
+        for c in *s {
+            let plain = Plain::of(c)?;
+            let nurb = plain.nurb()?;
+            curves.push((plain, nurb));
+        }
+        sections.push(curves);
+    }
+    take_partner_weights(&mut sections)?;
+    let lead = sections.first().ok_or_else(|| invalid("sections"))?;
+    let n = lead.len();
+    if sections
+        .iter()
+        .any(|s| s.len() != n || s.iter().zip(lead).any(|(a, b)| !a.0.pairs(&b.0)))
+    {
+        return Err(unsupported(unpaired));
+    }
+    Ok(sections)
+}
+
+/// The loft's size: the diagonal of the box of the sections' control points, each finite.
+fn size_of(sections: &[Vec<(Plain, NurbCurve)>]) -> Result<f64> {
+    let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (plain, _) in sections.iter().flatten() {
+        for p in &plain.points {
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                return Err(invalid("a section's control point is not finite"));
+            }
+            lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+    }
+    Ok(lo.distance(hi))
+}
+
+/// The plain loft across more than two sections at the parameters `along`: per (curve, control
+/// point), the curve through its counterparts in every section (the kernel's interpolation of
+/// degree `min(3, sections - 1)`). None for two sections: [`blend`] goes straight between them.
+fn across_curves(
+    sections: &[Vec<(Plain, NurbCurve)>],
+    along: &[f64],
+) -> Result<Vec<Vec<NurbCurve>>> {
+    let count = sections.len();
+    let mut across = Vec::new();
+    if count <= 2 {
+        return Ok(across);
+    }
+    let lead = sections.first().ok_or_else(|| invalid("sections"))?;
+    let degree = (count - 1).min(3);
+    let knots = interp_knot_vector(along, degree)?;
+    let kv = KnotVector::from_slice(&knots)?;
+    for (kk, (plain, _)) in lead.iter().enumerate() {
+        let mut per = Vec::new();
+        for j in 0..plain.points.len() {
+            let mut pts = Vec::new();
+            for s in sections {
+                let q = s
+                    .get(kk)
+                    .and_then(|(c, _)| c.points.get(j))
+                    .ok_or_else(|| invalid("a section's control point"))?;
+                pts.push(*q);
+            }
+            per.push(interp_given_params(&pts, along, &kv, degree)?);
+        }
+        across.push(per);
+    }
+    Ok(across)
+}
+
+/// The plain loft's curves at the parameter `v`: each control point `v` of the way between
+/// two sections, or on its curve across more ([`across_curves`]).
+fn blend(
+    sections: &[Vec<(Plain, NurbCurve)>],
+    across: &[Vec<NurbCurve>],
+    v: f64,
+) -> Result<Vec<(Plain, NurbCurve)>> {
+    let lead = sections.first().ok_or_else(|| invalid("sections"))?;
+    let mut out = Vec::new();
+    if sections.len() == 2 {
+        let last = sections.last().ok_or_else(|| invalid("sections"))?;
+        for ((a, _), (b, _)) in lead.iter().zip(last) {
+            let pts = a
+                .points
+                .iter()
+                .zip(&b.points)
+                .map(|(p, q)| *p + (*q - *p) * v)
+                .collect();
+            let plain = a.with(pts);
+            let nurb = plain.nurb()?;
+            out.push((plain, nurb));
+        }
+        return Ok(out);
+    }
+    for ((a, _), per) in lead.iter().zip(across) {
+        let mut pts = Vec::new();
+        for c in per {
+            pts.push(c.eval(v, Side::Left)?);
+        }
+        let plain = a.with(pts);
+        let nurb = plain.nurb()?;
+        out.push((plain, nurb));
+    }
+    Ok(out)
+}
+
 /// A rail through `points` in order, as a guide rail takes it: a degree-1 curve through them,
 /// its knots spaced as the points are in order.
 ///
@@ -722,42 +841,13 @@ impl<'a> Loft<'a> {
         if !(1..=3).contains(&opts.degree) {
             return Err(invalid("a loft's skin degree is 1 to 3"));
         }
-        let mut sections = Vec::with_capacity(count);
-        for s in sources {
-            if s.curves.is_empty() || s.curves.len() > MAX_CURVES {
-                return Err(invalid("a section has 1 to 1000 curves"));
-            }
-            let mut curves = Vec::new();
-            for c in &s.curves {
-                let plain = Plain::of(c)?;
-                let nurb = plain.nurb()?;
-                curves.push((plain, nurb));
-            }
-            sections.push(curves);
-        }
-        take_partner_weights(&mut sections)?;
-        let lead = sections.first().ok_or_else(|| invalid("sections"))?;
-        let n = lead.len();
-        if sections
-            .iter()
-            .any(|s| s.len() != n || s.iter().zip(lead).any(|(a, b)| !a.0.pairs(&b.0)))
-        {
-            return Err(unsupported(
-                "a loft along guide rails between sections whose curves do not pair (their kinds, degrees or knots differ)",
-            ));
-        }
-        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for (plain, _) in sections.iter().flatten() {
-            for p in &plain.points {
-                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-                    return Err(invalid("a section's control point is not finite"));
-                }
-                lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
-                hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
-            }
-        }
-        let size = lo.distance(hi);
+        let given: Vec<&[&Curve]> = sources.iter().map(|s| s.curves.as_slice()).collect();
+        let mut sections = paired_sections(
+            &given,
+            "a loft along guide rails between sections whose curves do not pair (their kinds, degrees or knots differ)",
+        )?;
+        let n = sections.first().map_or(0, Vec::len);
+        let size = size_of(&sections)?;
         let tolerance = opts.tolerance.resolve(size);
         if !(tolerance.is_finite() && tolerance > 0.0) {
             return Err(invalid("a railed loft's tolerance is finite and positive"));
@@ -813,29 +903,7 @@ impl<'a> Loft<'a> {
         for u in &mut along {
             *u /= total;
         }
-        let lead = sections.first().ok_or_else(|| invalid("sections"))?;
-        // the plain loft across more than two sections: each control point's curve
-        let mut across = Vec::new();
-        if count > 2 {
-            let degree = (count - 1).min(3);
-            let knots = interp_knot_vector(&along, degree)?;
-            let kv = KnotVector::from_slice(&knots)?;
-            for (kk, (plain, _)) in lead.iter().enumerate() {
-                let mut per = Vec::new();
-                for j in 0..plain.points.len() {
-                    let mut pts = Vec::with_capacity(count);
-                    for s in &sections {
-                        let q = s
-                            .get(kk)
-                            .and_then(|(c, _)| c.points.get(j))
-                            .ok_or_else(|| invalid("a section's control point"))?;
-                        pts.push(*q);
-                    }
-                    per.push(interp_given_params(&pts, &along, &kv, degree)?);
-                }
-                across.push(per);
-            }
-        }
+        let across = across_curves(&sections, &along)?;
         let mut loft = Self {
             sections,
             sources,
@@ -951,33 +1019,7 @@ impl<'a> Loft<'a> {
 
     /// The plain loft's control points at `v`.
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
-        let lead = self.sections.first().ok_or_else(|| invalid("sections"))?;
-        let mut out = Vec::with_capacity(lead.len());
-        if self.sections.len() == 2 {
-            let last = self.sections.last().ok_or_else(|| invalid("sections"))?;
-            for ((a, _), (b, _)) in lead.iter().zip(last) {
-                let pts = a
-                    .points
-                    .iter()
-                    .zip(&b.points)
-                    .map(|(p, q)| *p + (*q - *p) * v)
-                    .collect();
-                let plain = a.with(pts);
-                let nurb = plain.nurb()?;
-                out.push((plain, nurb));
-            }
-            return Ok(out);
-        }
-        for ((a, _), per) in lead.iter().zip(&self.across) {
-            let mut pts = Vec::with_capacity(per.len());
-            for c in per {
-                pts.push(c.eval(v, Side::Left)?);
-            }
-            let plain = a.with(pts);
-            let nurb = plain.nurb()?;
-            out.push((plain, nurb));
-        }
-        Ok(out)
+        blend(&self.sections, &self.across, v)
     }
 
     /// The plain loft's middle at `v` and its unit direction there (SolidCraft's central
@@ -1637,16 +1679,27 @@ fn skin_and_certify(
 
 /// The skin through the wires.
 fn skin_of(k: &mut Kernel, wires: &[Wire], opts: &RailLoftOptions) -> Result<SkinPrimitive> {
+    let curves: Vec<&[Plain]> = wires.iter().map(|w| w.curves.as_slice()).collect();
+    skin_through(k, &curves, opts.degree, opts.cap)
+}
+
+/// The skin through wires of plain curves, in order, of `degree` across them, capped or not.
+fn skin_through(
+    k: &mut Kernel,
+    wires: &[&[Plain]],
+    degree: usize,
+    cap: bool,
+) -> Result<SkinPrimitive> {
     let mut curves = Vec::new();
     let mut counts = Vec::new();
     for w in wires {
-        counts.push(w.curves.len());
-        for c in &w.curves {
+        counts.push(w.len());
+        for c in *w {
             curves.push(c.curve()?);
         }
     }
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    create_skin_primitive(k, &counts, &refs, opts.degree, opts.cap)
+    create_skin_primitive(k, &counts, &refs, degree, cap)
 }
 
 /// Per rail the largest bound between it and the skin over all spans between neighbouring

@@ -1925,7 +1925,7 @@ impl SurfaceSheet {
         // A notch whose round end lies inside the zone leaves a chord with a piece on each side
         // of it beyond the line, joined through the zone under the notch's end: the chord rule
         // refuses that as material running round, which is the case this path closes.
-        if !matches!(&planned, Err(DocError::Invalid(m)) if m == FOLD_ROUND_MATERIAL) {
+        if !matches!(&planned, Err(DocError::Invalid(m)) if m.starts_with(FOLD_ROUND_MATERIAL)) {
             return planned;
         }
         let ba = bend.allowance(self.sheet.thickness, self.sheet.k_factor);
@@ -2405,9 +2405,19 @@ impl SurfaceSheet {
                 _ => split.push(c),
             }
         }
+        // Locate the conflict on the fold line where it crosses the chord.
+        let contact = |c| {
+            let Some((lo, hi)) = on_line.get(c).copied().flatten() else { return String::new() };
+            let height = if edge.is_some() { l } else { level };
+            let q = n * height + u * f64::midpoint(lo, hi);
+            let p = here.point(Vec3::new(q.x, q.y, 0.0));
+            format!(" at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
+        };
         // A chord holding two pieces beyond it: a cut-out ends inside the zone.
-        if !split.is_empty() {
-            return err(corner_error(&split, true).unwrap_or_else(|| FOLD_ROUND_MATERIAL.to_string()));
+        if let Some(&chord) = split.first() {
+            return err(corner_error(&split, true).unwrap_or_else(|| {
+                format!("{FOLD_ROUND_MATERIAL}. One bend reaches two pieces{}. Move the fold line clear of the opening.", contact(chord))
+            }));
         }
         // What stays: every piece not freed, which must be one.
         let mut history_work = crate::sheet::FlatWork::new();
@@ -2453,19 +2463,22 @@ impl SurfaceSheet {
             // is cut from the zone below.
             let mut along = cs.clone();
             along.sort_by(|x, y| spans.get(*x).map_or(0.0, |s| s.0).total_cmp(&spans.get(*y).map_or(0.0, |s| s.0)));
-            let mut runs: Vec<Vec<usize>> = Vec::new();
-            for c in along {
-                let Some(&(clo, _)) = spans.get(c) else { continue };
-                let joins = runs.last().and_then(|r| r.last()).and_then(|p| spans.get(*p)).is_some_and(|&(_, phi)| {
-                    !spans.iter().enumerate().any(|(x, s)| is_chord(x) && !cs.contains(&x) && s.0 < clo - tol && s.1 > phi + tol)
-                });
-                match runs.last_mut() {
-                    Some(run) if joins => run.push(c),
-                    _ => runs.push(vec![c]),
-                }
-            }
-            if runs.len() > 1 {
-                return err(FOLD_ROUND_MATERIAL);
+            let intervening = along.windows(2).find_map(|pair| {
+                let &[before, after] = pair else { return None };
+                let &(_, left) = spans.get(before)?;
+                let &(right, _) = spans.get(after)?;
+                spans
+                    .iter()
+                    .enumerate()
+                    .filter(|&(x, &(lo, hi))| is_chord(x) && !cs.contains(&x) && lo < right - tol && hi > left + tol)
+                    .map(|(x, _)| x)
+                    .min_by(|&x, &y| along_way(x).total_cmp(&along_way(y)))
+            });
+            if let Some(chord) = intervening {
+                return err(format!(
+                    "{FOLD_ROUND_MATERIAL}. The bend would cross an intervening strip{}. Draw the fold across that strip alone, or add a relief cut to separate the pieces.",
+                    contact(chord)
+                ));
             }
             let (lo, hi) = reach_of(cs);
             let (plo, phi) = extent(piece, u);
@@ -5788,6 +5801,52 @@ mod tests {
             let flat: f64 = s.regions.iter().map(|f| f.outer.signed_area().abs() - f.holes.iter().map(|h| h.signed_area().abs()).sum::<f64>()).sum();
             assert!((flat - area).abs() < 0.02, "{what}: flat {flat} vs {area}");
         }
+    }
+
+    /// The tongue and the U-shaped piece around its slot meet three separate stretches
+    /// of the fold line. The outer piece cannot have one bend that crosses the tongue's
+    /// stretch. A line on the tongue alone still produces a valid solid of the flat's volume.
+    #[test]
+    fn a_fold_locates_the_strip_that_blocks_the_piece_around_it() {
+        let rule = crate::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 2.0,
+            gap: 0.1,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 0.0,
+            relief_width: 0.0,
+            relief_depth: 0.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let v = Vec2::new;
+        let outline = Loop2::polygon(&[v(-60.0, -40.0), v(60.0, -40.0), v(60.0, 40.0), v(-60.0, 40.0)]).ccw();
+        let slot = Loop2::polygon(&[
+            v(-10.0, -25.0),
+            v(30.0, -25.0),
+            v(30.0, 25.0),
+            v(-10.0, 25.0),
+            v(-10.0, 20.0),
+            v(25.0, 20.0),
+            v(25.0, -20.0),
+            v(-10.0, -20.0),
+        ]);
+        let region = Region2 { outer: outline, holes: vec![slot.reversed()] };
+        let (mut sheet, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, Plane::XY, region, &[], 1).unwrap();
+        let point = |y| Vec3::new(-7.0, y, 2.0);
+        let fixed = Some(Vec3::new(-40.0, 0.0, 2.0));
+        let angle = std::f64::consts::FRAC_PI_2;
+        let why = sheet.fold_side(point(-40.0), point(40.0), angle, rule.bend_radius, "centerline", false, fixed).unwrap_err().to_string();
+        assert!(why.contains("intervening strip at (-7.000, 0.000,"), "{why}");
+
+        let (a, b) = (point(-15.0), point(15.0));
+        let stays = sheet.fold_side(a, b, angle, rule.bend_radius, "centerline", false, fixed).unwrap();
+        sheet.add_fold(a, b, angle, rule.bend_radius, "centerline", false, stays).unwrap();
+        let body = sheet.build().unwrap();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let want = (120.0 * 80.0 - (40.0 * 50.0 - 35.0 * 40.0)) * rule.thickness;
+        let got = solidcraft_kernel::measure(&body).unwrap().volume;
+        assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
     }
 
     /// A 100° bend toward the material, R 2, T 2, K ½, anchored at its tangent lines along x from

@@ -167,6 +167,7 @@ job (§5.1).
 | refusal | when | what it names | checked | file |
 |---|---|---|---|---|
 | `OffsetFailure::Collapses` | a NURB-based face's least radius on the displaced side is within the input's tolerance of \|d\| | the face, the distance and the radius | always, before the face's offset is built | `offset_executive/p2.rs`, `refuse_singular_or_folding_offset`; `sheets.rs`, `proved_singular` (`least_wall`) |
+| `OffsetFailure::Collapses` | a face of a thickened sheet whose offset is no surface (an analytic face or a round moved to its spine or past it, `Surface::offset_collapses`: a bend thickened to its axis, a half sphere to its centre) and that has an open edge: that edge has no offset to rule its side wall to, and the sheet would be left open along it (solidcraft#13704). Such a face without an open edge is taken out and its neighbours mated across it (§5.1) | the face, the distance and the radius (a sphere's from its definition, else sampled) | in the extended inset that makes the offset solid, as the face's offset is asked for | `offset_executive/p2.rs`, `offset_face_prefix` |
 | `OffsetFailure::Folds`, `NotCertified` | the offset of a NURB-based face is not certified regular over its parameter box; `NotCertified` when neither regularity nor a fold is proved within the patch budget (a fold counts only once proved on the face's own partials, in interval arithmetic), or no radius on the displaced side bounds the wall | the face, the distance and, for `Folds`, `largest`, the least radius on the displaced side | always but in the local operation, after the collapse test, naming the radius the collapse test found | `p2.rs`, `refuse_singular_or_folding_offset`; `sheets.rs`, `certify_regular_knowing` |
 | `OffsetFailure::TubeFolds`, `TubeNotCertified` | a rounded offset's cap is the tube of radius \|d\| about a convex edge, `c + d u` with `u` on the arc between the faces' normals turned to the offset's side; it folds where `d (u · k) ≥ 1` (`k` the edge's curvature vector); `TubeNotCertified` when that is neither proved nor ruled out (#13685) | the edge, the distance and, for `TubeFolds`, `largest`, the largest distance at which the edge's tube is proved not to fold (none if none is; only the tube is proved there, so other defects can still appear at or near it) | on the first cap built for each edge, in every offset but the local operation (not a closing wall) | `offset_executive/p1.rs`, `refuse_folding_tube`; `query/tangent_edge.rs`, `tube_regularity` |
 | `DistanceUnresolved`, `ToleranceUnresolved` | \|d\| below the input's tolerance; an approximation tolerance in (0, 1e-12] | the distance and the tolerance | always | `p2.rs`, `check_resolvable` |
@@ -244,7 +245,10 @@ names a face by its place among the body's faces, and no edge or vertex). `Offse
 `#[non_exhaustive]`, so ops matches it with a wildcard: a reason ops does not name yet takes the
 error of its class where that has one (walls that touch, a fold, a vanishing edge); it and the routines' phrase causes (`OffsetFailure::is_phrase`)
 otherwise arrive as the transitional `OffsetRefusal::Phrase`, with the kernel's class, whether it
-is a defect (`OffsetFailure::is_defect`) and the kernel's words. In the sheet offset and the
+is a defect (`OffsetFailure::is_defect`) and the kernel's words. A face's surface the kernel
+refuses to extend as far as the faces beside it need (`SolidError::ExtendRefused`, no
+`OffsetFailure`) becomes `OffsetRefusal::NotExtended`, with the extension's refusal and the
+extension the kernel names as working, where it reaches the operation unwrapped (`status`). In the sheet offset and the
 symmetric thicken, a refusal `offset_brep` returns before its executive runs (such as
 `DistanceUnresolved`) and the
 merge check's `Unsound` reach ops with their reasons; what the executive itself fails with is
@@ -423,6 +427,23 @@ so the nearest midpoint decides nothing: the mitre keeps the cut on the curved f
 the plane is extended past its edge. An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+
+**Loops that touch at a vertex.** Where two loops of a moved face share a vertex (a hole's rim
+touching the outer rim within tolerance, which the boolean merges into one vertex), or one loop
+passes a vertex twice, the executive first splits that vertex into one per fan of faces
+(`split_moved_face_pinches`, `topology/brep/vertex_fans.rs`), as the shell does for pinched
+loops (§7): each fan's walls meet the moved surface in a point of their own. A hole's wall and a
+narrowing side through such a vertex meet along a curve tangent to the face there, so the face
+moved past it cuts that curve twice: the two loops' offsets cross there, and the walls are cut
+along their meeting (`cut_passing_walls`, `offset_executive/crossing_loops.rs`). They cross at a
+shallow angle, and the lens between the rims can be no wider than the tolerance: such a crossing
+is told from a touch by the loops passing through each other and meeting again away from it,
+and a stretch the face's tolerance cannot place is placed by the side it leaves its crossing
+to. The meeting leaves the face almost along it there, so its ends are held to the crossings
+within the body's tolerance, not the offset's approximation tolerance; and where one wall's seam
+crosses the meeting inside the other wall, the cut in that wall runs to a vertex made at the
+joint and on from it. Walls tangent to each other through the vertex (a cylinder touching a block's side along a
+line) keep the one vertex: their offsets meet in one point.
 
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's

@@ -97,6 +97,7 @@ use crate::{Error, Result};
 type Out<T> = std::result::Result<T, Error>;
 
 pub mod birail;
+pub mod centerline;
 pub mod controlled;
 pub mod railed;
 mod record;
@@ -621,6 +622,33 @@ pub fn zone_tolerance() -> Result<f64> {
     run("zone_tolerance", |k| {
         Ok(context_zone_tol_3d(k, None, SmallTopoType::NormalSize))
     })
+}
+
+/// Whether the two ends of a sweep lie back to back in one plane and share area there: the
+/// section `section` (its loops' segments one after another, the outer loop first) drawn on
+/// `start`, where the sweep begins, and on `end`, where the path leaves it
+/// ([`kp::sections_back_to_back`], at the model's zone tolerance, within which the two caps
+/// are one plane to a boolean). Where they do, the sweep made in one piece has two caps over
+/// the area they share, and the swept solid goes on through both: its caller builds it in two
+/// stretches and joins them. `None` where the kernel leaves it undecided: two ends in one
+/// plane, facing the same way, whose segments do not make closed loops or whose shared area
+/// is not decided.
+///
+/// # Errors
+/// Those of the session.
+pub fn ends_back_to_back(
+    section: &[solidcore_record::Seg2],
+    start: &solidcore_record::Plane,
+    end: &solidcore_record::Plane,
+) -> Result<Option<bool>> {
+    let tol = zone_tolerance()?;
+    let segs: Vec<kp::Seg2> = section.iter().map(convert::seg2).collect();
+    Ok(kp::sections_back_to_back(
+        &segs,
+        &convert::plane(start),
+        &convert::plane(end),
+        tol,
+    ))
 }
 
 /// Whether two arcs of a curve list lie on one circle to `tol` (certified), and whether they

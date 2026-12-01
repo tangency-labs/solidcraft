@@ -5,9 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use solidcore_record::Vec3;
 use solidcraft_doc::{Document, FeatureKind, Operation, dir_expr, point_expr};
 use solidcraft_exchange::{Body, Edit, Error, MeshVertex, Options, Point, Snapshot, Tolerance, open};
+use solidcraft_kernel::api::record::Vec3;
 
 /// A `length` × 10 × 5 mm box at the origin, its length the user parameter `L`.
 pub fn box_doc(length: &str) -> Document {
@@ -21,6 +21,7 @@ pub fn box_doc(length: &str) -> Document {
             height: "5".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )
@@ -39,6 +40,7 @@ pub fn holed_doc() -> Document {
             height: "10".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )

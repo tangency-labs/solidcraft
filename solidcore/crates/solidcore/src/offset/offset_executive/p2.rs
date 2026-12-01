@@ -344,24 +344,31 @@ fn refuse_singular_or_folding_offset(
 /// the cap of the protrusion the two bound, both its edges with them convex (a floor between
 /// a recess and a cut below it has no such cap, and its shell builds). The
 /// cavity is [`crate::offset::wall_room::shell_wall_room`]'s certified witness. Each test
-/// is a witness: a pair or a cavity none shows leaves the inset to the offset. A pair whose
-/// faces are both in `extinct`, the faces of branches whose offsets the exact empty-cell
-/// certificate removed (`extinct_branches`), is not refused: their offsets meeting on one
-/// plane bound no volume, and the branch stays solid.
-fn refuse_meeting_planar_insets(
+/// is a witness: a pair or a cavity none shows leaves the inset to the offset.
+///
+/// This finds every such pair and the cavity before any offset face is built;
+/// [`MeetingInsets::refuse`] decides once the extinct branches are known (#22783). Its
+/// queries (interior points, classification, the wall room) build trim caches and refit UV
+/// trim curves in place, so it runs after [`settle_planar_trims`] has done that work for
+/// the planar faces and before the inset reads them: run after the offset faces were built
+/// (as #23005 had it), it left a closed shell non-manifold (T-2004).
+fn meeting_planar_insets(
     kernel: &mut Kernel,
     original: &mut Brep,
     open: &[FaceId],
-    extinct: &BTreeSet<FaceId>,
     wall: f64,
     operation: &'static str,
-) -> Result<()> {
+) -> Result<MeetingInsets> {
     use crate::intersect::point_class::PointClassType;
     use crate::math::Point3;
     use crate::offset::wall_room::{shell_wall_room, WallRoom};
     use crate::query::api_queries::face_classify_uv;
+    let none = MeetingInsets {
+        pairs: Vec::new(),
+        cavity: false,
+    };
     if !(wall.is_finite() && wall > 0.0 && brep_is_manifold_solid(original)?) {
-        return Ok(());
+        return Ok(none);
     }
     let tolerance = original.tolerance();
     let planar: Vec<_> = planar_walls(kernel, original, open, operation)?
@@ -383,15 +390,15 @@ fn refuse_meeting_planar_insets(
                 && ec.iter().any(|e| eb.contains(e))
         })
     };
-    // the narrowest gap between two faces whose offsets meet, and the first face of it
-    let mut narrowest: Option<(FaceId, f64)> = None;
+    // every pair of faces whose offsets meet, with its gap, in face order
+    let mut pairs = Vec::new();
     for (i, &(a, pa, ma, ea, _, offset_a)) in planar.iter().enumerate() {
         kernel.check_cancelled(operation)?;
         if !offset_a {
             continue;
         }
         for (j, &(b, pb, mb, eb, _, offset_b)) in planar.iter().enumerate().skip(i + 1) {
-            if !offset_b || (extinct.contains(&a) && extinct.contains(&b)) {
+            if !offset_b {
                 continue;
             }
             // opposite to within the tolerance over both faces' extent
@@ -404,7 +411,7 @@ fn refuse_meeting_planar_insets(
             if !(gap > tolerance && (gap - 2.0 * wall).abs() <= tolerance) {
                 continue;
             }
-            if narrowest.is_some_and(|(_, g)| g <= gap) || !capped(i, j, pa, ma, gap) {
+            if !capped(i, j, pa, ma, gap) {
                 continue;
             }
             let mut overlap = false;
@@ -423,28 +430,91 @@ fn refuse_meeting_planar_insets(
                 }
             }
             if overlap {
-                narrowest = Some((a, gap));
+                pairs.push((a, b, gap));
             }
         }
     }
-    let Some((face, gap)) = narrowest else {
-        return Ok(());
-    };
-    if !crate::topology::brep::is_outward_solid(kernel, original)? {
-        return Ok(());
+    if pairs.is_empty() || !crate::topology::brep::is_outward_solid(kernel, original)? {
+        return Ok(none);
     }
-    match shell_wall_room(kernel, original, open, wall)? {
-        WallRoom::Room { .. } => Err(Failure::new(
-            operation,
-            OffsetFailure::WallsMeetAcross {
-                face,
-                distance: wall,
-                largest: gap / 2.0,
-            },
-        )
-        .into_error()),
-        _ => Ok(()),
+    let cavity = matches!(
+        shell_wall_room(kernel, original, open, wall)?,
+        WallRoom::Room { .. }
+    );
+    Ok(MeetingInsets { pairs, cavity })
+}
+
+/// The planar faces whose insets meet on one plane, found by [`meeting_planar_insets`].
+struct MeetingInsets {
+    /// Each pair `(a, b, gap)`, in face order.
+    pairs: Vec<(FaceId, FaceId, f64)>,
+    /// Whether the body keeps a cavity elsewhere (the wall room's witness).
+    cavity: bool,
+}
+
+impl MeetingInsets {
+    /// Refuses as [`OffsetFailure::WallsMeetAcross`], naming the first face of the narrowest
+    /// pair and half its gap, the largest wall that fits, when the body keeps a cavity. A pair
+    /// whose faces are both in `extinct`, the faces of branches whose offsets the exact
+    /// empty-cell certificate removed (`extinct_branches`), is not refused: their offsets
+    /// meeting on one plane bound no volume, and the branch stays solid (#22783).
+    fn refuse(&self, extinct: &BTreeSet<FaceId>, wall: f64, operation: &'static str) -> Result<()> {
+        if !self.cavity {
+            return Ok(());
+        }
+        let narrowest = self
+            .pairs
+            .iter()
+            .filter(|(a, b, _)| !(extinct.contains(a) && extinct.contains(b)))
+            .min_by(|x, y| x.2.total_cmp(&y.2));
+        match narrowest {
+            Some(&(face, _, gap)) => Err(Failure::new(
+                operation,
+                OffsetFailure::WallsMeetAcross {
+                    face,
+                    distance: wall,
+                    largest: gap / 2.0,
+                },
+            )
+            .into_error()),
+            None => Ok(()),
+        }
     }
+}
+
+/// Not upstream (T-2004): settles the trims of `original`'s planar faces before an inset is
+/// built from them. Finding a face's interior point classifies lines across it, which builds
+/// the face's trim cache and refits its edges' UV trim curves, on `original` in place; the
+/// inset then copies and mates those faces. A closed fuselage tail (twelve planes and a bore)
+/// whose stored UV trim curves differ from the refitted ones insets to a non-manifold body
+/// without this, and to a valid one with it. Until #23005 the meeting-walls check did this
+/// work before the offset as a side effect, and #23005 moved the check after the offset faces
+/// were built, so the tail's shell was refused. It is now one explicit step, so the inset no
+/// longer relies on what a refusal check happens to read ([`meeting_planar_insets`] runs
+/// after it). A face whose interior point the query does not give (an `SM_ERR` status) is
+/// left as it is.
+fn settle_planar_trims(
+    kernel: &mut Kernel,
+    original: &mut Brep,
+    operation: &'static str,
+) -> Result<()> {
+    use crate::query::api_queries::face_internal_point;
+    use crate::surface::surface::{Surface, SurfaceKind};
+    for f in bp1::faces(original, None)? {
+        kernel.check_cancelled(operation)?;
+        if !matches!(
+            original.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            continue;
+        }
+        match face_internal_point(kernel, original, f) {
+            Ok(_) => {}
+            Err(e) if e.sm_status().is_some() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// The projection of `p` onto planar face `f`'s plane, in the face's parameters; `None`
@@ -804,7 +874,7 @@ fn crossing_witness(
 ///   classification), which counts as no witness;
 /// - one on an offset face the build removed (an extinct branch, not in `offsets`).
 ///
-/// A pair whose insets meet exactly (`|h|` the wall) is [`refuse_meeting_planar_insets`]' to
+/// A pair whose insets meet exactly (`|h|` the wall) is [`meeting_planar_insets`]' to
 /// decide. The pairs scanned are each two planar faces (a few operations each); the queries
 /// are bounded by `steps` ([`CROSSING_WITNESS_STEPS`] outside tests). When they run out the
 /// scan stops there:
@@ -918,8 +988,9 @@ fn is_tube_refusal(e: &SolidError) -> bool {
 /// side the offset moves it to, for [`OffsetFailure::Collapses`]: the one
 /// [`crate::offset::construction::sheets::proved_singular`] finds over the face's parameter
 /// box, on the face's own surface displaced by `displacement` along its NURB normal (the
-/// signed distance its collapse test offset it by, recorded with the collapsed face). That
-/// radius is attained but sampled (a grid and a pattern search), not a certified minimum,
+/// signed distance its collapse test offset it by, recorded with the collapsed face); a
+/// sphere's is its radius, read from its definition. The radius found on a NURB
+/// is attained but sampled (a grid and a pattern search), not a certified minimum,
 /// and it is only reported: the refusal itself rests on the collapse test. A face without a
 /// recorded displacement, or that the proof finds nothing on or fails on (no surface, no
 /// NURB, a radius it does not reach, an error), reports `|distance|`: its collapse test
@@ -942,6 +1013,11 @@ fn collapsed_face_radius(
         let Some(surface) = original.face(face)?.surface.as_ref() else {
             return Ok(None);
         };
+        // a sphere's radius of curvature is its radius everywhere, by its definition: the
+        // search below samples its net, whose normal vanishes at the poles
+        if let crate::surface::surface::SurfaceKind::Sphere(sphere) = surface.kind() {
+            return Ok(Some(sphere.radius));
+        }
         let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, surface)? else {
             return Ok(None);
         };
@@ -956,6 +1032,39 @@ fn collapsed_face_radius(
         )
     };
     proved().ok().flatten().unwrap_or_else(|| distance.abs())
+}
+
+/// Not upstream (WR-346): the extended offset's refusal of collapsed face `face`, whose
+/// offset by `distance` is no surface and which the offset cannot close across:
+/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports.
+fn collapses(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    distance: f64,
+    displacement: Option<f64>,
+) -> SolidError {
+    let radius = collapsed_face_radius(kernel, original, face, distance, displacement);
+    Failure::new(
+        OP_EXTENDED,
+        OffsetFailure::Collapses {
+            face,
+            distance,
+            radius,
+        },
+    )
+    .into_error()
+}
+
+/// Not upstream (solidcraft#13704): whether `face` has an open edge, one no other face
+/// shares (a lamina edge, [`eu::edge_is_lamina`]): only a sheet's face has one.
+fn face_has_lamina_edge(original: &Brep, face: FaceId) -> Result<bool> {
+    for edge in crate::topology::face::p4::edges(original, face, None, false, None)? {
+        if eu::edge_is_lamina(original, edge)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (#20961): a face's place in its surface's parameters, for the fold test of
@@ -1696,6 +1805,35 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         let original = given(original, OP_EXTENDED, SM_ERR_NULL_POINTER)?;
         self.check_resolvable(OP_EXTENDED, original)?;
+        // (not upstream, solidcraft#18301) a local operation's moved face whose loops touch
+        // at a vertex has that vertex split into one per fan first: the moved surface meets
+        // each side's walls in its own point (`split_moved_face_pinches`). The input here is
+        // the local operation's own copy, which the built faces replace
+        if self.operation() == OffsetOperation::LocalOperation {
+            self.split_moved_face_pinches(kernel, original)?;
+        }
+        // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
+        // inset by half its width) is refused, as a round's collapse is below, unless the
+        // walls are a branch certified empty below, whose offsets meet only on one plane and
+        // hold no cavity (#22783). The planar faces' trims are settled first (T-2004), the
+        // walls are read before any offset face is built from the source, and the decision
+        // waits for the extinct branches.
+        let meeting = if self.inset()
+            && self.extend_convex_edges()
+            && self.local_faces.is_empty()
+            && self.operation() != OffsetOperation::LocalOperation
+            && brep_is_manifold_solid(original)?
+        {
+            settle_planar_trims(kernel, original, OP_EXTENDED)?;
+            let wall = self.offset_distance();
+            let open = self.shell_faces().to_vec();
+            Some((
+                meeting_planar_insets(kernel, original, &open, wall, OP_EXTENDED)?,
+                wall,
+            ))
+        } else {
+            None
+        };
         self.allocate_offset_brep(kernel, notifications)?;
         let faces = bp1::faces(original, None)?;
         for id in faces {
@@ -1709,18 +1847,8 @@ impl OffsetExecutive {
         }
 
         let extinct = self.remove_extinct_branches(kernel, original, notifications)?;
-        // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
-        // inset by half its width) is refused, as a round's collapse is below, unless the
-        // walls are a branch just certified empty, whose offsets meet only on one plane and
-        // hold no cavity (#22783).
-        if self.inset()
-            && self.extend_convex_edges()
-            && self.local_faces.is_empty()
-            && self.operation() != OffsetOperation::LocalOperation
-        {
-            let wall = self.offset_distance();
-            let open = self.shell_faces().to_vec();
-            refuse_meeting_planar_insets(kernel, original, &open, &extinct, wall, OP_EXTENDED)?;
+        if let Some((meeting, wall)) = &meeting {
+            meeting.refuse(&extinct, *wall, OP_EXTENDED)?;
         }
         let mapped = order_edgeuses_by_brep(original, &self.mapped_original_edgeuses())?;
         // (not upstream) a local operation's edges whose surfaces all stay are kept
@@ -1947,17 +2075,7 @@ impl OffsetExecutive {
                         .iter()
                         .find(|&&(f, _)| f == face)
                         .map(|&(_, d)| d);
-                    let radius =
-                        collapsed_face_radius(kernel, original, face, distance, displacement);
-                    return Err(Failure::new(
-                        OP_EXTENDED,
-                        OffsetFailure::Collapses {
-                            face,
-                            distance,
-                            radius,
-                        },
-                    )
-                    .into_error());
+                    return Err(collapses(kernel, original, face, distance, displacement));
                 }
             }
 
@@ -2350,6 +2468,51 @@ impl OffsetExecutive {
         Ok(())
     }
 
+    /// (not upstream, solidcraft#18301) In a local operation, the vertices where a moved
+    /// face's loops touch split into one per fan of faces
+    /// ([`crate::topology::brep::vertex_fans::split_moved_face_pinches`]), the move at a
+    /// vertex the distance from it to the face's new surface (a point drop; a drop that
+    /// finds nothing reads as no move, which keeps the vertex).
+    ///
+    /// # Errors
+    ///
+    /// Those of the split and of the drops other than finding no point.
+    fn split_moved_face_pinches(&self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::DropPointOptions;
+        let moved: Vec<FaceId> = self
+            .local_faces
+            .iter()
+            .copied()
+            .filter(|f| self.moved_faces.contains(f))
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let surfaces = &self.local_surfaces;
+        let faces = &self.local_faces;
+        let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
+            let Some(surface) = faces
+                .iter()
+                .position(|&g| g == f)
+                .and_then(|i| surfaces.get(i))
+            else {
+                return Ok(0.0);
+            };
+            let p = crate::topology::vertex::point(b, v)?;
+            let domain = surface.natural_uv_domain_if_built();
+            match surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default()) {
+                Ok(dropped) if dropped.success && dropped.gap.is_finite() => Ok(dropped.gap),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Ok(_) | Err(_) => Ok(0.0),
+            }
+        };
+        crate::topology::brep::vertex_fans::split_moved_face_pinches(
+            kernel, original, &moved, &mut moves,
+        )?;
+        Ok(())
+    }
+
     fn allocate_offset_brep(
         &mut self,
         kernel: &Kernel,
@@ -2538,8 +2701,24 @@ impl OffsetExecutive {
             } else {
                 1.0
             };
-            self.collapsed_displacements
-                .push((id, sense * self.offset_distance()));
+            let displacement = sense * self.offset_distance();
+            // Not upstream (solidcraft#13704): a sheet's collapsed face with an open edge (a
+            // bend thickened to its axis or past it, a half sphere to its centre) has no
+            // offset edge to rule that edge's side wall to, and no neighbour to mate across
+            // it there: the thickened sheet would be left open along it. Refused for its
+            // cause, as an unbridged collapsed face is in `do_extended_offset`. The distance
+            // it names is the one asked for: negative, as this is an inset, where the
+            // executive holds its size.
+            if self.create_offset_solid() && face_has_lamina_edge(original, id)? {
+                return Err(collapses(
+                    kernel,
+                    original,
+                    id,
+                    -self.offset_distance(),
+                    Some(displacement),
+                ));
+            }
+            self.collapsed_displacements.push((id, displacement));
             return Ok(());
         }
         if self.skip_offset_face_geometry(id, extended, surface.is_some(), ssi.curves_3d.len())? {
@@ -3191,10 +3370,9 @@ pub struct SimpleShell {
 /// features that break their faces' rims (a notch cut into a cylinder's rim), and with the
 /// faces a seam splits apart joined first (#18285): a seam whose end the notch's offset
 /// moves off the rim, or a sliver beside a seam whose offset is empty, refuses the offset.
-/// A seam turn moves no point of the body, so either shell is the same solid; the shell
-/// that builds first is kept, and where neither builds, the first refusal stands (a
-/// cancellation of the second is passed on). The second is not tried where it would turn
-/// no seam the first did not.
+/// Where that still fails, ring-torus bands can also turn their meridians clear of a
+/// notched rim (#25115). Each retry must turn a new seam. The first shell that builds
+/// is kept, and if none builds the first refusal stands, unless a retry was cancelled.
 ///
 /// # Errors
 ///
@@ -3207,27 +3385,49 @@ pub fn shell_brep_simple_reporting(
 ) -> Result<SimpleShell> {
     use crate::offset::shell_seams::Clearance;
     kernel.work_counters.add_shell();
-    let (source, cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
-    match shell_of_cleared(kernel, source, cleared, options, faces) {
-        Err(refused) if !refused.is_unported_or_cancelled() => {
-            // the second shell only stands in for the first: a cancellation is passed on,
-            // every other failure of it leaves the first refusal
-            let (source, cleared) =
-                match cleared_source(kernel, original, faces, Clearance::Features) {
-                    Ok(cleared) => cleared,
-                    Err(again) if again.is_cancelled() => return Err(again),
-                    Err(_) => return Err(refused),
-                };
-            if cleared.features == 0 {
-                return Err(refused);
-            }
-            match shell_of_cleared(kernel, source, cleared, options, faces) {
-                Err(again) if !again.is_cancelled() => Err(refused),
-                r => r,
-            }
+    let refused = {
+        let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
+        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
+            Err(e) if !e.is_unported_or_cancelled() => e,
+            r => return r,
         }
-        r => r,
+    };
+    match shell_with_rim_clearance(kernel, original, options, faces) {
+        Ok(Some(shell)) => Ok(shell),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Err(refused),
     }
+}
+
+/// Try the cone and cylinder rim clearance first so a shell it can already build keeps
+/// its parameterisation. Apply the toroidal clearance to the same working copy only
+/// after that attempt. `None` means neither clearance provides a further shell to try.
+fn shell_with_rim_clearance(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<Option<SimpleShell>> {
+    use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
+    let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Features)?;
+    if cleared.features > 0 {
+        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
+            Err(e) if !e.is_unported_or_cancelled() => {}
+            r => return r.map(Some),
+        }
+    }
+    let tori = seams_clear_of_loops(
+        kernel,
+        &mut source,
+        faces,
+        Clearance::TorusRims(options.offset.distance),
+    )?;
+    if tori.features == 0 {
+        return Ok(None);
+    }
+    cleared.turned.extend(tori.turned);
+    cleared.not_cleared.extend(tori.not_cleared);
+    shell_of_cleared(kernel, &mut source, &mut cleared, options, faces).map(Some)
 }
 
 /// [`shell_brep_simple_reporting`]'s working copy of `original`, with the seams of its cones
@@ -3261,14 +3461,14 @@ fn cleared_source(
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
 fn shell_of_cleared(
     kernel: &mut Kernel,
-    mut source: Brep,
-    cleared: crate::offset::shell_seams::SeamsCleared,
+    source: &mut Brep,
+    cleared: &mut crate::offset::shell_seams::SeamsCleared,
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
     let source_id = BrepId::from_index(0);
     source.set_key(attributes::original_key(EntityRef::Brep(source_id)).key);
-    let mut records = attributes::simple_records(&source);
+    let mut records = attributes::simple_records(source);
     let mut store = AttributeStore::default();
     let mut notifications = OffsetNotifications {
         records: &mut records,
@@ -3285,7 +3485,7 @@ fn shell_of_cleared(
     let mut shell = api_shell_brep_full(
         kernel,
         Some(BrepRef {
-            brep: &source,
+            brep: source,
             handle: source_id,
         }),
         options,
@@ -3301,7 +3501,7 @@ fn shell_of_cleared(
     Ok(SimpleShell {
         shell,
         seams: SeamReport {
-            not_cleared: cleared.not_cleared,
+            not_cleared: core::mem::take(&mut cleared.not_cleared),
             not_restored,
         },
     })
@@ -4209,6 +4409,49 @@ mod tests {
         for q in [a, b, c] {
             assert!(((q - on_source).dot(normal).abs() - 0.25).abs() < 1e-12);
         }
+    }
+
+    /// T-2004, #22783: the trims the inset reads are settled by their own step, not by what
+    /// the meeting-walls check happens to read. A 20 x 20 x 10 block with a 2 x 2 x 2 boss on
+    /// top, at a wall of 1: the boss's opposite sides are exactly two walls apart, so the check
+    /// finds pairs and runs every query it has (interior points, classification, the wall room),
+    /// and the block keeps a cavity. Settling the planar faces' trims builds their trim caches
+    /// in place; after it, the check leaves every face (its surface and trim cache) and every
+    /// edge use's UV trim curve as they were. It may still fill gap caches, which only memoise
+    /// a distance.
+    #[test]
+    fn after_the_trims_are_settled_the_meeting_walls_check_leaves_the_trims_alone() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        fn faces(b: &Brep) -> Vec<String> {
+            bp1::faces(b, None)
+                .unwrap()
+                .into_iter()
+                .map(|f| format!("{:?}", b.face(f).unwrap()))
+                .collect()
+        }
+        fn trims(b: &Brep) -> Vec<String> {
+            b.edgeuses()
+                .ids()
+                .map(|u| format!("{u:?} {:?}", b.edgeuse(u).unwrap().uv_trim_curve))
+                .collect()
+        }
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 10.0).unwrap();
+        let boss = create_box(&mut k, Point3::new(-1.0, -1.0, 10.0), 2.0, 2.0, 2.0).unwrap();
+        let mut part = boolean_union(&mut k, block, boss).unwrap();
+        let fresh = faces(&part);
+        settle_planar_trims(&mut k, &mut part, OP_EXTENDED).unwrap();
+        let (settled, settled_trims) = (faces(&part), trims(&part));
+        assert_ne!(settled, fresh, "settling built no trim cache");
+        let meeting = meeting_planar_insets(&mut k, &mut part, &[], 1.0, OP_EXTENDED).unwrap();
+        assert!(!meeting.pairs.is_empty() && meeting.cavity);
+        assert!(faces(&part) == settled, "the check changed a settled face");
+        assert!(
+            trims(&part) == settled_trims,
+            "the check changed an edge use's UV trim curve"
+        );
     }
 
     /// `sm_OrderEdgeusesByBrep`: the B-rep's edge uses come from the end of its
