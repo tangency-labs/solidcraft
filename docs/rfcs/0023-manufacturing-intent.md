@@ -43,11 +43,17 @@ The same issue asks the larger question: where do manufacturing details for ever
 
 Manufacturing intent has three tiers, and each has a clear home.
 
-1. **Core: the intent layer and process-neutral kinds.** The layer (items by exact face name, a value per process, the setups, the overlay and the export hook) is core. So are kinds that mean the same thing for every process, such as a hole's fit and tolerance class.
+1. **Core: the intent layer and process-neutral kinds.** The layer (items by exact face name, a value per process, the setups, the overlay and the export hook) is core. So are kinds that mean the same thing for every process: a hole's fit and tolerance class, and a mating face with a fit (section 4.8).
 2. **Process kinds register through the kinds registry.** Print bridges (floor and criss-cross), heat-set inserts, and hollowing with drain holes for resin are process kinds. They can ship built in or, later, come from plugins, using the same registry (section 4.3a).
 3. **Setup workspaces read the intent; they don't author it.** A 3D-print setup workspace, or CAM (RFC 0020, #23738), reads the design's intent and uses it. Intent is authored on the model, so it stays with the design whatever workspace or tool later consumes it.
 
-### 2.2 What this RFC does not cover
+### 2.2 Scope: three separate topics
+
+Three topics come up in this discussion. They are separate, and only the second is this RFC.
+
+1. **Importing timelines from other CAD programs.** Out of scope. That is a conversion tool's job (turning another program's feature history into a SolidCraft timeline). It needs no intent layer and this RFC does not depend on it.
+2. **Manufacturing intent.** This RFC: notes on faces, holes and edges (a bridge here, a fit there, a weld along this edge) that never touch the timeline or the B-rep.
+3. **"Parallel timelines" (several histories of one part, one per process).** Not proposed. Setups make them unnecessary: one history stays the single source of the shape, and each setup applies its own intent on top of it (section 4.4a). Two histories would drift apart, and everything a second history would add is already a setup's intent.
 
 [RFC 0020 (#23738)](https://github.com/tangency-labs/solidcraft/pull/23738) proposes a Manufacture workspace for CAM and powder-bed builds: toolpaths, setups, stock, plates, supports and slices that regenerate when the design changes. This RFC stays out of that.
 
@@ -128,6 +134,20 @@ Switching the active setup switches what is shown, and exporting from a setup ex
 
 **Example: a print bridge.** A `print_bridge` item has a value only under FDM. Under CNC or with no setup it is stored but inactive.
 
+### 4.4a Worked example: one design, several setups
+
+Take a frame: a welded steel frame whose corner brackets are riveted in some builds and whose 3D-printed version is one merged part. The design has one timeline and one set of bodies. It has three setups:
+
+| Setup | Process | Its intent items (examples) |
+|---|---|---|
+| Weld | Welding (future, section 9) | Fillet-weld beads on the joint edges; a "keep this face clear" note on the mating faces |
+| Rivets | CNC or sheet metal (future) | A rivet on each bracket hole, with its size; a fit on the holes |
+| Print, FDM | FDM printing | Print bridges under the counterbored holes; heat-set inserts in the bolt holes; the bodies merged on the export copy |
+
+Switching the active setup shows and exports that version: under "Weld" the overlay draws the beads and an export writes the welded assembly with bead bodies on the copy; under "Rivets" it draws the rivets; under "Print, FDM" it draws the bridges and an export writes one merged body with a bridge floor in each hole. **Nothing is copied.** The bodies and the timeline are the same in all three. Editing the frame (moving a bracket, lengthening a tube) updates every setup at once, because each setup's items are held by face names that follow the edit. An item that no longer resolves is reported as detached in the setups it belongs to (section 4.1).
+
+This is why parallel timelines are not needed (section 2.2): the three versions differ in what is added around the shape, and that is exactly what intent holds.
+
 ### 4.5 Detection and print bridges
 
 Detection reads the exact B-rep, never a mesh. For the current print direction it looks for two shapes.
@@ -185,6 +205,19 @@ The overlay is drawing only: it is not in the model tree's geometry, is not pick
 
 Meshes are used here for output only. Whether a bridge exists is decided from exact geometry (section 4.5).
 
+### 4.8 Faces as well as holes
+
+Intent is not only about holes. A **mating face** (the face that touches another part) has to be selectable on its own, because what is wanted there is about the face, not a hole in it: a flatness, a surface finish, a clearance, a fit. A **mating face with a fit** is a kind in its own right. Like a hole's fit, it is process-neutral tier-1 (section 2.1a): the design says "this face mates with that one, close running fit" once, and each process turns it into its own offset, callout or tolerance. Its target is one or more exact face names, the same as every other item, so nothing about the layer changes. The first implementation does not include it; it is listed so that the layer is designed for it (the `target` is a list of faces, never a hole).
+
+### 4.9 Optimization: marking is intent, running makes geometry
+
+Topology and shape optimization splits cleanly along the line this RFC draws.
+
+- **Marking the region is intent.** "Optimize in here" (a design region), "keep this face" (a preserved face), and "loads go here" (a load or fixed face) are notes on faces and regions. They are intent items, stored in the layer, held by face names, and they never change the model.
+- **Running an optimizer makes geometry, so it is not intent.** It is a tool, or a job of a setup, that reads the marked intent and produces a result body. The result is a proposal. The person accepts it into the design, and only then does the timeline change, by one ordinary feature (for example, a body added from the result). Until the result is kept, the timeline and the B-rep are exactly as they were. Nothing generated is stored in the intent layer.
+
+This follows the rule for every kind: the layer holds what is wanted and where. Making new shape is the job of a feature the person chooses to keep.
+
 ## 5. File format
 
 The design gains an optional **intent layer**, an optional list of `setups` with an `active_setup`, and optional per-process settings. A design with none of them saves exactly as it does today, and an existing design loads with no setups and no items. Each intent item is:
@@ -226,7 +259,9 @@ The programmatic export commands (`file.save_mesh`, the 3MF, STL and STEP export
 
 ## 7. UI
 
-Intent lives in two places, and neither requires the other. You don't design a part for 3D printing, you just design the part. Sometimes, though, you do design it specifically for printing and want everything under one roof.
+Intent can be authored in two places, and neither is required. You don't design a part for 3D printing, you just design the part. Sometimes, though, you do design it specifically for printing and want everything under one roof. A person can mark intent while modelling and never open the Manufacture workspace, or do all of it there.
+
+A person who wants no FDM or CNC clutter while modelling simply leaves the **Show manufacturing intent** overlay off and does the manufacturing work in the Manufacture workspace (shared with RFC 0020, #23738). The model, the timeline and the tools in the Design workspace look the same either way.
 
 - **While modelling (the Design workspace).** The intent tools (Print bridges, and later Hole process and Hole fit) sit in a ribbon group of the normal modelling workspace, together with the **Show manufacturing intent** toggle and the Browser's **Manufacturing intent** group. Marking intent there is part of designing the part.
 - **In a Manufacture workspace.** Setup editing and job preparation get their own workspace: the setups list, each setup's process and profile, export for the slicer or CAM, and Send to App. It offers the same intent tools. Job preparation is a separate stage from modelling. RFC 0020 (#23738) proposes a Manufacture workspace for CAM and powder-bed builds; this is meant to be that same workspace, not a second one. RFC 0023 owns the intent and setup data it shows, and the process plans of RFC 0020 read them.
@@ -256,7 +291,8 @@ Listed, not designed here:
 - More processes: laser cutting, sheet metal, resin printing, molding, each as a new process with its own intent kinds and checks.
 - Other FDM intents: seam position, support enforce and block, modifier and infill regions, per-region settings written into 3MF.
 - Other CNC intents: setups, tolerances, and fixture or tab hints.
-- Process-neutral kinds in core: hole fit and tolerance class (a hole says "M3 clearance, normal fit" once, and each process turns that into its own size or callout).
+- Process-neutral kinds in core: hole fit and tolerance class (a hole says "M3 clearance, normal fit" once, and each process turns that into its own size or callout), and the mating face with a fit (section 4.8).
+- Optimization regions and their result as an accepted feature (section 4.9), and assembly-level setups across parts.
 - Hollowing with drain holes for resin printing, as a process kind.
 - **Welding as a process, with weld beads as its intent.** A welded assembly and the same assembly merged into one body for 3D printing are two setups of one design. Under a welding setup, fillet-weld beads are intent items on the joint's edges, with their bodies generated on the setup's copy for display, mass properties and export. Under a print setup the bodies are merged instead, and the beads don't apply. The design's parts stay as modeled in both. This is the "branched" view a contributor described: one history, with each setup applying its own intent on top. The weld feature work in #15130 can move into this kind once the layer lands.
 - Targets that name a feature ("Hole 3") instead of faces, with faces as the fallback, so an item survives a face rename inside the feature.
@@ -277,3 +313,25 @@ Listed, not designed here:
 4. A bridge for a hole that is not circular: cover the full inner loop, or only the span? We lean to the full loop.
 5. Should the 3MF discs be a separate object or merged into the body's mesh? A separate object lets a slicer drop them; merged is simpler for every program. We lean to merged.
 6. If RFC 0020 is accepted, should its regeneration read intent items and the setups directly, or through a small read command?
+
+### 11.1 Open question for history maintainers: does intent beside the history fit?
+
+This RFC stores intent **beside** the history, not in it, keyed by persistent face names. We want the people who own the history and naming design to say whether that fits. The implementation (#24838) relies on exactly these interfaces.
+
+**What is stored.** `Document.manufacturing_intent: ManufacturingIntent` (`crates/doc/src/manufacturing_intent.rs`) holds `setups: Vec<IntentSetup>`, `active_setup: Option<String>` and `items: Vec<IntentItem>`. An `IntentItem` has `id`, `kind` (a string), `target: IntentTarget { body: String, faces: Vec<String> }`, `state: IntentState` (auto, on, off), `values: BTreeMap<FabricationMode, IntentValue>` and `visible`. The `body` is the body's `definition_name()`; `faces` are persistent face names, the first being the one the item is held by. The field is skipped when it is the default, so an old design saves unchanged.
+
+**How a target is resolved.** On each report (`intent::report` in `crates/engine/src/intent/mod.rs`), the kinds detect what is there from the current `ModelState`, then each saved item is matched to a detection by `(body, first face name)`. A kind's detection reads names through `solidcraft_doc::naming::face_names` and `edge_names`, and passes each through `naming::strip_piece` (which drops the suffix that marks one piece of a split face) before comparing. The overlay and the export copy resolve a target the same way, by looking the names up in the body's `face_names`. There is no stored geometry to go stale, only names.
+
+**When a name no longer resolves.** The item stays in the list and is reported as not detected (`detected: false`, `active: false`). `intent::detached` picks out the ones that are saved, not switched off and not found. They are never retargeted by guess. They stop `intent.setup.export` (and `file.export` or `file.save_mesh` with `manufacturing_intent: true`) with an error that names each, unless `export_anyway` is set, and the Manufacturing window shows them with a reason. One narrow case: an item saved On that a kind can rebuild from the picked names (`IntentKind::restore`) stays active.
+
+**Save and load.** The format change is one file, `crates/doc/src/format/pending/manufacturing-intent.rs`. It also moves the old `HoleKind::Counterbore { bridge }` flag into `print_bridge` items, held by `F<id>:bore:side:0`. Renaming a body is followed by `Document::rename_intent_body`.
+
+**Undo.** The commands that write (`intent.set`, `intent.setup.add|set|remove|activate`) are marked undoable in the engine's command table, the same way feature commands are. `intent.setup.export`, `intent.list` and `intent.detect` are not.
+
+Questions:
+
+1. **Are the names stable enough?** Across which edits do the face names we key by survive: editing a sketch dimension, reordering or suppressing a feature, adding a fillet or chamfer on a neighboring edge, a split or a merge of faces, a rename of a feature, a regenerated pattern? We would like a list of what is guaranteed, what is best effort and what is known to rename.
+2. **Should intent be keyed by feature id plus a local face tag instead?** For example "feature 12, the counterbore floor" in place of a whole persistent name. That would survive edits that change a name's prefix but keep the feature. We lean to adding it as an optional second key later (section 9), with the face name as fallback, but the maintainers know whether the face names will keep their current shape.
+3. **Does undo and redo of intent belong in the same undo stack as features?** Today it does, so one undo reverses the last change whichever layer it was in. The alternative is a separate intent undo, which would let a person undo a feature without losing a note, but would make the two layers drift in time. Which do the history maintainers prefer, and does an undo of a feature that detaches an item need to say so?
+4. **Is a body's `definition_name()` the right body key?** It follows body renames through `rename_intent_body`; is there a more stable identity, or a rename path we do not call?
+5. **Does a design file written by a newer version round-trip through an older reader?** We keep unknown kinds and processes untouched; please confirm this matches how the format's other pending files are read.
