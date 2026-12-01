@@ -3309,7 +3309,7 @@ fn tapped_hole_designation_follows_a_text_expression() {
     run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
     let error =
         s.execute("solid.hole", &json!({"position":[10,10,10],"thread":"'X' + number(m_left / (1 mm), 0)","depth":8})).unwrap_err().to_string();
-    assert!(error.contains("unknown tapped thread `X5`"), "{error}");
+    assert!(error.contains("unknown thread `X5`"), "{error}");
 }
 
 /// A plain `solid.move` (no copy) must carry the body's thread record with the body.

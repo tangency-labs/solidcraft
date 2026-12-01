@@ -2516,15 +2516,19 @@ mod threads {
     }
 
     /// A flange on the converted plate's end edge, picked by its name, follows the plate when it is
-    /// made longer, as on a plain-hole plate.
+    /// made longer, as on a plain-hole plate. A modelled M4 thread sets its hole to the basic minor
+    /// diameter before cutting the groove (ISO 68-1: D1 = D - 2 * (5/8) H, H = (sqrt 3 / 2) P), so
+    /// the sheet reads the threaded plate's hole at D1 = 3.2422 mm, not the 3.3 mm drill: the plain
+    /// plate it is held to is drilled at D1.
     #[test]
     fn a_flange_on_a_threaded_plates_sheet_follows_a_parameter_change() {
+        let d1 = 4.0 - 1.25 * 3f64.sqrt() / 2.0 * 0.7;
         let flow = |threaded: bool| {
             let mut s = Session::default();
             run(&mut s, "parameters.add", json!({"name": "L", "expression": "60 mm"}));
             rule(&mut s, T);
             run(&mut s, "solid.box", json!({"length": "L", "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
-            run(&mut s, "solid.hole", json!({"position": [30, 12.5, T], "diameter": 3.3}));
+            run(&mut s, "solid.hole", json!({"position": [30, 12.5, T], "diameter": if threaded { 3.3 } else { d1 }}));
             if threaded {
                 run(&mut s, "solid.thread", json!({"face": [31.65, 12.5, 1.5], "designation": "M4", "modeled": true}));
             }
