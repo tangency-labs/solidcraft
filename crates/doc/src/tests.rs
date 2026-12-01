@@ -468,6 +468,7 @@ fn plate_doc() -> (Document, u64) {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
                 from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
@@ -589,6 +590,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
                 from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
@@ -2295,6 +2297,7 @@ fn box_fillet_cut_timeline() {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
                 from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
@@ -2527,6 +2530,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
                     dir1: crate::points::Dir(Vec3::X),
@@ -2607,6 +2611,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
                     dir1: crate::points::Dir(Vec3::X),
@@ -3426,6 +3431,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
                 from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
@@ -3950,6 +3956,7 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             to2: None,
             to_offset2: None,
             from_level: false,
+            pick_clamped: false,
             from_curved_level: false,
             picked_placements: Vec::new(),
             one_sided_direction: None,
@@ -5738,6 +5745,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     to_offset: None,
                     from: None,
                     from_level: false,
+                    pick_clamped: false,
                     from_curved_level: false,
                     to_body_apart: true,
                     through_all2: false,
@@ -5779,6 +5787,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
                     dir1: crate::points::Dir(Vec3::Y),
@@ -6093,6 +6102,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
                         from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,

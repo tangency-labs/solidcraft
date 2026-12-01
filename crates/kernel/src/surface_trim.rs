@@ -521,7 +521,7 @@ mod tests {
             assert_eq!(top.classify_points(&points).unwrap(), [Outside, OnBoundary, OnBoundary, OnBoundary]);
         }
         let (lo, hi) = top.ops_body().unwrap().0.bounds().unwrap();
-        let tolerance = top.record().tolerance;
+        let tolerance = top.tolerance();
         assert!(lo[2].abs() <= tolerance && (hi[2] - 5.0).abs() <= tolerance, "{lo:?}..{hi:?}");
     }
 

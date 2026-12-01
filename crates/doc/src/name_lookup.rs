@@ -325,14 +325,14 @@ fn recover_align_projected_edge(b: &ModelBody, saved_body: &str, name: &str, nea
     {
         return None;
     }
-    let record = b.body.record();
-    let mut on = record.edges.iter().enumerate().filter(|(i, edge)| {
-        let tolerance = record.tolerance.max(edge.tolerance);
-        tolerance.is_finite() && solidcraft_kernel::edge_distance(&b.body, *i, near).ok().flatten().is_some_and(|d| d <= tolerance)
+    let topology = b.body.topology();
+    let body_tolerance = b.body.tolerance();
+    let mut on = (0..topology.edge_count()).filter(|&i| {
+        let tolerance = b.body.edge_tolerance(i).map_or(f64::NAN, |t| body_tolerance.max(t));
+        tolerance.is_finite() && solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= tolerance)
     });
-    let edge = on.next().filter(|_| on.next().is_none())?.0;
-    let found = record.edges.get(edge)?;
-    if found.uses.len() != 2 {
+    let edge = on.next().filter(|_| on.next().is_none())?;
+    if topology.edge_uses(edge)?.len() != 2 {
         return None;
     }
     let mut ancestor = b;
@@ -373,13 +373,17 @@ fn recover_align_projected_edge(b: &ModelBody, saved_body: &str, name: &str, nea
     let faces = naming::names(b);
     // An ordinary face name, where Align happened to retain one by overlap, must still
     // name an incident face. Only this Align's unreliable ordinals are read at the point.
-    let incident = |edge: &solidcore_record::brep::Edge| {
+    let incident = |edge: usize| {
         read.faces.iter().all(|face| match &face.base {
             Base::Made { feature, role: Role::Index(_) } if feature.0 == align => true,
-            _ => edge.uses.iter().any(|u| crate::history_names::matches(&faces, u.face as usize, &face.to_string()).is_some_and(exactly)),
+            _ => topology
+                .edge_uses(edge)
+                .into_iter()
+                .flatten()
+                .any(|u| crate::history_names::matches(&faces, u.face as usize, &face.to_string()).is_some_and(exactly)),
         })
     };
-    if !incident(found) {
+    if !incident(edge) {
         return None;
     }
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })
@@ -671,12 +675,11 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     if b.body.is_mesh() {
         return Err(format!("vertex `{name}` cannot be found on a mesh body"));
     }
-    let record = b.body.record();
     let vertices = naming::vertex_name_index(b);
     let incident = &vertices.incident;
     let faces = naming::names(b);
     let reach = pick_reach(b);
-    let pos = |v: usize| record.vertices.get(v).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).filter(|p| p.is_finite());
+    let pos = |v: usize| b.body.vertex_point(v).filter(|p| p.is_finite());
     let verified = |v: usize| {
         incident.get(v).is_some_and(|fs| !fs.is_empty() && fs.iter().all(|f| faces.verified(*f as usize)))
             && vertices.names.get(v).is_some_and(|n| strip_edge_number(n).len() == n.len())
@@ -710,9 +713,9 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     };
     let Some((_, cands)) = best else {
         let picked = if loose {
-            resuffixed_vertex(record, incident, &faces, &wanted_parsed, reach, near)
+            resuffixed_vertex(&b.body, incident, &faces, &wanted_parsed, reach, near)
         } else {
-            renamed_vertex(record, incident, &faces, &wanted, reach, near)
+            renamed_vertex(&b.body, incident, &faces, &wanted, reach, near)
         };
         return picked.and_then(at_pick).ok_or_else(|| format!("vertex `{name}` no longer exists"));
     };
@@ -720,7 +723,7 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     match cands.as_slice() {
         [v] if numbered && !vertex_near(*v) => Err(format!("vertex `{name}` was one of several between its faces, and the one left is elsewhere")),
         [v] => hit(*v),
-        _ => resuffixed_vertex(record, incident, &faces, &wanted_parsed, reach, near)
+        _ => resuffixed_vertex(&b.body, incident, &faces, &wanted_parsed, reach, near)
             .and_then(at_pick)
             .ok_or_else(|| format!("vertex `{name}` is no longer one vertex")),
     }
@@ -843,7 +846,7 @@ fn match_assign(rows: &[Vec<(usize, Match)>], order: &[usize], depth: usize, use
 }
 
 fn resuffixed_vertex(
-    record: &solidcore_record::brep::Brep,
+    body: &solidcraft_kernel::Body,
     incident: &[Vec<u32>],
     faces: &Names,
     wanted: &[(String, Option<crate::persistent_name::FaceName>)],
@@ -863,7 +866,7 @@ fn resuffixed_vertex(
             .then_some(true)
     };
     let mut on = incident.iter().enumerate().filter_map(|(v, fs)| {
-        let pt = record.vertices.get(v).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))?;
+        let pt = body.vertex_point(v)?;
         if !pt.is_finite() || pt.dist(near) > reach || fs.len() != wanted.len() || fs.len() > 64 {
             return None;
         }
@@ -897,14 +900,7 @@ fn resuffixed_vertex(
     on.next().filter(|_| on.next().is_none())
 }
 
-fn renamed_vertex(
-    record: &solidcore_record::brep::Brep,
-    incident: &[Vec<u32>],
-    faces: &Names,
-    wanted: &[String],
-    reach: f64,
-    near: Vec3,
-) -> Option<usize> {
+fn renamed_vertex(body: &solidcraft_kernel::Body, incident: &[Vec<u32>], faces: &Names, wanted: &[String], reach: f64, near: Vec3) -> Option<usize> {
     if !near.is_finite() || wanted.len() < 2 {
         return None;
     }
@@ -937,7 +933,7 @@ fn renamed_vertex(
     let lost_by = lost_by?;
     let made_by = |f: usize| faces.faces.get(f).and_then(|name| crate::persistent_name::made_by(name));
     let mut on = incident.iter().enumerate().filter_map(|(v, fs)| {
-        let pt = record.vertices.get(v).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))?;
+        let pt = body.vertex_point(v)?;
         if !pt.is_finite() || pt.dist(near) > reach || fs.len() != wanted.len() {
             return None;
         }
@@ -975,18 +971,15 @@ fn edge_near(b: &ModelBody, m: &Mesh, i: usize, near: Vec3) -> bool {
 fn edge_through(b: &ModelBody, m: &Mesh, near: Vec3) -> Option<usize> {
     let reach = pick_reach(b);
     let (d, i) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
-    let record = b.body.record();
-    let edge = record.edges.get(i)?;
+    let topology = b.body.topology();
+    let ends = topology.edge_vertices(i)?;
     let sorted = |mut fs: Vec<u32>| {
         fs.sort_unstable();
         fs.dedup();
         fs
     };
-    let same_faces = sorted(edge.uses.iter().map(|u| u.face).collect()) == sorted(m.edge_faces.get(i)?.clone());
-    let clear_of_ends = edge
-        .vertices
-        .iter()
-        .all(|v| record.vertices.get(*v as usize).is_some_and(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(near) > reach));
+    let same_faces = sorted(topology.edge_uses(i)?.map(|u| u.face).collect()) == sorted(m.edge_faces.get(i)?.clone());
+    let clear_of_ends = ends.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|p| p.dist(near) > reach));
     (d <= reach && same_faces && clear_of_ends).then_some(i)
 }
 
@@ -1408,6 +1401,36 @@ impl FaceHit {
             _ => point,
         }
     }
+
+    /// Where a pick `p` that stands for a place on the face found again lies now, on the exact
+    /// trimmed face: `p` itself while it lies on the face within the body's modelling tolerance (the
+    /// face did not move, or the pick was made on one of its edges); else the face's point nearest
+    /// `p`, so a move of any size is followed. A nearest point on an edge of the face (the face
+    /// moved off the pick sideways, or shrank) picks the face beside it as well: then the point of
+    /// the face nearest `p` clear of its edges ([`pick_point`](Self::pick_point)). `None` for a mesh
+    /// body or when the exact query refuses.
+    pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
+        use solidcraft_kernel::{Members, point_closest};
+        let b = st.bodies.get(self.body)?;
+        let record = b.body.record();
+        let tolerance = on_tolerance(b);
+        let nearest = point_closest(p, &b.body, Members::Faces(&[self.face])).ok()??;
+        if nearest.distance <= tolerance {
+            return Some(p);
+        }
+        let edges: Vec<usize> =
+            record.edges.iter().enumerate().filter(|(_, e)| e.uses.iter().any(|u| u.face as usize == self.face)).map(|(i, _)| i).collect();
+        let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
+        Some(if clear { nearest.to } else { self.pick_point(st, p) })
+    }
+}
+
+/// How near an exact face or edge of body `b` a pick lies for it to be on it: the body's own tolerance
+/// (the record's intersection tolerance, to which the kernel meets its faces in its edges), and no less than
+/// 1e-7. [`FaceHit::exact_pick`] keeps a pick this near its face and moves one this near an edge of it clear
+/// of the edge; the extrude's edge pick reads a pick this near an edge as on it, so the two agree.
+pub(crate) fn on_tolerance(b: &ModelBody) -> f64 {
+    b.body.record().tolerance.max(1e-7)
 }
 
 /// The incentre and inradius of triangle abc (`None`: degenerate).

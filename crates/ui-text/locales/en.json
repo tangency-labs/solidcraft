@@ -1,4 +1,5 @@
 {
+  "document.link_check_incomplete": "The link check for {name} reached its limit. No cycle was found in the links checked. You can continue using the design.",
   "policy.set_by_organization": "Set by your organization",
   "prefs.accent": "Accent",
   "prefs.accent_locked": "This theme keeps its own accent",

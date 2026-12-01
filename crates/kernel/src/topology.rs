@@ -26,6 +26,13 @@ pub struct Topology {
     pub edges: Vec<TopoEdge>,
     /// How many vertices the body has.
     pub vertices: usize,
+    /// How many bounded material regions (lumps) the body has: regions past the infinite one
+    /// that are not voids.
+    pub material_regions: usize,
+    /// How many shells the body has, of every kind, in every region.
+    pub shells: usize,
+    /// How many of them are shells of faces (not a wire or a lone vertex).
+    pub face_shells: usize,
 }
 
 /// A face's loop in canonical indices.
@@ -55,12 +62,36 @@ pub struct TopoUse {
     pub position: u32,
 }
 
-/// The canonical index of each of a kernel's ids ([`canonical`]).
+/// The canonical index of each of a kernel's ids ([`canonical`]), and the kernel's id of each
+/// canonical index.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Numbering {
     pub faces: HashMap<u64, u32>,
     pub edges: HashMap<u64, u32>,
     pub vertices: HashMap<u64, u32>,
+    /// Per canonical face index, the kernel's id of the face.
+    pub face_ids: Vec<u64>,
+    /// Per canonical edge index, the kernel's id of the edge.
+    pub edge_ids: Vec<u64>,
+    /// Per canonical vertex index, the kernel's id of the vertex.
+    pub vertex_ids: Vec<u64>,
+}
+
+impl Numbering {
+    /// The kernel's id of canonical face `face`; `None` past the body's faces.
+    pub fn face_id(&self, face: usize) -> Option<u64> {
+        self.face_ids.get(face).copied()
+    }
+
+    /// The kernel's id of canonical edge `edge`; `None` past the body's edges.
+    pub fn edge_id(&self, edge: usize) -> Option<u64> {
+        self.edge_ids.get(edge).copied()
+    }
+
+    /// The kernel's id of canonical vertex `vertex`; `None` past the body's vertices.
+    pub fn vertex_id(&self, vertex: usize) -> Option<u64> {
+        self.vertex_ids.get(vertex).copied()
+    }
 }
 
 /// Numbers in order of first appearance.
@@ -175,10 +206,26 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
         }
     }
 
+    // Each shell once: one shell bounds the regions on both its sides, so it is listed in each,
+    // and is told by the least face, edge or vertex id it holds, whatever order each listing
+    // gives them in (a face, an edge or a vertex belongs to one shell).
+    let shells: std::collections::HashSet<(u8, Option<u64>)> = t
+        .regions
+        .iter()
+        .flat_map(|r| &r.shells)
+        .map(|s| match s {
+            HeldShell::Faces { faces, wires } => (0, faces.iter().map(|f| f.0).min().or_else(|| wires.iter().copied().min())),
+            HeldShell::Wire { edges } => (1, edges.iter().copied().min()),
+            HeldShell::Vertex { vertex } => (2, Some(*vertex)),
+        })
+        .collect();
     let mut topology = Topology {
         faces: Vec::with_capacity(face_order.walked.len()),
         edges: Vec::with_capacity(edge_order.walked.len()),
         vertices: vertex_order.walked.len(),
+        material_regions: t.regions.iter().skip(1).filter(|r| !r.void).count(),
+        shells: shells.len(),
+        face_shells: shells.iter().filter(|(kind, _)| *kind == 0).count(),
     };
     for e in &edge_order.walked {
         let held = edges.get(e).ok_or_else(|| bad("an edge lost"))?;
@@ -216,7 +263,17 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
         }
         topology.faces.push(loops);
     }
-    Ok((topology, Numbering { faces: face_order.of, edges: edge_order.of, vertices: vertex_order.of }))
+    Ok((
+        topology,
+        Numbering {
+            faces: face_order.of,
+            edges: edge_order.of,
+            vertices: vertex_order.of,
+            face_ids: face_order.walked,
+            edge_ids: edge_order.walked,
+            vertex_ids: vertex_order.walked,
+        },
+    ))
 }
 
 /// A body's topology as naming reads it ([`crate::Body::topology`]): the record's, borrowed,
@@ -278,6 +335,31 @@ impl<'a> BodyTopology<'a> {
         match self {
             BodyTopology::Record(r) => r.vertices.len(),
             BodyTopology::Held(t) => t.vertices,
+        }
+    }
+
+    /// How many bounded material regions (lumps): regions past the infinite one that are not
+    /// voids.
+    pub fn material_region_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.material_regions().len(),
+            BodyTopology::Held(t) => t.material_regions,
+        }
+    }
+
+    /// How many shells, of every kind.
+    pub fn shell_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.shells.len(),
+            BodyTopology::Held(t) => t.shells,
+        }
+    }
+
+    /// How many shells of faces (not a wire or a lone vertex).
+    pub fn face_shell_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.shells.iter().filter(|s| matches!(s, brep::Shell::Faces { .. })).count(),
+            BodyTopology::Held(t) => t.face_shells,
         }
     }
 
@@ -470,6 +552,9 @@ pub fn record_topology(r: &Brep) -> Topology {
             })
             .collect(),
         vertices: r.vertices.len(),
+        material_regions: r.material_regions().len(),
+        shells: r.shells.len(),
+        face_shells: r.shells.iter().filter(|s| matches!(s, brep::Shell::Faces { .. })).count(),
     }
 }
 
@@ -567,6 +652,140 @@ mod tests {
         }
         fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
             Some(Ok(scrambled(&of_record(&self.0))))
+        }
+    }
+
+    /// A kernel that gives a body's topology and the surface of each face in its own ids and
+    /// order, and the record only when it is read.
+    #[derive(Debug)]
+    struct Surfaced(crate::Body);
+
+    impl solidcraft_kernel_api::HeldBody for Surfaced {
+        fn backend(&self) -> solidcraft_kernel_api::BackendId {
+            solidcraft_kernel_api::BackendId("surfaced")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+            Ok(solidcraft_kernel_api::Exported { record: self.0.record().clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
+            Some(Ok(scrambled(&of_record(self.0.record()))))
+        }
+        fn tolerance(&self) -> Option<f64> {
+            Some(self.0.tolerance())
+        }
+        fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], solidcraft_kernel_api::BackendError>> {
+            let vertex = usize::try_from(vertex.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.vertex_point(vertex).map(|p| Ok([p.x, p.y, p.z]))
+        }
+        fn face_surface(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel_api::HeldSurface, solidcraft_kernel_api::BackendError>> {
+            // the inverse of `scrambled`'s ids
+            let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
+            Some(Ok(match crate::surface_kind::face_surface(&self.0, face) {
+                Some(s) => crate::surface_kind::to_held(s),
+                None => crate::surface_kind::held_label(&self.0, face),
+            }))
+        }
+        fn face_plane(
+            &self,
+            face: u64,
+        ) -> Option<std::result::Result<Option<solidcraft_kernel_api::HeldPlane>, solidcraft_kernel_api::BackendError>> {
+            let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
+            let arr = |v: Vec3| [v.x, v.y, v.z];
+            Some(Ok(self.0.planar_face(face).map(|p| solidcraft_kernel_api::HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
+        }
+        fn edge_curve(
+            &self,
+            edge: u64,
+        ) -> Option<std::result::Result<Box<dyn solidcraft_kernel_api::HeldCurve>, solidcraft_kernel_api::BackendError>> {
+            let edge = usize::try_from(edge.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.edge_curve(edge).map(|c| Ok(Box::new(Curved(c)) as Box<dyn solidcraft_kernel_api::HeldCurve>))
+        }
+        fn edge_tolerance(&self, edge: u64) -> Option<std::result::Result<f64, solidcraft_kernel_api::BackendError>> {
+            let edge = usize::try_from(edge.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.edge_tolerance(edge).map(Ok)
+        }
+        fn vertex_tolerance(&self, vertex: u64) -> Option<std::result::Result<f64, solidcraft_kernel_api::BackendError>> {
+            let vertex = usize::try_from(vertex.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.vertex_tolerance(vertex).map(Ok)
+        }
+    }
+
+    /// An edge curve [`Surfaced`] gives: its body's, in the record's parameter.
+    #[derive(Debug)]
+    struct Curved(crate::EdgeCurve);
+
+    impl solidcraft_kernel_api::HeldCurve for Curved {
+        fn interval(&self) -> [f64; 2] {
+            self.0.interval()
+        }
+        fn point(&self, t: f64) -> Option<[f64; 3]> {
+            self.0.point(t).map(|p| [p.x, p.y, p.z])
+        }
+        fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+            self.0.tangent(t).map(|p| [p.x, p.y, p.z])
+        }
+        fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
+            self.0.kind().to_held()
+        }
+    }
+
+    /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
+    /// its topology, with no record read: the same surface, kind and plane, face by face, as the
+    /// record's, the same vertex points and tolerances, the same edge curves, tolerances,
+    /// distances and middles, and the same tolerance and count of lumps.
+    #[test]
+    fn a_held_body_gives_its_face_surfaces_and_planes_without_its_record() {
+        let mut all = bodies();
+        all.push(("torus", crate::torus(Vec3::new(0.0, 0.0, 0.0), 10.0, 2.0).unwrap()));
+        for (what, body) in all {
+            let held = crate::Body::held(std::sync::Arc::new(Surfaced(body.clone())));
+            for f in 0..=body.face_count() {
+                let want = crate::surface_kind::face_surface(&body, f);
+                assert_eq!(crate::surface_kind::face_surface(&held, f), want, "{what}: face {f}");
+                assert_eq!(crate::surface_kind::face_surface_kind(&held, f), crate::face_surface_kind(&body, f), "{what}: face {f}");
+                assert_eq!(crate::FaceSurfaceKind::of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
+                assert_eq!(held.planar_face(f), body.planar_face(f), "{what}: face {f}");
+            }
+            for v in 0..=body.record().vertices.len() {
+                assert_eq!(held.vertex_point(v), body.vertex_point(v), "{what}: vertex {v}");
+                assert_eq!(held.vertex_tolerance(v), body.vertex_tolerance(v), "{what}: vertex {v}");
+            }
+            let probe = Vec3::new(3.0, -4.0, 5.0);
+            for e in 0..=body.edge_count() {
+                assert_eq!(held.edge_tolerance(e), body.edge_tolerance(e), "{what}: edge {e}");
+                let (h, b) = (held.edge_curve(e), body.edge_curve(e));
+                assert_eq!(h.is_some(), b.is_some(), "{what}: edge {e}");
+                if let (Some(h), Some(b)) = (h, b) {
+                    let [t0, t1] = b.interval();
+                    assert_eq!(h.interval(), [t0, t1], "{what}: edge {e}");
+                    assert_eq!(h.kind(), b.kind(), "{what}: edge {e}");
+                    for k in 0..=8 {
+                        let t = t0 + (t1 - t0) * f64::from(k) / 8.0;
+                        assert_eq!(h.point(t), b.point(t), "{what}: edge {e} at {t}");
+                        assert_eq!(h.tangent(t), b.tangent(t), "{what}: edge {e} at {t}");
+                    }
+                }
+                let distance = |b: &crate::Body| crate::curvature_comb::edge_distance(b, e, probe).unwrap();
+                assert_eq!(distance(&held), distance(&body), "{what}: edge {e}");
+                let middle = |b: &crate::Body| crate::curvature_comb::edge_middle(b, e).unwrap();
+                assert_eq!(middle(&held), middle(&body), "{what}: edge {e}");
+            }
+            let near = |b: &crate::Body| crate::curvature_comb::comb_edge_near(b, probe).unwrap();
+            assert_eq!(near(&held), near(&body), "{what}");
+            assert_eq!(held.tolerance().to_bits(), body.tolerance().to_bits(), "{what}");
+            assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");
+            assert_eq!(held.material_region_count(), body.record().material_regions().len(), "{what}");
+            assert_eq!(held.topology().shell_count(), body.record().shells.len(), "{what}");
+            assert_eq!(held.shell_count(), body.shell_count(), "{what}");
+            assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
+            // The circle an edge lies on is the same too (a straight edge's test for one reads
+            // the body's size, which the record gives when its kernel gives no box).
+            for e in 0..=body.edge_count() {
+                assert_eq!(crate::edge_circle(&held, e), crate::edge_circle(&body, e), "{what}: edge {e}");
+            }
         }
     }
 

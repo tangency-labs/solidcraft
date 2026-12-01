@@ -42,14 +42,15 @@ use std::collections::{HashMap, HashSet};
 
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
 use solidcore::blend::blend_corner::rollover::{
-    chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, seams_back,
-    RollOver, RollOverKind,
+    chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, RollOver,
+    RollOverKind,
 };
 use solidcore::blend::blend_corner::separate_ends::{
     plan as separate_end_plan, SectionKind, SeparateEndPlan,
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{BlendRefusal, NotBlendable, SetbackTooShortWhy};
+use solidcore::blend::chain_seams::{seam_turns_off_chain, seams_back, turn_seams, TurnedSeam};
 use solidcore::blend::chamfer_side::{faces_along, wedge_at_middle};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
@@ -574,6 +575,16 @@ pub fn session_refusal(
     e: SolidError,
     call: SessionCall,
 ) -> std::result::Result<SessionRefusal, SolidError> {
+    session_refusal_in(s, e, call, Names::of(s.target()))
+}
+
+/// [`session_refusal`] with its vertex named by its place in `names`.
+fn session_refusal_in(
+    s: &FilletSession<'_>,
+    e: SolidError,
+    call: SessionCall,
+    names: Names<'_>,
+) -> std::result::Result<SessionRefusal, SolidError> {
     let info = s.error_info();
     if let SolidError::BlendRefused {
         refusal: BlendRefusal::SetbackTooShort { vertex, least, why },
@@ -584,7 +595,7 @@ pub fn session_refusal(
             why,
             SetbackTooShortWhy::ConvexFill | SetbackTooShortWhy::ConcaveFill
         );
-        let vertex = s.target().vertex_list().iter().position(|&x| x == vertex);
+        let vertex = names.vertex(vertex);
         let refusal = Refusal::SetbackTooShort {
             vertex,
             least,
@@ -648,14 +659,15 @@ fn blend_failure(
     s: &FilletSession<'_>,
     e: SolidError,
     call: SessionCall,
+    names: Names<'_>,
 ) -> (Error, Option<EdgeId>) {
     if let SolidError::BlendRefused { refusal, .. } = &e {
-        if let Some(error) = refused(s.target(), refusal) {
+        if let Some(error) = refused(names, refusal) {
             return (crate::session::noted(&e, error), None);
         }
     }
     let (kind, operation, class) = (e.kind().code(), e.operation(), e.class());
-    let (error, edge) = match session_refusal(s, e, call) {
+    let (error, edge) = match session_refusal_in(s, e, call, names) {
         Ok(r) => (r.refusal.into(), r.edge),
         // a failure the kernel states in words says what the session noted of the step too
         Err(e) => (session_failure(s, &e).unwrap_or_else(|| status(e)), None),
@@ -702,7 +714,7 @@ fn narrowed(s: &FilletSession<'_>, error: Error) -> Error {
 /// the radius it is rounded at first; `None` for a note of another kind, one that gives no
 /// reason, or a failure `e` that is not the corners step's refusal (a later vertex's own
 /// failure, which an earlier vertex's note does not explain).
-fn turn_refusal(s: &FilletSession<'_>, e: &SolidError) -> Option<Error> {
+fn turn_refusal(s: &FilletSession<'_>, e: &SolidError, names: Names<'_>) -> Option<Error> {
     if !matches!(
         e,
         SolidError::BlendRefused {
@@ -736,10 +748,7 @@ fn turn_refusal(s: &FilletSession<'_>, e: &SolidError) -> Option<Error> {
                     ..
                 },
             ..
-        } => (
-            s.target().edge_list().iter().position(|&x| x == side_edge),
-            Some(least_radius),
-        ),
+        } => (names.edge(side_edge), Some(least_radius)),
         _ => (None, None),
     };
     Some(Error::TurnRefused {
@@ -751,12 +760,40 @@ fn turn_refusal(s: &FilletSession<'_>, e: &SolidError) -> Option<Error> {
     })
 }
 
+/// The lists a refusal names a body's edges and vertices by: each entity by its place.
+#[derive(Clone, Copy)]
+struct Names<'a> {
+    edges: &'a [EdgeId],
+    vertices: &'a [VertexId],
+}
+
+impl<'a> Names<'a> {
+    /// `b`'s own lists.
+    fn of(b: &'a Brep) -> Self {
+        Self {
+            edges: b.edge_list(),
+            vertices: b.vertex_list(),
+        }
+    }
+
+    /// `e`'s place; `None` for an edge the lists do not hold.
+    fn edge(self, e: EdgeId) -> Option<usize> {
+        self.edges.iter().position(|&x| x == e)
+    }
+
+    /// `v`'s place; `None` for a vertex the lists do not hold.
+    fn vertex(self, v: VertexId) -> Option<usize> {
+        self.vertices.iter().position(|&x| x == v)
+    }
+}
+
 /// The kernel's refusal of an edge, or of a corner's setback as too long, as the operation's,
-/// its entities by their indices in the session's body; `None` for an entity that body does
-/// not hold, and for a setback too short ([`session_refusal`]'s).
-fn refused(b: &Brep, refusal: &BlendRefusal) -> Option<Error> {
-    let edge = |e: EdgeId| b.edge_list().iter().position(|&x| x == e);
-    let vertex = |v: VertexId| b.vertex_list().iter().position(|&x| x == v);
+/// its entities by their places in `names` (the session's body, or the body a pass with a seam
+/// turn was given); `None` for an entity the lists do not hold, and for a setback too short
+/// ([`session_refusal`]'s).
+fn refused(names: Names<'_>, refusal: &BlendRefusal) -> Option<Error> {
+    let edge = |e: EdgeId| names.edge(e);
+    let vertex = |v: VertexId| names.vertex(v);
     Some(match *refusal {
         BlendRefusal::EdgeNotBlendable { edge: e, reason } => Error::EdgeNotBlendable {
             edge: edge(e)?,
@@ -1070,11 +1107,54 @@ struct Made {
 /// `StitchAndOrient`. A pass that made no face is [`Error::NoEffect`]; a set-back corner whose
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
+///
+/// Before the session, the seams of the cylinders beside the chain none of whose other edges
+/// meets it are turned into the widest gap the chain leaves ([`seam_turns_off_chain`],
+/// solidcore#3459); once the pass is stitched they are put back ([`seams_back`]). The turn and
+/// the pass run under [`Brep::with_rollback`]: a pass with a turn that is refused or fails
+/// leaves `b` as it was given (its topology, geometry and identities; its caches start again),
+/// and the session's refusals name entities by their places in that body: an entity only the
+/// turn made (a piece of an edge the turned seam split, away from the chain) is named by none,
+/// as any entity the body does not hold. `stopped` keeps what the turned pass noted: the
+/// chain's edges and vertices, whose identities the turn keeps. Only cylinders are turned: see
+/// `chain_seams`.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
     stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let turns = seam_turns_off_chain(k, b, p.edges)?;
+    if turns.is_empty() {
+        return pass_on(k, b, p, stopped, &[], None);
+    }
+    // a refusal names its entities by their places in the body as it was given, the one the
+    // caller has back, not in the turned one
+    let edges = b.edge_list().to_vec();
+    let vertices = b.vertex_list().to_vec();
+    let names = Names {
+        edges: &edges,
+        vertices: &vertices,
+    };
+    b.with_rollback(
+        |b| {
+            let turned = turn_seams(k, b, turns)?;
+            pass_on(k, b, p, stopped, &turned, Some(names))
+        },
+        |r| matches!(r, Ok(Ok(_))),
+    )
+}
+
+/// [`pass`] on `b` as it is, with the seams `turned` (none, or [`turn_seams`]'s) put back once
+/// the pass is stitched, and a refusal's entities named by their places in `names` (the body
+/// as [`pass`] was given it), or with none, in the session's body.
+fn pass_on(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    turned: &[TurnedSeam],
+    names: Option<Names<'_>>,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     let before = face_set(b);
     let mut fit_edge = None;
@@ -1114,7 +1194,9 @@ fn pass(
             .map(|()| Ok(Vec::new()));
         // a swept turn the corners step refused, with the kernel's reason
         let refused_turn = match &step {
-            Err(e) if p.turn == Turn::Swept && prepared_ok => turn_refusal(&s, e),
+            Err(e) if p.turn == Turn::Swept && prepared_ok => {
+                turn_refusal(&s, e, names.unwrap_or_else(|| Names::of(s.target())))
+            }
             _ => None,
         };
         stopped.roll_overs = s.roll_overs().to_vec();
@@ -1145,7 +1227,8 @@ fn pass(
                         stopped.mitred = s.mitred_edges();
                     }
                     stopped.crossing = s.bands_crossing_past_ends().to_vec();
-                    let (error, edge) = blend_failure(&s, e, call);
+                    let names = names.unwrap_or_else(|| Names::of(s.target()));
+                    let (error, edge) = blend_failure(&s, e, call, names);
                     fit_edge = edge;
                     Ok(Err(Refused::Error(error)))
                 }
@@ -1155,7 +1238,8 @@ fn pass(
                 if let Some(why) = refused_turn {
                     Ok(Err(Refused::Error(crate::session::noted(&e, why))))
                 } else {
-                    let (error, edge) = blend_failure(&s, e, call);
+                    let names = names.unwrap_or_else(|| Names::of(s.target()));
+                    let (error, edge) = blend_failure(&s, e, call, names);
                     fit_edge = edge;
                     Ok(Err(Refused::Error(error)))
                 }
@@ -1179,6 +1263,10 @@ fn pass(
     b.refresh_cached_topology();
     if let Err(e) = stitched {
         return Ok(Err(Refused::Error(status(e))));
+    }
+    if !turned.is_empty() {
+        seams_back(k, b, turned)?;
+        b.refresh_cached_topology();
     }
     let faces: Vec<FaceId> = b
         .face_list()
@@ -1335,7 +1423,7 @@ fn separated_end_passes(
         Ok(SeparateEndPlan::Ends(groups)) => groups,
         Err(e) => {
             let error = match &e {
-                SolidError::BlendRefused { refusal, .. } => refused(b, refusal),
+                SolidError::BlendRefused { refusal, .. } => refused(Names::of(b), refusal),
                 _ => failure(&e),
             };
             return match error {
