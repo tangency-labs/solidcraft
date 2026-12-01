@@ -118,5 +118,12 @@
   "prefs.wheel_trackpad": "Rotiță și trackpad",
   "prefs.zoom_stop_at_model": "Oprește zoomul la model",
   "prefs.zoom_stop_at_model_tip": "Mouse-ul 3D și aplicația dispozitivului fac zoom spre suprafața din mijlocul vizualizării; zoomul prin tragere păstrează punctul unde a început tragerea. Dezactivat: zoomul poate trece prin model. Rotița și ciupirea folosesc separat Zoom spre cursor",
-  "prefs.zoom_toward_cursor": "Zoom spre cursor"
+  "prefs.zoom_toward_cursor": "Zoom spre cursor",
+  "ui.colour_vision": "Vederea culorilor",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Mod",
+  "ui.colour_vision_off": "Dezactivat",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Temă"
 }

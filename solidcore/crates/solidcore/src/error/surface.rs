@@ -441,6 +441,12 @@ pub enum SurfaceFailure {
     /// The offset surface given has a base that is an offset surface whose own base is an
     /// offset surface: offsets nest one deep at most. [`ErrorKind::InvalidInput`].
     OffsetNestedTooDeep,
+    /// The planar maximum's UV rectangle has non-finite or reversed bounds.
+    /// [`ErrorKind::InvalidInput`].
+    PlanarMaximumDomainInvalid,
+    /// A corner distance in a planar maximum is not finite.
+    /// [`ErrorKind::InvalidInput`].
+    PlanarMaximumDistanceNotFinite,
     /// The solve operation asked for is not one the routine takes (a plane's fast drop
     /// takes minimize, normalize and intersect). [`ErrorKind::InvalidInput`].
     OperationNotTaken,
@@ -832,6 +838,8 @@ impl SurfaceFailure {
             | Self::InvalidValue(_)
             | Self::LineDirectionZero
             | Self::NormalsCancel
+            | Self::PlanarMaximumDomainInvalid
+            | Self::PlanarMaximumDistanceNotFinite
             | Self::RecordDoesNotRebuild => SM_ERR_INVALID_INPUT,
             Self::OffSurface(_) | Self::PointOffSurface => SM_ERR_NOT_WITHIN_TOLERANCE,
             Self::OutsideDomain(_) | Self::PointOutsideSweep => SM_ERR_OUTSIDE_OF_DOMAIN,
@@ -887,6 +895,8 @@ impl SurfaceFailure {
             | Self::NodeNotSurfaceNode
             | Self::OffsetNestedTooDeep
             | Self::OperationNotTaken
+            | Self::PlanarMaximumDomainInvalid
+            | Self::PlanarMaximumDistanceNotFinite
             | Self::ParameterOutsideInterval { .. }
             | Self::RadiusNotPositive
             | Self::RecordDoesNotRebuild
@@ -1201,6 +1211,8 @@ impl core::fmt::Display for SurfaceFailure {
             }
             Self::NurbNotMade => f.write_str("the surface's NURB form could not be made"),
             Self::OffsetNestedTooDeep => f.write_str("the base of the offset surface's base is an offset surface"),
+            Self::PlanarMaximumDomainInvalid => f.write_str("invalid planar UV domain"),
+            Self::PlanarMaximumDistanceNotFinite => f.write_str("nonfinite planar distance"),
             Self::OperationNotTaken => {
                 f.write_str("the solve operation is not one the routine takes")
             }

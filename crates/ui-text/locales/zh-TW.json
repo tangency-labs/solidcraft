@@ -1,4 +1,5 @@
 {
+  "policy.set_by_organization": "由您的組織設置",
   "prefs.anti_aliasing_amd_dx12": "由於啟動檢查在啟用多重採樣時未繪製任何內容，而在1×時通過了檢查，抗鋸齒已設為1×。您可以在上方選擇其他設置；重啟後若檢查通過，該設置將生效。",
   "prefs.appearance.colour_vision_help": "更改具有含義的顏色：草圖狀態、座標軸、折彎、分析和圖標。",
   "prefs.appearance.interface_scale": "界面縮放",
@@ -206,5 +207,12 @@
   "prefs.windows_smooth_window_drag_help": "透過標題列拖曳視窗時，SolidCraft 不會繪製任何內容，視窗會平順地跟隨指標。動畫和進度會暫停，直到放開為止。關閉時：拖曳期間 SolidCraft 會繼續繪製，視窗可能移動不平順。",
   "prefs.zoom_stop_at_model": "縮放到模型表面時停止",
   "prefs.zoom_stop_at_model_tip": "3D 游標和設備應用向視圖中央的表面縮放；拖動縮放固定拖動開始時的點。關閉後可穿過模型。滾輪和捏合手勢單獨使用向游標縮放設置",
-  "prefs.zoom_toward_cursor": "朝游標縮放"
+  "prefs.zoom_toward_cursor": "朝游標縮放",
+  "ui.colour_vision": "色覺",
+  "ui.colour_vision_deutan": "綠色覺異常（Deutan）",
+  "ui.colour_vision_mode": "模式",
+  "ui.colour_vision_off": "關閉",
+  "ui.colour_vision_protan": "紅色覺異常（Protan）",
+  "ui.colour_vision_tritan": "藍色覺異常（Tritan）",
+  "ui.theme": "主題"
 }

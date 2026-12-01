@@ -68,16 +68,44 @@ fn pairs(text: &str) -> Vec<(i32, String)> {
     parse_pairs(text).pairs
 }
 
+/// Millimetres per drawing unit for every `$INSUNITS` code the DXF reference lists. 0
+/// (unitless) is taken as millimetres; a code the reference does not list is `None`.
+fn insunits_mm(code: i32) -> Option<f64> {
+    const US_SURVEY_FOOT: f64 = 1_200_000.0 / 3937.0;
+    Some(match code {
+        0 | 4 => 1.0,
+        1 => 25.4,
+        2 => 304.8,
+        3 => 1_609_344.0,
+        5 => 10.0,
+        6 => 1000.0,
+        7 => 1e6,
+        8 => 25.4e-6,
+        9 => 0.0254,
+        10 => 914.4,
+        11 => 1e-7,
+        12 => 1e-6,
+        13 => 1e-3,
+        14 => 100.0,
+        15 => 1e4,
+        16 => 1e5,
+        17 => 1e12,
+        // The astronomical unit (IAU 2012), the Julian light year and the parsec, in millimetres.
+        18 => 149_597_870_700_000.0,
+        19 => 9.460_730_472_580_8e18,
+        20 => 3.085_677_581_491_367e19,
+        21 => US_SURVEY_FOOT,
+        22 => US_SURVEY_FOOT / 12.0,
+        23 => US_SURVEY_FOOT * 3.0,
+        24 => US_SURVEY_FOOT * 5280.0,
+        _ => return None,
+    })
+}
+
 fn units_scale(p: &[(i32, String)]) -> f64 {
-    // $INSUNITS: 1 in, 2 ft, 4 mm, 5 cm, 6 m, 0 unitless (taken as mm).
+    // $INSUNITS; a missing or unlisted code is taken as millimetres.
     let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS");
-    match i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()) {
-        Some(1) => 25.4,
-        Some(2) => 304.8,
-        Some(5) => 10.0,
-        Some(6) => 1000.0,
-        _ => 1.0,
-    }
+    i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()).and_then(insunits_mm).unwrap_or(1.0)
 }
 
 #[derive(Default)]
@@ -322,9 +350,8 @@ fn layered_units_scale(p: &[(i32, String)]) -> Result<f64> {
         let Some((70, value)) = header.get(index + 1) else {
             return Err(IoError::Invalid("invalid DXF INSUNITS field".into()));
         };
-        match value.parse::<i16>() {
-            Ok(0 | 1 | 2 | 4 | 5 | 6) => {}
-            _ => return Err(IoError::Invalid("not supported yet: this DXF INSUNITS value".into())),
+        if value.parse::<i16>().ok().and_then(|code| insunits_mm(i32::from(code))).is_none() {
+            return Err(IoError::Invalid("this DXF INSUNITS value is not a unit the DXF reference lists".into()));
         }
     }
     // The existing helper owns the actual conversion factors; missing or
@@ -559,9 +586,18 @@ fn layered_polyline(entity: &Ent, k: f64, linetype: DxfLinetype, bytes: &mut usi
     // file counters before scanning values to select either representation.
     layered_array_budget::<Vec2>(count, bytes, work)?;
     let nonzero_bulge = entity.f.iter().any(|(code, value)| *code == 42 && *value != 0.0);
-    if flags == 129 || nonzero_bulge {
-        if !matches!(flags, 128 | 129) {
-            return Err(IoError::Invalid("not supported yet: bulged/closed DXF polyline requires flag128/129".into()));
+    // Flag 128 (the linetype pattern runs on through the vertices) matters only for a patterned
+    // linetype. On a continuous layer, a closed (flag 1) or bulged polyline without it is the
+    // same drawing, so it reads as flag 128/129 does.
+    let continuous = linetype == DxfLinetype::Continuous;
+    if flags & !129 != 0 {
+        return Err(IoError::Invalid("invalid layered DXF polyline flags".into()));
+    }
+    if flags & 1 == 1 || nonzero_bulge {
+        if flags & 128 == 0 && !continuous {
+            return Err(IoError::Invalid(
+                "not supported yet: a patterned DXF polyline whose dashes restart at every vertex (flag 128 not set)".into(),
+            ));
         }
         layered_array_count(entity, 10, count)?;
         layered_array_count(entity, 20, count)?;
@@ -578,13 +614,13 @@ fn layered_polyline(entity: &Ent, k: f64, linetype: DxfLinetype, bytes: &mut usi
             .checked_add(extra)
             .filter(|total| *total <= MAX_DRAWING_BYTES)
             .ok_or_else(|| IoError::Invalid("layered DXF geometry byte budget exceeded".into()))?;
-        let closed = flags == 129;
+        let closed = flags & 1 == 1;
         return Ok(DxfShape::BulgedPolyline { vertices: layered_bulged_vertices(entity, count, k, closed)?, closed });
     }
     // All-zero/open records keep the prior Polyline representation and flags.
     // Its wire cannot retain the original variant or signed-zero bulge bits.
-    if flags != 128 && !(flags == 0 && linetype == DxfLinetype::Continuous) {
-        return Err(IoError::Invalid("not supported yet: closed DXF polyline or unrepresented per-segment dash restart".into()));
+    if flags != 128 && !(flags == 0 && continuous) {
+        return Err(IoError::Invalid("not supported yet: a patterned DXF polyline whose dashes restart at every vertex (flag 128 not set)".into()));
     }
     layered_array_count(entity, 10, count)?;
     layered_array_count(entity, 20, count)?;
@@ -680,11 +716,29 @@ fn layered_bulged_vertices(entity: &Ent, count: usize, k: f64, closed: bool) -> 
 
 fn layered_spline(entity: &Ent, k: f64, bytes: &mut usize, work: &mut usize) -> Result<DxfShape> {
     let degree = layered_count(entity, 71, 1, MAX_BEZIER_DEGREE)?;
+    if layered_number(entity, 73)?.unwrap_or(0.0) == 0.0 && layered_number(entity, 74)?.is_some_and(|fit| fit > 0.0) {
+        return Err(IoError::Invalid("not supported yet: a DXF spline given by fit points only, without control points".into()));
+    }
     let controls = layered_count(entity, 73, degree + 1, MAX_ENTITIES)?;
     let knots = layered_count(entity, 72, 1, MAX_ENTITIES)?;
     let flags = layered_count(entity, 70, 0, 31)?;
-    if !matches!(flags, 0 | 4 | 8 | 12) || layered_number(entity, 74)?.unwrap_or(0.0) != 0.0 {
-        return Err(IoError::Invalid("not supported yet: closed/periodic/linear/fit-point DXF spline".into()));
+    // The degree, knots, control points and weights give the curve. The closed, periodic, planar
+    // and linear flags describe that curve. Fit points, tangents and tolerances are what it was
+    // made from, so they are read past. A spline given only by fit points has no curve here
+    // (`layered_count` on 73 refuses it).
+    let fit = layered_number(entity, 74)?.unwrap_or(0.0);
+    if !(fit >= 0.0 && fit.fract() == 0.0 && fit <= MAX_ENTITIES as f64) {
+        return Err(IoError::Invalid("invalid layered DXF spline fit point count".into()));
+    }
+    // Read past, but only when it is whole: as many fit points as said, each tangent with both
+    // components or none.
+    layered_array_count(entity, 11, fit as usize)?;
+    layered_array_count(entity, 21, fit as usize)?;
+    for (x, y) in [(12, 22), (13, 23)] {
+        let (nx, ny) = (entity.f.iter().filter(|(code, _)| *code == x).count(), entity.f.iter().filter(|(code, _)| *code == y).count());
+        if nx > 1 || nx != ny || entity.s.iter().any(|(code, _)| *code == x || *code == y) {
+            return Err(IoError::Invalid("invalid layered DXF spline end tangent".into()));
+        }
     }
     if controls.checked_add(degree).and_then(|n| n.checked_add(1)) != Some(knots) {
         return Err(IoError::Invalid("invalid layered DXF spline knot/control count".into()));
@@ -704,36 +758,29 @@ fn layered_spline(entity: &Ent, k: f64, bytes: &mut usize, work: &mut usize) -> 
     if rational {
         layered_array_budget::<f64>(controls, bytes, work)?;
     }
-    // The current DxfShape contract is a clamped B-spline. Validate its knot
-    // domain and multiplicities on borrowed values before allocating copies.
-    let first = entity.get(40).ok_or_else(|| IoError::Invalid("missing spline start knot".into()))?;
-    let last = entity
-        .f
-        .iter()
-        .rev()
-        .find(|(code, _)| *code == 40)
-        .map(|(_, value)| *value)
-        .ok_or_else(|| IoError::Invalid("missing spline end knot".into()))?;
-    if first >= last {
+    // The current DxfShape contract is a clamped B-spline over the knot domain
+    // [knot[degree], knot[controls]]. Validate the domain and multiplicities on
+    // borrowed values before allocating copies.
+    let knot_at = |at: usize| entity.f.iter().filter(|(code, _)| *code == 40).nth(at).map(|(_, value)| *value);
+    let lo = knot_at(degree).ok_or_else(|| IoError::Invalid("missing spline start knot".into()))?;
+    let hi = knot_at(controls).ok_or_else(|| IoError::Invalid("missing spline end knot".into()))?;
+    if lo >= hi {
         return Err(IoError::Invalid("empty DXF spline knot domain".into()));
     }
     let mut previous = None;
     let mut repeats = 0usize;
+    let mut clamped = true;
     for (index, value) in entity.f.iter().filter(|(code, _)| *code == 40).map(|(_, value)| *value).enumerate() {
         if previous.is_some_and(|old| old > value) {
             return Err(IoError::Invalid("decreasing DXF spline knots".into()));
         }
         if index <= degree {
-            if value != first {
-                return Err(IoError::Invalid("not supported yet: unclamped DXF spline start".into()));
-            }
+            clamped &= value == lo;
         } else if index >= controls {
-            if value != last {
-                return Err(IoError::Invalid("not supported yet: unclamped DXF spline end".into()));
-            }
+            clamped &= value == hi;
         } else {
             repeats = if previous == Some(value) { repeats + 1 } else { 1 };
-            if value <= first || value >= last || repeats > degree {
+            if value <= lo || value >= hi || repeats > degree {
                 return Err(IoError::Invalid("not supported yet: excess DXF spline knot multiplicity".into()));
             }
         }
@@ -742,8 +789,30 @@ fn layered_spline(entity: &Ent, k: f64, bytes: &mut usize, work: &mut usize) -> 
     let ctrl = layered_points(entity, controls, k)?;
     let knot_values = layered_values(entity, 40, knots)?;
     let weights = if rational { Some(layered_values(entity, 41, controls)?) } else { None };
+    // An unclamped (open or periodic) knot vector is clamped to its domain by knot insertion:
+    // the same curve, exact up to rounding.
+    let (knot_values, ctrl, weights) =
+        if clamped { (knot_values, ctrl, weights) } else { clamp_spline(degree, &knot_values, &ctrl, weights.as_deref(), work)? };
     // degree was checked against MAX_BEZIER_DEGREE (9), not clamped to7.
     Ok(DxfShape::Spline { degree: degree as u8, knots: knot_values, ctrl, weights })
+}
+
+/// The B-spline clamped to its domain (`crate::dxf_out::clamped_spline`), its work charged first.
+fn clamp_spline(
+    degree: usize,
+    knots: &[f64],
+    ctrl: &[Vec2],
+    weights: Option<&[f64]>,
+    work: &mut usize,
+) -> Result<(Vec<f64>, Vec<Vec2>, Option<Vec<f64>>)> {
+    // Each of at most 2·degree insertions touches at most degree + 1 control points.
+    *work = degree
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(degree + 1))
+        .and_then(|n| work.checked_add(n))
+        .filter(|n| *n <= MAX_WORK)
+        .ok_or_else(|| IoError::Invalid("the layered DXF drawing is too complex".into()))?;
+    crate::dxf_out::clamped_spline(degree, knots, ctrl, weights)
 }
 
 /// Exact parameter storage for the existing DxfShape::Ellipse contract.
@@ -862,7 +931,9 @@ fn layered_entity_fields(entity: &Ent) -> Result<()> {
             "ELLIPSE" => matches!(code, 10 | 20 | 11 | 21 | 40 | 41 | 42),
             "ARC" => matches!(code, 10 | 20 | 40 | 50 | 51),
             "LWPOLYLINE" => matches!(code, 10 | 20 | 38 | 42 | 43 | 70 | 90),
-            "SPLINE" => matches!(code, 10 | 20 | 40 | 41 | 70 | 71 | 72 | 73 | 74),
+            // Fit points (11/21), end tangents (12/22, 13/23) and tolerances (42-44) are what
+            // the curve was made from; they are read past.
+            "SPLINE" => matches!(code, 10 | 20 | 11 | 21 | 12 | 22 | 32 | 13 | 23 | 33 | 40 | 41 | 42 | 43 | 44 | 70 | 71 | 72 | 73 | 74),
             _ => false,
         };
         if geometry || matches!(code, 5 | 8 | 30 | 31 | 39 | 67 | 100 | 210 | 220 | 230 | 330 | 370) {
@@ -2223,7 +2294,16 @@ mod tests {
             let file = read_dxf_file(&text).unwrap();
             assert_eq!(file.entities()[0].geometry(), &DxfShape::Circle { c: Vec2::new(millimetres, 0.0), r: millimetres });
         }
-        for value in ["3", "7", "1.0", "nan", "32768"] {
+        // Every other unit the DXF reference lists reads too, in the layered reader and the sketch
+        // import; codes the reference does not list are still refused.
+        for (unit, millimetres) in [("3", 1_609_344.0), ("7", 1e6), ("9", 0.0254), ("13", 1e-3), ("21", 1_200_000.0 / 3937.0)] {
+            let text = format!(
+                "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{unit}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n10\n1\n20\n0\n40\n1\n0\nENDSEC\n0\nEOF\n"
+            );
+            assert_eq!(read_dxf_file(&text).unwrap().entities()[0].geometry(), &DxfShape::Circle { c: Vec2::new(millimetres, 0.0), r: millimetres });
+            assert_eq!(read_dxf(&text).unwrap(), vec![Geom2::Circle(Vec2::new(millimetres, 0.0), millimetres)], "{unit}");
+        }
+        for value in ["25", "-1", "1.0", "nan", "32768"] {
             let text = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{value}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n");
             assert!(read_dxf_file(&text).is_err(), "{value}");
         }
@@ -2596,6 +2676,35 @@ mod tests {
         }
     }
 
+    /// A sketch takes MTEXT's text, not its formatting codes; TEXT keeps its backslashes.
+    #[test]
+    fn sketch_import_reads_formatted_mtext_as_its_text() {
+        let mtext = |value: &str| {
+            format!(
+                "0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n1\n20\n2\n40\n3\n1\n{value}\n0\nTEXT\n10\n0\n20\n0\n40\n1\n1\n{value}\n0\nENDSEC\n0\nEOF\n"
+            )
+        };
+        let texts = |value: &str| -> Vec<String> {
+            read_dxf(&mtext(value)).unwrap().into_iter().filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text) } else { None }).collect()
+        };
+        assert_eq!(
+            texts("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d"),
+            vec!["Hello x/y\n50\u{b0}".to_string(), "{\\fArial|b1;Hello} \\Sx^y;\n50%%d".to_string()]
+        );
+        // A code the decoder does not take is left as it was read before.
+        assert_eq!(texts("\\Hbad\\Pnext")[0], "\\Hbad\nnext");
+        // The layered reader reads the same text.
+        let file = read_dxf_file(
+            &mtext("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d").replace("0\nTEXT\n10\n0\n20\n0\n40\n1\n1\n{\\fArial|b1;Hello} \\Sx^y;\\P50%%d\n", ""),
+        )
+        .unwrap();
+        assert!(
+            matches!(file.entities()[0].geometry(), DxfShape::Text { text, .. } | DxfShape::AlignedText { text, .. } if text == "Hello x/y\n50\u{b0}"),
+            "{:?}",
+            file.entities()[0].geometry()
+        );
+    }
+
     #[test]
     fn existing_input_byte_cap_is_inclusive_before_parsing() {
         let prefix = "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n999\n";
@@ -2758,10 +2867,11 @@ mod tests {
             ("72\n6\n", "72\n7\n"),
             ("73\n3\n", "73\n2\n"),
             ("72\n6\n", "72\n6\n72\n6\n"),
-            ("70\n12\n", "70\n13\n"),
-            ("70\n12\n", "70\n14\n"),
-            ("70\n12\n", "70\n28\n"),
+            // Closed (13), periodic (14) and linear (28) flags used to be refused;
+            // the knots and controls give the curve, so they are read now (see
+            // `layered_splines_read_closed_periodic_unclamped_and_fitted_forms`).
             ("70\n12\n", ""),
+            ("74\n0\n", "74\n0\n12\n1\n22\n1\n12\n2\n22\n2\n"),
             ("74\n0\n", "74\n1\n"),
             ("41\n0.5\n", "41\n0\n"),
             ("41\n0.5\n", "41\n-1\n"),
@@ -2782,16 +2892,73 @@ mod tests {
     #[test]
     fn layered_spline_refuses_decreasing_unclamped_empty_or_excess_endpoint_knots() {
         let text = original_rational_spline_input();
+        // The unclamped start (2,2,3,...) and end (...,5,5,6) used to be refused;
+        // they are clamped to their domain now (`layered_splines_read_closed_periodic_unclamped_and_fitted_forms`).
         for knots in [
             "40\n2\n40\n1\n40\n2\n40\n5\n40\n5\n40\n5\n",
-            "40\n2\n40\n2\n40\n3\n40\n5\n40\n5\n40\n5\n",
-            "40\n2\n40\n2\n40\n2\n40\n5\n40\n5\n40\n6\n",
             "40\n2\n40\n2\n40\n2\n40\n2\n40\n2\n40\n2\n",
             "40\nnan\n40\n2\n40\n2\n40\n5\n40\n5\n40\n5\n",
         ] {
             let changed = text.replacen("40\n2\n40\n2\n40\n2\n40\n5\n40\n5\n40\n5\n", knots, 1);
             assert!(read_dxf_file(&changed).is_err());
         }
+    }
+
+    #[test]
+    fn layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128() {
+        // The slot of `round_trip_and_polyline_bulges`, flag 1 (closed) without 128, in inches.
+        let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n4\n70\n1\n10\n0\n20\n0\n10\n2\n20\n0\n42\n1\n10\n2\n20\n1\n10\n0\n20\n1\n42\n1\n0\nENDSEC\n0\nEOF\n";
+        let file = read_dxf_file(dxf).unwrap();
+        let v = |x: f64, y: f64, bulge: f64| crate::DxfVertex { at: Vec2::new(x * 25.4, y * 25.4), bulge };
+        assert_eq!(
+            file.entities()[0].geometry(),
+            &DxfShape::BulgedPolyline { vertices: vec![v(0.0, 0.0, 0.0), v(2.0, 0.0, 1.0), v(2.0, 1.0, 0.0), v(0.0, 1.0, 1.0)], closed: true }
+        );
+        // Open with a bulge, flag 0; and closed without bulges.
+        let open = dxf.replacen("70\n1\n10", "70\n0\n10", 1).replacen("42\n1\n0\nENDSEC", "0\nENDSEC", 1);
+        assert!(matches!(read_dxf_file(&open).unwrap().entities()[0].geometry(), DxfShape::BulgedPolyline { closed: false, .. }));
+        let square = dxf.replace("42\n1\n", "");
+        assert!(
+            matches!(read_dxf_file(&square).unwrap().entities()[0].geometry(), DxfShape::BulgedPolyline { closed: true, vertices } if vertices.len() == 4)
+        );
+        // Flags other than 1 and 128 are not polyline flags.
+        assert!(read_dxf_file(&dxf.replacen("70\n1\n10", "70\n3\n10", 1)).unwrap_err().to_string().contains("flags"));
+    }
+
+    #[test]
+    fn layered_splines_read_closed_periodic_unclamped_and_fitted_forms() {
+        // A uniform quadratic B-spline over (0,0), (2,2), (4,0) with knots 0..5 has the domain
+        // [2, 3]; on it the curve is the Bezier arc from the midpoint of the first leg over (2,2)
+        // to the midpoint of the second: controls (1,1), (2,2), (3,1), knots 2,2,2,3,3,3.
+        let open = |flags: &str, extra: &str| {
+            format!(
+                "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n{flags}\n71\n2\n72\n6\n73\n3\n{extra}40\n0\n40\n1\n40\n2\n40\n3\n40\n4\n40\n5\n10\n0\n20\n0\n10\n2\n20\n2\n10\n4\n20\n0\n0\nENDSEC\n0\nEOF\n"
+            )
+        };
+        for (flags, extra) in [
+            ("8", "74\n0\n"),
+            ("11", ""),
+            ("10", ""),
+            ("24", ""),
+            ("8", "74\n2\n11\n1\n21\n1\n11\n3\n21\n1\n12\n1\n22\n1\n13\n1\n23\n-1\n42\n1e-10\n43\n1e-10\n44\n1e-10\n"),
+        ] {
+            let file = read_dxf_file(&open(flags, extra)).unwrap_or_else(|e| panic!("{flags} {extra}: {e}"));
+            let DxfShape::Spline { degree: 2, knots, ctrl, weights: None } = file.entities()[0].geometry() else {
+                panic!("{:?}", file.entities()[0].geometry())
+            };
+            assert_eq!(knots, &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0], "{flags}");
+            let want = [Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0), Vec2::new(3.0, 1.0)];
+            assert!(ctrl.len() == 3 && ctrl.iter().zip(want).all(|(a, b)| a.dist(b) < 1e-12), "{flags}: {ctrl:?}");
+        }
+        // Rational: the weights come along (equal weights stay equal; the curve is the same).
+        let rational = open("12", "").replace("10\n0\n20\n0\n", "41\n2\n41\n2\n41\n2\n10\n0\n20\n0\n");
+        let file = read_dxf_file(&rational).unwrap();
+        let DxfShape::Spline { ctrl, weights: Some(w), .. } = file.entities()[0].geometry() else { panic!() };
+        assert!(w.iter().all(|w| (w - 2.0).abs() < 1e-12) && ctrl[0].dist(Vec2::new(1.0, 1.0)) < 1e-12, "{w:?} {ctrl:?}");
+        // A spline given by fit points only has no control points to read.
+        let fitted =
+            "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n8\n71\n3\n72\n0\n73\n0\n74\n3\n11\n0\n21\n0\n11\n1\n21\n1\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        assert!(read_dxf_file(fitted).unwrap_err().to_string().contains("fit points only"));
     }
 
     #[test]
@@ -3509,7 +3676,9 @@ mod tests {
                     closed: true
                 }
             );
-            assert!(read_dxf_file(&text.replacen("70\n129\n", "70\n1\n", 1)).is_err());
+            // Flag 1 without 128 used to be refused. On a continuous layer it is the same drawing
+            // as 129 (`layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128`).
+            assert_eq!(read_dxf_file(&text.replacen("70\n129\n", "70\n1\n", 1)).unwrap().entities()[0].geometry(), file.entities()[0].geometry());
             assert!(read_dxf_file(&text.replacen("70\n129\n", "70\n128\n", 1)).is_err());
             assert!(read_dxf_file(&text.replacen("10\n2\n", "10\n-2\n", 1)).is_err());
         }
@@ -3564,9 +3733,9 @@ mod tests {
             ("90\n2\n", "90\n2\n90\n2\n"),
             ("90\n2\n", "90\n2.0000000000000001\n"),
             ("90\n2\n", "90\n2147483648\n"),
+            // Flags 0 and 1 used to be refused. On this continuous layer they read now
+            // (`layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128`).
             ("70\n128\n", ""),
-            ("70\n128\n", "70\n0\n"),
-            ("70\n128\n", "70\n1\n"),
             ("70\n128\n", "70\n130\n"),
             ("70\n128\n", "70\n128\n70\n128\n"),
             ("70\n128\n", "70\n128.0000000000000001\n"),
@@ -3816,6 +3985,22 @@ mod tests {
                 Geom2::Point(Vec2::new(8.0, 9.0))
             ]
         );
+    }
+
+    #[test]
+    fn source_polyline_projection_charges_even_coincident_segments() {
+        for closed in [false, true] {
+            let text = format!(
+                "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n3\n70\n{}\n10\n0\n20\n0\n10\n0\n20\n0\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n",
+                usize::from(closed)
+            );
+            let mut file = read_dxf_file_with_profile(&text, DxfReadProfile::SketchImport).unwrap();
+            let cost = 1 + if closed { 3 } else { 2 };
+            file.set_source_work(MAX_WORK - cost);
+            assert!(file.sketch_geometry().unwrap().is_empty());
+            file.set_source_work(MAX_WORK - cost + 1);
+            assert!(file.sketch_geometry().unwrap_err().to_string().contains("too complex"));
+        }
     }
 
     #[test]
