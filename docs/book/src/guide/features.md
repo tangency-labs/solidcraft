@@ -464,12 +464,19 @@ can still have its hole rim rounded on its own. **Between faces** keeps only the
 ends, even when a tangent edge continues beyond them. Editing the fillet shows the saved edges.
 For a variable or spline radius, turn off **Between faces** and pick an edge to set the start point.
 
+For a chamfer that changes size along one straight outside edge, choose **Variable Distance**
+in the Chamfer dialog. Set the distances at 0% and 100%, then add points between them.
+For example, 1 mm at both ends and 3 mm at 50% makes the chamfer widest at the middle.
+The distances change linearly between points by default. Turn on **Smooth** for a cubic
+curve that still goes through every point and keeps the distances positive between them.
+Choose **Two Distances** to set each side independently. The edge must have square ends;
+partial edges and zero distances are not supported.
+
 For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces share a 40 mm edge.
 
 ```json
 {"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
 ```
-
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
 **Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
 the tangent plane and the curvature of each face along the join. Where the round meets
