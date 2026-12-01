@@ -1097,14 +1097,34 @@ fn strict_may_name_another_problem_first_and_refuses_ignored_wrong_types() {
     }
     for (id, p) in [
         ("joint.limits", json!({"joint": "Hinge", "limits": [5]})),
-        ("joint.limits", json!({"joint": "Hinge", "index": "0", "min": 1, "max": 2})),
         ("joint.solve", json!({"quiet": "yes"})),
-        // `link: "x"` is no longer here: a text that is no number was given, so the handler refuses
-        // it naming `link` (it used to read it as left out), as strict does.
         ("joint.delete", json!({"joint": "Hinge", "origin": 5})),
     ] {
         let works = |level| hinged(level).execute(id, &p).is_ok();
         assert!(works(ParamCheck::Off) && !works(ParamCheck::Strict), "{id} {p}");
+    }
+}
+
+/// `joint.delete` reads `link` before `joint`, so a `link` that is no number is read and refused
+/// naming the key, in every check level: it is not an ignored key that only strict refuses.
+#[test]
+fn a_motion_link_that_is_no_number_is_refused_at_every_level() {
+    // Every number given as a text is refused the same way, whatever it spells.
+    for (id, p) in [
+        ("joint.limits", json!({"joint": "Hinge", "index": "0", "min": 1, "max": 2})),
+        ("joint.motion_link", json!({"a": "G1", "b": "X", "ratio": 1, "ia": "0"})),
+    ] {
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let mut session = if id == "joint.limits" { hinged(level) } else { rig(level) };
+            let e = session.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("invalid parameters") && e.contains(id), "{level:?} {id} {p}: {e}");
+        }
+    }
+    for link in [json!("x"), json!("0")] {
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let error = hinged(level).execute("joint.delete", &json!({"joint": "Hinge", "link": link.clone()})).err().map(|e| e.to_string());
+            assert!(error.as_deref().is_some_and(|e| e.contains("`link`") && e.contains("joint.delete")), "{level:?} {link}: {error:?}");
+        }
     }
 }
 
@@ -1976,7 +1996,6 @@ fn strict_refuses_wrong_types_the_handlers_ignore_in_the_rest() {
         ("joint.origin", json!({"occurrence": "Base", "point": [0, 0, 0], "name": 5})),
         ("joint.origin", json!({"occurrence": "Base", "point": [0, 0, 0], "z": "up"})),
         ("joint.reach", json!({"occurrence": "G2", "point": [30, 20, 0], "quiet": "yes"})),
-        ("joint.motion_link", json!({"a": "G1", "b": "X", "ratio": 1, "ia": "0"})),
         ("joint.gear", json!({"a": "G1", "b": "G2", "ra": 10, "rb": 20, "reverse": "no"})),
         ("joint.rack_pinion", json!({"a": "P", "b": "Rack", "radius": 10, "quiet": 1})),
         ("joint.screw", json!({"joint": "Nut", "pitch": 2, "reverse": "x"})),

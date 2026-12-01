@@ -89,7 +89,7 @@ fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => bool_(p, "flip").ok_or_else(|| bad(cmd, "`flip` must be true or false"))?,
     };
     let ignore = string_list(cmd, p, "ignore")?;
-    let pick = crate::params::opt_vec3(cmd, p, "edge")?.ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a circular edge"))?;
+    let pick = crate::params::opt_vec3_or_other(cmd, p, "edge")?.ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a circular edge"))?;
     let st = s.world_state()?;
     if st.bodies.len() > MAX_BODIES {
         return Err(bad(cmd, format!("at most {MAX_BODIES} bodies")));

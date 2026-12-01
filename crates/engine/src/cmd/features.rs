@@ -2150,7 +2150,7 @@ fn fixed_param(p: &Value, cmd: &str) -> Result<bool> {
 fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.revolve";
     // A planar body face revolves like a profile (its edges projected into a sketch on it).
-    let (sketch, face_profile, face_body) = match crate::params::opt_vec3(cmd, p, "face")? {
+    let (sketch, face_profile, face_body) = match crate::params::opt_vec3_or_other(cmd, p, "face")? {
         Some(fp) => {
             let (id, inside, body) = super::face::sketch_of_face(s, fp, cmd, str_(p, "face_body"), fixed_param(p, cmd)?)?;
             s.active_sketch = None;
@@ -3040,7 +3040,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("variable") => {
             let radius2 = req_expr(cmd, p, "radius2")?;
             check_expr(s, &radius2, Kind::Length, cmd, "radius2")?;
-            let start = crate::params::opt_vec3(cmd, p, "start")?
+            let start = crate::params::opt_vec3_or_other(cmd, p, "start")?
                 .ok_or_else(|| bad(cmd, "a variable fillet needs `start`: [x,y,z] near the end that takes `radius`"))?;
             let mut mid = Vec::new();
             for m in p.get("mid").and_then(Value::as_array).into_iter().flatten().take(100) {
@@ -3606,7 +3606,7 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
     let Some((geo, ..)) = super::construct::model_axis_param(s, Some(v), cmd)? else {
         return Err(bad(cmd, "`about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"));
     };
-    if crate::params::opt_vec3(cmd, p, "axis")?.is_none() || p.get("angle").is_none() {
+    if crate::params::opt_vec3_or_other(cmd, p, "axis")?.is_none() || p.get("angle").is_none() {
         return Err(bad(cmd, "`about` needs `axis` and `angle`"));
     }
     Ok(Some(geo))
@@ -3643,7 +3643,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             bodies: bodies.iter().cloned().map(BodyName).collect(),
             translate,
             origin,
-            rotate_axis: crate::params::opt_vec3(cmd, p, "axis")?.map(Dir),
+            rotate_axis: crate::params::opt_vec3_or_other(cmd, p, "axis")?.map(Dir),
             rotate_about,
             angle: opt_expr(cmd, p, "angle")?,
             copy,
@@ -4079,9 +4079,9 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
 fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.pattern.rectangular";
     let (features, bodies) = pattern_sources(s, p, cmd)?;
-    let dir1 = crate::params::opt_vec3(cmd, p, "dir1")?.ok_or_else(|| bad(cmd, "`dir1` must be [x, y, z]"))?;
+    let dir1 = crate::params::opt_vec3_or_other(cmd, p, "dir1")?.ok_or_else(|| bad(cmd, "`dir1` must be [x, y, z]"))?;
     let row1 = pattern_direction(s, p, cmd, "1", true)?;
-    let dir2 = crate::params::opt_vec3(cmd, p, "dir2")?;
+    let dir2 = crate::params::opt_vec3_or_other(cmd, p, "dir2")?;
     let row2 = pattern_direction(s, p, cmd, "2", dir2.is_some())?;
     let (alignment, alignment2) = (super::alignment_param(p, "alignment", cmd)?, super::alignment_param(p, "alignment2", cmd)?);
     let pattern = solidcraft_doc::PatternKind::Rectangular {
@@ -5554,7 +5554,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if !references.is_empty() && (points.is_some() || at.is_some()) {
         return Err(bad(cmd, "`references` place a hole by its `position` given as numbers, not at sketch points or length expressions"));
     }
-    let position_given = crate::params::opt_vec3(cmd, p, "position")?;
+    let position_given = crate::params::opt_vec3_or_other(cmd, p, "position")?;
     let position = match (&points, at_value.or(position_given)) {
         (Some((_, first, _)), None) => *first,
         (_, Some(x)) => x,
@@ -6086,7 +6086,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     let neutral = plane_param_named(s, p.get("neutral"), cmd, "neutral")?;
     let (vals, _) = s.doc.param_values();
     let pl = s.doc.resolve_plane_in(&vals, &neutral, 0, s.active_component, Some(&s.model.state()))?;
-    let pull = crate::params::opt_vec3(cmd, p, "pull")?.unwrap_or_else(|| pl.normal());
+    let pull = crate::params::opt_vec3_or_other(cmd, p, "pull")?.unwrap_or_else(|| pl.normal());
     add_face_feature(
         &picked,
         s,

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 
 use super::CommandSpec;
-use crate::params::{bad, opt_num, str_};
+use crate::params::{bad, opt_num, opt_num_or, str_};
 use crate::schema::parameter_sweep::{
     FeatureFailed, FeatureWarned, JointFlipped, JointLost, JointSide, MAX_VALUES, MAX_VARIANT_PARAMETERS, MAX_VARIANTS, ParameterSweep,
     ParameterSweepParams, ParameterVariants, ParameterVariantsParams, SketchFailed, SketchFlipped, SweepChanges, SweepResult, SweepSummary,
@@ -262,9 +262,12 @@ fn values(p: &Value, cmd: &str) -> Result<Vec<Value>> {
             let (from, to) = (finite("from")?, finite("to")?);
             let steps = match p.get("steps") {
                 None | Some(Value::Null) => 10,
-                Some(_) => opt_num(cmd, p, "steps")?
-                    .filter(|k| k.fract() == 0.0 && *k >= 1.0 && *k < MAX_VALUES as f64)
-                    .ok_or_else(|| bad(cmd, format!("`steps` must be a whole number 1…{}", MAX_VALUES - 1)))? as usize,
+                Some(_) => {
+                    let words = format!("`steps` must be a whole number 1…{}", MAX_VALUES - 1);
+                    opt_num_or(cmd, p, "steps", &words)?
+                        .filter(|k| k.fract() == 0.0 && *k >= 1.0 && *k < MAX_VALUES as f64)
+                        .ok_or_else(|| bad(cmd, words))? as usize
+                }
             };
             Ok((0..=steps).map(|i| json!(from + (to - from) * i as f64 / steps as f64)).collect())
         }

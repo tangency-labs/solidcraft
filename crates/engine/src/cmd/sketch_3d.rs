@@ -235,7 +235,7 @@ fn create3d(s: &mut Session, p: &Value) -> Result<Value> {
             keys.insert(key.into(), value.clone());
         }
     }
-    let made = super::sketch::sketch_on_plane(s, &Value::Object(keys), solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, None)?;
+    let made = super::sketch::sketch_on_plane(s, &Value::Object(keys), solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, None, cmd)?;
     sketch_store::update(s, made.sketch, |_, _, sk| {
         sk.view.three_d = true;
         Ok(())

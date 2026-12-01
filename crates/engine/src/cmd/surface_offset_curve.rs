@@ -28,7 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.offset_curve",
 
 fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset_curve";
-    let at = crate::params::opt_vec3(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the face"))?;
+    let at = crate::params::opt_vec3_or_other(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
     let from = match source(s, p.get("from").ok_or_else(|| bad(cmd, FROM_MESSAGE))?, cmd)? {
         x @ (LinkSource::Edge { .. } | LinkSource::SketchCurve { .. }) => x,

@@ -258,7 +258,7 @@ fn required(s: &Session, p: &Value, k: &str, kind: Kind, cmd: &str) -> Result<so
 
 /// A point on a face and the direction out of it.
 fn placed(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3)> {
-    let at = crate::params::opt_vec3(cmd, p, "position")?.ok_or_else(|| bad(cmd, "`position` must be a point [x, y, z] on a face"))?;
+    let at = crate::params::opt_vec3_or_other(cmd, p, "position")?.ok_or_else(|| bad(cmd, "`position` must be a point [x, y, z] on a face"))?;
     let dir = match p.get("direction") {
         Some(v) => direction3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?,
         None => super::face::face_normal(s, at).ok_or_else(|| bad(cmd, "no planar face there (give `direction`)"))?,
@@ -289,7 +289,7 @@ fn boss(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn lip(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plastic.lip";
-    let face = crate::params::opt_vec3(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on the rim face"))?;
+    let face = crate::params::opt_vec3_or_other(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on the rim face"))?;
     let groove = match str_(p, "type").map(str::to_ascii_lowercase).as_deref() {
         None | Some("lip") => false,
         Some("groove") => true,
@@ -315,7 +315,7 @@ fn lip(s: &mut Session, p: &Value) -> Result<Value> {
 fn snap_fit(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plastic.snap_fit";
     let (position, direction) = placed(s, p, cmd)?;
-    let hook = crate::params::opt_vec3(cmd, p, "hook")?
+    let hook = crate::params::opt_vec3_or_other(cmd, p, "hook")?
         .and_then(|h| h.normalized())
         .ok_or_else(|| bad(cmd, "`hook` must be the catch's direction [x, y, z]"))?;
     if hook.cross(direction).len() < 1e-6 {

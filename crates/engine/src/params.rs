@@ -89,21 +89,81 @@ fn point_out_of_range(cmd: &str, k: &str) -> EngineError {
     bad(cmd, point_out_of_range_words(k))
 }
 
-/// An optional point `[x, y]`: as [`vec2`] reads it, with a point whose coordinates are out of
-/// range (1e9 or more in size) refused rather than read as not given. A value of another shape
-/// keeps its reading as not given.
+/// Why a value given for a point `[x, y]` or `[x, y, z]` cannot be used.
+enum PointFault {
+    /// Not a list or object of the right length, or a coordinate that is no number.
+    Shape,
+    /// A number of 1e9 or more in size.
+    OutOfRange,
+}
+
+/// The `n` coordinates (2 or 3) of the point `v`: a list of `n` numbers or an object with `x`,
+/// `y` (and `z`), every one a finite number of less than 1e9 in size. A text, a non-finite
+/// number or a list of another length is a fault, never a point at the origin.
+fn point_coords(v: &Value, n: usize) -> std::result::Result<[f64; 3], PointFault> {
+    let raw: Vec<&Value> = match v {
+        Value::Array(a) if a.len() == n => a.iter().collect(),
+        Value::Object(o) => ["x", "y", "z"].iter().take(n).map(|c| o.get(*c)).collect::<Option<Vec<_>>>().ok_or(PointFault::Shape)?,
+        _ => return Err(PointFault::Shape),
+    };
+    let mut out = [0.0; 3];
+    let mut range = false;
+    for (slot, c) in out.iter_mut().zip(raw) {
+        let x = c.as_f64().ok_or(PointFault::Shape)?;
+        if !x.is_finite() {
+            return Err(PointFault::Shape);
+        }
+        range |= x.abs() >= MAX_MAGNITUDE;
+        *slot = x;
+    }
+    if range { Err(PointFault::OutOfRange) } else { Ok(out) }
+}
+
+fn point_fault(cmd: &str, k: &str, n: usize, fault: PointFault) -> EngineError {
+    match fault {
+        PointFault::OutOfRange => bad(cmd, point_out_of_range_words(k)),
+        PointFault::Shape if n == 2 => bad(cmd, format!("`{k}` must be a point [x, y] of numbers between -1e9 and 1e9")),
+        PointFault::Shape => bad(cmd, format!("`{k}` must be a point [x, y, z] of numbers between -1e9 and 1e9")),
+    }
+}
+
+/// An optional point `[x, y]` (or `{x, y}`): `Ok(None)` when the key is missing or `null`, the
+/// point when it is one, and an error naming the key and the command for anything else (a text
+/// coordinate, a non-finite or out-of-range number, a list of another length, a value of
+/// another kind). A point that was given and cannot be used is never read as left out, which
+/// would put it at the origin or leave it to a default.
 pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {
     match p.get(k) {
-        Some(v) if unusable_point(v, 2) => Err(point_out_of_range(cmd, k)),
-        v => Ok(v.and_then(vec2)),
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => point_coords(v, 2).map(|c| Some(Vec2::new(c[0], c[1]))).map_err(|f| point_fault(cmd, k, 2, f)),
     }
 }
 
 /// An optional point `[x, y, z]`, as [`opt_vec2`].
 pub fn opt_vec3(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
     match p.get(k) {
-        Some(v) if unusable_point(v, 3) => Err(point_out_of_range(cmd, k)),
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => point_coords(v, 3).map(|c| Some(Vec3::new(c[0], c[1], c[2]))).map_err(|f| point_fault(cmd, k, 3, f)),
+    }
+}
+
+/// An optional point for a key that is also read another way (a name, an expression per
+/// coordinate, a reference): a value that is not a plain list or object of numbers reads as no
+/// point here, for the caller's other reading, and a plain list or object of numbers with one out
+/// of range (1e9 or more in size) is refused naming the key. Use [`opt_vec3`] for a key that
+/// takes a point and nothing else.
+pub fn opt_vec3_or_other(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
+    match p.get(k) {
+        Some(v) if unusable_point(v, 3) => Err(bad(cmd, point_out_of_range_words(k))),
         v => Ok(v.and_then(vec3)),
+    }
+}
+
+/// [`opt_vec3_or_other`] for a point `[x, y]`.
+pub fn opt_vec2_or_other(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {
+    match p.get(k) {
+        Some(v) if unusable_point(v, 2) => Err(bad(cmd, point_out_of_range_words(k))),
+        v => Ok(v.and_then(vec2)),
     }
 }
 
@@ -130,11 +190,11 @@ pub fn refuse_points_out_of_range(cmd: &str, p: &Value, keys: &[&str]) -> Result
 }
 
 pub fn req_vec2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
-    opt_vec2(cmd, p, k)?.ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
+    opt_vec2_or_other(cmd, p, k)?.ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
 }
 
 pub fn req_vec3(cmd: &str, p: &Value, k: &str) -> Result<Vec3> {
-    opt_vec3(cmd, p, k)?.ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z]")))
+    opt_vec3_or_other(cmd, p, k)?.ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z]")))
 }
 
 /// A move in mm: `[dx, dy]` or `{x, y}` of finite numbers, how far along each sketch axis.
@@ -291,7 +351,9 @@ pub fn expr_item(cmd: &str, k: &str, v: &Value) -> Result<Expr> {
 /// `Ok(Some(x))` for a finite number of less than 1e9 in size, and an error naming the parameter
 /// for a number out of that range, which is given and cannot be used.
 ///
-/// A text is no expression here, but it may be the text of a number: `"5"` is 5. A text that
+/// A text is no expression here, and not a number either, even one that spells a number: `"5"` is
+/// refused as `"abc"` is, because reading it as left out would give the parameter its default
+/// (`"2"` for a scale inserted at 1). A text that
 /// reads as a number out of range (`"1e10"`) is the number out of range, refused as the number
 /// is, and any other text (`"1e9*2"`, `"NaN"`, one over 4096 bytes) is refused naming the
 /// parameter: it was given and cannot be used, so it is never read as left out, which would
@@ -311,12 +373,10 @@ fn plain_number(cmd: &str, p: &Value, k: &str, optional: bool) -> Result<Option<
             let why = "must be a number between -1e9 and 1e9";
             Err(if optional { bad(cmd, format!("`{k}` {why} ({s} is out of range)")) } else { bad(cmd, format!("`{k}` {why}")) })
         }
-        // A text that spells a number reads as it always did (left out here, and a required number
-        // refuses it): the contracts and their tests are built on that. Any other text was given
-        // and is no number at all: refused naming the parameter, not read as left out.
-        (Given::Text(s), _) if optional && s.parse::<f64>().ok().and_then(finite).is_none() => {
-            Err(bad(cmd, format!("`{k}` must be a number, not a text")))
-        }
+        // Any other text was given and is no number to an optional parameter, whatever it spells
+        // (`"2"` for a scale read as left out was a scale of 1): refused naming the parameter, not
+        // read as left out. A required number refuses a text too, in its contract's words.
+        (Given::Text(_), _) if optional => Err(bad(cmd, format!("`{k}` must be a number, not a text"))),
         _ => Ok(None),
     }
 }
@@ -330,6 +390,16 @@ pub(crate) fn text_out_of_range(s: &str) -> bool {
 /// A required plain-number parameter: as [`opt_num`], with anything but a usable number refused.
 pub fn req_num(cmd: &str, p: &Value, k: &str) -> Result<f64> {
     plain_number(cmd, p, k, false)?.ok_or_else(|| bad(cmd, format!("`{k}` must be a number")))
+}
+
+/// [`opt_num`] for a site whose contract words its own refusal: a text that is no number is
+/// refused in `wording`, which names the key. A number or text out of range keeps the words every
+/// site gives it.
+pub fn opt_num_or(cmd: &str, p: &Value, k: &str, wording: &str) -> Result<Option<f64>> {
+    opt_num(cmd, p, k).map_err(|e| {
+        let out_of_range = p.get(k).is_some_and(|v| v.is_number() || v.as_str().is_some_and(text_out_of_range));
+        if out_of_range { e } else { bad(cmd, wording) }
+    })
 }
 
 /// The most names a list parameter may carry.
@@ -560,13 +630,20 @@ mod tests {
     /// A text given for a plain number that is no number is refused naming the parameter, never
     /// read as left out, which would give the parameter its default. Derivation: `"1e9*2"`,
     /// `"abc"`, `"NaN"` and a text over 4096 bytes spell no number, so there is nothing to read.
-    /// A text that spells one (`"5"`) reads as before: left out for an optional number, refused
-    /// by a required one; the contracts' tests rest on that.
+    /// A text that spells one (`"5"`) is no number either: it read as left out, which gave a
+    /// `scale` of `"2"` the default 1, so it is refused too (a required number refused it already).
     #[test]
     fn a_text_given_for_a_plain_number_is_refused() {
-        for text in ["5", "999999999", "1e8", " -2.5 "] {
+        // A text that spells a number is no number either: it was read as left out, which gave the
+        // parameter its default (a `scale` of `"2"` inserted at 1). Refused naming the key, as a
+        // text that spells nothing is; a required number refuses it as it did.
+        for text in ["5", "999999999", "1e8", " -2.5 ", "2"] {
             let p = json!({ "k": text });
-            assert!(matches!(opt_num(CMD, &p, "k"), Ok(None)) && req_num(CMD, &p, "k").is_err(), "{text}");
+            let e = opt_num(CMD, &p, "k").err().map(|e| e.to_string());
+            assert!(e.as_deref().is_some_and(|e| e.contains("`k`") && e.contains("not a text")), "{text}: {e:?}");
+            assert!(req_num(CMD, &p, "k").is_err(), "{text}");
+            let wording = opt_num_or(CMD, &p, "k", "`k` must be a thing").err().map(|e| e.to_string());
+            assert!(wording.as_deref().is_some_and(|e| e.contains("`k` must be a thing")), "{text}: {wording:?}");
         }
         for text in ["NaN", "inf", "-infinity", "abc", "1e9*2", "5 mm"] {
             let e = opt_num(CMD, &json!({ "k": text }), "k").err().map(|e| e.to_string());
@@ -577,6 +654,56 @@ mod tests {
         assert!(e.as_deref().is_some_and(|e| e.contains("`k`") && e.contains("4096 bytes")), "{e:?}");
         assert!(matches!(opt_num(CMD, &json!({ "k": null }), "k"), Ok(None)));
         assert!(matches!(opt_num(CMD, &json!({ "k": "" }), "k"), Ok(None)), "a blank text is lenient, as before");
+        let wording = opt_num_or(CMD, &json!({ "k": "abc" }), "k", "`k` must be a thing").err().map(|e| e.to_string());
+        assert!(wording.as_deref().is_some_and(|e| e.contains("`k` must be a thing")), "{wording:?}");
+    }
+
+    /// An optional point is a point or it is refused naming the key and the command: a text
+    /// coordinate, a non-finite or out-of-range number, the wrong length or a value of another
+    /// kind is never dropped to the origin or to a default.
+    #[test]
+    fn an_optional_point_is_a_point_or_refused_naming_the_key() {
+        for v in [
+            json!(["1e300", 50]),
+            json!({"x": "1e300", "y": 50}),
+            json!(["NaN", 50]),
+            json!([1e300, 50]),
+            json!({"x": 1e300, "y": 50}),
+            json!([1e9, 0]),
+            json!([50, 50, 1e300]),
+            json!([1]),
+            json!([1, 2, 3]),
+            json!([null, 0]),
+            json!({"x": 1}),
+            json!({"x": 1, "y": "2"}),
+            json!("here"),
+            json!(true),
+            json!([[1], {"x": [1e300]}]),
+        ] {
+            let p = json!({ "k": v.clone() });
+            let e = opt_vec2(CMD, &p, "k").err().map(|e| e.to_string());
+            assert!(e.as_deref().is_some_and(|e| e.contains("`k`") && e.contains(CMD)), "opt_vec2 {v}: {e:?}");
+            assert!(req_vec2(CMD, &p, "k").is_err(), "req_vec2 {v}");
+        }
+        for v in [json!([1, 2]), json!([1, 2, 1e9]), json!([1, 2, "3"]), json!({"x": 1, "y": 2}), json!({"x": 1, "y": 2, "z": 1e300}), json!("face")]
+        {
+            let p = json!({ "k": v.clone() });
+            let e = opt_vec3(CMD, &p, "k").err().map(|e| e.to_string());
+            assert!(e.as_deref().is_some_and(|e| e.contains("`k`") && e.contains(CMD)), "opt_vec3 {v}: {e:?}");
+        }
+        // A key that is also read as a name or per-coordinate expressions leaves those to the caller.
+        for other in [json!("face"), json!([1, 2, "x"]), json!({"face": "F3"})] {
+            assert!(matches!(opt_vec3_or_other(CMD, &json!({"k": other.clone()}), "k"), Ok(None)), "{other}");
+        }
+        assert!(opt_vec3_or_other(CMD, &json!({"k": [1, 2, 1e300]}), "k").is_err());
+        let p = json!({ "k": null });
+        assert!(matches!(opt_vec2(CMD, &p, "k"), Ok(None)) && matches!(opt_vec3(CMD, &p, "k"), Ok(None)));
+        assert!(matches!(opt_vec2(CMD, &json!({}), "k"), Ok(None)));
+        let ok = |v: Value| opt_vec2(CMD, &json!({ "k": v }), "k").ok().flatten();
+        assert_eq!(ok(json!([50, -2.5])), Some(Vec2::new(50.0, -2.5)));
+        assert_eq!(ok(json!({"x": 1, "y": 2, "z": "ignored"})), Some(Vec2::new(1.0, 2.0)));
+        assert_eq!(ok(json!([999_999_999.5, 0])), Some(Vec2::new(999_999_999.5, 0.0)));
+        assert_eq!(opt_vec3(CMD, &json!({"k": [1, 2, 3]}), "k").ok().flatten(), Some(Vec3::new(1.0, 2.0, 3.0)));
     }
 
     /// The readers for places, moves and directions read numbers the same way (#23215). A

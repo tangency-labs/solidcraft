@@ -110,18 +110,28 @@ fn strict_refuses_options_the_handlers_ignore() {
     let line = s.execute("sketch.constrainer", &json!({"entities": ["c1"], "if_redundant": 5}));
     assert!(line.is_err_and(|e| e.to_string().contains("`if_redundant` must be text")));
     for (id, p) in [
-        ("sketch.auto_constrain", json!({"tolerance": "0.1"})),
         ("sketch.auto_constrain", json!({"angle_tolerance": true})),
         ("sketch.auto_constrain", json!({"dimensions": "no"})),
         ("sketch.auto_constrain", json!({"datum": 3})),
-        ("sketch.snap", json!({"at": [1, 1], "from": "x"})),
-        ("sketch.snap", json!({"at": [1, 1], "radius": "1"})),
     ] {
         let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("invalid parameters"), "{id} {p}: {e}");
         s.param_check = ParamCheck::Off;
         assert!(s.execute(id, &p).is_ok(), "{id} {p} works with the check off");
         s.param_check = ParamCheck::Strict;
+    }
+    // A number given as a text and a point that is no point were given and cannot be used: the
+    // handler refuses them naming the key in every check level, rather than defaulting them as
+    // if they were left out (a `tolerance` of "0.1" read as the default, a `from` of "x" as none).
+    for (id, p, key) in [
+        ("sketch.auto_constrain", json!({"tolerance": "0.1"}), "tolerance"),
+        ("sketch.snap", json!({"at": [1, 1], "from": "x"}), "from"),
+        ("sketch.snap", json!({"at": [1, 1], "radius": "1"}), "radius"),
+    ] {
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let e = editing(level).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(&format!("`{key}`")) && e.contains(id), "{level:?} {id} {p}: {e}");
+        }
     }
 }
 

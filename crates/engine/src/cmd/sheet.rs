@@ -1166,7 +1166,7 @@ fn bead(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn path_flange(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.path_flange";
-    let edge = crate::params::opt_vec3(cmd, p, "edge")?.ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a sheet edge"))?;
+    let edge = crate::params::opt_vec3_or_other(cmd, p, "edge")?.ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a sheet edge"))?;
     let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
     let curves = string_list(cmd, p, "curves")?;
     if curves.is_empty() || curves.len() > sheet::MAX_PATH_LINES {

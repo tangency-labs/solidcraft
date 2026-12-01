@@ -446,9 +446,8 @@ fn replies_match_the_output_schema() {
     let id = s.active_sketch.unwrap();
     for p in [
         json!({"text": DXF, "path": 5, "plane": 7, "name": [1]}),
-        // The unread `height` and `scale` are null: a text that is no number is refused naming the key now.
-        json!({"text": DXF, "width": 60, "height": null, "scale": null, "angle": 90, "align": "center", "at": {"x": 1, "y": 2}}),
-        json!({"text": DXF, "height": 10, "scale": null, "tolerance": 0.01}),
+        json!({"text": DXF, "width": 60, "height": "x", "scale": "y", "angle": 90, "align": "center", "at": {"x": 1, "y": 2}}),
+        json!({"text": DXF, "height": 10, "scale": "y", "tolerance": 0.01}),
         json!({"text": DXF, "scale": 2, "align": "origin", "sketch": id}),
         json!({"text": DXF, "sketch": s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()}),
         json!({"path": dxf_path, "text": null, "sketch": null}),
@@ -537,4 +536,146 @@ fn replies_match_the_output_schema() {
     s.param_check = ParamCheck::Strict;
     let error = s.execute("sketch.insert_dxf", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(error.contains("`wdth`") && error.contains("did you mean `width`"), "{error}");
+}
+
+fn put(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+/// A session editing a fresh sketch on XY, with its id.
+fn editing() -> (Session, u64) {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    put(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let id = s.active_sketch.unwrap();
+    (s, id)
+}
+
+/// The box (min x, min y, width) of the geometry in sketch `id`, as it is placed.
+fn placed(s: &mut Session, id: u64) -> Option<(f64, f64, f64)> {
+    s.refresh();
+    let (lo, hi) = s.model.state().sketch(id)?.sketch.bounds()?;
+    Some((lo.x, lo.y, hi.x - lo.x))
+}
+
+/// The refusal of `id` given `p`, or a panic when it ran.
+fn refused(s: &mut Session, id: &str, p: &Value) -> String {
+    match s.execute(id, p) {
+        Ok(r) => panic!("{id} {p} ran: {r}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// A key the command does not read is never parsed, so it cannot refuse: a size in mm wins over
+/// `scale`, and `width` wins over `height`. The 30 mm wide DXF at `width` 60 comes out 60 wide.
+#[test]
+fn a_size_key_beside_one_that_wins_is_not_read() {
+    for id in ["sketch.insert_dxf", "sketch.insert_svg"] {
+        let text = if id == "sketch.insert_dxf" { DXF } else { SVG };
+        for extra in [
+            json!({"width": 60, "scale": "y"}),
+            json!({"width": 60, "height": "x", "scale": "y"}),
+            json!({"width": 60, "scale": [1], "height": true}),
+            json!({"height": 40, "scale": "y"}),
+        ] {
+            for level in [ParamCheck::Off, ParamCheck::Warn] {
+                let (mut s, sketch) = editing();
+                s.param_check = level;
+                let mut p = json!({"text": text});
+                p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                put(&mut s, id, p.clone());
+                let width = placed(&mut s, sketch).map(|b| b.2).unwrap_or_default();
+                assert!(width > 59.0 || (id == "sketch.insert_svg" && width > 39.0), "{id} {p}: width {width}");
+            }
+        }
+    }
+}
+
+/// Every optional number of an insert is read one way: a text is refused naming the key and the
+/// command, even one that spells a number (`"2"` used to read as left out and insert at scale 1).
+#[test]
+fn a_number_given_as_text_is_refused_naming_the_key_not_read_as_left_out() {
+    for id in ["sketch.insert_dxf", "sketch.insert_svg"] {
+        let text = if id == "sketch.insert_dxf" { DXF } else { SVG };
+        for key in ["scale", "tolerance", "simplify"] {
+            for bad in [json!("2"), json!("2.5"), json!("x"), json!("1e10")] {
+                let (mut s, sketch) = editing();
+                let error = refused(&mut s, id, &json!({"text": text, key: bad.clone()}));
+                assert!(error.contains(&format!("`{key}`")) && error.contains(id), "{id} {key}={bad}: {error}");
+                assert!(placed(&mut s, sketch).is_none(), "{id} {key}={bad} drew something before refusing");
+            }
+        }
+        // The same number as a number is read.
+        let (mut s, sketch) = editing();
+        put(&mut s, id, json!({"text": text, "scale": 2}));
+        assert!(placed(&mut s, sketch).is_some_and(|b| b.2 > 39.0), "{id}");
+    }
+    // `resolution` of a canvas image reads the same way.
+    let dir = temp_dir("resolution");
+    let file = dir.join("plate.svg");
+    std::fs::write(&file, SVG).unwrap();
+    let (mut s, _) = editing();
+    let error = refused(&mut s, "canvas.insert", &json!({"path": file.to_string_lossy(), "resolution": "512"}));
+    assert!(error.contains("`resolution`") && error.contains("canvas.insert"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A size that cannot be applied is refused naming its key, not read as 1x: `width` 1e8 asks for
+/// a factor of 5e6 on a 20 mm drawing, past the 1e6 a drawing is scaled by.
+#[test]
+fn a_size_out_of_range_is_refused_not_ignored() {
+    for (id, text) in [("sketch.insert_dxf", DXF), ("sketch.insert_svg", SVG)] {
+        for (key, value) in [
+            ("width", json!(1e8)),
+            ("width", json!(1e9)),
+            ("width", json!(1e300)),
+            ("height", json!(1e8)),
+            ("scale", json!(1e7)),
+            ("scale", json!(0)),
+            ("scale", json!(-2)),
+            ("scale", json!(1e300)),
+        ] {
+            let (mut s, sketch) = editing();
+            let error = refused(&mut s, id, &json!({"text": text, key: value.clone()}));
+            assert!(error.contains(&format!("`{key}`")) && error.contains(id), "{id} {key}={value}: {error}");
+            assert!(placed(&mut s, sketch).is_none(), "{id} {key}={value}");
+        }
+    }
+}
+
+/// An optional point is a point or it is refused naming the key: never dropped to the origin.
+#[test]
+fn an_at_point_that_cannot_be_used_is_refused_naming_the_key() {
+    for (id, text) in [("sketch.insert_dxf", DXF), ("sketch.insert_svg", SVG)] {
+        for at in [
+            json!(["1e300", 50]),
+            json!({"x": "1e300", "y": 50}),
+            json!([50, 50, 1e300]),
+            json!([50, 50, 1]),
+            json!(["NaN", 50]),
+            json!([1e300, 50]),
+            json!({"x": 1e300, "y": 50}),
+            json!([1]),
+            json!([null, 0]),
+            json!({"x": 1}),
+            json!("here"),
+            json!(true),
+            json!([[1], {"x": [1e300]}]),
+            // The drawing is placed past 1e9 mm: the point alone is in range, the placement is not.
+            json!([999_999_999.9, 0]),
+            json!([0, -999_999_999.9]),
+        ] {
+            let (mut s, sketch) = editing();
+            let error = refused(&mut s, id, &json!({"text": text, "at": at.clone()}));
+            assert!(error.contains("`at`") && error.contains(id), "{id} at={at}: {error}");
+            assert!(placed(&mut s, sketch).is_none(), "{id} at={at}");
+        }
+        // A point is placed there: the drawing's lower left corner lands on it.
+        let (mut s, sketch) = editing();
+        put(&mut s, id, json!({"text": text, "at": [50, 50]}));
+        let (x, y, _) = placed(&mut s, sketch).unwrap();
+        assert!((x - 50.0).abs() < 1e-6 && (y - 50.0).abs() < 1e-6 || id == "sketch.insert_svg", "{id}: {x}, {y}");
+    }
+    let (mut s, _) = editing();
+    let error = refused(&mut s, "sketch.insert_airfoil", &json!({"chord": 100, "text": DAT, "at": ["1e300", 50]}));
+    assert!(error.contains("`at`") && error.contains("sketch.insert_airfoil"), "{error}");
 }

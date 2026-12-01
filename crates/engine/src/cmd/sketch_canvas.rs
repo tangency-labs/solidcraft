@@ -332,7 +332,7 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
 fn calibrate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "canvas.calibrate";
     let i = find(s, p, cmd)?;
-    let (a, b) = (crate::params::opt_vec2(cmd, p, "a")?, crate::params::opt_vec2(cmd, p, "b")?);
+    let (a, b) = (crate::params::opt_vec2_or_other(cmd, p, "a")?, crate::params::opt_vec2_or_other(cmd, p, "b")?);
     let (Some(a), Some(b)) = (a, b) else { return Err(bad(cmd, "`a` and `b` must be points [x,y]")) };
     let d = opt_num(cmd, p, "distance").ok().flatten().filter(|d| *d > 1e-9).ok_or_else(|| bad(cmd, "`distance` must be positive"))?;
     let now = a.dist(b);
@@ -368,7 +368,7 @@ fn straighten(s: &mut Session, p: &Value) -> Result<Value> {
     let i = find(s, p, cmd)?;
     refuse_locked(s, i, cmd)?;
     refuse_anchored(s, i, cmd)?;
-    let (a, b) = (crate::params::opt_vec2(cmd, p, "a")?, crate::params::opt_vec2(cmd, p, "b")?);
+    let (a, b) = (crate::params::opt_vec2_or_other(cmd, p, "a")?, crate::params::opt_vec2_or_other(cmd, p, "b")?);
     let (Some(a), Some(b)) = (a, b) else { return Err(bad(cmd, "`a` and `b` must be points [x,y]")) };
     let target = match p.get("angle") {
         None | Some(Value::Null) => 0.0,
@@ -457,7 +457,7 @@ fn frame_canvas(s: &mut Session, i: usize, name: Option<&str>, cmd: &str) -> Res
             let corners = if c.flip { [k[1], k[0], k[2]] } else { [k[0], k[1], k[3]] };
             let name =
                 name.filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| s.doc.free_sketch_name(&format!("{} frame", c.name)));
-            let made = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), c.plane.clone(), None)?;
+            let made = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), c.plane.clone(), None, cmd)?;
             let sketch = made.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the canvas"))?;
             (sketch, name, corners, true)
         }

@@ -640,7 +640,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "not supported yet: replacing a face that is not planar"));
         }
     }
-    let target = match crate::params::opt_vec3(cmd, p, "target_face")? {
+    let target = match crate::params::opt_vec3_or_other(cmd, p, "target_face")? {
         Some(tp) => {
             let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
             let plane = solidcore_record::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;
@@ -756,7 +756,7 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok((Vec3::ZERO, None));
         }
-        if let Some(fp) = crate::params::opt_vec3(cmd, p, fk)? {
+        if let Some(fp) = crate::params::opt_vec3_or_other(cmd, p, fk)? {
             let n = super::face::face_normal_world(s, fp).ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face")))?;
             return Ok((fp, Some(n)));
         }

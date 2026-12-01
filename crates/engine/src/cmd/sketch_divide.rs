@@ -11,7 +11,7 @@ use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch, point_along};
 
 use super::sketch::{add_c, edit};
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, opt_num, string_list};
+use crate::params::{bad, opt_num_or, string_list};
 use crate::schema::sketch_divide::{DivideParams, DivideResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -57,7 +57,7 @@ fn divide(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.len() > MAX_CURVES {
         return Err(bad(cmd, format!("at most {MAX_CURVES} curves at once")));
     }
-    let n = opt_num(cmd, p, "segments")?
+    let n = opt_num_or(cmd, p, "segments", &format!("`segments` must be a whole number from 2 to {MAX_SEGMENTS}"))?
         .filter(|n| n.fract() == 0.0 && *n >= 2.0 && *n <= MAX_SEGMENTS as f64)
         .ok_or_else(|| bad(cmd, format!("`segments` must be a whole number from 2 to {MAX_SEGMENTS}")))? as usize;
     let ((points, constraints), info) = edit(s, p, cmd, true, |sk, _| {

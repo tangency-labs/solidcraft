@@ -1514,7 +1514,7 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     if let Some(about_y) = flip_param(s, p, &plane, cmd)? {
         plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
     }
-    let mut out = sketch_on_plane(s, p, plane, None)?;
+    let mut out = sketch_on_plane(s, p, plane, None, cmd)?;
     frame_reply(&mut out, frame, &s.active_component_frame());
     Ok(out)
 }
@@ -1540,19 +1540,32 @@ pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) ->
 }
 
 /// Used only by face Extrude/Revolve/Sweep/PressPull, preserving pre-certificate linked profiles.
-pub(super) fn create_face_profile(s: &mut Session, p: &Value, body: &str, index: usize) -> Result<Value> {
+pub(super) fn create_face_profile(s: &mut Session, p: &Value, body: &str, index: usize, cmd: &str) -> Result<Value> {
     let value = p.get("plane").ok_or_else(|| bad("face profile", "missing picked face plane"))?;
     let plane = face::capture_internal(s, value, "face profile")?;
-    create_sketch_with_plane(s, p, plane, Some((body, index)))
+    create_sketch_with_plane(s, p, plane, Some((body, index)), cmd)
 }
 
-pub(super) fn create_sketch_with_plane(s: &mut Session, p: &Value, plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<Value> {
-    reply("sketch.create", sketch_on_plane(s, p, plane, internal_body)?)
+pub(super) fn create_sketch_with_plane(
+    s: &mut Session,
+    p: &Value,
+    plane: PlaneRef,
+    internal_body: Option<(&str, usize)>,
+    cmd: &str,
+) -> Result<Value> {
+    reply("sketch.create", sketch_on_plane(s, p, plane, internal_body, cmd)?)
 }
 
-/// A new sketch on `plane`, as `sketch.create` replies.
-pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<CreateResult> {
-    let sketching_view = s.requested_sketch_view(p, "sketch.create")?;
+/// A new sketch on `plane`, as `sketch.create` replies. `cmd` is the command that asked for it:
+/// a refusal of a parameter names it.
+pub(super) fn sketch_on_plane(
+    s: &mut Session,
+    p: &Value,
+    mut plane: PlaneRef,
+    internal_body: Option<(&str, usize)>,
+    cmd: &str,
+) -> Result<CreateResult> {
+    let sketching_view = s.requested_sketch_view(p, cmd)?;
     // The new sketch is inserted at the history marker, after all the evaluated features.
     let before = entry_point(s, Default::default());
     if face::is_face(p) {
@@ -1578,7 +1591,7 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     // Sketching on a face projects the face's edges (unless turned off).
     let face = match p.get("plane") {
-        Some(plane) => crate::params::opt_vec3("sketch.create", plane, "face")?,
+        Some(plane) => crate::params::opt_vec3(cmd, plane, "face")?,
         None => None,
     };
     let mut link = None;
@@ -2594,17 +2607,17 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
-    // A number out of range is refused below as one of no number's kind is, never passed over.
-    let r = match (opt_num(cmd, p, "radius").ok().flatten(), opt_num(cmd, p, "diameter").ok().flatten()) {
-        (Some(r), _) => r,
-        // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
-        (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, "`radius` must be a number")),
-        (None, Some(d)) => d / 2.0,
-        // A value that is there but is no number is not a missing one.
-        _ => {
-            let given = ["radius", "diameter"].into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null()));
-            return Err(bad(cmd, given.map_or_else(|| "needs `radius` or `diameter`".to_string(), |k| format!("`{k}` must be a number"))));
-        }
+    // `radius` wins over `diameter`, so `diameter` is not read beside one; a key that is read and
+    // cannot be (a text, a flag, a list) is refused naming it, never passed over.
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    let r = match opt_num(cmd, p, "radius").map_err(|_| bad(cmd, "`radius` must be a number"))? {
+        Some(r) => r,
+        None if given("radius") => return Err(bad(cmd, "`radius` must be a number")),
+        None => match opt_num(cmd, p, "diameter").map_err(|_| bad(cmd, "`diameter` must be a number"))? {
+            Some(d) => d / 2.0,
+            None if given("diameter") => return Err(bad(cmd, "`diameter` must be a number")),
+            None => return Err(bad(cmd, "needs `radius` or `diameter`")),
+        },
     };
     if r > 1e-9 { Ok(r) } else { Err(bad(cmd, "radius must be positive")) }
 }

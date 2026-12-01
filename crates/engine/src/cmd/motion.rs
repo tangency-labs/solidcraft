@@ -1311,8 +1311,9 @@ fn traced_point(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<u64>, Vec3)> {
             }
         }
     };
-    let at =
-        crate::params::opt_vec3(cmd, p, "point")?.filter(|v| v.len() < 1e7).ok_or_else(|| bad(cmd, "`point` must be [x, y, z], a world point"))?;
+    let at = crate::params::opt_vec3_or_other(cmd, p, "point")?
+        .filter(|v| v.len() < 1e7)
+        .ok_or_else(|| bad(cmd, "`point` must be [x, y, z], a world point"))?;
     let mut t = s.scratch();
     t.clear_pending_moves();
     let local = solidcraft_doc::mat_inverse(&path_world(&t, &path, cmd)?)

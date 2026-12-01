@@ -25,7 +25,7 @@ use solidcraft_sketch::Sketch;
 use super::features::{add_feature, check_expr, sketch_id};
 use super::sketch::edit;
 use super::{CommandSpec, in_sketch, not_in_sketch};
-use crate::params::{bad, bool_, opt_expr, opt_num, str_, string_list, vec2};
+use crate::params::{bad, bool_, opt_expr, opt_num, opt_num_or, str_, string_list, vec2};
 use crate::schema::features::FeatureResult;
 use crate::schema::frame::{
     CORNER_ENTRY, CopeDxfParams, CopeDxfResult, CopeParams, CreatedIds, FrameMemberParams, MemberFeatureDeleted, MultiTrimParams,
@@ -305,16 +305,14 @@ fn section(cmd: &str, profile: &Profile, size: Option<String>, density: Option<f
     })
 }
 
+const DENSITY_WORDS: &str = "`density` must be a positive number of kg/m³ (at most 1e6)";
+
 fn properties(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.profile.properties";
     let (profile, size) = profile(s, cmd, p)?;
     let density = match p.get("density") {
         None | Some(Value::Null) => None,
-        Some(_) => Some(
-            opt_num(cmd, p, "density")?
-                .filter(|d| *d > 0.0 && *d <= 1e6)
-                .ok_or_else(|| bad(cmd, "`density` must be a positive number of kg/m³ (at most 1e6)"))?,
-        ),
+        Some(_) => Some(opt_num_or(cmd, p, "density", DENSITY_WORDS)?.filter(|d| *d > 0.0 && *d <= 1e6).ok_or_else(|| bad(cmd, DENSITY_WORDS))?),
     };
     frame_reply(cmd, ProfilePropertiesResult { section: section(cmd, &profile, size, density)?, param_warnings: Vec::new() })
 }

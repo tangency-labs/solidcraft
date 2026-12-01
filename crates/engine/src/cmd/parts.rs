@@ -1524,7 +1524,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         out.directions = occurrences.iter().map(|o| head_direction(s, *o)).collect();
         out.occurrences = Some(occurrences);
         out.joints = Some(joints);
-    } else if let Some(pt) = crate::params::opt_vec3(cmd, p, "point")? {
+    } else if let Some(pt) = crate::params::opt_vec3_or_other(cmd, p, "point")? {
         // Placed at a point, its +z along `direction`.
         let dir = crate::params::opt_vec3(cmd, p, "direction")?.and_then(|d| d.normalized()).unwrap_or(Vec3::Z);
         let dir = if flip { dir * -1.0 } else { dir };

@@ -927,7 +927,7 @@ fn origin_from_name(s: &Session, name: &str, occurrence: Option<u64>, cmd: &str)
 /// range rather than reading it as left out.
 fn first_point(cmd: &str, v: &Value, keys: &[&str]) -> Result<Option<Vec3>> {
     for k in keys {
-        if let Some(at) = crate::params::opt_vec3(cmd, v, k)? {
+        if let Some(at) = crate::params::opt_vec3_or_other(cmd, v, k)? {
             return Ok(Some(at));
         }
     }
@@ -1183,7 +1183,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<JointO
     }
     let world = first_point(cmd, v, &["face", "circle", "edge", "point"])?;
     let world = match v.get("frame") {
-        Some(f) => world.or(crate::params::opt_vec3(cmd, f, "origin")?),
+        Some(f) => world.or(crate::params::opt_vec3_or_other(cmd, f, "origin")?),
         None => world,
     };
     // A between-faces origin is placed by its first face's point.
@@ -1311,7 +1311,9 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
     let (what, world) = match (pick, faces, v.get("frame")) {
         (Some(x), _, _) => x,
         (None, Some([at, _]), _) => ("faces", at),
-        (None, None, Some(f)) => ("frame", crate::params::opt_vec3(cmd, f, "origin")?.ok_or_else(|| bad(cmd, "`frame` needs origin and z"))?),
+        (None, None, Some(f)) => {
+            ("frame", crate::params::opt_vec3_or_other(cmd, f, "origin")?.ok_or_else(|| bad(cmd, "`frame` needs origin and z"))?)
+        }
         (None, None, None) => {
             return Err(bad(cmd, "a joint origin needs face, circle, edge, point, plane, axis or frame [x, y, z], or a face's name"));
         }
@@ -1361,7 +1363,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             Snap::BetweenFaces { a: picked(la)?, b: picked(lb)?, snap: inner }
         }
         "edge" => {
-            let (on, corner) = (crate::params::opt_vec3(cmd, v, "on")?.map(local), crate::params::opt_vec3(cmd, v, "corner")?.map(local));
+            let (on, corner) =
+                (crate::params::opt_vec3_or_other(cmd, v, "on")?.map(local), crate::params::opt_vec3_or_other(cmd, v, "corner")?.map(local));
             let snap = joints::edge_snap(&s.doc, &st, component, local(world), on, corner);
             match given_z(v, &local_dir, cmd)? {
                 None => snap.map_err(|e| bad(cmd, e.to_string()))?,
@@ -1378,7 +1381,7 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             }
         }
         "point" => {
-            let z = crate::params::opt_vec3(cmd, v, "z")?.map(local_dir);
+            let z = crate::params::opt_vec3_or_other(cmd, v, "z")?.map(local_dir);
             let x = match v.get("x") {
                 None | Some(Value::Null) => None,
                 Some(x) => Some(direction3(x).map(local_dir).ok_or_else(|| bad(cmd, "a point origin's `x` is a direction [x, y, z]"))?),
@@ -1394,7 +1397,7 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         _ => {
             let f = v.get("frame").cloned().unwrap_or_default();
             let z = f.get("z").and_then(direction3).ok_or_else(|| bad(cmd, "`frame` needs a z axis"))?;
-            Snap::Frame { origin: local(world), z: local_dir(z), x: crate::params::opt_vec3(cmd, &f, "x")?.map(local_dir) }
+            Snap::Frame { origin: local(world), z: local_dir(z), x: crate::params::opt_vec3_or_other(cmd, &f, "x")?.map(local_dir) }
         }
     };
     let o = JointOrigin::new(occurrence, snap);

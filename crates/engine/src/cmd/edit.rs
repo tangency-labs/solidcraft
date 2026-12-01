@@ -11,7 +11,7 @@ use solidcraft_doc::drawing::{self, Drawing};
 use solidcraft_doc::{Document, Feature, FeatureKind};
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, name_or_id_values, opt_num, str_};
+use crate::params::{bad, bool_, name_or_id_values, opt_num_or, str_};
 use crate::schema::edit::{
     BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
     TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
@@ -4036,7 +4036,7 @@ fn dependents(s: &mut Session, p: &Value) -> Result<Value> {
 /// The `position` of a timeline move: a number, below 0 meaning the first slot. A value out of
 /// range is refused in its own words, never read as another position.
 fn position_param(cmd: &str, p: &Value) -> Result<usize> {
-    let x = opt_num(cmd, p, "position")?.ok_or_else(|| bad(cmd, "`position` must be a number"))?;
+    let x = opt_num_or(cmd, p, "position", "`position` must be a number")?.ok_or_else(|| bad(cmd, "`position` must be a number"))?;
     Ok(x.max(0.0) as usize)
 }
 

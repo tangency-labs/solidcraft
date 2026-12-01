@@ -219,8 +219,6 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),
         (plate, "surface.untrim", json!({"face": plate_top(), "outer": "yes"}), "outer"),
         (plate, "surface.untrim", json!({"face": plate_top(), "in_place": 1}), "in_place"),
-        (shell, "surface.fair", fair(json!({"strength": "0.5"})), "strength"),
-        (shell, "surface.fair", fair(json!({"iterations": "3"})), "iterations"),
         (shell, "surface.fair", fair(json!({"keep_edges": "no"})), "keep_edges"),
     ];
     for (fixture, id, p, key) in cases {
@@ -229,6 +227,20 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
         let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
+    }
+}
+
+/// A number given as a text was given and cannot be used: `surface.fair` refuses it naming the key
+/// in every check level, rather than fairing with the default strength or iterations as if the
+/// key were left out.
+#[test]
+fn a_fairing_number_given_as_text_is_refused_naming_the_key() {
+    for (key, value) in [("strength", "0.5"), ("iterations", "3")] {
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let p = json!({"body": "Shell", "tolerance": 1.0, key: value});
+            let e = shell(level).execute("surface.fair", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(&format!("`{key}`")) && e.contains("surface.fair"), "{level:?} {key}: {e}");
+        }
     }
 }
 

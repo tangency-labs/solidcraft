@@ -192,8 +192,7 @@ fn strict_keeps_todays_errors() {
         ("frame.profile.properties", json!({"profile": {"kind": "round_bar", "diameter": -1}})),
         ("frame.profile.properties", json!({"profile": bar, "density": -1})),
         ("frame.profile.properties", json!({"profile": bar, "density": 0})),
-        // `density: "steel"` is no longer here: the handler now refuses a text that is no number
-        // naming `density` instead of reading it as left out, in words strict does not share.
+        ("frame.profile.properties", json!({"profile": bar, "density": "steel"})),
         ("frame.profile.properties", json!({"profile": bar, "density": 1e7})),
         ("frame.profile.properties", json!({"profile": bar, "density": true})),
         // frame.profile.insert
