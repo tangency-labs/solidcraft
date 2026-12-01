@@ -3291,6 +3291,61 @@ impl FilletBrep {
     /// [`crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS`], then `SM_ERR`; the fork
     /// has no bound).
     #[allow(clippy::too_many_arguments)]
+    /// Not upstream (#23834): the face the rail at `rail_index` lies on (its original face),
+    /// where the corner is a convex round's End on its end face: only there does the rail end
+    /// on the end face's tangent continuation past its side edge
+    /// ([`side_edgeuse_across_end_face_run_on`]). A convex round takes material off up to the
+    /// body's surface, the end face and its continuation; a concave round adds material up to
+    /// its end face's plane, which a face beyond does not bound. A chamfer keeps its End as
+    /// before, and so does a sheet's edge (no material to call it convex). `None` there, and
+    /// where a lookup fails: the run-on is then not taken, the path before #23834.
+    ///
+    /// [`side_edgeuse_across_end_face_run_on`]:
+    ///     crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on
+    #[allow(clippy::too_many_arguments)]
+    fn end_face_run_on_rail_face(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        corners: CornerLookup<'_>,
+        corner: FilletCornerId,
+        solvers: &RailSolvers<'_>,
+        g1: FilletGeomId,
+        rail_index: usize,
+    ) -> Option<FaceId> {
+        let mut find = || -> Result<Option<FaceId>> {
+            let the_corner = corners.corner(corner)?;
+            if !the_corner
+                .blend
+                .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face)
+            {
+                return Ok(None);
+            }
+            let geom = self.geom(g1)?;
+            match geom.fillet_solver() {
+                Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
+                _ => return Ok(None),
+            }
+            let Some(eu) = the_corner.solver_eus.as_deref().and_then(|eus| eus.first().copied())
+            else {
+                return Ok(None);
+            };
+            let Some(e) = eu1::edge(target, eu)? else {
+                return Ok(None);
+            };
+            if !edge::is_manifold(target, e)?
+                || crate::blend::fillet_solver::p5::is_concave_edge(k, target, e)?
+            {
+                return Ok(None);
+            }
+            match geom.rail(rail_index) {
+                Some(rail) => Ok(self.fillet_edge(rail)?.original_face()),
+                None => Ok(None),
+            }
+        };
+        find().ok().flatten()
+    }
+
     fn calc_rail_int_edgeuse_with_solvers(
         &mut self,
         k: &Kernel,
@@ -3428,35 +3483,6 @@ impl FilletBrep {
             // this on (SER)
             let rail_index = self
                 .rail_index_of_side_eu_resolved(g1, side_eu1, target, &|id| solvers.solver(id))?;
-            // (#23834) the face the rail lies on (its original face), where the corner is a
-            // convex round's End on its end face: only there does the rail end on the end
-            // face's tangent continuation past its side edge
-            // (`side_edgeuse_across_end_face_run_on`). A convex round takes material off up to
-            // the body's surface, the end face and its continuation; a concave round adds
-            // material up to its end face's plane, which a face beyond does not bound.
-            let convex_end = {
-                let the_corner = corners.corner(corner)?;
-                let end_on_end_face = the_corner
-                    .blend
-                    .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face);
-                let blended = match the_corner
-                    .solver_eus
-                    .as_deref()
-                    .and_then(|eus| eus.first().copied())
-                {
-                    Some(eu) if end_on_end_face => eu1::edge(target, eu)?,
-                    _ => None,
-                };
-                match blended {
-                    Some(e) => !crate::blend::fillet_solver::p5::is_concave_edge(k, target, e)?,
-                    None => false,
-                }
-            };
-            let rail_face = match self.geom(g1)?.rail(rail_index) {
-                Some(rail) if convex_end => self.fillet_edge(rail)?.original_face(),
-                _ => None,
-            };
-
             // Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled over a smooth far
             // edge of its solver's face, the whole length, lies on the face beyond, which the
             // side edge at the corner does not bound. The rail ends on the next side edge, across
@@ -3653,6 +3679,9 @@ impl FilletBrep {
                     };
                     let tol_deg =
                         crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
+                    let rail_face = self.end_face_run_on_rail_face(
+                        k, target, corners, corner, solvers, g1, rail_index,
+                    );
                     let runs_on = match (far, rail_face) {
                         (Some(far), Some(rail_face)) => {
                             crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
@@ -3716,6 +3745,9 @@ impl FilletBrep {
                 // edge's far end into a face H (a rib's side into the fillet at its foot), the
                 // rail that runs past that end ends on the edge between the rail's face and H
                 if next.is_none() {
+                    let rail_face = self.end_face_run_on_rail_face(
+                        k, target, corners, corner, solvers, g1, rail_index,
+                    );
                     next = match (far, rail_face) {
                         (Some(far), Some(rail_face)) => {
                             crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
