@@ -82,6 +82,7 @@ fn edit(s: &mut Session) {
 /// When another kernel holds the bodies (`SOLIDCRAFT_KERNEL=loopback`, say), where saving and
 /// opening `name` still read a held body's record: the lines read since `before`, most first.
 /// Printed (run with `--nocapture --test-threads 1`, the counts are the process's), never failed.
+#[allow(clippy::print_stderr)] // the report is for the person running the test
 fn report_reads(name: &str, phase: &str, before: &solidcraft_kernel::RecordReads) -> solidcraft_kernel::RecordReads {
     let now = solidcraft_kernel::record_reads();
     if now.reads > before.reads {
