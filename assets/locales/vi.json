@@ -1394,7 +1394,7 @@
   "cmd.assembly_bom": "Bảng kê vật tư (BOM)",
   "cmd.assembly_bom_item_set": "Đổi số hạng mục",
   "cmd.assembly_bom_renumber": "Đánh số lại hạng mục",
-  "cmd.assembly_constraint_create": "Ràng buộc",
+  "cmd.assembly_constraint_create": "Lắp ghép (Mate)",
   "cmd.assembly_constraint_edit": "Sửa ràng buộc",
   "cmd.assembly_mass_properties": "Thuộc tính khối lượng",
   "cmd.body.print_face": "Mặt in",
