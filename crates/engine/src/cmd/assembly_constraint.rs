@@ -323,13 +323,26 @@ fn anchor_to_subassembly(s: &Session, value: Option<&Value>, origin: &mut JointO
         return;
     }
     let scope = s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(s.active_component));
-    let Some([target, child, rest @ ..]) = path.strip_prefix(scope.as_slice()) else { return };
+    let Some(children) = path.strip_prefix(scope.as_slice()) else { return };
+    if children.is_empty() {
+        return;
+    }
     // A shared copy of the active parent has no single unambiguous child placement to anchor to.
     if !scope.is_empty() && scope != s.doc.first_path(s.active_component) {
         return;
     }
-    origin.occurrence = *target;
-    origin.inside = std::iter::once(*child).chain(rest.iter().copied()).collect();
+    let (parent, inside) = if let Some(parent) = scope.last() {
+        (*parent, children.to_vec())
+    } else {
+        let Some((parent, inside)) = children.split_first() else { return };
+        (*parent, inside.to_vec())
+    };
+    // A direct child of the design root is not a nested subassembly; only anchor a real child.
+    if inside.is_empty() {
+        return;
+    }
+    origin.occurrence = parent;
+    origin.inside = inside;
 }
 
 fn default_name(s: &Session, c: Constraint) -> String {
