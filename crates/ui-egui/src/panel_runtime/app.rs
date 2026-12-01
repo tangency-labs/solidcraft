@@ -949,6 +949,9 @@ impl AppPanelRuntime {
                     )?;
                 }
                 Err(reason) => {
+                    if reason.rule != Rule::NoSpace {
+                        log::warn!("saved panel layouts could not be placed ({:?}: {}); they are kept as they were", reason.rule, reason.detail);
+                    }
                     if let Some(state) = &mut self.preferences {
                         state.failed = true;
                         state.failed_environment = environment;

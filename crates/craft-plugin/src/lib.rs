@@ -17,12 +17,9 @@ pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 /// An importer's component may be larger: a real converter measured 28 to 42 MB (RFC 0002).
 pub const MAX_IMPORTER_COMPONENT_BYTES: usize = 64 * 1024 * 1024;
-/// The most one `source.read` or `design.write` call moves.
+/// The most one `source.read` or `design.write` call moves. An import as a whole has no byte
+/// limit: the file the user chose is read, and the design written, whatever their size.
 pub const MAX_IMPORT_CHUNK_BYTES: usize = 1024 * 1024;
-/// The most an importer reads in one call: the file being imported and the files beside it.
-pub const MAX_IMPORT_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
-/// The largest design an importer may write.
-pub const MAX_IMPORT_DESIGN_BYTES: usize = 256 * 1024 * 1024;
 /// The largest file an exporter may return (RFC 0015 §4: 256 MiB output).
 pub const MAX_EXPORT_FILE_BYTES: usize = 256 * 1024 * 1024;
 /// Default host deadline ceilings; users may approve larger guest compute budgets.
@@ -42,6 +39,7 @@ pub const MAX_MEMORY_MIB: usize = 4096;
 /// The user's Max plugin fuel remains the default for packages without an approval.
 pub const MAX_APPROVED_FUEL: u64 = 10_000_000_000_000;
 
+pub mod screen;
 pub mod shader;
 pub mod theme;
 
@@ -170,8 +168,8 @@ pub enum HostError {
     #[error("{}", over_ceiling(limit, *requested, *allowed))]
     OverCeiling { limit: String, requested: u64, allowed: u64 },
     /// The plugin ran into one of its budgets and was stopped. `limit` is `fuel`, `memory_mib`,
-    /// `host_calls`, `deadline_ms` or `stack_kib` (the manifest's own budgets) or `design_mib` (the most an
-    /// importer may hand over); `allowed` is that budget, in its unit.
+    /// `host_calls`, `deadline_ms` or `stack_kib` (the manifest's own budgets); `allowed` is that budget,
+    /// in its unit. An import the user started has only the memory budget, at the Wasm32 maximum.
     #[error("{}", exhausted(limit, *allowed))]
     Exhausted { limit: String, allowed: u64 },
 }
@@ -200,6 +198,9 @@ fn over_ceiling(limit: &str, requested: u64, allowed: u64) -> String {
 fn exhausted(limit: &str, allowed: u64) -> String {
     match limit {
         "fuel" => format!("used all {allowed} fuel it asks for and was stopped"),
+        "memory_mib" if allowed >= MAX_MEMORY_MIB as u64 => {
+            format!("needed more than {} GiB of memory, the most a 32-bit WebAssembly plugin can address, and was stopped", allowed / 1024)
+        }
         "memory_mib" => format!("needed more than the {allowed} MiB of memory it asks for and was stopped"),
         "deadline_ms" if allowed == 0 => "ran longer than its time limit and was stopped".into(),
         "deadline_ms" => format!(
@@ -209,7 +210,6 @@ fn exhausted(limit: &str, allowed: u64) -> String {
             "used all {allowed} host calls it asks for and was stopped; raise runtime.limits.host_calls and, if needed, Max plugin host calls in Preferences > Plugins (max_host_calls in --plugin-limits)"
         ),
         "stack_kib" => format!("ran out of its {allowed} KiB stack and was stopped"),
-        "design_mib" => format!("made a design larger than {allowed} MiB, the most an importer may hand over"),
         _ => format!("went over its {limit} limit of {allowed} and was stopped"),
     }
 }
@@ -226,6 +226,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
     ("themes", (0, 1)),
@@ -980,6 +981,10 @@ pub struct RuntimeManifest {
     /// Static panel declarations listed before the plugin is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<ui::Declarations>,
+    /// A live screen (capability `screen@0.1`): the component is world `screen-plugin`, and the
+    /// runtime declares no entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<screen::ScreenSpec>,
 }
 
 /// A plugin's opt-in ribbon button and the entries its menu lists, in order.
@@ -1010,7 +1015,13 @@ impl RuntimeManifest {
     }
     /// The largest component this runtime may ship: a format converter may be larger.
     pub fn max_component_bytes(&self) -> usize {
-        if self.is_importer() || self.is_exporter() { MAX_IMPORTER_COMPONENT_BYTES } else { MAX_COMPONENT_BYTES }
+        if self.is_importer() || self.is_exporter() {
+            MAX_IMPORTER_COMPONENT_BYTES
+        } else if self.screen.is_some() {
+            screen::MAX_COMPONENT_BYTES
+        } else {
+            MAX_COMPONENT_BYTES
+        }
     }
     /// The importer entry that claims `path`'s extension, if any.
     pub fn importer_for(&self, path: &Path) -> Option<&Entry> {
@@ -1019,6 +1030,21 @@ impl RuntimeManifest {
     pub fn validate(&self) -> Result<()> {
         if !valid_id(self.module.strip_suffix(".wasm").unwrap_or("")) {
             return Err(invalid("runtime.module", "must be one lowercase .wasm file name"));
+        }
+        if let Some(screen) = &self.screen {
+            // A screen runs no entries and no app commands: it only draws what it is asked to.
+            if !self.entries.is_empty() || !self.commands.is_empty() || self.ui.is_some() || !self.listeners.is_empty() {
+                return Err(invalid("runtime.screen", "a screen plugin declares no entries, commands, panels or listeners"));
+            }
+            if !self.permissions.files.is_empty() || !self.permissions.command_groups.is_empty() || self.permissions.input_folder {
+                return Err(invalid(
+                    "runtime.permissions",
+                    "a screen reads only the file the user picks for it; it asks for no folders or command groups",
+                ));
+            }
+            screen.validate()?;
+            self.limits.validate()?;
+            return Ok(());
         }
         if self.entries.is_empty() || self.entries.len() > 32 {
             return Err(invalid("runtime.entries", format!("declares {} entries; a plugin has 1 to 32", self.entries.len())));
@@ -1556,6 +1582,10 @@ pub fn parse_manifest_with_layouts(
             }
         } else if granted.iter().any(|capability| capability.starts_with("evaluate@")) {
             return Err(invalid("capabilities", "evaluate checks an importer's result: only an importer (formats) asks for it"));
+        } else if runtime.screen.is_some() {
+            if !manifest.capabilities.iter().any(|capability| capability.starts_with("screen@")) {
+                return Err(invalid("capabilities", "a screen needs the screen capability: \"capabilities\": [\"screen@0.1\"]"));
+            }
         } else if !manifest.capabilities.iter().any(|capability| capability.starts_with("commands@")) {
             return Err(invalid("capabilities", "a plugin with a runtime needs the commands capability: \"capabilities\": [\"commands@0.1\"]"));
         }
@@ -1574,6 +1604,11 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
     }
     check_storage(&manifest)?;
+    if manifest.capabilities.iter().any(|capability| capability.starts_with("screen@"))
+        && manifest.runtime.as_ref().and_then(|runtime| runtime.screen.as_ref()).is_none()
+    {
+        return Err(invalid("runtime.screen", "screen@0.1 needs a runtime.screen declaration"));
+    }
     let has_ui = manifest.capabilities.iter().any(|cap| cap.starts_with("ui@"));
     if has_ui && manifest.runtime.as_ref().is_none_or(RuntimeManifest::is_importer) {
         return Err(invalid("capabilities", "ui requires a command plugin runtime"));
