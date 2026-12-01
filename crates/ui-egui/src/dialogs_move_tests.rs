@@ -3243,7 +3243,12 @@ fn point_clouds_move_alone_and_each_once() {
     pick(&mut h, body("Body1"));
     assert_eq!(picks(&h), first, "a body is refused while point clouds move");
     pick(&mut h, Sel::PointCloudPoint { cloud, index: 1, point: Vec3::new(10.0, 0.0, 0.0) });
-    assert_eq!(picks(&h), first, "another point of a picked cloud is the same cloud");
+    assert!(picks(&h).is_empty(), "another point of a picked cloud is the same cloud: the click takes it out");
+    pick(&mut h, Sel::PointCloudPoint { cloud, index: 1, point: Vec3::new(10.0, 0.0, 0.0) });
+    pick(&mut h, Sel::PointCloudPoint { cloud, index: 0, point: Vec3::ZERO });
+    assert!(picks(&h).is_empty(), "picked again, and out again by its other point");
+    pick(&mut h, first[0].clone());
+    assert_eq!(picks(&h), first);
     // Choosing Bodies starts over, on bodies; then a cloud is refused.
     let mut d = h.app.dialog.take().unwrap();
     switch_object(&h.app, &mut d, OBJECT_BODIES);
@@ -3269,6 +3274,20 @@ fn a_point_cloud_is_never_copied_and_takes_no_parameter() {
     assert!(refused.is_err(), "a placement of numbers can't follow a parameter: {refused:?}");
     type_x(&mut h, "0 mm");
     assert!(command_ids(&h).is_empty(), "a move of nothing runs nothing");
+    // Values the move works out into numbers are read as typed: a turn about two axes, and
+    // Point to Position's place.
+    if let Some(Kind::Move { rx, ry, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (*rx, *ry) = ("travel * 2 deg / 1 mm".into(), "10 deg".into());
+    }
+    assert!(commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "a parameter in a turn about two axes");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(POINT_TO_POSITION, &h.app.session.doc);
+    let picked = d.inputs[0].items.clone();
+    d.inputs = inputs(POINT_TO_POSITION);
+    d.inputs[0].items = picked;
+    d.inputs[1].items = vec![Sel::PointCloudPoint { cloud, index: 0, point: Vec3::ZERO }];
+    type_x(&mut h, "travel");
+    assert!(commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "a parameter in Point to Position's place");
 }
 
 /// #24384: three clicks on one face are three To points, and the list shows each as its own row,

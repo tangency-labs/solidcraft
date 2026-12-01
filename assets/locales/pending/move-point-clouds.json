@@ -3,6 +3,10 @@
     "Point Clouds": "Point Clouds",
     "move.cloud_no_parameters": "A point cloud is placed by numbers: type a value, not a parameter"
   },
+  "ar": {
+    "Point Clouds": "سحب النقاط",
+    "move.cloud_no_parameters": "يُحدَّد موضع سحابة النقاط بالأرقام: اكتب قيمة، لا معاملًا"
+  },
   "de": {
     "Point Clouds": "Punktwolken"
   },
@@ -12,8 +16,20 @@
   "fr": {
     "Point Clouds": "Nuages de points"
   },
+  "he": {
+    "Point Clouds": "ענני נקודות",
+    "move.cloud_no_parameters": "מיקום ענן נקודות נקבע במספרים: הקלידו ערך, לא פרמטר"
+  },
   "ja": {
     "Point Clouds": "点群",
     "move.cloud_no_parameters": "点群の位置は数値で決まります。パラメータではなく値を入力してください"
+  },
+  "vi": {
+    "Point Clouds": "Đám mây điểm",
+    "move.cloud_no_parameters": "Đám mây điểm được đặt bằng số: hãy nhập một giá trị, không phải tham số"
+  },
+  "zh": {
+    "Point Clouds": "点云",
+    "move.cloud_no_parameters": "点云的位置由数值确定：请输入数值，而不是参数"
   }
 }

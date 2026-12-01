@@ -193,10 +193,15 @@ pub(crate) fn admit(s: &solidcraft_engine::Session, d: &mut Dialog, sel: Sel) ->
         return Some(sel);
     }
     // A point cloud is picked once, by whichever of its points; it moves only beside other clouds.
+    // Another point of a picked cloud stands for the pick it already has, so the click takes the
+    // cloud out, as a second click on a body does.
     let picked_clouds = clouds(d);
     if let Sel::PointCloudPoint { cloud, .. } = &sel {
-        let other_kind = items(d, 0).iter().any(|p| !matches!(p, Sel::PointCloudPoint { .. }));
-        return (!other_kind && !picked_clouds.contains(cloud)).then_some(sel);
+        let picks = items(d, 0);
+        if picks.iter().any(|p| !matches!(p, Sel::PointCloudPoint { .. })) {
+            return None;
+        }
+        return picks.iter().find(|p| matches!(p, Sel::PointCloudPoint { cloud: c, .. } if c == cloud)).cloned().or(Some(sel));
     }
     if object(d) == OBJECT_CLOUDS || !picked_clouds.is_empty() {
         return None;
@@ -518,16 +523,23 @@ fn has_param_ref(v: &Value) -> bool {
     }
 }
 
+/// The value rows the current move type reads, by label, as typed.
+fn typed_fields(d: &Dialog) -> Vec<(&'static str, &str)> {
+    let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Vec::new() };
+    match *mode {
+        FREE => vec![("X Distance", x), ("Y Distance", y), ("Z Distance", z), ("X Angle", rx), ("Y Angle", ry), ("Z Angle", rz)],
+        TRANSLATE => vec![("X Distance", x), ("Y Distance", y), ("Z Distance", z)],
+        ROTATE => vec![("Angle", angle)],
+        POINT_TO_POSITION => vec![("X", x), ("Y", y), ("Z", z)],
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .map(|(label, text)| (label, text.as_str()))
+    .collect()
+}
+
 fn check_no_inline_defs(d: &Dialog) -> Result<(), String> {
-    let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Ok(()) };
-    let fields: &[(&str, &str)] = match *mode {
-        FREE => &[("X Distance", x), ("Y Distance", y), ("Z Distance", z), ("X Angle", rx), ("Y Angle", ry), ("Z Angle", rz)],
-        TRANSLATE => &[("X Distance", x), ("Y Distance", y), ("Z Distance", z)],
-        ROTATE => &[("Angle", angle)],
-        POINT_TO_POSITION => &[("X", x), ("Y", y), ("Z", z)],
-        _ => &[],
-    };
-    for (label, text) in fields {
+    for (label, text) in typed_fields(d) {
         crate::length_input::no_definition(text, label)?;
     }
     Ok(())
@@ -614,10 +626,11 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
 /// a parameter is refused rather than kept as its value now. Nothing when the move moves nothing.
 fn cloud_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
     check_no_inline_defs(d)?;
-    let p = params(app, d)?;
-    if ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref) {
+    // Read as typed: Point to Position and a turn about two axes are worked out into numbers.
+    if typed_fields(d).into_iter().any(|(_, text)| !solidcraft_engine::doc::expr::references(text).is_empty()) {
         return Err(solidcraft_ui_text::tr_by_id("move.cloud_no_parameters").to_string());
     }
+    let p = params(app, d)?;
     let m = transform(app, &p)?;
     if is_identity(&m) {
         return Ok(Vec::new());
