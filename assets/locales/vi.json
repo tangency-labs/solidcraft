@@ -4665,6 +4665,7 @@
   "prefs.quick_menu_after_selection": "Menu nhanh sau khi chọn",
   "prefs.selection_breadcrumbs": "Đường dẫn lựa chọn",
   "prefs.selection_breadcrumbs_at_pointer": "Hiện đường dẫn cạnh con trỏ",
+  "prefs.selection_toolbar_extra": "Lệnh bổ sung trên thanh chọn",
   "ui.selection_crumb_face": "Mặt",
   "ui.selection_crumb_edge": "Cạnh",
   "ui.selection_crumb_vertex": "Đỉnh",
