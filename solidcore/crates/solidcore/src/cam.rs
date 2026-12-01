@@ -333,7 +333,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
     }
 
     let mut total_sweep_deg = 0.0_f64;
-    let mut start_angles_deg = Vec::with_capacity(spec.stages.len());
+    let mut start_angles_deg = Vec::new();
     for (idx, st) in spec.stages.iter().enumerate() {
         if !st.sweep_deg.is_finite() || st.sweep_deg <= 0.0 || st.sweep_deg > 360.0 + SWEEP_TOL_DEG
         {
@@ -390,7 +390,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
 
     // Check boundary C1 continuity and detect convex corner undercuts for roller followers.
     let n_stages = spec.stages.len();
-    let mut c1_entries = Vec::with_capacity(n_stages);
+    let mut c1_entries = Vec::new();
     let mut all_c1 = true;
     for (idx, st) in spec.stages.iter().enumerate() {
         let prev_idx = if idx == 0 { n_stages - 1 } else { idx - 1 };
@@ -424,7 +424,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
     let mut global_max_lever = 0.0_f64;
     let mut global_max_pressure = 0.0_f64;
     let mut global_min_curvature = f64::INFINITY;
-    let mut stage_reports = Vec::with_capacity(n_stages);
+    let mut stage_reports = Vec::new();
 
     for (idx, st) in spec.stages.iter().enumerate() {
         let start_deg = start_angles_deg.get(idx).copied().unwrap_or(0.0);
@@ -496,9 +496,9 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
     }
 
     // Generate exact sampled pitch curve, overall cam profile, and per-segment open curves.
-    let mut pitch_points = Vec::with_capacity(total_samples);
-    let mut profile_points = Vec::with_capacity(total_samples);
-    let mut segment_curves: Vec<Vec<[f64; 2]>> = Vec::with_capacity(n_stages * 2);
+    let mut pitch_points = Vec::new();
+    let mut profile_points = Vec::new();
+    let mut segment_curves: Vec<Vec<[f64; 2]>> = Vec::new();
 
     for (idx, st) in spec.stages.iter().enumerate() {
         let start_deg = start_angles_deg.get(idx).copied().unwrap_or(0.0);
@@ -534,7 +534,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
                 while a1 - a0 < -PI {
                     a1 += TAU;
                 }
-                let mut fillet = Vec::with_capacity(CONCAVE_FILLET_STEPS + 1);
+                let mut fillet = Vec::new();
                 for k in 0..=CONCAVE_FILLET_STEPS {
                     let frac = k as f64 / CONCAVE_FILLET_STEPS as f64;
                     let ang = a0 + frac * (a1 - a0);
@@ -552,7 +552,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
             }
         }
 
-        let mut seg_pts = Vec::with_capacity(spec.samples_per_stage + 1);
+        let mut seg_pts = Vec::new();
         for k in 0..=spec.samples_per_stage {
             let u = k as f64 / spec.samples_per_stage as f64;
             let theta = (start_deg + u * st.sweep_deg).to_radians();
