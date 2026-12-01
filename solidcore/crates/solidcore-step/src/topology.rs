@@ -2082,9 +2082,9 @@ fn circle_edge(b: &crate::geom::BSplineCurve, ps: P3, pe: P3, same_sense: bool, 
 /// A spline or polyline: the vertices' parameters by projection. On an open curve the edge runs
 /// the way its vertices go; on a closed one (its ends coincide) the edge's sense decides, and a
 /// vertex at the seam takes whichever end the sense needs.
-/// Points taken along each knot span of a piece of a closed curve beside its seam, to see whether
-/// the piece stays at the seam ([`open_or_closed`]).
-const SEAM_PIECE_SAMPLES: usize = 8;
+/// The most pieces the kernel may cut a piece of a closed curve beside its seam into to settle
+/// its length ([`open_or_closed`]).
+const SEAM_PIECE_PIECES: usize = 64;
 
 fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool, tol: f64) -> R<Mapped> {
     let eval = CurveEval::new(&curve).map_err(|e| e.to_string())?;
@@ -2156,23 +2156,29 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         // ends to the seam would make them the whole curve too, so an end of theirs stays where
         // it is unless its parameter is the seam's, and the curve is started anew at the edge's
         // start below.
-        // Which of the two it is, is read from where its points lie, not from how much of the
-        // parameter range it takes: a knot span of any length may lie on the last µm of the
-        // curve. The few µm across the seam stay within the tolerance of the seam all along.
-        let at_seam = |lo: f64, hi: f64| -> bool {
-            let mut cuts = vec![lo];
-            cuts.extend(knots.iter().copied().filter(|k| *k > lo && *k < hi));
-            cuts.push(hi);
-            cuts.dedup();
-            cuts.windows(2).all(|w| {
-                let &[s, e] = w else { return false };
-                (0..=SEAM_PIECE_SAMPLES).all(|k| {
-                    let t = s + (e - s) * (k as f64 / SEAM_PIECE_SAMPLES as f64);
-                    eval.point(t).is_some_and(|p| p.dist(pa).min(p.dist(pb)) <= tol)
-                })
-            })
+        // Which of the two it is, is read from the lengths of its two pieces, from `from` to the
+        // seam and from the seam to `to`, not from how much of the parameter range it takes: a
+        // knot span of any length may lie on the last µm of the curve. A point of a piece is no
+        // farther from the seam than the piece is long, so two pieces each proved at most twice
+        // the tolerance long are the few µm at the seam, and a piece proved longer leaves it.
+        // The lengths are the kernel's enclosures, never samples; one it does not settle is
+        // refused.
+        let short = if start_near && end_near {
+            let mut all = true;
+            for [lo, hi] in [[from, b], [a, to]] {
+                if hi - lo <= eps {
+                    continue;
+                }
+                match crate::kernel::curve_length_at_most(&curve, [lo, hi], 2.0 * tol, SEAM_PIECE_PIECES)? {
+                    Some(true) => {}
+                    Some(false) => all = false,
+                    None => return Err(unsupported("an edge between two vertices at a closed spline's seam, its length not settled")),
+                }
+            }
+            all
+        } else {
+            false
         };
-        let short = start_near && end_near && at_seam(from, b) && at_seam(a, to);
         if start_at_end || (start_near && !short) {
             from = a;
         }

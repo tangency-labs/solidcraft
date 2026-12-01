@@ -17,9 +17,11 @@ few micrometres on the right.*
 - **Now:** the search (`project`) refines beside both ends of a closed curve and keeps the nearer
   result. The long arc is the whole curve, both vertices at the seam. The short arc is its own
   interval on the curve started anew at the edge's start.
-- **Short or long:** read from where the piece's points lie (all within the tolerance of the seam,
-  taken along each knot span), not from its share of the parameter range. A knot span of any
-  length may lie on the last micrometre of a curve.
+- **Short or long:** read from the lengths of the edge's two pieces, from its start to the seam
+  and from the seam to its end, not from its share of the parameter range (a knot span of any
+  length may lie on the last micrometre of a curve). Both proved at most twice the tolerance
+  long: the short arc. One proved longer: the rest of the curve. The lengths are the kernel's
+  enclosures (`curve_length_at_most`), never samples, and a length it does not settle is refused.
 - **Read:** Patrikalakis, Maekawa and Cho, *Shape Interrogation for Computer Aided Design and
   Manufacturing*, §7.2.1: a bounded curve's end points are handled apart from its interior, and
   the distances compared for the absolute minimum
