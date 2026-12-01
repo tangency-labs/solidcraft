@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::clearance::{Overlap, SkipWithin, Unchecked};
+use super::clearance::{Overlap, SkipWithin, ThreadEngagement, Unchecked};
 use super::config::NameList;
 use super::motion::{PartPlace, PartRef};
 
@@ -53,6 +53,12 @@ pub struct InterferenceParams {
     /// named inside one means it. An envelope is never paired with a body inside it.
     #[serde(default, deserialize_with = "super::clearance::envelopes_key")]
     pub envelopes: Option<bool>,
+    /// True leaves out of `interferences` a threaded part in a tapped hole of its own thread
+    /// (same designation, same axis, threads overlapping along it): the screw of the library and
+    /// its tapped hole share the thread's volume by design. They stay listed in
+    /// `thread_engagements`. Default false: they are reported as any other pair.
+    #[serde(default, deserialize_with = "super::clearance::ignore_thread_engagement_key")]
+    pub ignore_thread_engagement: Option<bool>,
 }
 
 /// `budget_s`: seconds above 0, at most a day, or `null`, as the handler reads it (with
@@ -117,6 +123,11 @@ pub struct InterferenceResult {
     pub interferences: Vec<PlacedOverlap>,
     /// How many: 0 isn't "no overlap" while `unchecked` lists pairs.
     pub count: usize,
+    /// The pairs of `interferences` that are a threaded part in a tapped hole of its own thread.
+    /// Absent when there are none; left out of `interferences` and `count` with
+    /// `ignore_thread_engagement`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_engagements: Vec<ThreadEngagement>,
     /// How many solid bodies were checked (with `against`: those of `bodies`).
     pub checked: usize,
     /// The pairs that couldn't be checked, with the reason (a boolean that failed, or the time

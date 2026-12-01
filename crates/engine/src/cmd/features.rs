@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "start_offset?: expr (along the sketch normal, also with direction: negative); ",
             "symmetric_offset?: bool (with direction: symmetric and start_offset: offset both sides symmetrically away from the sketch plane, leaving a clearance gap); ",
             "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or construction point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} (ends on the plane through it, parallel to the sketch); ",
-            "to_body_apart?: bool (Join To Object: keep the body the To Object pick is on apart, so the join changes only the bodies in `targets`; a call that names its targets keeps that body apart, and `false` takes it too); ",
+            "to_body_apart?: bool (Join To Object: keep the bodies the To Object picks (`to`, and `to2` on the second side) are on apart, so the join changes only the bodies in `targets`; a call that names its targets keeps them apart, and `false` takes them too); ",
             "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or construction point, as for `to`; ",
             "operation?: new|join|cut|intersect|auto (cut into a body, otherwise join existing solids; new in an empty component); ",
             "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); ",
@@ -331,11 +331,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "diameter | thread (a tapped hole, drilled with the tap maker's tabulated drill: ISO metric (a custom metric size: major minus pitch), UNC/UNF, G, Rp, Rc 1/16 to 4, NPT 1/16 to 3; a `diameter` given with it chooses another drill, from the thread's minor diameter to 5% over the tap maker's) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
-            "depth? (default through all; from where the hole starts, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane) | to?: [x,y,z] (To Object: drill to that face or point); ",
+            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point); ",
+            "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
             "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
-            "cb_diameter?, cb_depth? (from where the hole starts, as depth), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
+            "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
             "cs_diameter?, cs_angle?; ",
             "far?: {type: counterbore, cb_diameter, cb_depth} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face); ",
             "thread?: \"M6\", \"1/4-20 UNC\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\" or \"1/4-18 NPT\" (cosmetic unless modeled); ",
@@ -1580,14 +1581,16 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         operation(p, cmd)?
     };
     let mut targets = string_list(cmd, p, "targets")?;
-    // Only a Join takes the body it runs to, so only a Join can keep it apart (#19671).
-    if extent.to_body_apart && (operation != Operation::Join || extent.to.is_none()) {
-        return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to`)"));
+    // Only a Join takes the body it runs to, so only a Join can keep it apart (#19671). Either
+    // side can run to one: `to`, or the second side's `to2`, and the choice is for both.
+    let to_object = extent.to.is_some() || extent.to2.is_some();
+    if extent.to_body_apart && (operation != Operation::Join || !to_object) {
+        return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to` or `to2`)"));
     }
-    // A Join To Object joins the bodies named in Target Bodies, and no other: the body it runs
-    // to stays its own body, unless the call names no targets at all (then it is the scope the
-    // app picks, as it was since 0.24.1, #6424) or asks for it (#19671).
-    if extent.to.is_some() && operation == Operation::Join && p.get("to_body_apart").is_none() {
+    // A Join To Object joins the bodies named in Target Bodies, and no other: the bodies it runs
+    // to stay their own bodies, unless the call names no targets at all (then it is the scope the
+    // app picks, as it was since 0.24.1, #6424) or asks for them (#19671).
+    if to_object && operation == Operation::Join && p.get("to_body_apart").is_none() {
         extent.to_body_apart = named;
     }
     let mut p = std::borrow::Cow::Borrowed(p);
@@ -5540,6 +5543,12 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         Some(_) => Some(req_expr(cmd, p, "thread_depth")?),
     };
     let old_surface_start = p.get("old_surface_start").and_then(Value::as_bool).unwrap_or(false);
+    let measure_from = match p.get("measure_from") {
+        None | Some(Value::Null) => solidcraft_doc::HoleMeasure::EntryFace,
+        Some(Value::String(m)) if m == "entry_face" => solidcraft_doc::HoleMeasure::EntryFace,
+        Some(Value::String(m)) if m == "position" => solidcraft_doc::HoleMeasure::Position,
+        Some(_) => return Err(bad(cmd, "`measure_from` must be \"entry_face\" or \"position\"")),
+    };
     let modeled = p.get("modeled").and_then(Value::as_bool).unwrap_or(false);
     if modeled && thread.is_none() {
         return Err(bad(cmd, "`modeled` needs `thread` (a tapped hole)"));
@@ -5588,14 +5597,19 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if !references.is_empty() && (points.is_some() || at.is_some()) {
         return Err(bad(cmd, "`references` place a hole by its `position` given as numbers, not at sketch points or length expressions"));
     }
+    if !references.is_empty() && measure_from == solidcraft_doc::HoleMeasure::Position {
+        return Err(bad(cmd, "`references` put the hole's centre on its face's plane, so they can't go with `measure_from: \"position\"`"));
+    }
     let position = match (&points, at_value.or_else(|| p.get("position").and_then(vec3))) {
         (Some((_, first, _)), None) => *first,
         (_, Some(x)) => x,
         (None, None) => return Err(bad(cmd, "`position` must be [x, y, z], numbers or length expressions (or give `sketch` and `points`)")),
     };
     // A hole starts on a face: a point off every face (past a body's edge) would drill a hole
-    // nobody picked, and cutting across an edge that way is slow.
-    if points.is_none() && !super::face::on_a_face(s, position) {
+    // nobody picked, and cutting across an edge that way is slow. Measuring from the position
+    // (#21556) lets it lie off the face, above it or inside the body: the hole still starts at the
+    // face its axis meets, `direction` saying which way it points.
+    if points.is_none() && measure_from == solidcraft_doc::HoleMeasure::EntryFace && !super::face::on_a_face(s, position) {
         return Err(bad(
             cmd,
             format!("`position` [{}, {}, {}] is not on a face of a body; pick a point on the face to drill", position.x, position.y, position.z),
@@ -5804,6 +5818,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             to: to.map(FacePick),
             references,
             old_surface_start,
+            measure_from,
             auto_thread_diameter,
             hardware,
             far,
@@ -5961,7 +5976,7 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
 
 /// The bodies of the model a pick at `p` met, when the running command picked it on the placed
 /// model (as a face pick reads them, #419); `None` otherwise.
-fn picked_bodies(s: &Session, p: Vec3) -> Option<Vec<String>> {
+pub(super) fn picked_bodies(s: &Session, p: Vec3) -> Option<Vec<String>> {
     let names = crate::frames::picked(p)?;
     let st = s.model.state();
     let bodies: Vec<String> = st.bodies.iter().filter(|b| names.iter().any(|n| n == b.definition_name())).map(|b| b.name.clone()).collect();
