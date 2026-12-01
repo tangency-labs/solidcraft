@@ -275,8 +275,8 @@ pub(crate) fn run_option(app: &mut crate::SolveApp, id: &str, params: serde_json
             match app.run(id, params) {
                 Ok(_) => {
                     let message = match name {
-                        Some(name) => tr!("ui.panel_layout.applied", name = name, workspace = workspace),
-                        None => tr!("ui.workspace_options.reset_done", workspace = workspace),
+                        Some(name) => tr!("ui.panel_layout.applied", name = &name, workspace = &workspace),
+                        None => tr!("ui.workspace_options.reset_done", workspace = &workspace),
                     };
                     app.set_status(message, false);
                 }
