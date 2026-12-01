@@ -373,8 +373,10 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                 }
                 // Which way the sketch faces on its new plane (#25157), right under the plane
-                // choices so it is in view at 1280x720. A face already faces outward, so the
-                // choice stays visible but unavailable there.
+                // choices so it is in view at 1280x720. A dropdown, not segments: four segments
+                // don't fit the panel with their labels whole in most languages, and the panel
+                // should look the same in every language. A face already faces outward, so the
+                // choice stays visible but unavailable there, and the hint says why.
                 if let Some(candidate) = &draft.candidate {
                     let on_face = is_face(candidate);
                     let options = [
@@ -383,23 +385,16 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                         tr!("sketch_panel.flip_horizontal"),
                         tr!("sketch_panel.flip_off"),
                     ];
-                    let targets = ["redefine:flip:auto", "redefine:flip:vertical", "redefine:flip:horizontal", "redefine:flip:off"];
-                    let reason = on_face.then(|| tr!("sketch_panel.flip_on_face"));
                     let mut chosen = Flip::ALL.iter().position(|flip| *flip == draft.flip).unwrap_or(0);
-                    // The four choices take the panel's whole width: in the value column of a row
-                    // their labels ran into each other at 1280x720.
-                    ui.label(tr!("sketch_panel.flip"));
-                    let changed = ui_kit::segmented(
-                        ui,
-                        &mut chosen,
-                        &options,
-                        ui_kit::Segments { enabled: &[!on_face; 4], disabled: &[reason; 4], targets: &targets, ..Default::default() },
-                    );
+                    let changed = ui_kit::row(ui, tr!("sketch_panel.flip"), |ui| {
+                        ui.add_enabled_ui(!on_face, |ui| ui_kit::dropdown(ui, "redefine_flip", &mut chosen, &options).changed()).inner
+                    });
                     if changed && let Some(flip) = Flip::ALL.get(chosen) {
                         draft.flip = *flip;
                         draft.error = None;
                     }
-                    ui_kit::text(ui, tr!("sketch_panel.flip_hint"), ui_kit::Text::Hint("flip"));
+                    let hint = if on_face { tr!("sketch_panel.flip_on_face") } else { tr!("sketch_panel.flip_hint") };
+                    ui_kit::text(ui, hint, ui_kit::Text::Hint("flip"));
                 }
                 if ui
                     .add_enabled_ui(selected.is_some(), |ui| {

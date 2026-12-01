@@ -500,15 +500,17 @@ fn redefine_panel_flip_turns_a_sketch_moved_onto_xz_upright() {
         [b["min"][2].as_f64().unwrap(), b["max"][2].as_f64().unwrap()]
     };
     let near = |a: [f64; 2], b: [f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
-    for (flip, handle, sent, z) in
-        [(Flip::Auto, "redefine:flip:auto", None, [-20.0, -10.0]), (Flip::Vertical, "redefine:flip:vertical", Some(json!("x")), [10.0, 20.0])]
+    for (flip, option, sent, z) in
+        [(Flip::Auto, "dialog:Flip:Auto", None, [-20.0, -10.0]), (Flip::Vertical, "dialog:Flip:Vertical", Some(json!("x")), [10.0, 20.0])]
     {
         crate::browser::redefine_sketch(&mut h.app, sketch);
         h.frames(5);
-        assert!(scenario::rect_of(handle).is_none(), "no Flip row before a plane is chosen");
+        assert!(scenario::rect_of("dialog:Flip").is_none(), "no Flip row before a plane is chosen");
         h.step(&json!({"widget":"Use XZ plane"})).unwrap();
         h.frames(3);
-        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:Flip"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":option}})).unwrap();
         h.frames(3);
         let draft = h.app.tree.redefine_draft.as_ref().unwrap();
         assert_eq!(draft.flip, flip);
@@ -528,6 +530,45 @@ fn redefine_panel_flip_turns_a_sketch_moved_onto_xz_upright() {
     draft.candidate = Some(json!({"face":[20,0,15],"body":"Body1","index":0,"path":[]}));
     draft.flip = Flip::Vertical;
     assert!(draft.commands().unwrap()[0].1.get("flip").is_none());
+}
+
+/// #25157: every Flip choice shows whole in the dropdown at 1280x720, in each language the panel
+/// is translated into: its text, the arrow and the padding fit the control.
+#[test]
+fn redefine_panel_flip_choices_fit_their_dropdown_in_every_language() {
+    use crate::scenario;
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+    let t = solidcraft_theme::Tokens::get();
+    let font = egui::FontId::proportional(t.font_label);
+    for language in ["en", "ar", "de", "he", "ja", "ko", "pl", "vi", "zh"] {
+        h.app.preferences.language = language.into();
+        crate::browser::redefine_sketch(&mut h.app, sketch);
+        h.frames(5);
+        // The buttons' text is translated: pick the plane as a pick in the view does.
+        h.app.run("select.set", json!({"items":[{"type":"plane","name":"XZ"}]})).unwrap();
+        h.frames(3);
+        let _scope = solidcraft_ui_text::scope(language);
+        // The row's rects are named by its label as shown, in this language.
+        let name = tr!("sketch_panel.flip");
+        let control =
+            scenario::rect_of(&format!("dialog:control:{name}")).unwrap_or_else(|| panic!("{language}: the Flip row is in view at 1280x720"));
+        let label = scenario::rect_of(&format!("dialog:label:{name}")).unwrap_or_else(|| panic!("{language}: the Flip row has its label"));
+        let width = h.ctx.debug_painter().layout_no_wrap(name.to_owned(), font.clone(), t.form_ink).size().x;
+        assert!(width <= label.width(), "{language}: the label `{name}` needs {width:.1} pt, its column has {:.1}", label.width());
+        for text in
+            [tr!("sketch_panel.flip_auto"), tr!("sketch_panel.flip_vertical"), tr!("sketch_panel.flip_horizontal"), tr!("sketch_panel.flip_off")]
+        {
+            let width = h.ctx.debug_painter().layout_no_wrap(text.to_owned(), font.clone(), t.form_ink).size().x;
+            let need = width + t.space_24 + t.space_8;
+            assert!(need <= control.width(), "{language}: `{text}` needs {need:.1} pt, the dropdown has {:.1}", control.width());
+        }
+        crate::sketch_attachment_ui::clear(&mut h.app);
+        h.frames(2);
+    }
 }
 
 /// #14675: a construction plane built from a sketch made after this one. The panel says the
