@@ -648,10 +648,7 @@ mod tests {
         // bottom-left at the first corner and its top-right at the third.
         let obj = String::from_utf8(pkg.files[1].1.clone()).unwrap();
         let rows = |tag: &str| -> Vec<Vec<f64>> {
-            obj.lines()
-                .filter_map(|l| l.strip_prefix(tag))
-                .map(|l| l.split_whitespace().filter_map(|x| x.parse().ok()).collect())
-                .collect()
+            obj.lines().filter_map(|l| l.strip_prefix(tag)).map(|l| l.split_whitespace().filter_map(|x| x.parse().ok()).collect()).collect()
         };
         let positions = rows("v ");
         assert_eq!(rows("vt "), [vec![0.0, 0.0], vec![1.0, 0.0], vec![1.0, 1.0], vec![0.0, 1.0]], "{obj}");
