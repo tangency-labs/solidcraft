@@ -544,17 +544,23 @@ fn add_planes(s: &mut Session, state: &crate::SectionState, cmd: &str) -> Result
         |a: &SectionPlane, b: &SectionPlane| (a.normal - b.normal).len() <= 1e-9 && (a.origin - b.origin).len() <= 1e-9 * (1.0 + a.origin.len());
     for c in &state.planes {
         let slice = state.slices.get(&c.id).copied();
-        if let Some(id) = s.section.iter().chain(&s.section_hidden).find(|o| same(o, c)).map(|o| o.id) {
+        let width = |s: &Session, id: u64| if s.section_slices.contains_key(&id) { 2 } else { 1 };
+        let cuts: usize = s.section.iter().chain(&s.section_hidden).map(|c| width(s, c.id)).sum();
+        let found = s.section.iter().chain(&s.section_hidden).find(|o| same(o, c)).map(|o| o.id);
+        // A plane already there counts once: as it is now, or as the slice it becomes.
+        let was = found.map_or(0, |id| width(s, id));
+        if cuts - was + if slice.is_some() { 2 } else { 1 } > MAX_SECTION_PLANES
+            || (found.is_none() && s.section.len() + s.section_hidden.len() >= MAX_SECTION_PLANES)
+        {
+            return Err(bad(cmd, format!("a section cuts with at most {MAX_SECTION_PLANES} planes, a slice counting as two; hide one first")));
+        }
+        if let Some(id) = found {
             set_shown(s, &[id], true);
             match slice {
                 Some(t) => s.section_slices.insert(id, t),
                 None => s.section_slices.remove(&id),
             };
             continue;
-        }
-        let cuts: usize = s.section.iter().chain(&s.section_hidden).map(|c| if s.section_slices.contains_key(&c.id) { 2 } else { 1 }).sum();
-        if cuts + if slice.is_some() { 2 } else { 1 } > MAX_SECTION_PLANES || s.section.len() + s.section_hidden.len() >= MAX_SECTION_PLANES {
-            return Err(bad(cmd, format!("a section cuts with at most {MAX_SECTION_PLANES} planes, a slice counting as two; hide one first")));
         }
         let id = free_id(s);
         s.section.push(SectionPlane { id, origin: c.origin, normal: c.normal });
@@ -595,7 +601,11 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
         s.doc
             .saved_sections
             .iter()
-            .find(|x| state_of(x).is_ok_and(|st| st.hatch == on.hatch && same_planes(&st.planes, &on.planes) && same_planes(&st.hidden, &on.hidden)))
+            .find(|x| {
+                state_of(x).is_ok_and(|st| {
+                    st.hatch == on.hatch && same_planes(&st.planes, &on.planes) && same_planes(&st.hidden, &on.hidden) && st.slices == on.slices
+                })
+            })
             .map(|x| x.name.clone())
     });
     let sections = s

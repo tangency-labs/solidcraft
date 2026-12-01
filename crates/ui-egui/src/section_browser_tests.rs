@@ -261,7 +261,7 @@ fn a_new_section_joins_those_on_show_and_done_throws_it_away() {
 /// so its cut still draws); it counts as two planes, and a saved section keeps it.
 #[test]
 fn a_slice_keeps_only_a_slab_about_its_plane() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::Vec3;
     let mut h = harness();
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
     let made = h.app.run("inspect.section", json!({"plane":"XY","at":10,"slice":4})).unwrap();
@@ -272,6 +272,8 @@ fn a_slice_keeps_only_a_slab_about_its_plane() {
     assert!(kept(&cuts, 10.0) && kept(&cuts, 11.9) && kept(&cuts, 8.1), "the slab about z = 10");
     assert!(!kept(&cuts, 12.1) && !kept(&cuts, 7.9), "both sides hidden");
     assert_eq!(crate::viewport::section_planes(&h.app).len(), 2, "the view draws both walls");
+    let picture = crate::control::view_scene(&h.app, solidcraft_engine::view::Guides::default()).unwrap();
+    assert_eq!(picture.clip.len(), 2, "a picture of the view cuts with the two walls, once");
 
     h.app.run("inspect.section", json!({"replace":1,"plane":"XY","at":10,"slice":0})).unwrap();
     let cuts = h.app.session.section_cuts();
@@ -292,6 +294,26 @@ fn a_slice_keeps_only_a_slab_about_its_plane() {
     );
     h.app.run("inspect.section", json!({"replace":1,"plane":"XY","at":10})).unwrap();
     assert!(!h.app.session.section_slices.contains_key(&1), "moved without `slice`, it hides one side again");
+    h.app.run("inspect.section", json!({"plane":{"origin":[1,1,1],"normal":[0,0,1]},"add":true})).unwrap();
+    assert!(
+        h.app.run("inspect.section.show", json!({"section":"Slab","add":true})).is_err(),
+        "showing the saved slice on its plane would make seven cuts"
+    );
+    assert!(!h.app.session.section_slices.contains_key(&1), "and leaves the plane as it was");
+}
+
+/// Two saved sections on the same cut: Edit on one saves that one, not the other.
+#[test]
+fn editing_a_saved_section_saves_that_one() {
+    let mut h = harness();
+    // The dialog opens on the plane's geometry.
+    h.app.preferences.viewport_section_status = true;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"A"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"B","plane":1})).unwrap();
+    crate::dialogs::edit_saved_section(&mut h.app, "B");
+    let saved = h.app.dialog.as_ref().and_then(|d| d.extra.get("saved").cloned());
+    assert_eq!(saved, Some(json!("B")));
 }
 
 /// Keep: Slice in the dialog makes a slice of the thickness given, and the dialog opens on it
@@ -1009,7 +1031,7 @@ fn the_angles_turn_the_plane_about_its_own_axes() {
     }
     ok(&mut h);
     let (origin, normal) = only_cut(&h);
-    let want = solidcore_record::Vec3::new(0.5, 0.75, 0.75_f64.sqrt() / 2.0);
+    let want = solidcraft_kernel::api::Vec3::new(0.5, 0.75, 0.75_f64.sqrt() / 2.0);
     assert!((normal - want).len() < 1e-9, "turned normal: {normal:?}");
     assert!((normal.dot(origin) + 5.0).abs() < 1e-9, "5 mm against the turned normal: {origin:?}");
 }
@@ -1076,7 +1098,7 @@ fn a_ring_turns_the_plane_about_the_rings_centre() {
     assert_eq!(section_angles(&h).0, "30 deg");
     ok(&mut h);
     let (origin, normal) = only_cut(&h);
-    let pivot = solidcore_record::Vec3::new(5.0, 8.0, -10.0);
+    let pivot = solidcraft_kernel::api::Vec3::new(5.0, 8.0, -10.0);
     // The distance is written to a ten-thousandth of a millimetre.
     assert!(normal.dot(pivot - origin).abs() < 1e-3, "the rings' centre stays on the plane: {origin:?} {normal:?}");
 }
@@ -1088,17 +1110,17 @@ fn the_x_ring_sets_x_angle() {
     h.app.preferences.viewport_section_status = false;
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
     // Along the ring's axis, as the Move dialog's ring test looks: the ring is a true circle on screen.
-    h.app.cam = h.app.cam.looking_from(solidcore_record::Vec3::X);
-    h.app.cam.target = solidcore_record::Vec3::ZERO;
+    h.app.cam = h.app.cam.looking_from(solidcraft_kernel::api::Vec3::X);
+    h.app.cam.target = solidcraft_kernel::api::Vec3::ZERO;
     h.app.cam.distance = 220.0;
     // XY: the x ring turns about +X, through Y and Z.
     h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
     h.app.start("inspect.section");
     h.frames(3);
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    let radius = crate::gizmo::ring_radius(&proj, solidcore_record::Vec3::ZERO).unwrap();
+    let radius = crate::gizmo::ring_radius(&proj, solidcraft_kernel::api::Vec3::ZERO).unwrap();
     // The scenario handle sits 60 degrees round the ring: turn it on by 30.
-    let target = solidcore_record::Vec3::Z * radius;
+    let target = solidcraft_kernel::api::Vec3::Z * radius;
     h.step(&json!({"drag": [{"handle": "move_rx"}, {"world": [target.x, target.y, target.z]}], "steps": 12})).unwrap();
     h.frames(2);
     assert_eq!(section_angles(&h).0, "30 deg");
