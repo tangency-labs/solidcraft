@@ -431,9 +431,9 @@ mod tests {
             positions: m.positions.iter().copied().map(p).collect(),
             normals: m.normals.iter().copied().map(p).collect(),
             triangles: m.triangles.clone(),
-            tri_face: m.tri_face.clone(),
+            tri_face: m.tri_face.iter().map(|&f| u64::from(f)).collect(),
             edges: m.edges.iter().map(|e| e.iter().copied().map(p).collect()).collect(),
-            edge_faces: m.edge_faces.clone(),
+            edge_faces: m.edge_faces.iter().map(|fs| fs.iter().map(|&f| u64::from(f)).collect()).collect(),
             seams: m.seams.clone(),
             ..Default::default()
         };

@@ -4,8 +4,8 @@
 //! coordinates and materials are not consumed. The file is
 //! untrusted: counts are capped and bad lines become warnings.
 
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 #[derive(Clone, Copy)]
 struct Corner {

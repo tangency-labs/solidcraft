@@ -51,7 +51,7 @@ use solidcore::blend::blend_corner::separate_ends::{
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{BlendRefusal, NotBlendable, SetbackTooShortWhy};
 use solidcore::blend::chain_seams::{seam_turns_off_chain, seams_back, turn_seams, TurnedSeam};
-use solidcore::blend::chamfer_side::{faces_along, wedge_at_middle};
+use solidcore::blend::chamfer_side::{faces_along, sides_kept_along_chains, wedge_at_middle};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
@@ -4429,6 +4429,9 @@ pub fn chamfer_sides_ordered_with(
 /// outward normal at the middle of the edge faces `facing` most (the kernel's
 /// [`solidcore::blend::chamfer_side::faces_along`]; where both face it alike, the face of the
 /// edge's blend edge use): a chamfer whose first distance is along the face facing up, say.
+/// Along a tangent chain among the edges the side is set once and carried on, so it never
+/// changes at a vertex where one edge runs on into the next
+/// ([`solidcore::blend::chamfer_side::sides_kept_along_chains`]).
 /// `edges` index the body's native edge list.
 ///
 /// # Errors
@@ -4474,8 +4477,9 @@ pub fn chamfer_sides_facing_with(
 
 /// The face each of `picked` has its first distance along, as `along` names it: by index
 /// through `order`'s faces (or `b`'s own face order), or the one of the edge's faces that faces
-/// the direction most (the first where both face it alike). `None` where an index is past its
-/// list or names a face `b` does not have.
+/// the direction most (the first where both face it alike), kept on one side along each
+/// tangent chain the edges make (the kernel's [`sides_kept_along_chains`]). `None` where an
+/// index is past its list or names a face `b` does not have.
 ///
 /// # Errors
 /// The kernel's, from measuring an edge's faces ([`faces_along`]).
@@ -4498,10 +4502,12 @@ fn first_faces(
             }
         }
         Along::Facing([x, y, z]) => {
+            let mut leans = Vec::new();
             for &e in picked {
-                let [(f0, l0), (f1, l1)] = faces_along(k, b, e, Vec3::new(x, y, z))?;
-                faces.push(if l1 > l0 { f1 } else { f0 });
+                leans.push(faces_along(k, b, e, Vec3::new(x, y, z))?);
             }
+            // one side along each tangent chain (#24995)
+            faces = sides_kept_along_chains(k, b, picked, &leans)?;
         }
     }
     Ok(Some(faces))
