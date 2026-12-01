@@ -928,7 +928,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
         return Err(bad("too many faces to pair"));
     }
     let tol = slack_of(body, opts);
-    let q = Query::new(body.record());
+    let q = Query::of(body);
     // Every edge's exact points, read once, each with its edge: what the blocking test looks for
     // between two faces.
     let mut samples: Vec<([f64; 3], usize)> = Vec::new();
@@ -2492,7 +2492,7 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
     }
     let tol = (body.size() * 1e-6).max(1e-6);
     let matching = tol * 100.0;
-    let q = Query::new(body.record());
+    let q = Query::of(body);
     // Where flat walls meet round ones: the circles their sheets are joined on, and the round
     // sheets' ends carried there.
     let (joints, ends) = round_joints(body, &q, pairs);

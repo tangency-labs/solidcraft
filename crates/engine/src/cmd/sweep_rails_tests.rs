@@ -6,7 +6,8 @@
 
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -140,4 +141,22 @@ fn hostile_rails_are_refused() {
         assert!(s.execute("surface.sweep", &p).is_err(), "surface {bad}");
         assert_eq!(s.doc.features.len(), before, "{bad}");
     }
+}
+
+/// A sweep's rail takes its pieces from two sketches too (#15267), as a loft's does: the rail
+/// `in` drawn as a lower half in `InLow` (to x = 7.5 halfway up) and an upper half in `InHigh`
+/// sweeps the same frustum, π · 40 / 3 · (10² + 10 · 5 + 5²).
+#[test]
+fn a_rail_of_curves_from_two_sketches_sweeps_the_same_frustum() {
+    let mut s = setup();
+    for (name, id, from, to) in [("InLow", "low", [10.0, 0.0], [7.5, -20.0]), ("InHigh", "high", [7.5, -20.0], [5.0, -40.0])] {
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [from, to], "ids": [id]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let rail = json!([{"sketch": "InLow", "curves": ["low", {"sketch": "InHigh", "curve": "high"}]}]);
+    sweep(&mut s, "Frustum", json!({ "rails": rail })).unwrap();
+    let volume = PI * 40.0 / 3.0 * (100.0 + 50.0 + 25.0);
+    let m = measure(&s, "Frustum");
+    assert!((m.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", m.volume);
 }

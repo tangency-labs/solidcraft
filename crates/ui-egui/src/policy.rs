@@ -336,6 +336,8 @@ fn parse(kind: Kind, value: &Value) -> Option<Setting> {
             let mm = text.trim().replace(',', ".").parse::<f64>().ok()?;
             (mm.is_finite() && (min..=max).contains(&mm)).then_some(Setting::Decimal(mm))
         }
+        // Checked before `follow_path` trims, so a newline or tab at either end is refused too.
+        (Kind::ThemeFile, Value::Text(text)) if text.chars().any(char::is_control) => None,
         (Kind::ThemeFile, Value::Text(text)) => crate::theme_files::follow_path(text).ok().filter(|path| !path.is_empty()).map(Setting::Text),
         _ => None,
     }
@@ -1071,6 +1073,8 @@ mod tests {
             Value::Text("  ".into()),
             Value::Text("a\nb".into()),
             Value::Text("a\u{0}b".into()),
+            Value::Text("\n/etc/solidcraft/theme.json\t".into()),
+            Value::Text("/etc/solidcraft/theme.json\r\n".into()),
             Value::Text("x".repeat(5000)),
             Value::Number(1),
         ] {

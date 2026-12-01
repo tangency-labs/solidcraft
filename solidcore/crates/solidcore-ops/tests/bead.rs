@@ -1,6 +1,6 @@
 //! Beads along joints as bodies of their own (#15130), on a tee of two plates: the volumes
-//! against their closed forms, the parts left as they were, the joints' order and faces, and
-//! the refusals.
+//! against their closed forms, the parts left as they were, one body per part, the joints'
+//! faces, beads meeting at a vertex joined, and the refusals.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use solidcore::math::det;
@@ -79,8 +79,9 @@ fn a_convex_bead_adds_its_segment_and_a_concave_one_takes_it() {
     }
 }
 
+/// Two beads on one part that do not meet: one body, both beads in it.
 #[test]
-fn beads_come_back_in_the_order_of_their_joints() {
+fn beads_on_one_part_are_one_body() {
     let t = tee(0.0);
     let right = edge_at(&t, [55.0, 50.0, 10.0]);
     let left = edge_at(&t, [45.0, 50.0, 10.0]);
@@ -90,9 +91,15 @@ fn beads_come_back_in_the_order_of_their_joints() {
         0.0,
     )
     .unwrap();
-    let (r, l) = (got[0].bounds().unwrap(), got[1].bounds().unwrap());
-    assert!(close(r.0[0], 55.0) && close(r.1[0], 55.0 + LEG), "{r:?}");
-    assert!(close(l.0[0], 45.0 - LEG) && close(l.1[0], 45.0), "{l:?}");
+    assert_eq!(got.len(), 1);
+    got[0].check_solid().unwrap();
+    let (lo, hi) = got[0].bounds().unwrap();
+    assert!(
+        close(lo[0], 45.0 - LEG) && close(hi[0], 55.0 + LEG),
+        "{lo:?} {hi:?}"
+    );
+    let v = got[0].volume(1e-12).unwrap();
+    assert!(close(v, 2.0 * LEG * LEG / 2.0 * LENGTH), "{v}");
 }
 
 #[test]
@@ -129,8 +136,10 @@ fn one_call_lays_beads_on_two_bodies_and_leaves_both() {
         0.0,
     )
     .unwrap();
-    assert!(close(got[0].bounds().unwrap().0[0], 255.0));
-    assert!(close(got[1].bounds().unwrap().1[0], 45.0));
+    // one body per part, in the order of the parts
+    assert_eq!(got.len(), 2);
+    assert!(close(got[0].bounds().unwrap().1[0], 45.0));
+    assert!(close(got[1].bounds().unwrap().0[0], 255.0));
     for bead in &got {
         assert!(close(bead.volume(1e-12).unwrap(), LEG * LEG / 2.0 * LENGTH));
     }
@@ -302,11 +311,16 @@ fn each_joint_s_faces_order_its_own_legs_only() {
         0.0,
     )
     .unwrap();
-    // front: 4 along the plate, 8 up the block; back: 4 up the block, 8 along the plate
+    // front: 4 along the plate, 8 up the block; back: 4 up the block, 8 along the plate (one
+    // body: the front reaches y 36 and z 18, the back y 68 and z 14)
+    assert_eq!(got.len(), 1);
     let (lo, hi) = got[0].bounds().unwrap();
-    assert!(close(lo[1], 36.0) && close(hi[2], 18.0), "{lo:?} {hi:?}");
-    let (_, hi) = got[1].bounds().unwrap();
-    assert!(close(hi[1], 68.0) && close(hi[2], 14.0), "{hi:?}");
+    assert!(
+        close(lo[1], 36.0) && close(hi[1], 68.0) && close(hi[2], 18.0),
+        "{lo:?} {hi:?}"
+    );
+    let v = got[0].volume(1e-12).unwrap();
+    assert!(close(v, 2.0 * 4.0 * 8.0 / 2.0 * 20.0), "{v}");
 }
 
 #[test]
@@ -382,15 +396,17 @@ fn a_sagitta_too_large_for_several_joints_is_refused_with_the_smallest_fit() {
     // one body, the wider joint first
     let one = [joint(0, left, [LEG, LEG]), joint(0, right, [4.0, 8.0])];
     assert_eq!(fit_of(&[&a], &one).to_bits(), narrow.to_bits());
-    assert_eq!(beads(&[&a], &one, narrow).unwrap().len(), 2);
+    assert_eq!(beads(&[&a], &one, narrow).unwrap().len(), 1);
     // two bodies, the wider body first
     let two = [joint(0, left, [LEG, LEG]), joint(1, other, [4.0, 8.0])];
     assert_eq!(fit_of(&[&a, &b], &two).to_bits(), narrow.to_bits());
     assert_eq!(beads(&[&a, &b], &two, narrow).unwrap().len(), 2);
 }
 
+/// Beads meeting at an inside corner are joined there (the kernel's corners, #17916): one
+/// body, the part left as it was.
 #[test]
-fn beads_meeting_at_a_vertex_are_refused_and_the_part_left() {
+fn beads_meeting_at_a_vertex_are_one_body_and_the_part_left() {
     // a block on a plate: its four inside corners meet at its foot's corners
     let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
     let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
@@ -402,11 +418,14 @@ fn beads_meeting_at_a_vertex_are_refused_and_the_part_left() {
         &[&part],
         &[joint(0, a, [LEG, LEG]), joint(0, b, [LEG, LEG])],
         0.0,
-    );
+    )
+    .unwrap();
+    assert_eq!(got.len(), 1);
+    got[0].check_solid().unwrap();
+    let (lo, hi) = got[0].bounds().unwrap();
     assert!(
-        matches!(&got, Err(Error::BlendFailed { phrase, .. })
-            if phrase.ends_with("weld beads that meet at a vertex are not built yet (their corner, #17916)")),
-        "{got:?}"
+        close(lo[0], 40.0 - LEG) && close(lo[1], 40.0 - LEG) && close(hi[2], 10.0 + LEG),
+        "{lo:?} {hi:?}"
     );
     assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
 }

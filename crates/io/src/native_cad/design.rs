@@ -469,6 +469,7 @@ impl Builder {
                 operation: op,
                 // FreeCAD places a Part box by its lowest corner, as `corner` is.
                 centred: false,
+                turn: None,
             },
             Some("cylinder") if whole("angle", TAU) => FeatureKind::Cylinder {
                 base: corner,
@@ -556,6 +557,7 @@ impl Builder {
                 let dir = dir.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no direction"))?;
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features,
                     pattern: solidcraft_doc::PatternKind::Rectangular {
                         dir1: Dir(dir),
@@ -593,6 +595,7 @@ impl Builder {
                 let axis = along.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no axis"))?;
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features,
                     pattern: solidcraft_doc::PatternKind::Circular {
                         origin: solidcraft_doc::point_expr(origin),

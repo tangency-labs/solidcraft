@@ -2419,6 +2419,9 @@ struct BodyDraw {
     /// Drawn without its edge lines in every style (`body.edge_lines`): an overlay body such as
     /// a thin label keeps no outline while the others keep theirs.
     no_edges: bool,
+    /// The edge ends that are no vertex ([`solidcraft_engine::doc::ModelBody::running_on`]),
+    /// which its vertex markers leave out; none unless markers are drawn.
+    running_on: std::sync::Arc<solidcraft_engine::kernel::RunningOn>,
 }
 
 impl BodyDraw {
@@ -2510,7 +2513,7 @@ impl BodyDraw {
         // Vertex markers follow the edges: drawn where they are, faint behind the model where
         // hidden edges are, and not in plain shaded (#7834).
         if edges && markers {
-            for p in vertex_markers(m) {
+            for p in vertex_markers(m, &self.running_on) {
                 let p = at(p);
                 out.marker(p, self.edge, VERTEX_MARKER_PX, false);
                 if hidden_edges {
@@ -2525,23 +2528,31 @@ impl BodyDraw {
 /// well inside the hover ring drawn over a vertex that can be picked.
 const VERTEX_MARKER_PX: f32 = 4.0;
 
-/// Where `mesh`'s vertices are: the ends of the edges a vertex can be picked from, each once. A
-/// mesh body's outlines (no B-rep edges) have none; ends of tangent edges the shaded view leaves
-/// out are kept, as they can still be picked.
-fn vertex_markers(mesh: &solidcraft_engine::geom::Mesh) -> Vec<Vec3> {
+/// Where `mesh`'s vertices are: the ends of the edges a vertex can be picked from, each once,
+/// but not where one piece of an edge runs on into the next (`running_on`), as a pick finds no
+/// vertex there. A mesh body's outlines (no B-rep edges) have none; ends of tangent edges the
+/// shaded view leaves out are kept, as they can still be picked.
+fn vertex_markers(mesh: &solidcraft_engine::geom::Mesh, running_on: &solidcraft_engine::kernel::RunningOn) -> Vec<Vec3> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (ei, e) in mesh.edges.iter().enumerate() {
         if !mesh.edge_pickable(ei) {
             continue;
         }
-        for p in [e.first(), e.last()].into_iter().flatten() {
+        for p in vertex_ends(e, ei, running_on) {
             if [p.x, p.y, p.z].iter().all(|v| v.is_finite()) && seen.insert([p.x, p.y, p.z].map(|v| (v + 0.0).to_bits())) {
                 out.push(*p);
             }
         }
     }
     out
+}
+
+/// The ends of display edge `ei` (polyline `e`) that are vertices: not one where it runs on into
+/// another piece of one edge (`running_on`). Picks, `view.pick` and the vertex markers all take
+/// a body's vertices from here.
+pub(crate) fn vertex_ends<'a>(e: &'a [Vec3], ei: usize, running_on: &solidcraft_engine::kernel::RunningOn) -> impl Iterator<Item = &'a Vec3> {
+    [e.first(), e.last()].into_iter().enumerate().filter(move |(end, _)| !running_on.at(ei, *end)).filter_map(|(_, p)| p)
 }
 
 /// Add a block of bodies to the scene: the bytes built for the same bodies last time when
@@ -3631,6 +3642,8 @@ fn body_scene(
         if edges_shared && let Some((mesh, place)) = &instanced {
             edge_placements.insert(b.name.clone(), (mesh.clone(), *place));
         }
+        // Only the markers ask where pieces of one edge run on, so only they work it out.
+        let running_on = if markers { b.running_on() } else { Default::default() };
         let body = match instanced {
             Some((mesh, place)) => BodyDraw {
                 name,
@@ -3652,6 +3665,7 @@ fn body_scene(
                 edges_shared,
                 wire,
                 no_edges,
+                running_on: running_on.clone(),
             },
             None => BodyDraw {
                 name,
@@ -3673,6 +3687,7 @@ fn body_scene(
                 edges_shared: false,
                 wire,
                 no_edges,
+                running_on,
             },
         };
         let key = body.key(shaded, edges, hidden_edges, markers);
@@ -5976,6 +5991,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         // A ghosted frame member's vertices are picked, its edges are not.
         let ghosted = frame_ghosted(app, b);
+        // Worked out once per body ([`ModelBody::running_on`] keeps it), asked for edges near the cursor.
+        let running_on = || b.running_on();
         let mut body_slack = slack;
         if let Some(bb) = body_box(i, b) {
             // Only bodies whose outline on screen is near the cursor can have an edge under it.
@@ -6003,7 +6020,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
             if last_edge != Some(ei) {
                 last_edge = Some(ei);
-                for v in [e.first(), e.last()].into_iter().flatten().map(|v| at(*v)) {
+                for v in vertex_ends(e, ei, &running_on()).map(|v| at(*v)) {
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
                         if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) {
@@ -7719,6 +7736,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.viewport.hover_feature.hash(&mut h);
     app.viewport.hover_bodies.hash(&mut h);
     crate::select_other::hovered_body(app).hash(&mut h);
+    crate::select_other::hovered_occurrence(app).hash(&mut h);
     crate::select_other::hovered_face(app).hash(&mut h);
     crate::select_other::hovered_profile(app).hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
@@ -8926,6 +8944,9 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     let mut hovered = app.viewport.hover_feature.map(|id| feature_geometry(app, id)).unwrap_or_default();
     hovered.extend(app.viewport.hover_bodies.iter().map(|name| Sel::Body { name: name.clone() }));
     hovered.extend(crate::select_other::hovered_body(app).map(|name| Sel::Body { name: name.to_owned() }));
+    if let Some(path) = crate::select_other::hovered_occurrence(app) {
+        hovered.extend(displayed_selection(app, &Sel::Occurrence { path: path.to_vec() }));
+    }
     hovered.extend(crate::selection_mode::hovered(app, hover));
     hovered.extend(component_hover.into_iter().flatten());
     let body_hover = hovered_body(app);
@@ -9562,8 +9583,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // With square rectangles off, a rectangle tool has no descriptor of its own: Shift keeps
         // preferring a line midpoint there.
         let descriptor = |cmd: &str| {
-            crate::tool_modifiers::descriptor(cmd)
-                .filter(|_| app.preferences.sketch_square_rectangles || !matches!(cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center"))
+            crate::tool_modifiers::descriptor(cmd).filter(|_| {
+                app.preferences.sketch_square_rectangles
+                    || !matches!(
+                        cmd,
+                        "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point"
+                    )
+            })
         };
         let mid = if let Some(cmd) = app.tool.as_ref().map(|t| t.cmd) {
             let live = crate::tool_modifiers::resolve(
@@ -9818,6 +9844,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let occlusion = !view_settled(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let edge_px = edge_px(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let (clip, clip_hatch) = section_clip(app);
+        let mut images = crate::ref_images::gpu_images(app);
+        images.extend(crate::plugin_screens::gpu_images(app));
         let frame = Frame {
             selection_all: app.session.all_bodies_selected(),
             hover_body: app.viewport.hover_body.clone(),
@@ -9848,7 +9876,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             turned_depth: Some(paint_vp.turned_depth_f32()),
             back: proj.cam.back().to_f32(),
             size_px,
-            images: crate::ref_images::gpu_images(app),
+            images,
             clouds: crate::point_clouds::gpu_clouds(app, ui.ctx()),
             analysis: analysis_uniform(app),
             analysis_colors: crate::gpu::analysis_colors(&t.analysis),
@@ -10741,7 +10769,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(at) = drop_at {
         crate::parts_library::paint_drop(&painter, at);
     }
-    crate::insert_handles::show(app, ui, &proj);
+    crate::insert_handles::show(app, ui, &proj, (mode.is_some() || primary_nav.is_some()).then_some(resp.id));
     crate::sketch_transform_ui::refresh(app);
     crate::sketch_modify_ui::refresh_move(app);
     crate::sketch_transform_ui::show(app, ui, &proj);
@@ -12847,7 +12875,7 @@ pub(crate) fn scene_palette(dark: bool, mode: solidcraft_theme::ColorVision) -> 
 pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(rect) = app.viewport.rect {
         if app.universal_panel_frame().is_some() {
-            let Ok(usable) = control_region(app, rect) else {
+            let Ok(usable) = control_region(app, rect).and_then(|steady| Ok((steady, window_region(app, rect)?))) else {
                 // Refuse new control placement without inventing an occupied
                 // viewport. An early pair already painted remains authoritative.
                 app.viewport.layout = Some(crate::viewport_layout::Layout {
@@ -12865,7 +12893,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             };
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
             let orbit = crate::navigation_bar_view::canvas_caps(app).orbit;
-            app.viewport.layout = Some(if app.viewport.card {
+            let (usable, full) = usable;
+            let layout = if app.viewport.card {
                 crate::viewport_layout::Layout::host_with_axis(rect, &usable, crate::view_gizmo::style(app), egui::Vec2::ZERO, navigation, orbit)
             } else if let Some(confirm) = app.viewport.host_confirm {
                 crate::viewport_layout::Layout::host_with_retained_confirm(rect, &usable, crate::view_gizmo::style(app), confirm, navigation, orbit)
@@ -12880,7 +12909,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                     navigation,
                     false,
                 )
-            });
+            };
+            app.viewport.layout = Some(layout.beneath(&full));
             return;
         }
         let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
@@ -12896,8 +12926,14 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The free space for the controls of one view, bounded by its frame when tiled.
+/// The free space for the controls of one view, bounded by its frame when tiled. Floating
+/// dialogs are left out: they cover the controls instead of moving them (#24928).
 pub(crate) fn control_region(app: &SolveApp, rect: Rect) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
+    crate::shell::host_usable_under_windows(app, crate::view_tiles::shown(app).then_some(rect))
+}
+
+/// The free space of one view with the floating dialogs counted, for fitting and room.
+fn window_region(app: &SolveApp, rect: Rect) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
     crate::shell::host_usable_in(app, crate::view_tiles::shown(app).then_some(rect))
 }
 
@@ -13507,6 +13543,72 @@ mod tests {
         h.frames(10);
         assert!((h.app.cam.yaw - yaw).abs() > 1e-3 || (h.app.cam.pitch - pitch).abs() > 1e-3, "the view orbited");
         assert!(!h.app.session.has_selection(), "{:?}", h.app.session.selection);
+    }
+
+    /// Pencil mode with the raw pointer stream (`input_sources`): one touch that lands while the
+    /// pen tip is down is a palm and neither orbits the view nor selects; a second finger landing
+    /// beside it makes a two-finger gesture that moves the view while the pen stays down. With
+    /// Pencil mode off the same palm moves the view as before.
+    #[test]
+    fn pencil_mode_palm_while_the_pen_is_down_is_ignored() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let stream = |events: Vec<PointerEvent>| {
+            let mut f = PointerFrame::default();
+            for e in events {
+                f.push(e);
+            }
+            f
+        };
+        let pen = |phase, pos| {
+            let held = phase != Phase::Up;
+            PointerEvent { buttons: u16::from(held), button: Some(0), ..PointerEvent::new(Source::Pen, 1, phase, pos, 0.0) }
+        };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let touch = |id, phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
+        // The pen held still beside the box, then a palm dragged across the view.
+        let run = |pencil: bool, second_finger: bool| {
+            let mut h = pencil_box();
+            h.app.preferences.pencil_mode = pencil;
+            h.app.preferences.touchscreen_navigation = true;
+            let pen_at = screen(&mut h, [5.0, 5.0, 10.0]) + egui::vec2(-60.0, 60.0);
+            let palm = screen(&mut h, [5.0, 5.0, 10.0]) + egui::vec2(60.0, 40.0);
+            let before = h.app.cam;
+            h.frame_with_input(vec![egui::Event::PointerMoved(pen_at), button(pen_at, true)], stream(vec![pen(Phase::Down, pen_at)]));
+            h.frame_with_input(vec![button(palm, true)], stream(vec![PointerEvent::new(Source::Touch, 7, Phase::Down, palm, 0.0)]));
+            h.frame_with_input(vec![touch(7, egui::TouchPhase::Start, palm)], PointerFrame::default());
+            let other = palm + egui::vec2(120.0, 0.0);
+            if second_finger {
+                h.frame_with_input(
+                    vec![touch(8, egui::TouchPhase::Start, other)],
+                    stream(vec![PointerEvent::new(Source::Touch, 8, Phase::Down, other, 0.0)]),
+                );
+            }
+            let (mut a, mut b) = (palm, other);
+            for _ in 0..12 {
+                a += egui::vec2(-6.0, 4.0);
+                b += egui::vec2(6.0, 4.0);
+                let mut events = vec![touch(7, egui::TouchPhase::Move, a)];
+                if second_finger {
+                    events.push(touch(8, egui::TouchPhase::Move, b));
+                }
+                h.frame_with_input(events, stream(vec![pen(Phase::Move, pen_at)]));
+            }
+            let mut end = vec![touch(7, egui::TouchPhase::End, a)];
+            if second_finger {
+                end.push(touch(8, egui::TouchPhase::End, b));
+            }
+            h.frame_with_input(end, PointerFrame::default());
+            h.frame_with_input(vec![button(pen_at, false)], stream(vec![pen(Phase::Up, pen_at)]));
+            h.frames(10);
+            (before, h.app.cam)
+        };
+        let (before, after) = run(true, false);
+        assert_eq!(before, after, "a palm while the pen is down moves nothing");
+        let (before, after) = run(true, true);
+        assert_ne!(before, after, "two fingers while the pen is down still move the view");
+        let (before, after) = run(false, false);
+        assert_ne!(before, after, "with Pencil mode off the touch moves the view as before");
     }
 
     /// Pencil mode keeps a finger's presses where the finger is not on the open view (a panel,
@@ -16113,6 +16215,7 @@ mod tests {
             edges_shared: false,
             wire: false,
             no_edges: false,
+            running_on: Default::default(),
         };
         let lines = |d: &BodyDraw| {
             let block = build_block(std::slice::from_ref(d), true, &|d, out| d.build(out, true, true, false, false));

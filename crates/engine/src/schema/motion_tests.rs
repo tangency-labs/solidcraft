@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     ContactCheck, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetCreated, ContactSetEdited, ContactSets,
@@ -197,6 +198,10 @@ fn strict_keeps_the_motion_studys_errors() {
         ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": []}]})),
         ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": [null]}]})),
         ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": [null, 20]}]})),
+        ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [100, 90]], "easings": ["bounce"]}]})),
+        ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [100, 90]], "easings": ["linear", "ease_in"]}]})),
+        ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [100, 90]], "curves": [123]}]})),
+        ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [100, 90]], "curves": ["1 +"]}]})),
         ("motion.delete", json!({})),
         ("motion.delete", json!({"study": [1]})),
         ("motion.delete", json!({"study": "Nope"})),
@@ -248,6 +253,21 @@ fn a_studys_points_schema_takes_what_the_handler_reads() {
     // Length equality between `expressions` and `points` cannot be stated in JSON Schema, so `study_key_problem` checks it.
     let mismatched = json!({"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": [null]});
     assert!(super::study_key_problem(&mismatched).is_some(), "{mismatched}");
+    for (extra, takes) in [
+        (json!({"easings": ["ease_in_out"]}), true),
+        (json!({"curves": ["90 deg * t"]}), true),
+        (json!({"curves": [null]}), true),
+        (json!({"easings": ["bounce"]}), false),
+        (json!({"curves": [123]}), false),
+    ] {
+        let mut key = serde_json::Map::from_iter([("joint".into(), json!("Hinge")), ("points".into(), json!([[0, 0], [100, 90]]))]);
+        if let Some(o) = extra.as_object() {
+            key.extend(o.clone());
+        }
+        let key = Value::Object(key);
+        assert_eq!(conforms(study, study, &json!({"keys": [key]})), takes, "schema: {extra}");
+        assert_eq!(super::study_key_problem(&key).is_none(), takes, "key check: {extra}");
+    }
 }
 
 /// #12155: making, changing, listing and deleting motion studies reply as the output schemas
