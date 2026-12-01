@@ -1603,7 +1603,8 @@ pub struct PrefsWindow {
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
     drawn_quality: Option<solidcraft_engine::doc::display_quality::DisplayQuality>,
-    /// The appearance last asked of the native window ([`sync_window_theme`]).
+    /// The appearance last asked of the native window
+    /// ([`ui_kit::prefs_appearance_themes::sync_window_theme`]).
     window_theme: Option<egui::SystemTheme>,
     /// Last observed OS tone, independent of the selected theme's tone.
     system_theme_dark: Option<bool>,
@@ -2213,34 +2214,14 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
     (appearance.is_some() || gnome.is_some() || theme.is_some()).then_some(false)
 }
 
-/// Settings that follow the preferences every frame: the theme when it follows the system, and
-/// the interface scale.
-/// Tell the native window which appearance to take (#8983): the operating system's while the
-/// theme follows it, otherwise the theme's own, so the title bar matches. egui's own window sync
-/// (`Options::sync_window_theme`) went by the egui theme, which [`solidcraft_theme::apply`] always
-/// sets to light or dark. A macOS window told to be light stays light and no longer reports the
-/// system appearance changing, so a theme following the system never turned with it.
-fn sync_window_theme(app: &mut SolveApp, ctx: &egui::Context, follows_system: bool) {
-    let window = if follows_system {
-        egui::SystemTheme::SystemDefault
-    } else if app.ui.dark {
-        egui::SystemTheme::Dark
-    } else {
-        egui::SystemTheme::Light
-    };
-    if app.prefs_window.window_theme != Some(window) {
-        ctx.options_mut(|o| o.sync_window_theme = false);
-        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(window));
-        app.prefs_window.window_theme = Some(window);
-    }
-}
-
 /// The display quality this window's views are drawn at this frame: what its last [`apply`] set
 /// (the process-wide level before the first).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
     app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
 }
 
+/// Settings that follow the preferences every frame: the theme when it follows the system, and
+/// the interface scale.
 pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     sync_surface_analysis(app);
     crate::plugins::sync_policy(app);
@@ -2273,7 +2254,7 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     app.prefs_window.system_theme_dark = Some(os_dark);
     if app.preferences.theme == "system" {
         let id = theme_picker::active_id(&app.preferences, os_dark);
-        app.ui.dark = crate::theme_files::find(id, &app.preferences.custom_themes).map_or(id == "dark", |f| f.base.is_dark());
+        app.ui.dark = ui_kit::prefs_appearance_themes::theme_dark(id, &app.preferences.custom_themes);
     }
     // A theme file's palette, in place of its base's (dark or light); the visuals follow. A
     // followed file (#7573) wins while it is followed and has read completely once.
@@ -2291,7 +2272,8 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::theme::set_file_palette(custom) {
         app.styled = false;
     }
-    sync_window_theme(app, ctx, follows_system);
+    // The native window follows the system while the theme does (#8983), else the theme's tone.
+    ui_kit::prefs_appearance_themes::sync_window_theme(ctx, follows_system, app.ui.dark, &mut app.prefs_window.window_theme);
     if solidcraft_theme::set_logo_accent(app.preferences.logo_accent) {
         app.styled = false;
     }
@@ -3648,26 +3630,11 @@ fn button_jobs_that_read<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-/// Every theme the Theme list offers, as (id, name): Light and Dark first, then the built-in
-/// and imported theme files together by name, ignoring case (#8637).
+/// Every theme the Theme list offers, as (id, name): Light and Dark first, then the built-in,
+/// imported and plugin theme files together by name, ignoring case (#8637). The kit's list
+/// ([`ui_kit::prefs_appearance_themes::theme_choices`]) with SolidCraft's imported themes.
 fn theme_choices(app: &SolveApp) -> Vec<(String, String)> {
-    let modes =
-        THEMES.iter().filter(|(id, _)| *id != "system").map(|(id, label)| ((*id).to_string(), solidcraft_ui_text::tr_label(label).to_string()));
-    // Built-in names are UI labels; a custom theme keeps the name its author gave it.
-    let builtins = crate::theme_files::builtin().iter().map(|t| (t.id.clone(), solidcraft_ui_text::tr_label(&t.name).to_string()));
-    let custom = app.preferences.custom_themes.iter().map(|t| (t.id.clone(), t.name.clone()));
-    let plugins = crate::theme_files::plugin_theme_choices().into_iter();
-    let mut choices: Vec<_> = modes.chain(builtins).chain(custom).chain(plugins).collect();
-    choices.sort_by_cached_key(|(id, name)| {
-        let rank = match id.as_str() {
-            "light" => 0,
-            "dark" => 1,
-            _ => 2,
-        };
-        let name = if rank < 2 { String::new() } else { name.to_lowercase() };
-        (rank, name, id.clone())
-    });
-    choices
+    ui_kit::prefs_appearance_themes::theme_choices(&app.preferences.custom_themes)
 }
 
 /// Turn a theme on (a mode or a theme file's id); dark follows it.
@@ -12471,13 +12438,13 @@ mod tests {
                 .iter()
                 .find(|shape| {
                     matches!(&shape.shape, egui::Shape::Rect(rect)
-                if rect.fill == t.table_fill() && rect.rect.contains_rect(viewport))
+                if rect.fill == t.card_fill && rect.rect.contains_rect(viewport))
                 })
                 .expect("built-in mappings paint the shared card");
             assert!(card.clip_rect.expand(1.0).contains_rect(viewport));
             assert!(
                 !h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(band)
-                if band.fill == t.text.gamma_multiply(0.08) && band.rect.intersects(viewport))),
+                if band.fill == t.card_fill.lerp_to_gamma(t.form_primary, 0.06) && band.rect.intersects(viewport))),
                 "no header band"
             );
             assert!(!h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
@@ -16360,7 +16327,8 @@ mod appearance_kit_tests {
         let p = lenient(&saved);
         assert_eq!(p.ui_scale, Prefs::default().ui_scale, "the unreadable scale reads as its default");
         assert_eq!((p.theme.as_str(), p.theme_day.as_str(), p.theme_night.as_str()), ("light", "light", "gruvbox-dark"));
-        assert_eq!((p.accent.as_str(), p.ui_font.as_str(), p.color_vision), ("#22c55e", "Test Sans", ColorVision::Deutan));
+        // The retired global accent is folded into the theme's own accent option on load.
+        assert_eq!((p.ui_font.as_str(), p.color_vision), ("Test Sans", ColorVision::Deutan));
         assert!(p.logo_accent, "SolidCraft's own Appearance setting loads");
         assert_eq!(p.default_units, "in", "a preference of another page loads");
     }

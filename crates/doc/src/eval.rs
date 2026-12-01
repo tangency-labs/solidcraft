@@ -999,7 +999,9 @@ fn check_feature_body(body: &Body) -> kernel::Result<()> {
 /// when a candidate built at it: solidcore's own estimate (in `why`) is replaced by the size the
 /// search built, or, when nothing smaller builds, removed and replaced by what the search met
 /// (the smallest candidate's own failure). An estimate no build
-/// confirmed sent ladders the wrong way: it could name a size that is itself refused.
+/// confirmed sent ladders the wrong way: it could name a size that is itself refused. Where
+/// nothing tried builds and the smallest size failed as an operation, no size was shown to be
+/// the cause: the refusal is that failure ([`no_size_builds`]).
 fn with_largest_fit(
     why: String,
     size: &str,
@@ -1015,6 +1017,9 @@ fn with_largest_fit(
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
             kernel::KernelError::TooLarge(format!("{why}; {}", kernel::largest_fit_note(size, largest)))
         }
+        Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
+            no_size_builds(&format!("no {size} tried builds ({tried} tried, down to {} mm)", show_mm(at)), m)
+        }
         // The search samples sizes and building is not monotone in the size, so it says what it
         // tried, not that nothing smaller builds.
         Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => kernel::KernelError::TooLarge(format!(
@@ -1029,6 +1034,13 @@ fn with_largest_fit(
             kernel::KernelError::TooLarge(format!("{}; a smaller {size} fails otherwise: {e}", kernel::without_fit_note(&why)))
         }
     }
+}
+
+/// A blend refused as too large whose search for a smaller size built nothing, the smallest size
+/// tried failing as an operation (`failure`): that failure after what was `tried`, not a refusal
+/// as too large, which would send users after smaller sizes that fail too (solidcore#3328).
+fn no_size_builds(tried: &str, failure: String) -> kernel::KernelError {
+    kernel::KernelError::Failed(format!("{tried}: {failure}"))
 }
 
 /// `why` without the largest size that fits it names when that size is not one a blend can
@@ -5353,6 +5365,9 @@ fn mirror_placements_digest(
     if !placement_reuse::local_plane(plane, 0) {
         doc.component_transform(f.component).iter().flatten().for_each(|x| x.to_bits().hash(&mut h));
     }
+    if let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) {
+        hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
+    }
     // A feature added after the mirror that builds on its copies needs them made for that.
     placement_reuse::copies_only_shown(doc, f).hash(&mut h);
     for (i, path) in placements.iter().enumerate() {
@@ -5806,6 +5821,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
+    if let FeatureKind::Mirror { plane, .. } = &f.kind
+        && let Some(anchor) = crate::face_anchor::plane_face_anchor(plane)
+    {
+        hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
+        has_captured_anchor = true;
+    }
     // A sketch, profile or path of another component is moved through both placements, unless the
     // feature captured its component's frame at creation time (in which case only the sketch's
     // component motion relative to their common ancestor affects the local profile).
@@ -9030,6 +9051,17 @@ mod largest_fit_tests {
         assert!(e.contains("the trim leaks"), "{e}");
     }
 
+    /// solidcore#3328: nothing tried builds and the smallest size fails as an operation. No size
+    /// was shown to be the cause, so the refusal is that failure, not a refusal as too large.
+    #[test]
+    fn a_failure_at_every_size_tried_is_that_failure_not_too_large() {
+        let failure = "the blend failed (status 1001): Fillet Surface Computation Failure";
+        let e = with_largest_fit(WHY.into(), "distance", || {
+            Ok(kernel::FitSearch { found: None, smallest_refused: Some((0.0001, kernel::KernelError::Failed(failure.into()))), tried: 18 })
+        });
+        assert_eq!(e, kernel::KernelError::Failed(format!("no distance tried builds (18 tried, down to 0.0001 mm): {failure}")));
+    }
+
     /// A candidate failing for another reason stops the search: that reason is said, not the
     /// estimate.
     #[test]
@@ -11232,7 +11264,6 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
 /// count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
 fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Vec3 {
-    use solidcore_record::brep::Surface;
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let tol = size * 1e-5;
     // Fast path without tessellating display meshes: if `p` already lies on an exact planar face
@@ -11242,8 +11273,8 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> 
         if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(p) {
             continue;
         }
-        for (face, rec) in b.body.record().faces.iter().enumerate() {
-            if !matches!(rec.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
+        for face in 0..b.body.face_count() {
+            if kernel::face_label(&b.body, face) != kernel::FaceLabel::Plane {
                 continue;
             }
             let Some(face_plane) = b.body.planar_face(face) else { continue };
@@ -12846,8 +12877,14 @@ pub(crate) fn hole_depth_to(st: &ModelState, at: &Vec3, dir: Vec3, to: &Option<V
     Ok(Some(format!("{d} mm").into()))
 }
 
-/// A hole's spots as given (not yet moved onto the surface) and its direction.
-fn hole_spots_raw<'a>(vals: &BTreeMap<String, Value>, st: &ModelState, f: &'a Feature) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
+/// A hole's spots as given (not yet moved onto the surface) and its direction. A Single hole's
+/// reference edges are found in `placed_in`, the model the hole was placed in, when given.
+fn hole_spots_raw<'a>(
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &'a Feature,
+    placed_in: Option<&ModelState>,
+) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
     let FeatureKind::Hole { position, at, direction, points, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
     match points {
         Some(sp) if !sp.single => {
@@ -12860,11 +12897,18 @@ fn hole_spots_raw<'a>(vals: &BTreeMap<String, Value>, st: &ModelState, f: &'a Fe
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
             let p = single_hole_position(vals, st, position, at, points)?;
-            // The source hole is already drilled at `p`, so projecting `p` along `dir` with
+            // In the model the hole was placed in, the reference edges are found as the hole found
+            // them, from its spot on the face: a later feature may have rounded or cut one of them
+            // since, and its name finds no edge now (#24660). Otherwise, in the model now, the
+            // source hole is already drilled at `p`, so projecting `p` along `dir` with
             // `hole_start` shoots straight through the opening onto an opposite wall of a hollow
-            // body or the bottom of a blind bore (#23221). Resolve the reference frame from `p`
-            // and the reference edges directly.
-            let p = if hole_references(f).is_empty() { p } else { with_references(vals, st, f, p, dir, false)? };
+            // body or the bottom of a blind bore (#23221): the reference frame is resolved from
+            // `p` and the reference edges directly.
+            let p = match placed_in {
+                _ if hole_references(f).is_empty() => p,
+                Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false)?,
+                None => with_references(vals, st, f, p, dir, false)?,
+            };
             Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))))
         }
     }
@@ -13469,7 +13513,6 @@ fn spline_hull_contains(surface: &solidcore_record::brep::Surface, p: Vec3, tol:
 /// directly on the B-rep's planar and flat-spline faces ([`solidcraft_kernel::Body::planar_face`]
 /// and [`solidcraft_kernel::Body::point_lies_on_face`]) without tessellating display meshes.
 fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) -> f64 {
-    use solidcore_record::brep::Surface;
     let n = plane.normal();
     let mut best = 0.0_f64;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
@@ -13478,9 +13521,9 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
         if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(*position) {
             continue;
         }
-        for (face, rec) in b.body.record().faces.iter().enumerate() {
-            match &rec.surface {
-                Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+        for face in 0..b.body.face_count() {
+            match kernel::face_label(&b.body, face) {
+                kernel::FaceLabel::Plane => {
                     let Some(face_plane) = b.body.planar_face(face) else { continue };
                     let c = face_plane.normal().dot(n);
                     if !(c > 0.1) {
@@ -13497,8 +13540,9 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
                         best = rise;
                     }
                 }
-                Surface::Spline { .. } | Surface::RationalSpline { .. } => {
-                    if !spline_hull_contains(&rec.surface, *position, tol) {
+                kernel::FaceLabel::Spline => {
+                    // The spline's control hull, a quick reject read from the record.
+                    if !b.body.record().faces.get(face).is_some_and(|rec| spline_hull_contains(&rec.surface, *position, tol)) {
                         continue;
                     }
                     if matches!(b.body.point_lies_on_face(face, *position, tol), Ok(Some(_)))
@@ -13513,7 +13557,7 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
                         }
                     }
                 }
-                _ => {}
+                kernel::FaceLabel::Other => {}
             }
         }
     }
@@ -18848,7 +18892,11 @@ fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f
 
 /// The transform of mirror `f`'s one copy, across `plane`, in its component's frame.
 fn mirror_copy(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, plane: &PlaneRef) -> Result<Mat> {
-    Ok(mirror_matrix(&doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?))
+    let plane = match plane {
+        PlaneRef::Face { anchor: Some(anchor), .. } => doc.resolve_face_anchor(anchor, f.component, st)?,
+        _ => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
+    };
+    Ok(mirror_matrix(&plane))
 }
 
 /// The transforms of a pattern's or mirror's copies in their instance order (instance `k + 1`
@@ -19212,7 +19260,17 @@ fn replay_planned(
             // original hole under the original spot. It meets its bodies where its sketch's frame
             // shows them (#17623).
             let from = targets_as_shown(inputs.named_from.unwrap_or(st), src, targets)?;
-            let (spots, dir) = hole_spots_raw(vals, &from, src)?;
+            // A hole placed from reference edges is placed again in the model it was placed in,
+            // shown as the hole saw it (#24660).
+            let seed = if hole_references(src).is_empty() { None } else { inputs.history.seed_inputs(vals, src) };
+            let placed_in = match &seed {
+                Some((stepper, before, _)) => {
+                    let _seed_frames = ToolFrames::install(stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), src, before);
+                    Some(targets_as_shown(before, src, &[])?)
+                }
+                None => None,
+            };
+            let (spots, dir) = hole_spots_raw(vals, &from, src, placed_in.as_deref())?;
             // A body transfer between the hole and this pattern has baked its frame change into
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.
@@ -21583,6 +21641,10 @@ fn chamfer_with(
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
                     },
+                    Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
+                        let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
+                        return Err(no_size_builds(&tried, m).into());
+                    }
                     Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
                         "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",
                         show_mm(at),

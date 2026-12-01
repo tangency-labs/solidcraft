@@ -2,18 +2,21 @@
 use super::*;
 use crate::ui_kit::prefs_appearance::AppearanceSettings;
 use crate::ui_kit::prefs_appearance_page::AppearanceHost;
+use crate::ui_kit::prefs_appearance_themes::ThemeAction;
 
-/// Renders the Appearance preferences page: the kit's page (theme, accent, scale and font, colour
-/// vision), with SolidCraft's theme browser, view rows, fonts and figures drawn through its hooks.
+/// Renders the Appearance preferences page: the kit's page (theme and its browser, accent, scale
+/// and font, colour vision, figures), with SolidCraft's imported themes, theme options, view rows,
+/// followed theme file, fonts and file dialogs through its hooks.
 pub(super) fn appearance(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::prefs_appearance_page::appearance_page(ui, app);
 }
 
 /// The Appearance page's shared settings are the kit's ([`AppearanceSettings`]): SolidCraft keeps
 /// them in its preferences under the same keys, beside its own Appearance settings, so the saved
-/// file and `ui.prefs` are as they were. The rest of the page is SolidCraft's: its theme browser
-/// and theme options, the 3D view's background, colours and logo, the followed theme file, the
-/// installed fonts and font files, and its figures.
+/// file and `ui.prefs` are as they were. The theme browser and the figures are the kit's, over
+/// SolidCraft's imported themes, option values, followed theme file and file dialogs; the rest of
+/// the page is SolidCraft's: the theme options, the 3D view's background, colours and logo, the
+/// followed theme file's row, and the installed fonts and font files.
 impl AppearanceHost for SolveApp {
     fn appearance(&self) -> AppearanceSettings {
         let p = &self.preferences;
@@ -46,20 +49,58 @@ impl AppearanceHost for SolveApp {
     fn language(&self) -> String {
         self.preferences.language.clone()
     }
-    fn theme_count(&self) -> Option<usize> {
-        Some(theme_choices(self).len())
+    /// The colour theme (#2255) is the kit's browser: Dark, Light, System, the built-in theme files
+    /// and the imported ones, with Import…, Export… (the theme on now as a complete file, to start
+    /// a new one from) and Remove (an imported theme). Like the other preferences, a choice
+    /// applies at once.
+    fn custom_themes(&self) -> &[crate::theme_files::ThemeFile] {
+        &self.preferences.custom_themes
     }
-    /// The colour theme (#2255): Dark, Light, System, the built-in theme files and the imported
-    /// ones, with Import…, Export… (the theme on now as a complete file, to start a new one from)
-    /// and Remove (an imported theme). Like the other preferences, a choice applies at once.
-    fn theme_picker(&mut self, ui: &mut egui::Ui) {
-        theme_picker::row(self, ui);
+    /// A theme file's palette with the values of its options saved in the preferences.
+    fn theme_tokens(&self, file: &crate::theme_files::ThemeFile) -> Tokens {
+        resolved_theme(&self.preferences, file)
+    }
+    /// The host's own reading of the desktop first (`prefs::system_dark`), then the tone last seen.
+    fn system_dark(&self, ctx: &egui::Context) -> bool {
+        system_dark(self, ctx).unwrap_or_else(|| self.prefs_window.system_theme_dark.unwrap_or(self.ui.dark))
+    }
+    fn following_theme_file(&self) -> bool {
+        !self.prefs_window.follow.path(&self.preferences.theme_follow).is_empty()
+    }
+    /// Dark or light follows the theme at once.
+    fn select_theme(&mut self, id: &str) {
+        select_theme(self, id);
+    }
+    fn stop_following_theme_file(&mut self) {
+        stop_following(self);
+    }
+    fn theme_files_offered(&self) -> bool {
+        true
+    }
+    /// Import… and Export… through the app's file dialogs, Paste theme from the clipboard, Remove
+    /// from the imported themes.
+    fn theme_action(&mut self, ui: &mut egui::Ui, action: ThemeAction, theme: Option<String>) {
+        theme_action(self, ui, Some(action.id()), theme);
+    }
+    /// A file dropped on the Import tile is a theme (#8226); an import fills the aimed slot.
+    fn theme_browser_drawn(&mut self, import_tile: Option<egui::Rect>, night: Option<bool>) {
+        if let Some(rect) = import_tile {
+            self.prefs_window.import_tile = Some(rect);
+        }
+        if let Some(night) = night {
+            self.prefs_window.theme_picker_night = night;
+        }
     }
     fn theme_rows(&mut self, ui: &mut egui::Ui) {
         theme_options_row(self, ui);
     }
+    /// The theme options row edits a theme's options, so the browser badges the themes with some.
+    // Nearly every theme has options now (the accent), so the browser no longer badges the ones that do.
     fn view_rows(&mut self, ui: &mut egui::Ui) {
         viewport_rows(self, ui);
+    }
+    fn has_view_rows(&self) -> bool {
+        true
     }
     /// A theme file another tool writes, reloaded when it changes (#7573); or the organization's
     /// (the `ThemeFile` policy), which the person cannot change. A locked `Theme` locks it too, so a

@@ -2991,6 +2991,21 @@ fn every_other_offset_refusal_says_why_and_where() {
             None,
             R::LoopGapUncertified,
         ),
+        // (#18252) a kept face beside a moved one that it meets nowhere near their edge's end
+        (
+            O::SideMissesFace {
+                face: other,
+                side: named,
+                vertex: solidcore::VertexId::from_index(2),
+                clear: 4.5,
+            },
+            None,
+            R::SideMissesFace {
+                side: Some(7),
+                vertex: None,
+                clear: 4.5,
+            },
+        ),
         // (#17882) the step between an open face and a round tangent to it
         (
             O::ShellTangentCurveUncertified,
@@ -4748,6 +4763,81 @@ mod drafts {
         }
     }
 
+    /// #18252 (stress corpus S0034): a frustum r 25 at z = 0 to r 10 at z = 50 with a notch
+    /// r 1.2 about (0, 10) from z = 40 up through its rim, its side drafted 3 degrees about
+    /// z = 0, leaning in: r = 25 - k z, k = tan(atan(0.3) + 3 degrees). The notch spans radii 8.8
+    /// to 11.2 from the axis, and the drafted side is inside 8.8 above z = 16.2 / k = 45.25: there
+    /// the side and the notch's wall share no point, so the edge between them, which runs up to
+    /// z = 50, has nowhere to go. The right body keeps the notch only as a bite in the side
+    /// between z = 40 and 45.25 (44645.6729051: the drafted frustum, 44654.4707451, less the
+    /// notch's overlap with it); building it means cutting the notch's wall back, which the local
+    /// operation does not do. So the draft is refused naming the notch's wall and how far from
+    /// the edge's end the two are proved apart (not "no certified bound"), and the part is left
+    /// as it was. Building it is #18252's open part (the kernel rig's
+    /// `booleans/18252-draft-cone-side-past-a-notch-in-its-rim`). The same draft builds without
+    /// the notch and with the notch inside the top (about (0, 5)).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+    fn a_cones_side_drafted_past_a_notch_in_its_rim_is_refused_naming_the_notchs_wall() {
+        // tan(atan(0.3) + 3 degrees)
+        const K: f64 = 0.358_036_955_809_613_87;
+        all_fixes();
+        let top = 25.0 - 50.0 * K;
+        let drafted = PI * 50.0 / 3.0 * (25.0 * 25.0 + 25.0 * top + top * top);
+        for centre in [None, Some(5.0), Some(10.0)] {
+            let mut b = make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
+            if let Some(y) = centre {
+                let notch = make_cylinder([0.0, y, 40.0], 1.2, 10.0).unwrap();
+                b = crate::boolean::boolean(b, notch, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            let o = order(&b);
+            let side = face(&b, &o, |bx| bx.max().x > 24.0 && bx.max().z > 49.0);
+            let before = volume(&b);
+            let got = draft(&b, &o, &[side], [0.0; 3], Z, Z, THREE);
+            match centre {
+                // no notch: the drafted frustum
+                None => {
+                    assert_eq!(got, Ok(()));
+                    assert!(rel(volume(&b), drafted) < 1e-9, "{}", volume(&b));
+                }
+                // the notch inside the top (radii 3.8 to 6.2, inside the drafted side's 7.1 at
+                // the top): the drafted frustum less the notch's whole disc
+                Some(5.0) => {
+                    assert_eq!(got, Ok(()));
+                    let want = drafted - PI * 1.2 * 1.2 * 10.0;
+                    assert!(rel(volume(&b), want) < 1e-9, "{}", volume(&b));
+                }
+                _ => {
+                    let e = got.unwrap_err();
+                    let Error::OffsetRefused {
+                        face: refused_at,
+                        why:
+                            crate::OffsetRefusal::SideMissesFace {
+                                side: Some(wall),
+                                clear,
+                                ..
+                            },
+                    } = &e
+                    else {
+                        panic!("{e:?}");
+                    };
+                    assert_eq!(*refused_at, Some(side));
+                    let notch = face(&b, &o, |bx| {
+                        bx.min().y > 8.7 && bx.max().z - bx.min().z > 5.0
+                    });
+                    assert_eq!(*wall, notch);
+                    // the edge's ends are at z = 40 to 50, and nothing of the two above 45.25
+                    // meets: the proof holds at least past the tolerance, at most past 50 - 45.25
+                    assert!(*clear > 1e-5 && *clear < 50.0 - 16.2 / K, "{clear}");
+                    assert!(e.to_string().contains("never meets its new surface"), "{e}");
+                    assert!(rel(volume(&b), before) < 1e-12);
+                }
+            }
+        }
+    }
+
     /// A finite radial removal leaves an overhang above the fixed top plane and
     /// removes a shallow blind hole wholly outside the new conical wall.
     #[test]
@@ -6057,4 +6147,100 @@ fn a_small_hole_into_a_rim_round_off_its_seam_follows_the_top_up() {
     assert!(body.is_manifold_solid().unwrap());
     let got = volume(&body);
     assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
+}
+
+/// SolidCraft #24317: a 100 mm cube with an R30 fillet on one edge, a through-hole puncturing
+/// the fillet, and a 10 mm chamfer on the hole rim produces a swapped `ProceduralBlend` chamfer
+/// face (`s` along `v`) meeting a plane, fillet cylinder, and cone chamfer at two 4-face corners.
+/// Shelling 2 mm inward must extend the swapped blend along its spine (before its section, across
+/// multiple spans as needed), split the curved 4-face corners along the analytic cylinder/cone
+/// crossing, and produce valid closed and open-bottom manifold solids.
+#[test]
+fn cube_with_fillet_punctured_by_chamfered_hole_shells_closed_and_open() {
+    all_fixes();
+    let hole_r = 25.0;
+    let wall = 2.0;
+    // Removing the flat 2 mm bottom face removes (96^2 - pi * 27^2) * 2 mm^3.
+    let expected_bottom_slab = (96.0 * 96.0 - PI * (hole_r + wall) * (hole_r + wall)) * wall;
+
+    for y in [40.0, 45.0] {
+        let b = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]).unwrap();
+        let fillet_edge = edge_at(&b, [50.0, 0.0, 100.0]);
+        blend(
+            &b,
+            Blend::Round,
+            &[fillet_edge],
+            &[30.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let hole = make_cylinder([50.0, y, -5.0], hole_r, 110.0).unwrap();
+        let b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let hole_edges = session::with_body("hole_rim_edges", &b, |k, brep| {
+            let mut out = Vec::new();
+            for (i, &ed) in brep.edge_list().iter().enumerate() {
+                let eobj = brep.edge(ed)?;
+                let mid_t = 0.5 * (eobj.interval.min() + eobj.interval.max());
+                let Some(crv) = eobj.curve.as_ref() else {
+                    continue;
+                };
+                let mid = crv.evaluate_point(k, mid_t)?;
+                let dx = mid.x - 50.0;
+                let dy = mid.y - y;
+                let r2 = dx * dx + dy * dy;
+                if r2 > (hole_r - 1.0) * (hole_r - 1.0)
+                    && r2 < (hole_r + 1.0) * (hole_r + 1.0)
+                    && mid.z > 60.0
+                {
+                    out.push(i);
+                }
+            }
+            Ok(Some(out))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(hole_edges.len(), 3, "y={y}: expected 3 rim edges");
+        let radii = vec![10.0; hole_edges.len()];
+        blend(
+            &b,
+            Blend::Chamfer,
+            &hole_edges,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let ord = b.own_order();
+        let closed = b.copy().unwrap();
+        shell(&closed, &ord, &[], -wall)
+            .unwrap_or_else(|e| panic!("y={y}: closed shell failed: {e:?}"));
+        let rep = closed.check(crate::CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "y={y}: closed shell invalid: {rep}");
+        assert_eq!(closed.counts().unwrap(), [22, 56, 36]);
+        let v_closed = closed.volume(1e-6).unwrap();
+
+        let bottom = (0..ord.faces.len())
+            .find(|&f| {
+                b.face_plane_normal(&ord, f)
+                    .unwrap()
+                    .is_some_and(|n| n.value[2] < -0.5)
+            })
+            .unwrap();
+        let open = b.copy().unwrap();
+        shell(&open, &ord, &[bottom], -wall)
+            .unwrap_or_else(|e| panic!("y={y}: open shell failed: {e:?}"));
+        let rep_open = open.check(crate::CheckLevel::All).unwrap();
+        assert!(rep_open.is_valid(), "y={y}: open shell invalid: {rep_open}");
+        assert_eq!(open.counts().unwrap(), [22, 56, 36]);
+        let v_open = open.volume(1e-6).unwrap();
+        let diff = v_closed - v_open;
+        assert!(
+            (diff - expected_bottom_slab).abs() < 1e-2,
+            "y={y}: removed bottom slab volume {diff} vs expected {expected_bottom_slab}"
+        );
+    }
 }

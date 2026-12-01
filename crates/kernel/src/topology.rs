@@ -207,15 +207,15 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
     }
 
     // Each shell once: one shell bounds the regions on both its sides, so it is listed in each,
-    // and is told by the first face, edge or vertex it holds (a face, an edge or a vertex
-    // belongs to one shell).
+    // and is told by the least face, edge or vertex id it holds, whatever order each listing
+    // gives them in (a face, an edge or a vertex belongs to one shell).
     let shells: std::collections::HashSet<(u8, Option<u64>)> = t
         .regions
         .iter()
         .flat_map(|r| &r.shells)
         .map(|s| match s {
-            HeldShell::Faces { faces, wires } => (0, faces.first().map(|f| f.0).or_else(|| wires.first().copied())),
-            HeldShell::Wire { edges } => (1, edges.first().copied()),
+            HeldShell::Faces { faces, wires } => (0, faces.iter().map(|f| f.0).min().or_else(|| wires.iter().copied().min())),
+            HeldShell::Wire { edges } => (1, edges.iter().copied().min()),
             HeldShell::Vertex { vertex } => (2, Some(*vertex)),
         })
         .collect();
@@ -388,6 +388,34 @@ impl<'a> BodyTopology<'a> {
             return None;
         }
         Some([uses.next()?.face, uses.next()?.face])
+    }
+
+    /// Face `f`'s edge loops in stored order, each its edges in order round it with whether the
+    /// loop runs along each; a loop of one vertex is left out. `None` past the faces.
+    pub fn face_edge_loops(self, f: usize) -> Option<Vec<Vec<(u32, bool)>>> {
+        match self {
+            BodyTopology::Record(r) => Some(
+                r.faces
+                    .get(f)?
+                    .loops
+                    .iter()
+                    .filter_map(|l| match l {
+                        brep::Loop::Edges { edges } => Some(edges.iter().map(|u| (u.edge, u.forward)).collect()),
+                        brep::Loop::Vertex { .. } => None,
+                    })
+                    .collect(),
+            ),
+            BodyTopology::Held(t) => Some(
+                t.faces
+                    .get(f)?
+                    .iter()
+                    .filter_map(|l| match l {
+                        TopoLoop::Edges(edges) => Some(edges.clone()),
+                        TopoLoop::Vertex(_) => None,
+                    })
+                    .collect(),
+            ),
+        }
     }
 
     /// The faces edge `e` bounds: each once, in the order of its uses. Empty past the edges.
@@ -730,6 +758,9 @@ mod tests {
         fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
             self.0.kind().to_held()
         }
+        fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+            self.0.exact()
+        }
     }
 
     /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
@@ -748,6 +779,7 @@ mod tests {
                 assert_eq!(crate::surface_kind::face_surface_kind(&held, f), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(crate::FaceSurfaceKind::of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(held.planar_face(f), body.planar_face(f), "{what}: face {f}");
+                assert_eq!(crate::face_label(&held, f), crate::face_label(&body, f), "{what}: face {f}");
             }
             for v in 0..=body.record().vertices.len() {
                 assert_eq!(held.vertex_point(v), body.vertex_point(v), "{what}: vertex {v}");
@@ -917,9 +949,55 @@ mod tests {
                 assert_eq!(view.edge_face_pair(e), plain.edge_face_pair(e), "{what}: edge {e}");
                 assert_eq!(view.edge_faces(e), plain.edge_faces(e), "{what}: edge {e}");
             }
+            for f in 0..=record.faces.len() {
+                assert_eq!(view.face_edge_loops(f), plain.face_edge_loops(f), "{what}: face {f}");
+            }
             assert_eq!(plain.edge_faces(0), crate::history::faces_of(&record.edges[0]), "{what}");
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
         }
+    }
+
+    /// A kernel that gives a record's topology in its own ids and order, and no record: its
+    /// export fails.
+    #[derive(Debug)]
+    struct Unexported(Brep);
+
+    impl solidcraft_kernel_api::HeldBody for Unexported {
+        fn backend(&self) -> solidcraft_kernel_api::BackendId {
+            solidcraft_kernel_api::BackendId("unexported")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+            Err(solidcraft_kernel_api::BackendError::Exchange("no record here".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
+            Some(Ok(scrambled(&of_record(&self.0))))
+        }
+    }
+
+    /// A query its kernel does not answer reads the record; when the record cannot be made, the
+    /// query is refused with why, not answered from the empty record standing in for it.
+    #[test]
+    fn a_query_whose_record_cannot_be_made_is_refused_with_why() {
+        let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        fn refused<T>(r: &crate::Result<T>) -> bool {
+            r.as_ref().is_err_and(|e| e.to_string().contains("no record here"))
+        }
+        let held = || crate::Body::held(std::sync::Arc::new(Unexported(boxed.record().clone())));
+        let probe = Vec3::new(3.0, -4.0, 5.0);
+        // Each on a body whose record was never made: the query's own read makes it, and fails.
+        let middle = crate::curvature_comb::edge_middle(&held(), 0);
+        assert!(refused(&middle), "{middle:?}");
+        let distance = crate::curvature_comb::edge_distance(&held(), 0, probe);
+        assert!(refused(&distance), "{distance:?}");
+        let near = crate::curvature_comb::comb_edge_near(&held(), probe);
+        assert!(refused(&near), "{near:?}");
+        // And on one whose record was made and failed before it was asked.
+        let read = held();
+        assert!(read.record().edges.is_empty());
+        assert!(refused(&crate::curvature_comb::edge_middle(&read, 0)));
     }
 
     #[test]
