@@ -2237,7 +2237,12 @@ fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
 
 const BOX_VOLUME: f64 = 4000.0;
 
-/// An old design's format: well before the last folded one.
+/// The last folded format when this change was written (the newest `v<N>` folder of the design
+/// formats then): a design saved before the change has this number or a lower one. It stays true
+/// after a release folds the change, which lands in a later number.
+const LAST_FORMAT_WITHOUT_THE_CHANGE: u32 = 76;
+
+/// An old design's format: well before that one.
 const OLD_FORMAT: u32 = 17;
 
 fn box_with_hole_going(direction: [f64; 3]) -> Session {
@@ -2257,15 +2262,8 @@ fn saved_as(file: &Value, format: u32) -> Session {
     Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap())
 }
 
-/// The last folded format, the newest a design saved before this change can have: the number this
-/// build writes is one more while changes are pending.
-fn last_folded_format() -> u32 {
-    assert!(!solidcraft_doc::format::pending_names().is_empty(), "no pending change: the format written is the last folded one");
-    solidcraft_doc::format::FORMAT - 1
-}
-
 fn saved_before_this_change(s: &Session) -> Session {
-    saved_as(&serde_json::from_str(&s.doc.to_json()).unwrap(), last_folded_format())
+    saved_as(&serde_json::from_str(&s.doc.to_json()).unwrap(), LAST_FORMAT_WITHOUT_THE_CHANGE)
 }
 
 fn reopened(s: &Session) -> Session {
@@ -2288,10 +2286,9 @@ fn an_explicit_direction_away_from_the_face_drills_nothing_and_says_so() {
     let mut back = reopened(&s);
     assert!((volume(&mut back) - BOX_VOLUME).abs() < 1e-6, "reopened: {}", volume(&mut back));
     assert!(said(&back, "Hole").contains("no material"), "reopened: {}", said(&back, "Hole"));
-    // A design made now says in its file that it has this change, and marks no hole.
+    // A design made now marks no hole.
     let file = s.doc.to_json();
     assert!(!file.contains("mirror_outward"), "{file}");
-    assert!(file.contains("hole-keeps-explicit-direction"), "format_pending lacks the change");
 }
 
 /// A tilted direction away from the face is kept too. The bore starts on the face as a disc square
@@ -2311,7 +2308,7 @@ fn a_tilted_direction_away_from_the_face_removes_only_the_wedge_under_its_start(
 /// face, and keeps doing so when saved and opened again.
 #[test]
 fn a_design_saved_before_this_change_still_mirrors_an_away_pointing_direction_into_the_face() {
-    for format in [last_folded_format(), OLD_FORMAT] {
+    for format in [LAST_FORMAT_WITHOUT_THE_CHANGE, OLD_FORMAT] {
         for dir in [[0.0, 0.0, 1.0], [0.3, 0.0, 1.0]] {
             let made_now: Value = serde_json::from_str(&box_with_hole_going(dir).doc.to_json()).unwrap();
             let mut old = saved_as(&made_now, format);
@@ -2336,7 +2333,7 @@ fn a_design_saved_before_this_change_still_mirrors_an_away_pointing_direction_in
 #[test]
 fn editing_a_hole_saved_before_this_change_keeps_its_mirroring() {
     let made_now: Value = serde_json::from_str(&box_with_hole_going([0.0, 0.0, 1.0]).doc.to_json()).unwrap();
-    let mut old = saved_as(&made_now, last_folded_format());
+    let mut old = saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE);
     run(&mut old, "timeline.edit", json!({"feature": "Hole", "set": {"diameter": 6}}));
     let cut = BOX_VOLUME - volume(&mut old);
     let expected = pi() * 3.0 * 3.0 * 5.0;

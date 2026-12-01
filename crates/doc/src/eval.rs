@@ -11439,9 +11439,9 @@ fn hole_mirrors_outward(f: &Feature) -> bool {
 /// (older builds took the direction from any face whose plane passed near the point, such as the
 /// other side of a thin plate or a face of another body at the same height), it is mirrored in the
 /// face it starts on, so it goes in at the same angle. Without `mirror` the direction is kept
-/// as given. With it: A direction that enters a face there, or a spot on no face, is kept. Where the faces of
-/// the hole's own bodies (`scope`, see [`hole_drill_scope`]) pass through the spot, only they
-/// count: a hole that names the plate it drills, saved with the direction into a body touching
+/// as given. With it, a direction that enters a face there, or a spot on no face, is kept too.
+/// Where the faces of the hole's own bodies (`scope`, see [`hole_drill_scope`]) pass through the
+/// spot, only they count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
 fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], mirror: bool) -> Result<Vec3> {
     if !mirror {
