@@ -490,7 +490,7 @@ mod imp {
         let distance = hi - lo;
         let base = plane.offset(lo);
         let top = plane.offset(hi);
-        let r = body.record();
+        let r = body.kernel_record();
         let size = body.size().max(1e-9);
         let tol = (size * 1e-5 + 1e-9).min(0.25 * distance);
         let seg = region.outer.segs.first().copied().ok_or_else(|| KernelError::Failed("cylinder profile segment".into()))?;
