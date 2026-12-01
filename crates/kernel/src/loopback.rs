@@ -141,7 +141,9 @@ impl HeldBody for Loopback {
     }
 
     fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
-        Some(Ok(crate::topology::of_record(self.body.record())))
+        // Its topology is its record's, read without moving a placed copy's record (as
+        // solidcore's own body reads it, [`Body::topology`]).
+        Some(Ok(crate::topology::of_record(self.body.record.topology())))
     }
 
     fn history(&self) -> Option<Result<solidcraft_kernel_api::HeldHistory, BackendError>> {
