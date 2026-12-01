@@ -177,6 +177,8 @@ pub struct Net {
     pub get: super::HttpGet,
     pub download: HttpDownload,
     pub feed: Option<PathBuf>,
+    /// The organization's update feed (policy `UpdateFeedUrl`), asked before GitHub.
+    pub feed_url: Option<String>,
 }
 
 /// GET `url` unless Cancel was pressed; check again after the response so a cancel during the
@@ -211,7 +213,7 @@ pub fn run(
     }
     // The release shown may be stale by now: install the newest one the feed names, or the one
     // shown when the feed can't be read.
-    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get)) {
+    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref()) {
         Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
         Err(_) => (release.clone(), true),

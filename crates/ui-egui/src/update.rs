@@ -505,6 +505,22 @@ impl Release {
     /// A `releases/latest` answer. Drafts and prereleases are refused (GitHub never returns them
     /// there, but the answer comes from the network).
     pub fn parse(json: &[u8]) -> Result<Release, FetchError> {
+        Self::parse_as(json, false)
+    }
+
+    /// The answer of an organization's own update feed (policy `UpdateFeedUrl`): the same shape,
+    /// but its pages and assets may live on any https server, and it must list `SHA256SUMS.txt`
+    /// (nothing is installed without it).
+    pub fn parse_feed(json: &[u8]) -> Result<Release, FetchError> {
+        let release = Self::parse_as(json, true)?;
+        if !release.assets.iter().any(|a| a.name == install::SUMS) {
+            return Err(FetchError::Failed(format!("the feed's release lists no {}", install::SUMS)));
+        }
+        Ok(release)
+    }
+
+    fn parse_as(json: &[u8], custom: bool) -> Result<Release, FetchError> {
+        let ours = |url: &str| if custom { url.starts_with("https://") } else { is_release_url(url) };
         if json.len() > MAX_RELEASE_BYTES {
             return Err(FetchError::Failed("release response is too large".into()));
         }
@@ -526,7 +542,7 @@ impl Release {
             notes.truncate(cut);
             notes.push_str("\n\n…");
         }
-        let page = Some(s("html_url")).filter(|u| is_release_url(u)).unwrap_or_else(|| RELEASES_PAGE.to_string());
+        let page = Some(s("html_url")).filter(|u| ours(u)).unwrap_or_else(|| RELEASES_PAGE.to_string());
         let assets = v
             .get("assets")
             .and_then(Value::as_array)
@@ -536,7 +552,7 @@ impl Release {
             .filter_map(|a| {
                 let name = a.get("name")?.as_str()?.to_string();
                 let url = a.get("browser_download_url")?.as_str()?.to_string();
-                is_release_url(&url).then(|| Asset { name, url, size: a.get("size").and_then(Value::as_u64).unwrap_or(0) })
+                ours(&url).then(|| Asset { name, url, size: a.get("size").and_then(Value::as_u64).unwrap_or(0) })
             })
             .collect();
         Ok(Release {
@@ -775,8 +791,16 @@ pub fn check_now(app: &mut SolveApp, ctx: &egui::Context) {
     start(app, ctx, true);
 }
 
-/// Fetch the same bounded feed for automatic checks and an explicit installation.
-fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>) -> Result<Release, FetchError> {
+/// Fetch the same bounded feed for automatic checks and an explicit installation. With the
+/// organization's `feed_url` (policy `UpdateFeedUrl`) that feed is asked first; when it fails
+/// for any reason, this check uses GitHub's `releases/latest` and logs one line saying so.
+fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>, feed_url: Option<&str>) -> Result<Release, FetchError> {
+    if let (None, Some(url), Some(get)) = (feed, feed_url, http) {
+        match get(url).and_then(|body| Release::parse_feed(&body)) {
+            Ok(release) => return Ok(release),
+            Err(e) => log::warn!("update feed {url} failed ({e}); this check asks GitHub instead"),
+        }
+    }
     use std::io::Read;
     let body = match (feed, http) {
         (Some(path), _) => {
@@ -797,7 +821,8 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
     app.updater.rx = Some((rx, manual));
     let feed = app.updater.feed.clone();
     let http = app.services.http_get.clone();
-    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref());
+    let feed_url = app.policy.update_feed_url().map(str::to_string);
+    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref(), feed_url.as_deref());
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
@@ -883,6 +908,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let kind = app.updater.kind().clone();
     let feed = app.updater.feed.clone();
+    let feed_url = app.policy.update_feed_url().map(str::to_string);
     let progress = Arc::new(install::Progress::default());
     let (tx, rx) = std::sync::mpsc::channel();
     app.updater.installed = None;
@@ -891,7 +917,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     {
         let ctx = ctx.clone();
         let staging = std::env::temp_dir().join("solidcraft-update");
-        let net = install::Net { get, download, feed };
+        let net = install::Net { get, download, feed, feed_url };
         let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
             let result = install::run(&release, &kind, &method, std::env::consts::ARCH, &net, &staging, &progress);
             let _ = tx.send(result);
@@ -904,7 +930,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (ctx, tx, release, method, get, download, kind, feed);
+        let _ = (ctx, tx, release, method, get, download, kind, feed, feed_url);
         app.updater.job = None;
     }
 }

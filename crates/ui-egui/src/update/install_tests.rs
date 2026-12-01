@@ -89,6 +89,7 @@ fn net(files: Vec<(String, Vec<u8>)>) -> Net {
     let find2 = find;
     Net {
         feed: None,
+        feed_url: None,
         get: Arc::new(move |url: &str| find(&files, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))),
         download: Arc::new(move |url: &str, to: &Path, progress: &dyn Fn(u64, Option<u64>) -> bool| {
             let body = find2(&f2, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))?;
@@ -149,6 +150,7 @@ fn an_appimage_is_replaced_only_when_it_verifies() {
     let find = |files: &[(String, Vec<u8>)], url: &str| files.iter().find(|(n, _)| url == format!("{BASE}{n}")).map(|(_, b)| b.clone());
     let n = Net {
         feed: None,
+        feed_url: None,
         get: Arc::new(move |url: &str| {
             let body = find(&files, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))?;
             if url.ends_with(SUMS) {
@@ -385,6 +387,7 @@ fn installation_refreshes_the_release_and_verifies_the_final_package() {
         let chosen_base = if expected == "10.0.0" { base } else { BASE };
         let n = Net {
             feed: None,
+            feed_url: None,
             get: Arc::new(move |url| {
                 if url == super::LATEST_API {
                     return answer.clone();
@@ -418,4 +421,95 @@ fn installation_refreshes_the_release_and_verifies_the_final_package() {
         }
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An organization's feed on its own server: the package and `SHA256SUMS.txt` come from there, and
+/// the package is checked against that list like any other.
+mod feed {
+    use super::*;
+
+    const FEED: &str = "https://updates.example.org/solidcraft/latest.json";
+    const HOME: &str = "https://updates.example.org/solidcraft/1.2.3/";
+    const NAME: &str = "solidcraft-linux-x86_64.AppImage";
+
+    fn feed_json(with_sums: bool) -> Vec<u8> {
+        let mut assets = vec![serde_json::json!({"name": NAME, "browser_download_url": format!("{HOME}{NAME}"), "size": 3})];
+        if with_sums {
+            assets.push(serde_json::json!({"name": SUMS, "browser_download_url": format!("{HOME}{SUMS}")}));
+        }
+        serde_json::json!({"tag_name": "v10.0.0", "assets": assets}).to_string().into_bytes()
+    }
+
+    /// Runs an update with `feed` answering at [`FEED`]; returns the result, the URLs asked and the URLs downloaded.
+    fn update(feed: Result<Vec<u8>, FetchError>, sums: String, tag: &str) -> (Result<Outcome, String>, Vec<String>, Vec<String>, PathBuf) {
+        let dir = scratch(tag);
+        let target = dir.join("SolidCraft.AppImage");
+        std::fs::write(&target, b"old").unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let downloaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (a, d) = (asked.clone(), downloaded.clone());
+        let n = Net {
+            feed: None,
+            feed_url: Some(FEED.into()),
+            get: Arc::new(move |url| {
+                a.lock().unwrap().push(url.to_string());
+                match url {
+                    FEED => feed.clone(),
+                    u if u == format!("{HOME}{SUMS}") => Ok(sums.clone().into_bytes()),
+                    u if u == crate::update::LATEST_API => Ok(serde_json::json!({"tag_name": "v9.9.9", "assets": []}).to_string().into_bytes()),
+                    other => Err(FetchError::Failed(format!("404 {other}"))),
+                }
+            }),
+            download: Arc::new(move |url, to, report| {
+                d.lock().unwrap().push(url.to_string());
+                std::fs::write(to, b"new").unwrap();
+                assert!(report(3, Some(3)));
+                Ok(())
+            }),
+        };
+        let shown = release_with(&[(NAME, 3), (SUMS, 100)]);
+        let result = run(&shown, &InstallKind::AppImage(target.clone()), &Method::AppImage(target.clone()), "x86_64", &n, &dir, &Progress::default());
+        let (asked, downloaded) = (asked.lock().unwrap().clone(), downloaded.lock().unwrap().clone());
+        (result, asked, downloaded, target)
+    }
+
+    #[test]
+    fn the_package_and_its_checksums_come_from_the_feed_and_must_match() {
+        let (result, asked, downloaded, target) = update(Ok(feed_json(true)), format!("{}  {NAME}\n", hex(b"new")), "feed-good");
+        assert_eq!(result.unwrap(), Outcome::Restart(target.clone()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(asked, [FEED.to_string(), format!("{HOME}{SUMS}")], "GitHub is never asked");
+        assert_eq!(downloaded, [format!("{HOME}{NAME}")]);
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn a_package_that_does_not_match_the_feeds_checksums_is_deleted() {
+        let (result, _, _, target) = update(Ok(feed_json(true)), format!("{}  {NAME}\n", hex(b"something else")), "feed-bad");
+        assert!(result.unwrap_err().contains("doesn't match"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1, "the download is deleted");
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn a_feed_that_does_not_list_the_checksums_is_not_trusted_and_a_checksum_list_is_always_needed() {
+        // The feed names no SHA256SUMS.txt: it counts as failed, GitHub is asked instead (its answer
+        // is not newer than the release shown), and nothing is ever installed from the feed.
+        let (result, asked, downloaded, target) = update(Ok(feed_json(false)), String::new(), "feed-nosums");
+        assert!(result.is_err(), "no checksum list, no installation");
+        assert_eq!(asked[..2], [FEED.to_string(), crate::update::LATEST_API.to_string()]);
+        assert!(asked.iter().all(|u| !u.starts_with(HOME)), "nothing is fetched from the feed's server");
+        assert!(downloaded.is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_feed_falls_back_to_github_for_that_check() {
+        let (result, asked, downloaded, target) = update(Err(FetchError::Failed("no route".into())), String::new(), "feed-down");
+        assert!(result.is_err() && downloaded.is_empty());
+        assert_eq!(asked[..2], [FEED.to_string(), crate::update::LATEST_API.to_string()]);
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
 }
