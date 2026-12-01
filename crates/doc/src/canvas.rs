@@ -11,6 +11,9 @@ use crate::PlaneRef;
 /// Largest image a canvas may hold (bytes).
 pub const MAX_CANVAS_BYTES: usize = 16 << 20;
 
+/// Four corners of a placed canvas or decal (bottom-left, bottom-right, top-right, top-left).
+pub type CanvasCorners = [Vec3; 4];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Canvas {
     pub id: u64,
@@ -108,7 +111,7 @@ impl Canvas {
         let aspect = if pw == 0 { 1.0 } else { f64::from(ph) / f64::from(pw) };
         // The kernel's frame: both edges long enough and not along one line.
         let xy = |p: Vec2| [p.x, p.y];
-        let [bl, br, tr, tl] = solidcore_ops::affine::picture_frame(xy(bl), xy(br), tl.map(xy), aspect)?.map(|[x, y]| Vec2::new(x, y));
+        let [bl, br, tr, tl] = solidcraft_kernel::affine::rect_of_aspect(xy(bl), xy(br), tl.map(xy), aspect)?.map(|[x, y]| Vec2::new(x, y));
         Some(if self.flip { [br, bl, tl, tr] } else { [bl, br, tr, tl] })
     }
     /// The image file.
@@ -118,17 +121,16 @@ impl Canvas {
 }
 
 impl crate::Document {
-    /// A canvas's plane in the world: resolved in its component's frame, then placed where the
-    /// component's occurrence puts it. Use the evaluated state so planes built from sketch
-    /// points, paths or other model geometry resolve as they do when the canvas is inserted.
+    /// A canvas's plane in its own component's frame: resolved without applying any occurrence
+    /// transform, so each placement of that component can place it at its own world transform.
     /// Face attachments follow the current face in the same frame as attached sketches.
-    pub fn canvas_plane(
+    pub fn canvas_plane_local(
         &self,
         vals: &std::collections::BTreeMap<String, crate::expr::Value>,
         c: &Canvas,
         state: &crate::ModelState,
     ) -> crate::Result<Plane> {
-        let p = if let Some(anchor) = crate::face_anchor::plane_face_anchor(&c.plane) {
+        if let Some(anchor) = crate::face_anchor::plane_face_anchor(&c.plane) {
             // These wrappers need only the resolved face, so avoid copying the model every frame.
             let mut base = &c.plane;
             while let PlaneRef::Offset { base: next, .. }
@@ -142,10 +144,23 @@ impl crate::Document {
             } else {
                 crate::state_in_face_anchor_frame(self, state, anchor, c.component)?
             };
-            self.resolve_attached_plane(vals, &c.plane, c.component, state, &framed)?
+            self.resolve_attached_plane(vals, &c.plane, c.component, state, &framed)
         } else {
-            self.resolve_plane_in(vals, &c.plane, 0, c.component, Some(state))?
-        };
+            self.resolve_plane_in(vals, &c.plane, 0, c.component, Some(state))
+        }
+    }
+
+    /// A canvas's plane in the world: resolved in its component's frame, then placed where the
+    /// component's first occurrence puts it. Use the evaluated state so planes built from sketch
+    /// points, paths or other model geometry resolve as they do when the canvas is inserted.
+    /// Face attachments follow the current face in the same frame as attached sketches.
+    pub fn canvas_plane(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        c: &Canvas,
+        state: &crate::ModelState,
+    ) -> crate::Result<Plane> {
+        let p = self.canvas_plane_local(vals, c, state)?;
         let m = self.component_transform(c.component);
         if crate::is_identity(&m) {
             return Ok(p);
@@ -153,9 +168,61 @@ impl crate::Document {
         Ok(Plane::new(crate::apply_point(&m, p.origin), crate::apply_vector(&m, p.x), crate::apply_vector(&m, p.y)).unwrap_or(p))
     }
 
-    /// A canvas's corners in the world: the bottom-left, bottom-right, top-right and top-left of
-    /// the image. An anchored canvas follows its sketch's solved points; while they give no frame
-    /// (the sketch or a point is gone), its own centre, width and angle place it.
+    /// Point the canvases on the faces of body `old` (as it is in `state`) at its new name. A piece
+    /// split off the body may have taken the face with it ([`Document::anchored_body`]). A piece a
+    /// join split off is named after the body, so its canvas is renamed too; a piece another
+    /// feature made (a cut's) keeps its name, and its canvas stays as it was.
+    pub fn rename_canvas_body(&mut self, old: &str, new: &str, state: &crate::ModelState) {
+        let Some(own) = state.body(old) else { return };
+        let renamed: Vec<Option<PlaneRef>> = self
+            .canvases
+            .iter()
+            .map(|c| {
+                let plane = crate::clipboard::renamed_face_plane(&c.plane, old, new)?;
+                let anchor = crate::face_anchor::plane_face_anchor(&c.plane)?;
+                self.anchored_body(state, &anchor.target).is_some_and(|body| body.feature == own.feature).then_some(plane)
+            })
+            .collect();
+        for (c, plane) in self.canvases.iter_mut().zip(renamed) {
+            if let Some(plane) = plane {
+                c.plane = plane;
+            }
+        }
+    }
+
+    /// Whether `c` follows a sketch the timeline is rolled back past (#24326): the canvas takes
+    /// its place in history from that sketch, so it is not shown until the sketch is.
+    pub fn canvas_rolled_back(&self, c: &Canvas) -> bool {
+        let (Some(anchor), Some(marker)) = (&c.anchor, self.marker) else { return false };
+        self.feature_index(anchor.sketch).is_some_and(|i| i >= marker)
+    }
+
+    /// A canvas's owner component and four corners in that component's frame (bottom-left,
+    /// bottom-right, top-right and top-left), ready to be placed at each occurrence of that
+    /// component. An anchored canvas follows its sketch's solved points in the sketch's component
+    /// frame; while they give no frame (the sketch or a point is gone), its own centre, width
+    /// and angle place it in `c.component`'s frame.
+    pub fn canvas_local_corners(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        c: &Canvas,
+        state: &crate::ModelState,
+    ) -> crate::Result<(u64, [Vec3; 4])> {
+        if let Some(anchor) = &c.anchor
+            && let Ok(corners) = self.canvas_anchor_frame(c, anchor, state)
+            && let Some(ss) = state.sketch(anchor.sketch)
+        {
+            let owner = self.feature(anchor.sketch).map_or(c.component, |f| f.component);
+            return Ok((owner, corners.map(|p| ss.plane.to_world(p))));
+        }
+        let plane = self.canvas_plane_local(vals, c, state)?;
+        Ok((c.component, c.world_corners(&plane)))
+    }
+
+    /// A canvas's corners in the world at its component's first occurrence: the bottom-left,
+    /// bottom-right, top-right and top-left of the image. An anchored canvas follows its sketch's
+    /// solved points; while they give no frame (the sketch or a point is gone), its own centre,
+    /// width and angle place it.
     pub fn canvas_corners(
         &self,
         vals: &std::collections::BTreeMap<String, crate::expr::Value>,

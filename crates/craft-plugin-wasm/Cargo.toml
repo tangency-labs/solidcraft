@@ -8,6 +8,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# A test host may stop the clock a call's time limit reads (`PluginHost::time_limit_clock_stopped`).
+# Enable it only as a dev-dependency.
+test-support = ["craft-plugin/test-support"]
+
 [dependencies]
 craft-plugin = { path = "../craft-plugin" }
 serde_json = { workspace = true }
@@ -15,7 +20,10 @@ serde_json = { workspace = true }
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 cap-std = "4"
 log = { workspace = true }
-wasmtime = { version = "48.0.8", default-features = false, features = ["component-model", "cranelift", "runtime", "cache", "parallel-compilation", "reexport-wasmparser", "std"] }
+wasmtime = { version = "48.0.8", default-features = false, features = ["call-hook", "component-model", "cranelift", "runtime", "cache", "parallel-compilation", "reexport-wasmparser", "std", "winch"] }
+
+[dev-dependencies]
+craft-plugin = { path = "../craft-plugin", features = ["test-support"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
 wat = "1"

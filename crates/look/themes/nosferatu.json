@@ -2,7 +2,7 @@
   "order": 190,
   "provenance": "Original SolidCraft mapping of Dracula (MIT palette)",
   "base": "dark",
-  "colors": {
+    "colors": {
     "accent": "#bd93f9",
     "accent_soft": "#393149",
     "agent_busy": "#bd93f9",

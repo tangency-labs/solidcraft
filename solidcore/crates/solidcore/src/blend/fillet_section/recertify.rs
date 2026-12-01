@@ -38,13 +38,14 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use crate::math::det;
 use core::cmp::Ordering;
 
-use super::certificate::{gn_certify_span, gn_certify_span_reusing, GnLaw, NurbsCurve, SpanReuse};
+use super::certificate::{gn_certify_span, gn_certify_span_reusing, NurbsCurve, SpanReuse};
 use super::continuation::{growth, section_degree, section_weight_range};
 use super::section::{
-    certificate_faces, crosses_knot, inner_knots, net_of_spans, param, varying, NetForm,
-    StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
+    certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law, varying,
+    NetForm, StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
 };
 use super::series::Trunc;
 use super::station::{as_b_spline, GnStation, Nurbs, STATION_STEP};
@@ -173,7 +174,7 @@ fn extrapolate_curve(pts: &[Hpt], lo: f64, hi: f64) -> Result<(Vec<Hpt>, f64)> {
         )
     })?;
     #[allow(clippy::cast_precision_loss)]
-    let err = d as f64 * gamma(4) * lambda.powi(exp) * size;
+    let err = d as f64 * gamma(4) * det::powi(lambda, exp) * size;
     if err.is_finite() {
         Ok((out, err))
     } else {
@@ -642,10 +643,7 @@ fn recertify_in_frame(
     let any_defs = defs.faces.iter().any(Option::is_some);
     let face_n = [&n0, &n1];
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = match &d.law {
-        Some(c) => Some(GnLaw::of(c)?),
-        None => None,
-    };
+    let law = section_law(d.law.as_ref(), d.chamfer)?;
 
     // the stations: the seeds' knots
     let [seed0, seed1] = &d.seeds;
@@ -656,16 +654,16 @@ fn recertify_in_frame(
             "the seeds are not on one set of stations",
         ));
     }
-    let r = match &law {
-        Some(l) => {
+    let r = match &d.law {
+        Some(curve) => {
             let first = sigma.first().copied().unwrap_or(f64::NAN);
-            let r0 = l.curve.evaluate_point(first)?.x;
+            let r0 = curve.evaluate_point(first)?.x;
             [r0, r0]
         }
         None => d.offsets,
     };
     let tr = Trunc::new(
-        if law.is_some() { 2 } else { 1 },
+        if d.law.is_some() { 2 } else { 1 },
         if n >= 2 { n } else { 0 },
     )?;
     let system = StationSystem {
@@ -1088,6 +1086,7 @@ pub(crate) fn net_of_definition(
 /// One span of a definition's net, as [`net_of_definition`] makes it: its homogeneous rows
 /// `W P` and weights `W` (4 along s by `ld` across, `[i * ld + j]`, from the lower station
 /// to the higher), its certificate and `ld`.
+#[derive(Clone)]
 pub(crate) struct DefinitionSpan {
     pub(crate) homog: Vec<Vec3>,
     pub(crate) weights: Vec<f64>,
@@ -1159,10 +1158,7 @@ fn spans_of_definition(
     let ([n0, n1], mut defs) = certificate_faces(k, faces, n, d.law.is_some())?;
     let any_defs = defs.faces.iter().any(Option::is_some);
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = match &d.law {
-        Some(c) => Some(GnLaw::of(c)?),
-        None => None,
-    };
+    let law = section_law(d.law.as_ref(), d.chamfer)?;
     let [seed0, seed1] = &d.seeds;
     let sigma = seed0.knots(None)?.0;
     if seed1.knots(None)?.0 != sigma || sigma.len() < 2 {
@@ -1171,16 +1167,16 @@ fn spans_of_definition(
             "the seeds are not on one set of stations",
         ));
     }
-    let r = match &law {
-        Some(l) => {
+    let r = match &d.law {
+        Some(curve) => {
             let first = sigma.first().copied().unwrap_or(f64::NAN);
-            let r0 = l.curve.evaluate_point(first)?.x;
+            let r0 = curve.evaluate_point(first)?.x;
             [r0, r0]
         }
         None => d.offsets,
     };
     let tr = Trunc::new(
-        if law.is_some() { 2 } else { 1 },
+        if d.law.is_some() { 2 } else { 1 },
         if n >= 2 { n } else { 0 },
     )?;
     let system = StationSystem {
@@ -1259,7 +1255,7 @@ mod tests {
 
     /// `T_m(x)` for `x >= 1` by its closed form, independent of the recurrence.
     fn cheb(m: usize, x: f64) -> f64 {
-        (m as f64 * x.acosh()).cosh()
+        det::cosh(m as f64 * det::acosh(x))
     }
 
     /// The circle section's weight `1 - 2 t (1 - t) (1 - c)` is at most 1 over the
@@ -1305,8 +1301,8 @@ mod tests {
             .map(|i| {
                 let x = f64::from(i);
                 (
-                    Vec3::new(x, (0.7 * x).sin() * 3.0, (0.3 * x * x).cos()),
-                    1.0 + 0.3 * (1.3 * x).sin(),
+                    Vec3::new(x, det::sin(0.7 * x) * 3.0, det::cos(0.3 * x * x)),
+                    1.0 + 0.3 * det::sin(1.3 * x),
                 )
             })
             .collect()
@@ -1319,7 +1315,7 @@ mod tests {
         let mut binom = 1.0_f64;
         let (mut p, mut w) = (Vec3::ZERO, 0.0);
         for (i, &(q, wq)) in pts.iter().enumerate() {
-            let b = binom * tau.powi(i as i32) * (1.0 - tau).powi((d - i) as i32);
+            let b = binom * det::powi(tau, i as i32) * det::powi(1.0 - tau, (d - i) as i32);
             p += q * b;
             w += wq * b;
             binom = binom * (d - i) as f64 / (i + 1) as f64;

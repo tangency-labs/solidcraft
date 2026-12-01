@@ -115,7 +115,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::curve_cache::CurveCache;
 use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::intersect::IntersectFailure;
-use crate::error::{ignored, passed_on, Failure, Result, SolidError};
+use crate::error::{ignored, Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -398,6 +398,17 @@ pub trait IntersectorVirtuals<'s> {
         _mid: Option<TsectId>,
     ) -> Result<SpanAccuracy> {
         self.intersector_mut().test_span_accuracy(k, point, next)
+    }
+
+    /// Not upstream (#21179): whether the traced point `next` is the through point
+    /// `through` because the override's step landed on it, whatever the span's own test
+    /// says. The default has no such steps.
+    ///
+    /// # Errors
+    ///
+    /// The override's.
+    fn landed_on_through_point(&mut self, _next: TsectId, _through: TsectId) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -1125,7 +1136,8 @@ pub fn do_law_intersection_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             e @ (SolidError::InvalidInput { .. }
             | SolidError::PortInvariant { .. }
             | SolidError::Unported { .. }
-            | SolidError::Cancelled { .. }),
+            | SolidError::Cancelled { .. }
+            | SolidError::OutOfFuel { .. }),
         ) = v.intersector_mut().add_point_to_curve(id)
         {
             return Err(e);
@@ -2035,12 +2047,8 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             let mut start = TsectPnt::zeroed();
             start.assign(&tsp);
             let start_id = v.intersector_mut().alloc_point(start);
-            // (status ignored; passed on with `ssi_proto_topology_statuses_pass_on`,
-            // fork bcc6f01)
-            ignored(passed_on(
-                v.intersector_mut().add_start_point(k, start_id),
-                k.fixes.ssi_proto_topology_statuses_pass_on,
-            )?)?;
+            // (status ignored upstream; passed on as the fork does, bcc6f01)
+            v.intersector_mut().add_start_point(k, start_id)?;
             v.intersector_mut().point_mut(pid)?.curve_parameter = 0.0;
             if !(opts.start_direction.is_some() && n > 1) {
                 v.intersector_mut().start_point = Some(start_id);
@@ -2049,19 +2057,9 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             // the last point ends the curve
             v.intersector_mut().end_point = Some(pid);
         } else {
-            // the points between are through points (status ignored, but linking
-            // a linked point is undefined upstream; passed on with
-            // `ssi_proto_topology_statuses_pass_on`, fork bcc6f01)
-            match v.intersector_mut().add_through_point(pid) {
-                Err(
-                    e @ (SolidError::InvalidInput { .. }
-                    | SolidError::PortInvariant { .. }
-                    | SolidError::Unported { .. }
-                    | SolidError::Cancelled { .. }),
-                ) => return Err(e),
-                Err(e) if k.fixes.ssi_proto_topology_statuses_pass_on => return Err(e),
-                _ => {}
-            }
+            // the points between are through points (status ignored upstream, where
+            // linking a linked point is undefined; passed on as the fork does, bcc6f01)
+            v.intersector_mut().add_through_point(pid)?;
         }
     }
 
@@ -2083,6 +2081,7 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     }
     // Not upstream (#2500): an extension past the end stops back at the start
     v.intersector_mut().extension_closed = false;
+    v.intersector_mut().traced_end_parameter = None;
     if v.intersector().extension_stops_on_closure
         && opts.extend_after_end
         && v.intersector().end_point.is_none()
@@ -2116,8 +2115,12 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     // of the gap), for the extension back from the start below
     let forward_closed = traced && v.intersector().extension_closed;
     if forward_closed {
-        // the extension past the end came back to the start: half of it
-        let from = v.intersector().last_through_parameter;
+        // the extension past the end came back to the start: half of its run from the
+        // traced curve's end (SolidCraft #19684: not `last_through_parameter`, which only
+        // an arc's clipped extension records; elsewhere it read 0, the start, and a closed
+        // run round a spline kept half of the whole curve, dropping the end of the edge's
+        // own span). A trace that never reached its last through point ends at its start.
+        let from = v.intersector().traced_end_parameter.unwrap_or(0.0);
         keep_half_of_closed_extension(v, from)?;
     }
     v.intersector_mut().extension_closes_at = None;

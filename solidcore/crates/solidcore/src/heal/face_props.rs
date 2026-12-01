@@ -1424,6 +1424,12 @@ pub struct FaceProps<O: LoopObject> {
     pub raw_touch_list_v: Vec<TouchData<O>>,
     /// `m_sDoneTouchListV`.
     pub done_touch_list_v: Vec<TouchData<O>>,
+    /// Not upstream: whether anything reads the seams' touch lists after
+    /// [`crate::topology::face::p4::has_seam_problem_mut`] fills them (`true`, as
+    /// upstream always fills them). `false` only on the properties `HasSeamProblem` makes
+    /// for itself and drops, whose lists only its doubly periodic cases read: the seam
+    /// classifications then skip `GetLoopCrossings` on a surface periodic in one direction.
+    pub(crate) touch_lists_read: bool,
     /// `m_bBadCrossedPole`: one interior pole crossing is cached (after splitting,
     /// Stage 2 finds the next crossing).
     pub bad_crossed_pole: Tri,
@@ -1524,6 +1530,7 @@ impl<O: LoopObject> FaceProps<O> {
             crv_class_v: None,
             raw_touch_list_v: Vec::new(),
             done_touch_list_v: Vec::new(),
+            touch_lists_read: true,
             bad_crossed_pole: Tri::False,
             crossed_pole_edge: None,
             crossed_pole_parameter: 0.0,
@@ -1675,6 +1682,7 @@ impl<O: LoopObject> FaceProps<O> {
             self.bad_closed_3d_loop_cnt = UNDEF_ULONG;
             self.bad_closed_ptr_loop_cnt = UNDEF_ULONG;
             self.bad_missing_poles = UNDEF_ULONG;
+            self.bad_loop_problems = Tri::Unsure;
         }
     }
 
@@ -1761,8 +1769,17 @@ impl<O: LoopObject> FaceProps<O> {
             exe_heal_op,
             &mut cache,
         );
-        cache.apply_uv_trim_updates(b)?;
-        result
+        if let Err(error) = cache.apply_uv_trim_updates(b) {
+            if self.prop_stage >= PropStage::Stage3A {
+                self.prop_stage = PropStage::Stage2;
+            }
+            return Err(error);
+        }
+        result?;
+        if stage == PropStage::Stage3 {
+            self.finish_stage3_after_copyback(k, b, face, face_index, exe_heal_op)?;
+        }
+        Ok(())
     }
 
     fn set_props_with_seam(
@@ -2277,8 +2294,58 @@ impl<O: LoopObject> FaceProps<O> {
     ) -> Result<()> {
         let mut cache = CurveOnClassifyCache::default();
         let result = self.set_props_stage3_cached(k, b, face, face_index, exe_heal_op, &mut cache);
-        cache.apply_uv_trim_updates(b)?;
-        result
+        if let Err(error) = cache.apply_uv_trim_updates(b) {
+            if self.prop_stage >= PropStage::Stage3A {
+                self.prop_stage = PropStage::Stage2;
+            }
+            return Err(error);
+        }
+        result?;
+        self.finish_stage3_after_copyback(k, b, face, face_index, exe_heal_op)
+    }
+
+    /// Reconcile Stage 3 with the tolerances actually copied onto the B-rep.
+    /// A reclassification can create trims and admit further loops. Every pass
+    /// commits its query edits, including on classification failure. Copy-back
+    /// only grows tolerances and does not change topology or edge geometry, so
+    /// a loop can enter the classified set at most once.
+    fn finish_stage3_after_copyback(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        face: FaceId,
+        face_index: u64,
+        exe_heal_op: HealerOpType,
+    ) -> Result<()> {
+        if self.prop_stage == PropStage::Stage3A {
+            return Ok(());
+        }
+        let loop_count = face_p2::loops(b, face, false, None)?.len();
+        // Each further rebuild admits at least one loop. Allow the initial
+        // reconciliation too; never publish an unstable completed cache.
+        for _ in 0..=loop_count {
+            if self.refresh_cached_loop_closure(k, b, face)? {
+                return Ok(());
+            }
+            let mut cache = CurveOnClassifyCache::default();
+            let result =
+                self.set_props_stage3_cached(k, b, face, face_index, exe_heal_op, &mut cache);
+            if let Err(error) = cache.apply_uv_trim_updates(b) {
+                self.prop_stage = PropStage::Stage2;
+                return Err(error);
+            }
+            result?;
+        }
+        if self.refresh_cached_loop_closure(k, b, face)? {
+            return Ok(());
+        }
+        self.prop_stage = PropStage::Stage2;
+        Err(SolidError::heal(
+            OP_STAGE3,
+            HealFailure::Defect {
+                why: "loop participation did not stabilize after monotone tolerance copy-back",
+            },
+        ))
     }
 
     /// [`FaceProps::set_props_stage3`] on the query state `cache`: what `ClassifyLoops`'
@@ -2301,6 +2368,55 @@ impl<O: LoopObject> FaceProps<O> {
         result
     }
 
+    /// Refresh closure-dependent properties when the healer has changed the
+    /// edge or vertex tolerances. Reuse the classification only if the same
+    /// loops still participate in it.
+    fn refresh_cached_loop_closure(&mut self, k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
+        if self.prop_stage != PropStage::Stage3 || self.face != Some(face) {
+            return Ok(false);
+        }
+        let loops = face_p2::loops(b, face, false, None)?;
+        if loops.len() != self.loop_props.len() {
+            return Ok(false);
+        }
+        let mut closure = Vec::new();
+        for (&id, lp) in loops.iter().zip(&self.loop_props) {
+            if lp.loop_ != Some(id) {
+                return Ok(false);
+            }
+            let closed_3d = Tri::from(loop_is_closed_3d(k, b, id)?);
+            let closed_ptrs = Tri::from(loop_is_closed_ptrs(k, b, id)?);
+            if lp.loopuse_type != LoopuseType::Vertexuse
+                && (lp.closed_3d.is_true() || lp.closed_ptrs.is_true())
+                    != (closed_3d.is_true() || closed_ptrs.is_true())
+            {
+                return Ok(false);
+            }
+            closure.push((closed_3d, closed_ptrs));
+        }
+        let mut changed = false;
+        let (mut bad_3d, mut bad_ptrs) = (0u64, 0u64);
+        for (lp, (closed_3d, closed_ptrs)) in self.loop_props.iter_mut().zip(closure) {
+            changed |= lp.closed_3d != closed_3d || lp.closed_ptrs != closed_ptrs;
+            lp.closed_3d = closed_3d;
+            lp.closed_ptrs = closed_ptrs;
+            lp.good_closed = Tri::from(closed_3d == closed_ptrs);
+            if lp.containment != ContainmentType::WireLoop && lp.good_closed == Tri::False {
+                if closed_3d == Tri::False {
+                    bad_3d += 1;
+                } else {
+                    bad_ptrs += 1;
+                }
+            }
+        }
+        if changed {
+            self.bad_closed_3d_loop_cnt = bad_3d;
+            self.bad_closed_ptr_loop_cnt = bad_ptrs;
+            self.bad_loop_problems = Tri::from(self.has_problems(4));
+        }
+        Ok(true)
+    }
+
     fn set_props_stage3_inner(
         &mut self,
         k: &Kernel,
@@ -2310,8 +2426,12 @@ impl<O: LoopObject> FaceProps<O> {
         exe_heal_op: HealerOpType,
         cache: &mut CurveOnClassifyCache,
     ) -> Result<()> {
-        // no work - already done or being done
-        if self.prop_stage >= PropStage::Stage3A {
+        // Preserve the reentrancy guard. A completed stage, in contrast,
+        // may have stale closure verdicts after tolerances changed.
+        if self.prop_stage == PropStage::Stage3A {
+            return Ok(());
+        }
+        if self.refresh_cached_loop_closure(k, b, face)? {
             return Ok(());
         }
 
@@ -2634,12 +2754,9 @@ impl<O: LoopObject> FaceProps<O> {
             .wrapping_add(stop_extra);
         self.bad_unpaired_no_area_loop = Tri::from(total % 2 == 1);
 
-        // set m_bBadLoopProblems = TRUE: has at least one loop problem
-        // (4: post SetProps_Stage3 problems)
-        self.bad_loop_problems = Tri::from(self.has_problems(4));
-
-        // all done
+        // The aggregate reads Stage 3 counters only after the stage is complete.
         self.prop_stage = PropStage::Stage3;
+        self.bad_loop_problems = Tri::from(self.has_problems(4));
         Ok(())
     }
 
@@ -2933,6 +3050,78 @@ mod tests {
         assert!(!p.has_props(PropStage::Stage2, None));
         assert!(!p.has_props(PropStage::Stage3, f));
         assert!(p.has_props(PropStage::Stage0, f));
+    }
+
+    #[test]
+    fn stage3_reconciliation_copies_reclassified_trims_back() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 5.0, 20.0)
+                .unwrap();
+        // The planar pyramid no longer needs to materialize trims; the
+        // cylindrical face exercises lazy UV trim creation. Start with no
+        // cached trims, even if a future primitive constructor creates them.
+        let edgeuses: Vec<_> = b.edgeuses().iter().map(|(id, _)| id).collect();
+        for id in edgeuses {
+            b.edgeuse_mut(id).unwrap().uv_trim_curve = None;
+        }
+        let faces: Vec<_> = b.faces().iter().map(|(id, _)| id).collect();
+
+        // Find a genuine face classification that prepares a missing trim.
+        // Keep that first classification on a snapshot, as the read-only
+        // query does. Seed a stale wire verdict to exercise reconciliation
+        // after a loop becomes eligible for classification.
+        for face in faces {
+            // Use the real healer handle, which can represent temporary bisector
+            // and trim curves. EntityRef cannot name those curves.
+            let mut props: FaceProps<crate::topology::brep::p1::HealLoopHandle> =
+                FaceProps::for_face(face, 0);
+            let mut cache = CurveOnClassifyCache::default();
+            if props
+                .set_props_stage3_cached(&k, &b, face, 0, HealerOpType::All, &mut cache)
+                .is_err()
+            {
+                continue;
+            }
+            let new_trims: Vec<_> = cache
+                .snapshot(&b)
+                .edgeuses()
+                .iter()
+                .filter_map(|(id, eu)| {
+                    (eu.uv_trim_curve.is_some() && b.edgeuse(id).unwrap().uv_trim_curve.is_none())
+                        .then_some(id)
+                })
+                .collect();
+            if new_trims.is_empty() {
+                continue;
+            }
+            let lp = props
+                .loop_props
+                .iter_mut()
+                .find(|lp| lp.loopuse_type != LoopuseType::Vertexuse)
+                .unwrap();
+            let id = lp.loop_.unwrap();
+            assert!(loop_is_closed_3d(&k, &b, id).unwrap());
+            lp.closed_3d = Tri::False;
+            lp.closed_ptrs = Tri::False;
+            lp.good_closed = Tri::True;
+            lp.containment = ContainmentType::WireLoop;
+
+            props
+                .finish_stage3_after_copyback(&k, &mut b, face, 0, HealerOpType::All)
+                .unwrap();
+            assert_eq!(props.prop_stage, PropStage::Stage3);
+            assert_eq!(props.bad_loop_problems, Tri::from(props.has_problems(4)));
+            assert!(props
+                .loop_props
+                .iter()
+                .any(|lp| lp.loop_ == Some(id) && lp.closed_3d == Tri::True));
+            assert!(new_trims
+                .iter()
+                .all(|&eu| b.edgeuse(eu).unwrap().uv_trim_curve.is_some()));
+            return;
+        }
+        panic!("cylinder has no classifiable face that prepares a missing UV trim");
     }
 
     #[test]

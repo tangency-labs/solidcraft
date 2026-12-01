@@ -62,6 +62,15 @@ fn folder_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error>
     value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(FOLDER_MESSAGE)))
 }
 
+/// `link`: true or false, `null` as left out, with the handler's refusal message.
+fn link_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole("`link` must be a boolean")))
+}
+
 /// `flatten`: true or false, `null` as left out, with the handler's message for anything else.
 fn flatten_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     let value = Value::deserialize(d)?;
@@ -69,6 +78,27 @@ fn flatten_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error
         return Ok(None);
     }
     value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(FLATTEN_MESSAGE)))
+}
+
+/// What `split_to_files` says when it is neither true nor false.
+pub(crate) const SPLIT_TO_FILES_MESSAGE: &str = "`split_to_files` must be a boolean";
+
+/// `split_to_files`: true or false, `null` as left out.
+fn split_to_files_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(SPLIT_TO_FILES_MESSAGE)))
+}
+
+/// `overwrite` with split: true or false, `null` as left out.
+fn overwrite_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole("`overwrite` must be a boolean")))
 }
 
 /// `matrix`: as given, `null` as left out, which is how the handler has it.
@@ -148,6 +178,17 @@ pub struct InsertStepKeys {
     /// other files): which reader reads it, `solidcraft` (the default) or `cadmpeg`.
     #[serde(default)]
     pub reader: Option<ReaderParam>,
+    /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader: import only the body
+    /// occurrence with this zero-based index, in the reader's order. A body that cannot be read
+    /// keeps its index, and each placement of a repeated part has an index of its own. An index
+    /// past the last, or a file or reader that cannot select, is refused. Default: every body.
+    #[serde(default)]
+    pub body_index: Option<usize>,
+    /// Keep a STEP source link for Update Links (default true). False keeps an independent
+    /// copy; without a disk path the web app keeps a copy.
+    #[serde(default, deserialize_with = "link_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub link: Option<bool>,
     /// Where the import goes in the active component, as a rigid move applied after `up`: a
     /// row-major 3×4 (12 numbers) or 4×4 (16 numbers) matrix, flat or as rows, as
     /// `occurrence.move` takes it; its translation column may be length expressions that name
@@ -167,6 +208,19 @@ pub struct InsertStepKeys {
     #[serde(default, deserialize_with = "envelope_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<EnvelopeParam>")]
     pub envelope: Option<String>,
+    /// On a STEP file (`.step` / `.stp`): true writes each leaf product once as a `.sc` and each
+    /// assembly as a `.sc` that links its children, under `split_folder`, then inserts the top
+    /// assembly. Mutually exclusive with `flatten`. Default: false.
+    #[serde(default, deserialize_with = "split_to_files_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub split_to_files: Option<bool>,
+    /// With `split_to_files`: folder for the written `.sc` files. Default: the STEP file's directory.
+    #[serde(default)]
+    pub split_folder: Option<String>,
+    /// With `split_to_files`: replace an existing `.sc` at the same path. Default: false (refused).
+    #[serde(default, deserialize_with = "overwrite_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub overwrite: Option<bool>,
 }
 
 /// Leaves out the keys the handler does not read for this call, in the order it looks at them.
@@ -177,7 +231,23 @@ fn leave_unread(value: &mut Value) {
     };
     if !solidcraft_io::is_step_path(path) {
         // A file of another kind is refused before any other key is read.
-        for key in ["name", "up", "names", "folder", "history", "flatten", "reader", "matrix", "tolerance", "envelope"] {
+        for key in [
+            "name",
+            "up",
+            "names",
+            "folder",
+            "history",
+            "flatten",
+            "reader",
+            "matrix",
+            "tolerance",
+            "envelope",
+            "link",
+            "body_index",
+            "split_to_files",
+            "split_folder",
+            "overwrite",
+        ] {
             keys.remove(key);
         }
         return;
@@ -259,11 +329,13 @@ pub struct StepInserted {
     pub created_bodies: Vec<String>,
     /// What the file reader noticed and put right.
     pub warnings: Vec<String>,
-    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt; absent
-    /// when its solids came in as one Import feature.
+    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
+    /// `"sketches"` when its solids came in as one Import feature with its sketches beside them;
+    /// absent when its solids came in alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
-    /// FreeCAD only, with `history: features`: the ids of the features the rebuild added.
+    /// FreeCAD only, with `history: features` or `sketches`: the ids of the features the rebuild
+    /// added (with `sketches`, the sketches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
     /// The program the file's header names as writing it.
@@ -310,6 +382,27 @@ pub struct StepInserted {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// With `split_to_files`: the top assembly (or part) `.sc` that was written and inserted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_root: Option<String>,
+    /// With `split_to_files`: every `.sc` written, including `split_root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_files: Option<Vec<String>>,
+    /// The bodies that came in as open surfaces of their faces because no closed solid could be made
+    /// of them (they have no volume, so clearance and interference checks cannot see them), each with
+    /// why. Only when there are some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_bodies: Vec<SurfaceBody>,
+}
+
+/// A body of a STEP file that came in as open surfaces instead of a closed solid.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceBody {
+    /// The body's name, as the import names it (one of `bodies`, before the design numbers repeats).
+    pub name: String,
+    /// Why no solid could be made of it, as the import's warning says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[cfg(test)]

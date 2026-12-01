@@ -53,6 +53,8 @@ mod fillet_variable_radius_closes_onto_vertex;
 mod fillet_vertex_on_split_rim;
 #[path = "../fillet_wr300_320.rs"]
 mod fillet_wr300_320;
+#[path = "../foot_blend_two_bodies.rs"]
+mod foot_blend_two_bodies;
 #[path = "../fork_16bf1cb_full_turn_cover_across_seam.rs"]
 mod fork_16bf1cb_full_turn_cover_across_seam;
 #[path = "../fork_351c57c_stitch_nested_solid.rs"]
@@ -123,6 +125,8 @@ mod issue_1580_middle_off_face_run_past_edge_end;
 mod issue_16686_fillet_surface_not_skinned;
 #[path = "../issue_16735_volume_moves_are_the_old_leak.rs"]
 mod issue_16735_volume_moves_are_the_old_leak;
+#[path = "../issue_16922_smb_round_trip_keeps_cover_raises.rs"]
+mod issue_16922_smb_round_trip_keeps_cover_raises;
 #[path = "../issue_17633_crease_along_edge_geometry.rs"]
 mod issue_17633_crease_along_edge_geometry;
 #[path = "../issue_1945_fork_1207_step4.rs"]
@@ -131,6 +135,8 @@ mod issue_1945_fork_1207_step4;
 mod issue_1980_cliff_overflow_edge_attributes;
 #[path = "../issue_1981_pocket_chamfer_operand_trims.rs"]
 mod issue_1981_pocket_chamfer_operand_trims;
+#[path = "../issue_19829_mixed_classification.rs"]
+mod issue_19829_mixed_classification;
 #[path = "../issue_1999_shallow_crease_round_contacts.rs"]
 mod issue_1999_shallow_crease_round_contacts;
 #[path = "../issue_2020_mitred_put_back_trimmed_at_creases.rs"]
@@ -155,6 +161,8 @@ mod issue_2307_peg_chamfers;
 mod issue_2307_tab_run_after_hole_rim;
 #[path = "../issue_2314_tab_corner_arcs.rs"]
 mod issue_2314_tab_corner_arcs;
+#[path = "../issue_23288_fillet_past_center_hole.rs"]
+mod issue_23288_fillet_past_center_hole;
 #[path = "../issue_2343_curved_setback.rs"]
 mod issue_2343_curved_setback;
 #[path = "../issue_2349_closed_angle.rs"]
@@ -249,6 +257,8 @@ mod setback_on_an_arc_is_certified;
 mod solidcraft_1986_join_cylindrical_wall;
 #[path = "../variable_round_law_corner_refused.rs"]
 mod variable_round_law_corner_refused;
+#[path = "../wr21288_mirrored_sections_once.rs"]
+mod wr21288_mirrored_sections_once;
 #[path = "../wr212_refusal_keeps_owners.rs"]
 mod wr212_refusal_keeps_owners;
 #[path = "../wr300_variable_rounds_meet_at_law_radii.rs"]

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{SaveAsParams, SaveParams, SaveResult};
 use crate::Session;
@@ -9,7 +10,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    let keys = ["cache", "compression", "format", "overwrite", "path", "preview", "sign", "signing_key"];
+    let keys = ["cache", "compression", "format", "linked_bodies", "overwrite", "path", "preview", "sign", "signing_key"];
     assert_keys(input_schema_for::<SaveParams>(), &keys);
     assert_keys(input_schema_for::<SaveAsParams>(), &keys);
 }

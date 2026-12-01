@@ -32,7 +32,7 @@
 //!   object or record the kernel built that is not there, a vertex not processed yet, a
 //!   chain that does not reach its edge, a drop of a point the kernel placed on what it is
 //!   dropped onto that found nothing, a rail that does not follow the fillet surface's
-//!   parametrization, geometries with different solvers) is a [`BlendFailure::Defect`]
+//!   parametrization) is a [`BlendFailure::Defect`]
 //!   whose reason (one of the named `const`s at the end of the file) says why, built where
 //!   it happens (its origin is that file and line, or the caller's for the helpers that
 //!   take the operation) and keeping upstream's status for the goldens:
@@ -49,8 +49,12 @@
 //!   constructions not built are named: a fillet end from a vertex not classified to a
 //!   side edge use ([`BlendFailure::FilletEndVertexOffSideEdge`]) and a squeeze at an end
 //!   that is not a rail/edge-use vertex ([`BlendFailure::SqueezeEndNotRailEdgeuse`]).
-//!   `copy_geom` with different solvers stays [`BlendFailure::StageFailed`] (`SM_ERR`),
-//!   not reviewed yet: its only production caller cannot reach it.
+//!   A copy between fillet geometries with different solvers, or from one without a
+//!   B-spline fillet surface or centre line (`copy_geom`, `copy_geom_with_solver`), is the
+//!   caller's set-up: both are public and take the two geometries from the caller, so
+//!   [`BlendFailure::FilletSetUpInvalid`] with [`FilletSetUp::CopySourceSolver`] (keeping
+//!   upstream's `SM_ERR`: it checks the solvers), [`FilletSetUp::CopySourceSurface`] or
+//!   [`FilletSetUp::CopySourceCentreLine`] (keeping the `NER`'s `SM_ERR_NULL_POINTER`).
 //! - **Object model.** As in parts 1 and 3, `this` is an id of the pseudo B-rep
 //!   [`FilletBrep`] (`self`); the B-rep being filleted is `target` (the fillet edges'
 //!   original edges and faces, the vertices' classification objects, the solvers' edge
@@ -126,7 +130,7 @@ use crate::curve::curve::p2::BSPLINE_CURVE_TYPE;
 use crate::curve::curve::Curve;
 use crate::curve::hermite_curve::HermiteCurve;
 use crate::curve::line::Line;
-use crate::error::blend::BlendFailure;
+use crate::error::blend::{BlendFailure, FilletSetUp};
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::context::{MarkLock, MarkType};
 use crate::geom::extent1d::Extent1d;
@@ -140,6 +144,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -148,6 +153,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::brep::BrepFaceServices;
+use crate::surface::surface::p1::map_to_2d_dir;
 use crate::surface::surface::p2::B_SPLINE_SURFACE_TYPE;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p7::drop_vectors_at;
@@ -462,10 +468,19 @@ impl<M: TrimOriginalSurfacesMarks> FaceTraversalMarks for TrimTraversalMarks<'_,
 /// trim curve (`GetUVTrimCurve`: the use's or its mate's) and its orientation along
 /// the chain. When every UV curve of the lists is present the chain is tested in UV
 /// space: a side edge whose UV start is more than `uv_tol` from the chain's end is
-/// skipped beyond `20 * uv_tol`, or when the fillet surface puts the two points more
-/// than ten times the solver's tolerance apart. Returns `rbMadeConnection`: whether
-/// the chain reached `end_fv`. `g` is the fillet geometry (`fb`'s), `solvers` resolves
-/// its solver.
+/// skipped when the gap is too large in UV, or when the fillet surface puts the two
+/// points more than ten times the solver's tolerance apart. Returns `rbMadeConnection`:
+/// whether the chain reached `end_fv`. `g` is the fillet geometry (`fb`'s), `solvers`
+/// resolves its solver.
+///
+/// `uv_tol` is the caller's 3D tolerance mapped to the fillet surface's parameters along
+/// u, at the middle of the surface. Too large in UV is more than 20 times that tolerance
+/// turned to the gap's own direction ([`uv_tol_towards`]; not upstream, #18204: upstream
+/// skips beyond `20 * uv_tol` in every direction, so a gap across the round, where a
+/// parameter step covers far less length than along it, was skipped while inside the
+/// tolerance in 3D). Along u, for a gap of no length and for a geometry without fillet
+/// surface, that is `20 * uv_tol`. Every gap over `uv_tol` that is kept has passed the 3D
+/// test.
 ///
 /// # Errors
 ///
@@ -500,6 +515,33 @@ pub fn join_two_fillet_verts_by_curves(
         curve_orients,
         &|id, op| solver_of(solvers, id, op),
     )
+}
+
+/// (Not upstream; #18204) The tolerance in `surface`'s parameters of a gap in the UV
+/// direction `dir`: `uv_tol`, the caller's tolerance of a gap along u, times the ratio of
+/// what the 3D tolerance `tol_3d` maps to (`SmTol::MapTo2d`, at the middle of the
+/// surface's domain) in `dir` and along u. For the `uv_tol` the face maker passes, `tol_3d`
+/// mapped along u there, that is `tol_3d` mapped in `dir`. `uv_tol` itself along u, and
+/// where `tol_3d` maps to nothing along u.
+///
+/// # Errors
+///
+/// Those of [`map_to_2d_dir`] and of the surface's domain.
+fn uv_tol_towards(
+    k: &Kernel,
+    surface: &Surface,
+    tol_3d: f64,
+    uv_tol: f64,
+    dir: Vec2,
+) -> Result<f64> {
+    let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
+    let along_u = map_to_2d_dir(k, tol_3d, mid, Vec2::new(1.0, 0.0), surface)?;
+    if along_u > 0.0 && along_u.is_finite() {
+        let towards = map_to_2d_dir(k, tol_3d, mid, dir, surface)?;
+        Ok(uv_tol * (towards / along_u))
+    } else {
+        Ok(uv_tol)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,8 +641,22 @@ pub(super) fn join_two_fillet_verts_by_curves_resolved<'s>(
                 let uv_dist = start_pnt.distance(end_pnt);
 
                 if uv_dist > uv_tol {
+                    // (not upstream; #18204) `uv_tol` is the tolerance of a gap along
+                    // u; the gap is too large by the tolerance in its own direction
+                    let gap_tol = match fillet_surface {
+                        Some(surface) if uv_dist > 0.0 => {
+                            let dir = Vec2::new(
+                                (start_pnt.x - end_pnt.x) / uv_dist,
+                                (start_pnt.y - end_pnt.y) / uv_dist,
+                            );
+                            let tol_3d = crate::geom::tol::approx_tol3d(k, d3d_tolerance);
+                            uv_tol_towards(k, surface, tol_3d, uv_tol, dir)?
+                        }
+                        _ => uv_tol,
+                    };
+
                     // skip curves with large gaps
-                    if uv_dist > 20.0 * uv_tol {
+                    if uv_dist > 20.0 * gap_tol {
                         ii += 1;
                         continue; // Too much of a gap
                     }
@@ -877,7 +933,7 @@ impl FilletBrep {
                     let vec = end_pnt - start_pnt;
                     let angle = vec.angle_between(start_vec)?;
                     if let Some(w) = weights.get_mut(1) {
-                        *w = angle.cos();
+                        *w = det::cos(angle);
                     }
                     BSplineCurve::create_canonical(&CanonicalData {
                         dim: curve_dim,
@@ -1885,9 +1941,11 @@ impl FilletBrep {
     ///
     /// # Errors
     ///
-    /// `SM_ERR` when the geometries have different solvers; `SM_ERR_NULL_POINTER`
-    /// (leaving the copies made so far) when `other` has no B-spline fillet surface or
-    /// centre line, or a rail curve copy is not a B-spline;
+    /// [`FilletSetUp::CopySourceSolver`] (`SM_ERR`) when the geometries have different
+    /// solvers; [`FilletSetUp::CopySourceSurface`] or [`FilletSetUp::CopySourceCentreLine`]
+    /// (`SM_ERR_NULL_POINTER`, leaving the copies made so far) when `other` has no B-spline
+    /// fillet surface or centre line; a defect (`SM_ERR_NULL_POINTER`) when a rail curve
+    /// copy is not a B-spline;
     /// [`SolidError::InvalidInput`] without solver, rails or a solver missing from
     /// `solvers` (upstream dereferences `NULL`); those of the rail edits.
     pub fn copy_geom(
@@ -1899,7 +1957,7 @@ impl FilletBrep {
     ) -> Result<()> {
         // check state
         if self.geom(g)?.fillet_solver() != self.geom(other)?.fillet_solver() {
-            return Err(stage_failed(OP_COPY));
+            return Err(copy_other_solver());
         }
         let solver_id = self
             .geom(g)?
@@ -1922,7 +1980,7 @@ impl FilletBrep {
     ) -> Result<()> {
         // check state
         if self.geom(g)?.fillet_solver() != self.geom(other)?.fillet_solver() {
-            return Err(defect(OP_COPY, COPY_OTHER_SOLVER));
+            return Err(copy_other_solver());
         }
         // locals: m_pFilletSolver->m_crContext
         if self.geom(g)?.fillet_solver().is_none() {
@@ -1942,12 +2000,12 @@ impl FilletBrep {
         let has_surface = copy_surface.is_some();
         self.geom_mut(g)?.set_fillet_surface(copy_surface);
         if !has_surface {
-            return Err(broken_link(OP_COPY, COPY_NO_SURFACE));
+            return Err(copy_source_lacks(FilletSetUp::CopySourceSurface));
         }
         let has_curve = copy_curve.is_some();
         self.geom_mut(g)?.center_line_curve = copy_curve;
         if !has_curve {
-            return Err(broken_link(OP_COPY, COPY_NO_CENTRE_LINE));
+            return Err(copy_source_lacks(FilletSetUp::CopySourceCentreLine));
         }
 
         // for both offset surfaces
@@ -3193,11 +3251,27 @@ fn side_edge_not_b_spline(edge: EdgeId, curve: &Curve, status: i32) -> SolidErro
     .into_error()
 }
 
-/// A step that could not go on, not reviewed yet: a stage failure keeping `SM_ERR`
-/// (#15034 rule 2).
+/// The two fillet geometries of a copy have different solvers: the caller's set-up
+/// ([`FilletSetUp::CopySourceSolver`]), keeping upstream's `SM_ERR` (it checks the
+/// solvers, it does not dereference them).
 #[track_caller]
-fn stage_failed(op: &'static str) -> SolidError {
-    SolidError::blend(op, BlendFailure::StageFailed)
+fn copy_other_solver() -> SolidError {
+    Failure::new(
+        OP_COPY,
+        BlendFailure::FilletSetUpInvalid(FilletSetUp::CopySourceSolver),
+    )
+    .with_status(SM_ERR)
+    .into_error()
+}
+
+/// The fillet geometry a copy is taken from lacks `part` (its B-spline fillet surface or
+/// centre line): the caller's set-up, since the geometry is the caller's, keeping the
+/// `SM_ERR_NULL_POINTER` of the `NER` it replaces.
+#[track_caller]
+fn copy_source_lacks(part: FilletSetUp) -> SolidError {
+    Failure::new(OP_COPY, BlendFailure::FilletSetUpInvalid(part))
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error()
 }
 
 /// A defect ([`BlendFailure::Defect`]) with the status `SM_ERR` of the `SER` it replaces.
@@ -3277,9 +3351,6 @@ const RAIL_NOT_ISO: &str = "the rail without a UV curve runs along neither v iso
 const SET_BACK_END_NO_DROP: &str = "the drop of an end of the set-back rail onto the rail it is \
      cut from found no point within ten times the solver's tolerance, though the kernel placed \
      that end on that rail";
-/// Why the geometries to copy have different solvers.
-const COPY_OTHER_SOLVER: &str = "the geometry copied into has another solver than the geometry \
-     copied, though every caller makes the copy with the copied geometry's solver";
 /// Why a side edge use lies on neither rail's face.
 const SIDE_EU_OFF_RAILS: &str = "the side edge use lies on neither rail's original face, nor \
      does its radial use or a rolled rail's face, though side edge uses are taken from the faces \
@@ -3362,12 +3433,6 @@ const FE_NO_CURVE: &str = "the fillet edge has no curve, though it has an interv
 /// Why a corner has no vertex.
 const CORNER_NO_VERTEX: &str = "the fillet edge's corner has no vertex, though every corner is \
      built at a vertex of the body";
-/// Why the geometry copied has no B-spline fillet surface.
-const COPY_NO_SURFACE: &str = "the geometry copied has no B-spline fillet surface, though the \
-     solver builds every fillet surface as a B-spline before a geometry is copied";
-/// Why the geometry copied has no B-spline centre line.
-const COPY_NO_CENTRE_LINE: &str = "the geometry copied has no B-spline centre line, though the \
-     solver builds it as a B-spline with the fillet surface";
 /// Why an edge use has no radial use.
 const EU_NO_RADIAL: &str = "the side edge use has no radial use, though the kernel keeps every \
      edge use in a radial cycle around its edge";
@@ -3384,7 +3449,7 @@ mod tests {
     use super::*;
     use crate::blend::fillet_solver::p1::FilletExecutiveRef;
     use crate::error::blend::BlendFailure;
-    use crate::error::{SM_ERR, SM_ERR_NULL_POINTER};
+    use crate::error::{ErrorKind, SM_ERR, SM_ERR_NULL_POINTER};
     use crate::geom::attribute::ObjectKey;
     use crate::geom::context::ALL_MARKS;
     use crate::nurbs::math::{CPoint, NOW};
@@ -3670,32 +3735,40 @@ mod tests {
         let (a, _) = two_rail_geom(&mut fb, &k);
         let (b, rails_b) = two_rail_geom(&mut fb, &k);
         let solvers = [solver(false)];
+        let set_up = BlendFailure::FilletSetUpInvalid;
+        let caller_set_up = |err: &SolidError| {
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(!err.is_defect());
+        };
 
-        // different solvers
-        fb.geom_mut(b).unwrap().solver = Some(FilletSolverId(1));
-        let err = fb.copy_geom(&k, b, a, &solvers).unwrap_err();
-        assert_eq!(
-            failure(&err),
-            (Some(&BlendFailure::StageFailed), Some(SM_ERR))
-        );
-        fb.geom_mut(b).unwrap().solver = Some(FilletSolverId(0));
-
-        // no fillet surface to copy: NULL, SM_ERR_NULL_POINTER
+        // no fillet surface to copy: the caller's set-up, upstream's SM_ERR_NULL_POINTER
         let err = fb.copy_geom(&k, b, a, &solvers).unwrap_err();
         assert_eq!(
             failure(&err),
             (
-                Some(&BlendFailure::Defect {
-                    why: COPY_NO_SURFACE
-                }),
+                Some(&set_up(FilletSetUp::CopySourceSurface)),
                 Some(SM_ERR_NULL_POINTER)
             )
         );
+        caller_set_up(&err);
 
-        // both: the rails take the other rails' types, faces and curves
+        // a fillet surface but no centre line: as above, after the surface is copied
         fb.geom_mut(a)
             .unwrap()
             .set_fillet_surface(Some(flat_patch()));
+        let err = fb.copy_geom(&k, b, a, &solvers).unwrap_err();
+        assert_eq!(
+            failure(&err),
+            (
+                Some(&set_up(FilletSetUp::CopySourceCentreLine)),
+                Some(SM_ERR_NULL_POINTER)
+            )
+        );
+        caller_set_up(&err);
+        assert!(fb.geom(b).unwrap().fillet_surface(None).unwrap().is_some());
+        fb.geom_mut(b).unwrap().set_fillet_surface(None);
+
+        // both: the rails take the other rails' types, faces and curves
         fb.geom_mut(a).unwrap().center_line_curve = Some(
             BSplineCurve::create_line_segment(
                 3,
@@ -3711,6 +3784,24 @@ mod tests {
             .unwrap()
             .set_original_face(Some(FaceId::from_index(7)));
         fb.brep_mut().edge_mut(rails_b[0]).unwrap().curve = None;
+
+        // different solvers, with everything else in place: the caller's set-up,
+        // upstream's SM_ERR, through both entry points, and nothing is copied
+        fb.geom_mut(b).unwrap().solver = Some(FilletSolverId(1));
+        for err in [
+            fb.copy_geom(&k, b, a, &solvers).unwrap_err(),
+            fb.copy_geom_with_solver(&k, b, a, &solvers[0]).unwrap_err(),
+        ] {
+            assert_eq!(
+                failure(&err),
+                (Some(&set_up(FilletSetUp::CopySourceSolver)), Some(SM_ERR))
+            );
+            caller_set_up(&err);
+        }
+        let gb = fb.geom(b).unwrap();
+        assert!(gb.fillet_surface(None).unwrap().is_none() && gb.center_line_curve().is_none());
+        fb.geom_mut(b).unwrap().solver = Some(FilletSolverId(0));
+
         fb.copy_geom(&k, b, a, &solvers).unwrap();
         let gb = fb.geom(b).unwrap();
         assert!(gb.fillet_surface(None).unwrap().is_some() && gb.center_line_curve().is_some());
@@ -3720,6 +3811,107 @@ mod tests {
             Some(FaceId::from_index(7))
         );
         assert!(fb.brep().edge(rails_b[0]).unwrap().curve.is_some());
+    }
+
+    /// The patch `(u, v) -> (66 u, 1.26 v, 0)` over the unit square: a round 66 long
+    /// whose arc is 1.26 long.
+    fn round_like_patch() -> Surface {
+        let net = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 1.26, 0.0, NOW),
+            ],
+            vec![
+                CPoint::new(66.0, 0.0, 0.0, NOW),
+                CPoint::new(66.0, 1.26, 0.0, NOW),
+            ],
+        ];
+        let nl = crate::nurbs::srf_basic::Surface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(
+            nl, false,
+        ))
+    }
+
+    /// #18204: the join in UV, on a surface 66 long along u and 1.26 along v with the
+    /// tolerance 4e-5 (`uv_tol` 4e-5 / 66 = 6.06e-7). The chain ends at uv (1, 0) and the
+    /// side edge starts off it by `gap`. Whether it is joined follows the 3D gap, not
+    /// the gap's length in UV alone.
+    #[test]
+    fn join_in_uv_judges_a_gap_by_its_direction_and_its_3d_length() {
+        let k = Kernel::default();
+        let tol = 4e-5;
+        let uv_tol = tol / 66.0;
+        let joined = |gap: [f64; 2]| {
+            let mut fb = FilletBrep::new();
+            let (g, rails) = two_rail_geom(&mut fb, &k);
+            fb.geom_mut(g)
+                .unwrap()
+                .set_fillet_surface(Some(round_like_patch()));
+            let solvers = [FilletSolver::new(tol, 1e-3, 1e-6)];
+            let start = fb.rail_vertex(g, 0, 1).unwrap();
+            let end = fb.rail_vertex(g, 1, 1).unwrap();
+            let (side, eus) = edge_with_uses(&mut fb, start, end, FilletEdgeType::CrossSection);
+            fb.brep_mut().edge_mut(side).unwrap().curve = Some(line(
+                Point3::new(66.0, 0.0, 0.0),
+                Point3::new(66.0, 1.26, 0.0),
+                0.0,
+                1.0,
+                3,
+            ));
+            fb.brep_mut().edgeuse_mut(eus[0]).unwrap().uv_trim_curve = Some(line(
+                Point3::new(1.0 + gap[0], gap[1], 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+                0.0,
+                1.0,
+                2,
+            ));
+            fb.geom_mut(g).unwrap().add_side_fillet_edgeuse(eus[0]);
+            let mut c3 = vec![fb.brep().edge(rails[0]).unwrap().curve.clone()];
+            let mut cuv = vec![Some(line(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                0.0,
+                1.0,
+                2,
+            ))];
+            let mut orients = vec![OrientType::Same];
+            let sides = fb.geom(g).unwrap().side_eus.clone();
+            join_two_fillet_verts_by_curves(
+                &k,
+                &fb,
+                g,
+                Some(start),
+                Some(end),
+                &sides,
+                uv_tol,
+                &mut c3,
+                &mut cuv,
+                &mut orients,
+                &solvers,
+            )
+            .unwrap()
+        };
+        // no gap, and a gap along u inside uv_tol
+        assert!(joined([0.0, 0.0]));
+        assert!(joined([5e-7, 0.0]));
+        // across the round, 1.6e-5 in UV is 2.0e-5 in 3D, inside the tolerance: joined
+        // (upstream skips it, as over 20 * uv_tol = 1.2e-5)
+        assert!(joined([0.0, 1.6e-5]));
+        assert!(joined([0.0, -1.6e-5]));
+        // along u, 2e-5 in UV is 1.3e-3 in 3D: skipped, as upstream
+        assert!(!joined([2e-5, 0.0]));
+        // both ways at once, (1e-5, 1e-5) is 6.6e-4 in 3D, over 10 * 4e-5: skipped
+        assert!(!joined([1e-5, 1e-5]));
+        assert!(!joined([-1e-5, 1e-5]));
+        // across the round, 1e-3 in UV is 1.26e-3 in 3D: skipped
+        assert!(!joined([0.0, 1e-3]));
     }
 
     #[test]
@@ -4077,7 +4269,7 @@ mod tests {
             Some(&BlendFailure::SideEdgeTangentVanishes { edge: te, t: 0.0 }),
             "{err:?}"
         );
-        assert_eq!(err.kind(), crate::error::ErrorKind::SideEdgeDegenerate);
+        assert_eq!(err.kind(), ErrorKind::SideEdgeDegenerate);
         assert!(
             err.is_refusal() && !err.is_defect() && !err.sized(),
             "{err:?}"
@@ -4382,7 +4574,7 @@ mod tests {
     /// `(cos w, sin w, 0)`; the fillet lies between them. With offsets `r1`, `r2` along the
     /// unit normals towards the fillet, the centre `m` and the rails `rho_i = m - r_i n_i`.
     fn wedge(w: f64, r1: f64, r2: f64) -> (Point3, Point3) {
-        let (s, c) = w.sin_cos();
+        let (s, c) = det::sin_cos(w);
         let n1 = Vec3::new(0.0, 1.0, 0.0);
         let n2 = Vec3::new(s, -c, 0.0);
         // m . n1 = r1 and m . n2 = r2
@@ -4404,7 +4596,7 @@ mod tests {
                 let w = deg.to_radians();
                 let (rho1, rho2) = wedge(w, r1, r2);
                 let side = fillet_side_at_rail(rho1, Vec3::new(0.0, 0.0, 1.0), rho2).unwrap();
-                let want = r2 * w.sin() / (rho2 - rho1).length();
+                let want = r2 * det::sin(w) / (rho2 - rho1).length();
                 assert!(want > 0.0);
                 assert!(
                     (side.dot(INTO) - want).abs() < 1e-12,
@@ -4433,7 +4625,7 @@ mod tests {
         let pieces = [(0, into), (2, -into)];
         // the face's binormal at the rail, the section leaving at 95 degrees from `into`
         let a = 95.0_f64.to_radians();
-        let face_binormal = into * a.cos() + normal * a.sin();
+        let face_binormal = into * det::cos(a) + normal * det::sin(a);
         assert_eq!(
             inside_piece(face_binormal, &pieces),
             Some(2),

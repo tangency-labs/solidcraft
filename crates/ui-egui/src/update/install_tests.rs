@@ -50,7 +50,8 @@ fn signatures_must_match_the_key_the_list_and_the_release() {
 fn methods_per_installation() {
     let exe = Path::new("/x/solidcraft.exe");
     assert_eq!(method(&InstallKind::AppImage("/a/S.AppImage".into()), Some(exe)), Some(Method::AppImage("/a/S.AppImage".into())));
-    assert_eq!(method(&InstallKind::WindowsMsi, Some(exe)), Some(Method::Msi));
+    assert_eq!(method(&InstallKind::WindowsMsi, Some(exe)), Some(Method::Msi { per_user: false }));
+    assert_eq!(method(&InstallKind::WindowsMsiPerUser, Some(exe)), Some(Method::Msi { per_user: true }));
     assert_eq!(method(&InstallKind::WindowsPortable, Some(exe)), Some(Method::PortableZip(exe.into())));
     assert_eq!(method(&InstallKind::WindowsExe, Some(exe)), Some(Method::Exe(exe.into())));
     assert_eq!(method(&InstallKind::MacApp("/A/S.app".into()), Some(exe)), Some(Method::Dmg));
@@ -222,13 +223,73 @@ fn the_portable_zip_swaps_both_executables() {
 }
 
 #[test]
+fn a_lone_exe_takes_the_app_out_of_the_portable_zip() {
+    let dir = scratch("lone-exe");
+    let exe = dir.join("SolidCraft-9.9.8-windows-x64.exe");
+    std::fs::write(&exe, b"MZ old app").unwrap();
+    let mut zip_bytes = Vec::new();
+    {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+        let o = zip::write::SimpleFileOptions::default();
+        for (n, b) in [("solidcraft.exe", &b"MZ new app"[..]), ("solidcraft-cli.exe", b"MZ new cli")] {
+            z.start_file(format!("solidcraft-9.9.9-windows-x64-portable/{n}"), o).unwrap();
+            z.write_all(b).unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let name = "solidcraft-windows-x64-portable.zip";
+    let r = release_with(&[(name, zip_bytes.len()), ("SolidCraft-9.9.9-windows-x64.exe", 10), (SUMS, 100)]);
+    let n = net(vec![(name.into(), zip_bytes.clone()), (SUMS.into(), format!("{}  {name}\n", hex(&zip_bytes)).into_bytes())]);
+    let out = run(&r, &InstallKind::WindowsExe, &Method::Exe(exe.clone()), "x86_64", &n, &dir.join("staging"), &Progress::default()).unwrap();
+    assert_eq!(out, Outcome::Restart(exe.clone()));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new app");
+    // Only the app: no CLI appears beside a lone .exe, and neither the zip nor a part file stays.
+    let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["SolidCraft-9.9.8-windows-x64.exe"]);
+    // A zip without the app is refused and changes nothing.
+    let empty = dir.join("empty.zip");
+    std::fs::write(&empty, {
+        let mut b = Vec::new();
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut b));
+        z.start_file("README.md", zip::write::SimpleFileOptions::default()).unwrap();
+        z.finish().unwrap();
+        b
+    })
+    .unwrap();
+    assert!(apply(&Method::Exe(exe.clone()), &empty).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new app");
+    // A raw .exe (a release without the zip) still replaces it as it is.
+    let raw = dir.join("raw.exe");
+    std::fs::write(&raw, b"MZ newer app").unwrap();
+    assert_eq!(apply(&Method::Exe(exe.clone()), &raw).unwrap(), Outcome::Restart(exe.clone()));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ newer app");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn installers_and_disk_images_are_handed_over() {
     let dir = scratch("msi");
     let pkg = dir.join("solidcraft-windows-x64.msi");
     std::fs::write(&pkg, b"msi").unwrap();
     assert_eq!(
-        apply(&Method::Msi, &pkg).unwrap(),
-        Outcome::Installer("msiexec".into(), vec!["/i".into(), pkg.to_string_lossy().to_string(), "/passive".into()])
+        apply(&Method::Msi { per_user: false }, &pkg).unwrap(),
+        Outcome::Installer("msiexec".into(), vec!["/i".into(), pkg.to_string_lossy().to_string(), "/passive".into(), "REBOOT=ReallySuppress".into()],)
+    );
+    // "Just for me": the same command in the per-user context.
+    assert_eq!(
+        apply(&Method::Msi { per_user: true }, &pkg).unwrap(),
+        Outcome::Installer(
+            "msiexec".into(),
+            vec![
+                "/i".into(),
+                pkg.to_string_lossy().to_string(),
+                "/passive".into(),
+                "REBOOT=ReallySuppress".into(),
+                "ALLUSERS=2".into(),
+                "MSIINSTALLPERUSER=1".into()
+            ],
+        )
     );
     assert_eq!(apply(&Method::Dmg, &pkg).unwrap(), Outcome::Opened(pkg.clone()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -236,17 +297,32 @@ fn installers_and_disk_images_are_handed_over() {
 
 #[test]
 fn windows_installer_is_followed_by_the_new_version() {
-    let args = vec!["/i".to_string(), r"C:\Users\a b\Temp\solidcraft-update\x.msi".to_string(), "/passive".to_string()];
+    let args =
+        vec!["/i".to_string(), r"C:\Users\a b\Temp\solidcraft-update\x.msi".to_string(), "/passive".to_string(), "REBOOT=ReallySuppress".to_string()];
     let (program, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\Program Files\SolidCraft\it's.exe"));
     assert_eq!(program, PathBuf::from("powershell"));
     assert_eq!(
         out.last().unwrap(),
         &concat!(
-            r#"Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive' -Wait; "#,
+            r#"Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive','REBOOT=ReallySuppress' -Wait; "#,
             r"Start-Process -FilePath 'C:\Program Files\SolidCraft\it''s.exe'"
         )
     );
     assert!(out.iter().any(|a| a == "-Command"));
+}
+
+/// The passive Windows update cannot reboot the user's PC even when another SolidCraft
+/// executable keeps an MSI file locked. This is a command contract, not a live Windows test.
+#[test]
+fn windows_passive_update_always_suppresses_system_reboot() {
+    let pkg = Path::new(r"C:\Users\a b\Temp\solidcraft-update\x.msi");
+    let Outcome::Installer(program, args) = apply(&Method::Msi { per_user: false }, pkg).unwrap() else { panic!("expected MSI command") };
+    assert_eq!(program, PathBuf::from("msiexec"));
+    assert_eq!(&args[0..3], ["/i", pkg.to_str().unwrap(), "/passive"]);
+    assert!(args.iter().any(|arg| arg == "REBOOT=ReallySuppress"));
+    assert_eq!(args.iter().filter(|arg| arg.starts_with("REBOOT=")).count(), 1);
+    let (_, command) = relaunch_after(&program, &args, Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"));
+    assert!(command.last().unwrap().contains("'REBOOT=ReallySuppress'"), "suppression survives the PowerShell relaunch");
 }
 
 #[test]

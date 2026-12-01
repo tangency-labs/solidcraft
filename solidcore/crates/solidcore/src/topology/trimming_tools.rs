@@ -105,6 +105,7 @@
 
 pub mod curve_loops;
 
+use crate::math::det;
 use std::borrow::Cow;
 
 use crate::curve::curve::p2::CurveKind;
@@ -1539,8 +1540,10 @@ fn curve_within(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<bool> {
 /// whose leaving tangent comes next round the vertex from the arriving curve's,
 /// counterclockwise about `turn_normal` (unit, one for all the vertices of a call, from
 /// `loops_turn_normal`; zero where the curves lie on one line; tangency-labs/smlib
-/// b0ee3f9), ends leaving tangent to each other in the order they bend, so the loop
-/// never crosses itself there. Returns the end to go on from.
+/// b0ee3f9), ends leaving tangent to each other in the order they bend, and an end leaving
+/// along the arriving curve right after it or a full turn on, as it bends off it (a circle
+/// the loop runs round from the point it touches a side at, run the way that keeps it a
+/// hole), so the loop never crosses itself there. Returns the end to go on from.
 ///
 /// # Errors
 ///
@@ -1604,11 +1607,11 @@ fn next_round_the_vertex(
         let tangent = if at_start { d1 } else { -1.0 * d1 };
         Ok((tangent, at(&d, 2)?))
     };
-    let (mut back, _) = leaving(arrive)?;
-    if back.length() <= 0.0 {
+    let (back_ray, back_acc) = leaving(arrive)?;
+    if back_ray.length() <= 0.0 {
         return Err(failure(TopologyFailure::CurveEndWithoutTangent));
     }
-    back /= back.length();
+    let back = back_ray / back_ray.length();
 
     let mut rays = Vec::new();
     let mut accs = Vec::new();
@@ -1626,8 +1629,13 @@ fn next_round_the_vertex(
         return Ok(found);
     }
     let normal = turn_normal;
+    let bending = |ray: Vec3, acc: Vec3| {
+        let speed = ray.length();
+        normal.dot(ray.cross(acc)) / (speed * speed * speed)
+    };
+    let back_bend = bending(back_ray, back_acc);
 
-    // each ray's angle round the vertex from the arriving one, (0, 2 pi], and for rays
+    // each ray's angle round the vertex from the arriving one, [0, 2 pi], and for rays
     // leaving along one line, its bending towards larger angles (curvature about the
     // normal)
     let two_pi = 2.0 * PI;
@@ -1636,12 +1644,21 @@ fn next_round_the_vertex(
     let mut best_bend = 0.0;
     for (ii, (ray, acc)) in rays.iter().zip(&accs).enumerate() {
         let r = *ray / ray.length();
-        let mut angle = normal.dot(back.cross(r)).atan2(back.dot(r));
+        let mut angle = det::atan2(normal.dot(back.cross(r)), back.dot(r));
         if angle <= 0.0 {
             angle += two_pi;
         }
-        let speed = ray.length();
-        let bend = normal.dot(ray.cross(*acc)) / (speed * speed * speed);
+        let bend = bending(*ray, *acc);
+        // a ray leaving along the arriving curve (a circle the loop runs round from the
+        // point it touches a line at) comes first when it bends off that curve towards
+        // larger angles, and a full turn on when it bends off towards smaller ones
+        if angle < EFF_ZERO_SQRT || angle > two_pi - EFF_ZERO_SQRT {
+            if bend > back_bend {
+                angle = 0.0;
+            } else if bend < back_bend {
+                angle = two_pi;
+            }
+        }
         if ii == 0
             || angle < best_angle - EFF_ZERO_SQRT
             || (angle < best_angle + EFF_ZERO_SQRT && bend < best_bend)
@@ -2363,10 +2380,11 @@ pub fn check_faces(
 
 /// `sm_IsLoopUVGapWithinTolerance`: whether the UV gap from `start_uv` to `end_uv` on a
 /// B-spline surface (any `SmBSplineSurface` kind) is certified closed: the gap's UV
-/// rectangle lies in the natural domain and every control point of its exact sub-patch
+/// rectangle lies in the natural domain and every control point of its covering patch
 /// (or, for a zero-width rectangle, of the iso-parametric curve over the gap) has a
-/// positive weight and lies within `xsect_tol_3d` of both `start_point` and
-/// `end_point`. Failures of the extraction give `false`.
+/// positive weight and lies within `xsect_tol_3d` of both endpoints, allowing for
+/// the certified distance from a procedural blend's net to its definition.
+/// Failures of the extraction give `false`.
 ///
 /// # Errors
 ///
@@ -2473,21 +2491,43 @@ pub fn is_loop_uv_gap_within_tolerance(
             Err(_) => return Ok(false),
         }
     } else {
-        let patch = match bss.copy_sub_patch(&gap) {
-            Ok(p) => p,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => return Ok(false),
+        // A gap one rounding error away from an isoline can be narrower than a
+        // representable knot span. Extract a containing strip in that direction.
+        // Only the hull and coverage tests below can certify the gap.
+        let strip = |lo: f64, hi: f64, a: f64, z: f64| {
+            let pad = f64::EPSILON.sqrt() * (z - a);
+            if hi - lo < pad {
+                ((lo - pad).max(a), (hi + pad).min(z))
+            } else {
+                (lo, hi)
+            }
         };
-
-        // CopySubPatch can snap to knots. A shrunken domain cannot certify this gap.
-        let pd = patch.natural_uv_domain();
-        if pd.min().x > gap.min().x
-            || pd.min().y > gap.min().y
-            || pd.max().x < gap.max().x
-            || pd.max().y < gap.max().y
-        {
-            return Ok(false);
-        }
+        let (u0, u1) = strip(gap.min().x, gap.max().x, nat.min().x, nat.max().x);
+        let (v0, v1) = strip(gap.min().y, gap.max().y, nat.min().y, nat.max().y);
+        let enclosing = Extent2d::from_bounds(u0, v0, u1, v1);
+        // Try the original rectangle first. Extraction may snap its limits to
+        // knots; the extracted patch must still contain the full original gap.
+        let extract = |domain: &Extent2d| -> Result<Option<BSplineSurface>> {
+            let patch = match bss.copy_sub_patch(domain) {
+                Ok(patch) => patch,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            let pd = patch.natural_uv_domain();
+            let covers = pd.min().x <= gap.min().x
+                && pd.min().y <= gap.min().y
+                && pd.max().x >= gap.max().x
+                && pd.max().y >= gap.max().y;
+            Ok(covers.then_some(patch))
+        };
+        let patch = match extract(&gap)? {
+            Some(patch) => patch,
+            None if enclosing != gap => match extract(&enclosing)? {
+                Some(patch) => patch,
+                None => return Ok(false),
+            },
+            None => return Ok(false),
+        };
         match patch.control_point_net() {
             Ok(net) => (net.points, net.weights),
             Err(_) => return Ok(false),
@@ -2497,14 +2537,24 @@ pub fn is_loop_uv_gap_within_tolerance(
         return Ok(false);
     }
 
+    // The hull encloses the net B. At the same UV, |S - endpoint| is at most
+    // |S - B| + |B - endpoint|. Round the remaining distance down if the
+    // subtraction rounded up (when bound <= tolerance, FastTwoSum's residual).
+    let bound = crate::surface::surface_cache::p3::definition_bound(surface);
+    let remaining = xsect_tol_3d - bound;
+    let net_tolerance = if xsect_tol_3d - remaining < bound {
+        crate::geom::certified::next_down(remaining)
+    } else {
+        remaining
+    };
     // Empty weights mean a nonrational curve or patch, with implicit unit weights.
     let rational = !weights.is_empty();
     for (i, p) in points.iter().enumerate() {
         let w = weights.get(i).copied().unwrap_or(0.0);
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // upstream's NaN-safe tests
         if (rational && !(w > 0.0))
-            || !(p.distance(start_point) <= xsect_tol_3d)
-            || !(p.distance(end_point) <= xsect_tol_3d)
+            || !(p.distance(start_point) <= net_tolerance)
+            || !(p.distance(end_point) <= net_tolerance)
         {
             return Ok(false);
         }
@@ -2850,8 +2900,24 @@ pub fn is_iso_curve(k: &Kernel, curve: &Curve) -> Result<Option<(SurfParamType, 
 ///
 /// Those of [`is_iso_curve`] and the closure test.
 pub fn is_iso_curve_on_seam(k: &Kernel, surface: &Surface, curve: &Curve) -> Result<bool> {
+    Ok(iso_curve_seam(k, surface, curve)?.is_some())
+}
+
+/// Not upstream (#21421): the seam [`is_iso_curve_on_seam`] finds the UV curve on, as the
+/// constant direction and the exact bound of the surface's natural domain in it (the range's
+/// start when the curve's parameter is within a thousandth of the range of it, else its end);
+/// `None` when the curve is not an iso curve on a seam.
+///
+/// # Errors
+///
+/// Those of [`is_iso_curve`] and the closure test.
+pub fn iso_curve_seam(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+) -> Result<Option<(SurfParamType, f64)>> {
     let Some((side, param)) = is_iso_curve(k, curve)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let bounds = surface.natural_uv_domain_with_nurb(k)?;
     let closed = surface.is_closed(k, &bounds, side, None, false)?.0;
@@ -2862,8 +2928,16 @@ pub fn is_iso_curve_on_seam(k: &Kernel, surface: &Surface, curve: &Curve) -> Res
     };
     let range = Extent1d::from_raw(lo, hi);
     let tolerance = range.length() / 1000.0;
-    Ok(closed
-        && ((param - range.min()).abs() < tolerance || (param - range.max()).abs() < tolerance))
+    if !closed {
+        return Ok(None);
+    }
+    Ok(if (param - range.min()).abs() < tolerance {
+        Some((side, range.min()))
+    } else if (param - range.max()).abs() < tolerance {
+        Some((side, range.max()))
+    } else {
+        None
+    })
 }
 
 #[cfg(test)]
@@ -2871,6 +2945,51 @@ mod tests {
     use super::*;
     use crate::nurbs::crv_basic::Curve as NlCurve;
     use crate::nurbs::math::{CPoint, NOW, NOZ};
+
+    #[test]
+    fn nearly_isoparametric_gap_uses_a_containing_strip() {
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let k = Kernel::default();
+        let height = 0.00044;
+        let net = [0.0, 1.0].map(|u| [0.0, height].map(|v| CPoint::new(u, v, 0.0, NOW)).to_vec());
+        let patch = NlSurface::new(
+            net.to_vec(),
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, height, height],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(patch, false));
+        let u = 0.125_f64;
+        let start = Point2::new(u, 0.0);
+        let end = Point2::new(f64::from_bits(u.to_bits() + 1), height);
+        let a = surface.evaluate_point(&k, start).unwrap();
+        let z = surface.evaluate_point(&k, end).unwrap();
+        assert!(is_loop_uv_gap_within_tolerance(&k, &surface, start, end, a, z, 0.0005).unwrap());
+        assert!(!is_loop_uv_gap_within_tolerance(&k, &surface, start, end, a, z, 0.0004).unwrap());
+    }
+
+    #[test]
+    fn a_blend_gap_reserves_the_certified_distance_from_its_net() {
+        let (k, blend) = crate::surface::extend::tests::round_blend(1, true);
+        let bound = blend.bound();
+        let net = Surface::from(blend.net().clone());
+        let surface = Surface::from(blend);
+        // Finite length along the straight generator and a one-ulp gap across it.
+        let start = Point2::new(0.25, 0.5);
+        let end = Point2::new(0.5, crate::geom::certified::next_up(start.y));
+        let a = surface.evaluate_point(&k, start).unwrap();
+        let z = surface.evaluate_point(&k, end).unwrap();
+        let distance = a.distance(z);
+        let fits = |s: &Surface, tol| {
+            is_loop_uv_gap_within_tolerance(&k, s, start, end, a, z, tol).unwrap()
+        };
+        assert!(fits(&net, distance + bound / 2.0));
+        assert!(!fits(&surface, distance + bound / 2.0));
+        assert!(fits(&surface, distance + 2.0 * bound));
+    }
 
     #[test]
     fn original_g1_trim_retains_surface_identity_and_issued_face_owner() {

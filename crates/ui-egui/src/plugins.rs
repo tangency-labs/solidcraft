@@ -67,6 +67,9 @@ pub(crate) fn runs_plugin_code(session: &solidcraft_engine::Session, method: &st
 
 /// How many turned-off ids a preferences file may name.
 pub const MAX_DISABLED: usize = 256;
+/// The most chosen background pictures kept in the preferences, and the longest path of one.
+pub const MAX_PICTURES: usize = 64;
+pub const MAX_PICTURE_PATH: usize = 1024;
 /// `plugin.json` larger than this is refused.
 const MAX_MANIFEST_BYTES: u64 = solidcraft_engine::plugin::MAX_MANIFEST_BYTES as u64;
 
@@ -83,10 +86,37 @@ pub struct Plugin {
     pub disabled: bool,
     pub groups: std::collections::BTreeSet<String>,
     pub entries: Vec<solidcraft_engine::plugin::Entry>,
-    /// The images its entries name, read from the package (`plugin_images`): each relative path
+    pub ribbon_groups: Vec<solidcraft_engine::plugin::RibbonGroup>,
+    /// The entries a docked panel of its `runtime.ui` runs (buttons, form changes, list and table
+    /// picks). The Plugins menu and the Model tab's Plugins group leave these out unless the entry
+    /// also declares a `menu` or `ribbon` slot (#22060).
+    pub panel_entries: std::collections::BTreeSet<String>,
+    /// The images its entries and ribbon groups name, read from the package (`plugin_images`): each relative path
     /// with the icon name it is drawn by.
     pub images: std::collections::BTreeMap<String, String>,
+    /// Its static panel and workspace declarations; inert data, read with the manifest.
+    pub declarations: solidcraft_engine::plugin::ui::Declarations,
     pub(crate) swatches: crate::plugin_images::Swatches,
+    /// Its view backgrounds (`shaders@0.1`): the preference's key, `id/shader`, and the name.
+    pub shaders: Vec<(String, String)>,
+    /// Its tints for the ribbon and panels (`shaders@0.2`), as `shaders`.
+    pub tints: Vec<(String, String)>,
+    /// Its panel shaders (`shaders@0.2`), as `shaders`.
+    pub panels: Vec<(String, String)>,
+    /// The sliders of its shaders that have any, by the same key.
+    pub shader_settings: std::collections::BTreeMap<String, Vec<solidcraft_engine::plugin::shader::ShaderSetting>>,
+    /// Its textures a person chooses (`choose` in the manifest): `plugin/shader/<texture name>` and the label.
+    pub pictures: Vec<(String, String)>,
+    /// The GitHub `owner/repo` its updates come from (`plugin_updates`).
+    pub updates: Option<String>,
+    /// Its colour themes (`themes@0.1`): key `plugin:id/theme`, name and theme file.
+    pub themes: Vec<(String, String, String)>,
+    /// Its live screen (`screen@0.1`): the frames it draws on a face of the model.
+    pub screen: Option<solidcraft_engine::plugin::screen::ScreenSpec>,
+    /// The shader that draws its screen's picture, if one does: key (`plugin/shader`) and name.
+    pub screen_shader: Option<(String, String)>,
+    /// Its screen draws frames (`runtime.screen`); without them its shader draws it alone.
+    pub screen_frames: bool,
 }
 
 /// A folder under the plugins directory that is not a plugin.
@@ -152,9 +182,63 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         disabled: false,
         groups: Default::default(),
         entries: Vec::new(),
+        ribbon_groups: Vec::new(),
+        panel_entries: Default::default(),
         images: Default::default(),
+        declarations: Default::default(),
         swatches: Default::default(),
+        shaders: Vec::new(),
+        tints: Vec::new(),
+        panels: Vec::new(),
+        shader_settings: Default::default(),
+        pictures: Vec::new(),
+        updates: None,
+        themes: Vec::new(),
+        screen: None,
+        screen_shader: None,
+        screen_frames: false,
     })
+}
+
+/// What a listed package's approval hash was worked out from: its manifest's bytes and its
+/// component's size and modification time.
+type ListedKey = (Vec<u8>, Option<(u64, std::time::SystemTime)>);
+
+/// A package's manifest and approval hash, as `read_package` gives them, for the listing only
+/// (Preferences, menus, ribbon slots). Hashing a large component stalls the thread that does it
+/// (#21228), so an unchanged manifest and component reuse the hash worked out before. Running a
+/// plugin never takes this path: it reads and hashes the package again (`read_package`).
+fn read_package_listed(dir: &Path, folder: &str) -> Result<(solidcraft_engine::plugin::Manifest, String), String> {
+    static LISTED: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (ListedKey, String)>>> = std::sync::Mutex::new(None);
+    let key = || -> Option<(solidcraft_engine::plugin::Manifest, ListedKey)> {
+        let bytes = std::fs::read(dir.join("plugin.json")).ok()?;
+        let manifest = solidcraft_engine::plugin::parse_package_manifest(&bytes, folder, dir).ok()?;
+        let component = match &manifest.runtime {
+            Some(runtime) => {
+                let meta = std::fs::metadata(dir.join(&runtime.module)).ok()?;
+                Some((meta.len(), meta.modified().ok()?))
+            }
+            None => None,
+        };
+        let mut key_bytes = bytes;
+        key_bytes.extend(serde_json::to_vec(&manifest).ok()?);
+        Some((manifest, (key_bytes, component)))
+    };
+    let known = key();
+    if let Some((manifest, key)) = &known
+        && let Ok(listed) = LISTED.lock()
+        && let Some((seen, approval)) = listed.as_ref().and_then(|m| m.get(dir))
+        && seen == key
+    {
+        return Ok((manifest.clone(), approval.clone()));
+    }
+    let package = solidcraft_engine::plugin::read_package(&dir.to_string_lossy()).map_err(|e| e.to_string())?;
+    if let Some((_, key)) = known
+        && let Ok(mut listed) = LISTED.lock()
+    {
+        listed.get_or_insert_with(Default::default).insert(dir.to_path_buf(), (key, package.approval.clone()));
+    }
+    Ok((package.manifest, package.approval))
 }
 
 fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
@@ -163,19 +247,88 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
         return Err("plugin.json is missing or larger than 64 KiB".into());
     }
-    let package = solidcraft_engine::plugin::read_package(&dir.to_string_lossy()).map_err(|e| e.to_string())?;
-    let parsed = package.manifest;
+    let (parsed, approval) = read_package_listed(dir, folder)?;
+    let of = |kind: solidcraft_engine::plugin::shader::ShaderKind| -> Vec<(String, String)> {
+        parsed.shaders.iter().filter(|s| s.kind == kind).map(|shader| (format!("{}/{}", parsed.id, shader.id), shader.name.clone())).collect()
+    };
+    let (shaders, tints) = (of(solidcraft_engine::plugin::shader::ShaderKind::Background), of(solidcraft_engine::plugin::shader::ShaderKind::Tint));
+    let panels = of(solidcraft_engine::plugin::shader::ShaderKind::Panel);
+    let screen_shader = parsed
+        .screen
+        .as_ref()
+        .or(parsed.runtime.as_ref().and_then(|runtime| runtime.screen.as_ref()))
+        .and_then(|screen| screen.shader.as_ref())
+        .and_then(|id| parsed.shaders.iter().find(|s| s.id == *id))
+        .map(|shader| (format!("{}/{}", parsed.id, shader.id), shader.name.clone()));
+    let shader_settings =
+        parsed.shaders.iter().filter(|s| !s.settings.is_empty()).map(|s| (format!("{}/{}", parsed.id, s.id), s.settings.clone())).collect();
+    let pictures = parsed
+        .shaders
+        .iter()
+        .flat_map(|shader| {
+            shader
+                .textures
+                .iter()
+                .filter_map(|texture| texture.choose.as_ref().map(|label| (format!("{}/{}/{}", parsed.id, shader.id, texture.name), label.clone())))
+        })
+        .collect();
+    let themes = parsed
+        .themes
+        .iter()
+        .map(|theme| {
+            let name = crate::plugin_themes::name(&dir.to_string_lossy(), &theme.source, &theme.id);
+            (format!("plugin:{}/{}", parsed.id, theme.id), name, theme.source.clone())
+        })
+        .collect();
     let mut plugin = check(Manifest { id: parsed.id, name: parsed.name, version: parsed.version, description: parsed.description }, folder)?;
+    plugin.declarations = parsed.runtime.as_ref().and_then(|runtime| runtime.ui.clone()).unwrap_or_default();
     plugin.path = dir.to_string_lossy().into_owned();
-    plugin.approval = package.approval;
+    plugin.approval = approval;
+    plugin.shaders = shaders;
+    plugin.tints = tints;
+    plugin.panels = panels;
+    plugin.shader_settings = shader_settings;
+    plugin.screen_shader = screen_shader;
+    plugin.pictures = pictures;
+    plugin.updates = parsed.updates.map(|updates| updates.github);
+    plugin.themes = themes;
     let executable = parsed.runtime.is_some();
+    // A screen drawn by a shader alone, or (below) one with frames.
+    plugin.screen = parsed.screen.clone();
     if let Some(runtime) = parsed.runtime {
+        if runtime.screen.is_some() {
+            plugin.screen = runtime.screen.clone();
+            plugin.screen_frames = true;
+        }
+        plugin.panel_entries = runtime.ui.as_ref().map(panel_entries).unwrap_or_default();
         plugin.entries = runtime.entries;
+        plugin.ribbon_groups = runtime.ribbon_groups;
         plugin.groups = runtime.permissions.command_groups;
     }
-    plugin.images = crate::plugin_images::load(dir, &plugin.id, &plugin.entries);
+    plugin.images = crate::plugin_images::load_with_groups(dir, &plugin.id, &plugin.entries, &plugin.ribbon_groups);
     plugin.swatches = crate::plugin_images::load_swatches(dir, &plugin.entries);
     Ok((plugin, executable))
+}
+
+/// The entry names the docked panels of `ui` run: buttons, toolbar buttons, form field changes,
+/// and list, tree and table picks or edits. Workspace hooks are not panel actions.
+pub(crate) fn panel_entries(ui: &solidcraft_engine::plugin::ui::Declarations) -> std::collections::BTreeSet<String> {
+    use solidcraft_engine::plugin::ui::Widget;
+    let mut names = std::collections::BTreeSet::new();
+    for node in ui.panels.iter().flat_map(|panel| &panel.layout.nodes) {
+        match &node.widget {
+            Widget::Button(button) => {
+                names.insert(button.entry.clone());
+            }
+            Widget::Toolbar(buttons) => names.extend(buttons.iter().map(|button| button.entry.clone())),
+            Widget::Form(form) => names.extend(form.fields.iter().filter_map(|field| field.on_change.clone())),
+            Widget::ItemList(list) => names.extend(list.on_select.clone()),
+            Widget::ItemTree(tree) => names.extend(tree.on_select.clone()),
+            Widget::Table(table) => names.extend(table.on_select.iter().chain(&table.on_edit).cloned()),
+            _ => {}
+        }
+    }
+    names
 }
 
 /// The plugins in `dir`, and the folders that were not. A missing directory is an empty list.
@@ -205,8 +358,24 @@ fn scan_packages(dir: &Path) -> (Vec<(Plugin, bool)>, Vec<Skipped>) {
     (plugins, skipped)
 }
 
+/// How many times each plugins folder was read for a listing; the tests watch it to prove that
+/// drawing frames reads nothing (#21228, #21594). Keyed by folder, as tests run side by side.
+#[cfg(test)]
+pub(crate) static INVENTORY_READS: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How many listings read `dir` so far (tests).
+#[cfg(test)]
+pub(crate) fn inventory_reads(dir: &Path) -> usize {
+    INVENTORY_READS.lock().unwrap().get(dir).copied().unwrap_or(0)
+}
+
 /// Installed and inspected packages share one reader across Preferences, menus and ribbon slots.
 pub(crate) fn inventory<'a>(dir: Option<&Path>, inspected: impl Iterator<Item = &'a String>) -> (Vec<Plugin>, Vec<Skipped>) {
+    #[cfg(test)]
+    if let Some(dir) = dir {
+        *INVENTORY_READS.lock().unwrap().entry(dir.to_path_buf()).or_default() += 1;
+    }
     let mut packages = std::collections::BTreeMap::new();
     // Explicitly inspected packages win over installed folders with the same id, as in plugin.run.
     let mut found = Vec::new();
@@ -238,28 +407,52 @@ pub(crate) fn inventory<'a>(dir: Option<&Path>, inspected: impl Iterator<Item = 
     (plugins, skipped)
 }
 
-/// Exact integer controls retain all u64 fuel values, without a float slider conversion.
+/// Exact integer controls retain all u64 ceilings, without a float slider conversion.
 pub(crate) struct LimitInputs {
     applied: solidcraft_engine::plugin::HostLimits,
     fuel: String,
     memory: String,
+    host_calls: String,
+    deadline_ms: String,
 }
 impl From<solidcraft_engine::plugin::HostLimits> for LimitInputs {
     fn from(applied: solidcraft_engine::plugin::HostLimits) -> Self {
-        Self { fuel: applied.max_fuel.to_string(), memory: applied.max_memory_mib.to_string(), applied }
+        Self {
+            fuel: applied.max_fuel.to_string(),
+            memory: applied.max_memory_mib.to_string(),
+            host_calls: applied.max_host_calls.to_string(),
+            deadline_ms: applied.max_deadline_ms.to_string(),
+            applied,
+        }
     }
 }
 pub(crate) fn host_limits(p: &crate::prefs::Prefs) -> solidcraft_engine::plugin::HostLimits {
-    solidcraft_engine::plugin::HostLimits { max_fuel: p.plugin_max_fuel, max_memory_mib: p.plugin_max_memory_mib }
+    solidcraft_engine::plugin::HostLimits {
+        max_fuel: p.plugin_max_fuel,
+        max_memory_mib: p.plugin_max_memory_mib,
+        max_host_calls: p.plugin_max_host_calls,
+        max_deadline_ms: p.plugin_max_deadline_ms,
+    }
 }
 pub(crate) fn sync_policy(app: &mut SolveApp) {
+    app.session.plugin_state.http = app
+        .services
+        .http_get
+        .clone()
+        .zip(app.services.http_download.clone())
+        .map(|(get, download)| solidcraft_engine::plugin::github::Client { get, download });
     // A failed write is retried by the next sync; the command that changed the grants reports it.
     if let Err(e) = sync_store(app) {
         log::warn!("plugins: {e}");
     }
-    app.session.disabled_plugins.clone_from(&app.preferences.disabled_plugins);
-    app.session.plugin_limits = host_limits(&app.preferences);
-    app.session.plugin_state.grants.clone_from(&app.preferences.plugin_grants);
+    apply_policy(&mut app.session, &app.preferences);
+}
+/// Give `session` the plugin policy the preferences hold: the plugins turned off, the resource
+/// ceilings and the approvals. Unlike [`sync_policy`], it reads and writes no grant store.
+pub(crate) fn apply_policy(session: &mut solidcraft_engine::Session, preferences: &crate::prefs::Prefs) {
+    session.disabled_plugins.clone_from(&preferences.disabled_plugins);
+    session.plugin_limits = host_limits(preferences);
+    session.plugin_state.grants.clone_from(&preferences.plugin_grants);
 }
 /// Mirror successful install/remove command security state into persisted user preferences.
 /// This also covers commands from the control channel, without opening Preferences.
@@ -322,7 +515,7 @@ struct JobInfo {
     key: u64,
     command: &'static str,
     subject: Option<String>,
-    started: std::time::Instant,
+    started: web_time::Instant,
 }
 
 static RUNNING_JOBS: std::sync::Mutex<Vec<JobInfo>> = std::sync::Mutex::new(Vec::new());
@@ -370,7 +563,7 @@ pub(crate) struct PackageJob {
     /// `PrefsWindow::grants_revision` when the job started.
     revision: u64,
     done: std::sync::mpsc::Receiver<PackageReply>,
-    started: std::time::Instant,
+    started: web_time::Instant,
     /// Its entry in [`RUNNING_JOBS`], removed when the job ends.
     key: u64,
 }
@@ -394,7 +587,7 @@ impl PackageJob {
         done: std::sync::mpsc::Receiver<PackageReply>,
     ) -> Self {
         let key = JOB_KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         if let Ok(mut jobs) = RUNNING_JOBS.lock() {
             jobs.push(JobInfo { key, command, subject, started });
         }
@@ -405,11 +598,11 @@ impl PackageJob {
 /// What refuses a new install or removal while a package job runs: which, on what, for how long, and
 /// that it ends by itself.
 pub(crate) fn busy_message(app: &SolveApp) -> String {
-    busy_message_at(app, std::time::Instant::now())
+    busy_message_at(app, web_time::Instant::now())
 }
 
-fn busy_message_at(app: &SolveApp, now: std::time::Instant) -> String {
-    let Some(job) = app.prefs_window.plugin_job.as_ref() else { return app.tr("prefs.plugin_busy").to_owned() };
+fn busy_message_at(app: &SolveApp, now: web_time::Instant) -> String {
+    let Some(job) = app.prefs_window.plugin_job.as_ref() else { return tr!(app, "prefs.plugin_busy").to_owned() };
     let subject = RUNNING_JOBS.lock().ok().and_then(|jobs| jobs.iter().find(|info| info.key == job.key).and_then(|info| info.subject.clone()));
     let what = match subject {
         Some(subject) => format!("{} ({subject})", job.command),
@@ -465,19 +658,21 @@ fn spawn_package(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (command, params, scope, level, action);
-        Err(app.tr("ui.plugins_desktop").to_owned())
+        Err(tr!(app, "ui.plugins_desktop").to_owned())
     }
 }
 
 /// Poll package I/O on every frame, including after Preferences closes. Tests drain deterministically.
+/// It runs in the browser too, so its clock is `web_time`: `std::time::Instant::now` panics on wasm.
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context, wait: bool) {
-    tick_at(app, ctx, wait, std::time::Instant::now());
+    tick_at(app, ctx, wait, web_time::Instant::now());
 }
 
 /// [`tick`] at the time `now`. A job still silent after [`PACKAGE_DEADLINE`] is abandoned: it fails
 /// like any other, and its reply, should it ever come, has nowhere to go (the job worked on a copy of
 /// the session, so nothing of it reaches this one).
-fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: std::time::Instant) {
+fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::Instant) {
+    crate::plugin_themes::sync(app);
     let Some(job) = app.prefs_window.plugin_job.take() else { return };
     let result = if wait {
         job.done.recv().unwrap_or_else(|e| Err(e.to_string()))
@@ -498,7 +693,7 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: std::time::
         if job.command == "plugin.remove"
             || (job.command == "plugin.install" && reply.get("installed").and_then(serde_json::Value::as_bool) == Some(true))
         {
-            let id = reply["id"].as_str().ok_or_else(|| app.tr("prefs.plugin_reply_invalid").to_owned())?;
+            let id = reply["id"].as_str().ok_or_else(|| tr!(app, "prefs.plugin_reply_invalid").to_owned())?;
             if let Some(path) = state.packages.get(id) {
                 app.session.plugin_state.packages.insert(id.into(), path.clone());
             } else {
@@ -507,6 +702,7 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: std::time::
             // Take in grants another program changed or revoked in the shared store since the job
             // started: a revoked record must not come back with this job's grant.
             sync_policy(app);
+            app.plugin_themes.signature = None;
             // Preferences can change while package I/O runs. Keep a newer decision for this id.
             // A write to the stored grants during the job counts as a newer decision, unless the record this
             // job started from is still exactly as it was (an unrelated write).
@@ -527,9 +723,19 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: std::time::
                 }
             }
             if job.command == "plugin.remove" {
+                crate::plugin_menu::forget_options(app, id);
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::plugin_shaders::drop_pictures(app, id);
                 app.preferences.disabled_plugins.remove(id);
                 app.session.disabled_plugins.remove(id);
             }
+            // A removed or replaced plugin's background is read again from its folder, or not at all.
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::plugin_shaders::forget(app, id);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::plugin_tint::forget(app, id);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::plugin_panels::forget(app, id);
             persist_grants(app)?;
         }
         if let PackageAction::Describe { path } = &job.action {
@@ -599,20 +805,25 @@ pub(crate) fn offload_control(
 
 fn remove_confirmation(app: &mut SolveApp, ctx: &egui::Context) {
     let Some((id, name)) = app.prefs_window.plugin_remove.clone() else { return };
-    let title = solidcraft_ui_text::format("prefs.plugin_remove_title", &[("name", &name)]);
+    let title = tr!("prefs.plugin_remove_title", name = &name);
+    let data_label = tr!(app, "prefs.plugin_remove_user_data").to_owned();
     let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("plugin_remove"), "delete", &title)
         .tone(crate::ui_kit::Tone::Danger)
-        .actions(app.tr("prefs.plugin_remove"), app.tr("prefs.plugin_cancel"), None)
+        .actions(tr!(app, "prefs.plugin_remove"), tr!(app, "prefs.plugin_cancel"), None)
         .selected(crate::ui_kit::Action::Cancel)
         .show(ctx, true, |ui| {
-            ui.add(egui::Label::new(app.tr("prefs.plugin_remove_note")).wrap());
+            ui.add(egui::Label::new(tr!(app, "prefs.plugin_remove_note")).wrap());
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            let response = crate::ui_kit::checkbox(ui, &data_label, &mut app.prefs_window.plugin_remove_user_data);
+            crate::scenario::publish_target("prefs:plugin:remove_user_data", response.rect);
         });
     if closed || action == crate::ui_kit::Action::Cancel {
         app.prefs_window.plugin_remove = None;
     }
     if action == crate::ui_kit::Action::Ok {
         app.prefs_window.plugin_remove = None;
-        if let Err(error) = start_package(app, "plugin.remove", serde_json::json!({"id":id}), PackageAction::Remove) {
+        let params = serde_json::json!({"id":id,"remove_user_data":app.prefs_window.plugin_remove_user_data});
+        if let Err(error) = start_package(app, "plugin.remove", params, PackageAction::Remove) {
             app.set_status(error, true);
         }
         ctx.request_repaint();
@@ -620,18 +831,26 @@ fn remove_confirmation(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 fn parsed_limits(input: &LimitInputs) -> Option<solidcraft_engine::plugin::HostLimits> {
-    let limits =
-        solidcraft_engine::plugin::HostLimits { max_fuel: input.fuel.trim().parse().ok()?, max_memory_mib: input.memory.trim().parse().ok()? };
+    let limits = solidcraft_engine::plugin::HostLimits {
+        max_fuel: input.fuel.trim().parse().ok()?,
+        max_memory_mib: input.memory.trim().parse().ok()?,
+        max_host_calls: input.host_calls.trim().parse().ok()?,
+        max_deadline_ms: input.deadline_ms.trim().parse().ok()?,
+    };
     limits.validate().ok()?;
     Some(limits)
 }
 pub(crate) fn resource_pending(app: &SolveApp) -> bool {
     let current = host_limits(&app.preferences);
     app.prefs_window.plugin_limit_inputs.as_ref().is_some_and(|input| {
-        input.applied == current && (input.fuel != current.max_fuel.to_string() || input.memory != current.max_memory_mib.to_string())
+        input.applied == current
+            && (input.fuel != current.max_fuel.to_string()
+                || input.memory != current.max_memory_mib.to_string()
+                || input.host_calls != current.max_host_calls.to_string()
+                || input.deadline_ms != current.max_deadline_ms.to_string())
     })
 }
-/// Enter, Apply and OK commit both exact integers together. An incomplete edit cannot save a prefix.
+/// Enter, Apply and OK commit all exact integers together. An incomplete edit cannot save a prefix.
 pub(crate) fn commit_resource_inputs(app: &mut SolveApp) -> Result<(), String> {
     let Some(input) = app.prefs_window.plugin_limit_inputs.take() else { return Ok(()) };
     // A control client has already changed the preferences: never overwrite that newer policy.
@@ -640,10 +859,12 @@ pub(crate) fn commit_resource_inputs(app: &mut SolveApp) -> Result<(), String> {
     }
     let Some(limits) = parsed_limits(&input) else {
         app.prefs_window.plugin_limit_inputs = Some(input);
-        return Err(app.tr("prefs.plugin_limits_invalid").to_string());
+        return Err(tr!(app, "prefs.plugin_resource_limits_invalid").to_string());
     };
     app.preferences.plugin_max_fuel = limits.max_fuel;
     app.preferences.plugin_max_memory_mib = limits.max_memory_mib;
+    app.preferences.plugin_max_host_calls = limits.max_host_calls;
+    app.preferences.plugin_max_deadline_ms = limits.max_deadline_ms;
     app.prefs_window.plugin_limit_inputs = Some(limits.into());
     sync_policy(app);
     Ok(())
@@ -651,14 +872,16 @@ pub(crate) fn commit_resource_inputs(app: &mut SolveApp) -> Result<(), String> {
 fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let current = host_limits(&app.preferences);
     let mut input = app.prefs_window.plugin_limit_inputs.take().filter(|v| v.applied == current).unwrap_or_else(|| current.into());
-    let (fuel_enter, _) = crate::ui_kit::text_row(ui, app.tr("prefs.plugin_max_fuel"), &mut input.fuel, "");
-    let (memory_enter, _) = crate::ui_kit::text_row(ui, app.tr("prefs.plugin_max_memory"), &mut input.memory, "");
+    let (fuel_enter, _) = crate::ui_kit::text_row(ui, tr!(app, "prefs.plugin_max_fuel"), &mut input.fuel, "");
+    let (memory_enter, _) = crate::ui_kit::text_row(ui, tr!(app, "prefs.plugin_max_memory"), &mut input.memory, "");
+    let (calls_enter, _) = crate::ui_kit::text_row(ui, tr!(app, "prefs.plugin_max_host_calls"), &mut input.host_calls, "");
+    let (deadline_enter, _) = crate::ui_kit::text_row(ui, tr!(app, "prefs.plugin_max_deadline_ms"), &mut input.deadline_ms, "");
     if parsed_limits(&input).is_none() {
-        crate::ui_kit::text(ui, app.tr("prefs.plugin_limits_invalid"), crate::ui_kit::Text::Error("plugin_limits"));
+        crate::ui_kit::text(ui, tr!(app, "prefs.plugin_resource_limits_invalid"), crate::ui_kit::Text::Error("plugin_limits"));
     }
-    crate::ui_kit::text(ui, app.tr("prefs.plugin_limits_note"), crate::ui_kit::Text::Hint("plugin_limits"));
+    crate::ui_kit::text(ui, tr!(app, "prefs.plugin_resource_limits_note"), crate::ui_kit::Text::Hint("plugin_limits"));
     app.prefs_window.plugin_limit_inputs = Some(input);
-    if (fuel_enter || memory_enter)
+    if (fuel_enter || memory_enter || calls_enter || deadline_enter)
         && let Err(error) = commit_resource_inputs(app)
     {
         app.set_status(error, true);
@@ -688,94 +911,100 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
     page_in_dir(app, ui, dir.as_deref());
 }
 
-fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Path>) {
+pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Path>) {
     crate::ui_kit::settings_page(ui, |ui| {
-        crate::ui_kit::settings_heading(ui, solidcraft_ui_text::tr("ui.plugins"), solidcraft_ui_text::tr("prefs.plugins_intro"));
+        crate::ui_kit::settings_heading(ui, tr!("ui.plugins"), tr!("prefs.plugins_intro"));
         let Some(dir) = dir else {
-            ui.label(solidcraft_ui_text::tr("ui.plugins_desktop"));
+            ui.label(tr!("ui.plugins_desktop"));
             return;
         };
-        // Install plugin…: pick a .zip, review what it asks for, install it.
-        let install = crate::ui_kit::icon_label_button(ui, solidcraft_ui_text::tr("plugin_install.menu"), "import", !busy(app), false);
-        crate::scenario::publish_target("prefs:plugins:install", install.rect);
-        if install.clicked() {
-            crate::plugin_install::start(app);
+        let plugins = crate::plugin_slots::preferences_inventory(app, dir);
+        if plugins.is_empty() {
+            // First-time users need the package format and a way to find the guide before
+            // global host resource limits, which are rarely useful without a plugin (#18764).
+            let intro = crate::ui_kit::text(ui, tr!("prefs.plugins_get_started"), crate::ui_kit::Text::Hint("plugins_get_started"));
+            crate::scenario::publish_rect("prefs:plugins:get_started", intro.rect);
+            let guide =
+                ui.hyperlink_to(RichText::new(tr!("prefs.plugins_guide")), "https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md");
+            crate::scenario::publish_target("prefs:plugins:guide", guide.rect);
+            ui.add_space(8.0);
         }
+        ui.horizontal_wrapped(|ui| {
+            let install = crate::ui_kit::icon_label_button(ui, tr!("plugin_install.menu"), "import", !busy(app), false);
+            crate::scenario::publish_target("prefs:plugins:install", install.rect);
+            if install.clicked() {
+                crate::plugin_install::start(app);
+            }
+            let url = crate::ui_kit::icon_label_button(ui, tr!("plugin_install.url_menu"), "import", !busy(app), false);
+            crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
+            if url.clicked() {
+                app.plugin_install.url = Some(String::new());
+            }
+        });
         ui.add_space(8.0);
         let t = solidcraft_theme::Tokens::get();
         let path = dir.display().to_string();
         let searching = crate::ui_kit::settings_search::querying(ui);
         // The page's own box is for browsing Plugins. The dialog search is the filter while it is active.
         if !searching {
-            crate::ui_kit::search_field(
-                ui,
-                ui.scope_id().with("plugins_search"),
-                &mut app.prefs_window.plugin_query,
-                solidcraft_ui_text::tr("ui.plugins_search"),
-            );
+            crate::ui_kit::search_field(ui, ui.scope_id().with("plugins_search"), &mut app.prefs_window.plugin_query, tr!("ui.plugins_search"));
             ui.add_space(8.0);
         }
-        let plugins = crate::plugin_slots::preferences_inventory(app, dir);
         let skipped = crate::plugin_slots::skipped(app).to_vec();
         let query = app.prefs_window.plugin_query.clone();
-        crate::ui_kit::settings_list_section(
-            ui,
-            "plugins_installed",
-            solidcraft_ui_text::tr("prefs.plugins_installed"),
-            Some(&plugins.len().to_string()),
-            |ui| {
-                if plugins.is_empty() && (!searching || crate::ui_kit::settings_search::shows_all(ui)) {
-                    crate::ui_kit::text(ui, solidcraft_ui_text::tr("ui.plugins_empty"), crate::ui_kit::Text::Hint("plugins_empty"));
+        crate::ui_kit::settings_list_section(ui, "plugins_installed", tr!("prefs.plugins_installed"), Some(&plugins.len().to_string()), |ui| {
+            if plugins.is_empty() && (!searching || crate::ui_kit::settings_search::shows_all(ui)) {
+                crate::ui_kit::text(ui, tr!("ui.plugins_empty"), crate::ui_kit::Text::Hint("plugins_empty"));
+            }
+            ui.spacing_mut().item_spacing.y = t.space_8;
+            let mut shown = 0usize;
+            for plugin in plugins.iter().filter(|plugin| searching || matches_query(plugin, &query)) {
+                if searching
+                    && !crate::ui_kit::settings_search::shows_all(ui)
+                    && !crate::ui_kit::settings_search::texts_hit(ui, &[&plugin.name, &plugin.id, &plugin.description, &plugin.version])
+                {
+                    continue;
                 }
-                ui.spacing_mut().item_spacing.y = t.space_8;
-                let mut shown = 0usize;
-                for plugin in plugins.iter().filter(|plugin| searching || matches_query(plugin, &query)) {
-                    if searching
-                        && !crate::ui_kit::settings_search::shows_all(ui)
-                        && !crate::ui_kit::settings_search::texts_hit(ui, &[&plugin.name, &plugin.id, &plugin.description, &plugin.version])
-                    {
-                        continue;
-                    }
-                    shown += 1;
-                    if searching {
-                        crate::ui_kit::settings_search::reveal(ui);
-                        crate::ui_kit::settings_search::push_force(ui);
-                    }
-                    plugin_card(app, ui, dir, plugin);
-                    if searching {
-                        crate::ui_kit::settings_search::pop_force(ui);
-                    }
+                shown += 1;
+                if searching {
+                    crate::ui_kit::settings_search::reveal(ui);
+                    crate::ui_kit::settings_search::push_force(ui);
                 }
-                if !searching && !plugins.is_empty() && shown == 0 {
-                    ui.label(solidcraft_ui_text::tr("ui.plugins_none"));
+                plugin_card(app, ui, dir, plugin);
+                if searching {
+                    crate::ui_kit::settings_search::pop_force(ui);
                 }
-            },
-        );
+            }
+            if !searching && !plugins.is_empty() && shown == 0 {
+                ui.label(tr!("ui.plugins_none"));
+            }
+        });
         if !searching && query.trim().is_empty() && !skipped.is_empty() {
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(solidcraft_ui_text::format("ui.plugins_skipped", &[("count", &skipped.len().to_string())]))
-                    .size(t.font_small)
-                    .color(t.text_dim),
-            );
+            ui.label(RichText::new(tr!("ui.plugins_skipped", count = &skipped.len().to_string())).size(t.font_small).color(t.text_dim));
             for skip in skipped.iter().take(8) {
                 let who = if skip.folder.is_empty() { "folder" } else { skip.folder.as_str() };
                 ui.label(RichText::new(format!("{who}: {}", skip.reason)).size(t.font_small).color(t.text_dim));
             }
         }
         ui.add_space(8.0);
-        resource_controls(app, ui);
-        crate::ui_kit::checkbox(
-            ui,
-            solidcraft_ui_text::tr("prefs.plugin_remember_dialog_position"),
-            &mut app.preferences.plugin_remember_dialog_position,
-        )
-        .on_hover_text(solidcraft_ui_text::tr("prefs.plugin_remember_dialog_position_help"));
+        let was_expanded = app.preferences.plugin_limits_expanded;
+        let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded);
+        crate::scenario::publish_target("prefs:plugins:advanced_limits", advanced.rect);
+        if was_expanded && !app.preferences.plugin_limits_expanded {
+            // Do not leave a hidden, unfinished fuel or memory change pending for Apply.
+            app.prefs_window.plugin_limit_inputs = None;
+        }
+        if app.preferences.plugin_limits_expanded {
+            resource_controls(app, ui);
+        }
+        crate::ui_kit::checkbox(ui, tr!("prefs.plugin_remember_dialog_position"), &mut app.preferences.plugin_remember_dialog_position)
+            .on_hover_text(tr!("prefs.plugin_remember_dialog_position_help"));
         ui.add_space(8.0);
         if !searching {
             ui.horizontal(|ui| {
-                let button = crate::ui_kit::icon_label_button(ui, solidcraft_ui_text::tr("prefs.plugins_show_folder"), "folder", true, false)
-                    .backing_on_hover_text(solidcraft_ui_text::format("ui.plugins_note", &[("path", &path)]));
+                let button = crate::ui_kit::icon_label_button(ui, tr!("prefs.plugins_show_folder"), "folder", true, false)
+                    .backing_on_hover_text(tr!("ui.plugins_note", path = &path));
                 crate::scenario::publish_target("prefs:plugins:folder", button.rect);
                 if button.clicked() {
                     if let Err(e) = std::fs::create_dir_all(dir) {
@@ -794,47 +1023,50 @@ fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Path>) {
 /// What was approved at install for `plugin`'s current package, in plain words: command groups,
 /// folders with their access, fuel and memory. Grants made for another version count for nothing.
 pub(crate) fn approved_text(app: &SolveApp, plugin: &Plugin) -> String {
-    use solidcraft_ui_text::{format, tr};
+    use solidcraft_ui_text::tr_by_id;
     let Some(grants) = app.session.plugin_state.grants.get(&plugin.id).filter(|g| g.package_hash.as_deref() == Some(plugin.approval.as_str())) else {
-        return tr("prefs.plugin_approved_nothing").to_string();
+        return tr!("prefs.plugin_approved_nothing").to_string();
     };
     let mut parts: Vec<String> = grants
         .command_groups
         .iter()
         .map(|group| match group.as_str() {
-            "app" | "doc" | "file" | "plugin" => tr(&std::format!("prefs.plugin_group_short_{group}")).to_string(),
+            "app" | "doc" | "file" | "plugin" => tr_by_id(&std::format!("prefs.plugin_group_short_{group}")).to_string(),
             other => other.to_string(),
         })
         .collect();
     for folder in &grants.folders {
-        let access = tr(match (folder.read, folder.write) {
+        let access = tr_by_id(match (folder.read, folder.write) {
             (true, true) => "prefs.plugin_folder_read_write",
             (false, true) => "prefs.plugin_folder_write",
             _ => "prefs.plugin_folder_read",
         });
-        parts.push(format("prefs.plugin_folder", &[("name", &folder.name), ("access", access)]));
+        parts.push(tr!("prefs.plugin_folder", name = &folder.name, access = access));
     }
     if let Some(fuel) = grants.fuel {
-        parts.push(format("prefs.plugin_approved_fuel", &[("fuel", &fuel.to_string())]));
+        parts.push(tr!("prefs.plugin_approved_fuel", fuel = &fuel.to_string()));
     }
     if let Some(memory) = grants.memory_mib {
-        parts.push(format("prefs.plugin_approved_memory", &[("memory", &memory.to_string())]));
+        parts.push(tr!("prefs.plugin_approved_memory", memory = &memory.to_string()));
     }
     if parts.is_empty() {
-        return tr("prefs.plugin_approved_nothing").to_string();
+        return tr!("prefs.plugin_approved_nothing").to_string();
     }
-    format("prefs.plugin_approved", &[("list", &parts.join(", "))])
+    tr!("prefs.plugin_approved", list = &parts.join(", "))
 }
 
 fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugin) {
     use crate::ui_kit;
     let mut on = enabled(app, &plugin.id);
     let was_on = on;
+    let offer = crate::plugin_updates::offered(app, plugin).map(|offer| offer.version.clone());
+    let update_label = offer.as_ref().map(|version| tr!("plugin_update.button", version = version));
     let labels = ui_kit::PluginCardLabels {
         show_in_folder: solidcraft_ui_text::tr_label("Show in folder"),
-        enabled: solidcraft_ui_text::tr("prefs.plugins_enabled"),
+        enabled: tr!("prefs.plugins_enabled"),
+        update: update_label.as_deref(),
     };
-    let remove_label = app.tr("prefs.plugin_remove").to_owned();
+    let remove_label = tr!(app, "prefs.plugin_remove").to_owned();
     let can_remove = !busy(app) && Path::new(&plugin.path) == dir.join(&plugin.id);
     let card = ui
         .push_id(&plugin.id, |ui| {
@@ -844,6 +1076,8 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
                 &mut on,
                 &labels,
                 |ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    plugin_settings(app, ui, plugin, was_on);
                     ui.add_space(solidcraft_theme::Tokens::get().space_8);
                     ui_kit::icon_label_button(ui, &remove_label, "delete", can_remove, false)
                 },
@@ -851,7 +1085,7 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         })
         .inner;
     let response = card.response;
-    let ((folder, check), remove) = card.inner;
+    let ((folder, check, update), remove) = card.inner;
     // What the user approved for this exact package, under its card.
     ui.add_space(solidcraft_theme::Tokens::get().space_2);
     let approved = approved_text(app, plugin);
@@ -861,10 +1095,17 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         ui.label(RichText::new(approved).size(t.font_small).color(t.text_dim));
     });
     if let Some(error) = app.session.plugin_state.listener_failures.get(&plugin.id) {
-        let text = solidcraft_ui_text::format("prefs.plugin_listener_failed", &[("error", error)]);
+        let text = tr!("prefs.plugin_listener_failed", error = error);
         ui.horizontal_wrapped(|ui| {
             ui.add_space(t.space_12);
             ui.label(RichText::new(text).size(t.font_small).color(t.text_dim));
+        });
+    }
+    if !plugin.themes.is_empty() {
+        let names: Vec<&str> = plugin.themes.iter().map(|(_, name, _)| name.as_str()).collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(t.space_12);
+            ui.label(RichText::new(crate::plugin_themes::hint(&names)).size(t.font_small).color(t.text_dim));
         });
     }
     crate::scenario::publish_target(&format!("prefs:plugin:{}:folder", plugin.id), folder.rect);
@@ -881,8 +1122,15 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
             app.preferences.disabled_plugins.insert(plugin.id.clone());
         }
     }
+    if let Some(update) = update {
+        crate::scenario::publish_target(&format!("prefs:plugin:{}:update", plugin.id), update.rect);
+        if update.clicked() {
+            crate::plugin_updates::start(app, ui.ctx(), plugin);
+        }
+    }
     crate::scenario::publish_target(&format!("prefs:plugin:{}:remove", plugin.id), remove.rect);
     if remove.clicked() {
+        app.prefs_window.plugin_remove_user_data = false;
         app.prefs_window.plugin_remove = Some((plugin.id.clone(), plugin.name.clone()));
     }
     crate::scenario::publish_rect(&format!("prefs:plugin:{}:card", plugin.id), response.rect);
@@ -893,6 +1141,128 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
     for text in texts {
         crate::ui_kit::settings_search::follow(ui, text, response.rect);
     }
+}
+
+/// The plugin's own settings, inside its card above Remove. A background and a tint (`shaders@0.2`)
+/// each have a switch, and the one switched on its sliders; one of each is on at a time, and only
+/// while its plugin is on.
+#[cfg(not(target_arch = "wasm32"))]
+fn plugin_settings(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin, on: bool) {
+    if plugin.shaders.is_empty() && plugin.tints.is_empty() && plugin.panels.is_empty() && plugin.screen_shader.is_none() {
+        return;
+    }
+    let label = tr!(app, "prefs.background_shader").to_owned();
+    let tint_label = tr!(app, "prefs.tint_shader").to_owned();
+    let panel_label = tr!(app, "prefs.panel_shader").to_owned();
+    ui.indent(("plugin_settings", &plugin.id), |ui| {
+        ui.add_enabled_ui(on, |ui| {
+            for (key, name) in &plugin.shaders {
+                let active = on && app.preferences.background_shader == *key;
+                let mut value = active;
+                let response = crate::ui_kit::checkbox(ui, &format!("{label}: {name}"), &mut value);
+                crate::scenario::publish_target(&format!("prefs:background:{key}"), response.rect);
+                if value != active {
+                    app.preferences.background_shader = if value { key.clone() } else { String::new() };
+                }
+                if active {
+                    shader_sliders(app, ui, plugin, key);
+                }
+                for (picture, choose) in
+                    plugin.pictures.iter().filter(|(p, _)| p.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with('/')))
+                {
+                    picture_row(app, ui, picture, choose);
+                }
+            }
+            for (key, name) in &plugin.tints {
+                let active = on && app.preferences.tint_shader == *key;
+                let mut value = active;
+                let response = crate::ui_kit::checkbox(ui, &format!("{tint_label}: {name}"), &mut value);
+                crate::scenario::publish_target(&format!("prefs:tint:{key}"), response.rect);
+                if value != active {
+                    app.preferences.tint_shader = if value { key.clone() } else { String::new() };
+                }
+                if active {
+                    shader_sliders(app, ui, plugin, key);
+                }
+            }
+            // A screen's shader is always on while its screen runs: its sliders only.
+            if let Some((key, name)) = &plugin.screen_shader
+                && plugin.shader_settings.contains_key(key)
+            {
+                ui.label(format!("{}: {name}", tr!(app, "prefs.screen_shader")));
+                shader_sliders(app, ui, plugin, key);
+            }
+            for (key, name) in &plugin.panels {
+                let active = on && app.preferences.panel_shader == *key;
+                let mut value = active;
+                let response = crate::ui_kit::checkbox(ui, &format!("{panel_label}: {name}"), &mut value);
+                crate::scenario::publish_target(&format!("prefs:panel_shader:{key}"), response.rect);
+                if value != active {
+                    app.preferences.panel_shader = if value { key.clone() } else { String::new() };
+                }
+                if active {
+                    shader_sliders(app, ui, plugin, key);
+                }
+            }
+        });
+    });
+}
+
+/// A shader's settings as sliders, stored in `shader_settings` as `key/setting`.
+#[cfg(not(target_arch = "wasm32"))]
+fn shader_sliders(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin, key: &str) {
+    let Some(settings) = plugin.shader_settings.get(key) else { return };
+    ui.indent(("shader_settings", key), |ui| {
+        for s in settings {
+            let stored = format!("{key}/{}", s.id);
+            let mut value =
+                app.preferences.shader_settings.get(&stored).copied().filter(|v| v.is_finite()).map_or(s.default, |v| v.clamp(s.min, s.max));
+            let response = ui
+                .horizontal(|ui| {
+                    ui.label(&s.name);
+                    crate::ui_kit::slider(ui, &mut value, s.min..=s.max, crate::ui_kit::Slider::default())
+                })
+                .inner;
+            crate::scenario::publish_target(&format!("prefs:shader_setting:{stored}"), response.rect);
+            if response.changed() {
+                app.preferences.shader_settings.insert(stored, value);
+            }
+        }
+    });
+}
+
+/// One chosen texture under its background's switch: its label, the picked file's name (or
+/// "Default"), Choose… and, once a picture is picked, Clear.
+#[cfg(not(target_arch = "wasm32"))]
+fn picture_row(app: &mut SolveApp, ui: &mut egui::Ui, picture: &str, choose: &str) {
+    let chosen = app.preferences.background_shader_pictures.get(picture).cloned();
+    let shown = chosen
+        .as_deref()
+        .and_then(|path| Path::new(path).file_name())
+        .map_or_else(|| tr!(app, "prefs.background_picture_default").to_owned(), |name| name.to_string_lossy().into_owned());
+    let row = format!("{choose}: {shown}");
+    let picture = picture.to_owned();
+    crate::ui_kit::row(ui, &row, |ui| {
+        let pick = crate::ui_kit::button(ui, tr!(app, "prefs.background_picture_choose"), crate::ui_kit::Button::Normal);
+        crate::scenario::publish_target(&format!("prefs:background_picture:{picture}:choose"), pick.rect);
+        if pick.clicked() {
+            let for_picture = picture.clone();
+            app.pick_file(choose, &["png", "jpg", "jpeg", "webp"], move |app, path| {
+                if let Some(path) = path
+                    && let Err(error) = crate::plugin_shaders::choose_picture(app, &for_picture, path)
+                {
+                    app.set_status(error, true);
+                }
+            });
+        }
+        if chosen.is_some() {
+            let clear = crate::ui_kit::button(ui, tr!(app, "prefs.background_picture_clear"), crate::ui_kit::Button::Ghost);
+            crate::scenario::publish_target(&format!("prefs:background_picture:{picture}:clear"), clear.rect);
+            if clear.clicked() {
+                app.preferences.background_shader_pictures.remove(&picture);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1038,6 +1408,15 @@ mod tests {
         for _ in 0..3 {
             page_frame(&mut h.app, &ctx, &root, vec![]);
         }
+        assert!(!h.app.prefs_window.plugin_remove_user_data, "keep user data by default");
+        assert!(crate::scenario::handle_at("prefs:plugin:remove_user_data").is_some(), "the confirmation offers data removal");
+        capture_page(&mut h.app, &root, "plugin-remove-confirm-keep.png");
+        // Return to the interaction context after rendering the review image.
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &root, vec![]);
+        }
+        click_page(&mut h.app, &ctx, &root, "prefs:plugin:remove_user_data");
+        assert!(h.app.prefs_window.plugin_remove_user_data);
         capture_page(&mut h.app, &root, "plugin-remove-confirm.png");
         for _ in 0..3 {
             page_frame(&mut h.app, &ctx, &root, vec![]);
@@ -1052,11 +1431,46 @@ mod tests {
         for _ in 0..3 {
             page_frame(&mut h.app, &ctx, &root, vec![]);
         }
+        assert!(!h.app.prefs_window.plugin_remove_user_data, "a fresh confirmation defaults to keep");
         click_page(&mut h.app, &ctx, &root, "dialog:ok");
         // Closing Preferences cannot cancel an already confirmed filesystem mutation.
         crate::prefs::control(&mut h.app, &json!({"button":"cancel"})).unwrap();
         tick(&mut h.app, &ctx, true);
         assert!(!root.join("workshop-helper").exists() && h.app.preferences.plugin_grants.is_empty());
+    }
+
+    #[test]
+    fn plugins_remove_confirmation_deletes_user_settings_only_when_checked() {
+        use serde_json::json;
+        for remove_data in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let root = h.dir.join("installed");
+            let settings = h.dir.join("settings");
+            h.app.session.plugin_state.plugins_dir = Some(root.clone());
+            h.app.session.plugin_state.user.user_settings_dir = Some(settings.clone());
+            let path = package(&h, "workshop-helper");
+            hand_install(&path, &root, "workshop-helper");
+            let store = solidcraft_engine::plugin::user_storage::Data::from([("hinge".into(), json!(42))]);
+            solidcraft_engine::plugin::user_storage::save(&settings, "workshop-helper", &store).unwrap();
+            let ctx = crate::fonts::test_context();
+            crate::prefs::control(&mut h.app, &json!({"open":"Plugins"})).unwrap();
+            for _ in 0..3 {
+                page_frame(&mut h.app, &ctx, &root, vec![]);
+            }
+            click_page(&mut h.app, &ctx, &root, "prefs:plugin:workshop-helper:remove");
+            for _ in 0..3 {
+                page_frame(&mut h.app, &ctx, &root, vec![]);
+            }
+            assert!(!h.app.prefs_window.plugin_remove_user_data);
+            if remove_data {
+                click_page(&mut h.app, &ctx, &root, "prefs:plugin:remove_user_data");
+            }
+            click_page(&mut h.app, &ctx, &root, "dialog:ok");
+            tick(&mut h.app, &ctx, true);
+            assert!(!root.join("workshop-helper").exists());
+            let data = solidcraft_engine::plugin::user_storage::load(&settings, "workshop-helper").unwrap();
+            assert_eq!(data.is_empty(), remove_data);
+        }
     }
 
     #[test]
@@ -1097,7 +1511,7 @@ mod tests {
         let (request, denied) = crate::control::ControlRequest::new(
             "engine.execute",
             json!({
-                "command":"plugin.remove","params":{"id":"controlled-plugin"},"allow_paths":[]
+                "command":"plugin.remove","params":{"id":"controlled-plugin","remove_user_data":false},"allow_paths":[]
             }),
         );
         assert!(offload_control(&mut h.app, &h.ctx, request).is_none());
@@ -1107,15 +1521,17 @@ mod tests {
         let (request, removed) = crate::control::ControlRequest::new(
             "command",
             json!({
-                "command":"plugin.remove","params":{"id":"controlled-plugin"},"allow_paths":[h.dir]
+                "command":"plugin.remove","params":{"id":"controlled-plugin","remove_user_data":false},"allow_paths":[h.dir]
             }),
         );
         assert!(request.ticket.take());
         let ticket = request.ticket.clone();
         assert!(offload_control(&mut h.app, &h.ctx, request).is_none());
         assert!(matches!(ticket.cancel(), solidcraft_control::Cancel::Running));
-        let (concurrent, refused) =
-            crate::control::ControlRequest::new("engine.execute", json!({"command":"plugin.remove","params":{"id":"controlled-plugin"}}));
+        let (concurrent, refused) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"command":"plugin.remove","params":{"id":"controlled-plugin","remove_user_data":false}}),
+        );
         assert!(offload_control(&mut h.app, &h.ctx, concurrent).is_none());
         assert_eq!(refused.recv().unwrap()["ok"], false);
         let revision = h.app.session.revision + 1;
@@ -1125,6 +1541,39 @@ mod tests {
         assert_eq!(h.app.session.revision, revision);
         assert!(!root.join("controlled-plugin").exists() && h.app.preferences.plugin_grants.is_empty());
         assert!(h.app.plugin_install.ask.is_none());
+    }
+
+    /// Removing a plugin drops the pictures chosen for its backgrounds; turning it off keeps them.
+    #[test]
+    fn removing_a_plugin_drops_its_chosen_pictures_and_turning_it_off_keeps_them() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.join("controlled-packages"));
+        let path = package(&h, "controlled-plugin");
+        let (request, installed) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"command":"plugin.install","params":{"path":zip_package(&path),"approve":{"command_groups":["file"]}},"allow_paths":[h.dir]}),
+        );
+        assert!(request.ticket.take());
+        assert!(offload_control(&mut h.app, &h.ctx, request).is_none());
+        tick(&mut h.app, &h.ctx, true);
+        assert_eq!(installed.recv().unwrap()["ok"], true);
+        let picked = h.dir.join("a.png").to_string_lossy().into_owned();
+        for key in ["controlled-plugin/own/picture", "other/own/picture"] {
+            h.app.preferences.background_shader_pictures.insert(key.into(), picked.clone());
+        }
+        h.app.preferences.disabled_plugins.insert("controlled-plugin".into());
+        assert_eq!(h.app.preferences.background_shader_pictures.len(), 2, "turning it off keeps the pictures");
+        let (request, removed) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"command":"plugin.remove","params":{"id":"controlled-plugin"},"allow_paths":[h.dir]}),
+        );
+        assert!(request.ticket.take());
+        assert!(offload_control(&mut h.app, &h.ctx, request).is_none());
+        tick(&mut h.app, &h.ctx, true);
+        assert_eq!(removed.recv().unwrap()["ok"], true);
+        let kept: Vec<&String> = h.app.preferences.background_shader_pictures.keys().collect();
+        assert_eq!(kept, ["other/own/picture"], "removal drops only that plugin's pictures");
     }
 
     #[test]
@@ -1279,7 +1728,7 @@ mod tests {
         let path = package(&h, "workshop-helper");
         hand_install(&path, &root, "workshop-helper");
         crate::prefs::set(&mut h.app, &json!({"plugin_grants":{"workshop-helper":{"command_groups":["file"]}}})).unwrap();
-        start_package(&mut h.app, "plugin.remove", json!({"id":"workshop-helper"}), PackageAction::Remove).unwrap();
+        start_package(&mut h.app, "plugin.remove", json!({"id":"workshop-helper","remove_user_data":false}), PackageAction::Remove).unwrap();
         crate::prefs::set(&mut h.app, &json!({"plugin_grants":{"workshop-helper":{"command_groups":[]}}})).unwrap();
         let before = h.app.session.plugin_state.grants.clone();
         tick(&mut h.app, &h.ctx, true);
@@ -1384,6 +1833,70 @@ mod tests {
         assert!(grant_store::read_all(&root).contains_key("workshop-helper"));
     }
 
+    /// Approvals belong to the plugin, not to a design (#23499). Each tab's design keeps its own
+    /// copy of them, and a control request saves the shown design's copy when it differs from the
+    /// preferences. A tab shown over the control channel must not bring back an older copy: not
+    /// the one of a tab opened before the plugin was replaced, nor the empty one of a tab opened
+    /// before it was installed.
+    #[test]
+    fn switching_tabs_keeps_the_plugin_approval_given_in_another_tab() {
+        use serde_json::json;
+        use solidcraft_engine::plugin::grant_store;
+        let mut h = crate::scenario::Harness::new();
+        let root = h.dir.join("installed");
+        h.app.session.plugin_state.plugins_dir = Some(root.clone());
+        h.app.share_plugin_grants();
+        let first = h.app.session.document_id.clone();
+        // A design in a tab of its own, which finds the test's plugins folder, never the per-user one.
+        let new_tab = |h: &mut crate::scenario::Harness| {
+            let mut session = solidcraft_engine::Session::default();
+            session.plugin_state.plugins_dir = Some(root.clone());
+            crate::documents::open_tab(&mut h.app, session).unwrap();
+            h.app.session.document_id.clone()
+        };
+        let install = |h: &mut crate::scenario::Harness, zip: &Path, replace: bool| {
+            let params = json!({"path": zip, "replace": replace, "approve": {"command_groups": ["file"]}});
+            let (reply, _) = h.call_queued("engine.execute", json!({"command": "plugin.install", "params": params}));
+            assert_eq!(reply["ok"], true, "{reply}");
+            reply["result"]["approval"].as_str().unwrap().to_owned()
+        };
+        let approval = |grants: &std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>| {
+            grants.get("workshop-helper").and_then(|grants| grants.package_hash.clone())
+        };
+        // Version 1.2.3 of the plugin, then 1.2.4 of it: another package, so another approval.
+        let path = package(&h, "workshop-helper");
+        let older = h.dir.join("workshop-helper-1.2.3.zip");
+        std::fs::rename(zip_package(&path), &older).unwrap();
+        let manifest = std::fs::read_to_string(path.join("plugin.json")).unwrap().replace("1.2.3", "1.2.4");
+        std::fs::write(path.join("plugin.json"), manifest).unwrap();
+        let newer = zip_package(&path);
+        let second = new_tab(&mut h);
+        let replaced = install(&mut h, &older, false);
+        new_tab(&mut h);
+        let current = install(&mut h, &newer, true);
+        assert_ne!(replaced, current);
+        assert_eq!(approval(&grant_store::read_all(&root)).as_deref(), Some(current.as_str()));
+        // The first tab was opened before the install, so its design holds no approval. The second
+        // was opened before the replacement, so its design holds the replaced one.
+        let held =
+            |h: &crate::scenario::Harness, id: &str| h.app.docs.background().find(|s| s.document_id == id).map(|s| approval(&s.plugin_state.grants));
+        assert_eq!(held(&h, &first), Some(None));
+        assert_eq!(held(&h, &second), Some(Some(replaced)));
+        // The next tab after the third is the first.
+        for (shown, request) in [
+            (&first, json!({"command": "view.next_tab", "params": {}})),
+            (&second, json!({"command": "document.activate", "params": {"document_id": second}})),
+        ] {
+            let (reply, _) = h.call_queued("engine.execute", request);
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(&h.app.session.document_id, shown);
+            assert_eq!(approval(&h.app.preferences.plugin_grants).as_deref(), Some(current.as_str()), "the preferences, {shown}");
+            assert_eq!(approval(&grant_store::read_all(&root)).as_deref(), Some(current.as_str()), "the grant store, {shown}");
+            let (listed, _) = h.call_queued("engine.execute", json!({"command": "plugin.grants", "params": {}}));
+            assert_eq!(listed["result"]["grants"][0]["status"], "current", "{listed}");
+        }
+    }
+
     fn page_frame(app: &mut SolveApp, ctx: &egui::Context, dir: &Path, events: Vec<egui::Event>) {
         crate::scenario::clear_handles();
         let mut output = crate::test_support::frame(
@@ -1439,6 +1952,38 @@ mod tests {
         solidcraft_theme::set_dark(previous);
     }
 
+    /// A new user's Plugins page leads with installation help. Resource controls remain
+    /// available under Advanced, and the saved preference restores their earlier layout (#18764).
+    #[test]
+    fn empty_plugins_page_leads_with_install_help_and_folds_advanced_limits() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("no-plugins");
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        let help = crate::scenario::rect_of("prefs:plugins:get_started").expect("how to install a plugin");
+        let guide = crate::scenario::rect_of("prefs:plugins:guide").expect("link to plugin guide");
+        let install = crate::scenario::rect_of("prefs:plugins:install").expect("Install plugin button");
+        assert!(help.bottom() < guide.top(), "help comes before documentation");
+        assert!(guide.bottom() < install.top(), "the page leads with how to get plugins");
+        assert!(!h.app.preferences.plugin_limits_expanded);
+        assert!(h.app.prefs_window.plugin_limit_inputs.is_none(), "global resource fields start folded");
+        assert!(!dir.exists(), "looking at an empty page creates no plugin folder");
+
+        click_page(&mut h.app, &ctx, &dir, "prefs:plugins:advanced_limits");
+        assert!(h.app.preferences.plugin_limits_expanded);
+        assert!(h.app.prefs_window.plugin_limit_inputs.is_some(), "Advanced shows the old resource fields");
+
+        let mut reopened = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        reopened.load_prefs(&h.app.prefs());
+        assert!(reopened.preferences.plugin_limits_expanded, "the old layout remains a saved preference");
+        click_page(&mut h.app, &ctx, &dir, "prefs:plugins:advanced_limits");
+        assert!(!h.app.preferences.plugin_limits_expanded, "the controls can be folded again");
+        assert!(h.app.prefs_window.plugin_limit_inputs.is_none(), "folding clears hidden draft edits");
+        capture_page(&mut h.app, &dir, "plugins-get-started.png");
+    }
+
     #[test]
     fn plugin_card_actions_share_a_row_at_normal_width_and_stay_inside_narrow_cards() {
         let previous = solidcraft_theme::is_dark();
@@ -1484,7 +2029,7 @@ mod tests {
                         assert!(folder.right() <= checkbox.left(), "actions do not overlap");
                         assert!(card.height() > 62.0 && remove.top() > folder.bottom(), "host removal action stays in its own row inside the card");
                         assert_eq!(folder.height(), 24.0);
-                        assert_eq!(checkbox.size(), egui::vec2(16.0, 16.0));
+                        assert_eq!(checkbox.size(), egui::vec2(32.0, 18.0), "on and off is a slide switch, not a check box");
                         let t = solidcraft_theme::Tokens::get();
                         let icon = crate::scenario::rect_of("prefs:plugin:public-one:icon").unwrap();
                         assert_eq!(icon.size(), egui::vec2(36.0, 36.0));
@@ -1517,6 +2062,134 @@ mod tests {
             }
         }
         solidcraft_theme::set_dark(previous);
+    }
+
+    #[test]
+    fn a_plugin_card_turns_one_background_on_at_a_time() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("public-plugins");
+        let sky = |id: &str, shaders: &str| {
+            format!(r#"{{"id":"{id}","name":"{id}","version":"1","description":"","capabilities":["shaders@0.1"],"shaders":[{shaders}]}}"#)
+        };
+        let shader = |id: &str| format!(r#"{{"id":"{id}","name":"{id}","kind":"background","source":"{id}.wgsl"}}"#);
+        write(&dir, "skies", &sky("skies", &format!("{},{}", shader("dusk"), shader("dawn"))));
+        write(&dir, "ripple", &sky("ripple", &shader("ripple")));
+        crate::prefs::control(&mut h.app, &serde_json::json!({"open":"Plugins"})).unwrap();
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        click_page(&mut h.app, &ctx, &dir, "prefs:background:skies/dusk");
+        assert_eq!(h.app.preferences.background_shader, "skies/dusk");
+        click_page(&mut h.app, &ctx, &dir, "prefs:background:ripple/ripple");
+        assert_eq!(h.app.preferences.background_shader, "ripple/ripple", "turning one on turns the other off");
+        click_page(&mut h.app, &ctx, &dir, "prefs:background:ripple/ripple");
+        assert_eq!(h.app.preferences.background_shader, "", "and off again");
+        click_page(&mut h.app, &ctx, &dir, "prefs:background:skies/dawn");
+        click_page(&mut h.app, &ctx, &dir, "prefs:plugin:skies");
+        assert!(!enabled(&h.app, "skies"));
+        click_page(&mut h.app, &ctx, &dir, "prefs:background:skies/dusk");
+        assert_eq!(h.app.preferences.background_shader, "skies/dawn", "a turned-off plugin's switches do nothing");
+        crate::prefs::control(&mut h.app, &serde_json::json!({"button":"defaults"})).unwrap();
+        assert_eq!(h.app.preferences.background_shader, "", "Restore Defaults on Plugins turns it off");
+    }
+
+    /// A chosen texture has a row under its background's switch: Choose… stores the picked file
+    /// for it, and Clear takes it back to the shipped picture.
+    #[test]
+    fn a_chosen_texture_has_a_row_to_pick_and_clear_its_picture() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("public-plugins");
+        write(
+            &dir,
+            "own",
+            r#"{"id":"own","name":"Own","version":"1","description":"","capabilities":["shaders@0.2"],"shaders":[{"id":"own","name":"Own","kind":"background","source":"own.wgsl","textures":[{"name":"picture","choose":"Picture","file":"default.png"}]}]}"#,
+        );
+        crate::prefs::control(&mut h.app, &serde_json::json!({"open":"Plugins"})).unwrap();
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        let picked = h.dir.join("picked.png").to_string_lossy().into_owned();
+        h.app.services.pick_file = Some(Box::new(move |_label: &str, _exts: &[&str]| {
+            let picked = picked.clone();
+            Box::pin(async move { Some(picked) })
+        }));
+        click_page(&mut h.app, &ctx, &dir, "prefs:background_picture:own/own/picture:choose");
+        // The picked file arrives through the app's own tick, which the page frame does not run.
+        for _ in 0..3 {
+            crate::file_picker::tick(&mut h.app, &ctx);
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        assert_eq!(
+            h.app.preferences.background_shader_pictures.get("own/own/picture"),
+            Some(&h.dir.join("picked.png").to_string_lossy().into_owned())
+        );
+        assert!(crate::scenario::handle_at("prefs:background_picture:own/own/picture:clear").is_some(), "a chosen picture can be cleared");
+        click_page(&mut h.app, &ctx, &dir, "prefs:background_picture:own/own/picture:clear");
+        assert!(h.app.preferences.background_shader_pictures.is_empty(), "Clear takes the shipped picture back");
+    }
+
+    /// A shaders plugin with no chosen texture installs and shows its card as before: its
+    /// background switch, no picture rows, and no stored pictures.
+    #[test]
+    fn legacy_shader_plugins_show_no_picture_rows() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("public-plugins");
+        write(&dir, "dusk", solidcraft_engine::PLUGIN_DUSK_MANIFEST);
+        write(&dir, "panorama", solidcraft_engine::PLUGIN_PANORAMA_MANIFEST);
+        crate::prefs::control(&mut h.app, &serde_json::json!({"open":"Plugins"})).unwrap();
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        click_page(&mut h.app, &ctx, &dir, "prefs:background:dusk/dusk");
+        assert_eq!(h.app.preferences.background_shader, "dusk/dusk");
+        click_page(&mut h.app, &ctx, &dir, "prefs:background:panorama/panorama");
+        assert_eq!(h.app.preferences.background_shader, "panorama/panorama");
+        assert!(crate::scenario::handle_at("prefs:background_picture:dusk/dusk/0:choose").is_none());
+        assert!(crate::scenario::handle_at("prefs:background_picture:panorama/panorama/0:choose").is_none());
+        assert!(h.app.preferences.background_shader_pictures.is_empty());
+    }
+
+    #[test]
+    fn a_plugin_card_turns_its_panel_shader_on_and_off() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("public-plugins");
+        let manifest = r#"{"id":"frost","name":"frost","version":"1","description":"","capabilities":["shaders@0.2"],"shaders":[
+            {"id":"sky","name":"Sky","kind":"background","source":"sky.wgsl"},
+            {"id":"frost","name":"Frost","kind":"panel","source":"frost.wgsl"}]}"#;
+        write(&dir, "frost", manifest);
+        crate::prefs::control(&mut h.app, &serde_json::json!({"open":"Plugins"})).unwrap();
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        click_page(&mut h.app, &ctx, &dir, "prefs:panel_shader:frost/frost");
+        assert_eq!((h.app.preferences.panel_shader.as_str(), h.app.preferences.background_shader.as_str()), ("frost/frost", ""));
+        click_page(&mut h.app, &ctx, &dir, "prefs:panel_shader:frost/frost");
+        assert_eq!(h.app.preferences.panel_shader, "", "and off again");
+    }
+
+    #[test]
+    fn a_plugins_settings_sit_inside_its_card_above_remove() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("public-plugins");
+        write(
+            &dir,
+            "skies",
+            r#"{"id":"skies","name":"skies","version":"1","description":"","capabilities":["shaders@0.1"],"shaders":[{"id":"dusk","name":"dusk","kind":"background","source":"dusk.wgsl"}]}"#,
+        );
+        crate::prefs::control(&mut h.app, &serde_json::json!({"open":"Plugins"})).unwrap();
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        let card = crate::scenario::rect_of("prefs:plugin:skies:card").unwrap();
+        let row = crate::scenario::rect_of("prefs:background:skies/dusk").unwrap();
+        let remove = crate::scenario::rect_of("prefs:plugin:skies:remove").unwrap();
+        assert!(card.contains_rect(row), "the background switch {row:?} is inside the card {card:?}");
+        assert!(row.bottom() <= remove.top(), "and above Remove: {row:?} vs {remove:?}");
     }
 
     #[test]
@@ -1683,6 +2356,25 @@ mod tests {
         assert_eq!(plugins[0].path, path, "Preferences still lists metadata-only inspected packages");
     }
 
+    /// #21228: listing the installed plugins, about once a second, reads and hashes a component
+    /// only when it changed. Same-size bytes written back with the old modification time are not
+    /// read again (the approval stays), and a component of another size is hashed again.
+    #[test]
+    fn listing_plugins_hashes_a_component_only_when_it_changed() {
+        let h = crate::scenario::Harness::new();
+        let installed = h.dir.join("installed");
+        hand_install(&package(&h, "workshop-helper"), &installed, "workshop-helper");
+        let approval = || inventory(Some(&installed), std::iter::empty()).0[0].approval.clone();
+        let first = approval();
+        let component = installed.join("workshop-helper").join("plugin.wasm");
+        let modified = std::fs::metadata(&component).unwrap().modified().unwrap();
+        std::fs::write(&component, b"\0asm\x0d\0\x01\x01").unwrap();
+        std::fs::File::options().write(true).open(&component).unwrap().set_modified(modified).unwrap();
+        assert_eq!(approval(), first, "an unchanged size and time is not read again");
+        std::fs::write(&component, b"\0asm\x0d\0\x01\0\0").unwrap();
+        assert_ne!(approval(), first, "a changed component is hashed again");
+    }
+
     #[test]
     fn ids_and_manifests_refuse_what_would_not_fit_on_the_page() {
         assert!(valid_id("a"));
@@ -1761,24 +2453,76 @@ mod tests {
         assert_eq!(read.language, "en");
     }
     #[test]
+    fn resource_call_and_deadline_ceilings_require_confirmation_and_persist() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        let initial = host_limits(&h.app.preferences);
+        let changed = json!({"plugin_max_host_calls":2048,"plugin_max_deadline_ms":120000});
+        let reply = h.call("ui.prefs", changed);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let saved: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+        assert_eq!(saved["preferences"]["plugin_max_host_calls"], 2048);
+        assert_eq!(saved["preferences"]["plugin_max_deadline_ms"], 120000);
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&saved.to_string());
+        assert_eq!(host_limits(&restored.preferences), host_limits(&h.app.preferences));
+        for bad in [
+            json!({"plugin_max_host_calls":0}),
+            json!({"plugin_max_host_calls":-1}),
+            json!({"plugin_max_host_calls":1.5}),
+            json!({"plugin_max_deadline_ms":0}),
+            json!({"plugin_max_deadline_ms":-1}),
+            json!({"plugin_max_deadline_ms":1.5}),
+        ] {
+            assert_eq!(h.call("ui.prefs", bad)["ok"], false);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&h.app.prefs()).unwrap(), saved);
+        }
+        let reset = h.call("ui.prefs", json!({"open":"Plugins","button":"defaults"}));
+        assert_eq!(reset["ok"], true, "{reset}");
+        assert_eq!(host_limits(&h.app.preferences), initial);
+        assert_eq!(h.app.session.plugin_limits, initial);
+        // Defaults is a draft: periodic preference saves retain the last confirmed values.
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&h.app.prefs()).unwrap()["preferences"], saved["preferences"]);
+        h.call("ui.prefs", json!({"button":"cancel"}));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&h.app.prefs()).unwrap()["preferences"]["plugin_max_host_calls"], 2048);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&h.app.prefs()).unwrap()["preferences"]["plugin_max_deadline_ms"], 120000);
+        let read = crate::prefs::lenient(&json!({"plugin_max_host_calls":0,"plugin_max_deadline_ms":0,"language":"en"}));
+        assert_eq!(host_limits(&read), solidcraft_engine::plugin::HostLimits::default());
+        assert!(h.app.session.undo.is_empty());
+    }
+    #[test]
     fn resource_text_edits_require_complete_valid_confirmation() {
         use serde_json::json;
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Plugins"}));
         let initial = host_limits(&h.app.preferences);
-        h.app.prefs_window.plugin_limit_inputs = Some(LimitInputs { applied: initial, fuel: u64::MAX.to_string(), memory: "512".into() });
+        h.app.prefs_window.plugin_limit_inputs = Some(LimitInputs {
+            applied: initial,
+            fuel: u64::MAX.to_string(),
+            memory: "512".into(),
+            host_calls: u64::MAX.to_string(),
+            deadline_ms: u64::MAX.to_string(),
+        });
         assert!(resource_pending(&h.app));
         assert_eq!(h.app.session.plugin_limits, initial, "typing alone does not authorize a higher ceiling");
         assert_eq!(h.call("ui.prefs", json!({}))["result"]["apply_enabled"], true);
         assert_eq!(h.call("ui.prefs", json!({"button":"apply"}))["ok"], true);
         assert_eq!(h.app.session.plugin_limits.max_fuel, u64::MAX);
         assert_eq!(h.app.session.plugin_limits.max_memory_mib, 512);
+        assert_eq!(h.app.session.plugin_limits.max_host_calls, u64::MAX);
+        assert_eq!(h.app.session.plugin_limits.max_deadline_ms, u64::MAX);
         let applied = h.app.session.plugin_limits;
         for text in ["", "0", "18446744073709551616", "1.5"] {
-            h.app.prefs_window.plugin_limit_inputs = Some(LimitInputs { applied, fuel: text.into(), memory: "1024".into() });
-            assert_eq!(h.call("ui.prefs", json!({"button":"ok"}))["ok"], false);
-            assert!(h.app.prefs_window.shell.open);
-            assert_eq!(h.app.session.plugin_limits, applied);
+            for input in [
+                LimitInputs { fuel: text.into(), memory: "1024".into(), ..applied.into() },
+                LimitInputs { host_calls: text.into(), memory: "1024".into(), ..applied.into() },
+                LimitInputs { deadline_ms: text.into(), memory: "1024".into(), ..applied.into() },
+            ] {
+                h.app.prefs_window.plugin_limit_inputs = Some(input);
+                assert_eq!(h.call("ui.prefs", json!({"button":"ok"}))["ok"], false);
+                assert!(h.app.prefs_window.shell.open);
+                assert_eq!(h.app.session.plugin_limits, applied);
+            }
         }
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.session.plugin_limits, applied, "Cancel retains the last Apply");
@@ -1794,7 +2538,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Plugins"}));
         let initial = host_limits(&h.app.preferences);
-        h.app.prefs_window.plugin_limit_inputs = Some(LimitInputs { applied: initial, fuel: "90000000".into(), memory: "512".into() });
+        h.app.prefs_window.plugin_limit_inputs =
+            Some(LimitInputs { applied: initial, fuel: "90000000".into(), memory: "512".into(), ..initial.into() });
         assert_eq!(h.call("ui.prefs", json!({"open":"General"}))["ok"], true);
         let draft = h.app.prefs_window.plugin_limit_inputs.as_ref().unwrap();
         assert_eq!((&draft.fuel, &draft.memory), (&"90000000".to_string(), &"512".to_string()));
@@ -1811,8 +2556,21 @@ mod tests {
             disabled: false,
             groups: Default::default(),
             entries: Vec::new(),
+            ribbon_groups: Vec::new(),
+            panel_entries: Default::default(),
             images: Default::default(),
+            declarations: Default::default(),
             swatches: Default::default(),
+            shaders: Vec::new(),
+            tints: Vec::new(),
+            panels: Vec::new(),
+            shader_settings: Default::default(),
+            pictures: Vec::new(),
+            updates: None,
+            themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             id: "ftc-frc-parts".into(),
             name: "FTC and FRC parts".into(),
             version: "0.1.0".into(),

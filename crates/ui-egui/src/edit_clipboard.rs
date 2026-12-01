@@ -2,8 +2,11 @@
 //! menu (#1480).
 //!
 //! In a sketch they copy the selected sketch geometry (`sketch.copy`) and paste it at the cursor
-//! (`sketch.paste` with `at`); Cut copies the sketch geometry and deletes it (`sketch.cut`), or offset from the original when the cursor is not over the
-//! viewport. Outside a sketch they copy the selected timeline features and paste them at the
+//! (`sketch.paste` with `at`), or offset from the original when the cursor is not over the
+//! viewport; Cut copies the sketch geometry and deletes it (`sketch.cut`). Ctrl+V into another
+//! sketch or design pastes at the copied sketch coordinates instead, where the cursor means
+//! nothing; a menu's Paste still goes to the point the menu was opened, and Paste in Place
+//! (Ctrl+Shift+V) always pastes at the copied coordinates (#21646). Outside a sketch they copy the selected timeline features and paste them at the
 //! history marker (`timeline.copy` / `timeline.paste`), the selected bodies and paste copies of
 //! them into the active component, where the bodies are (`component.copy_bodies`), or the
 //! selected components and paste new instances of them there (`occurrence.copy`), or with
@@ -15,10 +18,11 @@
 //!
 //! Copied bodies paste into another design (tab) too, as imported bodies without their history,
 //! and copied components as independent copies with their history (Paste and Paste New alike),
-//! where they were in the world (`component.paste_from_design`); completed sketches paste as
+//! where they were in the world (`component.paste_from_design`; components at the target's
+//! origin with the `paste_components_at_origin` preference, #17621); completed sketches paste as
 //! independent features with their parameters (`timeline.paste`); cut ones paste there as copies,
 //! the originals staying. Sketch geometry copied or cut in a sketch pastes into a sketch of
-//! another design (`sketch.paste`), at the cursor or at the copied coordinates, with the
+//! another design (`sketch.paste`), at the copied coordinates or a menu's point, with the
 //! constraints and dimensions among it; a dimension that named the copied design's parameters
 //! keeps its value instead (#9258). The last copy or cut in any design is what pastes: a design's own
 //! clipboard empties when another design copied after it.
@@ -77,9 +81,9 @@ fn placement_selection(app: &SolveApp) -> Vec<Vec<u64>> {
     app.session.selection.iter().filter_map(|s| if let Sel::Occurrence { path } = s { Some(path.clone()) } else { None }).collect()
 }
 
-/// The selected bodies.
+/// The selected bodies (every shown one after Select All).
 fn body_selection(app: &SolveApp) -> Vec<String> {
-    app.session.selection.iter().filter_map(|s| if let Sel::Body { name } = s { Some(name.clone()) } else { None }).collect()
+    app.session.selected_items().unwrap_or_default().into_iter().filter_map(|s| if let Sel::Body { name } = s { Some(name) } else { None }).collect()
 }
 
 /// Does Copy copy the whole design (its row picked in the browser)? Features, bodies or
@@ -94,6 +98,9 @@ fn copying_design(app: &SolveApp) -> bool {
 
 /// Is there something Copy would copy?
 pub fn something_to_copy(app: &SolveApp) -> bool {
+    if crate::brush_3d::can_copy_strokes(app) {
+        return true;
+    }
     if app.session.active_sketch.is_some() {
         !sketch_selection(app).is_empty()
     } else {
@@ -118,7 +125,7 @@ fn foreign_sketch(app: &SolveApp) -> Option<&solidcraft_engine::cmd::sketch_clip
 /// Is there sketch geometry to paste into the active sketch: this design's, or another's copied
 /// last?
 pub fn can_paste_sketch(app: &SolveApp) -> bool {
-    app.session.sketch_clipboard.is_some() || foreign_sketch(app).is_some()
+    !app.copied_ink.is_empty() || app.session.sketch_clipboard.is_some() || foreign_sketch(app).is_some()
 }
 
 /// Bodies another design copied or cut last: they paste here as imported bodies.
@@ -140,6 +147,9 @@ pub(crate) fn drop_stale(app: &mut SolveApp) {
 
 /// Is there something Paste would paste here?
 pub fn can_paste(app: &SolveApp) -> bool {
+    if !app.copied_ink.is_empty() {
+        return true;
+    }
     if app.session.active_sketch.is_some() {
         can_paste_sketch(app)
     } else if app.linked_design_clipboard.is_some() {
@@ -228,6 +238,9 @@ pub fn paste_into_group(app: &mut SolveApp, at: Option<Pos2>, into: Option<(u64,
 /// Is there something Paste would paste into `component` (a component's menu)? Copied components
 /// never go inside themselves or what they hold.
 pub fn can_paste_into(app: &SolveApp, component: u64) -> bool {
+    if !app.copied_ink.is_empty() {
+        return false;
+    }
     let placements = if pasting_components(app) {
         &app.copied_placements
     } else if app.session.clipboard.is_empty() && app.linked_design_clipboard.is_none() && !app.cut.placements.is_empty() {
@@ -257,6 +270,7 @@ fn replace_clipboard(app: &mut SolveApp) {
     app.own_clipboard_stamp = app.clipboard_stamp;
     app.foreign_copy = None;
     app.foreign_sketch_clip = None;
+    app.copied_ink.clear();
     app.copied_bodies.clear();
     app.copied_placements.clear();
     app.cut = CutSet::default();
@@ -284,24 +298,33 @@ fn copy_failed(app: &mut SolveApp, why: Option<&str>) -> bool {
 /// Copy the saved root design. The path stays in this app, outside per-document sessions.
 pub fn copy_design(app: &mut SolveApp) -> bool {
     let Some(path) = app.session.path.clone().filter(|_| !app.session.is_dirty()) else {
-        return copy_failed(app, Some("Save this design before copying it as a linked component"));
+        let why = tr!(app, "clipboard.save_before_link").to_string();
+        return copy_failed(app, Some(&why));
     };
     replace_clipboard(app);
     app.linked_design_clipboard = Some(path);
     leave_text(app, format!("SolidCraft linked design: {}", app.session.doc.name));
-    app.set_status("Copied design: switch to the assembly and paste to insert a linked component", false);
+    app.set_status(tr!(app, "clipboard.design_copied").to_string(), false);
     true
 }
 
 /// Copy the selection: sketch geometry in a sketch, otherwise timeline features.
 pub fn copy(app: &mut SolveApp) -> bool {
+    if let Some(strokes) = crate::brush_3d::copy_strokes(app) {
+        clear_clipboard(app);
+        app.copied_ink = strokes;
+        let text = tr!(app, "sketch.brush_3d.clipboard").into();
+        leave_text(app, text);
+        return true;
+    }
     if copying_design(app) {
         return copy_design(app);
     }
     if app.session.active_sketch.is_some() {
         let entities = sketch_selection(app);
         if entities.is_empty() {
-            return copy_failed(app, Some("Select sketch geometry to copy"));
+            let why = tr!(app, "clipboard.select_sketch_to_copy").to_string();
+            return copy_failed(app, Some(&why));
         }
         // The command says why when it fails.
         let Ok(out) = app.run("sketch.copy", json!({ "entities": entities })) else { return copy_failed(app, None) };
@@ -323,7 +346,15 @@ pub fn copy(app: &mut SolveApp) -> bool {
         app.session.clipboard.clear();
         replace_clipboard(app);
         let names: Vec<String> = placements.iter().filter_map(|p| app.session.occurrence_placement(p).ok()).map(|p| p.name).collect();
-        app.set_status(format!("Copied {} (Ctrl+V pastes an instance, Ctrl+Shift+V a new copy)", names.join(", ")), false);
+        app.set_status(
+            format!(
+                "Copied {} ({} pastes an instance, {} a new copy)",
+                names.join(", "),
+                crate::ui_kit::chord_label("Ctrl+V"),
+                crate::ui_kit::chord_label("Ctrl+Shift+V")
+            ),
+            false,
+        );
         leave_text(app, format!("SolidCraft components: {}", names.join(", ")));
         app.foreign_copy = solidcraft_engine::ForeignCopy::of(&app.session, Vec::new(), placements.clone()).ok().map(std::sync::Arc::new);
         app.copied_placements = placements;
@@ -340,7 +371,8 @@ pub fn copy(app: &mut SolveApp) -> bool {
         return true;
     }
     if features.is_empty() {
-        return copy_failed(app, Some("Select sketch geometry, bodies or timeline features to copy"));
+        let why = tr!(app, "clipboard.select_to_copy").to_string();
+        return copy_failed(app, Some(&why));
     }
     let Ok(out) = app.run("timeline.copy", json!({ "features": features })) else { return copy_failed(app, None) };
     replace_clipboard(app);
@@ -355,7 +387,7 @@ pub fn copy(app: &mut SolveApp) -> bool {
 /// that is a placed copy's (it is moved through its component).
 fn body_cut_refused(app: &SolveApp, bodies: &[String]) -> Option<String> {
     if bodies.is_empty() {
-        return Some("Select bodies (or, in a sketch, sketch geometry) to cut".into());
+        return Some(tr!(app, "clipboard.select_bodies_to_cut").into());
     }
     let state = app.session.model.state();
     if let Some(b) = bodies.iter().find(|b| state.body(b).is_none()) {
@@ -372,6 +404,9 @@ fn placement_cut_refused(app: &SolveApp, placements: &[Vec<u64>]) -> Option<Stri
         if app.session.doc.occurrences.iter().filter(|o| o.component == p.component).count() > 1 {
             return Some(format!("{} is placed more than once: an instance can't be cut (copy it instead)", p.name));
         }
+        if app.session.doc.link_keeping_occurrence(p.occurrence).is_some() {
+            return Some(format!("{} is inside a linked subassembly, which places it: change it in that design", p.name));
+        }
         if app.session.held_by_rigid_group(p.occurrence).is_some() {
             return Some(format!("{} is held by a rigid group: Unlock Contents first", p.name));
         }
@@ -386,7 +421,7 @@ fn placement_cut_refused(app: &SolveApp, placements: &[Vec<u64>]) -> Option<Stri
 fn cut_set(app: &SolveApp) -> Result<CutSet, String> {
     let mut set = CutSet { placements: placement_selection(app), features: crate::timeline::selected_feature_ids(app), bodies: body_selection(app) };
     if set.is_empty() {
-        return Err("Select components, bodies, sketches or timeline features to cut".into());
+        return Err(tr!(app, "clipboard.select_to_cut").into());
     }
     if !set.placements.is_empty()
         && let Some(why) = placement_cut_refused(app, &set.placements)
@@ -473,7 +508,8 @@ pub fn cut(app: &mut SolveApp) -> bool {
     }
     let entities = sketch_selection(app);
     if entities.is_empty() {
-        return copy_failed(app, Some("Select sketch geometry to cut"));
+        let why = tr!(app, "clipboard.select_sketch_to_cut").to_string();
+        return copy_failed(app, Some(&why));
     }
     let Ok(out) = app.run("sketch.cut", json!({ "entities": entities })) else { return copy_failed(app, None) };
     replace_clipboard(app);
@@ -497,8 +533,52 @@ fn sketch_point(app: &SolveApp, at: Option<Pos2>) -> Option<[f64; 2]> {
     Some([p.x, p.y])
 }
 
-/// Paste: in a sketch, the copied sketch geometry centred at `at` (or offset from the original
-/// when `at` is not over the sketch); otherwise the copied features at the history marker, or
+/// How a paste in a sketch places the copied geometry (#21646).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SketchPaste {
+    /// Ctrl+V: centred at the pointer in the sketch it was copied from; at the copied sketch
+    /// coordinates in another sketch or design, where the pointer has nothing to do with it.
+    Key,
+    /// A menu's Paste: centred at the point the menu was opened, in any sketch.
+    Menu,
+    /// Paste in Place (Ctrl+Shift+V or the menu): at the copied sketch coordinates, in the
+    /// sketch it was copied from too.
+    InPlace,
+}
+
+/// Paste the copied sketch geometry into the active sketch, placed as `how` says (`at`: the
+/// pointer or the menu's point on screen). Without a point over the sketch, a paste into the
+/// sketch it was copied from lands offset from the original.
+pub fn paste_sketch(app: &mut SolveApp, at: Option<Pos2>, how: SketchPaste) -> bool {
+    let Some(active) = app.session.active_sketch else { return false };
+    if !app.copied_ink.is_empty() {
+        return crate::brush_3d::paste_strokes(app, at, how == SketchPaste::InPlace);
+    }
+    // Another design copied sketch geometry last: it pastes here at the same sketch
+    // coordinates, its dimensions keeping their values rather than that design's parameters.
+    if let Some(clip) = foreign_sketch(app).map(|c| c.for_another_design()) {
+        app.session.sketch_clipboard = Some(clip);
+    }
+    let Some(clip) = app.session.sketch_clipboard.as_ref() else {
+        app.set_status(tr!(app, "clipboard.nothing_sketch").to_string(), true);
+        return false;
+    };
+    // `sketch` is cleared by a cut; `source_sketch` stays.
+    let same_sketch = clip.sketch == active || clip.source_sketch == Some(active);
+    let in_place = how == SketchPaste::InPlace || (how == SketchPaste::Key && !same_sketch);
+    let params = match (in_place, sketch_point(app, at)) {
+        (true, _) => json!({ "translate": [0.0, 0.0] }),
+        (false, Some(p)) => json!({ "at": p }),
+        (false, None) => json!({}),
+    };
+    let Ok(out) = app.run("sketch.paste", params) else { return false };
+    let n = out.get("curves").and_then(Value::as_array).map_or(0, Vec::len) + out.get("points").and_then(Value::as_array).map_or(0, Vec::len);
+    app.set_status(format!("Pasted {n} sketch entities (selected: drag them, or press M to move them)"), false);
+    true
+}
+
+/// Paste: in a sketch, the copied sketch geometry as a menu's Paste places it
+/// ([`SketchPaste::Menu`]); otherwise the copied features at the history marker, or
 /// the copied bodies or components into the active component (components as new instances, or
 /// with `new_copy` as independent copies).
 pub fn paste(app: &mut SolveApp, at: Option<Pos2>) -> bool {
@@ -513,40 +593,37 @@ pub fn paste_as(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool) -> bool {
 /// [`paste_as`], copied bodies and components going into `into` (a component and the placement
 /// of it to place them by: a component's menu) instead of the active component.
 pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Option<(u64, Vec<u64>)>) -> bool {
+    if app.session.active_sketch.is_some() {
+        return paste_sketch(app, at, if new_copy { SketchPaste::InPlace } else { SketchPaste::Menu });
+    }
+    if !app.copied_ink.is_empty() && into.is_none() {
+        return crate::brush_3d::paste_strokes(app, at, false);
+    }
     let into = into.unwrap_or_else(|| {
         let active = app.session.active_component;
         (active, app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(active)))
     });
-    if app.session.active_sketch.is_some() {
-        // Another design copied sketch geometry last: it pastes here at the same sketch
-        // coordinates, its dimensions keeping their values rather than that design's parameters.
-        if let Some(clip) = foreign_sketch(app).map(|c| c.for_another_design()) {
-            app.session.sketch_clipboard = Some(clip);
-        }
-        if app.session.sketch_clipboard.is_none() {
-            app.set_status("Nothing to paste: copy sketch geometry first", true);
-            return false;
-        }
-        let params = match sketch_point(app, at) {
-            Some(p) => json!({ "at": p }),
-            None => json!({}),
-        };
-        let Ok(out) = app.run("sketch.paste", params) else { return false };
-        let n = out.get("curves").and_then(Value::as_array).map_or(0, Vec::len) + out.get("points").and_then(Value::as_array).map_or(0, Vec::len);
-        app.set_status(format!("Pasted {n} sketch entities (selected: drag them, or press M to move them)"), false);
-        return true;
-    }
     if design_copied_here(app) {
-        app.set_status("A design can't be pasted into itself: paste it as a linked component in another design", true);
+        app.set_status(tr!(app, "clipboard.design_into_itself").to_string(), true);
         return false;
     }
     if let Some(path) = app.linked_design_clipboard.clone() {
-        let (parent_path, translate) = paste_placement(app, at);
+        // At the target component's origin when asked, not at the pointer (#17621).
+        let at_origin = app.preferences.paste_components_at_origin;
+        let (parent_path, translate) = if at_origin { (into.1.clone(), [0.0; 3]) } else { paste_placement(app, at) };
+        let mut params = json!({"path": path, "reuse": true, "translate": translate});
+        if at_origin {
+            params["parent"] = json!(into.0);
+        }
         // The copied design is one the user opened: its server is the user's choice.
         let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path).into_iter().collect();
-        let pasted = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || {
-            app.run("component.insert_design", json!({"path": path, "reuse": true, "translate":translate}))
-        });
+        // Whether a design with components comes in as a subassembly is as last chosen in Insert
+        // Design's panel: one component is what the command does untold, and a link to the
+        // design that is there already stays as it is. A pasted occurrence is rigid.
+        if app.insert_design_keeps_components {
+            params["structure"] = json!(true);
+        }
+        let pasted = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.insert_design", params));
         let Ok(out) = pasted else { return false };
         // Move/Copy opens on it, to place it.
         if let Some(id) = out.get("occurrence").and_then(Value::as_u64) {
@@ -554,7 +631,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
             path.push(id);
             crate::dialogs_move::open_on_occurrence(app, path, true);
         }
-        app.set_status("Pasted linked component: use Move/Copy to position it", false);
+        app.set_status(tr!(app, "clipboard.linked_pasted").to_string(), false);
         return true;
     }
     if let Some(copy) = foreign(app).cloned() {
@@ -579,7 +656,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
         return true;
     }
     if app.session.clipboard.is_empty() {
-        app.set_status("Nothing to paste: copy bodies or timeline features first", true);
+        app.set_status(tr!(app, "clipboard.nothing_features").to_string(), true);
         return false;
     }
     // Into that component (that placement), each where its original is in the world.
@@ -621,15 +698,20 @@ fn paste_placement(app: &SolveApp, at: Option<Pos2>) -> (Vec<u64>, [f64; 3]) {
 }
 
 /// The bodies another design copied or cut, into `into` (a component, placed by its placement)
-/// as imported bodies, or its components as independent copies, where they were in the world;
-/// they are selected.
+/// as imported bodies where they were in the world, or its components as independent copies,
+/// where they were in the world or, with `paste_components_at_origin`, at that component's
+/// origin; they are selected.
 fn paste_from_design(app: &mut SolveApp, copy: std::sync::Arc<solidcraft_engine::ForeignCopy>, (component, path): (u64, Vec<u64>)) -> bool {
     if !copy.features.is_empty() {
         return paste_features(app, component, path).is_ok();
     }
     let design = copy.design.clone();
     app.session.foreign_copy = Some(copy);
-    let Ok(out) = app.run("component.paste_from_design", json!({ "component": component, "component_path": path })) else { return false };
+    // Components go to the target's origin, or where they were in the world (#17621).
+    let placement = if app.preferences.paste_components_at_origin { "origin" } else { "world" };
+    let Ok(out) = app.run("component.paste_from_design", json!({ "component": component, "component_path": path, "placement": placement })) else {
+        return false;
+    };
     if let Some(paths) = out.get("paths").and_then(Value::as_array) {
         // Pasted components arrive folded.
         for path in paths {
@@ -669,7 +751,7 @@ fn paste_cut(app: &mut SolveApp, (component, path): (u64, Vec<u64>)) -> bool {
         (placements, features, bodies)
     };
     if placements.is_empty() && features.is_empty() && bodies.is_empty() {
-        app.set_status("Already in that component: nothing to move", false);
+        app.set_status(tr!(app, "clipboard.already_there").to_string(), false);
         return true;
     }
     let params = json!({ "occurrences": placements, "features": features, "bodies": bodies, "component": component, "component_path": path });
@@ -728,7 +810,7 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
         names.push(placement.name);
     }
     if made.is_empty() {
-        app.set_status("Nothing to paste: the copied components are gone", true);
+        app.set_status(tr!(app, "clipboard.components_gone").to_string(), true);
         return false;
     }
     let _ = app.run("select.set", json!({ "items": made }));
@@ -737,19 +819,38 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
     true
 }
 
+/// How long after a middle release a plain Paste still counts as the browser's PRIMARY paste.
+const MIDDLE_PASTE_WINDOW: f64 = 0.3;
+
 /// The frame's Copy, Cut and Paste events (and Ctrl+C / Ctrl+X / Ctrl+V sent as key presses), plus any
 /// clipboard text a menu's Copy left. Called by the global shortcuts when no text field has the
 /// keyboard.
 pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
-    let (copies, cuts, pastes, shift, pointer) = ctx.input(|i| {
+    let release_id = egui::Id::unique("edit_clipboard_middle_release");
+    let last_release = ctx.data(|d| d.get_temp::<f64>(release_id));
+    let (copies, cuts, pastes, shift, pointer, release) = ctx.input(|i| {
         let mut copies = 0;
         let mut cuts = 0;
         let mut pastes = 0;
         // Firefox on Linux sends primary-selection Paste events during middle-click navigation.
         // Include release frames and clicks completed within one frame; explicit Ctrl/Cmd+V still works.
+        // The web runner paints a frame on pointerup, so the browser's paste that follows mouseup
+        // arrives in a later frame: a plain Paste just after a middle release is navigation too.
+        let after_release = !i.modifiers.command && last_release.is_some_and(|t| (0.0..MIDDLE_PASTE_WINDOW).contains(&(i.time - t)));
         let middle_navigation = i.pointer.button_down(egui::PointerButton::Middle)
             || i.pointer.button_pressed(egui::PointerButton::Middle)
-            || i.pointer.button_released(egui::PointerButton::Middle);
+            || i.pointer.button_released(egui::PointerButton::Middle)
+            || after_release;
+        let released = i.pointer.button_released(egui::PointerButton::Middle);
+        let pasted = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+        // One click sends one PRIMARY paste: forget the release once it is used or too old.
+        let release = if released && !pasted {
+            Some(i.time)
+        } else if pasted || !after_release {
+            None
+        } else {
+            last_release
+        };
         for e in &i.events {
             match e {
                 egui::Event::Copy => copies += 1,
@@ -766,7 +867,14 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         // The window system's paste event carries no keys: Shift held makes it Ctrl+Shift+V.
-        (copies, cuts, pastes, i.modifiers.shift, i.pointer.latest_pos())
+        (copies, cuts, pastes, i.modifiers.shift, i.pointer.latest_pos(), release)
+    });
+    ctx.data_mut(|d| {
+        if let Some(t) = release {
+            d.insert_temp(release_id, t);
+        } else {
+            d.remove::<f64>(release_id);
+        }
     });
     if copies > 0 {
         copy(app);
@@ -775,7 +883,11 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
         cut(app);
     }
     if pastes > 0 {
-        paste_as(app, pointer, shift);
+        if app.session.active_sketch.is_some() {
+            paste_sketch(app, pointer, if shift { SketchPaste::InPlace } else { SketchPaste::Key });
+        } else {
+            paste_as(app, pointer, shift);
+        }
     }
     flush(app, ctx);
 }

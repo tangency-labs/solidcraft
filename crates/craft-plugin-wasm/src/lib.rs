@@ -8,6 +8,10 @@ use std::path::PathBuf;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod native;
 
+/// A live screen (`screen@0.1`): one instance the app keeps running on a worker of its own.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use native::screen::{ScreenSession, thread_stack_bytes as screen_thread_stack_bytes};
+
 /// Trusted app configuration, separate from the untrusted package's budgets.
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeOptions {
@@ -39,6 +43,13 @@ pub fn set_compile_cache_dir(dir: Option<PathBuf>) -> bool {
     }
 }
 
+/// Synchronously warm every execution configuration of a component. Returns true for an
+/// existing cache hit, false when code was written. Runs no guest code.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn precompile(manifest: &Manifest, component: &[u8], options: RuntimeOptions) -> Result<bool> {
+    native::precompile(manifest, component, options)
+}
+
 /// Runs with an owned host because Wasmtime store data must be `'static`.
 /// Returns the host on success and failure, after committing or rolling back.
 pub fn run<H: PluginHost + 'static>(host: H, manifest: &Manifest, component: &[u8], entry: &str, params: &Value) -> (H, Result<Value>) {
@@ -55,7 +66,9 @@ pub fn run_with_options<H: PluginHost + 'static>(
 ) -> (H, Result<Value>) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        native::run(host, manifest, component, entry, params, options)
+        let ran = native::run(host, manifest, component, entry, params, options);
+        let _ = native::optimize_in_background();
+        ran
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -75,7 +88,9 @@ pub fn dialog_fields<H: PluginHost + 'static>(
 ) -> (H, Result<String>) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        native::dialog_fields(host, manifest, component, entry, values, ceilings)
+        let ran = native::dialog_fields(host, manifest, component, entry, values, ceilings);
+        let _ = native::optimize_in_background();
+        ran
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -87,8 +102,9 @@ pub fn dialog_fields<H: PluginHost + 'static>(
 /// Checks `component` against `manifest` the way a call would, without running any of its code:
 /// the runtime declaration, the component's size, that it is a component (not a core module) that
 /// compiles, imports nothing but this host's interfaces at its version (never WASI or the network),
-/// and exports the interfaces of its world (`command-plugin`, `panel-plugin`, or
-/// `importer-plugin`). The error names what is wrong; `plugin check` adds how to fix it.
+/// and exports the interfaces of its world (`command-plugin`, `panel-plugin`, `importer-plugin`, or
+/// the additive `importer-plugin-with-storage`). The error names what is wrong; `plugin check` adds
+/// how to fix it.
 pub fn check_component(manifest: &Manifest, component: &[u8]) -> Result<()> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
@@ -118,9 +134,11 @@ pub struct Imported {
     pub report: LossReport,
 }
 
-/// Runs an importer entry on one file in a fresh instance. It touches no app state, so there is
-/// no transaction: the app opens the design as a new one only when the whole call succeeds.
-/// A trap fails this call alone.
+/// Runs an importer entry on one file in a fresh instance. The app opens the design as a new
+/// one only when the whole call succeeds. An importer requesting `user-storage@0.1` starts a
+/// host transaction: on success the app must commit it after validating and accepting the design,
+/// or roll it back if acceptance fails. Execution failures roll it back before returning.
+/// Importers without user storage keep the host's transaction lifecycle unchanged.
 pub fn run_import<H: PluginHost + 'static>(
     host: H,
     manifest: &Manifest,
@@ -131,12 +149,35 @@ pub fn run_import<H: PluginHost + 'static>(
 ) -> (H, Result<Imported>) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        native::run_import(host, manifest, component, entry, options, request, RuntimeOptions::default())
+        let ran = native::run_import(host, manifest, component, entry, options, request, RuntimeOptions::default());
+        let _ = native::optimize_in_background();
+        ran
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (manifest, component, entry, options, request);
         (host, Err(craft_plugin::HostError::Trap { reason: "component execution requires an x86-64 or AArch64 native build".into() }))
+    }
+}
+
+/// A dialog hook runs in a fresh importer instance, with no design writes or evaluation and
+/// no sibling-file access. Its source is a snapshot of at most the first 64 KiB.
+pub fn update_fields<H: PluginHost + 'static>(
+    host: H,
+    manifest: &Manifest,
+    component: &[u8],
+    entry: &str,
+    context: &Value,
+    request: &ImportRequest,
+) -> (H, Result<Value>) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        native::update_fields(host, manifest, component, entry, context, request)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (manifest, component, entry, context, request);
+        (host, Err(craft_plugin::HostError::Trap { reason: "dialog hooks require a native build".into() }))
     }
 }
 
@@ -182,7 +223,9 @@ pub fn run_ui_event<H: PluginHost + 'static>(
 pub fn run_export<H: PluginHost + 'static>(host: H, manifest: &Manifest, component: &[u8], slot: &str, options: &Value) -> (H, Result<Vec<u8>>) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        native::run_export(host, manifest, component, slot, options, RuntimeOptions::default())
+        let ran = native::run_export(host, manifest, component, slot, options, RuntimeOptions::default());
+        let _ = native::optimize_in_background();
+        ran
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -190,3 +233,8 @@ pub fn run_export<H: PluginHost + 'static>(host: H, manifest: &Manifest, compone
         (host, Err(craft_plugin::HostError::Trap { reason: "component execution requires an x86-64 or AArch64 native build".into() }))
     }
 }
+
+/// Shared compile-time input: `crates/craft-plugin-wasm/src/importer_storage_fixture.wat`.
+pub const IMPORTER_STORAGE_FIXTURE: &str = include_str!("importer_storage_fixture.wat");
+/// Path for file-based readers of `crates/craft-plugin-wasm/src/importer_storage_fixture.wat`.
+pub const IMPORTER_STORAGE_FIXTURE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/importer_storage_fixture.wat");

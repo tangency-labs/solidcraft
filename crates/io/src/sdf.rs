@@ -8,12 +8,17 @@
 //! colour, a collision per closed body, and one visual per decal whose material takes the image
 //! as its albedo map, as Gazebo's PBR materials do.
 
+use std::collections::HashSet;
+
 use solidcore_record::Vec3;
 use solidcraft_doc::{Document, IDENTITY, ModelBody, ModelState};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
-use crate::urdf::{BodyMass, Names, attr, decal_dae, image_kind, inertial, metres, num, token, triple};
+use crate::urdf::{
+    BodyMass, CollisionGeom, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, decal_dae, image_kind, inertial,
+    metres, num, token, triple, walk, xyz_rpy,
+};
 use crate::{IoError, MeshQuality, Result};
 
 /// The SDFormat version written: every element used is in it, and Gazebo Fortress and later read
@@ -62,6 +67,11 @@ pub struct SdfPackage {
     pub bodies: usize,
     pub decals: usize,
     pub warnings: Vec<String>,
+    /// [`sdf_robot`] only: how many links and joints the model holds, and what became of the
+    /// design's joints and linked designs.
+    pub links: usize,
+    pub joints: usize,
+    pub report: Option<RobotReport>,
 }
 
 /// The design `world` holds (bodies placed, coloured as shown) as a Gazebo model.
@@ -78,8 +88,11 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
         return Err(IoError::Empty);
     }
     // A model of decals alone has no bodies to mesh, which `per_placed_body` refuses as empty.
-    let (meshed, mut warnings) =
-        if sel.is_empty() { (Vec::new(), Vec::new()) } else { crate::per_placed_body(&sel, |b, body| crate::body_mesh(b, body, options.quality))? };
+    let (meshed, mut warnings) = if sel.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        crate::per_placed_body(&sel, crate::MeshFailures::KeepSuccessfulBodies, |b, body| crate::body_mesh(b, body, options.quality))?
+    };
     let uri = |file: &str| if options.model_uris { format!("model://{}/{file}", options.folder) } else { file.to_string() };
     let mut out = SdfPackage::default();
     let mut names = Names::default();
@@ -174,6 +187,265 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     out.files.push(("model.config".into(), config.into_bytes()));
     out.files.push(("model.sdf".into(), sdf.into_bytes()));
     out.warnings = warnings;
+    Ok(out)
+}
+
+/// What an SDF model says of one joint's motion link: SDFormat 1.9 has no element for it.
+const NO_MIMIC: &str = "SDFormat 1.9 has no motion link element: the followers are left free";
+
+/// A frame as an SDF `<pose>`: `x y z roll pitch yaw`, in m and rad.
+fn pose_text(m: &solidcraft_doc::Mat) -> String {
+    let (xyz, rpy) = xyz_rpy(m);
+    format!("{} {}", triple(xyz), triple(rpy))
+}
+
+/// What the tree walk's notes say, in an SDF model's words.
+fn note_text(note: Note) -> String {
+    match note {
+        Note::Text(t) => t,
+        Note::Loop { joint, .. } => format!("joint `{joint}` closes a loop: skipped (the model's joints are a tree)"),
+        Note::Relation { joint, kind } => format!("joint `{joint}` is a {kind:?} relation, which SDF has no joint for: written fixed as it is"),
+        Note::Unlimited { joint } => format!("joint `{joint}` slides without a limit: written as ±1000 m"),
+        Note::JointedCopy { link } => {
+            format!("`{link}` is a copy of a jointed occurrence: fixed where it is (the model moves only the first placement)")
+        }
+    }
+}
+
+/// Whether SDFormat keeps `name` for itself: `world` is the world frame, and a name that begins and
+/// ends with `__` (`__model__`, the model's own frame) is reserved.
+fn reserved_name(name: &str) -> bool {
+    name == "world" || (name.len() >= 4 && name.starts_with("__") && name.ends_with("__"))
+}
+
+/// The names a model's links and joints are written under.
+struct SdfNames {
+    links: Vec<String>,
+    joints: Vec<String>,
+    /// Every name in use, links and joints together: SDFormat wants the children of a model to
+    /// differ in name whatever their kind.
+    taken: HashSet<String>,
+    /// What was renamed, one sentence each.
+    notes: Vec<String>,
+}
+
+/// The names the model's links and joints are written under, in order: each as it is, but a
+/// reserved name (see [`reserved_name`]) is written `<name>_link` or `<name>_joint` without its
+/// underscores, with `_` added while any link or joint has that name. The notes say what was renamed.
+fn sdf_names<'a>(links: impl Iterator<Item = &'a str> + Clone, joints: impl Iterator<Item = &'a str> + Clone) -> SdfNames {
+    let mut taken: HashSet<String> = links.clone().chain(joints.clone()).map(str::to_string).collect();
+    let mut notes = Vec::new();
+    let mut write = |kind: &str, name: &str| {
+        if !reserved_name(name) {
+            return name.to_string();
+        }
+        let mut renamed = format!("{}_{kind}", name.trim_matches('_'));
+        while taken.contains(&renamed) {
+            renamed.push('_');
+        }
+        taken.insert(renamed.clone());
+        notes.push(format!("{kind} `{name}` is written as `{renamed}`: SDFormat reserves that name"));
+        renamed
+    };
+    let links = links.map(|n| write("link", n)).collect();
+    let joints = joints.map(|n| write("joint", n)).collect();
+    SdfNames { links, joints, taken, notes }
+}
+
+/// The fixed joints that hold the links in `roots` (the ones no joint has as its child) to the
+/// world, named `world_to_<link>` and not any of `taken`: a model that is not static would
+/// otherwise leave what is grounded free to fall. They are written only when `grounded` (the
+/// design grounds at least one occurrence): a design with nothing grounded, a mobile robot or a
+/// drone, stays free as it was. Returns the joints' text and how many.
+fn world_anchors(link_names: &[String], roots: &[usize], grounded: bool, taken: &mut HashSet<String>) -> (String, usize) {
+    let mut text = String::new();
+    let mut count = 0;
+    if !grounded {
+        return (text, count);
+    }
+    for name in roots.iter().filter_map(|&i| link_names.get(i)) {
+        let mut joint = format!("world_to_{name}");
+        while taken.contains(&joint) {
+            joint.push('_');
+        }
+        text += &format!(
+            "    <joint name=\"{}\" type=\"fixed\">\n      <parent>world</parent>\n      <child>{}</child>\n    </joint>\n",
+            attr(&joint),
+            attr(name)
+        );
+        taken.insert(joint);
+        count += 1;
+    }
+    (text, count)
+}
+
+/// A link's `<inertial>`: its centre of mass, mass and inertia, in the link's frame.
+fn inertial_text(i: &Inertial) -> String {
+    let m = i.inertia;
+    format!(
+        "      <inertial>\n        <pose>{} 0 0 0</pose>\n        <mass>{}</mass>\n        <inertia>\n          <ixx>{}</ixx>\n          <ixy>{}</ixy>\n          <ixz>{}</ixz>\n          <iyy>{}</iyy>\n          <iyz>{}</iyz>\n          <izz>{}</izz>\n        </inertia>\n      </inertial>\n",
+        triple(i.com * 1e-3),
+        num(i.mass),
+        num(m[0][0]),
+        num(m[0][1]),
+        num(m[0][2]),
+        num(m[1][1]),
+        num(m[1][2]),
+        num(m[2][2]),
+    )
+}
+
+/// The design as a Gazebo model with its whole kinematic tree (docs/sdf.md): a link for each
+/// placement with its mass and inertia, a joint for each joint value with its limits and dynamics,
+/// and the designs linked components name expanded when `robot` asks for it, all in one `model.sdf`
+/// beside an STL for each link. `st` holds the bodies in their components' own frames, painted, as
+/// [`crate::urdf`] takes them. Every link is written at the pose `robot` names, and each joint's
+/// limits are those the design gives, moved by the value the pose holds it at, as a joint's zero
+/// in SDF is where the link poses put it. Decals are not written.
+pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &RobotOptions) -> Result<SdfPackage> {
+    let name = options.name.trim();
+    if name.is_empty() || name.len() > 255 || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')) {
+        return Err(IoError::Invalid(format!("model name `{name}`: give a name with no `/`, `\\` or `:`")));
+    }
+    if !options.bodies.is_empty() {
+        return Err(IoError::Invalid("a model with its kinematics holds the whole assembly: omit `bodies`".into()));
+    }
+    let active = doc.active_assembly();
+    let doc = &*active;
+    let walked = walk(doc, st, name, &UrdfOptions { quality: options.quality, robot: robot.clone(), ..UrdfOptions::default() })?;
+    let mut warnings: Vec<String> = Vec::new();
+    if !options.decals.is_empty() {
+        warnings.push("decals are not written in a model with its kinematics: left out".to_string());
+    }
+    warnings.extend(walked.notes.into_iter().map(note_text));
+    if walked.scopes.iter().any(|s| !s.assembly.links.is_empty()) {
+        warnings.push(NO_MIMIC.to_string());
+    }
+    let values = if robot.pose == crate::urdf::Pose::Reference { &walked.reference } else { &walked.current };
+    let value = |j: &UrdfJoint| j.source.and_then(|(id, k)| values.get(&id)?.get(k).copied()).unwrap_or(0.0);
+    let frames = walked.model.link_frames(value);
+    let uri = |file: &str| if options.model_uris { format!("model://{}/{file}", options.folder) } else { file.to_string() };
+    let SdfNames { links: link_names, joints: joint_names, mut taken, notes: renamed } =
+        sdf_names(walked.model.links.iter().map(|l| l.name.as_str()), walked.model.joints.iter().map(|j| j.name.as_str()));
+    warnings.extend(renamed);
+    let mut links = String::new();
+    let mut drawn = 0;
+    for ((l, frame), link_name) in walked.model.links.iter().zip(&frames).zip(&link_names) {
+        links += &format!("    <link name=\"{}\">\n      <pose>{}</pose>\n", attr(link_name), pose_text(frame));
+        // A moving link with no `<inertial>` weighs 1 kg in SDF: the token mass every URDF link
+        // without a body has stands in, as it does there.
+        if !options.is_static {
+            links += &inertial_text(&l.inertial.unwrap_or_else(crate::urdf::token));
+        }
+        if let Some(file) = &l.visual {
+            drawn += 1;
+            links += &format!(
+                "      <visual name=\"{}_visual\">\n        <pose>{}</pose>\n        <geometry><mesh><uri>{}</uri></mesh></geometry>\n",
+                attr(link_name),
+                pose_text(&l.mesh_origin),
+                attr(&uri(file))
+            );
+            if let Some([r, g, b, a]) = l.color {
+                let colour = format!("{} {} {} 1", num(f64::from(r)), num(f64::from(g)), num(f64::from(b)));
+                links += &format!(
+                    "        <material>\n          <ambient>{colour}</ambient>\n          <diffuse>{colour}</diffuse>\n          <specular>0 0 0 1</specular>\n        </material>\n"
+                );
+                if a < 1.0 {
+                    links += &format!("        <transparency>{}</transparency>\n", num(f64::from(1.0 - a)));
+                }
+            }
+            links += "      </visual>\n";
+        }
+        for (k, g) in l.collision.iter().enumerate() {
+            let (origin, geometry) = match g {
+                CollisionGeom::Mesh { file, origin } => (origin, format!("<mesh><uri>{}</uri></mesh>", attr(&uri(file)))),
+                CollisionGeom::Box { origin, size } => (origin, format!("<box><size>{}</size></box>", triple(*size * 1e-3))),
+                CollisionGeom::Cylinder { origin, radius, length } => {
+                    (origin, format!("<cylinder><radius>{}</radius><length>{}</length></cylinder>", num(radius * 1e-3), num(length * 1e-3)))
+                }
+                CollisionGeom::Sphere { origin, radius } => (origin, format!("<sphere><radius>{}</radius></sphere>", num(radius * 1e-3))),
+            };
+            links += &format!(
+                "      <collision name=\"{}_collision_{}\">\n        <pose>{}</pose>\n        <geometry>{geometry}</geometry>\n      </collision>\n",
+                attr(link_name),
+                k + 1,
+                pose_text(origin)
+            );
+        }
+        links += "    </link>\n";
+    }
+    let mut joints = String::new();
+    let mut written = 0;
+    // A model that moves is held to the world when the design grounds an occurrence: the root link
+    // stands for the ground, and the rest hangs from it. With nothing grounded it stays free.
+    if !options.is_static {
+        let children: HashSet<usize> = walked.model.joints.iter().map(|j| j.child).collect();
+        let roots: Vec<usize> = (0..link_names.len()).filter(|i| !children.contains(i)).collect();
+        let grounded = doc.occurrences.iter().any(|o| o.grounded);
+        let (anchors, count) = world_anchors(&link_names, &roots, grounded, &mut taken);
+        joints += &anchors;
+        written += count;
+    }
+    for (j, joint_name) in walked.model.joints.iter().zip(&joint_names) {
+        let (Some(parent), Some(child)) = (link_names.get(j.parent), link_names.get(j.child)) else { continue };
+        let kind = match (j.step, j.limit) {
+            (Step::Fixed, _) => "fixed",
+            (Step::Revolute, None) => "continuous",
+            (Step::Revolute, Some(_)) => "revolute",
+            (Step::Prismatic, _) => "prismatic",
+        };
+        written += 1;
+        joints += &format!(
+            "    <joint name=\"{}\" type=\"{kind}\">\n      <parent>{}</parent>\n      <child>{}</child>\n",
+            attr(joint_name),
+            attr(parent),
+            attr(child)
+        );
+        if j.step != Step::Fixed {
+            // The pose the links are written at is the joint's zero: its limits move with it.
+            let (scale, at) = (if j.step == Step::Prismatic { 1e-3 } else { 1.0 }, value(j));
+            let mut limit = String::new();
+            if let Some((lo, hi)) = j.limit {
+                limit += &format!("          <lower>{}</lower>\n          <upper>{}</upper>\n", num((lo - at) * scale), num((hi - at) * scale));
+            }
+            if let Some(effort) = j.dynamics.effort {
+                limit += &format!("          <effort>{}</effort>\n", num(effort));
+            }
+            if let Some(velocity) = j.dynamics.velocity {
+                limit += &format!("          <velocity>{}</velocity>\n", num(velocity));
+            }
+            joints += &format!("      <axis>\n        <xyz>{}</xyz>\n", triple(j.axis));
+            if !limit.is_empty() {
+                joints += &format!("        <limit>\n{limit}        </limit>\n");
+            }
+            if j.dynamics.damping.is_some() || j.dynamics.friction.is_some() {
+                joints += "        <dynamics>\n";
+                if let Some(x) = j.dynamics.damping {
+                    joints += &format!("          <damping>{}</damping>\n", num(x));
+                }
+                if let Some(x) = j.dynamics.friction {
+                    joints += &format!("          <friction>{}</friction>\n", num(x));
+                }
+                joints += "        </dynamics>\n";
+            }
+            joints += "      </axis>\n";
+        }
+        joints += "    </joint>\n";
+    }
+    let (name_xml, version) = (attr(name), SDF_VERSION);
+    let config = format!(
+        "<?xml version=\"1.0\"?>\n<model>\n  <name>{name_xml}</name>\n  <version>1.0</version>\n  <sdf version=\"{version}\">model.sdf</sdf>\n  <description>{}</description>\n</model>\n",
+        attr(&options.description)
+    );
+    let sdf = format!(
+        "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg, rad -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n{links}{joints}  </model>\n</sdf>\n",
+        options.is_static
+    );
+    let mut out = SdfPackage { files: walked.meshes, bodies: drawn, links: walked.model.links.len(), joints: written, ..SdfPackage::default() };
+    out.files.push(("model.config".into(), config.into_bytes()));
+    out.files.push(("model.sdf".into(), sdf.into_bytes()));
+    out.warnings = warnings;
+    out.report = Some(walked.report);
     Ok(out)
 }
 
@@ -301,5 +573,62 @@ mod tests {
         for name in ["", "  ", "a/b", "a\\b", "c:", "x\ny"] {
             assert!(sdf_model(&doc, &world, &SdfOptions { name: name.into(), ..options(Vec::new()) }).is_err(), "{name:?}");
         }
+    }
+
+    /// SDFormat reserves `world` and the `__…__` names: a link of such a name is written as the name
+    /// without its underscores and `_link`, and `_` is added while another link or joint has that
+    /// name. Every other name is as it was, so a joint's parent and child still find their link.
+    #[test]
+    fn a_link_named_for_a_reserved_word_is_written_under_another_name() {
+        let names = ["world", "__model__", "arm", "world_link", "worldly"];
+        let written = sdf_names(names.iter().copied(), std::iter::empty());
+        // `world_link` is taken by the fourth link: `world` becomes `world_link_`. `__model__` has its
+        // underscores stripped: `model_link`.
+        assert_eq!(written.links, ["world_link_", "model_link", "arm", "world_link", "worldly"]);
+        assert_eq!(written.notes.len(), 2, "{:?}", written.notes);
+        assert!(written.notes[0].contains("`world`") && written.notes[0].contains("`world_link_`"), "{:?}", written.notes);
+        let same = sdf_names(["base_link", "a__b", "__x"].iter().copied(), std::iter::empty());
+        assert_eq!(same.links, ["base_link", "a__b", "__x"]);
+        assert!(same.notes.is_empty());
+    }
+
+    /// Links and joints are siblings in SDFormat and may not share a name: a link `world` is not
+    /// written as `world_link` when a joint is called that, a joint `world` is written `world_joint`
+    /// (`__x__` is `x_joint`), and no name of either kind is another's.
+    #[test]
+    fn links_and_joints_are_written_under_names_that_are_all_different() {
+        let written = sdf_names(["world", "arm"].iter().copied(), ["world_link", "world", "__x__", "hinge"].iter().copied());
+        assert_eq!(written.links, ["world_link_", "arm"]);
+        assert_eq!(written.joints, ["world_link", "world_joint", "x_joint", "hinge"]);
+        assert_eq!(written.notes.len(), 3, "{:?}", written.notes);
+        let all: Vec<&String> = written.links.iter().chain(&written.joints).collect();
+        let unique: HashSet<&&String> = all.iter().collect();
+        assert_eq!(unique.len(), all.len(), "{all:?}");
+        // The anchor joint steers clear of all of them, links included.
+        let mut taken = written.taken;
+        taken.insert("world_to_arm".to_string());
+        let (text, count) = world_anchors(&written.links, &[1], true, &mut taken);
+        assert_eq!(count, 1);
+        assert!(text.contains("name=\"world_to_arm_\""), "{text}");
+    }
+
+    /// A model that moves holds each root link to the world with a fixed joint named for it, the name
+    /// kept clear of the model's own joints, when the design grounds something; a model with no root
+    /// link has none, and nor has one with nothing grounded (it stays free, as it was).
+    #[test]
+    fn the_root_of_a_moving_model_is_fixed_to_the_world_when_something_is_grounded() {
+        let links = ["base_link".to_string(), "arm".to_string()];
+        let mut taken: HashSet<String> = ["world_to_base_link".to_string()].into();
+        let (text, count) = world_anchors(&links, &[0], true, &mut taken);
+        assert_eq!(count, 1);
+        assert_eq!(
+            text,
+            "    <joint name=\"world_to_base_link_\" type=\"fixed\">\n      <parent>world</parent>\n      <child>base_link</child>\n    </joint>\n"
+        );
+        assert!(taken.contains("world_to_base_link_"));
+        let (none, zero) = world_anchors(&links, &[], true, &mut taken);
+        assert!(none.is_empty() && zero == 0);
+        let (free, zero) = world_anchors(&links, &[0], false, &mut taken);
+        assert!(free.is_empty() && zero == 0, "{free}");
     }
 }

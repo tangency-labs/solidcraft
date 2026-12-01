@@ -19,6 +19,19 @@ macro_rules! layout_preferences {
             /// Each tree row's eye between its fold arrow and its radio, as before #8718, instead of in a
             /// column at the rows' right end. Off by default.
             browser_eye_left: bool = false, PAGE_LAYOUT;
+            /// Making a component active folds every other placement's row in the Browser and opens the
+            /// rows down to the active one, so only the component being worked on is open. Off by
+            /// default: activating leaves the rows as they are.
+            browser_fold_other_components: bool = false, PAGE_LAYOUT;
+            /// The Browser draws no Construction folder (except while searching): the History lists the
+            /// construction planes, axes and points, so they are not shown twice. Off by default.
+            browser_hide_construction_folder: bool = false, PAGE_LAYOUT;
+            /// The Browser draws no Sketches folder (except while searching): the History lists the
+            /// sketches, so they are not shown twice. Off by default: every component has its folder.
+            browser_hide_sketches_folder: bool = false, PAGE_LAYOUT;
+            /// With the History in the Browser, each component lists its features straight under its
+            /// row, after its folders, instead of in a History folder. Off by default: the folder.
+            browser_history_without_folder: bool = false, PAGE_LAYOUT;
             /// Folders in the Browser start closed, and placements too whatever "Components start open"
             /// says, and they open only on request (#8768): with their arrow, Expand All or Find in
             /// Browser, which opens just the rows down to its body and closes again the ones the last find
@@ -29,6 +42,9 @@ macro_rules! layout_preferences {
             browser_rows_start_closed: bool = false, PAGE_LAYOUT;
             /// Use distinct tab treatments for the focused view, cards, hidden views, and pop-outs.
             clear_view_tabs: bool = true, PAGE_LAYOUT;
+            /// Search commands opens centred over the view instead of in the ribbon's top-right corner
+            /// (#18309); the shortcut, results and keys are the same. Off by default: it opens in place.
+            command_search_centred: bool = false, PAGE_LAYOUT;
             /// Group Construct menus under Planes, Axes and Points headings; off keeps the original command order.
             construct_menu_groups: bool = true, PAGE_LAYOUT => check_id_help("prefs.construct_menu_groups", "prefs.construct_menu_groups_help");
             /// A design opens with the views it had when it was last closed.
@@ -95,8 +111,17 @@ macro_rules! layout_preferences {
             layout: crate::ui_kit::LayoutMode = Default::default(), PAGE_LAYOUT;
             /// Restore the former Surface Create and Convert sections.
             legacy_surface_toolbar: bool = false, PAGE_LAYOUT => check_id("prefs.legacy_surface_toolbar");
-            /// Preview card density in the document browser; Large preserves the existing layout.
-            library_thumbnail_size: crate::library::ThumbnailSize = crate::library::ThumbnailSize::Large, PAGE_LAYOUT;
+            /// The parts library panel (`library`, shown and hidden by the app bar's documents button):
+            /// its folder (a local folder or a server share; empty: none chosen), whether it shows, the
+            /// card size and the subfolder last browsed into
+            /// (relative to the folder).
+            library_folder: String = String::new(), PAGE_LAYOUT;
+            library_open: bool = false, PAGE_LAYOUT;
+            library_size: LibrarySize = LibrarySize::default(), PAGE_LAYOUT;
+            /// The order the parts library lists a folder's cards in: by name (folders first) or
+            /// by the files' date modified, each ascending or descending. Name A–Z, as before.
+            library_sort: LibrarySort = LibrarySort::default(), PAGE_LAYOUT;
+            library_subfolder: String = String::new(), PAGE_LAYOUT;
             /// Preview panel placement and reflow while dragging. Off shows the drop outline.
             live_panel_drag_preview: bool = true, PAGE_LAYOUT;
             /// Ordered view controls and their appearance.
@@ -118,8 +143,8 @@ macro_rules! layout_preferences {
             remember_toolbar_tab: bool = false, PAGE_LAYOUT;
             /// Ribbon tooltips show a tool's description where it has one. On by default, as before.
             ribbon_help: bool = true, PAGE_LAYOUT;
-            /// Show the ribbon's panel drop-downs as a grid of large icons, their names in the tooltips,
-            /// instead of a list of small icons with names (#4739).
+            /// Legacy serialized choice, retained so old preference files still load.
+            /// Command menus now use the shared compact menu rows.
             ribbon_icon_grid: bool = false, PAGE_LAYOUT;
             /// Show command names beneath ribbon icons, independently of workspace layout.
             ribbon_labels: bool = true, PAGE_LAYOUT;
@@ -144,17 +169,29 @@ macro_rules! layout_preferences {
             /// and entering Render opens a view of its own, as in 0.43.0. Off: the tab looks as
             /// it did before design views, with no switcher until the user opens a second view.
             show_design_view_switcher: bool = false, PAGE_LAYOUT;
-            /// Show the optional document browser beside the design.
-            show_document_browser: bool = false, PAGE_LAYOUT;
+            /// Minimize, Maximize and Close at the right end of SolidCraft's own title bar (Windows, and
+            /// Linux without the system's title bar). Off for a tiling window manager, which handles the
+            /// window itself (#20385); the bar still moves the window. On by default, as before.
+            show_window_controls: bool = true, PAGE_LAYOUT;
             /// Keep the SKETCH tab in the ribbon, right after MODEL, while no sketch is open; its drawing
             /// tools then start a sketch first (#7904).
             sketch_tab_always: bool = false, PAGE_LAYOUT;
             /// A thin bar along the window's bottom edge: what is being edited, the open sketch's state
             /// and the design's units (#7243). Off by default.
             status_bar: bool = false, PAGE_LAYOUT;
-            /// A double-click on a design tab renames the design in the tab; off, it maximizes the window
-            /// as the rest of the title bar does, as before.
+            /// A double-click on a design tab renames the design in the tab, and one on a view's sub-tab
+            /// renames the view; off, a double-click on a tab maximizes the window as the rest of the
+            /// title bar does, and one on a sub-tab only shows the view, as before.
             tab_double_click_renames: bool = true, PAGE_LAYOUT;
+            /// Two-dimensional (2D) Timeline with multi-track component layout,
+            /// two-tier header, movable corridor brackets, and feature grouping.
+            timeline_2d: bool = false, PAGE_LAYOUT;
+            /// Whether unoccupied cells in the 2D timeline grid display subtle alignment dots (·).
+            timeline_2d_cell_dots: bool = true, PAGE_LAYOUT;
+            /// Allow activating components directly by clicking component tracks or radio indicators in the 2D timeline.
+            timeline_2d_component_activation: bool = true, PAGE_LAYOUT;
+            /// How unsuppressing an upstream feature affects downstream dependents in the 2D timeline DAG.
+            timeline_2d_unsuppress_mode: Timeline2dUnsuppressMode = Default::default(), PAGE_LAYOUT;
             /// Vertical History starts with the active component's Bodies folder and the Origin (#6490).
             timeline_origin_bodies: bool = false, PAGE_LAYOUT;
             /// Where notices and offers stack: the view's bottom-right corner (the default) or the bottom
