@@ -592,6 +592,12 @@ mod tests {
         let probe = boxed.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).expect("the probe kernel holds the box");
         assert_eq!((boxed.face_count(), boxed.edge_count()), (6, 12));
         assert!(ball.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME), "a sphere is solidcore's");
+        // Its faces carry the construction sources solidcore's box gives the face on the same
+        // plane, found by the planes the probe gives.
+        let want = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let (got, want) = (boxed.face_sources().expect("a held box's sources"), want.face_sources().unwrap());
+        assert_eq!(got.len(), 6);
+        assert!(got.iter().all(|s| s.is_some() && want.contains(s)), "{got:?}");
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
         // Outside the scope the router is solidcore alone again.
         let plain = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();

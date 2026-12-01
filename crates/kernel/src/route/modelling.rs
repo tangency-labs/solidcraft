@@ -34,7 +34,11 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
 
 fn primitive(p: &Primitive) -> Result<Body> {
     if let Some(held) = super::held_kernel::run(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
-        return Ok(Body::held(held));
+        let body = Body::held(held);
+        return Ok(match *p {
+            Primitive::Box { a, b } => with_box_sources(body, a, b),
+            _ => body,
+        });
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::of_primitive(p), &[], |k, _| k.primitive(p).map(Some)) {
@@ -47,6 +51,41 @@ fn primitive(p: &Primitive) -> Result<Body> {
     }
     match which(OpKind::of_primitive(p)) {
         Which::Solidcore => Solidcore.primitive(p),
+    }
+}
+
+/// A registered kernel's box from `a` to `b` with the construction sources solidcore gives its
+/// own box's faces, each found by the plane the kernel gives it (square to an axis, at one end
+/// of the box); a box whose faces are not six such planes, one at each end of each axis, keeps none.
+fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
+    use solidcraft_geom::prelude::*;
+    let (lo, hi) = (a.min(b), a.max(b));
+    // A box face lies square to the axis its plane does not run along, at the box's low or high
+    // end of it.
+    let role = |f: usize| {
+        let p = body.planar_face(f)?;
+        let along = |v: Vec3| [v.x, v.y, v.z];
+        let (x, y, at) = (along(p.x), along(p.y), along(p.origin));
+        let axis = (0..3).find(|&k| x[k] == 0.0 && y[k] == 0.0)?;
+        let high = if at[axis] == along(hi)[axis] {
+            true
+        } else if at[axis] == along(lo)[axis] {
+            false
+        } else {
+            return None;
+        };
+        Some((u8::try_from(axis).ok()?, high))
+    };
+    let roles: Option<Vec<(u8, bool)>> = (0..body.face_count()).map(role).collect();
+    match roles {
+        Some(roles) if roles.len() == 6 && roles.iter().collect::<std::collections::HashSet<_>>().len() == 6 => {
+            let sources = roles.into_iter().map(|(axis, high)| Some(crate::build::box_face_source(axis, high, lo, hi))).collect();
+            body.with_face_sources(Some(std::sync::Arc::new(sources)))
+        }
+        _ => {
+            log::warn!("box: the registered kernel's faces are not a box's six planes; they have no construction sources");
+            body
+        }
     }
 }
 
@@ -81,7 +120,7 @@ pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: 
 
 fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> Result<Vec<Body>> {
     if let Some(made) = held_make_each(OpKind::Extrude, |k| k.extrude(plane, regions, start, end, sides)) {
-        return made;
+        return made.map(|bodies| with_extrusion_sources(plane, regions, start, end, sides, bodies));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run_each(
@@ -105,6 +144,42 @@ fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: Ext
     match which(OpKind::Extrude) {
         Which::Solidcore => Solidcore.extrude(plane, regions, start, end, sides),
     }
+}
+
+/// A registered kernel's extrusion of `regions` (one body per region, in their order), each body
+/// with the construction sources solidcore gives its own extrusion's faces, read from the
+/// history the kernel gave ([`crate::smlib_sweeps::extrusion_sources`]). A body with no history,
+/// or bodies that are not one per region, keep none (logged): sources are never guessed.
+fn with_extrusion_sources(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>, bodies: Vec<Body>) -> Vec<Body> {
+    let one_curve = match sides {
+        ExtrudeSides::AsDrawn => None,
+        ExtrudeSides::Whole(f) => Some(f),
+    };
+    let plans = match crate::build::extrusion_plans(plane, regions, start, end, one_curve, Ok) {
+        Ok(plans) if plans.len() == bodies.len() => plans,
+        Ok(plans) => {
+            log::warn!("extrude: {} bodies for {} regions from the registered kernel; they have no construction sources", bodies.len(), plans.len());
+            return bodies;
+        }
+        Err(e) => {
+            log::warn!("extrude: the registered kernel's profiles do not plan ({e}); its bodies have no construction sources");
+            return bodies;
+        }
+    };
+    bodies
+        .into_iter()
+        .zip(plans)
+        .map(|(body, x)| {
+            let Some(history) = body.history() else { return body };
+            match crate::smlib_sweeps::extrusion_sources(history, plane, &x.pieces, x.region, x.from, x.distance) {
+                Ok(sources) => body.with_face_sources(Some(std::sync::Arc::new(sources))),
+                Err(e) => {
+                    log::warn!("extrude: the registered kernel's faces have no construction sources ({e})");
+                    body
+                }
+            }
+        })
+        .collect()
 }
 
 /// The material of `regions` on `plane` (overlapping ones merged) extruded from `start` to `end`
