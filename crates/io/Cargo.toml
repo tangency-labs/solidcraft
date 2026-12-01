@@ -17,6 +17,7 @@ dxf-legacy-baseline-tests = []
 trust-unknown-source = []
 
 [dependencies]
+parasolid-core = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
