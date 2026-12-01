@@ -1562,6 +1562,8 @@ mod tests {
             updates: None,
             themes: Vec::new(),
             screen: None,
+            screen_shader: None,
+            screen_frames: false,
         }
     }
 

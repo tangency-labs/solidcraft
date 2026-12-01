@@ -2467,6 +2467,55 @@ fn a_screen_plugin_declares_its_size_rate_and_file_and_nothing_else() {
     assert!(parse(&value).is_err(), "screen@0.1 needs a screen declaration");
 }
 
+/// A screen names one of its own screen shaders to draw its picture, at up to 8 times the frame's
+/// size; a screen without a runtime is drawn by its shader alone.
+#[test]
+fn a_screen_names_its_own_screen_shader_and_one_without_frames_is_drawn_by_it() {
+    let shader = json!({"id":"crt","name":"CRT","kind":"screen","source":"crt.wgsl","animated":true,
+        "settings":[{"id":"scanlines","name":"Scanlines","min":0.0,"max":1.0,"default":0.5}]});
+    let mut value = screen_manifest();
+    value["capabilities"] = json!(["screen@0.1", "shaders@0.2"]);
+    value["shaders"] = json!([shader]);
+    value["runtime"]["screen"]["shader"] = json!("crt");
+    value["runtime"]["screen"]["scale"] = json!(3);
+    let spec = parse(&value).unwrap().runtime.unwrap().screen.unwrap();
+    assert_eq!(spec.picture_size(), [960, 600]);
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut changed = value.clone();
+        edit(&mut changed);
+        parse(&changed).unwrap_err()
+    };
+    refused(&|v| v["runtime"]["screen"]["shader"] = json!("other"));
+    refused(&|v| v["shaders"][0]["kind"] = json!("background"));
+    refused(&|v| v["runtime"]["screen"]["scale"] = json!(4));
+    refused(&|v| v["capabilities"] = json!(["screen@0.1", "shaders@0.1"]));
+    let mut unscaled = value.clone();
+    unscaled["runtime"]["screen"].as_object_mut().unwrap().remove("shader");
+    assert!(parse(&unscaled).is_err(), "a scale scales a shader's picture");
+
+    let alone = json!({"id":"sample","name":"Plasma","version":"1","capabilities":["screen@0.1","shaders@0.2"],
+        "shaders":[{"id":"plasma","name":"Plasma","kind":"screen","source":"plasma.wgsl","animated":true}],
+        "screen":{"title":"Plasma","width":256,"height":192,"rate_hz":30,"shader":"plasma"}});
+    let parsed = parse(&alone).unwrap();
+    assert!(parsed.runtime.is_none());
+    assert_eq!(parsed.screen.as_ref().unwrap().picture_size(), [256, 192]);
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut changed = alone.clone();
+        edit(&mut changed);
+        parse(&changed).unwrap_err()
+    };
+    refused(&|v| {
+        v["screen"].as_object_mut().unwrap().remove("shader");
+    });
+    refused(&|v| v["screen"]["file"] = json!({"label":"Level file","extensions":["wad"]}));
+    refused(&|v| v["capabilities"] = json!(["shaders@0.2"]));
+    refused(&|v| v["screen"]["rate_hz"] = json!(0));
+    let mut both = value.clone();
+    both["screen"] = alone["screen"].clone();
+    both["screen"]["shader"] = json!("crt");
+    assert!(parse(&both).is_err(), "one screen a plugin");
+}
+
 #[test]
 fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     let spec = parse(&screen_manifest()).unwrap().runtime.unwrap().screen.unwrap();
