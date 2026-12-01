@@ -1814,6 +1814,65 @@ mod tests {
         assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
     }
 
+    /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
+    /// saves the view drawing that exploded view, and picking Assembled puts it back. A projected
+    /// view also offers Same as parent, which it shows until it picks its own. A design with no
+    /// exploded views has no such row.
+    #[test]
+    fn a_views_panel_picks_an_exploded_view() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::Exploded;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(crate::scenario::handle_at("drawing:edit:exploded").is_none(), "no exploded views, no choice");
+        close_panel(&mut h.app);
+
+        h.app.run("explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Arm:1", "translate": [0, 0, 30]}]})).unwrap();
+        let apart = h.app.session.doc.assembly.exploded.iter().find(|v| v.name == "Apart").unwrap().id;
+        h.frames(4);
+        let made = h.app.run("drawing.view.projected", json!({"parent": made["view"], "side": "right"})).unwrap();
+        let right = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        let drawn = |h: &Harness, id: u64| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            (drawing.resolve_view(id).unwrap().exploded.value, drawing.view(id).unwrap().settings.exploded)
+        };
+        // The base view picks Apart, then Assembled; the projected view follows it, then sets its
+        // own and goes back to following.
+        for (id, pick, expected, own) in [
+            (view, "Apart", Exploded::View(apart), Some(Exploded::View(apart))),
+            (right, "Assembled", Exploded::Assembled, Some(Exploded::Assembled)),
+            (right, "Same as parent", Exploded::View(apart), None),
+            (view, "Assembled", Exploded::Assembled, Some(Exploded::Assembled)),
+        ] {
+            edit(&mut h.app, id, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            h.step(&json!({"click": {"handle": "drawing:edit:exploded"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": pick})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(2);
+            assert_eq!(drawn(&h, id), (expected, own), "{pick}");
+            assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        }
+        assert_eq!(drawn(&h, right), (Exploded::Assembled, None), "the projected view follows its parent");
+    }
+
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     #[test]
     fn a_blank_sheets_working_tools_open_from_the_ribbon() {
@@ -2088,6 +2147,45 @@ mod tests {
         assert!(matches!(projected.kind, ViewKind::Projected { side: ProjectedSide::Right, .. }));
         assert!(matches!(projected.place, ViewPlace::Aligned(_)));
         assert_eq!(drawing.view_centre(base.id).unwrap().y, drawing.view_centre(projected.id).unwrap().y);
+    }
+
+    /// The preview beside a view, on a diagonal, looks the way the pictorial view a click there
+    /// makes looks: isometric, as `drawing.view.projected` makes it by default (#13044).
+    #[test]
+    fn a_diagonal_placement_previews_the_isometric_view_it_places() {
+        use solidcraft_engine::doc::drawing::{
+            fold::Axonometry,
+            view::{Beside, ViewKind},
+        };
+        use solidcraft_engine::geom::Vec3Geom;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        let base = h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        h.frames(4);
+        let parent = base["view"].as_str().and_then(solidcraft_engine::doc::ids::decode).unwrap();
+        let tool = placement::Placement::from_parent(&h.app, parent).unwrap();
+        let offset = Vec2::new(80.0, 80.0);
+        let beside = Beside::of_offset(offset).unwrap();
+        assert!(matches!(beside, Beside::Diagonal(_)), "{beside:?}");
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let request = tool.request_at(drawing, drawing.view_centre(parent).unwrap() + offset).unwrap();
+
+        let placed = h.app.run("drawing.view.projected", serde_json::json!({"parent": base["view"], "side": beside})).unwrap();
+        let id = placed["view"].as_str().and_then(solidcraft_engine::doc::ids::decode).unwrap();
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert!(matches!(drawing.view(id).unwrap().kind, ViewKind::Pictorial { axonometry: Axonometry::Isometric, .. }));
+        let basis = drawing.resolve_view(id).unwrap().basis;
+        let direction = basis.y.cross(basis.x);
+        let near = |got: &serde_json::Value, want: [f64; 3]| {
+            let got: Vec<f64> = got.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            got.len() == 3 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
+        };
+        assert!(near(&request["view"]["direction"], [direction.x, direction.y, direction.z]), "{request}");
+        assert!(near(&request["view"]["up"], [basis.y.x, basis.y.y, basis.y.z]), "{request}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

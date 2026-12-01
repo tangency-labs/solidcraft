@@ -266,8 +266,9 @@ fn collision_rows(
     } else {
         json!({"contact_sets": a.among == 1})
     };
+    let token = app.session.design_token();
     let check = study.as_ref().ok().map(|st| (st.clone(), among));
-    let key = key_of(&check);
+    let key = key_of((&check, &token.document_id, &token.revision));
     if a.collisions.as_ref().is_some_and(|(k, _)| *k != key) {
         a.collisions = None;
     }
@@ -449,8 +450,9 @@ fn plot_rows(
             let r = crate::ui_kit::cell_editor(ui, ui.scope_id().with("duration"), &mut a.duration, "motion.duration_hint", false);
             crate::scenario::publish_handle("dialog:Duration", r.rect.center());
         });
+        let token = s.design_token();
         let params = study.clone().and_then(|st| plot_params(s, what, &st, &a.duration, inputs).map(|p| (st, p)));
-        let key = key_of(&params);
+        let key = key_of((&params, &token.document_id, &token.revision));
         if a.plot.as_ref().is_none_or(|(k, _)| *k != key) {
             let r = params.and_then(|(st, mut p)| {
                 let mut sc = s.scratch();
@@ -560,7 +562,16 @@ mod tests {
             h.app.dialog.as_mut().map(|d| &mut d.kind)
         {
             assert_eq!((study.as_deref(), steps.as_str()), (Some(push.as_str()), "15"));
-            assert_eq!(*tracks, vec![crate::dialogs_motion::Track { joint: 0, index: 0, points: vec![(0, "10 mm".into()), (15, "-5 mm".into())] }]);
+            assert_eq!(
+                *tracks,
+                vec![crate::dialogs_motion::Track {
+                    joint: 0,
+                    index: 0,
+                    points: vec![(0, "10 mm".into()), (15, "-5 mm".into())],
+                    easings: Vec::new(),
+                    curves: Vec::new(),
+                }]
+            );
             (analysis.what, analysis.quantity) = (1, 1);
         }
         h.frames(4);

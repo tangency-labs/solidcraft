@@ -43,6 +43,18 @@ pub fn route(path: &str) -> WriteTo {
     }
 }
 
+/// A design save needs a persistent destination. Disk handles are resolved by
+/// the asynchronous writer, including handles recalled from IndexedDB.
+pub fn design_save_route(path: &str) -> Result<WriteTo, &'static str> {
+    let target = route(path);
+    let valid = match target {
+        WriteTo::Opfs => path.strip_prefix(OPFS_PREFIX).is_some_and(|name| !name.is_empty() && !name.contains('/')),
+        WriteTo::Disk | WriteTo::Download => true,
+        WriteTo::Memory => false,
+    };
+    if valid { Ok(route(path)) } else { Err("this browser cannot keep a design at that path; use Save As to choose a file") }
+}
+
 /// The engine path of the design `name` kept under handle `id`.
 pub fn path(id: &str, name: &str) -> String {
     format!("{PREFIX}{id}/{name}")
@@ -697,6 +709,20 @@ mod tests {
         assert_eq!(route("/upload/part.step"), WriteTo::Memory);
         // The temporary folder (a screenshot without a path, #7192) stays in memory.
         assert_eq!(route(&format!("{}/solidcraft-shot.png", solidcraft_engine::io::vfs::BROWSER_TEMP)), WriteTo::Memory);
+    }
+
+    #[test]
+    fn design_saves_require_persistent_routes() {
+        for path in ["/x/y.sc", "/upload/part.sc", "/tmp/script.sc", "/disk/", "/disk/id/folder/part.sc", "/opfs/folder/part.sc", "/opfs/"] {
+            assert!(design_save_route(path).is_err(), "{path}");
+        }
+        for (path, target) in [("/opfs/part.sc", WriteTo::Opfs), ("/downloads/part.sc", WriteTo::Download), ("/disk/18f-2a/part.sc", WriteTo::Disk)] {
+            assert_eq!(design_save_route(path), Ok(target));
+        }
+        // The disk writer must still check whether a syntactically valid handle
+        // is actually remembered. Do not reject handles just because they have
+        // not yet been recalled from IndexedDB.
+        assert_eq!(design_save_route("/disk/unknown/part.sc"), Ok(WriteTo::Disk));
     }
 
     #[test]
