@@ -1164,28 +1164,51 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             }
         }
     }
-    // A slice: an arrow from its middle to a wall drags its thickness; both walls move, the
-    // slab staying centred on the plane.
-    if let Some(t) = slice
+    // A slice: a dimension arrow beside the Distance arrow, from wall to wall, drags its
+    // thickness; both walls move, the slab staying centred on the plane.
+    if let Some(t_mm) = slice
         && let Some((centre, n)) = crate::dialogs::section_shown(app, d)
-        && let Some(cs) = proj.to_screen(centre)
+        && let (Some(cs), Some(cn)) = (proj.to_screen(centre), proj.to_screen(centre + n))
+        && (cn - cs).length() > 1e-3
     {
-        let half = t / 2.0;
-        let mut text = format!("{half} mm");
-        let before = text.clone();
-        let id = egui::Id::unique("sc_slice_thickness");
-        let tip = drag_arrow(&app.session.doc, ui, painter, proj, centre, cs, n, half, false, id, half_height, 0.0, decimals, &mut text);
-        if text != before
-            && let Ok(h) = crate::length_input::eval(&app.session.doc, &text, ValueKind::Length)
-            && h.is_finite()
-            && let Kind::Section { thickness, .. } = &mut d.kind
-        {
-            let s = format!("{:.4}", (2.0 * h).max(0.0));
-            let s = s.trim_end_matches('0').trim_end_matches('.');
-            *thickness = format!("{} mm", if s.is_empty() { "0" } else { s });
-        }
-        if let Some(tip) = tip {
-            handles.push(arrow_grab(cs, tip));
+        // Just above the Distance arrow: shifted square to it on screen, upwards.
+        let along_n = (cn - cs) / (cn - cs).length();
+        let side = vec2(-along_n.y, along_n.x);
+        let side = (if side.y > 0.0 { -side } else { side }) * 22.0;
+        // At least 20 points either side, so a thin slice's arrow can still be grabbed.
+        let min = 20.0 * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
+        let half = (t_mm / 2.0).max(min);
+        if let (Some(a), Some(b)) = (proj.to_screen(centre + n * half), proj.to_screen(centre - n * half)) {
+            let (a, b) = (a + side, b + side);
+            let id = egui::Id::unique("sc_slice_thickness");
+            let area = egui::Rect::from_two_pos(a, b).expand(8.0);
+            let on_handle = ui.input(|i| i.pointer.hover_pos()).is_some_and(crate::place_gizmo::drawn_at);
+            let r = ui.interact(if on_handle { egui::Rect::NOTHING } else { area }, id, egui::Sense::DRAG);
+            if r.dragged()
+                && let Some(p) = r.interact_pointer_pos()
+                && let Some(v) = along(proj, p - side, centre, n)
+            {
+                crate::tool_modifiers::set_manipulator_dragging(true);
+                let step = snap_step(half_height);
+                let thick = 2.0 * v.abs();
+                let thick = if crate::tool_modifiers::manipulator_free() { thick } else { (thick / step).round() * step };
+                if let Kind::Section { thickness, .. } = &mut d.kind {
+                    let s = format!("{:.4}", thick.max(0.0));
+                    let s = s.trim_end_matches('0').trim_end_matches('.');
+                    *thickness = format!("{} mm", if s.is_empty() { "0" } else { s });
+                }
+            }
+            let ink = if r.hovered() || r.dragged() { t.accent } else { t.manipulator };
+            painter.line_segment([a, b], Stroke::new(2.0, ink));
+            for (tip, from) in [(a, b), (b, a)] {
+                let dir = tip - from;
+                if dir.length() > 1e-3 {
+                    let dir = dir / dir.length();
+                    let across = vec2(-dir.y, dir.x) * 5.0;
+                    painter.add(egui::Shape::convex_polygon(vec![tip, tip - dir * 10.0 + across, tip - dir * 10.0 - across], ink, Stroke::NONE));
+                }
+            }
+            handles.push(area);
         }
     }
     // Holes: the depth arrow points into the material (empty depth: through all); the
