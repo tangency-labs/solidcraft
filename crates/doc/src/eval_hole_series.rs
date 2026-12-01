@@ -261,7 +261,7 @@ fn plan_stages(
                 plan.missed += 1;
                 continue;
             };
-            let built = hole_tools_and_prisms(vals, &solo, &entry, axis.dir, &diameter, &stage.depth, &stage.hole, false, &[])?;
+            let built = hole_tools_and_prisms(vals, &solo, &entry, axis.dir, &diameter, &stage.depth, &stage.hole, None, false, &[])?;
             let prefix = format!("s{k}:{}", axis.role);
             plan.tools.extend(built.into_iter().map(|(tool, _)| tool.with_part_prefix(Some(prefix.as_str()))));
             plan.entries.push((entry, axis.dir));
@@ -281,6 +281,7 @@ fn stage_feature(f: &Feature, stage: &crate::HoleSeriesStage) -> Feature {
             diameter: stage.diameter.clone(),
             depth: stage.depth.clone(),
             hole: stage.hole.clone(),
+            far: None,
             points: None,
             thread: stage.thread.clone(),
             auto_thread_diameter: stage.auto_thread_diameter,

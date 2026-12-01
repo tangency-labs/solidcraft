@@ -136,9 +136,9 @@ fn the_picked_faces_are_face_points_and_move_with_the_feature() {
     let m = [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0, 1.0]];
     k.transform_geometry(&m);
     let moved = k.face_points();
-    assert_eq!(moved[0], crate::apply_point(&m, solidcore_record::Vec3::new(5.0, 0.0, 1.0)));
-    assert_eq!(moved[1], crate::apply_point(&m, solidcore_record::Vec3::new(45.0, 0.0, 1.0)));
-    assert_ne!(moved[0], solidcore_record::Vec3::new(5.0, 0.0, 1.0));
+    assert_eq!(moved[0], crate::apply_point(&m, solidcraft_kernel::api::Vec3::new(5.0, 0.0, 1.0)));
+    assert_eq!(moved[1], crate::apply_point(&m, solidcraft_kernel::api::Vec3::new(45.0, 0.0, 1.0)));
+    assert_ne!(moved[0], solidcraft_kernel::api::Vec3::new(5.0, 0.0, 1.0));
     // Sketch points pick no face.
     assert!(kind(sketch_series()).face_points().is_empty());
 }

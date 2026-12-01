@@ -1,8 +1,8 @@
 use std::f64::consts::PI;
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_kernel::PointClass;
+use solidcraft_kernel::api::Vec3;
 
 use crate::Session;
 

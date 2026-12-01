@@ -373,8 +373,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
 mod tests {
     use super::*;
     use crate::Services;
-    use solidcore_record::Vec3;
     use solidcraft_engine::Session;
+    use solidcraft_kernel::api::Vec3;
 
     fn new_app() -> SolveApp {
         SolveApp::new(Session::default(), Services::default())
