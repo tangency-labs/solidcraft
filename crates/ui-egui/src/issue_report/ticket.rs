@@ -675,13 +675,14 @@ fn attachments(app: &SolveApp, draft: &mut Draft, ticket: &mut TicketDraft, ui: 
     note(ui, "report.image_note", tr!("report.image_note"));
     let mut removed = None;
     for (i, (name, bytes)) in ticket.images.iter().enumerate() {
+        // The button first: the name after it wraps in what is left of the row.
         ui.horizontal(|ui| {
-            note(ui, "report.image_file", &tr!("report.design_file", name = name, size = &payload::size_text(bytes.len())));
             let r = ui_kit::button(ui, tr!("report.image_remove"), ui_kit::Button::Enabled(app.tickets.sending.is_none()));
             crate::scenario::publish_target(&format!("report:image_remove:{i}"), r.rect);
             if r.clicked() {
                 removed = Some(i);
             }
+            note(ui, "report.image_file", &tr!("report.design_file", name = name, size = &payload::size_text(bytes.len())));
         });
     }
     if let Some(i) = removed {

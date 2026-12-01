@@ -3799,6 +3799,19 @@ mod tests {
         big.resize(payload::MAX_IMAGE_BYTES + 1, 0);
         ticket::attach_image(&mut app, &file("huge.png", &big));
         let _ = std::fs::remove_dir_all(&dir);
+        if let Ok(path) = std::env::var("SOLIDCRAFT_REPORT_IMAGE_EVIDENCE") {
+            let ctx = crate::fonts::test_context();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 1400.0));
+            let mut textures = Default::default();
+            for frame in 0..6 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| show(&mut app, ui.ctx()));
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if frame == 5 {
+                    crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures).save(&path).unwrap();
+                }
+            }
+        }
 
         // Sent as they are, as screenshots, with the consent saying so even with the view's own
         // screenshot unticked.
