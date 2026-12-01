@@ -29,13 +29,16 @@ pub fn dome_wall_net(
     normal: Vec3,
     apex: Point3,
 ) -> (Vec<Point3>, Vec<f64>) {
-    let mut net = Vec::with_capacity(points.len() * 3);
-    let mut net_weights = Vec::with_capacity(points.len() * 3);
-    for (i, &p) in points.iter().enumerate() {
-        let w = weights.get(i).copied().unwrap_or(1.0);
-        net.extend([p, p + normal * (apex - p).dot(normal), apex]);
-        net_weights.extend([w, w * FRAC_1_SQRT_2, w]);
-    }
+    let net = points
+        .iter()
+        .flat_map(|&p| [p, p + normal * (apex - p).dot(normal), apex])
+        .collect();
+    let net_weights = (0..points.len())
+        .flat_map(|i| {
+            let w = weights.get(i).copied().unwrap_or(1.0);
+            [w, w * FRAC_1_SQRT_2, w]
+        })
+        .collect();
     (net, net_weights)
 }
 
