@@ -7,6 +7,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
+use solidcraft_doc::motion::StudyEasing;
 use solidcraft_geom::Vec3Geom as _;
 
 use super::check::{located, whole};
@@ -539,8 +540,55 @@ fn study_steps<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error>
         .ok_or_else(|| D::Error::custom(whole("`steps` must be 1…100000")))
 }
 
+/// Parse `easings` and `curves` segment arrays on one study key, shared with `cmd/motion.rs`.
+pub(crate) fn parse_study_segments(key: &Value, seg_count: usize) -> Result<(Vec<StudyEasing>, Vec<Option<String>>), String> {
+    let easings = match key.get("easings") {
+        None => Vec::new(),
+        Some(v) => {
+            let list = v.as_array().ok_or("`easings` must be a list of segment easings")?;
+            if list.len() > seg_count {
+                return Err(format!("`easings` has more entries ({}) than segments ({seg_count})", list.len()));
+            }
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                let easing = serde_json::from_value::<StudyEasing>(item.clone())
+                    .map_err(|_| "each easing must be `linear`, `ease_in`, `ease_out`, `ease_in_out`, or `step`".to_string())?;
+                out.push(easing);
+            }
+            out
+        }
+    };
+    let curves = match key.get("curves") {
+        None => Vec::new(),
+        Some(v) => {
+            let list = v.as_array().ok_or("`curves` must be a list of segment formula expressions")?;
+            if list.len() > seg_count {
+                return Err(format!("`curves` has more entries ({}) than segments ({seg_count})", list.len()));
+            }
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                match item {
+                    Value::Null => out.push(None),
+                    Value::String(s) => out.push(Some(s.clone())),
+                    _ => return Err("each segment curve must be a formula string or null".into()),
+                }
+            }
+            out
+        }
+    };
+    if (!easings.is_empty() || !curves.is_empty())
+        && let Some(points) = key.get("points").and_then(Value::as_array)
+    {
+        let steps: Vec<f64> = points.iter().filter_map(|pt| pt.get(0).and_then(Value::as_f64)).collect();
+        if steps.len() == points.len() && steps.windows(2).any(|w| w[1] <= w[0]) {
+            return Err("a key with `easings` or `curves` must list `points` in strictly increasing step order".into());
+        }
+    }
+    Ok((easings, curves))
+}
+
 /// Why the handler refuses `key`'s shape before looking at the design: its joint, value index,
-/// points and values, with the handler's messages.
+/// points and values, and optional segment easings/curves, with the handler's messages.
 fn study_key_problem(key: &Value) -> Option<String> {
     if !matches!(key.get("joint"), Some(Value::Number(_) | Value::String(_))) {
         return Some("`joint` must be an id or a name".into());
@@ -569,7 +617,18 @@ fn study_key_problem(key: &Value) -> Option<String> {
             return Some(format!("a joint value {}", crate::params::expr_problem(Some(value))));
         }
     }
-    None
+    if let Some(exprs) = key.get("expressions") {
+        let Some(arr) = exprs.as_array() else {
+            return Some("a key's `expressions` must be a list".into());
+        };
+        if arr.len() != points.len() {
+            return Some("a key's `expressions` must match `points` in length".into());
+        }
+        if !arr.iter().all(|e| matches!(e, Value::Null | Value::String(_))) {
+            return Some("each entry in `expressions` must be a string or null".into());
+        }
+    }
+    parse_study_segments(key, points.len().saturating_sub(1)).err()
 }
 
 /// `keys`: a list of at most 1000 keys, each checked as [`study_key_problem`] says. Given, `null`
@@ -593,7 +652,7 @@ fn study_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Value>>, D::
 fn study_keys_schema(_: &mut SchemaGenerator) -> Schema {
     let number = json!({"type": "number", "exclusiveMinimum": -MAX_POINT_MAGNITUDE, "exclusiveMaximum": MAX_POINT_MAGNITUDE});
     json_schema!({
-        "description": "The study's keys, replacing any it has (at most 1000). Each drives one value of one joint: `joint` by id or name, `index` the value (0 for a revolute's angle; default 0), and `points` as [step, value] pairs (1 to 10 000), a value being degrees for an angle and mm for a distance, or an expression (parameter expressions are stored and re-evaluated on parameter and configuration changes).",
+        "description": "The study's keys, replacing any it has (at most 1000). Each drives one value of one joint: `joint` by id or name, `index` the value (0 for a revolute's angle; default 0), `points` as [step, value] pairs (1 to 10 000), a value being degrees for an angle and mm for a distance, or an expression (parameter expressions are stored and re-evaluated on parameter and configuration changes), and optional parallel `expressions` (`null` for plain numbers) so `motion.list` keys round-trip unchanged.",
         "type": "array",
         "maxItems": MAX_STUDY_KEYS,
         "items": {
@@ -614,9 +673,35 @@ fn study_keys_schema(_: &mut SchemaGenerator) -> Schema {
                             {"anyOf": [number, {"type": "string"}]}
                         ]
                     }
+                },
+                "expressions": {
+                    "description": "Optional expressions parallel to `points` (`null` for a plain number), matching `motion.list` so listed keys round-trip unchanged.",
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_KEY_POINTS,
+                    "items": {"type": ["string", "null"]}
+                },
+                "easings": {
+                    "description": "Per-segment easing curves parallel to consecutive point intervals: `linear` (default), `ease_in`, `ease_out`, `ease_in_out`, or `step`. Requires `points` in strictly increasing step order when non-empty.",
+                    "type": "array",
+                    "maxItems": MAX_KEY_POINTS,
+                    "items": {"enum": ["linear", "ease_in", "ease_out", "ease_in_out", "step"]}
+                },
+                "curves": {
+                    "description": "Per-segment formula expressions evaluated with local `step` and normalized `t` (`0..=1`) plus design parameters, or null to use the segment's easing. Requires `points` in strictly increasing step order when non-empty.",
+                    "type": "array",
+                    "maxItems": MAX_KEY_POINTS,
+                    "items": {"anyOf": [{"type": "null"}, {"type": "string"}]}
                 }
             }
         }
+    })
+}
+
+fn study_easings_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array",
+        "items": {"enum": ["linear", "ease_in", "ease_out", "ease_in_out", "step"]}
     })
 }
 
@@ -629,6 +714,11 @@ pub struct MotionStudySaved {
     pub steps: u32,
     /// How many keys it has.
     pub keys: usize,
+    /// One for each key that asks a joint value for more than its limits allow (how many of its
+    /// points do, and the furthest): playing the study holds the value at the limit. Left out
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -678,6 +768,15 @@ pub struct MotionStudyKeyInfo {
     /// Left out when no point of this key follows an expression.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expressions: Vec<Option<String>>,
+    /// Per-segment easing (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `step`). Left out when
+    /// every segment is `linear`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(schema_with = "study_easings_schema")]
+    pub easings: Vec<StudyEasing>,
+    /// Per-segment `step`/`t` formula expressions (`null` where easing is used). Left out when no
+    /// segment uses a curve formula.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curves: Vec<Option<String>>,
 }
 
 /// What `motion.delete` returns.
@@ -697,16 +796,17 @@ pub struct MotionStudyDeleted {
 // the handler's to check.
 
 /// Make an exploded view: occurrences moved apart, shown with `explode.show`. The design keeps
-/// its placements. One undo step. With `moves`, each occurrence moves as given; without, every
-/// top-level occurrence is pushed away from the assembly's centre by `scale` times its offset.
+/// its placements. One undo step. With `moves`, each occurrence moves as given; otherwise,
+/// occupied groups immediately below the common enclosing occurrence move away from their
+/// mean centre by `scale` times their offset.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExplodeCreateKeys {
     /// The view's name. Default: "Exploded View" and the first number no view's name has.
     #[serde(default)]
     pub name: Option<String>,
-    /// For the automatic view: how far each occurrence is pushed away from the assembly's
-    /// centre, as a multiple of its offset from it (a number from -100 to 100). Default: 1.
+    /// For the automatic view: how far each occupied sibling group moves away from their
+    /// mean centre, as a multiple of its offset (a number from -100 to 100). Default: 1.
     /// Not read, and so not checked, when `moves` is given.
     #[serde(default, deserialize_with = "explode_scale", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "explode_scale_schema")]
@@ -759,7 +859,7 @@ fn explode_scale<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Erro
 
 fn explode_scale_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "For the automatic view: how far each occurrence is pushed away from the assembly's centre, as a multiple of its offset from it (a number from -100 to 100). Default: 1. Not read, and so not checked, when `moves` is given.",
+        "description": "For the automatic view: how far each occupied sibling group moves away from their mean centre, as a multiple of its offset (a number from -100 to 100). Default: 1. Not read, and so not checked, when `moves` is given.",
         "type": "number",
         "minimum": -100,
         "maximum": 100

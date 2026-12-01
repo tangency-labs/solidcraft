@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn each_body_reads_back_at_its_own_tolerance_in_order() {
         let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
-        let own = bx.record().tolerance;
+        let own = bx.tolerance();
         let mut record = crate::box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 5.0)).unwrap().record().clone();
         record.edges.first_mut().unwrap().tolerance = 0.3;
         let loose = crate::Body::from_record(record).unwrap();

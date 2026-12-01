@@ -13,6 +13,7 @@
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
+use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
     planar_regions_boolean, prism_equivalent, prism_section, region_area, Contour, FillFailure,
@@ -608,6 +609,60 @@ fn ellipse(c: Vec2, a: f64, b: f64) -> Loop2 {
             })
             .collect(),
     }
+}
+
+/// #19690: a 20 x 10 plate at (1, 1) with a half-disc notch of radius 2 in its bottom edge, and
+/// a cubic `d` = 1.76207e-5 long between the notch's end and a vertex of the edge, as a notch
+/// whose wall passes a hair from a spline outline's seam leaves. At the sheet body's own
+/// tolerance, 7.888224e-5 (ten times it is 45 times `d`), the region crossed with a larger
+/// rectangle is the plate less the notch, 200 - 2 pi; the cubic's own bulge, `d^2 / 20`, is
+/// finer than that tolerance. Before, the cubic was split off the outline as a loop of its own
+/// and the boolean refused it.
+#[test]
+fn an_outline_with_a_segment_shorter_than_the_tolerance_crosses_a_region() {
+    all_fixes();
+    let d = 1.762_07e-5;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let (x, y) = (12.0, 1.0);
+    let notched = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                line(v(1.0, 1.0), v(8.0, 1.0)),
+                Seg2::Arc {
+                    center: v(10.0, 1.0),
+                    radius: 2.0,
+                    start: PI,
+                    sweep: -PI,
+                },
+                Seg2::Cubic {
+                    p0: v(x, y),
+                    p1: v(x + d / 3.0, y + d / 10.0),
+                    p2: v(x + d * 2.0 / 3.0, y + d / 10.0),
+                    p3: v(x + d, y),
+                },
+                line(v(x + d, y), v(21.0, 1.0)),
+                line(v(21.0, 1.0), v(21.0, 11.0)),
+                line(v(21.0, 11.0), v(1.0, 11.0)),
+                line(v(1.0, 11.0), v(1.0, 1.0)),
+            ],
+        },
+        holes: vec![],
+    };
+    let panel = rectangle(Vec2::ZERO, v(22.0, 12.0));
+    let exact = 200.0 - 2.0 * PI;
+    let out = planar_regions_boolean(
+        std::slice::from_ref(&notched),
+        std::slice::from_ref(&panel),
+        BooleanOp::Intersect,
+        7.888_224e-5,
+    )
+    .unwrap();
+    assert!(out.len() == 1 && out[0].holes.is_empty(), "{out:?}");
+    assert!(
+        (area(&out[0]) - exact).abs() < 1e-9,
+        "{} vs {exact}",
+        area(&out[0])
+    );
 }
 
 #[test]
@@ -2560,6 +2615,61 @@ fn a_channel_is_filled_in_the_records_types_and_a_refusal_comes_back_with_its_fi
     // input the kernel refuses stays an error
     assert!(matches!(
         fill_channel(&left, &[], None, &options(Contour::Flat)),
+        Err(Error::Refused { .. })
+    ));
+}
+
+/// Two rods of radius 5 touching, in the record's types: the walls cut back to the line y = 5
+/// touching both (their tops), each a quarter circle down to where they touch, filled flat to
+/// the 10 × 5 rectangle less two quarter discs; a face as deep as the root is refused as a value
+/// with the depth that builds; two lines stay an input error.
+#[test]
+fn bridged_walls_come_back_in_the_record_types_and_fill() {
+    let round = |x: f64| Seg2::Arc {
+        center: v(x, 0.0),
+        radius: 5.0,
+        start: 0.0,
+        sweep: TAU,
+    };
+    let up = v(0.0, 1.0);
+    let b = bridge_walls(&round(-5.0), &round(5.0), up, 0.0)
+        .unwrap()
+        .unwrap();
+    assert!(
+        dist(b.toes[0], v(-5.0, 5.0)) < 1e-9 && dist(b.toes[1], v(5.0, 5.0)) < 1e-9,
+        "{b:?}"
+    );
+    assert!(
+        (b.depth - 5.0).abs() < 1e-9 && dist(b.normal, up) < 1e-12,
+        "{b:?}"
+    );
+    let options = FillOptions {
+        face: Contour::Flat,
+        second_face: None,
+        depth: None,
+    };
+    let filled = fill_channel(&b.left, &b.right, None, &options)
+        .unwrap()
+        .unwrap();
+    let want = 50.0 - 2.0 * 25.0 * PI / 4.0;
+    assert!(
+        (area(&filled.region) - want).abs() <= 1e-6,
+        "{}",
+        area(&filled.region)
+    );
+    let refusal = bridge_walls(&round(-5.0), &round(5.0), up, 5.0)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(refusal.why, FillFailure::FaceBelowRoot { .. }) && refusal.fit.is_some(),
+        "{refusal:?}"
+    );
+    let line = |x: f64| Seg2::Line {
+        a: v(x, 5.0),
+        b: v(x, 0.0),
+    };
+    assert!(matches!(
+        bridge_walls(&line(-1.0), &line(1.0), up, 0.0),
         Err(Error::Refused { .. })
     ));
 }

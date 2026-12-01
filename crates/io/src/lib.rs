@@ -50,6 +50,7 @@ pub use design::ShownBody;
 pub use design::SignatureSource;
 pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
+pub use design::design_content_sha256;
 pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
@@ -60,6 +61,9 @@ pub use design::read_container_bytes;
 pub use design::read_design_file;
 pub use design::read_design_file_once;
 pub use design::read_design_geometry;
+pub use design::read_design_link_paths;
+pub use design::read_design_link_paths_bytes;
+pub use design::read_design_link_paths_file;
 pub use design::read_design_preview;
 pub use design::read_design_provenance;
 pub use design::read_design_provenance_chain;
@@ -74,6 +78,7 @@ pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
 pub use design::sheet_views;
+pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
 pub use design::write_design_container;
 pub use design::write_design_container_as_is;
@@ -280,12 +285,13 @@ pub use kicad_in::parse_kicad_board;
 pub use kicad_in::parse_kicad_board_with;
 pub use kicad_in::read_kicad;
 mod obj;
-pub use mjcf::{MjcfPackage, mjcf};
+pub use mjcf::{MjcfOptions, MjcfPackage, mjcf, mjcf_with};
 pub use obj::read_obj;
 pub use sdf::SdfDecal;
 pub use sdf::SdfOptions;
 pub use sdf::SdfPackage;
 pub use sdf::sdf_model;
+pub use sdf::sdf_robot;
 pub use threemf::MAX_3MF_BYTES;
 pub use threemf::MeshObject;
 pub use threemf::model_xml;
@@ -474,7 +480,7 @@ fn placeholder_name(n: &str) -> bool {
 /// not made unique here: the Import feature numbers repeats, as for any import.
 pub fn flat_body_names(imp: &solidcraft_kernel::StepImport, chosen: &[String]) -> Vec<String> {
     // One root product is the import itself (its component); several are parts of it.
-    let below_root = usize::from(imp.tree.len() == 1);
+    let below_root = usize::from(imp.report.single_root);
     imp.bodies
         .iter()
         .enumerate()
@@ -513,10 +519,10 @@ pub struct StepFeature {
 }
 
 /// Bytes the encoding detector sees at most: the lines with 8-bit bytes in the strings that are
-/// not UTF-8, which in a STEP or IGES file are names and descriptions.
+/// not UTF-8, which in a STEP file are names and descriptions.
 const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
 
-/// STEP or IGES bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
+/// STEP bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
 /// legacy encoding instead of Part 21 escapes (GBK from Chinese vendors, Shift_JIS from Japanese
 /// ones), so a name reads `圆角` rather than U+FFFD noise (#2344). The syntax itself is ASCII in
 /// every such encoding. The file is decoded string by string ([`step_pieces`]), and the legacy
@@ -531,7 +537,7 @@ const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
 ///   string that the legacy encoding cannot read shows that the file mixes encodings. Without
 ///   one, every string reads in the legacy encoding, as before. With one, a string stays UTF-8
 ///   when it has a three-byte character, as CJK text in UTF-8 has and chance UTF-8 seldom has.
-fn step_text(bytes: &[u8]) -> String {
+pub fn step_text(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
@@ -568,12 +574,48 @@ fn step_text(bytes: &[u8]) -> String {
     text
 }
 
+/// Guess from the same data columns the IGES parser joins. A code point may be split by a
+/// card's sequence number and newline. Decoding the physical file would count those as text.
+fn iges_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    if std::str::from_utf8(bytes).is_ok() {
+        return encoding_rs::UTF_8;
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    let mut sample = 0;
+    for line in bytes.split(|b| *b == b'\n') {
+        let data = match line.get(72) {
+            Some(b'G' | b'D') => &line[..72],
+            Some(b'P') => &line[..64],
+            Some(b'T') => break,
+            _ => continue,
+        };
+        detector.feed(data, false);
+        if !data.is_ascii() {
+            sample += data.len();
+        }
+        if sample >= ENCODING_SAMPLE_BYTES {
+            let guess = detector.guess(None, true);
+            if guess != encoding_rs::UTF_8 {
+                return guess;
+            }
+            // Keep validating UTF-8 in case a later name needs the legacy decoder.
+            sample = 0;
+        }
+    }
+    detector.feed(&[], true);
+    detector.guess(None, true)
+}
+
+fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
+    let encoding = iges_encoding(bytes);
+    move |value| encoding.decode_without_bom_handling(value).0.into_owned()
+}
+
 /// `bytes` cut so that each quoted string (with its quotes) and each `/* */` comment is a piece
 /// of its own; the pieces put together are `bytes`. A `''` inside a string is a quote, and an
 /// unclosed string or comment runs to the end. No byte of a GBK, GB18030, Big5, Shift_JIS, EUC or
 /// UTF-8 character outside ASCII is `'`, `/` or `*`, so the cuts fall between characters. This
-/// only cuts the bytes for decoding; the STEP reader parses the text. IGES strings are not quoted
-/// (`12HJane O'Brien`), so an IGES file gets coarser pieces, down to one for the whole file.
+/// only cuts the bytes for decoding; the STEP reader parses the text.
 fn step_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = bytes;
     std::iter::from_fn(move || {
@@ -622,6 +664,11 @@ pub enum StepReader {
 }
 
 impl StepReader {
+    /// Whether this reader can select one body occurrence from this kind of file.
+    pub fn supports_body_selection(self, file: &str) -> bool {
+        self == Self::SolidCraft && is_step_path(file) && !is_iges_path(file) && !is_native_cad_path(file)
+    }
+
     /// `solidcraft` or `cadmpeg` (any case); `None` for anything else.
     pub fn parse(s: &str) -> Option<StepReader> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -639,6 +686,22 @@ pub fn step_import_feature_named(bytes: &[u8], file: &str, names: StepNames) -> 
 
 /// [`step_import_feature_named`], a STEP, IGES, FreeCAD or Rhino file read by `reader`.
 pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, reader: StepReader) -> Result<StepFeature> {
+    step_import_feature_selection(bytes, file, names, reader, None)
+}
+
+/// [`step_import_feature_read`] reading only the body occurrence `body_index` names, when one is
+/// given (see [`solidcraft_kernel::step_import_selection_shared`]). Only a STEP file read by
+/// SolidCraft's own reader can be selected from.
+pub fn step_import_feature_selection(
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    reader: StepReader,
+    body_index: Option<usize>,
+) -> Result<StepFeature> {
+    if body_index.is_some() && !reader.supports_body_selection(file) {
+        return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
+    }
     let _span = solidcraft_profile::span("import", "step_import_feature_named");
     limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
     if reader == StepReader::Cadmpeg && is_iges_path(file) {
@@ -654,15 +717,16 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
     // are restated as STEP (the feature keeps that STEP text).
     let (text, iges_warnings) = if is_native_cad_path(file) {
         native_cad_to_step(bytes, file).map_err(IoError::Invalid)?
+    } else if is_iges_path(file) {
+        solidcraft_kernel::iges_to_step_bytes(bytes, &iges_decoder(bytes)).map_err(IoError::Invalid)?
     } else {
-        let text = step_text(bytes);
-        if is_iges_path(file) { solidcraft_kernel::iges_to_step(&text).map_err(IoError::Invalid)? } else { (text, Vec::new()) }
+        (step_text(bytes), Vec::new())
     };
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
     // limit applies to the design that is saved, which refuses it there.
     design::check_step_importable(&text)?;
-    let imp = solidcraft_kernel::step_import_shared(&text)?;
+    let imp = solidcraft_kernel::step_import_selection_shared(&text, body_index)?;
     let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -677,6 +741,7 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     // The root product's name; else the only body's name; else the file name.
     let name = match (imp.tree.as_slice(), body_names.as_slice()) {
+        _ if body_index.is_some() && !imp.report.single_root => stem,
         ([root], _) if !generic_name(&root.name) => root.name.clone(),
         (_, [only]) if !generic_name(only) => only.clone(),
         _ => stem,
@@ -686,7 +751,14 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
         name,
         body_names,
         invisible,
-        kind: solidcraft_doc::FeatureKind::Import { file: file_name, step: text.into(), components: imp.tree.clone(), skip, records: None },
+        kind: solidcraft_doc::FeatureKind::Import {
+            file: file_name,
+            step: text.into(),
+            components: imp.tree.clone(),
+            skip,
+            records: None,
+            body_index,
+        },
         warnings: iges_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
         import: imp,
     })
@@ -776,6 +848,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
             components: imp.tree.clone(),
             skip,
             records: Some(solidcraft_kernel::SharedRecords::new(records)),
+            body_index: None,
         },
         warnings: decode_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
         import: imp,
@@ -815,6 +888,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
             components: imp.tree.clone(),
             skip: Vec::new(),
             records: Some(records),
+            body_index: None,
         },
         warnings: Vec::new(),
         import: imp,
@@ -2065,13 +2139,131 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<V
         let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
         p.bodies.push(ExportBody { name: b.name.clone(), body: framed.as_ref().unwrap_or(&b.body), color: b.body.color() });
     }
+    // An occurrence that has poses (`Assembly::poses`: a flexible occurrence of a linked
+    // subassembly, or an occurrence kept for one that is flexible in its linked design) shows
+    // the occurrences inside it where the poses say, and a product is one arrangement of its
+    // children: such an occurrence gets products of its own.
+    let mut posed = Posed::of(doc, &index);
     for o in doc.active_occurrences() {
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
+        let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
         if let Some(p) = products.get_mut(parent) {
             p.children.push((child, o.transform, o.name.clone()));
         }
     }
     Ok(solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes())
+}
+
+/// The products that the posed occurrences of a design need for themselves in a STEP assembly.
+struct Posed<'d> {
+    doc: &'d Document,
+    /// The product every occurrence of a component shares, by component.
+    index: &'d std::collections::HashMap<u64, usize>,
+    /// The occurrences placed in each component.
+    children: std::collections::HashMap<u64, Vec<&'d solidcraft_doc::Occurrence>>,
+    /// The occurrences that have poses, each with the inner occurrences it has them for.
+    poses: std::collections::HashMap<u64, std::collections::HashSet<u64>>,
+    /// The occurrences a pose says its copy is under (`PlacedPose::through`).
+    under: std::collections::HashSet<u64>,
+    /// Whether a component holds, at any depth, an occurrence a posed occurrence has a pose
+    /// for: found once for each pair.
+    holds: std::collections::HashMap<(u64, u64), bool>,
+    /// The product made for a component below the occurrences of a path that decide how it
+    /// is arranged there.
+    made: std::collections::HashMap<(u64, Vec<u64>), usize>,
+}
+
+impl<'d> Posed<'d> {
+    /// What `doc`'s poses say, looked up once: the occurrences that have poses, with the inner
+    /// occurrences they are for, and the occurrences a copy is under. The occurrences by parent are
+    /// listed only when there is a pose, so a design without one pays for no more than this.
+    fn of(doc: &'d Document, index: &'d std::collections::HashMap<u64, usize>) -> Self {
+        let mut poses: std::collections::HashMap<u64, std::collections::HashSet<u64>> = std::collections::HashMap::new();
+        let mut under = std::collections::HashSet::new();
+        for pose in &doc.assembly.poses {
+            poses.entry(pose.occurrence).or_default().insert(pose.inner);
+            under.extend(pose.through.iter().copied());
+        }
+        let mut children: std::collections::HashMap<u64, Vec<&solidcraft_doc::Occurrence>> = std::collections::HashMap::new();
+        if !poses.is_empty() {
+            for o in &doc.occurrences {
+                children.entry(o.parent).or_default().push(o);
+            }
+        }
+        Posed { doc, index, children, poses, under, holds: Default::default(), made: Default::default() }
+    }
+
+    /// Whether `component` holds, at any depth, an occurrence that `posed` has a pose for.
+    /// `depth` ends a walk of occurrences that lead back to themselves, and is no part of what
+    /// is remembered. It cuts an answer short only where a component lies `MAX_PLACEMENT_DEPTH`
+    /// levels below `component`, so deeper than that below the design, and
+    /// `step_export_products` refuses an assembly that deep: no file is written from a cut
+    /// answer. Remembered for each depth, what one level of [`Self::product`] found below it
+    /// would be looked for again at the next level.
+    fn holds(&mut self, component: u64, posed: u64, depth: usize) -> bool {
+        if let Some(known) = self.holds.get(&(component, posed)) {
+            return *known;
+        }
+        let inner: Vec<(u64, u64)> = self.children.get(&component).into_iter().flatten().map(|x| (x.id, x.component)).collect();
+        let has = |poses: &Self, id: u64| poses.poses.get(&posed).is_some_and(|mine| mine.contains(&id));
+        let found =
+            depth < solidcraft_doc::MAX_PLACEMENT_DEPTH && inner.iter().any(|(id, below)| has(self, *id) || self.holds(*below, posed, depth + 1));
+        self.holds.insert((component, posed), found);
+        found
+    }
+
+    /// The product for `component` at the end of `path`: occurrence ids from the outermost
+    /// posed occurrence above it down to the occurrence that shows it. The product every
+    /// occurrence shares when no occurrence of the path has a pose inside it, else one of its
+    /// own with its children where the world shows them along that path
+    /// ([`Document::posed_local`]), made once for the occurrences of the path that decide that.
+    fn product<'a>(&mut self, products: &mut Vec<solidcraft_kernel::ExportProduct<'a>>, component: u64, path: &[u64], depth: usize) -> Result<usize> {
+        let lost = || IoError::Invalid("the design's occurrences do not lead from one to the next".into());
+        let shared = *self.index.get(&component).ok_or_else(lost)?;
+        if depth > solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            return Ok(shared);
+        }
+        let posed: Vec<u64> = path.iter().copied().filter(|id| self.poses.contains_key(id)).collect();
+        let matter: Vec<u64> = posed.into_iter().filter(|id| self.holds(component, *id, 0)).collect();
+        if matter.is_empty() {
+            return Ok(shared);
+        }
+        // What of the path decides the arrangement: the occurrences with poses inside this
+        // component, and the ones a pose says its copy is under.
+        let key: Vec<u64> = path.iter().copied().filter(|id| matter.contains(id) || self.under.contains(id)).collect();
+        if let Some(made) = self.made.get(&(component, key.clone())) {
+            return Ok(*made);
+        }
+        if products.len() >= solidcraft_doc::MAX_PLACEMENTS {
+            return Err(IoError::Invalid(
+                "the design has more posed arrangements than a STEP assembly can hold: make fewer occurrences flexible".into(),
+            ));
+        }
+        let (name, bodies) = {
+            let plain = products.get(shared).ok_or_else(lost)?;
+            let of =
+                matter.first().and_then(|posed| self.doc.occurrences.iter().find(|o| o.id == *posed)).map(|o| o.name.as_str()).unwrap_or_default();
+            let bodies = plain.bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: b.body, color: b.color }).collect();
+            (format!("{} ({of})", plain.name), bodies)
+        };
+        let at = products.len();
+        products.push(solidcraft_kernel::ExportProduct { name, bodies, children: Vec::new() });
+        self.made.insert((component, key), at);
+        let inner: Vec<&'d solidcraft_doc::Occurrence> = self.children.get(&component).cloned().unwrap_or_default();
+        let mut children = Vec::with_capacity(inner.len());
+        let mut below = path.to_vec();
+        for x in inner {
+            below.push(x.id);
+            let local = self.doc.posed_local(&below, x);
+            let child = self.product(products, x.component, &below, depth + 1)?;
+            below.pop();
+            children.push((child, local, x.name.clone()));
+        }
+        if let Some(product) = products.get_mut(at) {
+            product.children = children;
+        }
+        Ok(at)
+    }
 }
 
 /// Whether the bytes are an AutoCAD DWG: every DWG starts with its version (`AC1032`),
@@ -2098,6 +2290,13 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
         Ok(FileKind::Drawing) => IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()),
         _ => e.into(),
     })
+}
+
+/// A design an importer plugin wrote from a file the user chose. It is already in memory, so the
+/// limits for opening a design file (Preferences › General › Largest file to open) don't apply:
+/// opening a big file the user picked is never refused for its size.
+pub fn read_imported_design(bytes: &[u8]) -> Result<Document> {
+    limits::reading_back(|| read_design(bytes))
 }
 
 /// What a refused JSON save says, so a caller can offer a container instead.
@@ -3310,3 +3509,8 @@ mod tests {
         assert!(!xml.contains("ft:"));
     }
 }
+
+/// Shared compile-time input: `crates/io/src/native_cad/fixtures/bracket.FCStd`.
+pub const BRACKET_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket.FCStd");
+/// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket.FCStd`.
+pub const BRACKET_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket.FCStd");

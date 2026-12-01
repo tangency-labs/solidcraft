@@ -178,6 +178,12 @@ pub struct InsertStepKeys {
     /// other files): which reader reads it, `solidcraft` (the default) or `cadmpeg`.
     #[serde(default)]
     pub reader: Option<ReaderParam>,
+    /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader: import only the body
+    /// occurrence with this zero-based index, in the reader's order. A body that cannot be read
+    /// keeps its index, and each placement of a repeated part has an index of its own. An index
+    /// past the last, or a file or reader that cannot select, is refused. Default: every body.
+    #[serde(default)]
+    pub body_index: Option<usize>,
     /// Keep a STEP source link for Update Links (default true). False keeps an independent
     /// copy; without a disk path the web app keeps a copy.
     #[serde(default, deserialize_with = "link_key", skip_serializing_if = "Option::is_none")]
@@ -237,6 +243,7 @@ fn leave_unread(value: &mut Value) {
             "tolerance",
             "envelope",
             "link",
+            "body_index",
             "split_to_files",
             "split_folder",
             "overwrite",
@@ -381,6 +388,21 @@ pub struct StepInserted {
     /// With `split_to_files`: every `.sc` written, including `split_root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_files: Option<Vec<String>>,
+    /// The bodies that came in as open surfaces of their faces because no closed solid could be made
+    /// of them (they have no volume, so clearance and interference checks cannot see them), each with
+    /// why. Only when there are some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_bodies: Vec<SurfaceBody>,
+}
+
+/// A body of a STEP file that came in as open surfaces instead of a closed solid.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceBody {
+    /// The body's name, as the import names it (one of `bodies`, before the design numbers repeats).
+    pub name: String,
+    /// Why no solid could be made of it, as the import's warning says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[cfg(test)]
