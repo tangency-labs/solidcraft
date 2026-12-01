@@ -167,6 +167,56 @@ fn a_sketch_curve_in_the_viewport_offers_the_sketch_menu() {
     assert!(!editing.iter().any(|i| i.label == "Edit Sketch"), "{:?}", labels(&editing));
 }
 
+/// A right-click inside a finished sketch's closed shape (a profile) keeps Extrude and Revolve for
+/// that profile, and also offers the sketch's own entries, Edit Sketch and Redefine Sketch Plane
+/// among them (#22106).
+#[test]
+fn a_sketch_profile_in_the_viewport_offers_the_sketch_menu() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.world_state().unwrap().sketches.first().expect("the design has one sketch").feature;
+    app.run("select.set", json!({"items": [{"type": "profile", "sketch": sketch, "index": 0}]})).unwrap();
+    let items = context_menu::items(&app, &Target::Viewport);
+    let labels = items.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
+    // Extrude and Revolve act on the selected profile, as before, and appear once each.
+    assert_eq!(find(&items, "Extrude").id, "solid.extrude");
+    assert_eq!(find(&items, "Revolve").id, "solid.revolve");
+    assert_eq!(labels.iter().filter(|l| *l == "Extrude").count(), 1, "{labels:?}");
+    assert_eq!(labels.iter().filter(|l| *l == "Revolve").count(), 1, "{labels:?}");
+    let redefine = find(&items, "Redefine Sketch Plane");
+    assert_eq!(redefine.params, Some(json!({"sketch": sketch})));
+    let edit = find(&items, "Edit Sketch");
+    assert_eq!(edit.params, Some(json!({"sketch": sketch})));
+    assert!(edit.enabled);
+    context_menu::run_item(&mut app, &edit, pos2(0.0, 0.0));
+    assert_eq!(app.session.active_sketch, Some(sketch), "Edit Sketch opens the sketch whose profile was right-clicked");
+}
+
+/// With profiles of two sketches selected, the sketch entries follow the profile under the
+/// right-click, not the first one selected (#22106).
+#[test]
+fn a_profile_menu_with_two_sketches_selected_follows_the_profile_under_the_pointer() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, p0, p1) in [("First", [0, 0], [40, 30]), ("Second", [60, 0], [100, 30])] {
+        app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = |app: &SolveApp, name: &str| app.session.doc.features.iter().find(|f| f.name == name).unwrap().id;
+    let (first, second) = (id(&app, "First"), id(&app, "Second"));
+    let items = json!([{"type": "profile", "sketch": first, "index": 0}, {"type": "profile", "sketch": second, "index": 0}]);
+    app.run("select.set", json!({"items": items})).unwrap();
+    let edit_params = |app: &SolveApp| find(&context_menu::items(app, &Target::Viewport), "Edit Sketch").params;
+    // No profile under the pointer (the menu opened another way): the first selected one.
+    assert_eq!(edit_params(&app), Some(json!({"sketch": first})));
+    app.menu.profile_sketch = Some(second);
+    assert_eq!(edit_params(&app), Some(json!({"sketch": second})));
+    let redefine = find(&context_menu::items(&app, &Target::Viewport), "Redefine Sketch Plane");
+    assert_eq!(redefine.params, Some(json!({"sketch": second})));
+}
+
 #[test]
 fn brush_3d_from_the_context_menu_discards_an_untouched_empty_sketch() {
     let mut h = crate::scenario::Harness::new();
@@ -3157,7 +3207,8 @@ mod browser_rows {
 /// #8570: Insert Design lists the designs open in other tabs. One click inserts a saved one; one
 /// with unsaved changes inserts its saved file and says so; one never saved is greyed out, as there
 /// is no file to link. Browse… opens the file picker. Alone, or with the preference off, the
-/// button goes straight to the picker, as before.
+/// button goes straight to the picker, as before. A picked design opens Insert Design's options
+/// panel, whose OK inserts it.
 #[test]
 fn insert_design_offers_the_other_open_designs_then_browse() {
     let mut h = crate::scenario::Harness::new();
@@ -3172,12 +3223,20 @@ fn insert_design_offers_the_other_open_designs_then_browse() {
     };
     let linked = |app: &SolveApp, file: &str| app.session.doc.links.values().filter(|l| l.path.ends_with(file)).count();
     let menu_open = |app: &SolveApp| app.viewport.context_menu.is_some() && app.menu.target == Target::InsertDesign;
+    // A picked design opens Insert Design's options panel; its OK inserts it.
+    let ok = |h: &mut crate::scenario::Harness| {
+        h.frames(2);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::InsertDesign(_))), "the options panel");
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        assert!(h.app.dialog.is_none(), "OK closes the panel: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    };
 
     // Alone: the picker, as before.
     h.step(&json!({"choose_file": "none.solidcraft"})).unwrap();
     h.app.start("component.insert_design");
     assert!(!menu_open(&h.app));
     h.frames(3);
+    ok(&mut h);
     // The picked file is read beside the window (#11593); `run` refuses until that is done (#14390).
     h.settle();
     context_menu::close(&mut h.app);
@@ -3212,11 +3271,16 @@ fn insert_design_offers_the_other_open_designs_then_browse() {
 
     // Each is read beside the window, as a file picked under Browse… is (#11593).
     act(&mut h.app, &Target::InsertDesign, &names[0]);
+    h.frames(2);
+    // The panel's OK, run here so the read is caught before a frame finishes it.
+    let Some(crate::dialogs::Kind::InsertDesign(panel)) = h.app.dialog.take().map(|d| d.kind) else { panic!("the options panel") };
+    crate::dialogs_insert_design::run(&mut h.app, &panel).unwrap();
     assert!(h.app.file_load.busy(), "the design is read off the window thread");
     h.settle();
     assert_eq!(linked(&h.app, "bracket.solidcraft"), 1);
     assert!(h.app.status.as_ref().is_none_or(|(s, _, _)| !s.contains("unsaved")), "{:?}", h.app.status);
     act(&mut h.app, &Target::InsertDesign, &names[1]);
+    ok(&mut h);
     h.settle();
     assert_eq!(linked(&h.app, "plate.solidcraft"), 1);
     assert!(
@@ -3229,6 +3293,7 @@ fn insert_design_offers_the_other_open_designs_then_browse() {
     h.step(&json!({"choose_file": "bracket.solidcraft"})).unwrap();
     act(&mut h.app, &Target::InsertDesign, "Browse…");
     h.frames(3);
+    ok(&mut h);
     h.settle();
     assert_eq!(linked(&h.app, "bracket.solidcraft"), 2);
 
@@ -3239,6 +3304,7 @@ fn insert_design_offers_the_other_open_designs_then_browse() {
     h.app.start("component.insert_design");
     assert!(!menu_open(&h.app));
     h.frames(3);
+    ok(&mut h);
     h.settle();
     assert_eq!(linked(&h.app, "plate.solidcraft"), 2);
 }

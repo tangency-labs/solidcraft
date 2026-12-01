@@ -894,6 +894,37 @@ fn curvature(s: &Seg2) -> f64 {
     }
 }
 
+/// The piece a loop takes at a corner: of the pieces `leaving` it (each with its tag), the first
+/// clockwise turn from the way back, `back` (the angle of the arriving piece's end tangent run
+/// back), the arriving piece bending `kt` run back and `reach` long. Directions are compared a
+/// short way along each piece (curvature decides between equal tangents, e.g. a line tangent to
+/// an arc, or an arc leaving back along the arriving line). Tangents that [`leave_same_way`] are
+/// equal: a solved tangency leaves them that far apart either way, and the turn the round-off
+/// picked lost every region at a corner where two arcs leave along one line. Of equal turns the
+/// first in `leaving` is taken.
+fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>) -> Option<T> {
+    // (clockwise turn from the way back, curvature, chord, tag)
+    let mut turns: Vec<(f64, f64, f64, T)> = Vec::new();
+    for (os, o) in leaving {
+        let (k, length) = (curvature(&os), chord(&os));
+        let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
+        // Leaving along the way back: just clockwise of it when it bends away to the right of
+        // it, a whole turn round otherwise.
+        if leave_same_way(raw.min(TAU - raw), kt - k, reach.min(length)) {
+            raw = if kt - k > 1e-12 { 0.0 } else { TAU };
+        }
+        turns.push((raw, k, length, o));
+    }
+    // Of the first turns, the one bending most to the left comes first; between equal bends (two
+    // lines) the tangents decide.
+    let first = turns.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
+    turns
+        .into_iter()
+        .filter(|t| first.is_some_and(|f| leave_same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
+        .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
+        .map(|t| t.3)
+}
+
 /// Profiles of the drawn geometry only: linked reference curves (projections, intersections)
 /// are left out; text outlines count as drawn.
 pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
@@ -2285,38 +2316,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 }
                 let back = (-course(h).unwrap_or(seg).end_tangent()).angle();
                 let twin = h ^ 1;
-                // First clockwise turn from the way back. Directions are compared a short way
-                // along each segment (curvature decides between equal tangents, e.g. a line tangent
-                // to an arc, or an arc leaving back along the incoming line).
-                // Tangents that [`leave_same_way`] are equal: a solved tangency leaves them that far
-                // apart either way, and the turn the round-off picked lost every region at a corner
-                // where two arcs leave along one line.
                 let kt = course(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
-                // (clockwise turn from the way back, curvature, chord, half-edge)
-                let mut turns: Vec<(f64, f64, f64, usize)> = Vec::new();
-                for &o in outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]) {
-                    if o == twin {
-                        continue;
-                    }
-                    let Some(os) = course(o) else { continue };
-                    let k = curvature(&os);
-                    let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
-                    // Leaving along the way back: just clockwise of it when it bends away to the
-                    // right of it, a whole turn round otherwise.
-                    if leave_same_way(raw.min(TAU - raw), kt - k, chord(&seg).min(chord(&os))) {
-                        raw = if kt - k > 1e-12 { 0.0 } else { TAU };
-                    }
-                    turns.push((raw, k, chord(&os), o));
-                }
-                // Of the first turns, the one bending most to the left comes first; between equal
-                // bends (two lines) the tangents decide.
-                let first = turns.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
-                let best = turns
-                    .into_iter()
-                    .filter(|t| first.is_some_and(|f| leave_same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
-                    .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
-                    .map(|(d, _, _, o)| (d, o));
-                let Some((_, next)) = best else {
+                let leaving =
+                    outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| course(o).map(|os| (os, o)));
+                let Some(next) = first_turn(back, kt, chord(&seg), leaving) else {
                     ok = false;
                     break;
                 };
@@ -3268,21 +3271,15 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
                 break;
             }
             corner = Some(end);
-            let back = (-seg.end_tangent()).angle();
+            // The turn the profiles take ([`first_turn`]): where a piece leaves tangent to the
+            // way back (a side touching a circle, tangency-labs/solidcore#3448), its bend decides, not
+            // the round-off of the tangents, which went round two regions touching there as one.
             let next_tol = (best_next_dist + MERGE_TOL).min(tol);
-            let mut best_next: Option<(f64, usize)> = None;
-            for &(k, dist) in &nearby {
-                if dist <= next_tol
-                    && let Some(s) = rest.get(k)
-                {
-                    let angle = (back - s.start_tangent().angle()).rem_euclid(TAU);
-                    if best_next.is_none_or(|(ba, bk)| angle.total_cmp(&ba).then_with(|| k.cmp(&bk)).is_lt()) {
-                        best_next = Some((angle, k));
-                    }
-                }
-            }
-            match best_next {
-                Some((_, k)) => cur = k,
+            nearby.retain(|&(_, dist)| dist <= next_tol);
+            nearby.sort_by_key(|&(k, _)| k);
+            let leaving = nearby.iter().filter_map(|&(k, _)| rest.get(k).map(|s| (*s, k)));
+            match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), chord(&seg), leaving) {
+                Some(k) => cur = k,
                 None => break,
             }
         }
@@ -4243,14 +4240,9 @@ mod tests {
                     break;
                 }
                 corner = Some(end);
-                let back = (-seg.end_tangent()).angle();
                 let next_tol = (best_next_dist + MERGE_TOL).min(tol);
-                let next = (0..rest.len()).filter(|&k| !used[k] && rest[k].start().dist(end) <= next_tol).min_by(|&x, &y| {
-                    let dx = (back - rest[x].start_tangent().angle()).rem_euclid(TAU);
-                    let dy = (back - rest[y].start_tangent().angle()).rem_euclid(TAU);
-                    dx.total_cmp(&dy)
-                });
-                match next {
+                let leaving = (0..rest.len()).filter(|&k| !used[k] && rest[k].start().dist(end) <= next_tol).map(|k| (rest[k], k));
+                match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), chord(&seg), leaving) {
                     Some(k) => cur = k,
                     None => break,
                 }
@@ -4432,5 +4424,50 @@ mod tests {
         // circular hole), and merged 10x5 rectangle.
         assert_eq!(got_mixed.len(), 4);
         assert_eq!(got_mixed.iter().filter(|r| r.holes.len() == 1).count(), 3);
+    }
+
+    /// The stand-in of tangency-labs/solidcore#3448 drawn directly: a ring (circles of radius 124
+    /// and 120) and 40 teeth, each a 6 x 30 rectangle from radius 90 to 120 turned by j/40 of a
+    /// turn, whose outer side touches the inner circle at its middle. Merged with the ring, every
+    /// tooth stays a region of its own beside it (the two touch only at points), the naive
+    /// reference turns the same way at the touching corner, and the areas are the closed forms: a
+    /// sliver between the side and the circle over a half side of 3 is
+    /// s = 3 * 120 - (1.5 * sqrt(120² - 9) + 120²/2 * asin(3/120)), the ring the annulus less 80
+    /// of them, a tooth its rectangle less two. Before, the round-off of the side's and the arc's
+    /// equal tangents chose the turn at that corner, and a tooth could merge with the ring into
+    /// one loop through the touching points.
+    #[test]
+    fn a_ring_and_each_tooth_touching_it_at_points_merge_into_two_regions() {
+        let mut sk = Sketch::new();
+        sk.add_circle(Vec2::ZERO, 124.0, None, None).unwrap();
+        sk.add_circle(Vec2::ZERO, 120.0, None, None).unwrap();
+        for j in 0..40_u32 {
+            let (sin, cos) = (TAU * f64::from(j) / 40.0).sin_cos();
+            let p = |x: f64, y: f64| Vec2::new(x * cos - y * sin, x * sin + y * cos);
+            let c = [p(-3.0, 90.0), p(3.0, 90.0), p(3.0, 120.0), p(-3.0, 120.0)];
+            for i in 0..4 {
+                sk.add_line(c[i], c[(i + 1) % 4], None, None, None).unwrap();
+            }
+        }
+        let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+        let ring_area = std::f64::consts::PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
+        let tooth_area = 180.0 - 2.0 * sliver;
+        // The areas are sums of exact segment terms, a few hundred roundings of numbers below
+        // 50,000 mm²; one sliver more or less is 2e-4 of a tooth and 1.2e-5 of the ring.
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b;
+        let ps = find_profiles(&sk);
+        let with_area = |a: f64| ps.iter().filter(|p| near(p.area, a)).collect::<Vec<_>>();
+        let (ring, teeth) = (with_area(ring_area), with_area(tooth_area));
+        assert_eq!((ring.len(), teeth.len(), with_area(sliver).len()), (1, 40, 80), "{:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+        for (j, tooth) in teeth.iter().enumerate() {
+            let pair = [ring[0].region.clone(), tooth.region.clone()];
+            let merged = merge_regions(&pair);
+            assert_same_regions(&merged, &merge_regions_naive(&pair));
+            let mut got: Vec<(usize, f64)> = merged.iter().map(|r| (r.holes.len(), r.area())).collect();
+            got.sort_by(|a, b| a.1.total_cmp(&b.1));
+            assert_eq!(got.len(), 2, "tooth {j}: {got:?}");
+            assert_eq!((got[0].0, got[1].0), (0, 1), "tooth {j}: {got:?}");
+            assert!(near(got[0].1, tooth_area) && near(got[1].1, ring_area), "tooth {j}: {got:?}");
+        }
     }
 }

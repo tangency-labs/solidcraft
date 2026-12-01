@@ -152,6 +152,11 @@ pub struct Caches {
     /// (a hit returns the exact same gap, so sharing changes no result). Off when
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
     pub(crate) fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    /// Not upstream: content-keyed memo of the UV trims `CreateUVTrimCurve` drops in one
+    /// piece (`topology::edgeuse::p3::UvDropMemo`), so a trim the import dropped is not
+    /// fitted again for every feature. Shared as [`Self::fit_gap_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
+    pub(crate) uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -164,7 +169,7 @@ pub struct Caches {
     /// the duration of a validate-only tolerance pass ([`Kernel::with_held_trim_raise`]),
     /// which so takes `bValidateOnly` as its argument instead of setting and restoring the
     /// flag on the body it checks. Crate-private: not a kernel option.
-    pub(crate) hold_trim_raise: bool,
+    pub(crate) hold_trim_raise: Cell<bool>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -181,6 +186,14 @@ pub struct Caches {
     /// other cover keeps upstream's, within the covering surface's own sweep. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_across_sweeps: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#23831): whether a face whose surface is not
+    /// analytic (a cove refitted as a B-spline) may be taken out by an analytic face it lies
+    /// on, the analytic surface covering it (`topology::edge::is_topological`); the analytic
+    /// face is then the only one that may cover. Set only while
+    /// [`crate::topology::brep::p5::remove_splits_of_one_surface`] takes out the splits a blend
+    /// asks for; every other removal keeps upstream's, both faces analytic. A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) cover_spline_by_analytic: Cell<bool>,
 }
 
 impl Default for Caches {
@@ -189,10 +202,12 @@ impl Default for Caches {
             curve_analysis: Arc::default(),
             trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
+            uv_drop_memo: Arc::default(),
             prove_lazy_trim_raise: true,
-            hold_trim_raise: false,
+            hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
+            cover_spline_by_analytic: Cell::new(false),
         }
     }
 }
@@ -203,9 +218,10 @@ impl Caches {
     pub fn clear(&mut self) {
         *self = Self {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
-            hold_trim_raise: self.hold_trim_raise,
+            hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
+            cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             ..Self::default()
         };
     }
@@ -1724,6 +1740,7 @@ pub struct SharedMemos {
     curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
     trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
 }
 
 impl Clone for SharedMemos {
@@ -1736,6 +1753,7 @@ impl Clone for SharedMemos {
             curve_analysis: Arc::clone(&self.curve_analysis),
             trim_move_bounds: Arc::clone(&self.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.uv_drop_memo),
         }
     }
 }
@@ -1752,6 +1770,7 @@ impl Kernel {
             curve_analysis: Arc::clone(&self.caches.curve_analysis),
             trim_move_bounds: Arc::clone(&self.caches.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
         }
     }
 
@@ -1764,6 +1783,7 @@ impl Kernel {
         self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
         self.caches.trim_move_bounds = Arc::clone(&memos.trim_move_bounds);
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
+        self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
     }
 }
 
@@ -1777,6 +1797,7 @@ impl Kernel {
             seed: k.seed,
             caches: Caches {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
+                uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
@@ -1915,11 +1936,24 @@ impl Kernel {
     /// value or an error: the validate-only tolerance pass's `bValidateOnly`, carried for the
     /// pass instead of written to the B-rep it checks (#21105).
     pub(crate) fn with_held_trim_raise<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
-        let held = self.caches.hold_trim_raise;
-        self.caches.hold_trim_raise = true;
+        let held = self.caches.hold_trim_raise.replace(true);
         let out = f(self);
-        self.caches.hold_trim_raise = held;
+        self.caches.hold_trim_raise.set(held);
         out
+    }
+
+    /// Runs `f` with [`Caches::hold_trim_raise`] set through `&Kernel`, restoring the
+    /// previous mode on return or unwind (#21105).
+    pub(crate) fn with_held_trim_raise_ref<T>(&self, f: impl FnOnce(&Kernel) -> T) -> T {
+        struct Guard<'a>(&'a Cell<bool>, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let held = self.caches.hold_trim_raise.replace(true);
+        let _guard = Guard(&self.caches.hold_trim_raise, held);
+        f(self)
     }
 
     /// What the profiler recorded since the last call (feature `profile`;

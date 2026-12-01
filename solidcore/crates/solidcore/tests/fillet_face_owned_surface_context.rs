@@ -7,7 +7,9 @@
 //!   drops classify on the face (`pFace->PointClassify`), the top edges of
 //!   `filleted_box.smb` (`prog_test` `smFilletTest.cpp:1176`, difftest
 //!   `big-rad-filleted_box-r*-top-edges`). Its vertical edges are rounded R1: a round of
-//!   the top loop up to 1 builds, a larger one is refused (#2546, WR-739).
+//!   the top loop up to 1 builds on the rolling-ball torus/sphere, and a larger round
+//!   `1 < R < 5` bridges each tight vertical corner cleanly with an exact `TightCorner`
+//!   rational biquadratic patch (#17346 / solidcore#2546), while `R > 5` is refused.
 //! - `SmFilletEdge::CalcFilletIntSideFace` against the side face's surface:
 //!   `sm_SrfSrfIntersection`'s general intersector makes the face's trimmed cache,
 //!   difftest `stubs4-shell_fillet2-e1-r0.5`.
@@ -16,8 +18,9 @@
 //! (`TrimSrfCache::build_tree_with_face`, `surface.trim_srf_cache`). The expected outcome is
 //! the C++ reference's (difftest compares it exactly). The filleted box's top edges r 2
 //! (`big-rad-filleted_box-r2.0-top-edges`), which the pinned 2x2 corner's big-radius
-//! conversion built, are the blend corner's Join now, which does not build them (#2400:
-//! with every fix it refuses them as the ball not fitting, naming radius 1).
+//! conversion built with self-intersecting spindle-torus corners, previously refused under
+//! `BallIsRegular` (solidcore#2546, WR-739) and now build cleanly as non-self-intersecting exact
+//! `TightCorner` biquadratic patches (#17346).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -25,7 +28,6 @@
     clippy::indexing_slicing
 )] // test helpers
 use solidcore::blend::fillet_executive::api::fillet_edges;
-use solidcore::blend::fillet_executive::NoRoomReason;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_area, brep_volume, PropertyAttributes};
@@ -148,25 +150,44 @@ fn cross_section_on_the_original_face_drops_points_with_the_face() {
     }
 }
 
-/// #2546 (WR-739): a round of the top loop wider than the R1 rounds puts its rail on the
-/// top face past each round's axis (radius 1 - r < 0): its section turned about the axis
-/// would be a spindle torus through its own axis. Refused, naming 1. Upstream and the
-/// port before built an 18-face body whose corner faces cross themselves (the difftest's
-/// `big-rad-filleted_box-r2.0-top-edges` and `-r3.0-`, parked on WR-739). The ball's
-/// regularity (`BallIsRegular`, WR-696) finds it first: the R1 rounds curve tighter than
-/// the ball, which does not fit them (`BallDoesNotFit`), naming the same 1.
+/// The volume a round of radius `1 < r < 5` takes off the top loop of the 10-cube with R1
+/// vertical corners via the exact `TightCorner` rational biquadratic corner bridge (#17346 /
+/// solidcore#2546): four straight strips of length `10 - 2 r` outside the corner squares plus four
+/// corners removing `(r / 3) (r^2 - (1 - pi/4) * 1^2)` each. Continuous with
+/// [`top_loop_removed`] at `r = 1`.
+fn top_loop_removed_tight(r: f64) -> f64 {
+    use std::f64::consts::PI;
+    let straight = 4.0 * (10.0 - 2.0 * r) * (1.0 - PI / 4.0) * r * r;
+    let corners = 4.0 * (r / 3.0) * (r * r - (1.0 - PI / 4.0));
+    straight + corners
+}
+
+/// solidcore#2546 (WR-739) + #17346: previously a round of the top loop wider than the R1 vertical
+/// rounds was refused (`BallDoesNotFit`, naming 1) because turning the section about each R1
+/// axis would make a self-intersecting spindle torus. With the exact `TightCorner` bridge,
+/// `r in [1.01, 2.0, 3.0]` build valid non-self-intersecting 18-face solids matching the
+/// closed-form volume [`top_loop_removed_tight`], while `r = 5.5` (past half the 10-cube's
+/// width) is still refused.
 #[test]
-fn a_round_wider_than_the_r1_rounds_is_refused_naming_1() {
+fn a_round_wider_than_the_r1_rounds_builds_with_tight_corners() {
     for r in [1.01, 2.0, 3.0] {
-        let Some((result, _, _)) = round_body("Fillet/filleted_box.smb", r, &TOP_LOOP) else {
+        let Some((result, faces, removed)) = round_body("Fillet/filleted_box.smb", r, &TOP_LOOP)
+        else {
             return;
         };
-        let Err(SolidError::FilletRefused { reason, fit, .. }) = result else {
-            panic!("r {r}: {result:?}");
-        };
-        assert_eq!(reason, Some(NoRoomReason::BallDoesNotFit), "r {r}");
-        assert!((fit.size - 1.0).abs() < 1e-12, "r {r}: {}", fit.size);
+        result.unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(faces, 18, "r {r}");
+        let want = top_loop_removed_tight(r);
+        let removed = removed.unwrap();
+        assert!((removed - want).abs() < 1e-6, "r {r}: {removed} vs {want}");
     }
+    let Some((result, _, _)) = round_body("Fillet/filleted_box.smb", 5.5, &TOP_LOOP) else {
+        return;
+    };
+    assert!(
+        matches!(result, Err(SolidError::FilletRefused { .. })),
+        "r 5.5 should be refused: {result:?}"
+    );
 }
 
 #[test]
