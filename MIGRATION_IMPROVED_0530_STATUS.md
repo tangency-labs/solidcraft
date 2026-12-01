@@ -181,6 +181,32 @@ Changed file:
 
 Added a UI test covering a revolute mate between two placements and verifies the selected occurrence's list does not include an unrelated placement.
 
+### 10. Open Part in Position
+
+Adds an occurrence-scoped Model view in the original design session.
+
+- Each embedded view subject stores the exact occurrence path and the source Assembly view ID.
+- Repeated instances of the same component open independently at their own assembly transforms.
+- View switching activates the corresponding component and occurrence path; returning to the Assembly restores the root component scope.
+- The same document/session, undo history and feature tree are shared; this is not a detached copy.
+- The part view hides geometry outside the selected occurrence (including unrelated placements of the same component).
+- A Back to Assembly action is shown in the viewport corner.
+- Native linked SolidCraft parts route through the existing Edit in Place flow, with the current Assembly camera transformed into the part frame.
+- The linked-part context snapshot excludes only the exact selected occurrence's bodies, rather than every instance of the same component definition.
+- Embedded views are not persisted as restorable views after closing/reopening the design, preventing stale occurrence paths.
+
+Changed files:
+- `crates/ui-egui/src/documents.rs`
+- `crates/ui-egui/src/edit_in_place.rs`
+- `crates/ui-egui/src/view_windows.rs`
+- `crates/ui-egui/src/lib.rs`
+- `crates/ui-egui/src/context_menu.rs`
+- `crates/ui-egui/src/quick_menu.rs`
+- `assets/locales/en.json`
+- `assets/locales/vi.json`
+
+Added a UI regression test for keeping the original session and world transform, isolating the exact part placement, and returning to the Assembly view.
+
 ## Existing 0.53.0 features — preserve upstream
 
 The upstream 0.53.0 source already contains multi-document tabs, linked-component Edit in Place, asynchronous file-operation queue/progress/cancellation, occurrence drag, quick menu and navigation systems, as well as single-occurrence Ground/Unground. Do not overwrite these modules with the older 0.49.1 versions. Port any remaining behavior surgically after comparing exact APIs.
