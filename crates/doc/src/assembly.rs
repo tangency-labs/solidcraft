@@ -120,6 +120,23 @@ pub fn is_placement(m: &Mat) -> bool {
         && (m[3][3] - 1.0).abs() < 1e-9
 }
 
+/// Whether `m` can be a box's `turn`: a placement with no translation, so a proper rotation
+/// (orthonormal axes, determinant +1, finite) within a tolerance that keeps float noise.
+pub fn is_turn(m: &Mat) -> bool {
+    is_placement(m) && m[3][..3].iter().all(|v| v.abs() < 1e-9)
+}
+
+/// Refuses a box whose `turn` is not a rotation (a scale, a mirror, a shear, NaN): it would
+/// build a body the design never described. Called where a feature enters the document.
+pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
+    match kind {
+        FeatureKind::Box { turn: Some(t), .. } if !is_turn(t) => Err(DocError::Invalid(
+            "a box's `turn` must be a rotation: a 4 x 4 matrix with orthonormal axes, determinant +1, no scale, mirror, shear or translation".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Capture a sketch's foreign construction plane in its author's frame. A new choice replaces
 /// any previous capture; root sketches and references inside their own component stay live.
 pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, author: u64, frame: &Mat) -> Result<()> {

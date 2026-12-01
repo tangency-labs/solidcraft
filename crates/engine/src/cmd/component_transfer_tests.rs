@@ -1020,3 +1020,77 @@ fn putting_a_new_box_into_a_turned_active_component_adds_no_turn() {
     crate::cmd::component::to_active_frame_geometry(&s, &mut kind);
     assert!(matches!(kind, solidcraft_doc::FeatureKind::Box { turn: None, .. }), "a new box carries no turn: {kind:?}");
 }
+
+/// A box's `turn` is a rotation. Whatever else is written there (a scale, a mirror, a shear,
+/// NaN, a translation) is refused where it enters, by name, and the design is left as it was;
+/// real rotations, with the float noise a saved design carries, are still taken.
+#[test]
+fn a_box_turn_must_be_a_rotation() {
+    let turn_of = |s: &Session| match &s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().kind {
+        solidcraft_doc::FeatureKind::Box { turn, .. } => *turn,
+        _ => None,
+    };
+    let rot_x = |deg: f64| {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        json!([[1, 0, 0, 0], [0, cos, sin, 0], [0, -sin, cos, 0], [0, 0, 0, 1]])
+    };
+    let (mut s, component) = moved_bored_plate(Some(30.0), true);
+    let name = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().name.clone();
+    let hostile = [
+        ("scale 2x", json!([[2, 0, 0, 0], [0, 2, 0, 0], [0, 0, 2, 0], [0, 0, 0, 1]])),
+        ("mirror", json!([[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])),
+        ("shear", json!([[1, 0.5, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])),
+        ("translation", json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [5, 0, 0, 1]])),
+    ];
+    let before = s.doc.to_json();
+    for (what, turn) in &hostile {
+        let e = s.execute("timeline.edit", &json!({"feature": name, "set": {"turn": turn}}));
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn") && message.contains("rotation"), "{what}: {message}");
+        assert_eq!(s.doc.to_json(), before, "{what}: the design is unchanged");
+    }
+    // JSON cannot carry NaN or infinity, but a feature built in code can: refused where it is added.
+    for bad in [f64::NAN, f64::INFINITY] {
+        let mut kind = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().kind.clone();
+        if let solidcraft_doc::FeatureKind::Box { turn: Some(t), .. } = &mut kind {
+            t[1][1] = bad;
+        }
+        let e = (*s.doc).clone().add_feature(kind, None);
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn") && message.contains("rotation"), "{bad}: {message}");
+    }
+    // The same through a saved design: refused on open, naming the turn.
+    let mut json_doc: Value = serde_json::from_str(&before).unwrap();
+    for (what, turn) in &hostile[..] {
+        let features = json_doc["features"].as_array_mut().unwrap();
+        let feature = features.iter_mut().find(|f| f.to_string().contains("\"turn\"")).unwrap();
+        let holder = if feature.get("turn").is_some() { feature } else { &mut feature["kind"] };
+        holder["turn"] = turn.clone();
+        let text = json_doc.to_string();
+        let e = solidcraft_doc::Document::from_json(&text);
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn") && message.contains("rotation"), "open with {what}: {message}");
+    }
+    // Real rotations are taken: 30 degrees about X, a quarter turn, and one with 1e-12 noise.
+    let mut noisy = rot_x(30.0);
+    noisy[1][1] = json!(noisy[1][1].as_f64().unwrap() + 1e-12);
+    for (what, turn) in [("30 degrees", rot_x(30.0)), ("90 degrees", rot_x(90.0)), ("noisy", noisy)] {
+        let e = s.execute("timeline.edit", &json!({"feature": name, "set": {"turn": turn}}));
+        assert!(e.is_ok(), "{what} is a rotation: {:?}", e.err());
+        assert!(turn_of(&s).is_some(), "{what}: stored");
+        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json());
+        assert!(reopened.is_ok(), "{what}: reopens: {:?}", reopened.err());
+    }
+    let _ = component;
+    // `solid.box` and a redefine take no `turn` (a stray one is not read): none is ever stored.
+    let _ = s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "turn": hostile[0].1}));
+    let _ = s.execute(
+        "timeline.redefine",
+        &json!({"feature": name, "command": "solid.box", "params": {"corner": [0, 0, 0], "length": 50, "width": 30, "height": 6, "turn": hostile[0].1}}),
+    );
+    for f in s.doc.features.iter() {
+        if let solidcraft_doc::FeatureKind::Box { turn: Some(t), .. } = &f.kind {
+            assert!(solidcraft_doc::is_turn(t), "`{}` holds a turn that is not a rotation: {t:?}", f.name);
+        }
+    }
+}

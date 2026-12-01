@@ -6766,6 +6766,10 @@ impl Document {
         if d.features.len() > MAX_FEATURES || d.params.len() > MAX_PARAMS {
             return Err(DocError::Invalid("document too large".into()));
         }
+        // A box's turn must be a rotation: another one would open as a wrong body.
+        for f in &d.features {
+            crate::check_box_turn(&f.kind)?;
+        }
         // A test build's Coped corner type is Butt with Coped (#17854).
         for f in &mut d.features {
             if let FeatureKind::FrameMember { corner, corners, coped, .. } = &mut f.kind {
@@ -6948,6 +6952,7 @@ impl Document {
             return Err(DocError::Invalid("too many features".into()));
         }
         self.check_form_pattern_order(&kind)?;
+        crate::check_box_turn(&kind)?;
         let component = if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &kind {
             crate::validate_body_transfer(self, &crate::plain(bodies), *from, *to, transform)?;
             *to
@@ -7003,6 +7008,7 @@ impl Document {
             return Err(DocError::Invalid("too many features".into()));
         }
         self.check_form_pattern_order(&f.kind)?;
+        crate::check_box_turn(&f.kind)?;
         if f.id == 0 {
             f.id = self.next_id.max(1);
         } else if f.id > MAX_FEATURE_ID {
