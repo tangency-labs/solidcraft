@@ -237,6 +237,109 @@ pub struct ExportUrdfParams {
     /// and its image, in one more `<visual>` of its part's link. Default: false.
     #[serde(default)]
     pub images: Option<bool>,
+    /// Read the designs linked components name and put their links, joints, motion links
+    /// (`<mimic>` with `mimic`), joint dynamics and physical overrides into the robot, each element
+    /// named behind its placement path (`Arm/Elbow`, written `Arm_Elbow`). False keeps every linked
+    /// component one welded link, as before. A design that cannot be read, links back to one being
+    /// expanded or is nested more than 8 levels deep stays welded, with its reason in `report`.
+    /// Default: false.
+    #[serde(default)]
+    pub expand_linked: Option<bool>,
+    /// The joint values the file is written at: `current` or `reference` (every joint at its zero,
+    /// moved into its limits). A URDF has no starting pose (its joints are at their zero), so both
+    /// give the same file; MJCF and SDF write their bodies and joints at it. Default: current.
+    #[serde(default)]
+    pub pose: Option<RobotPose>,
+}
+
+/// The joint values a robot file is written at (`pose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RobotPose {
+    /// The design as it is now.
+    Current,
+    /// Every joint at its zero, moved into its limits, motion links applied.
+    Reference,
+}
+
+/// What a robot export (URDF, MJCF, SDF with its kinematics) did with the design's joints and
+/// linked designs.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct RobotExportReport {
+    /// The joints that came out of expanded linked designs (`expand_linked`).
+    pub expanded: Vec<ExpandedJointReport>,
+    /// The joints the file does not hold as joints, and why: one that closes a loop (MJCF holds
+    /// those it can as equality constraints), a relation with no joint of its own, a suppressed
+    /// one, one whose origins do not resolve.
+    pub skipped: Vec<SkippedJointReport>,
+    /// The components held as one welded block: a linked design that was not expanded (with the
+    /// reason), and a placement fixed where it is because no joint reaches it.
+    pub welded: Vec<WeldedComponentReport>,
+}
+
+/// A joint of an expanded linked design.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ExpandedJointReport {
+    /// The element's name in the file.
+    pub name: String,
+    /// The joint's own name in its design.
+    pub joint: String,
+    /// The placement path of the linked design it came from, `A/B` for a design linked in `B`
+    /// inside a design linked as `A`.
+    pub occurrence_path: String,
+    /// The joint's kind in the design: `revolute`, `slider`, `rigid`...
+    pub kind: String,
+}
+
+/// A joint a robot file leaves out or holds fixed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SkippedJointReport {
+    /// The joint's name in its design.
+    pub joint: String,
+    /// The placement path of the linked design it is in; empty for the design itself.
+    pub occurrence_path: String,
+    pub reason: String,
+}
+
+/// A component the file holds as one welded block.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldedComponentReport {
+    /// The component's name, or the link's.
+    pub component: String,
+    /// The placement path of the linked design it is in; empty for the design itself.
+    pub occurrence_path: String,
+    pub reason: String,
+}
+
+impl From<&solidcraft_io::urdf::RobotReport> for RobotExportReport {
+    fn from(r: &solidcraft_io::urdf::RobotReport) -> Self {
+        RobotExportReport {
+            expanded: r
+                .expanded
+                .iter()
+                .map(|j| ExpandedJointReport {
+                    name: j.name.clone(),
+                    joint: j.joint.clone(),
+                    occurrence_path: j.occurrence_path.clone(),
+                    kind: j.kind.clone(),
+                })
+                .collect(),
+            skipped: r
+                .skipped
+                .iter()
+                .map(|j| SkippedJointReport { joint: j.joint.clone(), occurrence_path: j.occurrence_path.clone(), reason: j.reason.clone() })
+                .collect(),
+            welded: r
+                .welded
+                .iter()
+                .map(|w| WeldedComponentReport {
+                    component: w.component.clone(),
+                    occurrence_path: w.occurrence_path.clone(),
+                    reason: w.reason.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Export the design as a Gazebo model folder (docs/sdf.md): `model.config`, `model.sdf`, an STL
@@ -271,6 +374,21 @@ pub struct ExportSdfParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// Write every link and joint of the assembly (limits, dynamics) in `model.sdf`, an STL mesh
+    /// for each link, instead of the one link the bodies make. Refused with `bodies` and written
+    /// without decals. With it `static` defaults to false. Default: false, the one link, as before.
+    #[serde(default)]
+    pub kinematics: Option<bool>,
+    /// Read the designs linked components name and put their links, joints, joint dynamics and
+    /// physical overrides into the model (motion links are not written: SDFormat 1.9 has none).
+    /// Implies `kinematics`. Default: false.
+    #[serde(default)]
+    pub expand_linked: Option<bool>,
+    /// With `kinematics` or `expand_linked`: the joint values the links are written at, `current`
+    /// or `reference` (every joint at its zero, moved into its limits). A joint's limits are
+    /// written relative to that pose. Default: current.
+    #[serde(default)]
+    pub pose: Option<RobotPose>,
 }
 
 /// Export the whole assembly as a MuJoCo model (MJCF, docs/mjcf.md), with an STL mesh for each
@@ -280,13 +398,26 @@ pub struct ExportSdfParams {
 pub struct ExportMjcfParams {
     /// The `.xml` file to write; the meshes go in its folder.
     pub path: String,
+    /// Read the designs linked components name and put their bodies, joints, equality constraints
+    /// for motion links, joint dynamics and physical overrides into the model, each element named
+    /// behind its placement path. False keeps every linked component one welded body, as before.
+    /// Default: false.
+    #[serde(default)]
+    pub expand_linked: Option<bool>,
+    /// The joint values the model is written at (its bodies' places and each joint's `ref`):
+    /// `current`, or `reference` (every joint at its zero, moved into its limits, motion links
+    /// applied). Default: current.
+    #[serde(default)]
+    pub pose: Option<RobotPose>,
 }
 
 /// Export bodies, or the whole design, to a file. `format` names the format; without it the
 /// path's extension does. STL, OBJ and 3MF take `quality` or `chord` (and 3MF `objects`); URDF takes
 /// `mesh_prefix`, `effort`, `velocity`, `mimic`, `place_meshes`, `images`, `quality` and `chord` and, as MJCF does, exports the whole
 /// assembly; SDF takes `name`, `static`, `model_uris`, `quality` and `chord` and writes a model folder;
-/// design JSON the complete document.
+/// URDF, MJCF and SDF also take `expand_linked` (the linked designs' own links and joints) and
+/// `pose` (`current` or `reference`), and SDF `kinematics` (every link and joint instead of one
+/// link); with any of them the reply carries `report`; design JSON the complete document.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = export_required)]
 pub struct ExportParams {
@@ -404,6 +535,36 @@ pub struct ExportParams {
     /// SDF only: true names each file as `model://<name>/<file>`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
+    /// SDF only: write every link and joint of the assembly, not the one link the bodies make.
+    /// Default: false.
+    #[serde(default)]
+    pub kinematics: Option<bool>,
+    /// URDF, MJCF and SDF only: read the designs linked components name and put their links,
+    /// joints, motion links, joint dynamics and physical overrides into the robot, in place of one
+    /// welded block each (SDF: implies `kinematics`). Default: false.
+    #[serde(default)]
+    pub expand_linked: Option<bool>,
+    /// URDF, MJCF and SDF only: the joint values the file is written at, `current` or `reference`
+    /// (every joint at its zero, moved into its limits). Default: current.
+    #[serde(default)]
+    pub pose: Option<RobotPose>,
+}
+
+/// `expand_linked` and `pose` as the handler reads them, for the formats that take them: `null` is
+/// left out.
+fn robot_keys<E: serde::de::Error>(m: &Map<String, Value>) -> Result<(Option<bool>, Option<RobotPose>), E> {
+    let pose = match m.get("pose") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v)) if v == "current" => Some(RobotPose::Current),
+        Some(Value::String(v)) if v == "reference" => Some(RobotPose::Reference),
+        Some(v) => return Err(refuse(format!("`pose` must be current or reference, not {v}"))),
+    };
+    let expand = match m.get("expand_linked") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(refuse("`expand_linked` must be true or false")),
+    };
+    Ok((expand, pose))
 }
 
 fn export_required(schema: &mut Schema) {
@@ -528,6 +689,9 @@ impl<'de> Deserialize<'de> for ExportParams {
             model_uris: None,
             mimic: None,
             place_meshes: None,
+            kinematics: None,
+            expand_linked: None,
+            pose: None,
         };
         // The handler reads `path` first and refuses anything but a name it can write to; the
         // other keys are read only once it has one, and the format is known.
@@ -594,7 +758,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             return Err(refuse("`manufacturing_intent` is for STL, 3MF and STEP: other formats take no intent"));
         }
         if format == Format::Mjcf {
-            // MJCF has no keys of its own; `quality` and `objects` are not read.
+            // MJCF reads the robot keys alone; `quality` and `objects` are not read.
+            (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
             return Ok(out);
         }
         if format == Format::Urdf {
@@ -627,6 +792,7 @@ impl<'de> Deserialize<'de> for ExportParams {
                 Some(Value::Bool(b)) => Some(*b),
                 Some(_) => return Err(refuse::<D::Error>("`place_meshes` must be true or false")),
             };
+            (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
             return Ok(out);
         }
         (out.quality, out.chord) = quality_or_chord::<D::Error>(&m)?;
@@ -635,6 +801,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             out.name = text::<D::Error>(&m, "name")?;
             out.is_static = flag::<D::Error>(&m, "static")?;
             out.model_uris = flag::<D::Error>(&m, "model_uris")?;
+            out.kinematics = flag::<D::Error>(&m, "kinematics")?;
+            (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
             return Ok(out);
         }
         // `mesh_prefix`, `effort`, `velocity` and SDF's keys are not read for the other formats.
@@ -716,6 +884,11 @@ pub struct UrdfExportResult {
     pub joints: usize,
     /// What the export could not carry over as it is in the design.
     pub warnings: Vec<String>,
+    /// The joints that came out of expanded linked designs, the joints left out with their
+    /// reasons, and the components held as one welded block. Only when the call gave
+    /// `expand_linked` or `pose`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<RobotExportReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -736,6 +909,11 @@ pub struct MjcfExportResult {
     pub equalities: usize,
     /// What the export could not carry over as it is in the design.
     pub warnings: Vec<String>,
+    /// The joints that came out of expanded linked designs, the joints left out with their
+    /// reasons (a loop MJCF holds as a constraint is not one), and the components held as one
+    /// welded block. Only when the call gave `expand_linked` or `pose`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<RobotExportReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -760,6 +938,17 @@ pub struct SdfExportResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// With `kinematics` or `expand_linked`: how many links the model has (`bodies` counts those
+    /// with a mesh).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<usize>,
+    /// With `kinematics` or `expand_linked`: how many joints the model has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joints: Option<usize>,
+    /// With `kinematics` or `expand_linked`: the joints that came out of expanded linked designs,
+    /// the joints left out with their reasons, and the components held as one welded block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<RobotExportReport>,
 }
 
 /// A file path as the open command reads it: text that is not blank and shorter than 4096 bytes.

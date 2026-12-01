@@ -1,6 +1,8 @@
 //! Tests of the shared types and the checking machinery, and helpers for the per-module tests
 //! (`features_tests.rs`, …).
 
+use std::collections::BTreeSet;
+
 use schemars::Schema;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -196,7 +198,8 @@ fn directions_and_moves_accept_what_points_accept() {
 
 /// No command publishes a direction as a point in mm (#23215): a property named like a
 /// direction refers to a direction type, never to `Point3` or `Point2`, directly or as one of
-/// its alternatives.
+/// its alternatives. Nested objects count too (an explicit plane's `normal`, `x_dir` and `y_dir`),
+/// so the walk follows properties, items, alternatives and `$ref`s into `$defs`.
 #[test]
 fn no_command_publishes_a_direction_as_a_point() {
     const DIRECTION_KEYS: [&str; 13] =
@@ -210,23 +213,54 @@ fn no_command_publishes_a_direction_as_a_point() {
         }
         found
     };
-    let mut checked = 0;
-    let mut wrong = Vec::new();
-    for spec in crate::cmd::command_specs() {
-        let Some(c) = spec.contract else { continue };
-        let root = c.input_schema();
-        for (key, property) in root.as_value()["properties"].as_object().into_iter().flatten() {
-            if !DIRECTION_KEYS.contains(&key.as_str()) {
-                continue;
+    fn walk(node: &Value, root: &Value, path: &str, seen: &mut BTreeSet<String>, visit: &mut dyn FnMut(&str, &str, &Value)) {
+        if let Some(r) = node.get("$ref").and_then(Value::as_str) {
+            let name = r.rsplit('/').next().unwrap_or(r);
+            if seen.insert(name.to_string())
+                && let Some(def) = root.get("$defs").and_then(|d| d.get(name))
+            {
+                walk(def, root, &format!("{path}<{name}>"), seen, visit);
             }
-            checked += 1;
-            if refs(property).iter().any(|r| r.ends_with("/Point3") || r.ends_with("/Point2")) {
-                wrong.push(format!("{} `{key}`", spec.id));
+        }
+        for (key, property) in node.get("properties").and_then(Value::as_object).into_iter().flatten() {
+            visit(path, key, property);
+            walk(property, root, &format!("{path}.{key}"), seen, visit);
+        }
+        for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+            for item in node.get(key).and_then(Value::as_array).into_iter().flatten() {
+                walk(item, root, path, seen, visit);
+            }
+        }
+        for key in ["items", "additionalProperties"] {
+            if let Some(item) = node.get(key).filter(|v| v.is_object()) {
+                walk(item, root, &format!("{path}[]"), seen, visit);
             }
         }
     }
+    let mut checked = 0;
+    let mut nested = 0;
+    let mut wrong = Vec::new();
+    for spec in crate::cmd::command_specs() {
+        let Some(c) = spec.contract else { continue };
+        let schema = c.input_schema();
+        let root = schema.as_value();
+        let mut seen = BTreeSet::new();
+        walk(root, root, "", &mut seen, &mut |path, key, property| {
+            if !DIRECTION_KEYS.contains(&key) {
+                return;
+            }
+            checked += 1;
+            if !path.is_empty() {
+                nested += 1;
+            }
+            if refs(property).iter().any(|r| r.ends_with("/Point3") || r.ends_with("/Point2")) {
+                wrong.push(format!("{} `{path}.{key}`", spec.id));
+            }
+        });
+    }
     assert!(wrong.is_empty(), "published as a point in mm: {}", wrong.join(", "));
     assert!(checked >= 20, "only {checked} direction properties were checked");
+    assert!(nested >= 3, "only {nested} nested direction properties were checked");
 }
 
 #[test]
@@ -626,6 +660,7 @@ fn ui_prefs_theme_options_output_schema_matches_serialized_reply() {
         ]
         .into(),
         theme_option_notices: vec![ThemeOptionNotice { id: "removed".into(), kind: ThemeOptionNoticeKind::UnknownOption }],
+        theme_accent: None,
     };
     let reply = PrefsReply { options, settings: [("theme".into(), json!("a")), ("theme_options".into(), json!({"a":{"enabled":true}}))].into() };
     let value = serde_json::to_value(&reply).unwrap();

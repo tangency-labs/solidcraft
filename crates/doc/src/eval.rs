@@ -22,6 +22,7 @@ use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
 
+use crate::drawing::cutting_line::CuttingLine;
 use crate::expr::{self, Kind, Value};
 use crate::lineage::Traced;
 use crate::{AxisRef, DocError, Document, Feature, FeatureId, FeatureKind, HoleKind, Operation, PlaneRef, ProfileSel, Result, ScaleAbout};
@@ -162,7 +163,7 @@ pub struct ModelBody {
     /// What cutting it by tools of a recipe gave (see [`ModelBody::cut`]), the latest first;
     /// shared like the mesh, so every unchanged copy of it in later models knows them too.
     cuts: Arc<std::sync::Mutex<Vec<Cut>>>,
-    /// What a section view's plane left of it (see [`ModelBody::section`]), the latest first;
+    /// What a section view's cut left of it (see [`ModelBody::section`]), the latest first;
     /// shared like the mesh.
     sections: Arc<std::sync::Mutex<Vec<(u64, Option<ModelBody>)>>>,
 }
@@ -218,18 +219,101 @@ impl ModelBody {
     /// remembers what each plane gave, so every unchanged copy of it is cut once per plane. The
     /// section has no key of its own, so no other body shares its geometry.
     pub fn section(&self, plane: &Plane) -> Result<Option<ModelBody>> {
+        self.cached_section(plane, None, || Ok(kernel::half_space(&self.body, plane, true)?.0))
+    }
+
+    /// How far a step of a cutting line may be closed on this body ([`Self::section_line`]): the
+    /// body's own tolerance (its record's `tolerance`, an absolute length), the
+    /// same rule at every part size. Two vertices closer than it are one vertex to the body, so a
+    /// step no longer than it cannot be held as two ends apart and the cut along it is the cut
+    /// as if the step were not there ([`Self::section_note`] says so).
+    pub fn section_closing(&self) -> Result<f64> {
+        if self.body.is_mesh() {
+            return Err(DocError::Invalid("a mesh body has no exact faces: its cutting line cannot be closed by its tolerance".into()));
+        }
+        Ok(self.body.record().tolerance)
+    }
+
+    /// The cutting line this body is cut along: `line` with each step no longer than
+    /// [`Self::section_closing`] closed ([`CuttingLine::closed_within`]), as
+    /// [`Self::offset_section`] cuts it and its cut faces are found on.
+    pub fn section_line(&self, line: &CuttingLine) -> Result<CuttingLine> {
+        line.closed_within(self.section_closing()?)
+    }
+
+    /// What a view says when this body is cut along a line with a step closed: the shortest step
+    /// closed and the tolerance it is no longer than, so a closed step is never silent. `None`
+    /// when no step was closed.
+    pub fn section_note(&self, line: &CuttingLine) -> Result<Option<String>> {
+        let tolerance = self.section_closing()?;
+        let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
+        Ok(kernel::section::inner_segment_within(&points, tolerance).map(|step| {
+            let mut note = format!(
+                "the cutting line has a step of {step:.3e} mm, no longer than the body's tolerance ({tolerance:.3e} mm), so it was closed: the cut is made as if the step were not there"
+            );
+            // Closing is per step, so steps that are each within the tolerance can add up to a longer one.
+            if let Some(kept) = kernel::section::accumulated_step(&points, tolerance) {
+                note.push_str(&format!(
+                    "; the steps closed add up to a step of {kept:.3e} mm, longer than the tolerance, so that one is kept and cut"
+                ));
+            }
+            note
+        }))
+    }
+
+    /// What an offset section draws of this body. Intersect the exact body with the prism of
+    /// the cutting line's kept region ([`Self::section_line`]), enclosing the body in the parent
+    /// plane's depth direction. A step no longer than the body's own tolerance is closed first
+    /// ([`Self::section_note`] says so); no valid line is refused for its steps.
+    pub fn offset_section(&self, line: &CuttingLine, parent: &Plane) -> Result<Option<ModelBody>> {
+        self.cached_section(parent, Some(line), || {
+            let line = self.section_line(line)?;
+            let bounds = self.body.exact_bounds()?;
+            let half = bounds.size() * 0.5;
+            let span = |axis: Vec3| kernel::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);
+            let center = parent.to_local(bounds.center());
+            let reach = Vec2::new(span(parent.x), span(parent.y));
+            let region = line.kept(solidcraft_geom::Aabb2 { min: center - reach, max: center + reach })?;
+            let depth = parent.height(bounds.center());
+            let half_depth = span(parent.normal()) + 1.0;
+            kernel::intersect_prism(&self.body, parent, &region, depth - half_depth, depth + half_depth).map_err(|e| {
+                // The kernel cannot hold a step this short, next to a part this large, as two ends
+                // apart: say that, in words, never with its own message. A cancelled cut says so.
+                let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
+                let shortest = kernel::section::inner_segment_within(&points, f64::INFINITY);
+                match shortest {
+                    Some(step) if !kernel::watch::cancelled() => DocError::Invalid(format!(
+                        "the cutting line has a step of {step:.3e} mm, longer than the body's tolerance ({:.3e} mm) but too short, next to a part {:.3e} mm across, for the kernel to cut as two separate ends: lengthen the step or remove it",
+                        self.body.record().tolerance,
+                        self.body.exact_bounds().map_or(f64::NAN, |b| b.diagonal())
+                    )),
+                    _ => e.into(),
+                }
+            })
+        })
+    }
+
+    fn cached_section(
+        &self,
+        plane: &Plane,
+        line: Option<&CuttingLine>,
+        intersect: impl FnOnce() -> Result<Option<Body>>,
+    ) -> Result<Option<ModelBody>> {
         let key = self.geometry_key().map(|geometry| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (geometry, &self.name).hash(&mut h);
+            (geometry, &self.name, line.is_some()).hash(&mut h);
             [plane.origin, plane.x, plane.y].iter().flat_map(|v| [v.x, v.y, v.z]).for_each(|v| v.to_bits().hash(&mut h));
+            if let Some(line) = line {
+                (line.kind(), line.arrows()).hash(&mut h);
+                line.points().iter().flat_map(|p| [p.x, p.y]).for_each(|v| v.to_bits().hash(&mut h));
+            }
             h.finish()
         });
         let known = key.and_then(|k| self.sections.lock().ok().and_then(|s| s.iter().find(|(at, _)| *at == k).map(|(_, kept)| kept.clone())));
         if let Some(kept) = known {
             return Ok(kept);
         }
-        let (kept, _) = kernel::half_space(&self.body, plane, true)?;
-        let section = kept.map(|body| ModelBody {
+        let section = intersect()?.map(|body| ModelBody {
             source_name: self.source_name.clone(),
             source_transform: self.source_transform,
             component: self.component,
@@ -999,7 +1083,9 @@ fn check_feature_body(body: &Body) -> kernel::Result<()> {
 /// when a candidate built at it: solidcore's own estimate (in `why`) is replaced by the size the
 /// search built, or, when nothing smaller builds, removed and replaced by what the search met
 /// (the smallest candidate's own failure). An estimate no build
-/// confirmed sent ladders the wrong way: it could name a size that is itself refused.
+/// confirmed sent ladders the wrong way: it could name a size that is itself refused. Where
+/// nothing tried builds and the smallest size failed as an operation, no size was shown to be
+/// the cause: the refusal is that failure ([`no_size_builds`]).
 fn with_largest_fit(
     why: String,
     size: &str,
@@ -1015,6 +1101,9 @@ fn with_largest_fit(
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
             kernel::KernelError::TooLarge(format!("{why}; {}", kernel::largest_fit_note(size, largest)))
         }
+        Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
+            no_size_builds(&format!("no {size} tried builds ({tried} tried, down to {} mm)", show_mm(at)), m)
+        }
         // The search samples sizes and building is not monotone in the size, so it says what it
         // tried, not that nothing smaller builds.
         Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => kernel::KernelError::TooLarge(format!(
@@ -1029,6 +1118,13 @@ fn with_largest_fit(
             kernel::KernelError::TooLarge(format!("{}; a smaller {size} fails otherwise: {e}", kernel::without_fit_note(&why)))
         }
     }
+}
+
+/// A blend refused as too large whose search for a smaller size built nothing, the smallest size
+/// tried failing as an operation (`failure`): that failure after what was `tried`, not a refusal
+/// as too large, which would send users after smaller sizes that fail too (solidcore#3328).
+fn no_size_builds(tried: &str, failure: String) -> kernel::KernelError {
+    kernel::KernelError::Failed(format!("{tried}: {failure}"))
 }
 
 /// `why` without the largest size that fits it names when that size is not one a blend can
@@ -5353,6 +5449,9 @@ fn mirror_placements_digest(
     if !placement_reuse::local_plane(plane, 0) {
         doc.component_transform(f.component).iter().flatten().for_each(|x| x.to_bits().hash(&mut h));
     }
+    if let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) {
+        hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
+    }
     // A feature added after the mirror that builds on its copies needs them made for that.
     placement_reuse::copies_only_shown(doc, f).hash(&mut h);
     for (i, path) in placements.iter().enumerate() {
@@ -5806,6 +5905,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
+    if let FeatureKind::Mirror { plane, .. } = &f.kind
+        && let Some(anchor) = crate::face_anchor::plane_face_anchor(plane)
+    {
+        hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
+        has_captured_anchor = true;
+    }
     // A sketch, profile or path of another component is moved through both placements, unless the
     // feature captured its component's frame at creation time (in which case only the sketch's
     // component motion relative to their common ancestor affects the local profile).
@@ -9030,6 +9135,17 @@ mod largest_fit_tests {
         assert!(e.contains("the trim leaks"), "{e}");
     }
 
+    /// solidcore#3328: nothing tried builds and the smallest size fails as an operation. No size
+    /// was shown to be the cause, so the refusal is that failure, not a refusal as too large.
+    #[test]
+    fn a_failure_at_every_size_tried_is_that_failure_not_too_large() {
+        let failure = "the blend failed (status 1001): Fillet Surface Computation Failure";
+        let e = with_largest_fit(WHY.into(), "distance", || {
+            Ok(kernel::FitSearch { found: None, smallest_refused: Some((0.0001, kernel::KernelError::Failed(failure.into()))), tried: 18 })
+        });
+        assert_eq!(e, kernel::KernelError::Failed(format!("no distance tried builds (18 tried, down to 0.0001 mm): {failure}")));
+    }
+
     /// A candidate failing for another reason stops the search: that reason is said, not the
     /// estimate.
     #[test]
@@ -9494,7 +9610,7 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
 /// of bodies copies them.
 fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
     match &f.kind {
-        FeatureKind::Hole { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Fillet { .. } => true,
+        FeatureKind::Hole { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. } | FeatureKind::Fillet { .. } => true,
         FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
         | FeatureKind::Box { operation, .. }
@@ -10998,6 +11114,78 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
         .ok_or_else(|| DocError::Invalid("there is no body".into()))
 }
 
+/// Distance from `p` to the nearest exact B-rep vertex of `b`, if within vertex-chamfer reach.
+fn nearest_vertex_dist(b: &ModelBody, p: Vec3) -> Option<f64> {
+    let reach = (b.body.size() * 1e-3).max(1e-6);
+    if let Ok(bb) = b.body.exact_bounds()
+        && !bb.is_empty()
+        && !bb.inflated(reach).contains(p)
+    {
+        return None;
+    }
+    let mut best = f64::INFINITY;
+    for v in 0..b.body.vertex_count() {
+        if let Some(vp) = b.body.vertex_point(v) {
+            let d = vp.dist(p);
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    (best <= reach).then_some(best)
+}
+
+/// The body a vertex chamfer applies to: by explicit name, or the unique solid body whose exact
+/// B-rep vertices contain every picked point. Refuses ambiguous matches and multi-body picks.
+fn vertex_chamfer_body(st: &ModelState, body: &Option<crate::BodyName>, picks: &[Vec3]) -> Result<usize> {
+    if let Some(n) = body {
+        return st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")));
+    }
+    if st.bodies.is_empty() {
+        return Err(DocError::Invalid("there is no body".into()));
+    }
+    if st.bodies.len() == 1 {
+        return Ok(0);
+    }
+    let solids: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).collect();
+    if solids.is_empty() {
+        return Err(no_solid_body_error(st));
+    }
+    let mut per_pick: Vec<Vec<usize>> = Vec::with_capacity(picks.len());
+    for p in picks {
+        let mut hits: Vec<(usize, f64)> = solids.iter().filter_map(|(i, b)| Some((*i, nearest_vertex_dist(b, *p)?))).collect();
+        if hits.is_empty() {
+            return Err(DocError::Invalid(format!("Vertex Chamfer: no vertex at [{}, {}, {}]", p.x, p.y, p.z)));
+        }
+        let d_min = hits.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
+        hits.retain(|(_, d)| *d <= 2.0 * d_min + 1e-6);
+        per_pick.push(hits.into_iter().map(|(i, _)| i).collect());
+    }
+    let common: Vec<usize> = solids.iter().map(|(i, _)| *i).filter(|i| per_pick.iter().all(|hits| hits.contains(i))).collect();
+    match common.as_slice() {
+        [only] => Ok(*only),
+        [] => {
+            let mut seen = Vec::new();
+            for hits in &per_pick {
+                for &i in hits {
+                    if !seen.contains(&i) {
+                        seen.push(i);
+                    }
+                }
+            }
+            let names: Vec<&str> = seen.iter().filter_map(|&i| st.bodies.get(i).map(|b| b.name.as_str())).collect();
+            Err(DocError::Invalid(format!(
+                "Vertex Chamfer: the picked vertices belong to multiple bodies ({}); chamfer each body separately or specify `body`",
+                names.join(", ")
+            )))
+        }
+        many => {
+            let names: Vec<&str> = many.iter().filter_map(|&i| st.bodies.get(i).map(|b| b.name.as_str())).collect();
+            Err(DocError::Invalid(format!("Vertex Chamfer: ambiguous vertex pick matches multiple bodies ({}); specify `body`", names.join(", "))))
+        }
+    }
+}
+
 /// How far `p` is from body `b`'s exact box (0 inside it).
 fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
     #[cfg(test)]
@@ -11232,7 +11420,6 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
 /// count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
 fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Vec3 {
-    use solidcore_record::brep::Surface;
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let tol = size * 1e-5;
     // Fast path without tessellating display meshes: if `p` already lies on an exact planar face
@@ -11242,8 +11429,8 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> 
         if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(p) {
             continue;
         }
-        for (face, rec) in b.body.record().faces.iter().enumerate() {
-            if !matches!(rec.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
+        for face in 0..b.body.face_count() {
+            if kernel::face_label(&b.body, face) != kernel::FaceLabel::Plane {
                 continue;
             }
             let Some(face_plane) = b.body.planar_face(face) else { continue };
@@ -12846,8 +13033,14 @@ pub(crate) fn hole_depth_to(st: &ModelState, at: &Vec3, dir: Vec3, to: &Option<V
     Ok(Some(format!("{d} mm").into()))
 }
 
-/// A hole's spots as given (not yet moved onto the surface) and its direction.
-fn hole_spots_raw<'a>(vals: &BTreeMap<String, Value>, st: &ModelState, f: &'a Feature) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
+/// A hole's spots as given (not yet moved onto the surface) and its direction. A Single hole's
+/// reference edges are found in `placed_in`, the model the hole was placed in, when given.
+fn hole_spots_raw<'a>(
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &'a Feature,
+    placed_in: Option<&ModelState>,
+) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
     let FeatureKind::Hole { position, at, direction, points, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
     match points {
         Some(sp) if !sp.single => {
@@ -12860,11 +13053,18 @@ fn hole_spots_raw<'a>(vals: &BTreeMap<String, Value>, st: &ModelState, f: &'a Fe
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
             let p = single_hole_position(vals, st, position, at, points)?;
-            // The source hole is already drilled at `p`, so projecting `p` along `dir` with
+            // In the model the hole was placed in, the reference edges are found as the hole found
+            // them, from its spot on the face: a later feature may have rounded or cut one of them
+            // since, and its name finds no edge now (#24660). Otherwise, in the model now, the
+            // source hole is already drilled at `p`, so projecting `p` along `dir` with
             // `hole_start` shoots straight through the opening onto an opposite wall of a hollow
-            // body or the bottom of a blind bore (#23221). Resolve the reference frame from `p`
-            // and the reference edges directly.
-            let p = if hole_references(f).is_empty() { p } else { with_references(vals, st, f, p, dir, false)? };
+            // body or the bottom of a blind bore (#23221): the reference frame is resolved from
+            // `p` and the reference edges directly.
+            let p = match placed_in {
+                _ if hole_references(f).is_empty() => p,
+                Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false)?,
+                None => with_references(vals, st, f, p, dir, false)?,
+            };
             Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))))
         }
     }
@@ -13469,7 +13669,6 @@ fn spline_hull_contains(surface: &solidcore_record::brep::Surface, p: Vec3, tol:
 /// directly on the B-rep's planar and flat-spline faces ([`solidcraft_kernel::Body::planar_face`]
 /// and [`solidcraft_kernel::Body::point_lies_on_face`]) without tessellating display meshes.
 fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) -> f64 {
-    use solidcore_record::brep::Surface;
     let n = plane.normal();
     let mut best = 0.0_f64;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
@@ -13478,9 +13677,9 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
         if !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && !bb.inflated(tol).contains(*position) {
             continue;
         }
-        for (face, rec) in b.body.record().faces.iter().enumerate() {
-            match &rec.surface {
-                Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+        for face in 0..b.body.face_count() {
+            match kernel::face_label(&b.body, face) {
+                kernel::FaceLabel::Plane => {
                     let Some(face_plane) = b.body.planar_face(face) else { continue };
                     let c = face_plane.normal().dot(n);
                     if !(c > 0.1) {
@@ -13497,8 +13696,9 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
                         best = rise;
                     }
                 }
-                Surface::Spline { .. } | Surface::RationalSpline { .. } => {
-                    if !spline_hull_contains(&rec.surface, *position, tol) {
+                kernel::FaceLabel::Spline => {
+                    // The spline's control hull, a quick reject read from the record.
+                    if !b.body.record().faces.get(face).is_some_and(|rec| spline_hull_contains(&rec.surface, *position, tol)) {
                         continue;
                     }
                     if matches!(b.body.point_lies_on_face(face, *position, tol), Ok(Some(_)))
@@ -13513,7 +13713,7 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
                         }
                     }
                 }
-                _ => {}
+                kernel::FaceLabel::Other => {}
             }
         }
     }
@@ -15383,7 +15583,13 @@ fn feature_tools_with_constructor(
             let id = pt.point.as_deref().unwrap_or_default();
             let q = ps.sketch.points.iter().find(|p| p.id == id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
             let apex = ps.plane.to_world(q.pos);
-            let body = if rails.is_empty() {
+            let body = if pt.tip == crate::LoftTip::Tangent {
+                // A dome instead of a point (#12195).
+                if !rails.is_empty() {
+                    return Err(DocError::Invalid("not supported yet: a tangent tip on a loft that follows guide rails".into()));
+                }
+                kernel::loft_to_point_tangent(&ss.plane, &r.outer, apex)?
+            } else if rails.is_empty() {
                 kernel::loft_to_point(&ss.plane, &r.outer, apex)?
             } else {
                 // The rails run from the end at the section.
@@ -16573,6 +16779,80 @@ fn copy_sheet(st: &mut ModelState, from: &str, to: &str, m: &crate::Mat) {
     let Some(sheet) = st.surface_sheets.iter().find(|s| s.body == from).and_then(|s| s.copied(to, m)) else { return };
     st.surface_sheets.retain(|s| s.body != to);
     st.surface_sheets.push(sheet);
+}
+
+/// Whether scaling a body about `origin` by effective factors `eff` leaves `t` unmoved and
+/// unscaled within exact tolerance (sub-nanometre on its axis endpoints and diameter).
+fn scale_keeps_thread(t: &ThreadInfo, origin: Vec3, eff: [f64; 3]) -> bool {
+    if eff == [1.0, 1.0, 1.0] {
+        return true;
+    }
+    let [ex, ey, ez] = eff;
+    let max_dk = (ex - 1.0).abs().max((ey - 1.0).abs()).max((ez - 1.0).abs());
+    if !max_dk.is_finite() || max_dk > 1e-12 {
+        return false;
+    }
+    let size = t.radius.abs().max(t.major_diameter.abs());
+    if !size.is_finite() || size * max_dk > 1e-9 {
+        return false;
+    }
+    let stays = |p: Vec3| {
+        let d = Vec3::new((p.x - origin.x) * (ex - 1.0), (p.y - origin.y) * (ey - 1.0), (p.z - origin.z) * (ez - 1.0));
+        d.is_finite() && d.len() <= 1e-9
+    };
+    stays(t.axis_point) && stays(t.axis_point + *t.axis * t.start) && stays(t.axis_point + *t.axis * t.end)
+}
+
+/// Scaling a body by any factor other than 1 invalidates its thread records (the scaled faces no
+/// longer match the recorded standard diameter, pitch, or axis). Drop them and warn once per
+/// scaled body that carried threads.
+fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: Vec3, k: [f64; 3], warning: &mut Option<String>) {
+    if st.threads.is_empty() || bodies.is_empty() || k == [1.0, 1.0, 1.0] {
+        return;
+    }
+    let mut unique: Vec<&str> = Vec::new();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for name in bodies {
+        let name: &str = name.as_ref();
+        let entry = counts.entry(name).or_insert(0);
+        if *entry == 0 {
+            unique.push(name);
+        }
+        *entry += 1;
+    }
+    let eff_of = |count: usize| -> [f64; 3] {
+        if count <= 1 {
+            return k;
+        }
+        let c = count.min(i32::MAX as usize) as i32;
+        let [kx, ky, kz] = k;
+        [kx.powi(c), ky.powi(c), kz.powi(c)]
+    };
+    let mut dropped_by_body: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
+    st.threads.retain(|t| {
+        let Some((&key, &count)) = counts.get_key_value(t.body.as_str()) else {
+            return true;
+        };
+        if scale_keeps_thread(t, origin, eff_of(count)) {
+            return true;
+        }
+        dropped_by_body.entry(key).or_default().push(t.designation.clone());
+        false
+    });
+    for name in unique {
+        let Some(dropped) = dropped_by_body.get(name) else { continue };
+        match dropped.as_slice() {
+            [] => {}
+            [one] => append_warning(
+                warning,
+                format!("scaling `{name}` dropped thread record {one} (a scaled body no longer carries that standard thread)"),
+            ),
+            many => append_warning(
+                warning,
+                format!("scaling `{name}` dropped thread records {} (a scaled body no longer carries those standard threads)", many.join(", ")),
+            ),
+        }
+    }
 }
 
 /// Reflection in a plane (column-major).
@@ -18008,14 +18288,15 @@ fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
     let region = bounds(old).union(&bounds(new));
     let same = |a: &S, b: &S| kernel::same_surface(a, b, tol, &region);
     let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi)).collect();
-    // A face with no analytic surface is compared by the records' surfaces, read only then (a
-    // body another kernel holds answers the analytic ones itself).
+    // A face with no analytic surface is compared by the exact surfaces, the old body's asked
+    // only then (a body another kernel holds gives both itself).
+    let old_exacts: std::cell::OnceCell<Vec<kernel::FaceExact>> = std::cell::OnceCell::new();
     (0..new.face_count())
         .map(|fi| match kernel::face_surface(new, fi) {
             Some(surface) => !olds.iter().any(|o| o.as_ref().is_some_and(|o| same(o, &surface))),
             None => {
-                let old_faces = &old.record().faces;
-                new.record().faces.get(fi).is_some_and(|f| !old_faces.iter().any(|o| kernel::same_face_record_surface(o, f, tol)))
+                let old_exacts = old_exacts.get_or_init(|| (0..old.face_count()).filter_map(|f| old.face_exact(f)).collect());
+                new.face_exact(fi).is_some_and(|f| !old_exacts.iter().any(|o| kernel::same_exact_surface(o, &f, tol)))
             }
         })
         .collect()
@@ -18781,7 +19062,11 @@ fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f
 
 /// The transform of mirror `f`'s one copy, across `plane`, in its component's frame.
 fn mirror_copy(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, plane: &PlaneRef) -> Result<Mat> {
-    Ok(mirror_matrix(&doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?))
+    let plane = match plane {
+        PlaneRef::Face { anchor: Some(anchor), .. } => doc.resolve_face_anchor(anchor, f.component, st)?,
+        _ => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
+    };
+    Ok(mirror_matrix(&plane))
 }
 
 /// The transforms of a pattern's or mirror's copies in their instance order (instance `k + 1`
@@ -19145,7 +19430,17 @@ fn replay_planned(
             // original hole under the original spot. It meets its bodies where its sketch's frame
             // shows them (#17623).
             let from = targets_as_shown(inputs.named_from.unwrap_or(st), src, targets)?;
-            let (spots, dir) = hole_spots_raw(vals, &from, src)?;
+            // A hole placed from reference edges is placed again in the model it was placed in,
+            // shown as the hole saw it (#24660).
+            let seed = if hole_references(src).is_empty() { None } else { inputs.history.seed_inputs(vals, src) };
+            let placed_in = match &seed {
+                Some((stepper, before, _)) => {
+                    let _seed_frames = ToolFrames::install(stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), src, before);
+                    Some(targets_as_shown(before, src, &[])?)
+                }
+                None => None,
+            };
+            let (spots, dir) = hole_spots_raw(vals, &from, src, placed_in.as_deref())?;
             // A body transfer between the hole and this pattern has baked its frame change into
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.
@@ -21514,6 +21809,10 @@ fn chamfer_with(
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
                     },
+                    Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
+                        let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
+                        return Err(no_size_builds(&tried, m).into());
+                    }
                     Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
                         "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",
                         show_mm(at),
@@ -23505,7 +23804,7 @@ fn eval_feature_kind(
         FeatureKind::FingerJoint { bodies, count, clearance, inverted, edge_offset } => {
             eval_finger_joint(doc, vals, f, st, bodies, *count, clearance, *inverted, edge_offset.as_ref(), warning)
         }
-        FeatureKind::Scale { bodies, origin, about, factor, factors } => {
+        FeatureKind::Scale { bodies, origin, about, factor, factors, keeps_thread_records } => {
             let k = match factors {
                 Some(fs) => [val(vals, &fs[0], Kind::Unitless)?, val(vals, &fs[1], Kind::Unitless)?, val(vals, &fs[2], Kind::Unitless)?],
                 None => {
@@ -23576,6 +23875,9 @@ fn eval_feature_kind(
             if let Some(e) = prep_err {
                 return Err(e);
             }
+            if !*keeps_thread_records {
+                drop_scaled_threads(st, bodies, o, k, warning);
+            }
             Ok(())
         }
         FeatureKind::OffsetFace { faces, distance, body } => {
@@ -23622,6 +23924,25 @@ fn eval_feature_kind(
         }
         FeatureKind::FrameEndCap { .. } => crate::end_cap::evaluate(doc, vals, f, st),
         FeatureKind::Dogbone { .. } => crate::dogbone::evaluate(doc, vals, f, st, warning),
+        FeatureKind::VertexChamfer { vertices, distance, distance2, distance3, body } => {
+            let d = val(vals, distance, Kind::Length)?;
+            let or_first = |e: &Option<crate::Expr>| e.as_ref().map_or(Ok(d), |e| val(vals, e, Kind::Length));
+            let distances = [d, or_first(distance2)?, or_first(distance3)?];
+            let picks: Vec<Vec3> = crate::plain(vertices);
+            if picks.is_empty() {
+                return Err(DocError::Invalid("Vertex Chamfer: pick a vertex".into()));
+            }
+            let i = vertex_chamfer_body(st, body, &picks)?;
+            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            if mb.body.is_mesh() {
+                return Err(DocError::Invalid(format!("{} is a mesh body: a vertex chamfer needs a solid", mb.name)));
+            }
+            let nb = Traced::step(kernel::chamfer_vertices(&mb.body, &picks, distances)?, &[&mb.traced()]);
+            if let Some(slot) = st.bodies.get_mut(i) {
+                *slot = mb.remade(nb);
+            }
+            Ok(())
+        }
         FeatureKind::FrameMemberTurn { .. } => frame_member::check_turn(doc, vals, f, st),
         FeatureKind::FrameGusset { .. } => crate::gusset::evaluate(doc, vals, f, st),
         FeatureKind::FrameMember { .. } => frame_member::evaluate(doc, vals, f, st),
@@ -26417,6 +26738,32 @@ mod named_face_lookup_tests {
         let st = parts(3);
         let hit = body_at(&st, &None, &[Vec3::new(22.0, 5.0, 5.0)]).unwrap();
         assert_eq!(st.bodies[hit].name, "Part1");
+    }
+
+    #[test]
+    fn vertex_chamfer_body_resolves_by_exact_vertex_membership_and_refuses_ambiguity() {
+        // An inner block inside an outer block's bounding box resolves to Inner by vertex membership.
+        let mut st = ModelState::default();
+        let outer = kernel::box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
+        let inner = kernel::box_solid(Vec3::new(10.0, 10.0, 10.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        st.bodies.push(ModelBody::new("Outer".into(), outer, 1));
+        st.bodies.push(ModelBody::new("Inner".into(), inner, 2));
+        let hit = vertex_chamfer_body(&st, &None, &[Vec3::new(10.0, 10.0, 10.0)]).unwrap();
+        assert_eq!(st.bodies[hit].name, "Inner");
+
+        // Picks spanning multiple bodies are refused when `body` is omitted.
+        let multi = vertex_chamfer_body(&st, &None, &[Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)]).unwrap_err().to_string();
+        assert!(multi.contains("multiple bodies (Outer, Inner)"), "{multi}");
+
+        // Two touching bodies sharing a vertex at [10, 0, 0] refuse ambiguously without `body`.
+        let mut touching = ModelState::default();
+        let left = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let right = kernel::box_solid(Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
+        touching.bodies.push(ModelBody::new("Left".into(), left, 1));
+        touching.bodies.push(ModelBody::new("Right".into(), right, 2));
+        let ambig = vertex_chamfer_body(&touching, &None, &[Vec3::new(10.0, 0.0, 0.0)]).unwrap_err().to_string();
+        assert!(ambig.contains("ambiguous vertex pick matches multiple bodies (Left, Right)"), "{ambig}");
+        assert_eq!(vertex_chamfer_body(&touching, &Some(crate::BodyName("Right".into())), &[Vec3::new(10.0, 0.0, 0.0)]).unwrap(), 1);
     }
 }
 

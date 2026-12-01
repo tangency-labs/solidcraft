@@ -1771,7 +1771,7 @@ impl JsonSchema for PlaneParam {
         "Plane".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let origin = generator.subschema_for::<PointExpr3>();
         json_schema!({
             "description": "A plane: XY, XZ or YZ (or Top, Front or Right; any case), a construction plane's name or feature id, or an explicit plane {\"origin\"?, \"x_dir\", \"y_dir\"} or {\"origin\"?, \"normal\"}: directions [x, y, z] (two that aren't parallel, or a normal that isn't zero; the two directions win over normal when both are points) and an origin in mm, each coordinate a number or a length expression (default: the origin).",
@@ -1782,8 +1782,8 @@ impl JsonSchema for PlaneParam {
                     "type": "object",
                     "properties": {"origin": origin},
                     "anyOf": [
-                        {"properties": {"x_dir": point, "y_dir": point}, "required": ["x_dir", "y_dir"]},
-                        {"properties": {"normal": point}, "required": ["normal"]}
+                        {"properties": {"x_dir": direction, "y_dir": direction}, "required": ["x_dir", "y_dir"]},
+                        {"properties": {"normal": direction}, "required": ["normal"]}
                     ]
                 }
             ]

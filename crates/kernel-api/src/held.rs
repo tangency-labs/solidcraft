@@ -15,6 +15,7 @@
 //! the face the record has, should the record be made later (to store the pick, say).
 
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
+use solidcore_record::brep::{Curve, Surface};
 
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
@@ -170,6 +171,58 @@ pub trait HeldCurve: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> HeldCurveKind {
         HeldCurveKind::Other
     }
+
+    /// The curve's exact definition over the edge, in the exchange form a body crosses kernels
+    /// in ([`crate::ExactEdge`]'s curves): what projecting the edge exactly onto a sketch plane
+    /// reads. The default, `None`, has the router read the record for it.
+    fn exact(&self) -> Option<EdgeExact> {
+        None
+    }
+}
+
+/// An edge's curve, exactly, in the exchange form ([`HeldCurve::exact`], and the router's
+/// `Body::edge_exact` for any body).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeExact {
+    /// What the curve is: a line, circle, ellipse, B-spline or NURBS curve, by its own numbers.
+    pub curve: Curve,
+    /// The B-spline or NURBS curve the kernel takes the edge's parameter on, when that is not
+    /// `curve`'s own (a circle held as a rational B-spline): `interval` is in its parameter then.
+    /// `None`: `interval` is in `curve`'s own parameter.
+    pub form: Option<Curve>,
+    /// The edge's interval, min < max, from its start vertex (at min) to its end vertex.
+    pub interval: [f64; 2],
+}
+
+impl EdgeExact {
+    /// The curve `interval` is in the parameter of: `form` when given, else `curve`.
+    pub fn parameters(&self) -> &Curve {
+        self.form.as_ref().unwrap_or(&self.curve)
+    }
+}
+
+/// A face's surface, exactly, in the exchange form ([`HeldBody::face_exact`], and the router's
+/// `Body::face_exact` for any body): what comparing a free-form face with another reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceExact {
+    /// What the surface is: a plane, cylinder, B-spline or NURBS surface, a blend, by its own
+    /// numbers.
+    pub surface: Surface,
+    /// The B-spline or NURBS surface the kernel takes the face's parameters on, when that is not
+    /// `surface`'s own (a cylinder held as a rational B-spline, a blend's own net). `None`: the
+    /// face is parameterised on `surface`.
+    pub form: Option<Surface>,
+}
+
+/// A held body in its kernel's own serialised form, for the model cache ([`HeldBody::store`]),
+/// which the router tags with the kernel's name. A build reads it back only through that kernel,
+/// and only from the same version of it; any other build replays the design's timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredBody {
+    /// The version of the kernel that wrote it.
+    pub version: String,
+    /// The body as the kernel writes it.
+    pub bytes: Vec<u8>,
 }
 
 /// What kind of curve an edge of a held body runs on ([`HeldCurve::kind`]): the kernel's own
@@ -283,6 +336,19 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The curve edge `edge` (its id in [`HeldBody::topology`]) runs on, over the edge. `None`:
     /// the router reads the record's.
     fn edge_curve(&self, _edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        None
+    }
+
+    /// The body in the kernel's own serialised form, for the model cache: what the same version
+    /// of the kernel reads back as this body exactly, its faces, edges and vertices numbered as
+    /// they are. `None`: the router stores the body's record.
+    fn store(&self) -> Option<Result<StoredBody, BackendError>> {
+        None
+    }
+
+    /// The surface face `face` (its id in [`HeldBody::topology`]) lies on, exactly, in the
+    /// exchange form. `None`: the router reads the record's.
+    fn face_exact(&self, _face: u64) -> Option<Result<FaceExact, BackendError>> {
         None
     }
 

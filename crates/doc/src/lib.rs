@@ -117,6 +117,8 @@ pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_profile_selection, picked_sides};
 pub mod plastic;
+mod plugin_screen;
+pub use plugin_screen::PluginScreen;
 mod print_face;
 pub use manufacturing_intent::{
     FabricationMode, FdmSettings, IntentItem, IntentSetup, IntentState, IntentTarget, IntentValue, ManufacturingIntent, SetupChange, SetupTarget,

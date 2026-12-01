@@ -41,7 +41,7 @@ use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
 };
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
@@ -55,7 +55,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep};
 
@@ -390,7 +390,7 @@ fn support_jet(
     centre: Vec3,
     onto_edge: bool,
 ) -> Result<Option<FaceJet>> {
-    let crate::surface::surface::SurfaceKind::OffsetSurface(off) = surface.kind() else {
+    let SurfaceKind::OffsetSurface(off) = surface.kind() else {
         return face_jet_at(k, surface, uv, centre);
     };
     if !onto_edge {
@@ -799,6 +799,7 @@ pub(crate) fn ball_section_at(
     guess: Option<&TsectPnt>,
     seam: SeamDomain,
 ) -> Result<Option<TsectPnt>> {
+    k.work_counters.add_ball_section();
     let ops = ops_of(solver);
     let bases: [Surface; 2] = {
         let s0 = ops
@@ -1003,11 +1004,11 @@ fn regular_at(
 
 /// `SmFilletSolver::BallIsRegular`: whether this solver's rolling ball is regular along
 /// its edge (judged at the middles of 32 equal steps of the edge's parameter, each
-/// margin then minimized about its least section by golden section), and where it is
-/// not, the station that fails with the radius that works (`works`): for a constant
-/// ball its largest regular radius by bisection, least along the edge; for a law the
-/// radius where it first stops being regular. A [`BallCheck::Regular`] station where
-/// none fails.
+/// margin then minimized about its least section by golden section, unless the section
+/// moves rigidly along the edge, #21435), and where it is not, the station that fails
+/// with the radius that works (`works`): for a constant ball its largest regular radius
+/// by bisection, least along the edge; for a law the radius where it first stops being
+/// regular. A [`BallCheck::Regular`] station where none fails.
 ///
 /// `target` holds the solver's edge use.
 ///
@@ -1326,7 +1327,11 @@ pub fn ball_is_regular(
         }
     }
 
-    // every section regular: each margin's least between the sections about its least one
+    // every section regular: each margin's least between the sections about its least one,
+    // unless every section is the same one moved along the edge
+    if section_moves_rigidly(solver, &curve)? {
+        return Ok(first);
+    }
     for (m, marg) in margins.iter().enumerate() {
         let mut least_idx = 0;
         for j in 1..ts.len() {
@@ -1421,6 +1426,76 @@ pub fn ball_is_regular(
         refine(solver, target, &mut first, worst_t, &worst_near)?;
     }
     Ok(first)
+}
+
+/// Whether the solver's ball section is one section moved along its edge (#21435): a constant
+/// ball with no rail rolled onto another face, on two analytic faces that the edge's motion
+/// carries onto themselves. A straight edge moves along its line: planes along it and cylinders
+/// whose axes run along it. A circular edge turns about its axis: planes square to it, and
+/// cylinders, cones, spheres and tori about it. Each margin [`ball_is_regular`] judges is then
+/// the same at every section, so no section between its stations is lower.
+///
+/// # Errors
+/// Those of the solver's surfaces.
+fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    let base = solver.base();
+    if !rolls
+        || on_edge
+        || base.rolled_faces.iter().any(Option::is_some)
+        || base.rolled_edges.iter().any(Option::is_some)
+    {
+        return Ok(false);
+    }
+    // a line moves along `dir`; a circle turns about the axis through `centre` along `dir`
+    let (centre, dir, turns) = match curve.kind() {
+        CurveKind::Line(line) => {
+            let (point, vector) = line.is_line();
+            (point, vector, false)
+        }
+        CurveKind::Ellipse(e) if e.radius_x == e.radius_y => {
+            (e.position.origin(), e.position.z_axis(), true)
+        }
+        _ => return Ok(false),
+    };
+    let Ok(dir) = dir.unitize() else {
+        return Ok(false);
+    };
+    // the axes' positions to the resolution their directions are judged to
+    let tol = EFF_ZERO * (1.0 + centre.distance(Point3::ZERO));
+    let off_axis = |p: Point3| {
+        let w = p - centre;
+        (w - dir * w.dot(dir)).length()
+    };
+    let along = |axis: Vec3| axis.cross(dir).length() <= EFF_ZERO;
+    for rail in 0..2 {
+        let Some(slot) = base.surface(rail)? else {
+            return Ok(false);
+        };
+        let carried = match (slot.surface.base_surface().kind(), turns) {
+            (SurfaceKind::Plane(p), false) => p.evaluate_normal().dot(dir).abs() <= EFF_ZERO,
+            (SurfaceKind::Plane(p), true) => along(p.evaluate_normal()),
+            (SurfaceKind::Cone(c), false) => {
+                c.is_cylinder() && along(c.canonical().origin.z_axis())
+            }
+            (SurfaceKind::Cone(c), true) => {
+                let frame = c.canonical().origin;
+                along(frame.z_axis()) && off_axis(frame.origin()) <= tol
+            }
+            (SurfaceKind::Sphere(sphere), true) => {
+                off_axis(sphere.base().position().origin()) <= tol
+            }
+            (SurfaceKind::Torus(torus), true) => {
+                let frame = torus.base().position();
+                along(frame.z_axis()) && off_axis(frame.origin()) <= tol
+            }
+            _ => false,
+        };
+        if !carried {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

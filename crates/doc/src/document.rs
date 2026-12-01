@@ -1329,6 +1329,27 @@ pub enum FeatureKind {
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
         tangent_chain: bool,
     },
+    /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
+    /// off by the plane through the points `distance` along its edges from the vertex, leaving
+    /// one planar triangle. With `distance2` and `distance3` the distances differ: the first goes
+    /// along the edge leaving the vertex most along X, the second along the one of the others
+    /// most along Y, the third along the last. See `kernel::chamfer_vertices`.
+    VertexChamfer {
+        /// A point at each vertex to chamfer (each finds the nearest vertex).
+        vertices: Vec<Position>,
+        #[walk(length = "Distance")]
+        distance: Expr,
+        /// The distance along the second edge; `distance` when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Distance 2")]
+        distance2: Option<Expr>,
+        /// The distance along the third edge; `distance` when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Distance 3")]
+        distance3: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<BodyName>,
+    },
     /// Dogbone reliefs (CNC routing): a round bite of the bit's diameter cut into each picked
     /// inside corner edge, or into the inside corners at picked planar faces (a pocket's floor, a
     /// plate's face a slot runs through), so that a square part seats where a round bit would
@@ -1879,6 +1900,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(unitless = ["X scale", "Y scale", "Z scale"])]
         factors: Option<[Expr; 3]>,
+        /// A design saved before scaled bodies dropped their thread records keeps them: the scaled
+        /// body still carries the records it had. Off in a Scale made now, which drops them and
+        /// warns. Set by the format step of `scale-drops-thread-records`, and never by a command.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keeps_thread_records: bool,
     },
     /// Move planar faces (at the given points) along their normals; the body keeps its shape.
     OffsetFace {
@@ -4276,6 +4302,24 @@ impl PhysicalOverride {
     }
 }
 
+/// How a loft closes at a sketch point ([`LoftSection::point`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoftTip {
+    /// In a point: the walls run straight from the profile to it (a pyramid's or a cone's apex).
+    #[default]
+    Pointed,
+    /// In a dome: the walls leave the profile square to its sketch plane and reach the point
+    /// tangent to the plane through it parallel to the profile's, so the tip has no cusp.
+    Tangent,
+}
+
+impl LoftTip {
+    pub fn is_pointed(&self) -> bool {
+        *self == LoftTip::Pointed
+    }
+}
+
 /// One loft section: profiles of a sketch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct LoftSection {
@@ -4285,6 +4329,9 @@ pub struct LoftSection {
     /// A sketch point instead of a profile (the loft closes to it, as a pyramid's apex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point: Option<String>,
+    /// How the loft closes at `point`. Without a point it says nothing.
+    #[serde(default, skip_serializing_if = "LoftTip::is_pointed")]
+    pub tip: LoftTip,
 }
 
 /// A section of a surface loft: one chain from a sketch (one profile's boundary, or curves
@@ -4742,6 +4789,7 @@ impl FeatureKind {
             FeatureKind::Revolve { .. } => "RevolveFeature",
             FeatureKind::Fillet { .. } => "FilletFeature",
             FeatureKind::Chamfer { .. } => "ChamferFeature",
+            FeatureKind::VertexChamfer { .. } => "VertexChamferFeature",
             FeatureKind::Dogbone { .. } => "DogboneFeature",
             FeatureKind::Box { .. } => "BoxFeature",
             FeatureKind::Cylinder { .. } => "CylinderFeature",
@@ -4853,6 +4901,7 @@ impl FeatureKind {
             FeatureKind::Revolve { .. } => "revolve",
             FeatureKind::Fillet { .. } => "fillet",
             FeatureKind::Chamfer { .. } => "chamfer",
+            FeatureKind::VertexChamfer { .. } => "vertex_chamfer",
             FeatureKind::Dogbone { .. } => "dogbone",
             FeatureKind::Box { .. } => "box",
             FeatureKind::Cylinder { .. } => "cylinder",
@@ -4960,6 +5009,7 @@ impl FeatureKind {
             "RevolveFeature" => "revolve",
             "FilletFeature" => "fillet",
             "ChamferFeature" => "chamfer",
+            "VertexChamferFeature" => "vertex_chamfer",
             "DogboneFeature" => "dogbone",
             "BoxFeature" => "box",
             "CylinderFeature" => "cylinder",
@@ -5065,6 +5115,7 @@ impl FeatureKind {
             FeatureKind::Revolve { .. } => "Revolve",
             FeatureKind::Fillet { .. } => "Fillet",
             FeatureKind::Chamfer { .. } => "Chamfer",
+            FeatureKind::VertexChamfer { .. } => "VertexChamfer",
             FeatureKind::Dogbone { .. } => "Dogbone",
             FeatureKind::Box { .. } => "Box",
             FeatureKind::Cylinder { .. } => "Cylinder",
@@ -5712,6 +5763,10 @@ pub struct Document {
     /// The flat face per body (by body name) that a slicer export lays on the print bed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub print_faces: std::collections::BTreeMap<String, crate::config::ConfigFaceTarget>,
+    /// The face each live-canvas plugin draws on (`plugin.screen`), by plugin id: held by the
+    /// target a face's look holds, so it is found again after edits, or reported gone.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plugin_screens: std::collections::BTreeMap<String, crate::config::ConfigFaceTarget>,
     /// What a body looks like to a simulator, by body name; a body not listed is `Auto`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub collision_shapes: std::collections::BTreeMap<String, CollisionShape>,
@@ -6133,6 +6188,7 @@ impl Document {
             collision_shapes: Default::default(),
             edgeless_bodies: Default::default(),
             print_faces: Default::default(),
+            plugin_screens: Default::default(),
             user_materials: Vec::new(),
             appearances: Default::default(),
             favorites: Default::default(),
@@ -6271,6 +6327,12 @@ impl Document {
             }
         }
         expected.rename_body_keys(&old, &new);
+        // The canvases the rename pointed at the new name ([`Document::rename_canvas_body`]).
+        for (c, now) in expected.canvases.iter_mut().zip(&self.canvases) {
+            if c.plane != now.plane && crate::clipboard::renamed_face_plane(&c.plane, &old, &new).as_ref() == Some(&now.plane) {
+                c.plane.clone_from(&now.plane);
+            }
+        }
         (expected == *self).then_some((old, new))
     }
 
@@ -7269,6 +7331,7 @@ impl Document {
             }
         }
         used.extend(self.assembly.exprs().into_iter().flat_map(|(_, _, e)| expr::references(e)));
+        used.extend(self.assembly.study_curve_exprs().into_iter().flat_map(expr::references).filter(|name| name != "step" && name != "t"));
         for p in &self.params {
             used.extend(expr::references(&p.expr));
         }

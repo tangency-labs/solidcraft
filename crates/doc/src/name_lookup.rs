@@ -119,7 +119,8 @@ impl BodyEdges {
 /// The edge of a body a stored edge name finds: the edge with that name; else the one edge
 /// between the faces it names exactly (see [`exactly`]). A numbered name (`~k`) was one of
 /// several edges between its faces, told apart only by where they lay, so the one edge left
-/// between them is it only where the reference's point still lies on it. A name whose faces no
+/// between them is it only where the reference's point still lies on it; where several are left
+/// and none has its number, the one the point lies on (see [`retied_piece`]). A name whose faces no
 /// edge's faces answer to at all, one of them gone from a feature that is still there, is the edge
 /// of the other face the reference's point lies on, clear of its ends (see [`renamed_edge`]).
 /// A name with a face named after neighbours it no longer has, or answering to several faces, is
@@ -183,10 +184,30 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"))
         }
         [i] => exact(*i),
-        _ => {
-            resuffixed_edge(b, &m, &faces, wanted, near, false).map(resuffixed).unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge")))
-        }
+        _ => resuffixed_edge(b, &m, &faces, wanted, near, false)
+            .map(resuffixed)
+            .or_else(|| numbered.then(|| retied_piece(b, &m, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
+            .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
     }
+}
+
+/// The piece a numbered edge name (`~k`) meant when its number finds no edge, but several edges
+/// still lie between the faces it names exactly (`cands`): the one the reference's point lies
+/// on, clear of its ends (see [`edge_through`]), named `wanted` today but for its own number
+/// (`names`, the body's edge names). Such pieces were told apart only by where they
+/// lay, and how many there are depends on how a build splits the curve they share: a counterbore
+/// rim that a build left in fifteen same-named pieces is left in fewer since #22623 merges what a
+/// boolean cut apart, so a design saved before names a number past the last. The point was
+/// picked on the piece the number was given to, and the piece through it now holds it, whole or
+/// as part of a longer one. A point on no piece, at the end of one (where two meet), or on an
+/// edge between other faces says nothing, and the name stays lost. So does a piece between
+/// faces that only answer to the name's as numbered siblings (`top#2` for a saved `top#1`): the
+/// edge's own number told it apart from that one, and the saved number is not its (#22418).
+fn retied_piece(b: &ModelBody, m: &Mesh, names: &[String], cands: &[usize], wanted: &str, near: Vec3) -> Option<usize> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    edge_through(b, m, near).filter(|i| cands.contains(i) && names.get(*i).is_some_and(|n| strip_edge_number(n) == wanted))
 }
 
 /// Edge name `name` without the numbers that tell its faces apart from tied pieces of the same

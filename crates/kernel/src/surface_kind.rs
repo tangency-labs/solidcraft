@@ -151,6 +151,41 @@ fn label_kind(surface: &Surface) -> FaceSurfaceKind {
     }
 }
 
+/// What kind of surface a face is held as, by its kernel's own label ([`face_label`]): a face
+/// labelled a plane, a B-spline or NURBS surface, or anything else. Unlike [`face_surface_kind`]
+/// no surface is recognised in another (a flat spline is a spline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceLabel {
+    /// A plane whose outward side the kernel reads.
+    Plane,
+    /// A B-spline or NURBS surface.
+    Spline,
+    /// Any other surface, a face of a mesh body, or an index past the body's faces.
+    Other,
+}
+
+/// The label of face `face` of `b` ([`FaceLabel`]). A body another kernel holds gives it
+/// ([`solidcraft_kernel_api::HeldBody::face_surface`]) with no record read when its kernel
+/// answers; a body solidcore holds reads its record's label (a plane given by a frame or by
+/// three points).
+pub fn face_label(b: &Body, face: usize) -> FaceLabel {
+    if b.is_mesh() {
+        return FaceLabel::Other;
+    }
+    if let Some(held) = b.held_face_surface(face) {
+        return match held {
+            HeldSurface::Plane { .. } => FaceLabel::Plane,
+            HeldSurface::Spline => FaceLabel::Spline,
+            _ => FaceLabel::Other,
+        };
+    }
+    match b.record().faces.get(face).map(|f| &f.surface) {
+        Some(Surface::Plane { .. } | Surface::PlaneThrough { .. }) => FaceLabel::Plane,
+        Some(Surface::Spline { .. } | Surface::RationalSpline { .. }) => FaceLabel::Spline,
+        _ => FaceLabel::Other,
+    }
+}
+
 /// Whether every number of `s` is finite and in its range: a radius more than 0, a cone's
 /// half-angle more than 0 and less than a right angle. A record is not checked for these, and a
 /// number that is not finite would be written as `null` where a reply promises a number.
@@ -208,9 +243,20 @@ pub fn same_surface(a: &FaceSurface, b: &FaceSurface, tol: f64, region: &solidcr
 /// surfaces. For `Surface::Blend` and `Surface::Sweep` faces, falls back to comparing their certified
 /// `nurbs` nets.
 pub fn same_face_record_surface(a: &Face, b: &Face, tol: f64) -> bool {
-    same_record_surface(&a.surface, &b.surface, tol)
-        || (matches!((&a.surface, &b.surface), (Surface::Blend { .. }, Surface::Blend { .. }) | (Surface::Sweep { .. }, Surface::Sweep { .. }))
-            && matches!((&a.nurbs, &b.nurbs), (Some(na), Some(nb)) if same_record_surface(na, nb, tol)))
+    same_face_surface((&a.surface, a.nurbs.as_ref()), (&b.surface, b.nurbs.as_ref()), tol)
+}
+
+/// [`same_face_record_surface`] on two faces' exact surfaces ([`crate::Body::face_exact`]), of
+/// bodies any kernel holds.
+pub fn same_exact_surface(a: &solidcraft_kernel_api::FaceExact, b: &solidcraft_kernel_api::FaceExact, tol: f64) -> bool {
+    same_face_surface((&a.surface, a.form.as_ref()), (&b.surface, b.form.as_ref()), tol)
+}
+
+/// A face's surface and its NURBS form, compared as [`same_face_record_surface`] says.
+fn same_face_surface(a: (&Surface, Option<&Surface>), b: (&Surface, Option<&Surface>), tol: f64) -> bool {
+    same_record_surface(a.0, b.0, tol)
+        || (matches!((a.0, b.0), (Surface::Blend { .. }, Surface::Blend { .. }) | (Surface::Sweep { .. }, Surface::Sweep { .. }))
+            && matches!((a.1, b.1), (Some(na), Some(nb)) if same_record_surface(na, nb, tol)))
 }
 
 /// Whether two record surfaces `a` and `b` are bit-for-bit identical or represent the same
