@@ -14125,16 +14125,16 @@ const SEAM_TURN: f64 = 0.5;
 fn has_seam_in_plane(body: &Body, plane: &Plane, origin: Vec3, axis: Vec3) -> bool {
     // The kernel's seam flags are read from the record; the mesh it takes with them is unused.
     let seams = kernel::seam_flags(body, &Mesh::default());
-    let record = body.record();
+    let topology = body.topology();
     let tolerance = body.size().max(1e-9) * 1e-6;
     seams.iter().enumerate().any(|(index, seam)| {
         *seam
-            && record.edges.get(index).is_some_and(|edge| {
-                edge.vertices
-                    .iter()
-                    .all(|vertex| record.vertices.get(*vertex as usize).is_some_and(|v| plane.height(Vec3::from(v.point)).abs() <= tolerance))
-                    && edge.uses.iter().any(|u| {
-                        record.faces.get(u.face as usize).is_some_and(|f| kernel::turns_about(&f.surface, origin, axis, tolerance, body.size()))
+            && topology.edge_vertices(index).is_some_and(|ends| {
+                ends.iter().all(|vertex| body.vertex_point(*vertex as usize).is_some_and(|p| plane.height(p).abs() <= tolerance))
+                    && topology.edge_uses(index).is_some_and(|mut uses| {
+                        uses.any(|u| {
+                            body.face_exact(u.face as usize).is_some_and(|f| kernel::turns_about(&f.surface, origin, axis, tolerance, body.size()))
+                        })
                     })
             })
     })
@@ -21110,15 +21110,10 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
         return false;
     }
     let tol = (b.body.size() * 1e-3).max(1e-3);
-    let record = b.body.record();
-    let vertex_at_p = |v: u32| {
-        record.vertices.get(v as usize).is_some_and(|v| {
-            let [x, y, z] = v.point;
-            Vec3::new(x, y, z).dist(p) <= tol
-        })
-    };
+    let topology = b.body.topology();
+    let vertex_at_p = |v: u32| b.body.vertex_point(v as usize).is_some_and(|q| q.dist(p) <= tol);
     let mut edges: Vec<usize> =
-        (0..record.edges.len()).filter(|e| record.edges.get(*e).is_some_and(|e| e.vertices.iter().any(|v| vertex_at_p(*v)))).collect();
+        (0..topology.edge_count()).filter(|e| topology.edge_vertices(*e).is_some_and(|vs| vs.iter().any(|v| vertex_at_p(*v)))).collect();
     if edges.is_empty() {
         match kernel::comb_edge_near(&b.body, p) {
             Ok(Some((d, e))) if d <= tol => edges.push(e),
@@ -21126,7 +21121,7 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
         }
     }
     let near: std::collections::BTreeSet<usize> =
-        edges.iter().filter_map(|e| record.edges.get(*e)).flat_map(|e| e.uses.iter().map(|u| u.face as usize)).collect();
+        edges.iter().filter_map(|e| topology.edge_uses(*e)).flat_map(|uses| uses.map(|u| u.face as usize)).collect();
     // Only where a plane the extrusion runs along meets another face: the seam of a curved wall,
     // or the corner of two slanted facets, is a place on a surface to run to.
     let normals: Vec<Vec3> = near
