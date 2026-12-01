@@ -216,6 +216,25 @@ impl Lineage {
             })
             .collect()
     }
+
+    /// Every role the feature gave a face, `<prefix>:<role>`: those of the bodies it built, and those inside each
+    /// stage, at any depth (see [`Traced::with_own_prefix`]). A stage is copied with its names not yet worked out.
+    fn prefix_roles(&mut self, prefix: &str) {
+        for operand in &mut self.operands {
+            match operand.as_ref() {
+                Operand::Made(roles) => {
+                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
+                    *operand = Arc::new(Operand::Made(roles));
+                }
+                Operand::Stage(stage) => {
+                    let mut lineage = stage.lineage.clone();
+                    lineage.prefix_roles(prefix);
+                    *operand = Arc::new(Operand::Stage(Box::new(Stage { body: stage.body.clone(), lineage, names: OnceLock::new() })));
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// A body made during a feature, with its lineage (`None`: not known; it is then named from
@@ -255,6 +274,17 @@ impl Traced {
                     *operand = Arc::new(Operand::Made(roles));
                 }
             }
+        }
+        self
+    }
+
+    /// [`Self::with_part_prefix`] for a Frame Member's tube (#23812): every role the feature gave a face is
+    /// `<prefix>:<role>`, also the roles inside each [`Stage`] the body was cut from (a tube split where another
+    /// overlaps it is a piece of a stage), so its faces' names, and the qualifiers that tell its pieces apart, are
+    /// its own. A stage gets its names worked out again from the prefixed roles.
+    pub fn with_own_prefix(mut self, prefix: &str) -> Traced {
+        if let Some(lineage) = self.lineage.as_mut() {
+            lineage.prefix_roles(prefix);
         }
         self
     }
@@ -770,6 +800,43 @@ pub(crate) fn numbered_rebuilt(body: Body, feature: u64) -> Traced {
     Traced { lineage: Some(Lineage::of(&body, Operand::Rebuilt { roles, feature })), body, recipe: None }
 }
 
+/// [`numbered_rebuilt`] with face `k` named `roles[k]` (a Frame Member's own names for its faces).
+pub(crate) fn numbered_rebuilt_as(body: Body, feature: u64, roles: &[String]) -> Traced {
+    let roles = roles.iter().map(|r| vec![r.clone()]).collect();
+    Traced { lineage: Some(Lineage::of(&body, Operand::Rebuilt { roles, feature })), body, recipe: None }
+}
+
+/// For each face of `body`, an extrusion of one region of `segments` segments (outer loop, then
+/// holes), its number by what it was built from: the side swept from segment `s` is `s`, the
+/// start cap `segments` and the end cap `segments + 1` (#23812). The kernel's own face order can
+/// change with the extrusion's length, so a face numbered by it can take another face's number
+/// when the body is built again; this numbering doesn't. `None` unless the body's history gives
+/// each face exactly one origin and no two faces the same one.
+pub(crate) fn section_numbers(body: &Body, segments: usize) -> Option<Vec<usize>> {
+    let history = body.history()?;
+    if history.operands != 0 || history.faces.len() != body.face_count() {
+        return None;
+    }
+    let mut taken = vec![false; segments + 2];
+    history
+        .faces
+        .iter()
+        .map(|face| {
+            let k = match face.origins.as_slice() {
+                [FaceOrigin::Profile { segment }] if *segment < segments => *segment,
+                [FaceOrigin::Cap { end }] => segments + usize::from(*end),
+                _ => return None,
+            };
+            let slot = taken.get_mut(k)?;
+            if *slot {
+                return None;
+            }
+            *slot = true;
+            Some(k)
+        })
+        .collect()
+}
+
 /// The role of an extrude's cap at `height` along the sketch normal: on the sketch plane, above
 /// it or below it.
 pub(crate) fn extrude_cap_role(height: f64) -> String {
@@ -1161,6 +1228,9 @@ fn sheet_role(
         }
         SheetPart::Bead { feature, curve, face } => {
             Some(GrownFace { role: format!("{face}:{curve}"), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
+        }
+        SheetPart::Perforation { feature } => {
+            Some(GrownFace { role: "perforation".into(), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
         }
     }
 }

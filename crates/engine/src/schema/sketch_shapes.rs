@@ -788,8 +788,14 @@ pub struct RectTwoPointParams {
     /// One corner. A coordinate typed as an expression holds the corner where the parameters put
     /// it; a snap holds it on the curve, midpoint, crossing or model vertex it names.
     pub p0: CornerOrSnap,
-    /// The opposite corner, given as `p0` is. It must differ from `p0` in both x and y.
+    /// The opposite corner, given as `p0` is. It must differ from `p0` in both x and y, or in
+    /// at least one coordinate when `equal` is true.
     pub p1: CornerOrSnap,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger pointer extent sets the square size, retaining its quadrant.
+    /// The equality is retained with either value of `rotatable`.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -817,8 +823,13 @@ pub struct RectThreePointParams {
     /// The other end of the first edge. Not the same point as `p0`.
     pub p1: PlainPoint,
     /// A point on the opposite edge: its distance from the first edge is the rectangle's width.
-    /// Not on the first edge's line.
+    /// Not on the first edge's line, unless `equal` is true (then a point on the line selects
+    /// the left side, looking from `p0` to `p1`).
     pub p2: PlainPoint,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The first edge keeps its length and direction; `p2` chooses the side of that edge.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -840,8 +851,13 @@ pub struct RectCenterParams {
     /// it; a snap holds it on the curve, midpoint, crossing or model vertex it names.
     pub center: CornerOrSnap,
     /// One corner, in any quadrant round the centre, given as `center` is. It must differ from
-    /// `center` in both x and y.
+    /// `center` in both x and y, or in at least one coordinate when `equal` is true.
     pub corner: CornerOrSnap,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger center-to-corner offset sets half the side length, retaining its quadrant.
+    /// The equality is retained with either value of `rotatable`.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -899,12 +915,17 @@ pub struct RectRoundedParams {
     /// One corner of the rectangle before rounding. A coordinate typed as an expression holds the
     /// corner where the parameters put it. A snap is not taken.
     pub p0: CornerPoint,
-    /// The opposite corner. It must differ from `p0` in both x and y.
+    /// The opposite corner. It must differ from `p0` in both x and y, or in at least one
+    /// coordinate when `equal` is true.
     pub p1: CornerPoint,
     /// The corner radius, in mm: a number or an expression over the design's parameters. Positive
     /// and less than half the shorter side. One radius dimension holds it; the other arcs are
     /// equal to it.
     pub radius: LengthExpr,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger pointer extent sets the square size, retaining its quadrant.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,

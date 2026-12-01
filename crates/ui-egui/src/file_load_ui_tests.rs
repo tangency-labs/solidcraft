@@ -2072,6 +2072,39 @@ fn importer_folder_prompt_is_reserved_for_interactive_opens() {
     assert!(!crate::file_load::interactive_import_prompt(&programmatic));
 }
 
+#[test]
+fn opening_a_saved_link_cycle_in_the_background_warns_and_keeps_the_model() {
+    let dir = scratch("open-link-cycle");
+    let (a, b, c) = (dir.join("a.sc"), dir.join("b.sc"), dir.join("c.sc"));
+    let mut part = Session::default();
+    part.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+    part.execute("file.save", &json!({"path": b})).unwrap();
+    let mut assembly = Session::default();
+    assembly.execute("component.insert_design", &json!({"path": b})).unwrap();
+    assembly.execute("file.save", &json!({"path": a})).unwrap();
+    let mut outer = Session::default();
+    outer.execute("component.insert_design", &json!({"path": a})).unwrap();
+    outer.execute("file.save", &json!({"path": c})).unwrap();
+    // Copy a saved design with a relative link to A into B, closing A → B → A on disk.
+    std::fs::copy(&c, &b).unwrap();
+
+    let mut desktop = Win::new();
+    desktop.app.open_path_async(&a.to_string_lossy());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while desktop.app.file_load.busy() || desktop.app.session.model.state().bodies.is_empty() {
+        desktop.frame(vec![]);
+        assert!(std::time::Instant::now() < deadline, "the open finishes");
+        std::thread::yield_now();
+    }
+    assert_eq!(desktop.app.session.model.state().bodies.len(), 1);
+    assert!(desktop.app.dialog.is_none());
+    let (text, _, is_error) = desktop.app.status.as_ref().expect("opening the design warns about the cycle");
+    let diagnostic = text.to_ascii_lowercase();
+    assert!(!is_error && diagnostic.contains("cycl") && diagnostic.contains("a.sc") && diagnostic.contains("b.sc"), "{text}");
+    assert!(!diagnostic.starts_with("imported with"), "a design-open warning must be identified as such: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The statuses of Open Linked Design that name the linked file show the file name as it is in
 /// German: a file named like an engine sentence is not translated, while the reason is.
 #[test]
