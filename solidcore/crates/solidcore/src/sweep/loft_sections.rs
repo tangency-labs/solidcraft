@@ -67,6 +67,8 @@ use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
 use crate::prism::profile::{casteljau, Seg2, H2};
 
+pub mod runs;
+
 /// The weight of the tangent terms against the distance between the points.
 const TURN: f64 = 1.0;
 /// What a lone vertex costs on top of its distance and tangents: less than any corner's
