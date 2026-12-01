@@ -296,4 +296,36 @@ mod tests {
         assert_eq!(ParasolidFormat::from_path("part.xt"), None);
         assert!(!is_parasolid_path("assembly.step"));
     }
+
+    /// Run with scripts/parasolid-preflight.ps1 and a local licensed schema catalog.
+    #[test]
+    #[ignore = "requires a real X_T fixture and matching local sch_*.sch_txt catalog"]
+    fn real_xt_fixture_maps_auditable_source_brep() -> Result<(), Box<dyn std::error::Error>> {
+        let xt_path = std::env::var("SOLIDCRAFT_PARASOLID_XT")
+            .map_err(|_| "set SOLIDCRAFT_PARASOLID_XT to a local .x_t fixture")?;
+        let catalog_path = std::env::var("SOLIDCRAFT_PARASOLID_SCHEMA")
+            .map_err(|_| "set SOLIDCRAFT_PARASOLID_SCHEMA to the matching .sch_txt catalog")?;
+        let bytes = std::fs::read(xt_path)?;
+        let catalog = std::fs::read(catalog_path)?;
+        let source = parse_parasolid_with_schema_catalog(
+            &bytes,
+            ParasolidFormat::Text,
+            &catalog,
+            DocumentLimits::default(),
+        )?;
+        let summary = source.summary();
+        eprintln!("Parasolid source summary: {summary:#?}");
+        for diagnostic in &source.brep.diagnostics {
+            eprintln!(
+                "Parasolid diagnostic [{}] role={} source_node={}: {}",
+                diagnostic.code,
+                diagnostic.role,
+                diagnostic.source.node_index,
+                diagnostic.message
+            );
+        }
+        assert!(!source.brep.bodies.is_empty(), "no source bodies were mapped: {summary:#?}");
+        assert!(source.brep.topology.valid, "source topology validation failed: {summary:#?}");
+        Ok(())
+    }
 }
