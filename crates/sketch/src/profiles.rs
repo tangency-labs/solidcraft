@@ -993,7 +993,10 @@ const MAX_GAP_CURVES: usize = 20_000;
 /// other shut off, but that lie inside none of those loops. The middle of four closed strips
 /// laid out as a # is one (#19963). A drawn loop is a circle or another closed curve, or a run of
 /// curves end to end that closes with exactly two curve ends at each corner. A profile is a gap
-/// when every curve of its outer loop belongs to such a loop and none of those loops holds it.
+/// when every curve of its outer loop belongs to such a loop and no loop of their group holds it.
+/// The group is the loops that bound a profile together, joined through every such profile: the
+/// loops that cross or touch. The centre cell of a 3 x 3 grid of overlapping squares is bounded by
+/// four squares that do not hold it, but the middle square holds it, so it is no gap (#24857).
 /// A profile bounded in part by any other curve (a line that crosses the drawing, a branch) is
 /// never a gap, so regions that open curves close off stay as they are.
 pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
@@ -1013,17 +1016,42 @@ pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
             }
         }
     }
-    profiles
+    // The drawn loops around each profile's outer loop; `None` when another curve bounds it too.
+    let arounds: Vec<Option<HashSet<usize>>> = profiles
         .iter()
         .map(|p| {
             if p.outer_curves.is_empty() {
+                return None;
+            }
+            p.outer_curves.iter().map(|id| loop_of.get(id.as_str()).copied()).collect()
+        })
+        .collect();
+    // Loops that bound one profile together cross or touch: one group, joined through every such
+    // profile.
+    let mut group: Vec<usize> = (0..loops.len()).collect();
+    for around in arounds.iter().flatten() {
+        let mut ls = around.iter();
+        if let Some(&first) = ls.next() {
+            for &l in ls {
+                union(&mut group, first, l);
+            }
+        }
+    }
+    let holds = |l: usize, probe: Vec2| loops.get(l).is_none_or(|(_, lp)| lp.contains(probe));
+    profiles
+        .iter()
+        .zip(&arounds)
+        .map(|(p, around)| {
+            let Some(around) = around else { return false };
+            let probe = p.region.interior_point();
+            if around.iter().any(|l| holds(*l, probe)) {
                 return false;
             }
-            let Some(around) = p.outer_curves.iter().map(|id| loop_of.get(id.as_str()).copied()).collect::<Option<HashSet<usize>>>() else {
-                return false;
-            };
-            let probe = p.region.interior_point();
-            around.iter().all(|l| loops.get(*l).is_some_and(|(_, lp)| !lp.contains(probe)))
+            // A loop of the group that does not bound the profile may still hold it: the middle
+            // square of a 3 x 3 grid of overlapping squares holds the centre cell (#24857).
+            let Some(&first) = around.iter().next() else { return false };
+            let root = find(&mut group, first);
+            !(0..loops.len()).any(|l| !around.contains(&l) && find(&mut group, l) == root && holds(l, probe))
         })
         .collect()
 }
