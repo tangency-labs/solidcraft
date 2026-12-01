@@ -377,7 +377,10 @@ mod tests {
         assert_eq!(back.record(), drilled.record());
         assert_eq!((back.color, back.size), (drilled.color, drilled.size));
         // A solidcore body's file is as it was.
-        assert_eq!(crate::encode_native_body(&drilled).unwrap(), crate::encode_native_body(&crate::decode_native_body(&crate::encode_native_body(&drilled).unwrap()).unwrap()).unwrap());
+        assert_eq!(
+            crate::encode_native_body(&drilled).unwrap(),
+            crate::encode_native_body(&crate::decode_native_body(&crate::encode_native_body(&drilled).unwrap()).unwrap()).unwrap()
+        );
         // Retagged in place, the same length, so the header still reads.
         let retag = |from: &str, to: &str| {
             assert_eq!(from.len(), to.len());
