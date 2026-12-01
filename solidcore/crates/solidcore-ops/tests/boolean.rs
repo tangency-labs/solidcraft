@@ -4961,6 +4961,91 @@ fn two_pins_overlapping_by_the_tolerance_join_under_a_half_torus() {
     }
 }
 
+/// The band past `two_cylinders_overlapping_by_up_to_the_tolerance_unite_as_touching`
+/// (tangency-labs/solidcraft#18235): the same two cylinders (radius 5, z −30..30, at x = 26
+/// and x = 36 − ε), with SolidCraft's seam (`rod`, through records), overlapping past
+/// touching by ε more than the contact tolerance (1e-5) and up to the intersection tolerance
+/// (2e-5). The walls cross in two lines √(20ε − ε²) apart, and between them each lies within ε
+/// of the other along a thin strip whose edge points lie on the other cylinder's boundary
+/// (docs/booleans.md §6, "Circles a hair less than tangent"): since the remaining faces'
+/// edge points are classified with the boundary solve (#24065) the strips took no class, and
+/// at 1.99e-5 the radial sector at the crossing lines read them outside; the union was not a
+/// closed solid. They are merged now where their distance from the other wall is proved
+/// within the tolerance (`wall_strips`): each union, in either order, is one valid solid of
+/// the two cylinders less their lens, 2·π·5²·60 − 60·L(5, 10 − ε), L the two circles' common area
+/// (`lens_area`; 9424.77795037708 at 1.5e-5). With solidcore's seam (`make_cylinder`, its seam on the line the walls touch
+/// along) the unions that built before, the first operand at x = 26 for ε 1.01e-5 and 1.2e-5,
+/// still do.
+#[test]
+fn two_cylinders_overlapping_a_hair_past_the_contact_tolerance_join_as_one_solid() {
+    all_fixes();
+    for eps in [1.01e-5, 1.2e-5, 1.5e-5, 1.8e-5, 1.99e-5] {
+        let want = 60.0 * (2.0 * PI * 25.0 - lens_area(5.0, 10.0 - eps));
+        let a = round_tripped(&rod([26.0, 0.0, -30.0], 5.0, 60.0));
+        let b = round_tripped(&rod([36.0 - eps, 0.0, -30.0], 5.0, 60.0));
+        let mut cases = vec![
+            ("x = 26 first", a.copy().unwrap(), b.copy().unwrap()),
+            ("x = 36 - eps first", b, a),
+        ];
+        if eps <= 1.2e-5 {
+            cases.push((
+                "solidcore's seam, x = 26 first",
+                solidcore_ops::make_cylinder([26.0, 0.0, -30.0], 5.0, 60.0).unwrap(),
+                solidcore_ops::make_cylinder([36.0 - eps, 0.0, -30.0], 5.0, 60.0).unwrap(),
+            ));
+        }
+        for (first, a, b) in cases {
+            let u = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{eps}, {first}: {e:?}"))
+                .unwrap();
+            let report = u.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{eps}, {first}: {}", report.text);
+            assert_eq!(u.solid_count().unwrap(), 1, "{eps}, {first}");
+            assert!(
+                (volume(&u) - want).abs() <= 1e-9 * want,
+                "{eps}, {first}: {}, closed form {want}",
+                volume(&u)
+            );
+        }
+    }
+}
+
+/// The half-torus pair of tangency-labs/solidcraft#18235 (the 0.46.1 regression) in the band
+/// past `two_pins_overlapping_by_the_tolerance_join_under_a_half_torus`: two pins of radius 0.95
+/// and height 1.9 under the flat face of a half torus (radii 30 and 8) at x = 36.4, their axes
+/// 1.9 − ε apart, overlapping past touching by ε, joined one after the other, in either order.
+/// Each join is one valid solid of the volumes added less the pins' lens,
+/// π²·30·8² + 2·π·0.95²·1.9 − 1.9·L(0.95, 1.9 − ε), L the
+/// two circles' common area (`lens_area`).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn two_pins_overlapping_a_hair_past_the_tolerance_join_under_a_half_torus() {
+    all_fixes();
+    for eps in [1.01e-5, 1.2e-5, 1.5e-5, 1.8e-5, 1.99e-5] {
+        let want =
+            PI * PI * 30.0 * 64.0 + 2.0 * PI * 0.95 * 0.95 * 1.9 - 1.9 * lens_area(0.95, 1.9 - eps);
+        let pin =
+            |side: f64| round_tripped(&rod([36.4, side * (0.95 - eps / 2.0), -1.9], 0.95, 1.9));
+        for (first, second) in [(-1.0, 1.0), (1.0, -1.0)] {
+            let torus = round_tripped(&torus_above(30.0, 8.0, 0.0));
+            let one = boolean(torus, pin(first), BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let two = boolean(round_tripped(&one), pin(second), BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{eps}, the pin at y {first} first: {e:?}"))
+                .unwrap();
+            let report = two.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{eps}, {first}: {}", report.text);
+            assert_eq!(two.solid_count().unwrap(), 1, "{eps}, {first}");
+            assert!(
+                (volume(&two) - want).abs() <= 1e-10 * want,
+                "{eps}, {first}: {}, closed form {want}",
+                volume(&two)
+            );
+        }
+    }
+}
+
 /// Stress corpus S2170: a boss of radius 0.12 and height 0.24 joined on the top face (z = 3,
 /// a rim of radius 1) of a frustum of radii 2 and 1, at x = 0.88001, so that it overhangs the
 /// rim by exactly the contact tolerance (1e-5); the operands through their records, as
@@ -6783,4 +6868,167 @@ fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
         assert!(d.is_manifold_solid().unwrap(), "{c}");
         assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{c}");
     }
+}
+
+/// #22596: countersinks cut one by one into a plate far from the origin. Each boolean there
+/// moves both operands to the origin and back, and each move bounds every trim of the plate
+/// again (`cover_moved_trims`): the rims of every earlier countersink's cone were bisected
+/// again on both moves of every later boolean, so each hole cost more than the one before.
+/// Each cut now bisects only the trims its own moves meet for the first time: as many for the
+/// last hole's cuts as for the second's. The bounds kept for that change no result: with the
+/// kernel's memos off, every edge keeps the same tolerance bit for bit. The plate is one closed
+/// solid of the plate's volume less each countersink's: the bore, `pi 3.5^2 9`, and the cone's
+/// flare past it, from radius 3.5 (`z = 7`) to 5.5 at the top (`z = 9`, slope 1):
+/// `pi (5.5^3 - 3.5^3) / 3 - pi 3.5^2 2`, that is `50 pi / 3`.
+#[test]
+fn countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole() {
+    all_fixes();
+    let x0 = 3600.0;
+    let holes = 4;
+    // (the plate after the cuts, its edges' tolerances and the fitted trim bisections of each
+    // hole's two cuts)
+    let cut = |memoize: bool| {
+        let mut k = solidcore::Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            memoize_curve_caches: memoize,
+            ..solidcore::Kernel::default()
+        };
+        let mut held = |b: Body| {
+            let record = b.to_record().unwrap().0;
+            solidcore_convert::brep::to_kernel(&mut k, &record, true)
+                .unwrap()
+                .0
+        };
+        let mut tools = Vec::new();
+        for i in 0..holes {
+            let x = x0 + 20.0 + 22.0 * f64::from(i);
+            let y = if i % 2 == 0 { 30.0 } else { 80.0 };
+            let bore = solidcore_ops::make_cylinder([x, y, -1.0], 3.5, 11.0).unwrap();
+            let cone = make_cone([x, y, 4.0], 0.5, 6.5, 6.0).unwrap();
+            tools.push([held(bore), held(cone)]);
+        }
+        let mut plate = held(make_box([x0, 0.0, 0.0], [150.0, 110.0, 9.0]).unwrap());
+        let mut bisections = Vec::new();
+        for [bore, cone] in tools {
+            let mut per_cut = [0; 2];
+            for (n, tool) in per_cut.iter_mut().zip([bore, cone]) {
+                k.work_counters.reset();
+                plate =
+                    solidcore::boolean::api_brep::boolean_difference(&mut k, plate, tool).unwrap();
+                *n = k.work_counters.fitted_trim_bisections();
+            }
+            bisections.push(per_cut);
+        }
+        let tolerances: Vec<u64> = plate
+            .edges()
+            .iter()
+            .map(|(_, e)| e.tolerance.to_bits())
+            .collect();
+        let (record, _) = solidcore_convert::brep::to_record(&mut k, &mut plate).unwrap();
+        (record, tolerances, bisections)
+    };
+    let (record, tolerances, bisections) = cut(true);
+    assert_eq!(
+        bisections.last(),
+        bisections.get(1),
+        "fitted trim bisections per cut, hole by hole: {bisections:?}"
+    );
+    let (_, unkept, _) = cut(false);
+    assert_eq!(
+        tolerances, unkept,
+        "edge tolerances with and without kept bounds"
+    );
+
+    let (plate, _) = Body::from_record(&record, false).unwrap();
+    let hole = PI * 3.5 * 3.5 * 9.0 + 50.0 * PI / 3.0;
+    let want = 150.0 * 110.0 * 9.0 - f64::from(holes) * hole;
+    assert!(near(volume(&plate), want), "{} {want}", volume(&plate));
+    assert_eq!(plate.solid_count().unwrap(), 1);
+    assert_eq!(plate.check(CheckLevel::All).unwrap().failures, 0);
+}
+
+/// SolidCraft #24635: a tilted sketch extrusion cuts the tube close to its seam.
+/// In the cutter's circular cross section, each axial interval runs through the
+/// radial wall from `sqrt(36 − z²)` to `sqrt(144 − z²)`, divided
+/// by the y component of the cutter axis. Where the cutter starts inside the
+/// wall, its start plane clips that interval. Integrating over the disk gives
+/// a remaining volume of 2932.707733 mm³ throughout the tested offsets.
+#[test]
+#[allow(clippy::disallowed_methods)] // unit normalization of the issue's sketch frame
+fn a_tilted_extrusion_cuts_the_tube_just_off_its_seam() {
+    all_fixes();
+    let mut failures = Vec::new();
+    let x = [1.0, 0.0, 0.0];
+    let stock_rim = |radius, axis| Curve::Arc {
+        center: [-4.0, 0.0, 0.0],
+        axis,
+        reference: [0.0, 1.0, 0.0],
+        radius,
+        start: 0.0,
+        end: TAU,
+    };
+    let stock = extrude(
+        &[stock_rim(12.0, x), stock_rim(6.0, [-1.0, 0.0, 0.0])],
+        x,
+        9.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+
+    let length = (0.984_808_f64 * 0.984_808 + 0.173_648_f64 * 0.173_648).sqrt();
+    let (s, c) = (0.173_648 / length, 0.984_808 / length);
+    let direction = [s, c, 0.0];
+    for (offset, seam) in [
+        (0.0, 0.0),
+        (5e-6, 0.0),
+        (10e-6, 0.0),
+        (20e-6, 0.0),
+        (30e-6, 0.0),
+        (12e-6, 0.0),
+        (15e-6, 0.0),
+        (-12e-6, 0.0),
+        (-15e-6, 0.0),
+        (12e-6, 0.6131),
+        (15e-6, 0.6131),
+        (20e-6, 0.6131),
+    ] {
+        let hole = Curve::Arc {
+            center: [0.910_402 - 1.939_873 * c, 5.163_145 + 1.939_873 * s, offset],
+            axis: direction,
+            reference: [c, -s, 0.0],
+            radius: 2.5,
+            start: seam,
+            end: seam + TAU,
+        };
+        let cutter = extrude(&[hole], direction, 8.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        match boolean(stock.copy().unwrap(), cutter, BooleanOp::Subtract) {
+            Ok(Some(result)) => {
+                let record = result.to_record().unwrap().0;
+                let decoded = Body::from_record(&record, true).unwrap().0;
+                for (representation, body) in [("held", result), ("decoded", decoded)] {
+                    let report = body.check(CheckLevel::All).unwrap();
+                    let measured = volume(&body);
+                    if !report.is_valid()
+                        || body.solid_count().unwrap() != 1
+                        || (measured - 2_932.707_732_997).abs() > 1e-6
+                    {
+                        failures.push(format!(
+                            "{representation}, offset {offset}, seam {seam}: volume {measured}; {}",
+                            report.text
+                        ));
+                    }
+                }
+            }
+            outcome => failures.push(format!(
+                "offset {offset}, seam {seam}: {}; {:?}",
+                outcome
+                    .err()
+                    .map_or_else(|| "empty cut".into(), |e| format!("{e:?}")),
+                session::take_failure_detail()
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

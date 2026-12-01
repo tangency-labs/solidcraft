@@ -170,12 +170,19 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     let tol = pick_tolerance(b);
     let pts = points(&face_points(b, &opened)?);
     let seen = std::cell::RefCell::new(None);
+    // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
+    // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
+    // wall the refusal names does build. The kernel's shell gives its result by the topology test
+    // alone (the plain call's contract), so this check is the one the result gets.
     let attempt = |t: f64| {
-        run("shell", b, Some(t), |s| {
-            s.shell(&pts, tol, -t).inspect_err(|e| {
-                *seen.borrow_mut() = Some(e.clone());
+        crate::validation::validating(crate::Validation::EachStep, || {
+            run("shell", b, Some(t), |s| {
+                s.shell(&pts, tol, -t).inspect_err(|e| {
+                    *seen.borrow_mut() = Some(e.clone());
+                })
             })
         })
+        .0
     };
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,

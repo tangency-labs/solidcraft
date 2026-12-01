@@ -278,6 +278,26 @@ fn dragging_a_chip_edge_beside_the_marker_reorders_the_chip() {
     }
 }
 
+/// The model follows the marker while it is dragged, as in the 2D timeline (#24323): one Seek per
+/// slot it crosses, none again while a slow rebuild has not moved it yet, none again on release.
+#[test]
+fn dragging_the_marker_seeks_each_slot_it_crosses_once() {
+    let mut rig = Rig::new(&["A", "B", "C", "D"], 4);
+    let marker = rig.marker();
+    let gap_before = |rig: &Rig, name: &str| rig.at(name) - vec2(16.0, 0.0);
+    rig.frame(vec![Event::PointerMoved(marker)]);
+    assert_eq!(rig.press(marker, PointerButton::Primary, true, Modifiers::NONE), vec![]);
+    assert_eq!(rig.frame(vec![Event::PointerMoved(marker + vec2(0.0, 10.0))]), vec![], "still at its own slot");
+    let c = gap_before(&rig, "test:C");
+    assert_eq!(rig.frame(vec![Event::PointerMoved(c)]), vec![Action::Seek { slot: 2, before: true }]);
+    assert_eq!(rig.frame(vec![Event::PointerMoved(c + vec2(1.0, 0.0))]), vec![], "the rebuild has not moved the marker yet");
+    rig.bar.marker = 2;
+    rig.frame(Vec::new());
+    let b = gap_before(&rig, "test:B");
+    assert_eq!(rig.frame(vec![Event::PointerMoved(b)]), vec![Action::Seek { slot: 1, before: true }]);
+    assert_eq!(rig.press(b, PointerButton::Primary, false, Modifiers::NONE), vec![], "the drop repeats nothing");
+}
+
 #[test]
 fn dropping_the_marker_before_a_wide_open_group_keeps_its_slot() {
     struct Groups;

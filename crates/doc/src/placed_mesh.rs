@@ -162,7 +162,7 @@ impl PlacedMesh {
 }
 
 /// Whether two bodies mesh to the same triangles: the same shape, split along the same lines.
-fn same_triangles(a: &Body, b: &Body) -> bool {
+pub(super) fn same_triangles(a: &Body, b: &Body) -> bool {
     a.same_shape(b)
         && match (a.split_lines(), b.split_lines()) {
             (Some(x), Some(y)) => Arc::ptr_eq(x, y),

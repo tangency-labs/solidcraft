@@ -527,6 +527,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
+    draw_normal_arrows(app, painter, proj, &d);
     if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
         labels.start_frame();
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -949,7 +950,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         | Kind::OffsetFaces { .. } => true,
         // An extent is a length, never below zero.
         Kind::PatternRect { .. } => !pattern_extent,
-        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. } | crate::sketch_modify_ui::Mod::PatternRect { .. }) => true,
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => true,
+        Kind::SketchModify(k @ crate::sketch_modify_ui::Mod::PatternRect { .. }) => k.pattern_arrow_signed(false),
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Offset { mode, .. }) => !crate::sketch_modify_ui::offset_symmetric(*mode),
         _ => false,
     };
@@ -1079,9 +1081,15 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     }
     if let Some(n2) = pattern_dir2(app, d) {
         let solid_pattern = matches!(d.kind, Kind::PatternRect { .. });
+        // A sketch pattern's Extent 2 stays above zero; its Spacing 2 may reverse (#5497).
+        let signed2 = match &d.kind {
+            Kind::SketchModify(k) => k.pattern_arrow_signed(true),
+            _ => true,
+        };
         let spacing2 = match &mut d.kind {
             Kind::PatternRect { spacing2, .. } if distance2.uses_spacing() => Some(spacing2),
-            Kind::SketchModify(crate::sketch_modify_ui::Mod::PatternRect { spacing2, .. }) => Some(spacing2),
+            // A sketch pattern's second arrow sets the length its distance type shows (#23878).
+            Kind::SketchModify(k) => k.pattern_length2(),
             _ => None,
         };
         if let Some(spacing2) = spacing2 {
@@ -1098,7 +1106,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                     bs,
                     n2,
                     l2,
-                    true,
+                    signed2,
                     egui::Id::unique("sc_manipulator2"),
                     half_height,
                     0.0,
@@ -3459,6 +3467,80 @@ pub(crate) fn projected_rotation_angle(
     }
     Some((a + b) / 2.0)
 }
+/// The normal arrows of Reverse Normal and Thicken (#24925): one on each picked surface face, from
+/// a point on it, the way it will face once Reverse Normal turns it over, or the way Thicken
+/// grows the wall (both ways when Symmetric, against the normal for a negative thickness). The
+/// mesh only places the arrow on the face; the direction is the face's exact normal there.
+pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
+    use crate::dialogs_surface::Surf;
+    let sides: &[f64] = match &d.kind {
+        Kind::Surface(Surf::ReverseNormal) => &[-1.0],
+        Kind::Surface(Surf::Thicken { symmetric: true, .. }) => &[1.0, -1.0],
+        Kind::Surface(Surf::Thicken { thickness, .. }) => match crate::length_input::eval(&app.session.doc, thickness, ValueKind::Length) {
+            Ok(t) if t < 0.0 => &[-1.0],
+            _ => &[1.0],
+        },
+        _ => return Vec::new(),
+    };
+    let st = crate::open_meshing::session_world(&app.session);
+    let mut out = Vec::new();
+    for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
+        let (name, picks) = match item {
+            Sel::Face { body, index, point } => (body, vec![(*index, *point)]),
+            Sel::Body { name } => (name, st.body(name).map(|b| face_spots(&b.body)).unwrap_or_default()),
+            _ => continue,
+        };
+        let Some(b) = st.body(name) else { continue };
+        if b.body.is_mesh() {
+            continue;
+        }
+        for (face, at) in picks {
+            if let Ok(Some(n)) = b.body.face_normal_at(face, at) {
+                out.extend(sides.iter().map(|s| (at, n * *s)));
+            }
+        }
+    }
+    out
+}
+
+/// A body's faces drawn with a normal arrow at most: past this many, a body is no surface a
+/// Reverse Normal or a Thicken is read on, and each arrow costs the kernel a solve every frame.
+const NORMAL_ARROW_FACES: usize = 64;
+
+/// Where to draw on each face of a body: the point of the face nearest the face's centroid, by the
+/// kernel's exact closest-point solve, so it lies on the face even where the face is curved or
+/// its centroid falls outside it.
+fn face_spots(body: &solidcraft_engine::kernel::Body) -> Vec<(usize, Vec3)> {
+    let Ok(faces) = body.faces(body.size() * 1e-3) else { return Vec::new() };
+    faces
+        .iter()
+        .take(NORMAL_ARROW_FACES)
+        .filter_map(|f| {
+            let c = f.centroid;
+            let on = body.closest_to_point(&[f.index], &[], [c.x, c.y, c.z]).ok().flatten()?;
+            Some((f.index, Vec3::from(on.to)))
+        })
+        .collect()
+}
+
+fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
+    let arrows = normal_arrows(app, d);
+    if arrows.is_empty() {
+        return;
+    }
+    let ink = Tokens::get().manipulator;
+    let step = app.cam.half_height() * 0.01;
+    for (at, n) in arrows {
+        let (Some(a), Some(b)) = (proj.to_screen(at), proj.to_screen(at + n * step)) else { continue };
+        // The arrow is 48 points long on screen, whatever the zoom.
+        let pixels = (b - a).length();
+        if pixels < 1e-3 {
+            continue;
+        }
+        arrow(painter, a, a + (b - a) * (48.0 / pixels), ink);
+    }
+}
+
 fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {
     arrow_wide(painter, a, b, col, 2.0);
 }

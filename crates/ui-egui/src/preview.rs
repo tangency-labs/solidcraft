@@ -70,6 +70,10 @@ pub struct Colors {
     /// Whether bodies the preview creates are drawn see-through, in `new_body` and its alpha
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
     pub glass_new: bool,
+    /// The view style is wireframe: what a Move moves is drawn by its edges alone (`move_preview`),
+    /// with no faces (where it has edges) and no ghost, so what is behind it stays in sight to align
+    /// with.
+    pub wireframe: bool,
 }
 
 impl Colors {
@@ -95,6 +99,7 @@ impl Colors {
             cut_tint: true,
             replaced_ghost: true,
             glass_new: false,
+            wireframe: false,
         }
     }
 
@@ -813,6 +818,7 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     }
     colors.tint_new = app.preferences.preview_tint_new_faces;
     colors.cut_tint = app.preferences.cut_preview_tint;
+    colors.wireframe = app.ui.visual_style == 2;
     // Ghost Frame Members: this feature's new members see-through in the new-body tint, apart
     // from the grey other frame members are drawn in (#15705).
     if crate::viewport::frame_ghosting(app) {
@@ -2097,6 +2103,7 @@ mod tests {
             cut_tint: true,
             replaced_ghost: true,
             glass_new: false,
+            wireframe: false,
         }
     }
 
