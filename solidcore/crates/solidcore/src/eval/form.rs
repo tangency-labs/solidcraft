@@ -1044,8 +1044,16 @@ fn golden_max(f: &dyn Fn(f64) -> f64, a: f64, b: f64) -> f64 {
 /// tolerance is a pole too), and its collapsed parameter then bounds nothing. A loop that turns
 /// more than once on poles and runs along a seam both ways turns the way its face's side says
 /// (the loops as the record keeps them, the face on their left in (u, v)), and a seam loop (a
-/// meridian up to a pole and back) spans the whole turn whatever holes the face has. `Ok(None)`
-/// where the label or a boundary point has no parameters; the classifier's refusal is the error.
+/// meridian up to a pole and back) spans the whole turn whatever holes the face has.
+///
+/// A face that goes once round a periodic direction has a box of one period. Where its
+/// boundary is a little more than a period wide (an edge's end lies within its tolerance of the
+/// seam, not on it), the box is the turn between the loop's seam's two uses, or, in a loop
+/// without one, between the two rulings it goes once round between (a strip one turn long):
+/// the face's frame is turned to where its box starts ([`turn_quarters`], [`turned`]), and its
+/// form's seam must lie on the edge along it, on whichever side of that edge the other edges'
+/// ends are. `Ok(None)` where the label or a boundary point has no parameters; the classifier's
+/// refusal is the error.
 pub fn extent(
     label: &Surface,
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
@@ -1116,6 +1124,9 @@ fn extent_raw(
     // The most any loop's angle goes back and forth round the axis: its box's width less its net
     // turns.
     let mut back = 0.0_f64;
+    // Where the face's turn round each periodic direction starts: the lower use of its seam, or
+    // the lower of the two rulings it goes once round between.
+    let mut seam: [Option<f64>; 2] = [None; 2];
     for l in loops {
         // A loop is unwrapped from its own first point, so it can come out whole periods away
         // from the loops before it (a hole beside the seam projects to the seam's other side),
@@ -1136,7 +1147,10 @@ fn extent_raw(
         let mut half = false;
         let mut pole_at: Option<([f64; 2], [bool; 2])> = None;
         let mut jumps: Vec<[f64; 2]> = Vec::new();
+        // Each use's own bounds: where they start in `bounds`.
+        let mut starts: Vec<usize> = Vec::new();
         for (c, [t0, t1], forward) in l {
+            starts.push(bounds.len());
             let curve = CurveEval::new(c).ok()?;
             // The point at `t` on the label, a periodic parameter unwrapped next to `near`.
             let at = |t: f64, near: Option<[f64; 2]>| -> Option<[f64; 2]> {
@@ -1383,6 +1397,7 @@ fn extent_raw(
             .collect();
         let last = prev;
         let mut net_turn = 0.0;
+        let mut l_seam: [Option<f64>; 2] = [None; 2];
         for d in 0..2 {
             // A loop of no width round a periodic direction that passes a pole collapsing it
             // runs up a meridian and back down it, a seam: the face it bounds covers the whole
@@ -1413,18 +1428,85 @@ fn extent_raw(
                     net_turn = ix(&e, 0) - ix(&f, 0) + shift;
                 }
             }
+            // A bound where the loop's turns through its poles put it.
+            let placed = |passed: usize, x: f64| {
+                if by_side {
+                    x + turned.get(passed).map_or(0.0, |s| ix(s, d))
+                } else if passed > 0 {
+                    x + shift
+                } else {
+                    x
+                }
+            };
             for &(passed, dd, x) in &bounds {
                 if dd == d {
-                    let x = if by_side {
-                        x + turned.get(passed).map_or(0.0, |s| ix(s, d))
-                    } else if passed > 0 {
-                        x + shift
-                    } else {
-                        x
-                    };
+                    let x = placed(passed, x);
                     *ixm(&mut l_lo, d) = ix(&l_lo, d).min(x);
                     *ixm(&mut l_hi, d) = ix(&l_hi, d).max(x);
                 }
+            }
+            // Where the loop's turn starts. Its seam (an edge it runs along both ways, the two
+            // uses a period apart) bounds the face on both sides, so the face lies between the
+            // two uses. A loop with no seam that goes once round between two rulings or
+            // meridians (uses along one parameter line each, a period apart to rounding: the
+            // two ends of a strip one turn long) lies between those. A loop narrower than a
+            // period (a hole) holds no two uses a period apart.
+            let width = ix(&l_hi, d) - ix(&l_lo, d);
+            if let Some(per) = period
+                .get(d)
+                .copied()
+                .flatten()
+                .filter(|per| width >= per * (1.0 - TURN_ROUNDING))
+            {
+                // Each use's own range.
+                let ranges: Vec<Option<(f64, f64)>> = starts
+                    .iter()
+                    .enumerate()
+                    .map(|(k, from)| {
+                        let to = starts.get(k + 1).copied().unwrap_or(bounds.len());
+                        let (low, high) = bounds
+                            .get(*from..to)
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| b.1 == d)
+                            .map(|b| placed(b.0, b.2))
+                            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                                (lo.min(x), hi.max(x))
+                            });
+                        (low <= high).then_some((low, high))
+                    })
+                    .collect();
+                let range = |k: usize| ranges.get(k).copied().flatten();
+                let mut start: Option<f64> = None;
+                for (i, (c, t, f)) in l.iter().enumerate() {
+                    for (j, (c2, t2, f2)) in l.iter().enumerate().skip(i + 1) {
+                        if !(f != f2 && t == t2 && c == c2) {
+                            continue;
+                        }
+                        let (Some((a, _)), Some((b, _))) = (range(i), range(j)) else {
+                            continue;
+                        };
+                        if ((b - a) / per).round().abs() == 1.0 {
+                            let low = a.min(b);
+                            start = Some(start.map_or(low, |s| s.min(low)));
+                        }
+                    }
+                }
+                if start.is_none() {
+                    let rounding = per * TURN_ROUNDING;
+                    let mut lines: Vec<f64> = ranges
+                        .iter()
+                        .flatten()
+                        .filter(|(low, high)| high - low <= rounding)
+                        .map(|(low, _)| *low)
+                        .collect();
+                    lines.sort_by(f64::total_cmp);
+                    start = lines.iter().copied().find(|a| {
+                        let next = lines.partition_point(|b| *b < a + per - rounding);
+                        lines.get(next).is_some_and(|b| *b <= a + per + rounding)
+                    });
+                }
+                *ixm(&mut l_seam, d) = start;
             }
         }
         if ix(&l_lo, 0) <= ix(&l_hi, 0) {
@@ -1461,6 +1543,9 @@ fn extent_raw(
             };
             *ixm(&mut lo, d) = ix(&lo, d).min(ix(&l_lo, d) + shift);
             *ixm(&mut hi, d) = ix(&hi, d).max(ix(&l_hi, d) + shift);
+            if ix(&seam, d).is_none() {
+                *ixm(&mut seam, d) = ix(&l_seam, d).map(|s| s + shift);
+            }
         }
     }
     // At most one turn round a periodic direction, to rounding; a boundary that never goes round
@@ -1482,6 +1567,13 @@ fn extent_raw(
             *ixm(&mut hi, d) = if span <= 1e-9 * per {
                 ix(&lo, d) + per
             } else if !may_wind || d != 0 || span <= per + room || back <= per + room {
+                // More than a turn wide, the box is the turn between the two edges that bound
+                // it (its seam's two uses, or the two rulings it goes round between): the other
+                // edges' ends lie within their tolerance of those, on either side, and an end a
+                // hair before the seam is no more the face's start than one a hair past it.
+                if let (true, Some(s)) = (span > *per, ix(&seam, d)) {
+                    *ixm(&mut lo, d) = s;
+                }
                 ix(&hi, d).min(ix(&lo, d) + per)
             } else {
                 ix(&hi, d)
