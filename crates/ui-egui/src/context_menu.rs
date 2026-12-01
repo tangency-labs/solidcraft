@@ -1844,7 +1844,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     });
     if has_mates {
         entries.push(Item::sep());
-        entries.push(act("ui.viewOccurrenceMates", "View Mates", "joint").with(json!({"path": path})));
+        entries.push(act("ui.viewOccurrenceMates", app.tr("ui.selection_view_mates"), "joint").with(json!({"path": path})));
     }
     entries
 }
@@ -1866,7 +1866,7 @@ fn occurrence_mates(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         })
     }).collect();
     if joints.is_empty() {
-        return vec![Item::heading("No Mates")];
+        return vec![Item::heading(app.tr("ui.selection_no_mates"))];
     }
     joints.into_iter().map(|joint| {
         let mut label = format!("{} · {:?}", joint.name, joint.kind);
