@@ -9,8 +9,8 @@ use std::cell::RefCell;
 
 use egui::{Painter, Stroke};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
+use solidcraft_kernel::api::Vec3;
 use solidcraft_theme::Tokens;
 
 use crate::{

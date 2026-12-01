@@ -287,6 +287,10 @@ inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
+intent.print_bridges.detect       read-only query on exact geometry: crates/engine/src/cmd/print_bridges_tests.rs
+intent.print_bridges.list         read-only query: crates/engine/src/cmd/print_bridges_tests.rs
+intent.print_bridges.set          print intent saved in the design, no body changes: crates/engine/src/cmd/print_bridges_tests.rs
+intent.print_settings.set         print intent saved in the design, no body changes: crates/engine/src/cmd/print_bridges_tests.rs
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 joint.origin_frame                URDF frame flag on a joint origin: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 layout.apply                      application panel layout; no geometry (engine/UI/MCP tests)

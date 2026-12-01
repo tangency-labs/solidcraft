@@ -132,10 +132,8 @@ fn lowest(record: &Record, d: Vec3) -> f64 {
             e.interval[0] / 2.0 + e.interval[1] / 2.0,
             e.interval[1],
         ] {
-            if let Some(p) = eval.point(t) {
-                if p.is_finite() {
-                    low = low.min(p.dot(d));
-                }
+            if let Some(p) = eval.point(t).filter(|p| p.is_finite()) {
+                low = low.min(p.dot(d));
             }
         }
     }
