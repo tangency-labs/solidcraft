@@ -1342,6 +1342,34 @@ impl Body {
         }
     }
 
+    /// The body solidcore's own operations and checks work on, when the kernel holding this body
+    /// is solidcore itself (the loopback kernel, [`crate::loopback`]): its own form of the body,
+    /// as any kernel's operations find their own form of a body they hold (no record is read).
+    /// `None` for solidcore's own bodies and for another kernel's.
+    #[cfg(feature = "backend-loopback")]
+    pub(crate) fn own(&self) -> Option<&Body> {
+        crate::loopback::own(self)
+    }
+
+    /// See the `backend-loopback` build's: no build without it holds solidcore's bodies as
+    /// another kernel's.
+    #[cfg(not(feature = "backend-loopback"))]
+    pub(crate) fn own(&self) -> Option<&Body> {
+        None
+    }
+
+    /// The record solidcore's own operations work on: the record of its own form of the body
+    /// ([`Body::own`]), else the body's record (made and counted for a body another kernel
+    /// holds, [`Body::record`]). Only solidcore's operation internals read it; what the
+    /// application asks of a body goes through [`Body::record`] or the held queries.
+    #[track_caller]
+    pub(crate) fn kernel_record(&self) -> &std::sync::Arc<Brep> {
+        match self.own() {
+            Some(own) => own.record.arc(),
+            None => self.record.arc(),
+        }
+    }
+
     /// Share this immutable record with a query that outlives the body handle.
     pub fn shared_record(&self) -> std::sync::Arc<Brep> {
         self.record.arc().clone()
@@ -1351,6 +1379,9 @@ impl Body {
     /// SMLib's own form (`SmBrepData`), imported as given: a record SMLib refuses is an error that
     /// names why, never repaired here.
     pub fn smlib(&self) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+        if let Some(own) = self.own() {
+            return own.smlib();
+        }
         self.require_brep("an SMLib operation")?;
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
@@ -1389,6 +1420,9 @@ impl Body {
     /// it over rather than copy it. Made as [`Body::smlib`] makes it, so it is the same form; a
     /// record SMLib refuses is refused, and kept refused, as there.
     pub(crate) fn smlib_to_consume(&self) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+        if let Some(own) = self.own() {
+            return own.smlib_to_consume();
+        }
         self.require_brep("an SMLib operation")?;
         if self.smlib.refusal().is_some() || self.smlib.get().is_some() {
             return self.smlib();
@@ -1723,6 +1757,9 @@ impl Body {
     /// be converted into `solidcore-ops`, instead of conflating a conversion failure with a mesh
     /// body.
     pub(crate) fn ops_body_result(&self, what: &str, mesh_err: impl FnOnce() -> KernelError) -> Result<OpsForm> {
+        if let Some(own) = self.own() {
+            return own.ops_body_result(what, mesh_err);
+        }
         if self.is_mesh() {
             return Err(mesh_err());
         }
@@ -2113,6 +2150,9 @@ impl Body {
     /// Error for operations that need a B-rep.
     #[track_caller]
     pub(crate) fn require_brep(&self, what: &str) -> Result<()> {
+        if let Some(own) = self.own() {
+            return own.require_brep(what);
+        }
         if let RecordCell::Held(h) = &self.record {
             let _ = h.record(std::panic::Location::caller());
             if let Some(why) = h.failure() {
@@ -2517,6 +2557,9 @@ impl Body {
     /// a faceted solid passes or fails by its volume's sign and size, integrated its mass
     /// properties for it: about 2 s for a mesh of 4,000 triangles (#18458).
     pub(crate) fn validated_volume(&self) -> Result<f64> {
+        if let Some(own) = self.own() {
+            return own.validated_volume();
+        }
         if self.mesh.is_none()
             && let Ok(Some(volume)) = solidcore_ops::faceted_volume(self.record())
         {
@@ -2733,6 +2776,9 @@ impl Body {
     /// The faces [`Body::crossed_face_loops`] counts, each as the mean of its boundary's
     /// points: the same for a face an operation carried over unchanged.
     pub fn crossed_faces(&self) -> Result<Vec<Vec3>> {
+        if let Some(own) = self.own() {
+            return own.crossed_faces();
+        }
         if self.is_mesh() {
             return Ok(Vec::new());
         }
@@ -3808,6 +3854,9 @@ impl Body {
     /// What is wrong with the body as a solid: face shells that aren't closed, faces that don't
     /// mesh, a volume that isn't positive. Empty when it is sound.
     pub fn validity(&self) -> Vec<String> {
+        if let Some(own) = self.own() {
+            return own.validity();
+        }
         if let Some(m) = &self.mesh {
             return if m.closed { Vec::new() } else { vec!["the mesh is not closed".into()] };
         }

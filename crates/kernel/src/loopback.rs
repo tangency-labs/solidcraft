@@ -80,6 +80,11 @@ pub fn hold(body: Body) -> Body {
     held
 }
 
+/// solidcore's own body behind `body`, when the loopback kernel holds it ([`Body::own`]).
+pub(crate) fn own(body: &Body) -> Option<&Body> {
+    body.held_body()?.as_any().downcast_ref::<Loopback>().map(|l| &l.body)
+}
+
 /// The loopback kernel's version, as it tags the bodies it stores
 /// ([`solidcraft_kernel_api::HeldBody::store`]).
 const VERSION: &str = concat!("loopback (solidcraft-kernel ", env!("CARGO_PKG_VERSION"), ")");
@@ -517,6 +522,22 @@ mod tests {
         assert_eq!(crate::validation::check_kept(&held_bad).unwrap_err().to_string(), want);
         let held_bad = hold(bad).left_unchecked("SMLib chamfer", &[&operand]);
         assert_eq!(crate::validation::detach_kept(&held_bad).run().unwrap_err().to_string(), want);
+    }
+
+    /// An operation on bodies the loopback kernel holds runs on its own form of them (as a kernel
+    /// operates on the bodies it holds): the same result as on solidcore's bodies, and no record
+    /// of an operand made for it.
+    #[test]
+    fn an_operation_on_held_bodies_reads_no_record_of_them() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let held_box = hold(Body::from_record_unheld(boxed().record().clone()).unwrap());
+        let held_rod = hold(Body::from_record_unheld(rod.record().clone()).unwrap());
+        let made = crate::boolean(&held_box, &held_rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(made.record(), want.record());
+        for b in [&held_box, &held_rod] {
+            assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
     }
 
     #[test]

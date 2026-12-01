@@ -127,7 +127,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
 /// still have a full 3D inner box. Strictly inside the body's exact box.
 pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
     use solidcore_record::brep::Curve;
-    let rec = x.record();
+    let rec = x.kernel_record();
     let mut b = solidcraft_geom::Aabb3::EMPTY;
     for v in &rec.vertices {
         b.add(crate::body::v3(v.point));
