@@ -181,3 +181,23 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     d.remove_sheet(sheet);
     assert!(d.centre_lines.is_empty());
 }
+
+/// A pitch circle is saved with its drawing, reads back as it was, and goes with its sheet.
+#[test]
+fn centre_circle_records_round_trip_and_follow_sheet_lifecycle() {
+    use crate::drawing::centre_circle::CentreCircle;
+    let (mut d, _) = marked();
+    let mut ids = IdSource::seeded(12345);
+    let id = d.allocate_id(&mut ids).unwrap();
+    let hole = |name: &str| ModelEdge { body: "Part".into(), origin_feature: 1, name: name.into(), path: vec![7] };
+    let holes = vec![hole("rim-a"), hole("rim-b"), hole("rim-c")];
+    d.add_centre_circles([Arc::new(CentreCircle { id, view: d.views[0].id, holes, overshoot_mm: 2.0 })]);
+    d.validate().unwrap();
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.centre_circle(id).unwrap().holes[2].name, "rim-c");
+    let sheet = d.sheets[0].id;
+    assert_eq!(d.on_sheet(sheet).centre_circles, [id]);
+    d.remove_sheet(sheet);
+    assert!(d.centre_circles.is_empty());
+}
