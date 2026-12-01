@@ -530,6 +530,124 @@ fn a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
     }
 }
 
+/// A frustum r 25 at z = 0 to r 10 at z = 50 about +Z (stress corpus S0440, #18285) with a
+/// Ø2.4 x 10 notch cut into its top rim, the notch's axis on the rim `at` degrees round from +X,
+/// the frustum's and the notch's seams turned `seam` radians about their axes.
+#[allow(clippy::disallowed_methods)] // the seams' turn and the notch's place, not ops geometry
+fn notched_frustum(at: f64, seam: f64) -> Body {
+    let (s, c) = det::sin_cos(seam);
+    let turned = |x: f64, y: f64, z: f64| {
+        [
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, y, z, 1.0],
+        ]
+    };
+    let (sa, ca) = det::sin_cos(at.to_radians());
+    let base = crate::make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
+    base.transform(&turned(0.0, 0.0, 0.0)).unwrap();
+    let notch = make_cylinder([0.0; 3], 1.2, 10.0).unwrap();
+    notch
+        .transform(&turned(10.0 * ca, 10.0 * sa, 40.0))
+        .unwrap();
+    crate::boolean::boolean(base, notch, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The notched frustum shelled 1 in, open at its top, is the same part wherever the notch is
+/// round the axis (stress corpus S0440, #18285). The notch's floor (z = 40) lies inside the
+/// frustum, which the notch breaks through from z = 46 up; the notch's wall is a band whose
+/// top loop is an arc of the top rim and the dip the frustum's side cuts, 187° of the wall
+/// round from its outward line. Offset 1 in, that dip comes down to z = 39.19, just above the
+/// offset floor (z = 39). Before, three seam events refused it (each a band of angles between
+/// the notch's outward line and a seam, with the frustum's and the notch's seams turned
+/// together; at 80° to 125° and 160° to 270° from SolidCraft's seam at 35.13° it built):
+/// - The notch wall's seam within 40° of the wall's outward line: the seam's end, a vertex of
+///   the dip, comes 0.19 to 1.6 above the offset floor, and the merge of the offset faces left
+///   the floor out (`Unsound`, not a manifold solid), or kept it and left the inner side's
+///   trims open (`FaceTrimsUnavailable`, the issue's "trims of face 4"). Turned clear of the
+///   dip, its end then on the rim's arc, the merge closes the cavity.
+/// - The notch wall's seam 93.4° to 124° from its outward line (on the top rim, past the
+///   dip's end, acos -0.06, and short of its offset's, acos -0.559): the seam's end moves off
+///   the rim onto the offset dip (`LoopGapUncertified`). The dip, round more than half the
+///   wall, kept the seam from turning (its angles were not enclosed).
+/// - The frustum's seam on the notch, its end on the frustum's dip (`LoopGapUncertified`,
+///   `EdgeVanishes`).
+///
+/// The shell is the body less the cavity: the frustum less the notch, less the frustum moved
+/// in by 1 (its side by √1.09 across, from z = 1 up) less the notch grown by 1 (r 2.2, from
+/// z = 39 up), each section where a notch meets the side the overlap of two discs, so
+/// 16250π − [1.44π·6 + ∫ L(25 − 0.3z, 1.2, 10) dz over 46..50] − [inner frustum − (4.84π·(z₀ −
+/// 39) + ∫ L(25 − √1.09 − 0.3z, 2.2, 10) dz over z₀..50)] = 7414.4917825932 at every angle,
+/// z₀ = (25 − √1.09 − 12.2) / 0.3 where the grown notch reaches the moved side.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_frustum_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
+    crate::test_corpus::rig_fixes();
+    let across = 1.09_f64.sqrt();
+    let side = |z: f64| 25.0 - 0.3 * z;
+    let inner = |z: f64| side(z) - across;
+    let frustum = PI * 50.0 / 3.0 * (25.0 * 25.0 + 25.0 * 10.0 + 10.0 * 10.0);
+    let notch = PI * 1.44 * 6.0 + integral(46.0, 50.0, |z| discs_overlap(side(z), 1.2, 10.0));
+    let (r1, r50) = (inner(1.0), inner(50.0));
+    let moved = PI * 49.0 / 3.0 * (r1 * r1 + r1 * r50 + r50 * r50);
+    let z0 = (25.0 - across - 12.2) / 0.3;
+    let grown =
+        PI * 4.84 * (z0 - 39.0) + integral(z0, 50.0, |z| discs_overlap(inner(z), 2.2, 10.0));
+    let want = frustum - notch - (moved - grown);
+    assert!(
+        rel(want, 7_414.491_782_593_225) < 1e-12,
+        "the closed form {want}"
+    );
+    for (seam, at) in [
+        (0.6131, 2.0),
+        (0.6131, 5.0),
+        (0.6131, 10.0),
+        (0.6131, 20.0),
+        (0.6131, 30.0),
+        (0.6131, 35.0),
+        (0.6131, 45.0),
+        (0.6131, 60.0),
+        (0.6131, 80.0),
+        (0.6131, 90.0),
+        (0.6131, 135.0),
+        (0.6131, 180.0),
+        (0.6131, 270.0),
+        (0.6131, 290.0),
+        (0.6131, 355.0),
+        (0.0, 10.0),
+        (0.0, 30.0),
+        (0.0, 110.0),
+        (0.0, 250.0),
+        (0.0, 335.0),
+    ] {
+        let body = notched_frustum(at, seam);
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -1.0)
+            .unwrap_or_else(|e| panic!("seam {seam}, notch at {at}: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "seam {seam}, notch at {at}: {}",
+            report.text
+        );
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "seam {seam}, notch at {at}"
+        );
+        let got = volume(&body);
+        assert!(
+            rel(got, want) < 1e-9,
+            "seam {seam}, notch at {at}: {got:.13} want {want:.13}"
+        );
+    }
+}
+
 /// A frustum on the z axis, r 10 at z = 0 to r 4 at z = 20 (its side falls 0.3 per mm), with
 /// everything at y > 6.8 cut away from below up to z = 10: a slot whose wall, the plane
 /// y = 6.8, runs along the frustum's side. The slot's ceiling, z = 10, is a lens of two edges
