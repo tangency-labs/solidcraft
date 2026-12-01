@@ -1195,6 +1195,7 @@ mod tests {
             guide_outline: false,
             min_area: 4.0,
             chord: CHORD,
+            mesh_gap: None,
         }
     }
 

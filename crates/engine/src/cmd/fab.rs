@@ -247,6 +247,26 @@ fn warning(w: &Warning) -> FabWarning {
                 ),
             )
         }
+        Warning::MeshRepaired { duplicates, degenerate, non_manifold_edges, open_edges } => {
+            d.insert("duplicates".into(), json!(duplicates));
+            d.insert("degenerate".into(), json!(degenerate));
+            d.insert("non_manifold_edges".into(), json!(non_manifold_edges));
+            d.insert("open_edges".into(), json!(open_edges));
+            ("mesh_repaired", "The mesh has defects; slicing worked around them".to_string())
+        }
+        Warning::GapsClosed { axis, at, gaps, widest } => {
+            d.insert("axis".into(), json!(axis_name(*axis)));
+            d.insert("at".into(), json!(at));
+            d.insert("gaps".into(), json!(gaps));
+            d.insert("widest".into(), json!(widest));
+            (
+                "gaps_closed",
+                format!(
+                    "Slice at {} = {at:.1} mm: the mesh is open there; closed {gaps} gaps (widest {widest:.2} mm) with straight lines",
+                    axis_name(*axis)
+                ),
+            )
+        }
     };
     FabWarning { code: code.into(), message, details: d }
 }

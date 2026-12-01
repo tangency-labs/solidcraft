@@ -133,6 +133,10 @@ pub struct FabSettings {
     pub min_area: f64,
     /// How far section outlines may stray from the model's exact section (mm).
     pub chord: f64,
+    /// Mesh bodies: open gaps in the mesh up to this wide (mm) are closed with straight lines,
+    /// 0 never; `None` for automatic (5 % of the mesh's largest side, at least 1 mm).
+    #[serde(default)]
+    pub mesh_gap: Option<f64>,
 }
 
 /// The most slices one set may have.
@@ -261,6 +265,29 @@ pub enum Warning {
         /// The body's length along the axis (mm).
         length: f64,
     },
+    /// The mesh had defects the slicing worked around (each count above 0 is one clause).
+    MeshRepaired {
+        /// Duplicate triangles ignored.
+        duplicates: usize,
+        /// Degenerate triangles ignored.
+        degenerate: usize,
+        /// Edges shared by more than two triangles.
+        non_manifold_edges: usize,
+        /// Edges used by one triangle only (the borders of holes).
+        open_edges: usize,
+    },
+    /// The mesh is open where the slice across `axis` at `at` crosses it: `gaps` gaps, the
+    /// widest `widest` mm, were closed with straight lines.
+    GapsClosed {
+        /// The slicing axis.
+        axis: Axis,
+        /// The slice's position along it (mm).
+        at: f64,
+        /// How many gaps were closed.
+        gaps: usize,
+        /// The widest of them (mm).
+        widest: f64,
+    },
 }
 
 /// A slicing: its parts and what to know about them.
@@ -289,6 +316,10 @@ pub trait Sectioner {
     /// The material on the plane `axis = at`, in the slice coordinates of
     /// [`Axis::directions`] (normalised, outlines counter-clockwise).
     fn section(&mut self, axis: Axis, at: f64) -> FlatResult<Region>;
+    /// The warnings the sections so far raised, taken: each is returned once.
+    fn take_warnings(&mut self) -> Vec<Warning> {
+        Vec::new()
+    }
 }
 
 /// The most dowel holes a stack may have.
@@ -354,13 +385,14 @@ const SPAN_MERGE: f64 = 1e-3;
 /// most 1000 mm), `spacing` (0 to 10 m), `count` (at most [`MAX_SLICES`]), `play`
 /// (0 to the thickness), `rod_diameter` and `dowel_diameter` (above 0, at most 10 m), `rod_at`
 /// (finite, within a kilometre), `dowels` (at most [`MAX_DOWELS`]), `wall` and
-/// `plate_margin` (0 to 10 m), `min_area` (0 to 100 m²), `chord` (1e-4 to 10 mm), `axis`
+/// `plate_margin` (0 to 10 m), `min_area` (0 to 100 m²), `chord` (1e-4 to 10 mm), `mesh_gap`
+/// (automatic or 0 to 10 m), `axis`
 /// for a base or back plate sliced across Z, and `wall` for rod slices when it is at most half
 /// the play (no spacer ring).
 pub fn validate(s: &FabSettings) -> FlatResult<()> {
     let within = |x: f64, lo: f64, hi: f64| x.is_finite() && x >= lo && x <= hi;
     let positive = |x: f64, hi: f64| x.is_finite() && x > 0.0 && x <= hi;
-    let checks: [(bool, &'static str, &'static str); 12] = [
+    let checks: [(bool, &'static str, &'static str); 13] = [
         (
             positive(s.thickness, 1000.0),
             "thickness",
@@ -409,6 +441,11 @@ pub fn validate(s: &FabSettings) -> FlatResult<()> {
             within(s.chord, section::CHORD_RANGE.0, section::CHORD_RANGE.1),
             "chord",
             section::CHORD_LIMIT,
+        ),
+        (
+            s.mesh_gap.is_none_or(|g| within(g, 0.0, MAX_LENGTH)),
+            "mesh_gap",
+            "automatic or 0 to 10000 mm",
         ),
     ];
     if let Some(&(_, name, limit)) = checks.iter().find(|(ok, ..)| !ok) {
@@ -526,11 +563,32 @@ pub fn make(model: &mut dyn Sectioner, s: &FabSettings) -> FlatResult<FabResult>
     if out.parts.is_empty() {
         return Err(FlatError::Nothing);
     }
+    let mut warnings = model_warnings(model.take_warnings());
+    warnings.extend(out.warnings);
     Ok(FabResult {
         parts: out.parts,
-        warnings: out.warnings,
+        warnings,
         thickness: s.thickness,
     })
+}
+
+/// The sectioner's warnings in their order, each [`Warning::GapsClosed`] once per plane (a
+/// style may section one plane more than once).
+fn model_warnings(taken: Vec<Warning>) -> Vec<Warning> {
+    let mut out: Vec<Warning> = Vec::new();
+    for w in taken {
+        let seen = match &w {
+            Warning::GapsClosed { axis, at, .. } => out.iter().any(|o| {
+                matches!(o, Warning::GapsClosed { axis: a, at: t, .. }
+                    if a == axis && t.to_bits() == at.to_bits())
+            }),
+            _ => false,
+        };
+        if !seen {
+            out.push(w);
+        }
+    }
+    out
 }
 
 /// The model's bounds, checked: finite and not inside out (else nothing to cut), within a
@@ -1610,6 +1668,7 @@ mod tests {
             guide_outline: true,
             min_area: 4.0,
             chord: 0.01,
+            mesh_gap: None,
         }
     }
 
@@ -2827,5 +2886,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn model_warnings_keep_order_and_one_gaps_closed_per_plane() {
+        let gap = |axis, at, gaps| Warning::GapsClosed {
+            axis,
+            at,
+            gaps,
+            widest: 1.0,
+        };
+        let repaired = Warning::MeshRepaired {
+            duplicates: 1,
+            degenerate: 0,
+            non_manifold_edges: 0,
+            open_edges: 0,
+        };
+        let got = model_warnings(vec![
+            repaired.clone(),
+            gap(Axis::Z, 1.5, 1),
+            gap(Axis::X, 1.5, 1),
+            gap(Axis::Z, 1.5, 1),
+            gap(Axis::Z, 4.5, 2),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                repaired,
+                gap(Axis::Z, 1.5, 1),
+                gap(Axis::X, 1.5, 1),
+                gap(Axis::Z, 4.5, 2),
+            ]
+        );
     }
 }

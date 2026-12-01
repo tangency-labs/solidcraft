@@ -21,7 +21,7 @@
 
 use crate::flat::region;
 use crate::flat::section::{drop_repeats, near, nudge, sorted_coords};
-use crate::flat::slice::{Axis, Sectioner};
+use crate::flat::slice::{Axis, Sectioner, Warning};
 use crate::flat::{FlatError, FlatResult, Region, Ring, P2};
 use crate::math::det;
 
@@ -97,6 +97,10 @@ pub struct MeshSection {
     buckets: [Option<Buckets>; 3],
     /// The gaps wider than [`JOIN`] the last section bridged.
     bridged: Bridged,
+    /// The [`Warning::GapsClosed`] of the sections since the warnings were last taken.
+    gap_warnings: Vec<Warning>,
+    /// Whether [`Warning::MeshRepaired`] was taken already.
+    repair_told: bool,
 }
 
 /// The gaps wider than [`JOIN`] a section bridged with straight lines.
@@ -287,6 +291,8 @@ impl MeshSection {
             mesh_gap,
             buckets: [None, None, None],
             bridged: Bridged::default(),
+            gap_warnings: Vec::new(),
+            repair_told: false,
         })
     }
 
@@ -420,7 +426,33 @@ impl Sectioner for MeshSection {
                 limit: self.mesh_gap,
             })?;
         self.bridged = bridged;
+        if bridged.gaps > 0 {
+            self.gap_warnings.push(Warning::GapsClosed {
+                axis,
+                at,
+                gaps: bridged.gaps,
+                widest: bridged.widest,
+            });
+        }
         Ok(region::from_rings(&rings, true))
+    }
+
+    /// [`Warning::MeshRepaired`] the first time when the mesh was not clean, then the
+    /// [`Warning::GapsClosed`] of each section since the last call, in order.
+    fn take_warnings(&mut self) -> Vec<Warning> {
+        let mut out = Vec::new();
+        if !self.repair_told && !self.report.is_clean() {
+            let r = self.report;
+            out.push(Warning::MeshRepaired {
+                duplicates: r.duplicates,
+                degenerate: r.degenerate,
+                non_manifold_edges: r.non_manifold_edges,
+                open_edges: r.open_edges,
+            });
+        }
+        self.repair_told = true;
+        out.append(&mut self.gap_warnings);
+        out
     }
 }
 
@@ -1196,6 +1228,7 @@ mod tests {
             guide_outline: false,
             min_area: 4.0,
             chord: 0.01,
+            mesh_gap: None,
         }
     }
 
@@ -1430,5 +1463,61 @@ mod tests {
             assert!((region::area(&r) - 400.0).abs() < 1e-3, "{at}: {r:?}");
             assert_eq!(m.bridged(), Bridged::default(), "{at}");
         }
+    }
+
+    #[test]
+    fn mesh_section_make_warns_repair_first_then_once_per_bridged_layer() {
+        use crate::flat::slice::{make, PartKind, Style, Warning};
+        // the cube of the missing-triangle test, with one face repeated: at Z = z the side
+        // x = 10 is open from y = z to y = 10, a gap every stacked layer bridges
+        let (p, t) = cube(20.0);
+        let mut open = t.clone();
+        open.remove(6);
+        open.push([0, 2, 1]);
+        let mut m = MeshSection::new(&p, &open, 0.01, Some(25.0)).unwrap();
+        let res = make(&mut m, &settings(Style::Stacked)).unwrap();
+        assert_eq!(
+            res.warnings.first(),
+            Some(&Warning::MeshRepaired {
+                duplicates: 1,
+                degenerate: 0,
+                non_manifold_edges: 0,
+                open_edges: 3,
+            }),
+            "{:?}",
+            res.warnings
+        );
+        let repaired = res
+            .warnings
+            .iter()
+            .filter(|w| matches!(w, Warning::MeshRepaired { .. }))
+            .count();
+        assert_eq!(repaired, 1);
+        let mut closed: Vec<f64> = Vec::new();
+        for w in &res.warnings {
+            if let Warning::GapsClosed {
+                axis,
+                at,
+                gaps,
+                widest,
+            } = w
+            {
+                assert_eq!((*axis, *gaps), (Axis::Z, 1), "{w:?}");
+                assert!((widest - (10.0 - at)).abs() < 1e-9, "{w:?}");
+                closed.push(*at);
+            }
+        }
+        let mut layers: Vec<f64> = res
+            .parts
+            .iter()
+            .filter(|q| q.kind == PartKind::Slice)
+            .filter_map(|q| q.frame.origin.get(2).copied())
+            .collect();
+        layers.sort_by(f64::total_cmp);
+        closed.sort_by(f64::total_cmp);
+        assert!(!layers.is_empty());
+        assert_eq!(closed, layers);
+        // taken once: a second take has nothing left
+        assert!(m.take_warnings().is_empty());
     }
 }

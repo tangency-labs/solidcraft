@@ -42,6 +42,7 @@ pub const DEFAULT_SETTINGS: FabSettings = FabSettings {
     guide_outline: true,
     min_area: 4.0,
     chord: 0.01,
+    mesh_gap: None,
 };
 
 /// A laser's kerf when none is given (mm).
