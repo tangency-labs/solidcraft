@@ -172,7 +172,7 @@ mod web {
             is_primary: e.is_primary(),
             client: (number(e, "clientX").unwrap_or(f64::from(mouse.client_x())), number(e, "clientY").unwrap_or(f64::from(mouse.client_y()))),
             buttons: mouse.buttons(),
-            button: mouse.button(),
+            button: web_sys::MouseEvent::button(mouse),
             pressure: f64::from(e.pressure()),
             tangential_pressure: f64::from(e.tangential_pressure()),
             tilt_x: number(e, "tiltX").unwrap_or(0.0),
