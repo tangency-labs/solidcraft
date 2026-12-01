@@ -2230,6 +2230,9 @@ impl Body {
         if self.mesh.is_some() {
             return None;
         }
+        if let Some(moved) = self.held_moved(matrix) {
+            return Some(moved);
+        }
         let movable = *self.placing.movable.get_or_init(|| {
             let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
             let source = self.record.lazy().map_or_else(|| self.record.arc().clone(), |m| m.source().clone());
@@ -2286,6 +2289,52 @@ impl Body {
             face_sources: None,
             regularization_protected: self.regularization_protected,
             // A move keeps every face and edge where it was: one history for every placement.
+            history: Some(self.kept_identity()),
+            display_of,
+            meshes: None,
+            unchecked: None,
+            rounds: None,
+        })
+    }
+
+    /// A body another kernel holds, moved by the rigid motion `matrix` in that kernel
+    /// ([`solidcraft_kernel_api::HeldBody::moved`]), no record read. `None` when no other kernel
+    /// holds it, or its kernel does not move it exactly, or fails (logged): the record moves then.
+    /// The body keeps what a rigid move keeps, as [`Body::moved_lazily`] says.
+    fn held_moved(&self, matrix: [[f64; 4]; 4]) -> Option<Body> {
+        let held = self.held_body()?;
+        let moved = match crate::guard("held body move", || held.moved(matrix).transpose().map_err(KernelError::from)) {
+            Ok(Some(m)) => m,
+            Ok(None) => return None,
+            Err(e) => {
+                log::warn!("a held body did not move in its kernel ({e}); its record moves");
+                return None;
+            }
+        };
+        let display_of = match self.display_of.as_deref() {
+            Some((shared, t)) => Some(std::sync::Arc::new((shared.clone(), solidcore_ops::affine::then(t, &matrix).ok()?))),
+            None => None,
+        };
+        Some(Body {
+            record: RecordCell::Held(std::sync::Arc::new(crate::held::HeldCell::new(moved))),
+            placing: self.placing.clone(),
+            smlib: std::sync::Arc::default(),
+            ops: std::sync::Arc::default(),
+            outline: std::sync::Arc::default(),
+            size: self.size,
+            volume: self.volume.clone(),
+            mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
+            bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            ray_tolerance: std::sync::Arc::default(),
+            ray_faces: std::sync::Arc::default(),
+            face_areas: self.face_areas.clone(),
+            mesh: None,
+            color: self.color,
+            paint: self.paint.clone(),
+            splits: None,
+            face_sources: None,
+            regularization_protected: self.regularization_protected,
             history: Some(self.kept_identity()),
             display_of,
             meshes: None,
