@@ -371,7 +371,7 @@ fn uv_curve_in_domain(c: &Curve, domain: &Extent2d) -> bool {
         return false;
     }
     let rational = cpts.iter().any(|cp| cp.w != NOW);
-    let mut homogeneous = Vec::with_capacity(cpts.len());
+    let mut homogeneous = Vec::new();
     for cp in cpts {
         let w = if rational { cp.w } else { 1.0 };
         if !(w.is_finite() && w > 0.0 && cp.x.is_finite() && cp.y.is_finite()) {
@@ -448,7 +448,7 @@ fn spline_non_negative(p: usize, knots: &[f64], mut coefs: Vec<Ivl>) -> bool {
             let Some(from) = k.checked_sub(p) else {
                 return false;
             };
-            let mut next = Vec::with_capacity(coefs.len() + 1);
+            let mut next = Vec::new();
             for i in 0..=coefs.len() {
                 let c = if i <= from {
                     coefs.get(i)
@@ -475,7 +475,14 @@ fn spline_non_negative(p: usize, knots: &[f64], mut coefs: Vec<Ivl>) -> bool {
                 next.push(c);
             }
             coefs = next;
-            knots.insert(k + 1, tau);
+            // `k` came from `rposition`, so the new knot goes right after it (as `insert(k + 1)`)
+            knots = knots
+                .iter()
+                .take(k + 1)
+                .copied()
+                .chain(std::iter::once(tau))
+                .chain(knots.iter().skip(k + 1).copied())
+                .collect();
         }
     }
     // each non-empty span's coefficients are now its Bézier piece's
