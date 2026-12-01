@@ -25,6 +25,9 @@ mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+mod cam;
+#[cfg(test)]
+mod cam_tests;
 mod cell_grid;
 pub(crate) mod clearance;
 mod clipboard;
@@ -715,6 +718,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(features::COMMANDS.iter());
     v.extend(dogbone::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
+    v.extend(cam::COMMANDS.iter());
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());

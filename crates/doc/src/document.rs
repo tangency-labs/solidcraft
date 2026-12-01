@@ -4411,6 +4411,24 @@ impl PhysicalNote {
     }
 }
 
+/// How a loft closes at a sketch point ([`LoftSection::point`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoftTip {
+    /// In a point: the walls run straight from the profile to it (a pyramid's or a cone's apex).
+    #[default]
+    Pointed,
+    /// In a dome: the walls leave the profile square to its sketch plane and reach the point
+    /// tangent to the plane through it parallel to the profile's, so the tip has no cusp.
+    Tangent,
+}
+
+impl LoftTip {
+    pub fn is_pointed(&self) -> bool {
+        *self == LoftTip::Pointed
+    }
+}
+
 /// One loft section: profiles of a sketch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct LoftSection {
@@ -4420,6 +4438,9 @@ pub struct LoftSection {
     /// A sketch point instead of a profile (the loft closes to it, as a pyramid's apex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point: Option<String>,
+    /// How the loft closes at `point`. Without a point it says nothing.
+    #[serde(default, skip_serializing_if = "LoftTip::is_pointed")]
+    pub tip: LoftTip,
 }
 
 /// A section of a surface loft: one chain from a sketch (one profile's boundary, or curves
@@ -6426,6 +6447,12 @@ impl Document {
             }
         }
         expected.rename_body_keys(&old, &new);
+        // The canvases the rename pointed at the new name ([`Document::rename_canvas_body`]).
+        for (c, now) in expected.canvases.iter_mut().zip(&self.canvases) {
+            if c.plane != now.plane && crate::clipboard::renamed_face_plane(&c.plane, &old, &new).as_ref() == Some(&now.plane) {
+                c.plane.clone_from(&now.plane);
+            }
+        }
         (expected == *self).then_some((old, new))
     }
 

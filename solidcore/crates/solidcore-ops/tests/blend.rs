@@ -2739,6 +2739,107 @@ fn chamfers_by_sides_take_the_face_facing_a_direction() {
     assert!(rel(volume(&b), ABC) < 1e-12);
 }
 
+/// The slot bar with a post on its rounded end of the kernel case
+/// `24060-chamfer-slot-rim-running-into-post-foot` (its operand body `b8`), and its four top
+/// edges: the rims y = 10 and y = -10, the left arc and the post's foot (the half circle
+/// x <= 25 at z = 10), which the rims run into tangentially.
+fn slot_and_post() -> (Body, [usize; 4]) {
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "24060-chamfer-slot-rim-running-into-post-foot.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b8"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let edges = [
+        [0.0, 10.0, 10.0],
+        [-35.0, 0.0, 10.0],
+        [0.0, -10.0, 10.0],
+        [15.0, 0.0, 10.0],
+    ]
+    .map(|p| nearest_edge(&b, p));
+    (b, edges)
+}
+
+/// #24691: on the slot whose rims run into the post's foot tangentially, the chamfers by sides
+/// (as the application builds them, the first distance along the face facing up) are built in
+/// two turns as the chamfer of one distance is. Every wedge is a right angle, so Two Distances
+/// 1/1 and Distance + Angle 1/45 degrees are that chamfer: its 11 faces (the base's 7 and one
+/// bevel per edge) and its hand-derived volume (the kernel case's `method`). With unequal
+/// distances each edge keeps its first face through the turns: one step gives the convex edges
+/// chamfered first and the foot after, each 1 along the face facing up and 0.5 on the other,
+/// which the distances the other way round do not: the left arc's bevel and the foot's are
+/// half turns of a triangle of area 0.25 about the axis at radius 10, their centroids a third
+/// of the horizontal leg (1 or 0.5) off radius 10, so 1/6 apart (Pappus): the two results are
+/// about 2 * 0.25 * pi / 6 = 0.26 mm^3 apart, 1.6e-5 of the volume.
+#[test]
+fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
+    const V: f64 = 16_230.653_924_441;
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    // faces, edges, vertices
+    let counts = |b: &Body| {
+        let (_, r) = kernel_copy(b);
+        (
+            r.face_list().len(),
+            r.edge_list().len(),
+            r.vertex_list().len(),
+        )
+    };
+    for second in [ChamferSecond::Distance(1.0), ChamferSecond::Angle(PI / 4.0)] {
+        let (b, edges) = slot_and_post();
+        chamfer_sides_facing(&b, &edges, 1.0, second, up).unwrap();
+        assert_eq!(counts(&b), (11, 25, 16), "{second:?}");
+        assert!(rel(volume(&b), V) < 1e-9, "{second:?}: {}", volume(&b));
+    }
+    let (one_step, edges) = slot_and_post();
+    chamfer_sides_facing(&one_step, &edges, 1.0, ChamferSecond::Distance(0.5), up).unwrap();
+    let (by_hand, edges) = slot_and_post();
+    chamfer_sides_facing(&by_hand, &edges[..3], 1.0, ChamferSecond::Distance(0.5), up).unwrap();
+    let foot = nearest_edge(&by_hand, [15.0, 0.0, 10.0]);
+    chamfer_sides_facing(&by_hand, &[foot], 1.0, ChamferSecond::Distance(0.5), up).unwrap();
+    let (swapped, edges) = slot_and_post();
+    chamfer_sides_facing(&swapped, &edges, 0.5, ChamferSecond::Distance(1.0), up).unwrap();
+    assert_eq!(counts(&one_step), (11, 25, 16));
+    assert_eq!(counts(&one_step), counts(&by_hand));
+    let v = volume(&one_step);
+    assert!(rel(v, volume(&by_hand)) < 1e-9, "{v} {}", volume(&by_hand));
+    assert!(rel(v, volume(&swapped)) > 1e-6, "{v} {}", volume(&swapped));
+    // the same with each first face named through the body's order, as the rig replays it, and
+    // with the angle whose tangent is 0.5: in a right-angle wedge, 0.5 on the other face
+    let (named, edges) = slot_and_post();
+    let order = named.own_order();
+    let along = edges.map(|e| {
+        let [(f0, l0), (f1, l1)] =
+            solidcore_ops::edge_faces_along_ordered(&named, &order, e, up).unwrap();
+        if l1 > l0 {
+            f1
+        } else {
+            f0
+        }
+    });
+    let half = ChamferSecond::Distance(0.5);
+    solidcore_ops::chamfer_sides_ordered(&named, &order, &edges, &along, 1.0, half).unwrap();
+    let (angled, edges) = slot_and_post();
+    chamfer_sides_facing(
+        &angled,
+        &edges,
+        1.0,
+        ChamferSecond::Angle(0.5_f64.atan()),
+        up,
+    )
+    .unwrap();
+    for (name, b) in [("named", &named), ("angled", &angled)] {
+        assert_eq!(counts(b), (11, 25, 16), "{name}");
+        assert!(rel(volume(b), v) < 1e-9, "{name}: {} {v}", volume(b));
+    }
+}
+
 /// The chamfers by sides and the variable rounds take the contract in their `_with` forms: on
 /// the block, whose results are valid solids facing out, [`Contract::Proved`] builds the body
 /// [`Contract::Closed`] does (the plain call's), each of the six calls.
@@ -10985,10 +11086,14 @@ fn symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end() {
     }
 }
 
-/// Shell (both inward and outward) of filleted parts crossing `TightCorner` faces (#17346
-/// concave open pocket and convex rounded box): pins today's `"not proved regular"` refusal on
-/// `main`'s offsetter across the smooth order-1 apex `P` (upgraded to valid inward/outward
-/// shells by the separate smooth-pole offset PR).
+/// Shell (both inward `-1.0` and outward `+1.0`, opening the `z = 0` bottom) of filleted parts
+/// crossing `TightCorner` faces (#17346 concave open pocket and convex rounded box): verifies that
+/// all four shells build valid solids (`check_solid` + `CheckLevel::All`) and satisfy:
+/// - the exact Steiner + Gauss-Bonnet midpoint identities
+///   `(V(-1) + V(+1)) / 2 == A_closed + 6 - 2*pi/3` (concave) and
+///   `(V(-1) + V(+1)) / 2 == A_closed + 2*pi/3` (convex); and
+/// - normal-flip symmetry of the `TightCorner` offset deviation between the 2 concave and 4 convex
+///   corners once the exact analytic `(r ± 1, R ± 1)` plane/cylinder offset volume is subtracted.
 #[test]
 fn tight_corner_filleted_parts_shell_in_both_directions() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -11038,25 +11143,59 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
         part
     };
 
-    // Pin today's refusal on `main` for shelling across `TightCorner`'s smooth order-1 pole at P:
-    // the separate smooth-pole offset PR turns these into valid inward/outward shells.
-    for (label, thickness) in [
+    let v_concave = |lx: f64, ly: f64, lz: f64, px: f64, py: f64, pz: f64, r: f64, big_r: f64| {
+        let base = lx * ly * lz - px * py * pz + 2.0 * pz * (1.0 - 0.25 * PI) * r * r;
+        let straight = (px + 2.0 * py - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+        let corners = 2.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        base + straight + corners
+    };
+    let vk0 = v_concave(40.0, 20.0, 20.0, 20.0, 10.0, 10.0, 2.0, 5.0);
+    let vk_surrogate = [
+        vk0 - v_concave(38.0, 18.0, 19.0, 22.0, 10.0, 10.0, 3.0, 6.0),
+        v_concave(42.0, 22.0, 21.0, 18.0, 10.0, 10.0, 1.0, 4.0) - vk0,
+    ];
+
+    let mut concave_area = 0.0;
+    let mut concave_walls = [0.0; 2];
+    for (idx, (label, thickness)) in [
         ("concave inward -1.0", -1.0_f64),
         ("concave outward +1.0", 1.0_f64),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let part = make_concave_17346();
+        let whole = part.volume(1e-8).unwrap();
+        concave_area = part.area(1e-8).unwrap();
         let (_, order) = part.to_record().unwrap();
         let bottom = part
             .face_at(&order, [20.0, 10.0, 0.0], 1e-6)
             .unwrap()
             .unwrap();
-        let err = solidcore_ops::shell(&part, &order, &[bottom], thickness).unwrap_err();
-        let msg = err.to_string();
+        solidcore_ops::shell(&part, &order, &[bottom], thickness)
+            .unwrap_or_else(|e| panic!("{label}: shell failed: {e}"));
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let wall = part.volume(1e-8).unwrap();
         assert!(
-            msg.contains("not proved regular"),
-            "{label}: unexpected shell refusal: {msg}"
+            0.0 < wall && wall < whole,
+            "{label}: wall {wall} of {whole}"
         );
+        assert!(
+            rel(wall, vk_surrogate[idx]) < 1e-4,
+            "{label}: wall {wall} vs surrogate {}",
+            vk_surrogate[idx]
+        );
+        concave_walls[idx] = wall;
     }
+    let concave_closed_area = concave_area - 40.0 * 20.0;
+    let concave_steiner = concave_closed_area + 6.0 - (2.0 / 3.0) * PI;
+    let concave_avg = 0.5 * (concave_walls[0] + concave_walls[1]);
+    assert!(
+        rel(concave_avg, concave_steiner) < 1e-6,
+        "concave Steiner+GB: avg {concave_avg} vs {concave_steiner}"
+    );
 
     // 2. Convex rounded box (40 x 20 x 20, r = 2 vertical corners, R = 5 top perimeter).
     let make_convex_box = || {
@@ -11091,23 +11230,76 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
         part
     };
 
-    for (label, thickness) in [
+    let v_convex = |lx: f64, ly: f64, lz: f64, r: f64, big_r: f64| {
+        let base = lx * ly * lz - 4.0 * lz * (1.0 - 0.25 * PI) * r * r;
+        let straight = (2.0 * (lx + ly) - 8.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+        let corners = 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        base - straight - corners
+    };
+    let vc0 = v_convex(40.0, 20.0, 20.0, 2.0, 5.0);
+    let vc_surrogate = [
+        vc0 - v_convex(38.0, 18.0, 19.0, 1.0, 4.0),
+        v_convex(42.0, 22.0, 21.0, 3.0, 6.0) - vc0,
+    ];
+
+    let mut convex_area = 0.0;
+    let mut convex_walls = [0.0; 2];
+    for (idx, (label, thickness)) in [
         ("convex inward -1.0", -1.0_f64),
         ("convex outward +1.0", 1.0_f64),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let part = make_convex_box();
+        let whole = part.volume(1e-8).unwrap();
+        convex_area = part.area(1e-8).unwrap();
         let (_, order) = part.to_record().unwrap();
         let bottom = part
             .face_at(&order, [20.0, 10.0, 0.0], 1e-6)
             .unwrap()
             .unwrap();
-        let err = solidcore_ops::shell(&part, &order, &[bottom], thickness).unwrap_err();
-        let msg = err.to_string();
+        solidcore_ops::shell(&part, &order, &[bottom], thickness)
+            .unwrap_or_else(|e| panic!("{label}: shell failed: {e}"));
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let wall = part.volume(1e-8).unwrap();
         assert!(
-            msg.contains("not proved regular"),
-            "{label}: unexpected shell refusal: {msg}"
+            0.0 < wall && wall < whole,
+            "{label}: wall {wall} of {whole}"
         );
+        assert!(
+            rel(wall, vc_surrogate[idx]) < 1e-4,
+            "{label}: wall {wall} vs surrogate {}",
+            vc_surrogate[idx]
+        );
+        convex_walls[idx] = wall;
     }
+    let convex_bottom = 40.0 * 20.0 - 4.0 * (1.0 - 0.25 * PI) * 4.0;
+    let convex_closed_area = convex_area - convex_bottom;
+    let convex_steiner = convex_closed_area + (2.0 / 3.0) * PI;
+    let convex_avg = 0.5 * (convex_walls[0] + convex_walls[1]);
+    assert!(
+        rel(convex_avg, convex_steiner) < 1e-6,
+        "convex Steiner+GB: avg {convex_avg} vs {convex_steiner}"
+    );
+
+    // Normal-flip cross-symmetry between the 2 concave and 4 convex TightCorner offsets.
+    let delta_concave_in = concave_walls[0] - vk_surrogate[0];
+    let delta_concave_out = concave_walls[1] - vk_surrogate[1];
+    let delta_convex_in = convex_walls[0] - vc_surrogate[0];
+    let delta_convex_out = convex_walls[1] - vc_surrogate[1];
+    assert!(
+        (delta_concave_in - 0.5 * delta_convex_out).abs() < 1e-3,
+        "TightCorner outward/inward deviation mismatch: {delta_concave_in} vs {}",
+        0.5 * delta_convex_out
+    );
+    assert!(
+        (delta_concave_out - 0.5 * delta_convex_in).abs() < 1e-3,
+        "TightCorner inward/outward deviation mismatch: {delta_concave_out} vs {}",
+        0.5 * delta_convex_in
+    );
 }
 
 /// #17346 (`TestFillet01` at `R = 4` and `R = 5`) and convex rounded box (`R = 5`): verifies

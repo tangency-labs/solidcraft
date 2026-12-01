@@ -410,7 +410,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
 /// tube's faces have the same names as the others', and a reference to one finds its tube only by its stored point,
 /// which a resize moves off it. A member without the mark keeps the names older builds gave.
 fn own_names(f: &Feature, id: &str, t: Traced) -> Traced {
-    if f.section_face_order { t.with_part_prefix(Some(id)) } else { t }
+    if f.section_face_order { t.with_own_prefix(id) } else { t }
 }
 
 /// Adds `recorded` to Frame Member `feature`'s members' ends ([`ModelState::member_ends`]): a group's build adds its own

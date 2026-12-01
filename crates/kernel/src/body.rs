@@ -631,6 +631,22 @@ pub fn display_tolerance(size: f64) -> MeshTolerance {
     MeshTolerance { chord: (size * 1e-3).max(1e-3), angle: Some(DISPLAY_ANGLE) }
 }
 
+/// How far [`Body::planar_edges`] lets a piece lie from its edge's curve on a part of size
+/// `size` (mm): `(size * 1e-7).max(1e-9) * 10`. The three numbers are this kernel's
+/// conventions, set when exact edge projection came in, not derived from one bound:
+/// - `1e-7` of the size is the relative resolution the kernel treats as one point on a part of
+///   that size (the same fraction sets `blend_variable`'s edge tolerance and `delete_face`'s
+///   point match), far above f64 rounding (about 2e-16 of the size) so that evaluating,
+///   intersecting and refitting a curve stays inside it;
+/// - `1e-9` mm is the floor for a size that gives no scale (an empty or degenerate box), so the
+///   tolerance is never zero;
+/// - `10` is the margin over that resolution for a projected or fitted piece, whose ends come
+///   from separate evaluations of the curve and of its fit, so that an exact edge is not refused
+///   (solidcore's `planar_edges_tolerance` uses the same factor).
+pub(crate) fn planar_edges_tolerance_at(size: f64) -> f64 {
+    (size * 1e-7).max(1e-9) * 10.0
+}
+
 /// Box diagonal of a record's vertices and points along its edges (0 when it has none or no
 /// finite extent). The edges count: SMLib closes a sphere, a cylinder or a torus along seams, so
 /// its vertices alone can be two poles or a single point (a torus came out 1 mm across, and its
@@ -945,6 +961,14 @@ impl Body {
     /// record says.
     pub(crate) fn from_record(record: Brep) -> Result<Body> {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
+    }
+
+    /// [`Body::from_record`] as solidcore holds it, whatever kernel the build holds the bodies
+    /// solidcore makes with: a solidcore body's file read back as it was written
+    /// ([`crate::decode_native_body`]), and what the loopback kernel holds
+    /// ([`crate::loopback::restore`]).
+    pub(crate) fn from_record_unheld(record: Brep) -> Result<Body> {
+        Ok(Body::bare(solid_record(record)?, None))
     }
 
     /// The body of SMLib's export of a B-rep (its record, in canonical order). The SMLib body
@@ -2808,7 +2832,21 @@ impl Body {
     /// edge's curve (a NURBS within this of a circle is that arc), so how far a piece's ends may
     /// lie from the edge's vertices.
     pub fn planar_edges_tolerance(&self) -> f64 {
-        (self.size() * 1e-7).max(1e-9) * 10.0
+        planar_edges_tolerance_at(self.size())
+    }
+
+    /// [`Body::planar_edges_tolerance`] at this body's exact size: the diagonal of
+    /// [`Body::exact_bounds`], the exact box of its faces, edges and vertices. [`Body::size`] is
+    /// measured when the body is made and can fall back to a mesh's triangles; this reads the
+    /// B-rep alone, so a decision about the model can rest on it. A mesh body has no exact faces
+    /// and is refused.
+    pub fn exact_planar_edges_tolerance(&self) -> Result<f64> {
+        self.require_brep("the precision of a body's faces")?;
+        let size = self.exact_bounds()?.diagonal();
+        if !size.is_finite() {
+            return Err(KernelError::Failed("the precision of a body's faces: its exact box has no finite size".into()));
+        }
+        Ok(planar_edges_tolerance_at(size))
     }
 
     /// Edges `indices` (record edge indices) as planar curves in `plane`'s coordinates:

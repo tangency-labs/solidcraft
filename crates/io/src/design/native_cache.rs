@@ -469,7 +469,8 @@ impl<'a> BodyEncodeKey<'a> {
     fn of(b: &'a solidcraft_kernel::Body) -> Self {
         Self {
             is_mesh: b.is_mesh(),
-            record_ptr: std::ptr::from_ref(b.record()).addr(),
+            // The body's form (record, placed copy or another kernel's), no record made for it.
+            record_ptr: b.solid_id(),
             mesh_ptr: b.triangle_mesh().map_or(0, |(p, _)| p.as_ptr() as usize),
             size_bits: b.size().to_bits(),
             color_bits: b.color().map(|[r, g, bl]| [r.to_bits(), g.to_bits(), bl.to_bits()]),
