@@ -268,7 +268,9 @@ impl Pictures for Rows<'_> {
 /// sRGB, top row first. None for anything else. The decoder is held to `size` whatever the header
 /// says, so the caller bounds the memory by the size it asks for.
 pub fn sheet_picture_rows(png: &[u8], [width, height]: [u32; 2]) -> Option<Arc<[u8]>> {
-    let bytes = usize::try_from(u64::from(width) * u64::from(height) * 4).ok().filter(|b| *b > 0)?;
+    // Checked: a hostile entry's size may be up to u32::MAX each way, past u64 at 4 bytes a pixel.
+    let bytes = u64::from(width).checked_mul(u64::from(height))?.checked_mul(4)?;
+    let bytes = usize::try_from(bytes).ok().filter(|b| *b > 0)?;
     let mut decoder = ::png::Decoder::new_with_limits(Cursor::new(png), ::png::Limits { bytes: bytes.saturating_add(1 << 20) });
     decoder.set_transformations(::png::Transformations::IDENTITY);
     let mut reader = decoder.read_info().ok()?;
