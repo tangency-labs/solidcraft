@@ -3,6 +3,10 @@
 Addendum to `sweep.api_brep--2540-near-straight-spline-is-not-a-cylinder.md`, which left
 where the cylinder comes from unmeasured.
 
+![A chord with three marked points at parameters 0, 0.45 and 0.9. A dashed arc is the circle through the three points. A pale band lies each side of the arc. A thick curve, the cubic, starts and ends on the chord's ends, crosses the arc at the middle point and stays inside the band all along.](primitive.primitive_creation_p1--11394-near-straight-cubic-fits-a-circle.svg)
+
+*Figure 1. Look at the thick curve: it is not the dashed circle, yet it never leaves the band the arc test allows.*
+
 - **Where:** `PrimitiveCreation::create_linear_sweep`
   (`crates/solidcore/src/primitive/primitive_creation/p1/primitives.rs`). With
   `UpstreamFixes::linear_sweep_arc_is_cylinder` on (SolidCraft runs every flag), a profile
