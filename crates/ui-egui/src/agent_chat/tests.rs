@@ -185,6 +185,9 @@ fn select_all_in_the_transcript_takes_the_whole_conversation() {
         [(crate::ui_kit::LayoutMode::Docked, false), (crate::ui_kit::LayoutMode::Floating, false), (crate::ui_kit::LayoutMode::Floating, true)];
     for (dark, (layout, popped)) in [true, false].into_iter().flat_map(|dark| layouts.map(|l| (dark, l))) {
         let mut h = transcript_clipboard_harness(layout);
+        // Keep the transcript's historical composer layout while testing selection.
+        // The no-agent setup footer has its own dedicated regression (#18763).
+        h.app.preferences.agents.push(agents::AgentConfig { id: "test-agent".into(), name: "Test agent".into(), ..Default::default() });
         // The thought is shown open, so the test sees that it is drawn but not highlighted.
         h.app.preferences.agent_thinking_folded = false;
         h.app.preferences.theme = if dark { "dark" } else { "light" }.into();
@@ -289,6 +292,27 @@ fn app_with_discovered_login() -> SolveApp {
     });
     app.agent_chat.running_id = "qwen".into();
     app
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn removing_a_discovered_agent_survives_refresh_and_preferences_roundtrip() {
+    let mut app = app_with_discovered_login();
+    app.agent_chat.running_id.clear();
+    app.preferences.agent_default = "qwen".into();
+    app.preferences.agent_last = "qwen".into();
+    app.preferences.agents.push(agents::AgentConfig { id: "other".into(), name: "Other agent".into(), ..Default::default() });
+    settings::remove_agent(&mut app, "qwen");
+    assert_eq!(agents::entries(&app).into_iter().map(|e| e.id).collect::<Vec<_>>(), ["other"]);
+    assert!(app.preferences.agent_default.is_empty() && app.preferences.agent_last.is_empty());
+    let stored = serde_json::to_value(&app.preferences).unwrap();
+    app.preferences = serde_json::from_value(stored).unwrap();
+    // A fresh discovery result must still respect the persisted removal.
+    app.agent_chat.detection = app_with_discovered_login().agent_chat.detection.take();
+    assert_eq!(agents::current(&app).unwrap().id, "other");
+    assert!(app.preferences.agent_hidden_discovered.contains("qwen"));
+    app.preferences.agent_hidden_discovered.clear();
+    assert!(agents::entries(&app).iter().any(|e| e.id == "qwen"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -483,6 +507,31 @@ fn frame(app: &mut SolveApp) {
 
 fn boxed(x: f64) -> Value {
     json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}})
+}
+
+/// The chat judges each request by the running agent's kind: an endpoint's model (or an agent not
+/// known) is asked about files, a file parameter or text that reads as a path; an agent program
+/// (ACP), which has the machine already, is not.
+#[test]
+fn files_ask_an_endpoint_but_not_an_agent_program() {
+    let path_text = json!({"command": "solid.box", "params": {"name": "/home/u/Documents/secret.png"}});
+    let file_param = json!({"command": "solid.box", "params": {"file": "/home/u/Documents/secret.png"}});
+    let save = json!({"command": "file.save_as", "params": {"path": "/home/u/Documents/part.sc"}});
+    let mut cases = Vec::new();
+    for request in [path_text, file_param, save] {
+        cases.push((None, request.clone(), true));
+        cases.push((Some(agents::Kind::Api), request.clone(), true));
+        cases.push((Some(agents::Kind::Anthropic), request.clone(), true));
+        cases.push((Some(agents::Kind::Acp), request, false));
+    }
+    for (kind, request, asks) in cases {
+        let (mut app, tx) = app_in_a_turn();
+        app.agent_chat.running_kind = kind;
+        let _reply = ask(&tx, "engine.execute", request.clone());
+        pump_tools(&mut app);
+        assert_eq!(!app.agent_chat.held.is_empty(), asks, "{kind:?} {request}");
+        assert_eq!(app.chat_jobs.held.is_empty(), asks, "{kind:?} {request}");
+    }
 }
 
 /// Everything the agent changed in one message undoes as one step, and the conversation offers
@@ -698,6 +747,56 @@ fn the_gate_refuses_and_limits() {
     let late = ask(&tx, "engine.execute", boxed(100.0));
     frame(&mut app);
     assert!(get(late)["error"].as_str().is_some_and(|e| e.contains("no message in progress")));
+}
+
+#[test]
+fn the_chat_may_read_the_design_revision_without_a_notice_or_change() {
+    for mode in agents::Mode::ALL {
+        let (mut app, tx) = app_in_a_turn();
+        app.preferences.ai_permissions = mode;
+        let expected = app.session.execute("document.revision", &json!({})).unwrap();
+        let items_before = app.agent_chat.items.len();
+        let undo_before = app.session.undo.len();
+        let reply = ask(&tx, "document.revision", json!({}));
+        frame(&mut app);
+        let response = reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(response["ok"], true, "{mode:?}: {response}");
+        assert_eq!(response["result"], expected, "{mode:?}: {response}");
+        assert_eq!(app.session.undo.len(), undo_before);
+        assert_eq!(app.agent_chat.items.len(), items_before, "revision reads must not add refusal notices");
+        assert_eq!(app.agent_chat.turn.as_ref().unwrap().changes, 0);
+    }
+}
+
+#[test]
+fn identical_gate_refusals_fold_within_one_turn() {
+    let (mut app, tx) = app_in_a_turn();
+    for _ in 0..8 {
+        let reply = ask(&tx, "document.revision_unknown", json!({}));
+        frame(&mut app);
+        assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], false);
+        // Other notices between polls must not prevent folding.
+        app.agent_chat.notice("between calls", false);
+    }
+    let refusals = |app: &SolveApp| {
+        app.agent_chat
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Notice { text, .. } if text.contains("document.revision_unknown") => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = refusals(&app);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ends_with("×8"));
+    end_turn(&mut app);
+    start_turn(&mut app, "another turn".into(), false, None, Vec::new());
+    let reply = ask(&tx, "document.revision_unknown", json!({}));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], false);
+    assert_eq!(refusals(&app).len(), 2, "a new turn gets its own refusal row");
 }
 
 #[test]
@@ -6863,6 +6962,36 @@ fn right_clicking_a_message_offers_copy_message() {
     assert_eq!(copied_text(&h).as_deref(), Some("# Result\n\nA plate with holes.\n\n```rust\nlet x = 1;\n```"));
 }
 
+/// Right-clicking selected reply text keeps the selection, and the menu's Copy row copies just
+/// that text, not the whole reply and not the selected CAD body (#10882). Without a selection the
+/// menu offers only Copy message.
+#[test]
+fn right_clicking_selected_reply_text_keeps_it_and_copies_only_it() {
+    let mut h = transcript_clipboard_harness(crate::ui_kit::LayoutMode::Docked);
+    let at = transcript_text_position(&h);
+    // A double click selects the word "Transcript".
+    transcript_click(&mut h, at);
+    transcript_click(&mut h, at);
+    h.frames(1);
+    assert_eq!(crate::ui_kit::selected_label_text(&h.ctx).as_deref(), Some("Transcript"), "the double click selects one word");
+
+    click_at(&mut h, at, egui::PointerButton::Secondary);
+    h.frames(1); // let the popup settle at its final place before clicking its row
+    assert_eq!(crate::ui_kit::selected_label_text(&h.ctx).as_deref(), Some("Transcript"), "the right-click keeps the selection");
+    let item = solidcraft_ui_registry::handle_at("agent_chat:copy_selection_menu:0").expect("the menu's Copy row for the selection");
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_menu:0").is_some(), "Copy message stays in the menu");
+    click_at(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(copied_text(&h).as_deref(), Some("Transcript"), "only the selected word");
+    assert!(h.app.copied_bodies.is_empty(), "copying text must not copy a CAD body");
+
+    // The click on the row ended the selection: the next menu has no Copy row.
+    let msg = solidcraft_ui_registry::rect_of("agent_chat:msg:0").expect("the reply's message area");
+    click_at(&mut h, msg.center(), egui::PointerButton::Secondary);
+    h.frames(1);
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_menu:0").is_some(), "the menu is open");
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_selection_menu:0").is_none(), "no selection, no Copy row");
+}
+
 /// A reply that is still streaming copies the stable text received so far.
 #[test]
 fn a_streaming_reply_copies_the_text_received_so_far() {
@@ -7327,6 +7456,9 @@ fn the_model_search_hint_says_when_an_id_can_be_typed() {
 #[test]
 fn enter_and_the_control_channel_send_the_box_with_its_pills() {
     let mut h = crate::scenario::Harness::new();
+    // This test exercises sending and its context; an agent is configured. The separate
+    // empty-installation test covers the deliberately disabled Send action (#18763).
+    h.app.preferences.agents.push(agents::AgentConfig { id: "test-agent".into(), name: "Test agent".into(), ..Default::default() });
     h.call("ui.agent_chat", json!({"open": true}));
     let sels = box_selection(&mut h.app);
     h.app.agent_chat.input = "put it ".into();
@@ -7824,6 +7956,10 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     // UI flow: pick folder, verify chip, add second folder, remove first chip, then clear all.
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
+    // Which agents are installed is found on a background thread, and the cards it adds push the
+    // Allowed folders section down on whichever frame the answer lands. Fix the answer (none
+    // installed) so the page stays still while the test clicks on it.
+    h.app.agent_chat.detection = Some(Default::default());
     let picked = std::sync::Arc::new(std::sync::Mutex::new(Some(a_str.clone())));
     let p_clone = std::sync::Arc::clone(&picked);
     h.app.services.pick_folder = Some(Box::new(move |_| {

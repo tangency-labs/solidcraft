@@ -9,8 +9,10 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<SimulateParams>(),
         &[
+            "dampers",
             "drives",
             "duration",
+            "end_stops",
             "forces",
             "gravity",
             "include_reactions",

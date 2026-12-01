@@ -1156,6 +1156,56 @@ fn canvas_value_fields_grow_with_an_expression_up_to_three_times_their_width() {
     }
 }
 
+/// #21922: a value on the canvas is shown whole while it is edited, not slid left by a few
+/// pixels so its first digit is cut in half. The field is as wide as its text plus its own side
+/// margins and the cursor's room; a field too narrow for that slides its text left to keep the
+/// cursor at the end in view.
+#[test]
+fn a_canvas_value_being_edited_is_not_cut_off_at_its_left_edge() {
+    for case in ["canvas", "placement"] {
+        // Around the field's narrowest width, where the text first needs more than it, and a
+        // formula well past it.
+        for value in ["41.00 mm", "1234.5678 mm", "123456.789 mm", "Width / 2 + Wall"] {
+            let ctx = crate::test_support::context();
+            let id = egui::Id::unique(("cut_off", case));
+            let mut text = value.to_owned();
+            let mut draw = |ui: &mut Ui| {
+                egui::Area::new(egui::Id::unique("cut_off_area")).fixed_pos(egui::pos2(10.0, 10.0)).show(ui.ctx(), |ui| {
+                    match case {
+                        "canvas" => canvas_value_field(ui, id, &mut text, false, ""),
+                        _ => placement_field(ui, id, &mut text, ""),
+                    };
+                });
+            };
+            let text_x = |output: &egui::FullOutput| {
+                let mut x = None;
+                for s in &output.shapes {
+                    each_shape(&s.shape, &mut |shape| {
+                        if let egui::Shape::Text(t) = shape
+                            && t.galley.text() == value
+                        {
+                            x = Some(t.pos.x);
+                        }
+                    });
+                }
+                x.unwrap_or_else(|| panic!("{case} {value:?}: the value is painted"))
+            };
+            // An area's first frame only measures it.
+            raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+            let resting = text_x(&raw_frame(&ctx, egui::RawInput::default(), &mut draw));
+            ctx.memory_mut(|m| m.request_focus(id));
+            let end = value.chars().count();
+            let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+            state.store(&ctx, id);
+            raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+            let editing = text_x(&raw_frame(&ctx, egui::RawInput::default(), &mut draw));
+            assert!(ctx.memory(|m| m.has_focus(id)), "{case} {value:?}: the field is being edited");
+            assert!((editing - resting).abs() < 0.5, "{case} {value:?}: the text slid from x {resting} to {editing} while edited");
+        }
+    }
+}
+
 /// A canvas value field's hint is shown in the field while it is empty, and not beside a value.
 #[test]
 fn a_canvas_value_field_shows_its_hint_only_while_it_is_empty() {
@@ -1450,6 +1500,34 @@ fn a_right_click_on_every_kind_of_text_field_opens_its_menu() {
             assert!(registry::handle_at(&format!("menu:{row}")).is_some(), "{case}: the menu shows {row}");
         }
         assert_eq!(*value.borrow(), "12 mm", "{case}: opening the menu changes nothing");
+    }
+}
+
+/// The text menu names its four keys the way the platform names them, like every other menu:
+/// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
+#[test]
+fn the_text_menu_names_its_keys_as_the_platform_names_them() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("text_menu_chord_labels");
+    let value = RefCell::new("12 mm".to_owned());
+    let rect = Cell::new(egui::Rect::NOTHING);
+    let mut draw = |ui: &mut Ui| {
+        rect.set(cell_editor(ui, id, &mut value.borrow_mut(), "", false).rect);
+    };
+    menu_frame(&ctx, vec![], &mut draw);
+    right_click(&ctx, rect.get().center(), &mut draw);
+    let output = menu_frame(&ctx, vec![], &mut draw);
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    for chord in ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A"] {
+        let named = chord_label(chord);
+        assert!(texts.contains(&named), "the menu draws {chord} as {named}: {texts:?}");
     }
 }
 
