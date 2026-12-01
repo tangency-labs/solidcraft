@@ -1029,6 +1029,17 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         if sketch.is_some() { one(dimensions) } else { dimensions },
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
+    // An older design's counterbore with printing layers built into the model: the way to hand
+    // them to manufacturing intent, on purpose.
+    let bridged = feature.is_some_and(|f| {
+        matches!(
+            &f.kind,
+            solidcraft_engine::doc::FeatureKind::Hole { hole: solidcraft_engine::doc::HoleKind::Counterbore { bridge: Some(_), .. }, .. }
+        )
+    });
+    if bridged {
+        items.push(one(act("intent.move_from_hole", "Move to Manufacturing Intent", "print_face").with(json!({"feature": id}))));
+    }
     if is_construction {
         let name = feature.map_or("", |f| f.name.as_str());
         items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [name], "show": !visible })));

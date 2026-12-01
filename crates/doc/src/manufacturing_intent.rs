@@ -325,7 +325,7 @@ impl ManufacturingIntent {
     }
 
     /// The saved item of this kind held by this body's face, if any. An item saved without a
-    /// body (an older design's migrated flag) is held by its face alone and matches any body.
+    /// body (one saved without a body name) is held by its face alone and matches any body.
     pub fn item(&self, kind: &str, body: &str, face: &str) -> Option<&IntentItem> {
         let held = |x: &&IntentItem| x.kind == kind && x.target.faces.first().is_some_and(|f| f == face);
         self.items.iter().find(|x| held(x) && x.target.body == body).or_else(|| self.items.iter().find(|x| held(x) && x.target.body.is_empty()))
@@ -494,7 +494,7 @@ impl Document {
                     x.state = state;
                     x.target.faces = faces.to_vec();
                     if x.target.body.is_empty() {
-                        // A body-less item (a migrated flag) is held by this body from now on.
+                        // A body-less item is held by this body from now on.
                         x.target.body = body.to_string();
                         x.id = format!("{kind}:{body}:{first}");
                     }

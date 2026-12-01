@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{Point3, StringList};
+use super::types::{Point3, StringList, present};
 
 /// The process of a setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -89,6 +89,33 @@ pub struct SetupSetParams {
     /// FDM: the thinnest wall in mm (0 to 100; 0 is off).
     #[serde(default)]
     pub min_wall: Option<f64>,
+}
+
+/// Move a counterbore's printing bridge from the hole to manufacturing intent. Only an older
+/// design's counterbore has one (a new hole cannot set it).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MoveFromHoleParams {
+    /// The hole feature, by id or name.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "super::edit::FeatureRef")]
+    pub feature: Option<super::edit::FeatureRef>,
+}
+
+/// What `intent.move_from_hole` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MoveFromHoleResult {
+    /// The hole feature's id.
+    pub feature: u64,
+    /// The layer thickness the hole's flag had, in mm.
+    pub layer_mm: f64,
+    /// The FDM setup the print bridges are in (now the active setup).
+    pub setup: SetupOut,
+    /// The print bridges now on, one for each hole of the feature.
+    pub items: Vec<ItemOut>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// Remove a setup. The items stay: they belong to the design.
@@ -386,6 +413,7 @@ mod tests {
             input_schema_for::<SetupSetParams>(),
             &["body", "direction", "layer_height", "line_width", "min_wall", "name", "process", "setup"],
         );
+        assert_keys(input_schema_for::<super::MoveFromHoleParams>(), &["feature"]);
         assert_keys(input_schema_for::<SetupRemoveParams>(), &["setup"]);
         assert_keys(input_schema_for::<SetupActivateParams>(), &["setup"]);
         assert_keys(input_schema_for::<SetupExportParams>(), &["bodies", "export_anyway", "format", "path", "setup"]);

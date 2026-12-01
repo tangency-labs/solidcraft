@@ -720,6 +720,10 @@ pub struct HoleOpts {
     /// A tapped hole's drill when it is not the tap maker's for the size (the command's
     /// `diameter`); none: the tap maker's.
     pub drill: Option<String>,
+    /// An older design's counterbore that has printing layers built into the model: the layer's
+    /// thickness, read only (a new hole cannot set it; Move to manufacturing intent converts it).
+    /// Empty for every other hole.
+    pub legacy_bridge: String,
     /// The seat on the far side, where the hole comes out (#17908): an index into
     /// [`FAR_SEAT_LABELS`] (none, counterbore, countersink). Sent with Through All or To Object.
     pub far: usize,
@@ -757,6 +761,7 @@ impl Default for HoleOpts {
             modeled: false,
             ease_out: crate::dialogs_thread::Ease::default(),
             drill: None,
+            legacy_bridge: String::new(),
             far: 0,
             far_diameter: "10 mm".into(),
             far_depth: "3 mm".into(),
@@ -10750,10 +10755,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     *dep = dd.to_string();
                 }
                 match hole {
-                    HoleKind::Counterbore { cb_diameter: a, cb_depth: b, tip_angle } => {
+                    HoleKind::Counterbore { cb_diameter: a, cb_depth: b, tip_angle, bridge } => {
                         *kind = 1;
                         // The saved counterbore is kept as typed: a head would refill it.
                         opts.head = 0;
+                        opts.legacy_bridge = bridge.as_ref().map(ToString::to_string).unwrap_or_default();
                         *cb_diameter = a.to_string();
                         *cb_depth = b.to_string();
                         if let Some(angle) = tip_angle {

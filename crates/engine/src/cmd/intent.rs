@@ -11,6 +11,7 @@
 //! - `intent.setup.export`: the design prepared for a setup, in STL, 3MF or STEP.
 //! - `intent.list`: the items found now and the saved ones whose thing is gone (read-only).
 //! - `intent.detect`: the items found now (read-only).
+//! - `intent.move_from_hole`: an older counterbore's bridge flag becomes a print bridge item.
 //! - `intent.set`: one item to auto, on or off, shown or hidden, with a value for a process.
 
 use serde_json::Value;
@@ -20,7 +21,7 @@ use super::CommandSpec;
 use crate::intent::{self, Entry};
 use crate::params::{bad, string_list};
 use crate::schema::intent::{
-    IntentResult, ItemOut, LeftOut, SetResult, SetupExportResult, SetupOut, SetupResult, SetupsParams, ShowParams, ShowResult,
+    IntentResult, ItemOut, LeftOut, MoveFromHoleResult, SetResult, SetupExportResult, SetupOut, SetupResult, SetupsParams, ShowParams, ShowResult,
 };
 use crate::{EngineError, Result, Session};
 
@@ -65,6 +66,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DETECT_CONTRACT)
         .output(crate::schema::output_schema_for::<IntentResult>)
         .params("bodies?: name | [names] (default every solid body); kind?: print_bridge; setup?: id or name (default the active one) → as intent.list, only what the rules find now, on the exact geometry. Print bridge: a planar step facing down with a smaller hole continuing upward from it (a counterbore printed upside down, a hole opening onto a ledge above), and the round roof of a horizontal hole, along the print direction; each held by the persistent name of its hole wall (the first of target). Read-only"),
+    CommandSpec::new("intent.move_from_hole", "Move to Manufacturing Intent", crate::checked!("intent.move_from_hole", move_from_hole))
+        .icon("print_face")
+        .contract(&MOVE_FROM_HOLE_CONTRACT)
+        .output(crate::schema::output_schema_for::<MoveFromHoleResult>)
+        .params("feature: id or name of a counterbore hole that has a printing bridge (only an older design's hole does; a new hole cannot set one) → {feature, layer_mm, setup, items}: clears the hole's bridge flag, which stops cutting its two criss-cross layers into the model (the model's volume grows by them), and turns on a print bridge, in the criss_cross style, for each hole of the feature, in an FDM setup: the active one when it is FDM, else the first FDM setup, else a new one named Print with the flag's layer height. That setup becomes the active one. An export from the setup adds the layers back on its own copy. One undo step; opens no dialog"),
     CommandSpec::new("intent.set", "Manufacturing Intent", crate::checked!("intent.set", set))
         .icon("print_face")
         .at("MODEL", "MANUFACTURING")
@@ -98,6 +104,7 @@ const SETUP_ACTIVATE_CONTRACT: crate::schema::TypedContract<crate::schema::inten
 const SETUP_EXPORT_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetupExportParams> = crate::schema::TypedContract::new();
 const LIST_CONTRACT: crate::schema::TypedContract<crate::schema::intent::ListParams> = crate::schema::TypedContract::new();
 const DETECT_CONTRACT: crate::schema::TypedContract<crate::schema::intent::DetectParams> = crate::schema::TypedContract::new();
+const MOVE_FROM_HOLE_CONTRACT: crate::schema::TypedContract<crate::schema::intent::MoveFromHoleParams> = crate::schema::TypedContract::new();
 const SET_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetParams> = crate::schema::TypedContract::new();
 
 fn reply<T: serde::Serialize>(r: T) -> Result<Value> {
@@ -700,6 +707,88 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         None => return Err(bad(cmd, "the item is gone")),
     };
     reply(SetResult { item: out, param_warnings: warnings })
+}
+
+/// `intent.move_from_hole`: an older design's bridged counterbore gives its printing layers to
+/// manufacturing intent, on purpose. The flag is cleared (the model loses the layers it had cut)
+/// and each of the feature's holes gets a print bridge, on, criss-cross, in an FDM setup.
+fn move_from_hole(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "intent.move_from_hole";
+    let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
+    let Some(feature) = s.doc.feature(id) else { return Err(bad(cmd, format!("no feature {id}"))) };
+    let was = feature.kind.clone();
+    let solidcraft_doc::FeatureKind::Hole { hole: solidcraft_doc::HoleKind::Counterbore { bridge: Some(layer), .. }, .. } = &was else {
+        return Err(bad(
+            cmd,
+            "this is not a counterbore hole with a printing bridge: only an older design's counterbore has one, and a new bridge is set with intent.set",
+        ));
+    };
+    let layer_mm = s.doc.eval(layer, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("the hole's bridge layer: {e}")))?;
+    FdmSettings::check([0.0, 0.0, 1.0], layer_mm).map_err(|e| bad(cmd, format!("the hole's bridge layer is not a layer height: {e}")))?;
+    let before_intent = s.doc.manufacturing_intent.clone();
+    let mut warnings: Vec<String> = Vec::new();
+    // The setup: the active one when it prints, else the first FDM setup, else a new "Print".
+    let intent = &s.doc.manufacturing_intent;
+    let existing =
+        intent.active().filter(|x| x.process == FabricationMode::Fdm).or_else(|| intent.setups.iter().find(|x| x.process == FabricationMode::Fdm));
+    let existing = existing.map(|x| (x.id.clone(), x.profile.layer_height));
+    let setup_id = match existing {
+        Some((id, height)) => {
+            if (height - layer_mm).abs() > 1e-9 {
+                warnings.push(format!(
+                    "the setup's layer height is {height} mm and the hole's bridge layer was {layer_mm} mm: the layers follow the setup now"
+                ));
+            }
+            id
+        }
+        None => {
+            let name = if intent.setups.iter().any(|x| x.name == "Print") { "Print (hole bridge)" } else { "Print" };
+            let profile = FdmSettings { layer_height: layer_mm, ..FdmSettings::default() };
+            s.doc_mut().add_setup(name, FabricationMode::Fdm, SetupTarget::Design, profile).map_err(|e| bad(cmd, e.to_string()))?
+        }
+    };
+    s.doc_mut().set_active_setup(Some(&setup_id)).map_err(|e| bad(cmd, e.to_string()))?;
+    // The flag goes; the model is rebuilt without the layers, and the intent finds the hole's step.
+    if let Some(f) = s.doc_mut().feature_mut(id)
+        && let solidcraft_doc::FeatureKind::Hole { hole: solidcraft_doc::HoleKind::Counterbore { bridge, .. }, .. } = &mut f.kind
+    {
+        *bridge = None;
+    }
+    s.refresh();
+    let done = (|| -> Result<Vec<Entry>> {
+        let setup = s.doc.manufacturing_intent.setup(&setup_id).cloned().ok_or_else(|| bad(cmd, "the setup is gone"))?;
+        let world = s.world_state()?;
+        let found = report(s, cmd, &world, Some(&setup), Some("print_bridge"))?;
+        let prefix = format!("F{id}:");
+        let mine: Vec<&Entry> = found.iter().filter(|f| f.target.first().is_some_and(|t| t.starts_with(&prefix))).collect();
+        if mine.is_empty() {
+            return Err(bad(cmd, "no print bridge is found at the hole once its layers are taken out of the model: nothing was changed"));
+        }
+        let value = ValueChange::Set(FabricationMode::Fdm, IntentValue::Text { value: "criss_cross".into() });
+        for e in &mine {
+            s.doc_mut()
+                .set_intent_item("print_bridge", &e.body, &e.target, IntentState::On, value.clone(), None)
+                .map_err(|e| bad(cmd, e.to_string()))?;
+        }
+        let world = s.world_state()?;
+        let now = report(s, cmd, &world, Some(&setup), Some("print_bridge"))?;
+        Ok(now.into_iter().filter(|f| f.target.first().is_some_and(|t| t.starts_with(&prefix))).collect())
+    })();
+    let items = match done {
+        Ok(items) => items,
+        Err(e) => {
+            // The command refuses whole: the hole keeps its layers and the setups are as they were.
+            let doc = s.doc_mut();
+            doc.manufacturing_intent = before_intent;
+            if let Some(f) = doc.feature_mut(id) {
+                f.kind = was;
+            }
+            s.refresh();
+            return Err(e);
+        }
+    };
+    let setup = s.doc.manufacturing_intent.setup(&setup_id).map(|x| setup_out(&s.doc, x)).ok_or_else(|| bad(cmd, "the setup is gone"))?;
+    reply(MoveFromHoleResult { feature: id, layer_mm, setup, items: items.iter().map(item).collect(), param_warnings: warnings })
 }
 
 #[cfg(test)]

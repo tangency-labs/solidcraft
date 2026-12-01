@@ -3576,6 +3576,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("old_surface_start").or_insert_with(|| json!(true));
     }
+    // A counterbore of an older design keeps the printing layers it has through an edit: a new hole
+    // cannot set a bridge (it is manufacturing intent), so the edit carries the old value.
+    if let FeatureKind::Hole { hole: solidcraft_doc::HoleKind::Counterbore { bridge: Some(layer), .. }, .. } = &old.kind
+        && cid == "solid.hole"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.insert("legacy_bridge".into(), json!(layer));
+    }
     // The Hole window has no depth origin yet: an edit that gives none keeps a hole measured from
     // its position (#21556).
     if let FeatureKind::Hole { measure_from: solidcraft_doc::HoleMeasure::Position, .. } = &old.kind

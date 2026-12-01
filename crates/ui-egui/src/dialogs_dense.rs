@@ -1059,6 +1059,15 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                     opts.angled = tip == 1;
                 });
             }
+            // An older design's counterbore with printing layers built into the model: shown, not
+            // editable (a printing bridge is manufacturing intent now), with the way to move it.
+            if *kind == 1 && !opts.legacy_bridge.is_empty() && d.editing.is_some() {
+                let note = tr!("ui.hole_legacy_bridge", layer = &opts.legacy_bridge);
+                ui_kit::text(ui, &note, ui_kit::Text::Hint("legacy_bridge"));
+                if ui_kit::button(ui, tr("cmd.intent.move_from_hole"), ui_kit::Button::Normal).clicked() {
+                    d.extra.insert("move_bridge_to_intent".into(), json!(true));
+                }
+            }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
             // A seat on the far side, where a hole that comes out of the part comes out (#17908);
@@ -1071,6 +1080,15 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             enter |= crate::dialogs_hole::rows(doc, ui, &mut d.kind, to_object, &eval);
         }
         _ => enter |= additional_rows(app, d, ui),
+    }
+    // Move to manufacturing intent, asked in the Hole window: the command runs once the rows are
+    // drawn, and the window then shows the hole without its layers.
+    if d.extra.remove("move_bridge_to_intent").is_some()
+        && let Some((feature, _)) = d.editing
+        && app.run("intent.move_from_hole", json!({ "feature": feature })).is_ok()
+        && let Kind::Hole { opts, .. } = &mut d.kind
+    {
+        opts.legacy_bridge.clear();
     }
     if d.editing.is_some()
         && !matches!(d.kind, Kind::Extrude { .. })

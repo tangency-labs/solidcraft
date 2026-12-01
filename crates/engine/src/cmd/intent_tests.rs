@@ -703,22 +703,35 @@ fn the_default_style_picks_by_the_holes_diameter() {
     assert!(added(&mut wide).1 >= 2, "criss-cross");
 }
 
-/// A design saved before the flag moved: the counterbore's `bridge` length on its hole. Opened,
-/// the hole has none, the layers are no longer in the model, and the design has an FDM setup with
-/// a print bridge item, On, held by the hole's wall, that finds the hole.
-#[test]
-fn an_older_designs_counterbore_bridge_flag_becomes_an_item_in_an_fdm_setup() {
-    // The design as the old build wrote it: a plate with a counterbore cut from below, the hole
-    // carrying `bridge`, no manufacturing intent, and the pending change not yet applied.
-    let mut fresh = Session::default();
-    run(&mut fresh, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
-    run(
-        &mut fresh,
-        "solid.hole",
-        json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4}),
-    );
-    let mut v: Value = serde_json::from_str(&fresh.doc.to_json()).expect("the design's JSON");
-    assert!(v.get("manufacturing_intent").is_none());
+/// The plate's volume.
+fn plate_volume(s: &Session) -> f64 {
+    s.model.state().body("Plate").and_then(|b| b.body.volume_at(1e-6)).expect("a volume")
+}
+
+/// What the two bridge layers of a counterbore of radius `rc` over a hole of radius `r`, each
+/// `layer` thick, take out: the slot (out to the counterbore's wall) and the square, both 0.02 mm
+/// wider than the hole, each less the bore's disc.
+fn layers_volume(rc: f64, r: f64, layer: f64) -> f64 {
+    let q = r + 0.01;
+    let slot = 2.0 * (q * (rc * rc - q * q).sqrt() + rc * rc * (q / rc).asin());
+    layer * (slot - std::f64::consts::PI * r * r) + layer * (4.0 * q * q - std::f64::consts::PI * r * r)
+}
+
+/// A plate with a counterbore cut from below (`extra` adds to the hole's parameters), the way an
+/// older design has it: with `bridge` of 0.2 mm saved on the hole when `bridged`. A new hole
+/// cannot set the flag, so the design is written as the old build wrote it and opened.
+fn old_plate(extra: Value, bridged: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    let mut hole = json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4});
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        hole[k] = v;
+    }
+    run(&mut s, "solid.hole", hole);
+    if !bridged {
+        return s;
+    }
+    let mut v: Value = serde_json::from_str(&s.doc.to_json()).expect("the design's JSON");
     let mut bridged = 0;
     for f in v["features"].as_array_mut().expect("features") {
         if f["type"] == "hole" {
@@ -727,37 +740,112 @@ fn an_older_designs_counterbore_bridge_flag_becomes_an_item_in_an_fdm_setup() {
         }
     }
     assert_eq!(bridged, 1);
-    if let Some(Value::Array(names)) = v.get_mut("format_pending") {
-        names.retain(|n| n != "manufacturing-intent");
+    Session::new(solidcraft_doc::Document::from_json(&v.to_string()).expect("an old design opens"))
+}
+
+fn hole_id(s: &Session) -> u64 {
+    s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. })).map(|f| f.id).expect("a hole")
+}
+
+/// An older design's bridged counterbore keeps its two cut layers: the volume is the plain
+/// counterbore's less the layers, through all, blind and with a drill point, after saving and
+/// reopening, and after the hole is edited (a new hole cannot set the flag, an old one keeps it).
+#[test]
+fn an_old_bridged_counterbore_keeps_its_cut_layers() {
+    for (extra, rc, r) in [
+        (json!({}), 5.5, 3.0),
+        (json!({"depth": 8}), 5.5, 3.0),
+        (json!({"depth": 8, "tip_angle": "118 deg"}), 5.5, 3.0),
+        (json!({"diameter": 5}), 5.5, 2.5),
+    ] {
+        let plain = old_plate(extra.clone(), false);
+        let old = old_plate(extra.clone(), true);
+        let cut = layers_volume(rc, r, 0.2);
+        assert!(close(plate_volume(&plain) - plate_volume(&old), cut), "{extra}: {} vs {}", plate_volume(&plain) - plate_volume(&old), cut);
+        let saved = old.doc.to_json();
+        assert!(saved.contains("\"bridge\""), "the design keeps the flag");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).expect("reopens"));
+        assert!(close(plate_volume(&reopened), plate_volume(&old)), "the layers survive reopening");
     }
-    let doc = solidcraft_doc::Document::from_json(&v.to_string()).expect("an old design opens");
-    let hole_has_bridge = doc.features.iter().any(|f| {
-        matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { .. }) && serde_json::to_string(&f.kind).unwrap_or_default().contains("bridge")
-    });
-    assert!(!hole_has_bridge, "the feature no longer carries the flag");
-    let intent = &doc.manufacturing_intent;
+    // Edited with the Hole command (as its dialog does), the hole keeps what it had.
+    let mut old = old_plate(json!({}), true);
+    let id = hole_id(&old);
+    let params = json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 5, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4});
+    run(&mut old, "timeline.redefine", json!({"feature": id, "command": "solid.hole", "params": params}));
+    assert!(old.doc.to_json().contains("\"bridge\""), "an edit keeps the old hole's layers");
+    let plain = old_plate(json!({"diameter": 5}), false);
+    assert!(close(plate_volume(&plain) - plate_volume(&old), layers_volume(5.5, 2.5, 0.2)));
+}
+
+/// A new hole cannot set a printing bridge: it is manufacturing intent now.
+#[test]
+fn a_new_hole_cannot_set_a_bridge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    let hole = json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4, "bridge": "0.2 mm"});
+    let refused = s.execute("solid.hole", &hole).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("manufacturing intent") && refused.contains("intent.set") && refused.contains("intent.move_from_hole"), "{refused}");
+    assert!(s.doc.features.iter().all(|f| !matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. })), "no hole was made");
+    let mut null = hole.clone();
+    null["bridge"] = Value::Null;
+    run(&mut s, "solid.hole", null);
+    assert!(!s.doc.to_json().contains("\"bridge\""));
+}
+
+/// Move to manufacturing intent: the flag is cleared, the model grows by the layers it cut, a
+/// criss-cross print bridge is on in an active FDM setup, and one undo puts all of it back.
+#[test]
+fn move_from_hole_turns_the_flag_into_an_on_criss_cross_item_and_undoes_in_one_step() {
+    let plain_volume = plate_volume(&old_plate(json!({}), false));
+    let mut s = old_plate(json!({}), true);
+    let old_volume = plate_volume(&s);
+    let cut = layers_volume(5.5, 3.0, 0.2);
+    assert!(close(plain_volume - old_volume, cut));
+    assert!(s.doc.manufacturing_intent.is_default(), "an old design has no manufacturing intent");
+    let id = hole_id(&s);
+    let n = s.undo.len();
+    let r = run(&mut s, "intent.move_from_hole", json!({"feature": id}));
+    assert_eq!(s.undo.len(), n + 1, "one undo step");
+    assert!(!s.doc.to_json().contains("\"bridge\""), "the hole no longer has the flag");
+    assert!(close(plate_volume(&s), plain_volume) && plate_volume(&s) > old_volume, "the model has the layers' volume back");
+    let intent = &s.doc.manufacturing_intent;
     assert_eq!(intent.setups.len(), 1, "{intent:?}");
-    assert_eq!((intent.setups[0].process, intent.setups[0].name.as_str()), (FabricationMode::Fdm, "FDM"));
-    assert_eq!(intent.active_setup.as_deref(), Some(intent.setups[0].id.as_str()));
+    assert_eq!((intent.setups[0].process, intent.setups[0].name.as_str()), (FabricationMode::Fdm, "Print"));
+    assert!(near(intent.setups[0].profile.layer_height, 0.2), "the flag's layer height");
+    assert_eq!(intent.active_setup.as_deref(), Some(intent.setups[0].id.as_str()), "the setup is active");
     assert_eq!(intent.items.len(), 1, "{intent:?}");
     assert_eq!((intent.items[0].kind.as_str(), intent.items[0].state), ("print_bridge", solidcraft_doc::IntentState::On));
-    // The item finds the hole's step on the model without the layers, as an item that is on.
-    let mut s = Session::new(doc);
-    let found = detect(&mut s);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!((found[0]["state"].as_str(), found[0]["active"].as_bool(), found[0]["detected"].as_bool()), (Some("on"), Some(true), Some(true)));
-    // The model is the plain counterbore: nothing built the layers into it.
-    let nominal = fresh.model.state().body("Plate").map(|b| b.body.face_count());
-    assert_eq!(s.model.state().body("Plate").map(|b| b.body.face_count()), nominal);
-    // An export from the setup adds the floor; File > Export does not. Setting the item binds it to the body.
-    let dir = tempfile::tempdir().expect("a temp folder");
-    // The old flag was two layers, so the item is a criss-cross: the plate, the first layer's two
-    // pieces (the slot as wide as the hole splits it) and the second layer.
-    assert_eq!(setup_objects(&mut s, dir.path(), "migrated.3mf", json!({})), 4);
-    assert_eq!(plain_objects(&mut s, dir.path(), "plain.3mf"), 1);
-    run(&mut s, "intent.set", json!({"body": "Plate", "face": found[0]["target"][0], "visible": false}));
-    assert_eq!(s.doc.manufacturing_intent.items.len(), 1, "the body-less item is bound, not duplicated");
-    assert_eq!(s.doc.manufacturing_intent.items[0].target.body, "Plate");
+    assert_eq!(r["items"][0]["style"], "criss_cross", "{r}");
+    assert_eq!((r["items"][0]["state"].as_str(), r["items"][0]["active"].as_bool()), (Some("on"), Some(true)), "{r}");
+    assert!(near(r["layer_mm"].as_f64().unwrap_or_default(), 0.2), "{r}");
+    // Nothing is left to move.
+    assert!(s.execute("intent.move_from_hole", &json!({"feature": id})).is_err());
+    // One undo restores the flag, the volume and the intent.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.to_json().contains("\"bridge\""), "the flag is back");
+    assert!(close(plate_volume(&s), old_volume), "the layers are cut again");
+    assert!(s.doc.manufacturing_intent.is_default(), "the setup and the item are gone");
+}
+
+/// With an FDM setup already there, it takes the item (and is made active); a hole without a
+/// bridge is refused.
+#[test]
+fn move_from_hole_uses_an_fdm_setup_that_is_there_and_refuses_a_hole_without_a_bridge() {
+    let mut s = old_plate(json!({}), true);
+    run(&mut s, "intent.setup.add", json!({"name": "Mill", "process": "cnc"}));
+    run(&mut s, "intent.setup.add", json!({"name": "Printer", "process": "fdm", "layer_height": 0.3}));
+    let id = hole_id(&s);
+    let r = run(&mut s, "intent.move_from_hole", json!({"feature": id}));
+    let intent = &s.doc.manufacturing_intent;
+    assert_eq!(intent.setups.len(), 2, "no setup is added");
+    assert_eq!(intent.active().map(|x| x.name.as_str()), Some("Printer"), "the FDM setup is active now");
+    assert_eq!(intent.items.len(), 1);
+    assert!(r["param_warnings"].to_string().contains("layer height"), "{r}");
+    let mut plain = old_plate(json!({}), false);
+    let id = hole_id(&plain);
+    let refused = plain.execute("intent.move_from_hole", &json!({"feature": id})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("printing bridge"), "{refused}");
+    assert!(plain.doc.manufacturing_intent.is_default(), "nothing changed");
 }
 
 #[test]
