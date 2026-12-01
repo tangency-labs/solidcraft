@@ -973,6 +973,12 @@ fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize>
     Some(if remove < survive { survive - 1 } else { survive })
 }
 
+/// [`connect_points_except`] for a command that joined none of its new points itself and keeps
+/// no point indices.
+fn connect_points(sk: &mut Sketch, first: usize, p: &Value) -> Result<Vec<String>> {
+    connect_points_except(sk, first, p, &[], &mut [])
+}
+
 fn connect_points_remapping(sk: &mut Sketch, first: usize, p: &Value, remap: &mut [usize]) -> Result<Vec<String>> {
     connect_points_except(sk, first, p, &[], remap)
 }
