@@ -1027,7 +1027,7 @@ fn sides_wholly_off(
         .each_ref()
         .map(|found| found.iter().any(|r| r.onto_edge));
     let over_smooth = candidates.iter().flatten().any(|r| !r.onto_edge);
-    if k.fixes.fillet_trace_reaches_rails {
+    if onto_edge_only && k.fixes.fillet_trace_reaches_rails {
         let on: &mut Brep = if over_smooth {
             &mut *target
         } else {
@@ -1304,13 +1304,20 @@ fn carried_rolled(
                 // (when setup_offset_extension extends along the spine) does not fall onto
                 // OffsetSurface's zero-derivative fallback.
                 let pipe = match fan_surface.kind() {
-                    crate::surface::surface::SurfaceKind::OffsetSurface(o) => o.base_surface(),
+                    SurfaceKind::OffsetSurface(o) => o.base_surface(),
                     _ => fan_surface,
                 };
                 let pipe_dom = pipe.natural_uv_domain_with_nurb(k)?;
+                let clamp_coord = |v: f64, lo_v: f64, hi_v: f64| {
+                    if lo_v <= hi_v {
+                        v.min(hi_v).max(lo_v)
+                    } else {
+                        v
+                    }
+                };
                 let clamped = Point2::new(
-                    uv.x.clamp(pipe_dom.min.x, pipe_dom.max.x),
-                    uv.y.clamp(pipe_dom.min.y, pipe_dom.max.y),
+                    clamp_coord(uv.x, pipe_dom.min.x, pipe_dom.max.x),
+                    clamp_coord(uv.y, pipe_dom.min.y, pipe_dom.max.y),
                 );
                 let (mut at_lo, mut at_hi) = (clamped, clamped);
                 match axis {
