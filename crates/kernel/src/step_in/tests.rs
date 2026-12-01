@@ -4083,6 +4083,53 @@ fn a_cylinder_whose_rim_lies_a_little_off_its_wall_keeps_its_wall() {
     assert!(m.volume > low * (1.0 - 1e-6) && m.volume < high * (1.0 + 1e-6), "volume {} outside {low}..{high}", m.volume);
 }
 
+/// `cylinder_rim_two_edges_at_spline_seam` (tests/step-regressions): a cylinder of radius 10
+/// about z from z = 0 up to the plane z = 20 + x / 2, whose upper rim (an ellipse, a closed
+/// rational cubic spline) is two edges between two vertices 1.1 µm and 3.3 µm before the
+/// spline's seam, in a file stating 0.01 mm: one from the nearer through the seam and round to
+/// the farther, one the 2.2 µm between them, as another kernel writes a rim it has split a hair
+/// from its curve's start (#12859). Both vertices are within the file's uncertainty of the seam,
+/// so the long edge was taken for a few µm across the seam and refused ("a short edge across a
+/// closed spline's seam"), and the top and the wall were left out. It reads whole: the plane
+/// cuts the cylinder at a mean height of 20, so its volume is π 10² 20.
+#[test]
+fn a_rim_written_as_two_edges_between_two_vertices_at_its_splines_seam_keeps_its_faces() {
+    let text = include_str!("../../../../tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported") || w.contains("as surfaces")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_surface(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 3);
+    let volume = std::f64::consts::PI * 10.0 * 10.0 * 20.0;
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+}
+
+/// `tube_patch_shorter_than_its_face` (tests/step-regressions): a tube from z = -0.005 to
+/// z = 10.005 whose section is the square of side 20 with each corner rounded by the parabola
+/// touching its two sides at their middles (a closed quadratic B-spline), in a file stating
+/// 1 µm. Its wall is a spline patch closed round the tube that runs from z = 0 to z = 10 only:
+/// the face is 5 µm longer than the patch at each end, its rims and its seam's ends on the
+/// patch continued, as another kernel writes a face held on a longer patch (#12859). Closing
+/// the wall's loop round the patch asked whether the seam's ends are at a pole, which is refused
+/// that far past the knot range ("OffRangeBeyondReach"), and the wall was left out. It reads
+/// whole, the patch continued to its rims. Between a parabola's arc and the two legs of its
+/// polygon lies a third of the polygon's triangle: at each corner, with legs of 10 and 10,
+/// 50 / 3, four times, off the square's 400. The section is 1000 / 3, the volume that times
+/// 10.01.
+#[test]
+fn a_tube_whose_closed_patch_is_shorter_than_its_face_keeps_its_wall() {
+    let text = include_str!("../../../../tests/step-regressions/tube_patch_shorter_than_its_face.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported") || w.contains("as surfaces")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_surface(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 3);
+    let volume = 1000.0 / 3.0 * 10.01;
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+}
+
 /// A cylinder of radius 5 and height 4 as a general placement writes one (#18779): its wall an
 /// exact rational spline closed round u whose knots start at angle `start`, bounded by the
 /// file's own seam (a line at angle 0) and by rims that are rational spline circles starting at

@@ -2104,7 +2104,7 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         // (within the tolerance of its ends) keeps the curve as it is; a vertex elsewhere on it
         // (a loop whose vertex the file puts half way round) starts the curve there, exactly, so
         // the edge's ends are its vertex.
-        let t = project(&eval, a, b, &knots, v3(ps)).ok_or("no parameter for the edge's vertex")?;
+        let t = project(&eval, a, b, &knots, v3(ps), curve_closed).ok_or("no parameter for the edge's vertex")?;
         let eps = 1e-9 * (b - a);
         // A vertex at a knot (where the file's curve joins its pieces) starts the curve at that
         // knot, not a rounding beside it: a span a rounding long beside a knot run makes a run
@@ -2124,8 +2124,8 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         let curve = crate::kernel::restart_curve(&ends_joined(curve), t)?;
         return Ok(Mapped { curve, interval: [t, t + (b - a)], with_step: true, sense_mismatch: false });
     }
-    let ts = project(&eval, a, b, &knots, v3(ps)).ok_or("no parameter for the edge's start")?;
-    let te = project(&eval, a, b, &knots, v3(pe)).ok_or("no parameter for the edge's end")?;
+    let ts = project(&eval, a, b, &knots, v3(ps), curve_closed).ok_or("no parameter for the edge's start")?;
+    let te = project(&eval, a, b, &knots, v3(pe), curve_closed).ok_or("no parameter for the edge's end")?;
     let eps = 1e-9 * (b - a);
     if !curve_closed {
         if !((te - ts).abs() > eps) {
@@ -2141,18 +2141,22 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
     let (vf, vt) = if same_sense { (ps, pe) } else { (pe, ps) };
     let near_seam = |v: P3| v3(v).dist(pa).min(v3(v).dist(pb)) <= tol;
     if !(from + eps < to) {
+        // The edge runs from `from` up to the seam and on from the seam to `to`.
         let (start_at_end, end_at_start) = (b - from <= eps, to - a <= eps);
         let (start_near, end_near) = (start_at_end || near_seam(vf), end_at_start || near_seam(vt));
-        // Both ends at the seam yet not its two ends exactly: an edge a few µm long across the
-        // seam, which no interval of the curve is (taking both ends to the seam would make it
-        // the whole curve).
-        if start_near && end_near && !(start_at_end && end_at_start) {
-            return Err(unsupported("a short edge across a closed spline's seam"));
-        }
-        if start_near {
+        // Two vertices at the seam cut the curve into the few µm between them and the rest of
+        // it, and the edge is the one of the two it runs through, the shorter or the longer.
+        // The rest (a rim written from a vertex a hair before the seam round to another a hair
+        // before that one, the few µm between them an edge of their own) is the whole curve,
+        // both its vertices at the seam. The few µm across the seam are not: taking both their
+        // ends to the seam would make them the whole curve too, so an end of theirs stays where
+        // it is unless its parameter is the seam's, and the curve is started anew at the edge's
+        // start below.
+        let short = start_near && end_near && (b - from) + (to - a) < from - to;
+        if start_at_end || (start_near && !short) {
             from = a;
         }
-        if end_near {
+        if end_at_start || (end_near && !short) {
             to = b;
         }
     }
@@ -2248,7 +2252,7 @@ fn loop_on_open_curve(eval: &CurveEval, a: f64, b: f64, knots: &[f64], p: P3, to
         let found: Vec<f64> = bounds
             .chunks(2)
             .filter_map(|r| match r {
-                [lo, hi] if lo < hi => project(eval, *lo, *hi, knots, p).filter(|t| at(*t) <= near),
+                [lo, hi] if lo < hi => project(eval, *lo, *hi, knots, p, false).filter(|t| at(*t) <= near),
                 _ => None,
             })
             .collect();
@@ -2273,8 +2277,12 @@ fn loop_on_open_curve(eval: &CurveEval, a: f64, b: f64, knots: &[f64], p: P3, to
 }
 
 /// The parameter in [a, b] of the curve's point nearest `p`: the nearest of samples along each
-/// knot span, refined by golden-section search between its neighbours.
-pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3) -> Option<f64> {
+/// knot span, refined by golden-section search between its neighbours. On a curve that closes
+/// there (`closed`: its points at `a` and `b` are one, its seam) the seam is the first sample and
+/// the last, and its neighbours are those beside both: a point a hair before the seam is as
+/// near the first sample as the last, and refined beside the first alone it came out at the
+/// curve's start, as far from `p` as the seam is.
+pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3, closed: bool) -> Option<f64> {
     let mut breaks: Vec<f64> = knots.iter().copied().filter(|k| *k > a && *k < b).collect();
     breaks.dedup();
     let spans = breaks.len() + 1;
@@ -2296,30 +2304,42 @@ pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3) -> 
     }
     let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
     let (best, _) = ts.iter().enumerate().map(|(i, t)| (i, dist(*t))).min_by(|x, y| x.1.total_cmp(&y.1))?;
-    let mut x0 = *ts.get(best.saturating_sub(1))?;
-    let mut x1 = *ts.get((best + 1).min(ts.len() - 1))?;
+    let last = ts.len() - 1;
     let g = 0.5 * (5f64.sqrt() - 1.0);
-    let (mut c1, mut c2) = (x1 - g * (x1 - x0), x0 + g * (x1 - x0));
-    let (mut f1, mut f2) = (dist(c1), dist(c2));
-    for _ in 0..200 {
-        if x1 - x0 <= 1e-15 * (1.0 + x0.abs().max(x1.abs())) {
-            break;
+    // The nearest parameter between the neighbours of sample `i`.
+    let refined = |i: usize| -> Option<f64> {
+        let mut x0 = *ts.get(i.saturating_sub(1))?;
+        let mut x1 = *ts.get((i + 1).min(last))?;
+        let (mut c1, mut c2) = (x1 - g * (x1 - x0), x0 + g * (x1 - x0));
+        let (mut f1, mut f2) = (dist(c1), dist(c2));
+        for _ in 0..200 {
+            if x1 - x0 <= 1e-15 * (1.0 + x0.abs().max(x1.abs())) {
+                break;
+            }
+            if f1 < f2 {
+                x1 = c2;
+                c2 = c1;
+                f2 = f1;
+                c1 = x1 - g * (x1 - x0);
+                f1 = dist(c1);
+            } else {
+                x0 = c1;
+                c1 = c2;
+                f1 = f2;
+                c2 = x0 + g * (x1 - x0);
+                f2 = dist(c2);
+            }
         }
-        if f1 < f2 {
-            x1 = c2;
-            c2 = c1;
-            f2 = f1;
-            c1 = x1 - g * (x1 - x0);
-            f1 = dist(c1);
-        } else {
-            x0 = c1;
-            c1 = c2;
-            f1 = f2;
-            c2 = x0 + g * (x1 - x0);
-            f2 = dist(c2);
+        Some(0.5 * (x0 + x1))
+    };
+    let mut t = refined(best)?;
+    // The seam of a closed curve: beside its other end too, and the nearer of the two.
+    if closed && (best == 0 || best == last) {
+        let other = refined(if best == 0 { last } else { 0 })?;
+        if dist(other) < dist(t) {
+            t = other;
         }
     }
-    let t = 0.5 * (x0 + x1);
     // Keep the best sampled parameter: an exact point on an interior knot must
     // not be replaced by a less accurate refinement beside that knot.
     let t = [a, b, *ts.get(best)?, t].into_iter().min_by(|x, y| dist(*x).total_cmp(&dist(*y)))?;
