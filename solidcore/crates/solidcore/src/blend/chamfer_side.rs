@@ -171,8 +171,8 @@ pub fn faces_along_chains(
     if !(dir.x.is_finite() && dir.y.is_finite() && dir.z.is_finite()) {
         return Err(invalid("the direction is finite"));
     }
-    let mut leans = Vec::with_capacity(edges.len());
-    let mut ends = Vec::with_capacity(edges.len());
+    let mut leans = Vec::new();
+    let mut ends = Vec::new();
     for &e in edges {
         leans.push(faces_along(k, b, e, dir)?);
         ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
