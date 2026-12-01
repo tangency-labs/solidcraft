@@ -367,7 +367,7 @@ pub fn accumulated_step(points: &[[f64; 2]], tol: f64) -> Option<f64> {
 /// `points` without the inner points that lie, within `tol`, on the straight run from the
 /// point before them to the point after.
 fn join_straight_runs(points: Vec<[f64; 2]>, tol: f64) -> Vec<[f64; 2]> {
-    let mut out: Vec<[f64; 2]> = Vec::with_capacity(points.len());
+    let mut out: Vec<[f64; 2]> = Vec::new();
     for p in points {
         if let [.., before, last] = out.as_slice() {
             let (u, v) = (
