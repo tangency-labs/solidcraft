@@ -5972,9 +5972,13 @@ fn a_patch_that_does_not_qualify_is_read_as_before() {
     assert_eq!(patch_lines(&s.brep).0.len(), 4);
     let top: Vec<f64> = s.brep.edges.iter().filter(|e| e.tolerance > 2e-5).map(|e| e.tolerance).collect();
     assert_eq!(top.len(), 4);
-    // solidcore#3388: the kernel's 20 micrometre gap is past half the file's 10, so it is covered
-    // three times over, as a proof's is, and the record check, which takes half, passes.
-    assert!(top.iter().all(|t| (t - 6e-5).abs() < 1e-8), "{top:?}: 3 times the 20 micrometres the pcurves are measured off");
+    // solidcore#3388: the kernel's 20 micrometre gap is past half the file's 10, so it is covered,
+    // and the record check, which takes half, passes. #17740: the gap is proved at every
+    // parameter, so the tolerance is twice the bound: at least twice the gap, and at most twice
+    // the gap with the bisection's closing allowance (a thousandth of it, plus the floor, a
+    // hundredth of the file's 1e-5 mm).
+    let most = 2.0 * (2e-5 * (1.0 + 1e-3) + 1e-7);
+    assert!(top.iter().all(|t| (4e-5..=most).contains(t)), "{top:?}: twice the 20 micrometres the pcurves are proved off");
     assert!(!read_solids(&rational).failures.is_empty(), "no kernel, no pcurves");
     // The same gap on a polynomial patch is proved: no kernel, and 3 times the gap.
     let proved = block_under_a_patch([2e-5; 4], [false; 4], false);

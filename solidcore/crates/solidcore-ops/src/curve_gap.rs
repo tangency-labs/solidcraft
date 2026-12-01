@@ -1,15 +1,22 @@
 //! A record curve's proved distance from a face: the kernel's curve/surface gap
 //! ([`solidcore::query::curve_surface_gap`]) on a record spline, exposed on [`Body`]
-//! ([`Body::curve_face_gap_bound`]) so applications name no kernel type for it. Only the
-//! conversion and the call: the bound is the kernel's.
+//! ([`Body::curve_face_gap_bound`]) so applications name no kernel type for it, and the gap of a
+//! record pcurve from its edge's curve at equal parameters on a record face's surface
+//! ([`GapFace::same_parameter_gap`]), for an importer that sets an edge's tolerance before the
+//! body exists. Only the conversion and the call: the bound is the kernel's.
 
 use solidcore::curve::curve::CurveKind;
-use solidcore::curve::from_parameters::from_parameters;
+use solidcore::curve::from_parameters::{from_parameters, uv_trim_on_edge};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW};
+use solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+use solidcore::surface::face_surface::{face_surface, FaceSurface};
 use solidcore::SolidError;
-use solidcore_record::brep::Curve as Record;
+use solidcore_record::brep::{
+    check_curve, check_curve2, check_interval, check_surface, Budget, Curve as Record, Curve2,
+    Surface,
+};
 
 use crate::body::Body;
 use crate::order::{self, Order};
@@ -76,6 +83,102 @@ impl GapCurve {
                 GapCurve(spline),
                 [made.interval.min(), made.interval.max()],
             )))
+        })
+    }
+}
+
+/// A record face's surface as the kernel makes it for the face
+/// ([`solidcore::surface::face_surface::face_surface`]), where the kernel takes the record's
+/// pcurves as the face's trims: the surface its pcurves' gaps are bounded on
+/// ([`GapFace::same_parameter_gap`]), made once for all of them.
+pub struct GapFace(FaceSurface);
+
+impl GapFace {
+    /// `surface` with no NURBS form, over `domain` (the face's parameter box in `surface`'s
+    /// parameters), as the kernel makes a record face's surface; `None` where the kernel does not
+    /// take the record's pcurves as the face's trims (an analytic label, whose trims it builds
+    /// from the edges in parameters of its own) or refuses the surface or the box
+    /// ([`SolidError::InvalidInput`]: a box past a spline's knots, a plane's box of no area).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a surface that is not a valid record or a `domain` that is not
+    /// finite; the kernel's error otherwise.
+    pub fn new(surface: &Surface, domain: [[f64; 2]; 2]) -> Result<Option<GapFace>> {
+        check_surface(surface, &mut Budget::input()).map_err(|_| Error::Argument)?;
+        if !domain.iter().flatten().all(|x| x.is_finite()) {
+            return Err(Error::Argument);
+        }
+        let label = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
+        run("curve_gap::GapFace::new", |k| {
+            match face_surface(k, &label, None, domain, &[]) {
+                Ok(made) if made.trims => Ok(Some(GapFace(made))),
+                Ok(_) | Err(SolidError::InvalidInput { .. }) => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
+    /// A proved upper bound on how far the image of `pcurve` on the face's surface lies from
+    /// `curve` at each equal parameter of `interval`, `sup |C(t) - S(W(t))|`: the gap the
+    /// record's check takes along an edge use
+    /// ([`solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_within`]), with the
+    /// curve and the pcurve made as the kernel makes a record edge's curve and its use's trim
+    /// ([`solidcore::curve::from_parameters::from_parameters`],
+    /// [`solidcore::curve::from_parameters::uv_trim_on_edge`]). `floor`, `enough` and `over`
+    /// mean what they mean there: a bound at most `enough` may be any value up to it, and a gap
+    /// shown past `over` is `Some(f64::INFINITY)`. `None` where the kernel refuses the curve or
+    /// the pcurve ([`SolidError::InvalidInput`]) or has no exact data to bound the pair from (a
+    /// straight pcurve, a curve of another kind than a B-spline, an ellipse or a line);
+    /// `Some(f64::INFINITY)` where it has but does not enclose the gap.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a curve or a pcurve that is not a valid record, an `interval` that
+    /// is not increasing or not in the curve's natural range, a `floor` that is not finite and
+    /// non-negative, or an `enough` or `over` that is NaN; the kernel's error otherwise.
+    pub fn same_parameter_gap(
+        &self,
+        curve: &Record,
+        interval: [f64; 2],
+        pcurve: &Curve2,
+        floor: f64,
+        [enough, over]: [f64; 2],
+    ) -> Result<Option<f64>> {
+        let mut budget = Budget::input();
+        check_curve(curve, &mut budget).map_err(|_| Error::Argument)?;
+        check_curve2(pcurve, &mut budget).map_err(|_| Error::Argument)?;
+        check_interval(&interval, curve.natural()).map_err(|_| Error::Argument)?;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+        if !(interval[0] < interval[1]
+            && floor.is_finite()
+            && floor >= 0.0
+            && !enough.is_nan()
+            && !over.is_nan())
+        {
+            return Err(Error::Argument);
+        }
+        let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+        let trim = solidcore_convert::curve2(pcurve);
+        run("curve_gap::GapFace::same_parameter_gap", |k| {
+            let edge = match from_parameters(k, &record, interval) {
+                Ok(edge) => edge,
+                Err(SolidError::InvalidInput { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let uv = match uv_trim_on_edge(&trim, interval, &edge.interval, self.0.scale) {
+                Ok(uv) => uv,
+                Err(SolidError::InvalidInput { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            trim_same_parameter_gap_bound_within(
+                k,
+                &self.0.surface,
+                &edge.curve,
+                &uv,
+                [edge.interval.min(), edge.interval.max()],
+                floor,
+                [enough, over],
+                None,
+            )
         })
     }
 }
