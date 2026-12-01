@@ -42,6 +42,7 @@ mod dome;
 mod draft_corners;
 pub mod drawing_centre_mark;
 mod emboss;
+pub mod entry_rise;
 mod eval_geometry;
 pub mod exact;
 mod face_flux;

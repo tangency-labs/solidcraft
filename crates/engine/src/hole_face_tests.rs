@@ -2434,7 +2434,7 @@ fn overhanging_flange_above_curved_entry_face_stays_uncut() {
     run(&mut s, "solid.extrude", json!({"sketch": "Rings", "distance": 400, "body_name": "Tube"}));
     run(&mut s, "solid.box", json!({"corner": [1.5, -10, 180], "length": 1.1, "width": 20, "height": 40, "operation": "new", "body_name": "Flange"}));
     let flange_vol = body_volume(&mut s, "Flange");
-    run(&mut s, "solid.hole", json!({"position": [5, 0, 200], "direction": [1, 0, 0], "diameter": 8, "targets": ["Tube"], "name": "H"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 200], "direction": [1, 0, 0], "diameter": 8, "targets": ["Tube", "Flange"], "name": "H"}));
     assert_eq!(said(&s, "H"), "");
     near(body_volume(&mut s, "Flange"), flange_vol);
     assert!(!solid_at(&s, 4.5, 3.8, 200.0) && !solid_at(&s, 4.5, -3.8, 200.0));
@@ -2467,4 +2467,23 @@ fn overhanging_flange_above_curved_entry_face_stays_uncut() {
     assert!(!solid_at(&s, 0.7, 0.0, 17.1), "fillet mouth lip must be open");
     assert!(!solid_at(&s, 2.5, 0.0, 10.0));
     assert!(solid_at(&s, 2.5, 0.0, 23.0), "overhanging upper flange on same body must stay uncut");
+}
+
+/// When a radial hole from inside a bore is wide enough that its run-on column spans across to
+/// the opposite bore wall while still connected around the bore perimeter, the opposite bore wall
+/// stays uncut and the entry mouth lips open cleanly.
+#[test]
+fn opposite_bore_wall_sharing_entry_region_stays_uncut() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Rings", "distance": 600, "body_name": "Tube"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 300], "direction": [1, 0, 0], "diameter": 10, "depth": 4, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    assert!(s.model.state().body("Tube").unwrap().body.validity().is_empty());
+    assert!(!solid_at(&s, 3.0, 4.2, 300.0) && !solid_at(&s, 3.0, -4.2, 300.0), "entry lips must be open");
+    assert!(!solid_at(&s, 7.0, 0.0, 300.0), "hole bore must be drilled into entry wall");
+    assert!(solid_at(&s, -5.5, 0.0, 300.0), "opposite bore wall must stay uncut");
 }
