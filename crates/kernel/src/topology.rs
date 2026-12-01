@@ -390,6 +390,34 @@ impl<'a> BodyTopology<'a> {
         Some([uses.next()?.face, uses.next()?.face])
     }
 
+    /// Face `f`'s edge loops in stored order, each its edges in order round it with whether the
+    /// loop runs along each; a loop of one vertex is left out. `None` past the faces.
+    pub fn face_edge_loops(self, f: usize) -> Option<Vec<Vec<(u32, bool)>>> {
+        match self {
+            BodyTopology::Record(r) => Some(
+                r.faces
+                    .get(f)?
+                    .loops
+                    .iter()
+                    .filter_map(|l| match l {
+                        brep::Loop::Edges { edges } => Some(edges.iter().map(|u| (u.edge, u.forward)).collect()),
+                        brep::Loop::Vertex { .. } => None,
+                    })
+                    .collect(),
+            ),
+            BodyTopology::Held(t) => Some(
+                t.faces
+                    .get(f)?
+                    .iter()
+                    .filter_map(|l| match l {
+                        TopoLoop::Edges(edges) => Some(edges.clone()),
+                        TopoLoop::Vertex(_) => None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
     /// The faces edge `e` bounds: each once, in the order of its uses. Empty past the edges.
     pub fn edge_faces(self, e: usize) -> Vec<usize> {
         let mut faces: Vec<usize> = Vec::with_capacity(2);
@@ -751,6 +779,7 @@ mod tests {
                 assert_eq!(crate::surface_kind::face_surface_kind(&held, f), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(crate::FaceSurfaceKind::of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(held.planar_face(f), body.planar_face(f), "{what}: face {f}");
+                assert_eq!(crate::face_label(&held, f), crate::face_label(&body, f), "{what}: face {f}");
             }
             for v in 0..=body.record().vertices.len() {
                 assert_eq!(held.vertex_point(v), body.vertex_point(v), "{what}: vertex {v}");
@@ -919,6 +948,9 @@ mod tests {
                 assert_eq!(view.edge_vertices(e), plain.edge_vertices(e), "{what}: edge {e}");
                 assert_eq!(view.edge_face_pair(e), plain.edge_face_pair(e), "{what}: edge {e}");
                 assert_eq!(view.edge_faces(e), plain.edge_faces(e), "{what}: edge {e}");
+            }
+            for f in 0..=record.faces.len() {
+                assert_eq!(view.face_edge_loops(f), plain.face_edge_loops(f), "{what}: face {f}");
             }
             assert_eq!(plain.edge_faces(0), crate::history::faces_of(&record.edges[0]), "{what}");
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");

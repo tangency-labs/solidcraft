@@ -2286,6 +2286,13 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
     })
 }
 
+/// A design an importer plugin wrote from a file the user chose. It is already in memory, so the
+/// limits for opening a design file (Preferences › General › Largest file to open) don't apply:
+/// opening a big file the user picked is never refused for its size.
+pub fn read_imported_design(bytes: &[u8]) -> Result<Document> {
+    limits::reading_back(|| read_design(bytes))
+}
+
 /// What a refused JSON save says, so a caller can offer a container instead.
 pub const JSON_CANT_CARRY: &str = "a .json design can't carry";
 
