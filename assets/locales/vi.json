@@ -4669,6 +4669,8 @@
   "ui.selection_crumb_face": "Mặt",
   "ui.selection_crumb_edge": "Cạnh",
   "ui.selection_crumb_vertex": "Đỉnh",
+  "ui.selection_view_mates": "Xem Mate",
+  "ui.selection_no_mates": "Chưa có Mate",
   "prefs.recover_after_browser_leave": "Đề nghị khôi phục sau khi rời thẻ trình duyệt này",
   "prefs.recover_after_browser_leave_tip": "Khi tắt, việc rời thẻ này mà không dùng bộ nhớ đệm quay lại/tiến tới sẽ ẩn đề nghị khôi phục bản tự động lưu của thẻ, ngay cả khi trình duyệt bỏ qua bước xác nhận. Tải lại vẫn đề nghị khôi phục. “Giữ công việc chưa lưu trong trình duyệt này” dùng các bản sao riêng.",
   "prefs.region_pick_takes_holes": "Nhấp vào bên trong biên dạng cũng chọn các hình bên trong nó",
