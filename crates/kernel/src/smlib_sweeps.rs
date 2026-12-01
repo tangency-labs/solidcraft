@@ -490,7 +490,7 @@ mod imp {
         let distance = hi - lo;
         let base = plane.offset(lo);
         let top = plane.offset(hi);
-        let r = body.record();
+        let r = body.kernel_record();
         let size = body.size().max(1e-9);
         let tol = (size * 1e-5 + 1e-9).min(0.25 * distance);
         let seg = region.outer.segs.first().copied().ok_or_else(|| KernelError::Failed("cylinder profile segment".into()))?;
@@ -589,7 +589,7 @@ mod imp {
     fn roles(body: &Body, start: &Plane, end: Option<&Plane>, edges: &[Seed], inside: &[Seed], rest_is_end: bool) -> Result<Vec<Role>> {
         use solidcore_record::brep::{Curve as RecordCurve, Surface};
         use solidcraft_geom::brep::eval::CurveEval;
-        let r = body.record();
+        let r = body.kernel_record();
         let size = body.size().max(1e-9);
         // A cap lies on its plane to the evaluation's precision. Sized to the body, that can exceed
         // the gap between parallel start and end planes (a box 0.1 µm thick in a 14 mm body), which

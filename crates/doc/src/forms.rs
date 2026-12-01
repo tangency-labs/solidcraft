@@ -1778,7 +1778,7 @@ mod tests {
         model.evaluate(&doc);
         assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
         let state = model.state();
-        assert_eq!(state.bodies[0].source_transform, crate::rigid(Vec3::new(7.0, -4.0, 9.0), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2));
+        assert_eq!(state.bodies[0].support_frame(), crate::rigid(Vec3::new(7.0, -4.0, 9.0), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2));
         let (changed, cage) = profile.recompute(&definition, &state).unwrap();
         for id in 0..profile.rest.len() {
             assert!(changed.rest[id].dist(crate::apply_point(&motion, profile.rest[id])) < 1e-9);
@@ -1799,7 +1799,7 @@ mod tests {
         assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
         let modified = model.state();
         assert!(modified.bodies[0].is_surface());
-        assert_eq!(modified.bodies[0].source_transform, state.bodies[0].source_transform);
+        assert_eq!(modified.bodies[0].support_frame(), state.bodies[0].support_frame());
         let (support, face) = profile.resolve(&modified).unwrap();
         let support_center = crate::apply_point(&motion, Vec3::new(0.0, 0.0, 2.0));
         assert_eq!(crate::appearance::face_index_at(support, support_center), Some(face));

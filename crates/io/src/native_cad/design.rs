@@ -469,6 +469,7 @@ impl Builder {
                 operation: op,
                 // FreeCAD places a Part box by its lowest corner, as `corner` is.
                 centred: false,
+                turn: None,
             },
             Some("cylinder") if whole("angle", TAU) => FeatureKind::Cylinder {
                 base: corner,

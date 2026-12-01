@@ -316,6 +316,38 @@ fn mirror_uses_the_only_preselected_construction_line_among_multiple_lines() {
     }
 }
 
+/// #24829: Tab and Shift+Tab move between Mirror's two pick fields, and Enter with the curves
+/// picked goes on to the empty line field instead of refusing; a second Enter mirrors.
+#[test]
+fn mirror_tab_and_enter_move_from_the_curves_to_the_line_field() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -30], [0, 30]], "construction": true, "ids": ["axis"]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [10, 0], "radius": 3})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "sketch.mirror"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0);
+    h.step(&json!({"key": "Tab"})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1, "Tab goes on to the mirror line");
+    h.step(&json!({"key": "Tab", "shift": true})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "Shift+Tab goes back to the curves");
+    h.step(&json!({"click": {"world": [13, 0, 0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "the circle is picked into the curves");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let d = h.app.dialog.as_ref().expect("Enter with the line still empty keeps the window open");
+    assert_eq!(d.active, 1, "Enter goes on to the empty mirror line");
+    h.step(&json!({"click": {"world": [0, 25, 0]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let state = h.app.session.model.state();
+    let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sketch.curves.len(), 3, "the circle is mirrored");
+}
+
 /// #11700: with circles preselected, Mirror opens on the empty Mirror line. A further circle
 /// clicked then joins the Entities (the line field refuses it), so every selected circle is
 /// mirrored instead of the last one being dropped without a word; the line is still picked next.

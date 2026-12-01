@@ -58,7 +58,7 @@ pub use exchange::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWrit
 pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
 pub use held::{
     EdgeExact, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldMesh, HeldPlane, HeldRegion, HeldShell,
-    HeldSurface, HeldTopology, StoredBody,
+    HeldSurface, HeldTopology, StoredBody, Validity,
 };
 pub use hole_stacks::{HoleStacks, HoleStacksRefused};
 pub use mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};

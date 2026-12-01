@@ -626,6 +626,8 @@ pub(crate) fn prepare_with_metadata(
         warnings
             .push("Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections.");
     }
+    // Live plugin screens show their pictures in a ray-traced image; the raster executor takes no maps.
+    let textures = if input.integrator == Integrator::Raytrace { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
     let request = ImageRequest {
         studio_weights: validate_studio_weights(input.studio_weights, command)?,
         environment: None,
@@ -904,6 +906,15 @@ fn prepare_progressive(
     if !host.is_available() {
         return Err(bad(command, "image host is unavailable"));
     }
+    let textures = super::textures::capture_with_resources_and_filtering(
+        &scene,
+        &input.raytrace.textures,
+        Some(&s.doc.render.texture_resources),
+        command,
+        input.texture_filtering,
+    )?;
+    // Live plugin screens show their pictures in a progressive (path traced) image.
+    let textures = if input.progressive { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
     let request = ImageRequest {
         studio_weights: validate_studio_weights(input.studio_weights, command)?,
         integrator: Default::default(),
@@ -914,13 +925,7 @@ fn prepare_progressive(
         height: settings.height,
         background: settings.background,
         transparent_background: input.transparent_background,
-        textures: super::textures::capture_with_resources_and_filtering(
-            &scene,
-            &input.raytrace.textures,
-            Some(&s.doc.render.texture_resources),
-            command,
-            input.texture_filtering,
-        )?,
+        textures,
     };
     let refraction = input.progressive && scene.has_transmission();
     let mut submission = host.prepare_submission_with_metadata(scene, request, options, None, cancel.clone(), retained).map_err(job_error)?;

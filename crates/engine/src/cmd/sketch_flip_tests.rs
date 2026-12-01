@@ -1,8 +1,9 @@
 //! `sketch.create` `flip`: a sketch on a plane seen from its other side (#1586). Without it a
 //! sketch keeps the plane's own side, and older designs open, rebuild and save as before.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Plane, Vec2, Vec3};
+use solidcraft_derive::json;
 use solidcraft_doc::{FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
 
