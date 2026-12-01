@@ -22,6 +22,12 @@ pub struct FaceAnchor {
     /// Origin and x direction in the exact canonical face plane's coordinates.
     pub coordinates: [f64; 2],
     pub x_axis: [f64; 2],
+    /// The frame of a face named by its history ([`crate::config::FaceCertificate::Lineage`])
+    /// takes the in-place Moves of its body too, as 0.52 and 0.53 measured it (formats 75 and 76,
+    /// T-2073). Such an anchor of those designs gets it as they open, so it stays where it was
+    /// drawn; a new anchor never has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved_frame: bool,
 }
 
 impl FaceAnchor {
@@ -433,7 +439,7 @@ impl Document {
             }
             match plane {
                 PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved } => {
-                    let found = match doc.resolve_face_anchor_noted(anchor, author, state, Some(saved)) {
+                    let found = match doc.resolve_face_anchor_saved(anchor, author, state, Some(saved)) {
                         Ok(found) => found,
                         Err(error) => doc.old_cap_plane(anchor, name.as_deref(), *at, saved, state).ok_or(error)?,
                     };
@@ -482,7 +488,7 @@ impl Document {
     ) -> Result<FaceAnchor> {
         let target = self.flat_face_target(body, index)?;
         let source = self
-            .anchor_face_plane(body, index, target.certificate.as_ref())
+            .anchor_face_plane(body, index, target.certificate.as_ref(), false)
             .ok_or_else(|| DocError::Invalid("this face has no exact planar source; choose a fixed plane instead".into()))?;
         let mut anchor = FaceAnchor {
             target,
@@ -492,6 +498,7 @@ impl Document {
             placement: None,
             coordinates: [0., 0.],
             x_axis: [1., 0.],
+            moved_frame: false,
         };
         let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &source)?;
         if picked.normal().dot(canonical.normal()) < 1. - 1e-7 || (picked.origin - canonical.origin).dot(canonical.normal()).abs() > 1e-7 {
@@ -662,23 +669,51 @@ impl Document {
     fn anchor_canonical_plane(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Option<Plane> {
         let body = self.anchored_body(state, &anchor.target)?;
         let (indices, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
-        let plane = self.anchor_face_plane(body, *indices.first()?, anchor.target.certificate.as_ref())?;
+        let plane = self.anchor_face_plane(body, *indices.first()?, anchor.target.certificate.as_ref(), anchor.moved_frame)?;
         map_plane(&anchor.source_to_author(self, author, body).ok()?, &plane).ok()
     }
 
     pub fn resolve_face_anchor(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Result<Plane> {
-        self.resolve_face_anchor_noted(anchor, author, state, None).map(|(plane, _)| plane)
+        self.resolve_face_anchor_saved(anchor, author, state, None).map(|(plane, _)| plane)
     }
 
     /// [`Document::resolve_face_anchor`] with the note of an attachment found by fallback
-    /// ([`Document::anchored_face_indices`]). With `facing`, the sketch's saved plane in the
-    /// author's frame, a history name that now finds pieces of both caps of an offset extrude
-    /// keeps the cap that faces the way the sketch does ([`Document::lineage_cap_end_at`]).
-    pub fn resolve_face_anchor_noted(
+    /// ([`Document::anchored_face_indices`]), for an attachment the design saved with the plane
+    /// it resolved to, `saved`. An attachment a 0.52 or 0.53 design saved
+    /// ([`FaceAnchor::moved_frame`]) may have been drawn in either frame, since those releases
+    /// opened older designs too: the frame with the body's Moves is taken only when it puts the
+    /// sketch nearer where the design saved it than the frame without them (T-2073, T-3665).
+    /// Without a saved plane, such an attachment keeps the frame with the Moves.
+    pub fn resolve_face_anchor_saved(
         &self,
         anchor: &FaceAnchor,
         author: u64,
         state: &ModelState,
+        saved: Option<&Plane>,
+    ) -> Result<(Plane, Option<String>)> {
+        if !anchor.moved_frame {
+            return self.resolve_face_anchor_noted(anchor, author, state, false, saved);
+        }
+        let moved = self.resolve_face_anchor_noted(anchor, author, state, true, saved)?;
+        let Some(saved) = saved else { return Ok(moved) };
+        let off = |p: &Plane| (p.origin - saved.origin).len() + (p.x - saved.x).len() * (1. + saved.origin.len());
+        match self.resolve_face_anchor_noted(anchor, author, state, false, Some(saved)) {
+            Ok(plain) if off(&plain.0) <= off(&moved.0) => Ok(plain),
+            _ => Ok(moved),
+        }
+    }
+
+    /// The attachment's plane, with the note of an attachment found by fallback
+    /// ([`Document::anchored_face_indices`]); its face's frame takes the body's in-place Moves
+    /// when `moved`. With `facing`, the sketch's saved plane in the author's frame, a history name
+    /// that now finds pieces of both caps of an offset extrude keeps the cap that faces the way the
+    /// sketch does ([`Document::lineage_cap_end_at`]).
+    fn resolve_face_anchor_noted(
+        &self,
+        anchor: &FaceAnchor,
+        author: u64,
+        state: &ModelState,
+        moved: bool,
         facing: Option<&Plane>,
     ) -> Result<(Plane, Option<String>)> {
         anchor.validate()?;
@@ -700,11 +735,11 @@ impl Document {
         let first = indices.first().copied().ok_or_else(|| DocError::Unknown("attached face no longer exists".into()))?;
         let certificate = anchor.target.certificate.as_ref();
         let plane = self
-            .anchor_face_plane(body, first, certificate)
+            .anchor_face_plane(body, first, certificate, moved)
             .ok_or_else(|| DocError::Invalid("attached face no longer has an exact planar source".into()))?;
         for index in indices.iter().skip(1) {
             let other = self
-                .anchor_face_plane(body, *index, certificate)
+                .anchor_face_plane(body, *index, certificate, moved)
                 .ok_or_else(|| DocError::Invalid("attached face pieces are not exactly planar".into()))?;
             if plane.normal().dot(other.normal()) < 1. - 1e-8 || (other.origin - plane.origin).dot(plane.normal()).abs() > 1e-7 {
                 return Err(DocError::Invalid("attached face pieces no longer share one oriented plane".into()));
@@ -850,8 +885,11 @@ impl Document {
 
 pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
     let fields = value.as_object().ok_or_else(|| DocError::Invalid("face anchor must be an object".into()))?;
-    if !(6..=7).contains(&fields.len())
-        || fields.keys().any(|key| !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis"].contains(&key.as_str()))
+    if !(6..=8).contains(&fields.len())
+        || fields
+            .keys()
+            .any(|key| !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis", "moved_frame"].contains(&key.as_str()))
+        || fields.get("moved_frame").is_some_and(|moved| !moved.is_boolean())
     {
         return Err(DocError::Invalid("unknown or missing face anchor fields".into()));
     }

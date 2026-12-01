@@ -3848,3 +3848,101 @@ fn a_degree_one_piece_extended_tangent_by_twenty_and_an_ulp_has_exact_knots_and_
         assert!(row.iter().all(|p| p[0] == x && p[1] == y), "{:?}", g.rows);
     }
 }
+
+#[test]
+fn swapped_blend_extends_along_spine_and_all_sides() {
+    let (kk, pb) = round_blend(1, true);
+    let net = pb.net().gw_nurb().unwrap();
+    // Build an equivalent ProceduralBlend with swapped (u, v): s along v, t along u.
+    let cpts = net.cpts();
+    let nu = cpts.len();
+    let nv = cpts[0].len();
+    let swapped_cpts: Vec<Vec<CPoint>> = (0..nv)
+        .map(|iv| (0..nu).map(|iu| cpts[iu][iv]).collect())
+        .collect();
+    let swapped_nurb = crate::nurbs::srf_basic::Surface::new(
+        swapped_cpts,
+        net.q(),
+        net.p(),
+        net.v_knots().to_vec(),
+        net.u_knots().to_vec(),
+    )
+    .unwrap();
+    let (a, b, _) = pb.definition_map();
+    let mut def = pb.definition().clone();
+    def.swapped = true;
+    def.map_a = a;
+    def.map_b = b;
+    let mut swapped_pb = ProceduralBlend {
+        net: BSplineSurface::from_gw_nurb(&swapped_nurb),
+        def,
+    };
+    swapped_pb.renew();
+    let s = Surface::from(swapped_pb.clone());
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+
+    // Spine extension along VMax matches the unswapped UMax extension.
+    let e = s
+        .extended_by_distance(&kk, &d0, BoxSide::VMax, Continuity::Tangent, 3.0)
+        .unwrap()
+        .expect("extended along swapped spine");
+    meets(&e, 3.0);
+    let SurfaceKind::ProceduralBlend(out) = e.surface.kind() else {
+        panic!("not a blend: {:?}", e.surface.kind());
+    };
+    let d = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    assert!((d.max().y - 1.3).abs() < 1e-6, "{d:?}");
+    assert!(out.bound() >= swapped_pb.bound() && out.bound() < 1e-6);
+
+    // Extending spine + section sides extends spine sides (VMax) before section sides (UMin/UMax);
+    // VMin sits at the supports' x = 0 boundary so cannot extend further.
+    let all = s
+        .extended_sides(
+            &kk,
+            &[BoxSide::VMax, BoxSide::UMin, BoxSide::UMax],
+            Continuity::Natural,
+            1.0,
+        )
+        .unwrap();
+    assert!(matches!(
+        all.sides[BoxSide::VMax as usize],
+        SideExtension::Extended(_)
+    ));
+    assert!(matches!(
+        all.sides[BoxSide::UMin as usize],
+        SideExtension::Extended(_)
+    ));
+    assert!(matches!(
+        all.sides[BoxSide::UMax as usize],
+        SideExtension::Extended(_)
+    ));
+
+    // Also test reversed t (map_a[1] = 1, map_b[1] = -1) on the swapped blend.
+    let rev_cpts: Vec<Vec<CPoint>> = (0..nv)
+        .map(|iv| (0..nu).map(|iu| cpts[iu][nv - 1 - iv]).collect())
+        .collect();
+    let rev_nurb = crate::nurbs::srf_basic::Surface::new(
+        rev_cpts,
+        net.q(),
+        net.p(),
+        net.v_knots().to_vec(),
+        net.u_knots().to_vec(),
+    )
+    .unwrap();
+    let mut def_rev = pb.definition().clone();
+    def_rev.swapped = true;
+    def_rev.map_a = [a[0], 1.0];
+    def_rev.map_b = [b[0], -1.0];
+    let mut rev_pb = ProceduralBlend {
+        net: BSplineSurface::from_gw_nurb(&rev_nurb),
+        def: def_rev,
+    };
+    rev_pb.renew();
+    let s_rev = Surface::from(rev_pb);
+    let d_rev = s_rev.natural_uv_domain_with_nurb(&kk).unwrap();
+    let e_rev = s_rev
+        .extended_by_distance(&kk, &d_rev, BoxSide::VMax, Continuity::Natural, 2.0)
+        .unwrap()
+        .expect("extended reversed-t swapped spine");
+    meets(&e_rev, 2.0);
+}

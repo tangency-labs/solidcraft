@@ -3995,7 +3995,8 @@ fn the_chain_is_taken_off_a_seam_only_where_the_round_has_no_whole_section_there
 /// same ends.
 #[test]
 fn a_seam_turned_off_the_chain_and_back_leaves_the_body_as_it_was() {
-    use solidcore::blend::blend_corner::rollover::{chain_off_seams, seams_back};
+    use solidcore::blend::blend_corner::rollover::chain_off_seams;
+    use solidcore::blend::chain_seams::seams_back;
     fixes();
     let b = tube_with_fin(-0.62);
     let volume = b.volume(1e-9).unwrap();

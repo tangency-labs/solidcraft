@@ -155,6 +155,11 @@ impl State {
     pub(crate) fn install(&mut self, rs: &egui_wgpu::RenderState) {
         *self = Self { render: Some(rs.clone()), ..Self::default() };
     }
+
+    /// The window's GPU, once the window has one.
+    pub(crate) fn render_state(&self) -> Option<&egui_wgpu::RenderState> {
+        self.render.as_ref()
+    }
 }
 
 /// The folder of the turned-on plugin that offers background `key`, if one is installed.
@@ -683,7 +688,7 @@ fn build(rs: &egui_wgpu::RenderState, key: &str, loaded: Loaded) -> Result<Activ
     })
 }
 
-fn make_pipeline(
+pub(crate) fn make_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
