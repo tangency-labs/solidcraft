@@ -53,6 +53,7 @@
     (import "__PACKAGE__/design@__VERSION__" "write" (func $write (;1;) (type 1) (param i32 i32 i32)))
     (memory (;0;) 1)
     (global $heap (;0;) (mut i32) i32.const 8192)
+    (global $n (mut i32) i32.const 0)
     (export "memory" (memory 0))
     (export "cabi_realloc" (func $realloc))
     (export "__PACKAGE__/importer@__VERSION__#import-file" (func $import))
@@ -70,7 +71,6 @@
       local.get $at
     )
     (func $import (;3;) (type 3) (param i32 i32 i32 i32 i64 i32 i32) (result i32)
-      (local $n i32)
       i32.const 0
       i32.const 0
       i64.const 0
@@ -91,12 +91,13 @@
       i32.eq
       if ;; label = @1
         i32.const 20000000
-        local.set $n
+        global.set $n
         loop $work
-          local.get $n
+          global.get $n
           i32.const 1
           i32.sub
-          local.tee $n
+          global.set $n
+          global.get $n
           br_if $work
         end
       end
