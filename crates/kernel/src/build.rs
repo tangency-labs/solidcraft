@@ -1668,6 +1668,12 @@ impl PathSeg {
             .collect()
     }
 
+    /// Which segment of `path` holds the point nearest `q`, and how far (0…1) along it: the one
+    /// search a sweep uses to start where its profile is. `None` for no segments.
+    pub fn nearest(path: &[PathSeg], q: Vec3) -> Option<(usize, f64)> {
+        crate::smlib_sweeps::nearest_on_chain(path, q)
+    }
+
     /// The unit normal of a plane the whole path lies in, within `tol` radians: the axis of its
     /// first arc, or else the turn between its first two directions of travel that are not
     /// parallel, checked against every segment over its whole length: a line's direction, an

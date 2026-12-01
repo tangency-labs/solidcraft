@@ -185,7 +185,13 @@ While drawing or dragging a sketch point:
 |---|---|
 | Ctrl/Cmd or Alt/Option (default) | suppress auto-snap for that gesture |
 | Shift | prefer a line midpoint when targeting (skips a curve-curve crossing) |
-| Shift, while drawing a Two-Point or Center Rectangle | make the rectangle a square: the second corner moves to the larger of the two distances, and the sketch gets an Equal constraint between two sides, so one dimension defines it; off by default, turn it on in Preferences › Sketch |
+| Shift, while drawing a Two-Point, Center, Rounded or 3-Point Rectangle | draw a square and keep adjacent straight sides equal; enable in Preferences › Sketch (off by default) |
+
+Two-Point and Rounded Rectangles use the larger cursor extent. Center Rectangles use twice
+the larger center-to-corner offset. 3-Point Rectangles keep the first edge's length.
+
+With one size typed while holding Shift, Two-Point, Center and Rounded Rectangles stay square
+after release. Two typed sizes override the square action.
 
 Change the snap-suppress chord in Preferences › Sketch. Selection still uses Shift and
 Ctrl/Cmd to add or toggle (Preferences › Selection can make Shift add-only).

@@ -27,20 +27,23 @@ use std::f64::consts::PI;
 
 use solidcore::boolean::api_brep as kboolean;
 use solidcore::curve::arc::{self, ArcDefinition};
-use solidcore::curve::curve::{Curve as KCurve, CurveKind};
+use solidcore::curve::curve::{compute_crvs_normal, Curve as KCurve, CurveKind};
 use solidcore::curve::from_parameters::record_of;
 use solidcore::curve::line::Line;
 use solidcore::curve::path::{self, PathDoubt, PathPiece, PathShape, PathTolerances};
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::extent1d::Extent1d;
-use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT};
+use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT, ZONE_TOL_3D};
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::math::Transform;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
-use solidcore::nurbs::b_spline_surface::BSplineSurface;
+use solidcore::nurbs::b_spline_surface::{
+    BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
+use solidcore::primitive::primitive_creation::p3::join_collinear_path_lines;
 use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
 use solidcore::surface::surface::p4::NoObject;
@@ -55,6 +58,7 @@ use solidcore::sweep::api_surfaces::{
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
+use solidcore::sweep::point_dome::dome_wall_net;
 use solidcore::sweep::screw;
 use solidcore::sweep::segments::{
     build_faces, line_placements, section_past_corner, sweep_along_segments,
@@ -1027,7 +1031,10 @@ fn bspline(c: &KCurve) -> solidcore::Result<Option<BSplineCurve>> {
 }
 
 /// A path of end-to-end curves as one B-spline (the curve sweep takes one curve); `None` for a
-/// curve with no B-spline form. The kernel's error of the join is returned as it is.
+/// curve with no B-spline form. Each run of collinear lines is joined into one line first
+/// ([`join_collinear_path_lines`]), so the walls swept along it have no hidden knot. The run is
+/// that line to `ZONE_TOL_3D`, the brep tolerance the curve sweep joins a profile's collinear
+/// lines to. The kernel's error of the join is returned as it is.
 fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
     let mut parts = Vec::new();
     for c in path {
@@ -1036,6 +1043,7 @@ fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
         };
         parts.push(b);
     }
+    let mut parts = join_collinear_path_lines(&parts, ZONE_TOL_3D)?;
     if parts.len() == 1 {
         return Ok(parts.pop());
     }
@@ -2176,6 +2184,93 @@ pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Body> {
                         called(create_face_from_surface(k, b, Some(surface), &bx, fenv))?;
                     }
                 }
+            }
+            Ok(())
+        });
+        if let Err(e) = built {
+            return Ok(Err(e));
+        }
+        if let Err(e) = stitch_and_orient(k, &mut b, &StitchAndOrientOptions::default()) {
+            return Ok(Err(status(e)));
+        }
+        b.refresh_cached_topology();
+        finish_closed(k, b, Expect::SOLID)
+    })
+}
+
+/// A loft from the planar `section` (one closed loop of curves, in order) to `apex` (off the
+/// section's plane) that closes in a dome instead of a point: the base on the section's own
+/// curves, and on each curve one wall, a rational surface of degree 2 from the curve to the apex
+/// (to a curve of no length there, the wall's pole), its face the surface's whole box; stitched
+/// and oriented.
+///
+/// With `n` the section's unit normal and `F` the apex's foot on the section's plane, the walls
+/// are `S(u, t) = F + cos t (C(u) - F) + sin t (apex - F)` for `t` from 0 to a quarter turn: a
+/// quarter ellipse from each point `C(u)` of the section to the apex, as the rational quadratic
+/// through `C(u)`, `C(u) + (apex - F)` and the apex with weights 1, cos 45° and 1 (times the
+/// curve's own). So the walls leave the section square to its plane, and reach the apex tangent
+/// to the plane through it parallel to the section's: `dS/dt` there is `F - C(u)`, which has no
+/// part along `n`. The section at height `z` of `h = |apex - F|` is the base scaled about the
+/// apex's foot by `sqrt(1 - (z / h)^2)`, so the volume is 2/3 of the base's area times `h`,
+/// wherever the foot lies; a circle to a point its radius above its centre is a hemisphere.
+///
+/// # Errors
+/// [`Error::Argument`] for a section that is not one closed loop of lines, arcs and splines, or
+/// an apex not proved off its plane; the kernel's status; [`Error::Empty`], [`Error::NotSolid`].
+pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> {
+    if !coord_ok(&apex) {
+        return Err(Error::Argument);
+    }
+    making("loft_to_point_tangent", |k| {
+        let made = parsed!(parse(k, section));
+        let curves = &made.curves;
+        if curves.is_empty() || !path::closed_loop(k, curves, 1e-6)?.is_yes() {
+            return Ok(Err(Error::Argument));
+        }
+        let top: Point3 = v3(apex);
+        match path::point_off_plane_of(k, curves, top, 1e-9) {
+            Ok(v) if v.is_yes() => {}
+            _ => return Ok(Err(Error::Argument)),
+        }
+        let Some((_, normal)) = compute_crvs_normal(k, curves)?.length_and_unit() else {
+            return Ok(Err(Error::Argument));
+        };
+        // Each curve's wall: its control points, the same lifted into the apex's plane, and the
+        // apex, with the quarter ellipse's weights across.
+        let mut walls = Vec::new();
+        for c in curves {
+            let Some(base) = bspline(c)? else {
+                return Ok(Err(Error::Argument));
+            };
+            let base = base.canonical()?;
+            let (points, weights) = dome_wall_net(&base.control_points, &base.weights, normal, top);
+            walls.push((base, points, weights));
+        }
+        let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+        let region = b.infinite_region();
+        let tol = 1e-6;
+        let built = build_faces(&mut b, |b, fenv| -> Out<()> {
+            // the base, on the section's own curves
+            called(create_planar_face_with_3d_curves(
+                k, b, region, curves, tol, fenv,
+            ))?;
+            for (base, points, weights) in &walls {
+                let wall = called(BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: base.degree,
+                    v_degree: 2,
+                    control_points: points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &base.knot_multiplicities,
+                    v_multiplicities: &[3, 3],
+                    u_knots: &base.knots,
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: Some(weights),
+                    uv_domain: None,
+                }))?;
+                let surface = Surface::from(wall);
+                let domain = called(surface.natural_uv_domain_with_nurb(k))?;
+                called(create_face_from_surface(k, b, Some(surface), &domain, fenv))?;
             }
             Ok(())
         });

@@ -132,7 +132,7 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     let Some(e) = record.edges.get(edge) else { return vec![edge] };
     let faces = Faces::new(record, surface_tol(b));
     let keep = b.split_keep();
-    if !is_piece(&faces, e, &faces_of(e)) || (!keep.is_empty() && on_split_line(&edge_points(record, edge as u32), keep)) {
+    if !gathers(&faces, keep, edge, e) {
         return vec![edge];
     }
     let mut out = vec![edge];
@@ -144,7 +144,8 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
             if out.len() >= MAX_PIECES {
                 break;
             }
-            if let Some(next) = runs_on(&faces, keep, a, v)
+            let at_v = record.edges.iter().enumerate().filter(|(_, other)| other.vertices.contains(&v)).map(|(i, _)| i);
+            if let Some(next) = runs_on(&faces, keep, a, v, at_v)
                 && !out.contains(&next)
             {
                 out.push(next);
@@ -155,6 +156,64 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     out
 }
 
+/// The record vertices, sorted, where one piece of an edge runs on into the next as
+/// [`whole_edge`] joins them: inside the one edge the user sees, no corner of it, as where a
+/// ball's seam ends on a slot's arc (#18508). Picks, vertex markers and an edge's snap points
+/// leave them out ([`RunningOn`]), so a point is a vertex everywhere or nowhere. Reads the
+/// record only; each vertex is asked about the edges that end on it.
+pub fn running_on_vertices(b: &Body) -> Vec<u32> {
+    let record = b.record();
+    let faces = Faces::new(record, surface_tol(b));
+    let keep = b.split_keep();
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); record.vertices.len()];
+    for (i, e) in record.edges.iter().enumerate() {
+        for v in e.vertices {
+            if let Some(edges) = at.get_mut(v as usize)
+                && !edges.contains(&i)
+            {
+                edges.push(i);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (v, edges) in (0u32..).zip(&at) {
+        let joins = |a: usize| {
+            record.edges.get(a).is_some_and(|e| gathers(&faces, keep, a, e)) && runs_on(&faces, keep, a, v, edges.iter().copied()).is_some()
+        };
+        if edges.len() >= 2 && edges.iter().any(|&a| joins(a)) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Per record edge, which of its ends (`[start, end]`, as `Edge::vertices`) are
+/// [`running_on_vertices`]: where a pick or a vertex marker finds no vertex, though two pieces
+/// of one edge end there. A display edge is the record's edge of its index, its polyline from
+/// start to end.
+#[derive(Clone, Debug, Default)]
+pub struct RunningOn(Vec<[bool; 2]>);
+
+impl RunningOn {
+    /// Body `b`'s.
+    pub fn of(b: &Body) -> Self {
+        let inside = running_on_vertices(b);
+        Self(b.record().edges.iter().map(|e| e.vertices.map(|v| inside.binary_search(&v).is_ok())).collect())
+    }
+
+    /// Does edge `edge` run on into another piece of one edge at its start (`end` 0, its
+    /// polyline's first point) or its end (1, the last)? No for an edge the body does not have.
+    pub fn at(&self, edge: usize, end: usize) -> bool {
+        self.0.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
+    }
+}
+
+/// Does [`whole_edge`] gather edge `a` (`e`) with other pieces: a piece of a longer edge
+/// ([`is_piece`]), not on a line a face was split along on purpose?
+fn gathers(faces: &Faces, keep: &[Vec<Vec3>], a: usize, e: &Edge) -> bool {
+    is_piece(faces, e, &faces_of(e)) && (keep.is_empty() || !on_split_line(&edge_points(faces.record, a as u32), keep))
+}
+
 /// Can edge `e` (separating `fs`) be a piece of a longer edge: between two faces, not a seam?
 fn is_piece(faces: &Faces, e: &Edge, fs: &[usize]) -> bool {
     fs.len() == 2 && e.vertices[0] != e.vertices[1] && !is_seam(faces, e, fs)
@@ -162,12 +221,13 @@ fn is_piece(faces: &Faces, e: &Edge, fs: &[usize]) -> bool {
 
 /// The edge that edge `a` runs on into through its end vertex `v`, as [`whole_edge`] joins them.
 /// `keep` holds the lines faces were split along on purpose ([`Body::split_keep`]): an edge on
-/// one is authored, never a seam.
-fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32) -> Option<usize> {
+/// one is authored, never a seam. `at_v` holds the edges that end on `v` (more do no harm).
+fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoIterator<Item = usize>) -> Option<usize> {
     let record = faces.record;
     let fa = faces_of(record.edges.get(a)?);
     let mut next: Option<(usize, Vec<usize>)> = None;
-    for (i, other) in record.edges.iter().enumerate() {
+    for i in at_v {
+        let Some(other) = record.edges.get(i) else { continue };
         if i == a || !other.vertices.contains(&v) {
             continue;
         }
@@ -424,6 +484,16 @@ fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool)
     Some((a, *o, *r, !*convex))
 }
 
+/// Face `face` of a body another kernel holds as a cylinder, as [`cylinder_of`] reads a record's
+/// (the same axis direction): the cylinder its kernel gives, its extent and side read from
+/// `mesh`. `None` when the face is not a cylinder.
+fn held_cylinder(b: &Body, mesh: &Mesh, face: u32) -> Option<CylinderFace> {
+    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face as usize)? else { return None };
+    let a = axis.vec();
+    let axis = if a.x + a.y * 1e-3 + a.z * 1e-6 < 0.0 { (-a).unit()? } else { axis };
+    Some(cylinder_extent(mesh, face, axis, origin, radius))
+}
+
 /// The cylinder at an indexed face bounded by circular rims normal to its axis.
 pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
     let Surf::Cylinder { o, a, r, convex } = surf_of(b.record(), face)? else { return None };
@@ -454,7 +524,10 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     if nearest > size * 0.05 {
         return None;
     }
-    let faces = Faces::new(b.record(), (size * 1e-4).max(1e-6) * 10.0);
+    // A body another kernel holds: each face's cylinder as its kernel gives it, its side read
+    // from the mesh's normals (`cylinder_extent`), reading no record.
+    let held = b.held_body().is_some();
+    let faces = (!held).then(|| Faces::new(b.record(), (size * 1e-4).max(1e-6) * 10.0));
     // The facets of a curved face lie off it by up to the mesh's tolerance, so the triangle
     // nearest a point on a hole's wall can be one of the face round its rim (they share the
     // rim's points; in a thin plate the wall is a few long facets). Of the faces within that
@@ -466,11 +539,14 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let eps = (size * 1e-12).max(1e-12);
     let mut best: Option<(f64, Option<CylinderFace>)> = None;
     for (face, d) in candidates {
-        let (off, cyl) = match cylinder_of(&faces, face as usize) {
-            Some((axis, o, r, internal)) => {
-                let c = CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) };
-                (d.min(c.off(p)), Some(c))
+        let cylinder = match &faces {
+            Some(faces) => {
+                cylinder_of(faces, face as usize).map(|(axis, o, r, internal)| CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) })
             }
+            None => held_cylinder(b, &mesh, face),
+        };
+        let (off, cyl) = match cylinder {
+            Some(c) => (d.min(c.off(p)), Some(c)),
             None => (d, None),
         };
         if best.as_ref().is_none_or(|(bo, best_cyl)| off < *bo - eps || ((off - *bo).abs() <= eps && best_cyl.is_none() && cyl.is_some())) {
