@@ -962,7 +962,8 @@ pub fn rectangle_three_point(
     let far_b = [bx + ox, by + oy];
     let far_a = [ax + ox, ay + oy];
     let corners = [a, b, far_b, far_a];
-    (corners.iter().flatten().all(|v| v.is_finite()) && far_b != b && far_a != a).then_some(corners)
+    (corners.iter().flatten().all(|v| v.is_finite()) && far_b != b && far_a != a && far_b != far_a)
+        .then_some(corners)
 }
 
 /// Not upstream: how a rectangle `aspect` (height over width) times as high as wide fits a frame
@@ -1840,6 +1841,10 @@ mod tests {
                 [-f64::MAX, f64::MAX],
                 true
             ),
+            None
+        );
+        assert_eq!(
+            rectangle_three_point([0.0, 0.0], [1.0, 1.0], [-1e20, 1e20], false),
             None
         );
     }

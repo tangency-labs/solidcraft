@@ -1145,8 +1145,9 @@ Center rectangles use twice the larger center-to-corner offset for their side le
 Three-point rectangles keep the first edge and use the third point to choose the side.
 Rounded rectangles square the outline before checking the radius. Referenced points and
 expression coordinates retain their constraints; incompatible constraints fail atomically.
-Two-point and center rectangles also accept `rotatable: true`. Combine this with `equal: true`
-to keep the sides equal while allowing the square to turn.
+Two-point and center rectangles also accept `rotatable: true`, which keeps only the bottom side
+horizontal instead of locking all four sides to the axes. Combine this with `equal: true` to
+keep the sides equal; delete that single Horizontal constraint to let the square turn.
 
 The interactive tools use the existing Shift action when `sketch_square_rectangles` is enabled.
 For Two-Point, Center and Rounded Rectangles, typing one width or height while holding Shift
