@@ -103,6 +103,7 @@ impl ParasolidSourceModel {
     pub fn summary(&self) -> ParasolidSourceSummary {
         ParasolidSourceSummary {
             schema_key: self.header.schema_key().to_owned(),
+            schema_basis: self.schema_basis,
             modeller_version: self.header.modeller_version().to_owned(),
             complete: self.brep.complete,
             topology_valid: self.brep.topology.valid,
@@ -122,6 +123,8 @@ impl ParasolidSourceModel {
 pub struct ParasolidSourceSummary {
     /// Internal schema key.
     pub schema_key: String,
+    /// Source of the schema layouts used by the parser.
+    pub schema_basis: ParasolidSchemaBasis,
     /// Writer/modeller version string.
     pub modeller_version: String,
     /// False when the source mapper retained unsupported geometry or mapping losses.
