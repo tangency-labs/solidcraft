@@ -482,13 +482,6 @@ pub(crate) fn mate_workspace(app: &SolveApp, ui: &mut egui::Ui, dialog: &mut Dia
     {
         command = Some("assembly.constraint.create");
     }
-    let mut joint = |label: &str, key: &str, limited: bool| {
-        if ui.button(tr(label)).clicked() {
-            command = Some("joint.create");
-            kind = TYPES.iter().position(|value| *value == key);
-            limits = limited;
-        }
-    };
     match selected {
         MateGroup::Standard => {
             if ui.button(tr("ui.mate_lock_in_place")).clicked() {
@@ -501,23 +494,36 @@ pub(crate) fn mate_workspace(app: &SolveApp, ui: &mut egui::Ui, dialog: &mut Dia
             }
         }
         MateGroup::Advanced => {
-            joint("ui.mate_limit_angle", "revolute", true);
-            joint("ui.mate_limit_distance", "slider", true);
-            if ui.button(solidcraft_ui_text::tr_label("Motion Link")).clicked() {
+            if ui.button(tr("ui.mate_limit_angle")).clicked() {
+                command = Some("joint.create");
+                kind = TYPES.iter().position(|value| *value == "revolute");
+                limits = true;
+            } else if ui.button(tr("ui.mate_limit_distance")).clicked() {
+                command = Some("joint.create");
+                kind = TYPES.iter().position(|value| *value == "slider");
+                limits = true;
+            } else if ui.button(solidcraft_ui_text::tr_label("Motion Link")).clicked() {
                 command = Some("joint.motion_link");
             }
         }
         MateGroup::Mechanical => {
-            joint("ui.mate_hinge", "revolute", false);
-            joint("ui.mate_pin_slot", "pin_slot", false);
-            for (id, label) in [
-                ("joint.gear", "Gear"),
-                ("joint.rack_pinion", "Rack and Pinion"),
-                ("joint.screw", "Screw"),
-                ("joint.cam", "Cam"),
-            ] {
-                if ui.button(solidcraft_ui_text::tr_label(label)).clicked() {
-                    command = Some(id);
+            if ui.button(tr("ui.mate_hinge")).clicked() {
+                command = Some("joint.create");
+                kind = TYPES.iter().position(|value| *value == "revolute");
+            } else if ui.button(tr("ui.mate_pin_slot")).clicked() {
+                command = Some("joint.create");
+                kind = TYPES.iter().position(|value| *value == "pin_slot");
+            } else {
+                for (id, label) in [
+                    ("joint.gear", "Gear"),
+                    ("joint.rack_pinion", "Rack and Pinion"),
+                    ("joint.screw", "Screw"),
+                    ("joint.cam", "Cam"),
+                ] {
+                    if ui.button(solidcraft_ui_text::tr_label(label)).clicked() {
+                        command = Some(id);
+                        break;
+                    }
                 }
             }
         }
