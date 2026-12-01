@@ -876,6 +876,79 @@ fn loft_and_sweep() {
 }
 
 #[test]
+fn sweep_pipe_along_contiguous_tangent_3d_arcs_in_different_planes() {
+    let round6 = |v: Vec3| Vec3::new((v.x * 1e6).round() / 1e6, (v.y * 1e6).round() / 1e6, (v.z * 1e6).round() / 1e6);
+    let arc_from_3 = |a: Vec3, mid: Vec3, b: Vec3| -> PathSeg {
+        let (vb, vc) = (mid - a, b - a);
+        let n = vb.cross(vc);
+        let axis = n.normalized().unwrap();
+        let center = a + (n.cross(vb) * vc.len2() + vc.cross(n) * vb.len2()) * (0.5 / n.len2());
+        let (u, v) = (a - center, b - center);
+        let mut angle = u.cross(v).dot(axis).atan2(u.dot(v));
+        if angle <= 0.0 {
+            angle += std::f64::consts::TAU;
+        }
+        PathSeg::Arc { a, center, axis, angle }
+    };
+
+    let bend_r = 50.0_f64;
+    let pipe_r = 3.0_f64;
+    let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, pipe_r), holes: vec![] };
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let ang1 = 53.0_f64.to_radians();
+    let ang2 = 60.0_f64.to_radians();
+    let ang3 = 45.0_f64.to_radians();
+
+    // Case 1: three directly contiguous exact tangent 3D arcs in perpendicular planes.
+    let p1_end = Vec3::new(bend_r * ang1.sin(), bend_r * (1.0 - ang1.cos()), 0.0);
+    let t1 = Vec3::new(ang1.cos(), ang1.sin(), 0.0);
+    let n2 = Vec3::Z;
+    let axis2 = t1.cross(n2);
+    let p2_end = p1_end + t1 * (bend_r * ang2.sin()) + n2 * (bend_r * (1.0 - ang2.cos()));
+    let t2 = t1 * ang2.cos() + n2 * ang2.sin();
+    let n3 = Vec3::new(-ang1.sin(), ang1.cos(), 0.0);
+    let axis3 = t2.cross(n3);
+    let exact_arcs = [
+        PathSeg::Arc { a: Vec3::ZERO, center: Vec3::new(0.0, bend_r, 0.0), axis: Vec3::Z, angle: ang1 },
+        PathSeg::Arc { a: p1_end, center: p1_end + n2 * bend_r, axis: axis2, angle: ang2 },
+        PathSeg::Arc { a: p2_end, center: p2_end + n3 * bend_r, axis: axis3, angle: ang3 },
+    ];
+    let exact_body = sweep(&plane, &disc, &exact_arcs).unwrap();
+    let exact_vol = PI * pipe_r * pipe_r * bend_r * (ang1 + ang2 + ang3);
+    assert!(rel(measure(&exact_body).unwrap().volume, exact_vol) < 1e-3, "{} vs {exact_vol}", measure(&exact_body).unwrap().volume);
+
+    // Case 2: lead-in + two tangent 3D arcs in perpendicular planes separated by a 0.0009 mm
+    // 6-decimal rounded bridge + a directly contiguous third arc + lead-out (exercises the
+    // fitted curve-sweep path where a rounding-tilted short bridge previously folded the net).
+    let lead = 20.0_f64;
+    let bridge_len = 0.0009_f64;
+    let q1_start = Vec3::new(lead, 0.0, 0.0);
+    let q1_mid = Vec3::new(lead + bend_r * (ang1 * 0.5).sin(), bend_r * (1.0 - (ang1 * 0.5).cos()), 0.0);
+    let q1_end = Vec3::new(lead + bend_r * ang1.sin(), bend_r * (1.0 - ang1.cos()), 0.0);
+    let q2_start = q1_end + t1 * bridge_len;
+    let q2_mid = q2_start + t1 * (bend_r * (ang2 * 0.5).sin()) + n2 * (bend_r * (1.0 - (ang2 * 0.5).cos()));
+    let q2_end = q2_start + t1 * (bend_r * ang2.sin()) + n2 * (bend_r * (1.0 - ang2.cos()));
+    let q3_mid = q2_end + t2 * (bend_r * (ang3 * 0.5).sin()) + n3 * (bend_r * (1.0 - (ang3 * 0.5).cos()));
+    let q3_end = q2_end + t2 * (bend_r * ang3.sin()) + n3 * (bend_r * (1.0 - ang3.cos()));
+    let t3 = t2 * ang3.cos() + n3 * ang3.sin();
+    let q_out = q3_end + t3 * lead;
+    let (a1, m1, b1) = (round6(q1_start), round6(q1_mid), round6(q1_end));
+    let (a2, m2, b2) = (round6(q2_start), round6(q2_mid), round6(q2_end));
+    let (m3, b3) = (round6(q3_mid), round6(q3_end));
+    let bridged = [
+        PathSeg::Line { a: Vec3::ZERO, b: a1 },
+        arc_from_3(a1, m1, b1),
+        PathSeg::Line { a: b1, b: a2 },
+        arc_from_3(a2, m2, b2),
+        arc_from_3(b2, m3, b3),
+        PathSeg::Line { a: b3, b: round6(q_out) },
+    ];
+    let bridged_body = sweep(&plane, &disc, &bridged).unwrap();
+    let bridged_vol = PI * pipe_r * pipe_r * (2.0 * lead + bridge_len + bend_r * (ang1 + ang2 + ang3));
+    assert!(rel(measure(&bridged_body).unwrap().volume, bridged_vol) < 1e-3, "{} vs {bridged_vol}", measure(&bridged_body).unwrap().volume);
+}
+
+#[test]
 fn sweep_round_a_sharp_corner_is_mitred() {
     // A 2 × 2 square centred on an L of two 10 mm lines: lines alone would slide the profile
     // along the second leg within its own plane (an empty, inside-out body). Mitred, the
@@ -1156,6 +1229,87 @@ fn chamfer_top_loop_mitres() {
     let m = measure(&c).unwrap();
     assert!(rel(m.volume, 23730.666667) < 1e-6, "{}", m.volume);
     assert_eq!(m.merged.faces, 10);
+}
+
+/// #655: chamfers of the square-to-circle loft (`loft_and_sweep`, tests/oracle/17-loft) stay
+/// accepted. The action-matrix baseline records every `edge.chamfer` of that body as passing.
+/// Each edge is chamfered alone at the matrix distance
+/// `round3((min(own length, lengths of the edges that share an endpoint) * 0.1).max(0.01))`
+/// (`apps/solidcraft-cli/tests/action_matrix.rs`), the length being the display polyline.
+///
+/// The square's side is 40, and the creases that meet it are longer (`√(2500 − 400√2)`, from a
+/// corner `(±20, ±20, 0)` to the circle point in that direction `(±10/√2, ±10/√2, 40)`), so a
+/// bottom edge's distance is 4. Each top edge is a quarter of the radius-10 circle. The display
+/// mesh bisects that quarter until a chord sags at most the body's size / 1000 (the box diagonal
+/// `40√3`) and turns at most 20°: eight chords, `160 sin(π/32)`. A tenth of that rounds to 1.568,
+/// and a crease meets that arc, so it takes 1.568 too. The side faces are ruled, so the chamfer
+/// has no closed volume: one valid lump, strictly less than the loft, is the whole check.
+#[test]
+fn chamfer_square_to_circle_loft() {
+    let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+    let body = loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+    let loft_volume = measure(&body).unwrap().volume;
+    assert!(rel(loft_volume, 35080.725116) < 1e-6, "{loft_volume}");
+
+    // Same `round3` as the action matrix.
+    let round3 = |x: f64| {
+        let r = (x * 1000.0).round() / 1000.0;
+        if r == 0.0 { 0.0 } else { r }
+    };
+    let side = 40.0;
+    let quarter = 10.0 * std::f64::consts::FRAC_PI_2;
+    let inset = 20.0 - 5.0 * std::f64::consts::SQRT_2;
+    let crease_len = (2.0 * inset * inset + side * side).sqrt();
+    // Eight equal chords of the quarter: bisection stops at 11.25°, where the sag
+    // `10 (1 − cos(π/32))` is under `40√3 / 1000` and the turn is under 20°.
+    let chords = 8.0 * 20.0 * (std::f64::consts::PI / 32.0).sin();
+    assert!(crease_len > side && side > quarter && quarter > chords, "crease {crease_len}, arc {quarter}, chords {chords}");
+    let bottom_d = round3((side * 0.1).max(0.01));
+    let top_d = round3((chords * 0.1).max(0.01));
+    assert!((bottom_d - 4.0).abs() < 1e-12 && (top_d - 1.568).abs() < 1e-12, "{bottom_d} {top_d}");
+
+    let on_circle = 5.0 * std::f64::consts::SQRT_2;
+    let crease_mid = |x: f64, y: f64| Vec3::new((x + x.signum() * on_circle) * 0.5, (y + y.signum() * on_circle) * 0.5, 20.0);
+    // Bottoms, then the quarter-circle edges, then the creases (the matrix chamfers each alone).
+    let edges = [
+        (Vec3::new(0.0, -20.0, 0.0), bottom_d),
+        (Vec3::new(20.0, 0.0, 0.0), bottom_d),
+        (Vec3::new(0.0, 20.0, 0.0), bottom_d),
+        (Vec3::new(-20.0, 0.0, 0.0), bottom_d),
+        (Vec3::new(10.0, 0.0, 40.0), top_d),
+        (Vec3::new(0.0, 10.0, 40.0), top_d),
+        (Vec3::new(-10.0, 0.0, 40.0), top_d),
+        (Vec3::new(0.0, -10.0, 40.0), top_d),
+        (crease_mid(-20.0, 20.0), top_d),
+        (crease_mid(20.0, 20.0), top_d),
+        (crease_mid(20.0, -20.0), top_d),
+        (crease_mid(-20.0, -20.0), top_d),
+    ];
+    for (point, distance) in edges {
+        let made = chamfer(&body, &[point], distance).unwrap_or_else(|e| panic!("{point:?} at {distance}: {e}"));
+        assert!(made.validity().is_empty(), "{point:?} at {distance}: {:?}", made.validity());
+        assert_eq!(made.lumps().unwrap_or_else(|e| panic!("{point:?}: {e}")).len(), 1, "{point:?}");
+        let volume = measure(&made).unwrap().volume;
+        assert!(volume < loft_volume, "{point:?} at {distance}: {volume} is not below {loft_volume}");
+    }
+}
+
+/// #655: the four creases of that loft, chamfered together at the same 1.568 mm, stay
+/// accepted. Each ends on-vertex at a different point of the circle, so each trace
+/// still starts at its tip. Two edges that meet at one point are the tangent bore
+/// seam (`fillets/14283-chamfer-tangent-bore-edges`), which starts at the regular end.
+#[test]
+fn chamfer_square_to_circle_loft_creases_together() {
+    let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+    let body = loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+    let on_circle = 5.0 * std::f64::consts::SQRT_2;
+    let crease_mid = |x: f64, y: f64| Vec3::new((x + x.signum() * on_circle) * 0.5, (y + y.signum() * on_circle) * 0.5, 20.0);
+    let edges = [crease_mid(-20.0, 20.0), crease_mid(20.0, 20.0), crease_mid(20.0, -20.0), crease_mid(-20.0, -20.0)];
+    let made = chamfer(&body, &edges, 1.568).unwrap_or_else(|e| panic!("{e}"));
+    assert!(made.validity().is_empty(), "{:?}", made.validity());
+    assert_eq!(made.lumps().unwrap_or_else(|e| panic!("{e}")).len(), 1);
+    let volume = measure(&made).unwrap().volume;
+    assert!(volume < measure(&body).unwrap().volume, "{volume}");
 }
 
 #[test]
@@ -2206,6 +2360,85 @@ fn fillet_partial_mixed_arc_and_line_perimeter_run() {
             assert!((p.x - 20.0).hypot(p.y - 20.0) <= 10.0 + tol, "outside the source semicircle: {p:?}");
         }
     }
+}
+
+/// Issue #23570: a ring sector with a screwed groove, cut by the screw sweep of a disc lying
+/// square to the axis at the groove's top or bottom wall. The swept disc's wall touches the
+/// groove's corner helices exactly; the two walls' nets disagree there by more than the boolean's
+/// resolution, the intersection loop stays open, and main returned the sector unchanged
+/// (volume 20π) as success. The right cut is 479π/24 (kernel cases
+/// `booleans/23570-sector-groove-cut-by-screwed-disc-*`); until it is built (a filed follow-up)
+/// the cut is refused by name, never returned unchanged.
+#[test]
+fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged() {
+    let (lead, a0, turns) = (0.5, (-140f64).to_radians(), 280.0 / 360.0);
+    let lift = lead * a0 / (2.0 * PI);
+    let turned = |v: Vec3| Vec3::new(a0.cos() * v.x - a0.sin() * v.y, a0.sin() * v.x + a0.cos() * v.y, v.z);
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let sector = revolve(&xz, &[rect(8.0, 12.0, -1.0, 1.0)], Vec2::ZERO, Vec2::new(0.0, 1.0), PI / 3.0).unwrap().pop().unwrap();
+    let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x: turned(Vec3::X), y: Vec3::Z };
+    let groove = sweep_helix(&section, &rect(9.0, 11.0, -0.5, 0.5), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+    let cut1 = boolean(&sector, &groove, BoolOp::Cut).unwrap().unwrap();
+    // the screw walls are nets within the sweep's tolerance, 5e-5 (|pitch| 1e-4), of their exact
+    // surfaces: about 62.8 mm^2 of them in the sector (helicoids 2 x 20 x pi/3, walls (9 + 11) x 1
+    // x pi/3) move the volume by at most 3.1e-3 mm^3, 5e-5 of 20 pi
+    assert!(rel(measure(&cut1).unwrap().volume, 20.0 * PI) < 5e-5);
+    for wall in [0.5, -0.5] {
+        let at = Plane { origin: Vec3::new(0.0, 0.0, wall + lift), x: turned(Vec3::X), y: turned(Vec3::Y) };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
+        let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        match boolean(&cut1, &ramp, BoolOp::Cut) {
+            Err(e) => assert!(e.to_string().contains("the intersection loop is left open across the cut"), "wall {wall}: {e}"),
+            Ok(r) => {
+                let v = r.map(|b| measure(&b).unwrap().volume);
+                // a built cut: the same 5e-5 nets over about 85 mm^2 of walls, 6.8e-5 relative
+                assert!(v.is_some_and(|v| rel(v, 479.0 * PI / 24.0) < 1e-4), "wall {wall}: {v:?}");
+            }
+        }
+    }
+}
+
+/// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
+/// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
+/// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
+/// solidcore's test `a_section_with_an_edge_on_the_axis_builds_its_coil`): here the coil also
+/// takes its names and passes the check a feature's body passes.
+#[test]
+fn a_coil_with_an_edge_on_the_axis_builds() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, -1.0), Vec2::new(4.0, -1.0), Vec2::new(4.0, 1.0), Vec2::new(0.0, 1.0)]), holes: Vec::new() };
+    let coil = sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0).unwrap();
+    crate::validation::check_kept(&coil).unwrap();
+    let m = measure(&coil).unwrap();
+    assert_eq!(m.shells, 1);
+    // the walls are within 8e-4 (|pitch| 1e-4) of their screw surfaces, under 600 mm^2 of them
+    // (the helicoids 2 x 3 x 2 pi x 9.9, the cylinder 3 x 2 pi x 4 x 2): within 0.48 mm^3, 1.6e-3
+    // of 96 pi
+    assert!(rel(m.volume, 96.0 * PI) < 1.6e-3, "{}", m.volume);
+}
+
+/// Issue #23808: a coil whose section crosses the axis on a plane through it (a 4 x 2 rectangle
+/// centred on the axis, pitch 8, 3 turns) built a body whose volume could not be measured, and
+/// the coil feature's check refused it as folding, asking for a plane through the axis it was
+/// already on. Its two sides' coils meet along the axis alone where the sweep starts and ends,
+/// which no solid holds (solidcore's test `a_section_across_the_axis_is_refused_with_the_reason`):
+/// both refuse it, saying it crosses the axis.
+#[test]
+fn a_coil_across_the_axis_is_refused_with_the_reason() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = Region2 {
+        outer: Loop2::polygon(&[Vec2::new(-2.0, -1.0), Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0), Vec2::new(-2.0, 1.0)]),
+        holes: Vec::new(),
+    };
+    let swept = sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0).map(|b| measure(&b).map(|m| m.volume));
+    assert!(matches!(&swept, Err(e) if e.to_string().contains("crosses the axis")), "{swept:?}");
+    let checked = require_unfolded_screw_section(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0);
+    assert!(matches!(&checked, Err(e) if e.to_string().contains("crosses the axis")), "{checked:?}");
 }
 
 #[test]
@@ -3708,6 +3941,44 @@ fn a_floor_arc_split_by_a_balls_seam_is_one_whole_edge() {
     }
 }
 
+/// The vertices inside an edge are where its pieces run on into each other, as [`whole_edge`]
+/// joins them (#18508): for the slot along y, where the ball's seam ends on the x = +5 arc,
+/// at its top; for the slot along x, where it ends on the +x floor arc and the -x floor arc's
+/// middle, `(±√150, 0, 15)` (the ball's section at z = 15 has radius √(12.5² − 2.5²)). A box
+/// has none. Each piece of the split +5 arc runs on at the seam's end only, its other end the
+/// slot's corner: [`RunningOn`] marks that one end of each.
+#[test]
+fn the_vertices_inside_a_balls_split_arcs_are_where_the_pieces_meet() {
+    let points = |b: &Body| -> Vec<Vec3> {
+        let record = b.record();
+        let mut out: Vec<Vec3> = running_on_vertices(b).into_iter().map(|v| Vec3::from(record.vertices[v as usize].point)).collect();
+        out.sort_by(|p, q| p.x.total_cmp(&q.x));
+        out
+    };
+    let top = 12.5 + (12.5f64 * 12.5 - 25.0).sqrt();
+    let along_y = slotted_ball(true);
+    let got = points(&along_y);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].dist(Vec3::new(5.0, 0.0, top)) < 1e-6, "{got:?}");
+    let floor = 150f64.sqrt();
+    let got = points(&slotted_ball(false));
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].dist(Vec3::new(-floor, 0.0, 15.0)) < 1e-6 && got[1].dist(Vec3::new(floor, 0.0, 15.0)) < 1e-6, "{got:?}");
+    assert!(running_on_vertices(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()).is_empty());
+
+    let ends = RunningOn::of(&along_y);
+    let record = along_y.record();
+    for y in [7.0407, -7.0407] {
+        let piece = edge_near(&along_y, Vec3::new(5.0, y, 21.5376));
+        let at_seam = record.edges[piece].vertices.map(|v| Vec3::from(record.vertices[v as usize].point).dist(Vec3::new(5.0, 0.0, top)) < 1e-6);
+        assert_eq!(at_seam.iter().filter(|x| **x).count(), 1, "y = {y}");
+        assert_eq!([ends.at(piece, 0), ends.at(piece, 1)], at_seam, "y = {y}");
+    }
+    let minus = edge_near(&along_y, Vec3::new(-5.0, 0.0, top));
+    assert_eq!([ends.at(minus, 0), ends.at(minus, 1)], [false, false], "the x = -5 arc ends at the slot's corners");
+    assert!(!ends.at(record.edges.len(), 0));
+}
+
 /// A real corner, two tangent arcs of different radii, and an authored split keep their edges
 /// apart, each stopped by the edge that is not a seam at their vertex (the arcs' by the line
 /// between their two sides); a cylinder's rim, split by the side's seams, is gathered whole and
@@ -3736,6 +4007,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(small, large);
     assert_eq!(whole_edge(&cam, small), vec![small]);
     assert_eq!(whole_edge(&cam, large), vec![large]);
+    // Where they meet stays a vertex: nothing on the cam runs on (#18508).
+    assert_eq!(running_on_vertices(&cam), Vec::<u32>::new());
     // Split Face on the block's +x side along z = 5 divides its vertical edges there.
     let side = block.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_some_and(|n| n.dot(Vec3::X) > 0.99)).unwrap();
     let split = split_faces(&block, &[side], &SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY })).unwrap();
@@ -3743,6 +4016,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(low, high);
     assert_eq!(whole_edge(&split, low), vec![low]);
     assert_eq!(whole_edge(&split, high), vec![high]);
+    // The split's ends on the side's edges stay vertices.
+    assert_eq!(running_on_vertices(&split), Vec::<u32>::new());
     // Split Face across a cylinder's side, through its axis: its rim's pieces stay apart at the
     // authored line, though the side's pieces are one surface.
     let pin = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
@@ -3765,6 +4040,11 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
         let pts: Vec<Vec3> = whole.iter().flat_map(|w| crate::heal::edge_points(cut_pin.record(), *w as u32)).collect();
         assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "rim piece {e} gathers {whole:?} across the split at x = 0");
     }
+    // Where the split line crosses a rim stays a vertex; where a rim's pieces meet at the side's
+    // seam is none.
+    let r = cut_pin.record();
+    let joins: Vec<Vec3> = running_on_vertices(&cut_pin).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
+    assert!(!joins.is_empty() && joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
     // A whole rim is one closed edge, itself alone.
     let whole_rim = rim(&pin);
     assert_eq!(whole_rim.len(), 1);
@@ -3998,6 +4278,112 @@ fn ray_meets_exact_bounds_culls_misses_and_keeps_hits_for_solid_and_mesh() {
     let mesh = mesh_body(&[Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)], &[[0, 1, 2]]).unwrap();
     assert!(mesh.ray_meets_exact_bounds(Vec3::new(2.0, 2.0, 10.0), Vec3::new(0.0, 0.0, -1.0)));
     assert!(!mesh.ray_meets_exact_bounds(Vec3::new(25.0, 2.0, 10.0), Vec3::new(0.0, 0.0, -1.0)));
+}
+
+/// #24499: the box entry is the distance along the ray to the padded exact box, never beyond the
+/// ray's hit on the body, 0 from inside, and `None` exactly where the ray misses the box.
+#[test]
+fn ray_bounds_entry_is_never_beyond_the_hit() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let down = (Vec3::new(5.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -4.0));
+    let entry = solid.ray_bounds_entry(down.0, down.1).unwrap();
+    let hit = solid.fire_ray(down.0, down.1).unwrap().unwrap();
+    assert!(entry <= hit.depth && hit.depth - entry < 1e-2, "{entry} {}", hit.depth);
+    assert_eq!(solid.ray_bounds_entry(Vec3::new(5.0, 5.0, 5.0), Vec3::X), Some(0.0));
+    for (o, d) in [(Vec3::new(5.0, 5.0, 50.0), Vec3::Z), (Vec3::new(25.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0)), down] {
+        assert_eq!(solid.ray_bounds_entry(o, d).is_some(), solid.ray_meets_exact_bounds(o, d), "{o} {d}");
+    }
+}
+
+/// #24499: rays fired at a body together answer each as fired alone, in order: a face, an edge, a
+/// miss, a ray that is no ray (its own error, the others still answered), a ray from inside.
+#[test]
+fn rays_fired_together_at_a_body_answer_as_each_alone() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let rays = [
+        (Vec3::new(3.0, 4.0, 20.0), Vec3::new(0.0, 0.0, -2.0)),
+        (Vec3::new(10.0, 5.0, 20.0), Vec3::new(0.0, 0.0, -1.0)),
+        (Vec3::new(30.0, 5.0, 20.0), Vec3::new(0.0, 0.0, -1.0)),
+        (Vec3::new(3.0, 4.0, 20.0), Vec3::ZERO),
+        (Vec3::new(5.0, 5.0, 5.0), Vec3::X),
+    ];
+    let together = solid.fire_rays(&rays);
+    let alone: Vec<_> = rays.iter().map(|&(o, d)| solid.fire_ray(o, d)).collect();
+    assert_eq!(together, alone);
+    assert!(matches!(together[3], Err(KernelError::Invalid(_))), "{:?}", together[3]);
+    assert!(together[0].as_ref().is_ok_and(|h| h.is_some_and(|h| (h.depth - 10.0).abs() < 1e-9)), "{:?}", together[0]);
+    assert!(together[1].as_ref().is_ok_and(|h| h.is_some_and(|h| h.edge.is_some())), "{:?}", together[1]);
+    assert_eq!(together[2], Ok(None));
+    assert!(solid.fire_rays(&[]).is_empty());
+}
+
+/// #24499: the faces a ray's hit reads, kept with the body, share the body's record rather than
+/// copy it: the kept faces' record is the body's own, and a clone of the body (which shares the
+/// record) shares them too.
+#[test]
+fn the_faces_a_ray_reads_share_the_bodys_record() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    assert!(solid.fire_ray(Vec3::new(3.0, 4.0, 20.0), Vec3::new(0.0, 0.0, -1.0)).is_ok_and(|h| h.is_some()));
+    let kept = solid.ray_faces().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&kept.0.rec, solid.record.arc()), "the kept faces copied the record");
+    assert!(std::sync::Arc::ptr_eq(&kept, &solid.clone().ray_faces().unwrap()));
+}
+
+/// #24499: a grid of rays through boxes that overlap along the rays, two of them sharing a top
+/// face: every hit and every error of firing each ray at each body alone is what `fire_rays_at`
+/// lists without `nearest`, in the bodies' order. With `nearest`, its nearest hit (the lowest
+/// body at a tie) is the one of that whole list, and some rays are fired at fewer bodies.
+#[test]
+fn rays_at_many_bodies_give_the_brute_force_hits() {
+    let boxes = [
+        box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap(),
+        box_solid(Vec3::new(0.0, 0.0, 20.0), Vec3::new(10.0, 10.0, 30.0)).unwrap(),
+        box_solid(Vec3::new(5.0, 0.0, 15.0), Vec3::new(15.0, 10.0, 25.0)).unwrap(),
+        // Its top is the second box's: a ray down meets both at one depth.
+        box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 30.0)).unwrap(),
+        box_solid(Vec3::new(40.0, 40.0, 0.0), Vec3::new(50.0, 50.0, 10.0)).unwrap(),
+    ];
+    let bodies: Vec<&Body> = boxes.iter().collect();
+    let mut rays = Vec::new();
+    for x in [2.5, 7.5, 12.5, 45.0, 60.0] {
+        for y in [2.5, 7.5, 45.0] {
+            rays.push((Vec3::new(x, y, 100.0), Vec3::new(0.0, 0.0, -3.0)));
+            rays.push((Vec3::new(x, y, -100.0), Vec3::new(0.0, 0.0, 1.0)));
+        }
+    }
+    rays.push((Vec3::new(-50.0, 5.0, 22.0), Vec3::X));
+    let every = fire_rays_at(&bodies, &rays, false);
+    let near = fire_rays_at(&bodies, &rays, true);
+    assert_eq!(every.len(), rays.len());
+    assert_eq!(near.len(), rays.len());
+    // The nearest hit of a list in the bodies' order, the first at a tie (as view.pick takes it).
+    let first = |list: &[BodyRayHit]| -> Option<(usize, f64)> {
+        list.iter().filter_map(|h| h.hit.as_ref().ok().map(|p| (h.body, p.depth))).fold(None, |best: Option<(usize, f64)>, (b, t)| match best {
+            Some((_, bt)) if bt <= t => best,
+            _ => Some((b, t)),
+        })
+    };
+    let mut fewer = false;
+    for (i, &(o, d)) in rays.iter().enumerate() {
+        let brute: Vec<BodyRayHit> = bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(b, body)| match body.fire_ray(o, d) {
+                Ok(None) => None,
+                Ok(Some(p)) => Some(BodyRayHit { body: b, hit: Ok(p) }),
+                Err(e) => Some(BodyRayHit { body: b, hit: Err(e) }),
+            })
+            .collect();
+        assert_eq!(every[i], brute, "ray {i}");
+        assert_eq!(first(&near[i]), first(&brute), "ray {i}");
+        assert!(near[i].iter().all(|h| brute.contains(h)), "ray {i}");
+        fewer |= near[i].len() < brute.len();
+    }
+    assert!(fewer, "a nearest hit leaves out the bodies behind it");
+    // Straight down at (2.5, 2.5): the second and fourth boxes' tops at depth 70, both listed.
+    let down: Vec<usize> = near[0].iter().map(|h| h.body).collect();
+    assert_eq!(down, [1, 3], "{:?}", near[0]);
+    assert!(first(&near[0]).is_some_and(|(b, t)| (b == 1 || b == 3) && (t - 70.0).abs() < 1e-9), "{:?}", near[0]);
 }
 
 /// #21519: a panic the mesher catches is one a crash report marks recovered. Two loops with

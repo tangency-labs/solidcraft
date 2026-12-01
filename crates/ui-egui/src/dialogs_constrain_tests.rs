@@ -20,6 +20,7 @@ const COLORS: crate::preview::Colors = crate::preview::Colors {
     cut_tint: true,
     replaced_ghost: true,
     glass_new: false,
+    wireframe: false,
 };
 
 /// A grounded plate (100 x 100 x 10, top at z 10) and a 20 mm block above it at (30, 40, 50).
@@ -164,7 +165,7 @@ fn the_status_line_reads_the_preview() {
     let block = occ(&app, "Block:1");
     app.preview.placed = Some(json!({"dof": [{"occurrence": block, "dof": 3}], "conflicts": []}));
     let (text, out) = shown(&mut app);
-    let want = solidcraft_ui_text::format("constrain.dof", &[("part", "Block:1"), ("count", "3")]);
+    let want = tr!("constrain.dof", part = "Block:1", count = "3");
     assert!(text.contains(&want), "{text:?}");
     let line = crate::test_support::text_shapes(&out).find(|t| t.galley.text() == want).unwrap();
     let at = line.galley.rect.translate(line.pos.to_vec2());
@@ -173,7 +174,7 @@ fn the_status_line_reads_the_preview() {
     // Nothing previewed: the saved design, where the block is free.
     app.preview.placed = None;
     let (text, _) = shown(&mut app);
-    let free = solidcraft_ui_text::format("constrain.dof", &[("part", "Block:1"), ("count", "6")]);
+    let free = tr!("constrain.dof", part = "Block:1", count = "6");
     assert!(text.contains(&free), "{text:?}");
     // A conflict names the other constraint.
     app.preview.placed = Some(json!({"dof": [], "conflicts": [{"joint": 999, "name": "Other", "why": "off"}]}));
@@ -288,7 +289,7 @@ fn a_datum_reference_names_its_part() {
     assert_eq!(r.parts, [occ(&app, "Plate:1"), occ(&app, "Block:1")]);
     let (text, _) = shown(&mut app);
     assert!(text.iter().any(|t| t.starts_with("Mate1")), "the rule between them is listed: {text:?}");
-    let block = solidcraft_ui_text::format("constrain.dof", &[("part", "Block:1"), ("count", "3")]);
+    let block = tr!("constrain.dof", part = "Block:1", count = "3");
     assert!(text.contains(&block), "{text:?}");
 }
 

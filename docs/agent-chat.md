@@ -12,6 +12,16 @@ For implementation details, see [the in-app agent chat design](design/in-app-age
 
 Desktop app only.
 
+## Choosing an AI workflow
+
+SolidCraft supports three ways to work with AI agents and models. Pick the one that fits how you work:
+
+| Workflow | Best for | Setup | Tools & isolation |
+|---|---|---|---|
+| **In-app Assistant + coding agent (ACP)** | Interactive modelling inside SolidCraft with Claude Code, Codex, OpenCode, Mistral Vibe, XAI Grok, Google Antigravity, etc. | Install the agent's ACP adapter; SolidCraft detects it automatically (see [Agents](#agents)). | Uses SolidCraft's built-in `solidcraft-app` MCP server, **Attach selection** / **Pick context** pills, **Attach view**, one undo step per message, and per-agent **Ask / Edits / All** approvals. Agent shell/file tools stay off where supported. |
+| **In-app Assistant + API / local model** | Running a local model (Ollama, LM Studio) or calling an OpenAI- or Anthropic-compatible API directly without installing a coding agent CLI. | **Preferences → Assistant → Add agent…**; API keys are stored in your system keychain. | Same panel, selection pills, undo grouping, and approval policy as ACP agents. Requires a model with native tool calling. |
+| **External MCP client (bridged or headless)** | Driving SolidCraft from a coding agent in your terminal or IDE alongside your own repo/shell tools, or running repeatable headless scripts and CI pipelines. | `uvx solidcraft mcp` or `solidcraft-cli mcp setup` (see [Driving SolidCraft with an AI agent (MCP)](mcp.md)). | Bridged mode connects to the open desktop app (live viewport, selection, desktop management tools); `--headless` runs with no window for scripted batch jobs. |
+
 ## Turning it on and off
 
 Everything about it is on one page: **Preferences → AI**.
@@ -101,7 +111,7 @@ lists attachments by name and skips the draft, thoughts, plans and approval card
 - **The agent switcher** under the title picks the agent for this conversation; switching stops
   the one running. When an ACP agent reports **configuration options** (including OpenCode V2),
   a compact inline strip below it shows the agent's model, reasoning effort, mode, and any other
-  supported select options, wrapping when space is tight. Hover a selector for its full label and
+  supported select options, each shown as **name · value**, wrapping when space is tight. Hover a selector for its full label and
   description. Their names and choices come from the agent: not every model offers adjustable
   reasoning effort. Changing the model can change or remove the effort choices. A selection is
   shown as applied only after the agent reports it; a rejected change leaves the confirmed
@@ -225,17 +235,20 @@ file and folder by its path, up to 200 on one message, whatever their type:
 
 Each design tab has its own conversation, agent session, draft, attachments and queued messages.
 A new tab starts with an empty chat and a session of its own; a sign-in the chat confirmed in one
-tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching away stops the current turn and keeps its
-completed changes in that design's undo history. Returning restores the conversation; queued
-messages wait for **Send**. Closing a design closes its conversation. Conversations are kept
-only while the tabs remain open.
+tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching to
+another tab keeps a running chat going in the background on its own design, and several tabs can
+run independent chats at the same time; each tab's edits and undo history stay isolated to its own
+design, and returning shows its progress or completed reply. Only **Stop**, **New chat**, closing
+the design tab, or replacing the design stops a running turn. Closing a design closes its
+conversation. Conversations are kept only while the tabs remain open.
 
 When the agent itself creates a new design or opens a file, its conversation follows the new
 design and the same turn continues. Its completed changes stay in each design's own undo
 history. The original tab starts a fresh conversation if you return to it. Opening a file that
 is already in another tab returns an error instead of displacing that tab's conversation;
-select that tab yourself to continue there. Your own New, Open and tab switches still stop
-the current turn. Stop also cancels a file the agent is still opening.
+select that tab yourself to continue there. Your own New or Open in a new tab leaves the
+previous tab's running turn going in the background; replacing the active design stops its
+current turn. Stop also cancels a file the agent is still opening.
 
 The input stays enabled during a turn. **Enter** queues the message: it shows in the conversation
 as a **Queued** bubble that you can **Edit** or remove (×) until it is sent. Several queued
@@ -676,6 +689,14 @@ never sees, stores or passes on a coding agent's password, token or key. An endp
 kept in the system keychain and sent only to that endpoint. SolidCraft's own connection to the
 agent's tools uses a random per-launch token in a file only you can read, which never passes
 through the agent.
+
+## Troubleshooting
+
+- **An installed agent is missing or marked *does not start*.** Run the agent's own `--version` command in a terminal to verify its installation finished cleanly, then click **Refresh** under **Preferences → Assistant → Agents**. If a Node-based adapter fails with `SyntaxError: Unexpected token 'with'`, install a newer Node (for example via nvm) and click **Refresh**. On Linux Flatpak, apply the `flatpak override` permissions under [Flatpak](#flatpak) and restart SolidCraft completely.
+- **The agent reports it is not signed in.** A cached login file can expire. Click **Test** in **Preferences → Assistant → Agents** or follow the **Sign in to the agent** card in the panel (run the shown CLI command in a terminal or complete browser sign-in), then press **I've signed in: connect again**.
+- **Saving, exporting, or opening a linked design is refused.** File actions wait for approval unless permissions are set to **Allow everything**, and the [MCP folder limits](mcp.md#which-files-the-agent-can-reach) still apply after approval. Add extra directories under **Preferences → Assistant → Allowed folders**, then reconnect or start a **New chat** so the bridged CLI server picks up the new `--allow-path` list.
+- **A turn looks stalled.** Check the panel for a pending **Allow / Deny** approval card (unanswered approvals time out after four minutes). Press **Stop** (or **Esc** in the input) to cancel; an ACP agent that does not finish cancelling within five seconds is disconnected in the background while keeping completed changes undoable.
+- **You also need the agent's shell, git, or workspace file tools.** The in-app Assistant intentionally withholds file-system and terminal capabilities and isolates Claude Code to `solidcraft-app`. To let a coding agent combine CAD edits with repository files or scripts, connect it externally through the [MCP server](mcp.md).
 
 ## Trying it without an account
 
