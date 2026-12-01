@@ -286,6 +286,14 @@ impl FootBlend {
         &self.interval
     }
 
+    /// Whether the joint is a straight edge between two planes, as the planar bead's frame
+    /// reads it ([`FootBlend::of_edge`]): there the planar bead is built, exact
+    /// ([`crate::blend::weld_bead::bead_body`]).
+    #[must_use]
+    pub fn is_planar(&self) -> bool {
+        self.planar.is_some()
+    }
+
     /// The two supports, support 1 first.
     #[must_use]
     pub fn sides(&self) -> &[FootSide; 2] {
