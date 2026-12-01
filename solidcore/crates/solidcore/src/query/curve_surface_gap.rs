@@ -49,7 +49,9 @@ use crate::blend::fillet_section::station::{
 };
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
-use crate::geom::nurbs_enclosure::{nurbs_partials_over_piece, partials_over_piece, Shift};
+use crate::geom::nurbs_enclosure::{
+    nurbs_partials_over_piece, partials_over_piece_memo, MiddleMemo, Shift,
+};
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -395,11 +397,17 @@ fn curve_derivs_for_gap(cn: &NurbsCurve, s: Ivl, ld: usize) -> Result<Vec<V3<Ivl
 /// With `offset` the surface is the offset `Q = S + d (S_u x S_v) / |S_u x S_v|` of the net
 /// `S` by `d` ([`NetSurface::of_exact`]): its partials are enclosed from the net's one order
 /// higher ([`offset_and_base_partials_over_piece`]).
+///
+/// `memo` keeps the net's point derivatives at the middles of the boxes enclosed
+/// ([`MiddleMemo`]): the seam bound encloses many boxes about one middle (a piece's gap, its
+/// foot bound, its cones and its children's ends), and an enclosure through the memo is the
+/// one computed afresh, bit for bit.
 pub(crate) struct NetSurface {
     net: Nurbs,
     ends: EndContinuation,
     offset: Option<Ivl>,
     far_from_origin: bool,
+    memo: MiddleMemo,
 }
 
 impl NetSurface {
@@ -444,6 +452,7 @@ impl NetSurface {
             ends,
             offset: None,
             far_from_origin,
+            memo: MiddleMemo::default(),
         }
         .probed(k, surface, probe)
     }
@@ -499,6 +508,7 @@ impl NetSurface {
             ends: EndContinuation::default(),
             offset: Some(Ivl::from(d)),
             far_from_origin,
+            memo: MiddleMemo::default(),
         }
         .probed(k, surface, probe)
     }
@@ -551,6 +561,7 @@ impl NetSurface {
                 ends: self.ends,
                 offset: None,
                 far_from_origin,
+                memo: MiddleMemo::default(),
             },
             slack,
         ))
@@ -722,7 +733,19 @@ impl NetSurface {
         };
         // (an offset of exactly zero is its base, and evaluates as it, with no step-off)
         let Some(d) = self.offset.filter(|d| !(d.lo == 0.0 && d.hi == 0.0)) else {
-            return partials_over_piece(n, ku, kv, a0, a1, b0, b1, lk, None, shift);
+            return partials_over_piece_memo(
+                n,
+                ku,
+                kv,
+                a0,
+                a1,
+                b0,
+                b1,
+                lk,
+                None,
+                shift,
+                Some(&self.memo),
+            );
         };
         let (q, s) =
             offset_and_base_partials_over_piece_shifted(n, d, ku, kv, a0, a1, b0, b1, lk, shift)?;
@@ -10158,6 +10181,7 @@ mod tests {
             ends: EndContinuation::default(),
             offset: None,
             far_from_origin: is_far_from_origin(net),
+            memo: MiddleMemo::default(),
         };
         let mid = |v: V3<Ivl>| crate::math::Vec3::new(v.x.mid(), v.y.mid(), v.z.mid());
         let mut worst = 0.0_f64;
