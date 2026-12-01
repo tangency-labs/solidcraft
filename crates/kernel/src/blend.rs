@@ -2808,6 +2808,82 @@ mod tests {
         assert_eq!(std::mem::discriminant(&kept), std::mem::discriminant(&plain));
     }
 
+    /// One error of each kind the solidcore wrapper gives ([`solidcraft_smlib::Error`]), the
+    /// statuses its words name among them, and the blend failure SMLib gives the two-sided chamfer
+    /// of [`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`] (its status 1001).
+    fn wrapper_errors() -> Vec<solidcraft_smlib::Error> {
+        use solidcore_ops::Error as Ops;
+        use solidcraft_smlib::Error as E;
+        let body = boss_on_rounded_plate();
+        let (sb, _) = crate::native::smlib_body_ordered(&body).unwrap();
+        let tol = body.size() * 0.05 + 1e-3;
+        let pick = [BOSS_EDGE.x, BOSS_EDGE.y, BOSS_EDGE.z];
+        let blend_failed = sb.chamfer_sides(&[pick], tol, 6.0, solidcraft_smlib::ChamferSecond::Distance(12.0), [0.0, 0.0, 1.0]).unwrap_err();
+        let E::Refused(refusal) = &blend_failed else { panic!("{blend_failed:?}") };
+        let at = [1.0, 2.0, 3.0];
+        vec![
+            E::RefusedWithDiagnostic { refusal: refusal.clone(), diagnostic: "the kernel's statement".into() },
+            blend_failed,
+            E::Status(1001),
+            E::Status(1007),
+            E::Status(1025),
+            E::Argument,
+            E::Empty,
+            E::NotSolid,
+            E::NoMatch { point: 0 },
+            E::Ambiguous { point: 1 },
+            E::NoRoom,
+            E::WallsTouch,
+            E::OutlineTouches { at, detail: "the kernel's failure".into() },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
+            E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
+            E::WallFolds { largest: Some(0.25) },
+            E::Unsupported,
+            E::DraftCutsThrough { at, depth: 0.5 },
+            E::BlendsNotFollowed { exact: true, why: "a surface that cannot be continued".into() },
+            E::CornerUnsupported { why: Some("four edges".into()), at: Some(at) },
+            E::FaceClosesToPoint { at: Some(at) },
+            E::TurnRefused { room: false, why: "a curved side edge".into(), at: Some(at) },
+            E::CornerRefused { corner: 2 },
+            E::NoEffect,
+            E::ToolStopsShort,
+            E::NotExact,
+            E::Corner { why: solidcraft_smlib::sweeps::CornerRefusal::Apart, at },
+            E::Exception,
+            E::Record(solidcraft_smlib::import::Unsupported::NotYet("a part")),
+            E::Solidcore("smlib_chamfer_sides: the kernel's failure".into()),
+            E::Refused(Ops::Status(1001)),
+            E::Refused(Ops::NoRoom),
+            E::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic: "the shell is open".into() },
+            E::Rejected { operation: "blend::chamfer", reason: "the distance is not positive" },
+            E::Internal("smlib_chamfer_sides: index out of bounds".into()),
+            E::NotOneFoot { found: 2 },
+            E::Unported("a corner of this kind"),
+            E::Cancelled("smlib_chamfer_sides"),
+        ]
+    }
+
+    /// A failed call of the solidcore wrapper reads as the operation's failure, the call, then the
+    /// wrapper's error in its own words (a panic the wrapper caught as the kernel's internal
+    /// error), and a blend's tangent chain it cannot end at is said after them as after any other
+    /// failure: for every kind of error, the same words as a failure built from the text (#25053).
+    #[test]
+    fn a_failed_wrapper_call_reads_as_the_call_then_the_wrappers_words() {
+        const CALL: &str = "SMLib chamfer: operation";
+        let next = Some(Vec3::new(1.0, 2.0, 3.0));
+        let errors = wrapper_errors();
+        assert!(errors[1].to_string().starts_with("the blend failed (status 1001): "), "{}", errors[1]);
+        for e in errors {
+            let made = KernelError::smlib(CALL, e.clone());
+            let text = match &e {
+                solidcraft_smlib::Error::Internal(m) => KernelError::Internal(format!("{CALL}: {m}")),
+                e => KernelError::Failed(format!("{CALL}: {e}")),
+            };
+            assert_eq!(made.to_string(), text.to_string(), "{e:?}");
+            assert_eq!(with_continuation(made, next).to_string(), with_continuation(text, next).to_string(), "{e:?}");
+        }
+    }
+
     /// The first face is the second of the pair only where it leans more, the first where they
     /// lean alike, and neither where rounding would decide.
     #[test]

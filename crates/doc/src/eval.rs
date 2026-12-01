@@ -9169,6 +9169,28 @@ mod largest_fit_tests {
         assert!(e.contains("a smaller radius fails otherwise: "), "{e}");
     }
 
+    /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead
+    /// of refusing it as too large is refused naming the scale of its sizes that builds. The
+    /// chamfer is 6 mm along the plate and 12 mm along the boss at the boss's base edge of a plate
+    /// with a 16 mm round and a boss (the kernel's `boss_on_rounded_plate`): its contact on the
+    /// boss reaches past the rails, and carrying the plate's face on does not change that.
+    #[test]
+    fn a_two_distance_chamfer_failed_inside_the_blend_is_refused_with_the_scale_that_fits() {
+        let plate = kernel::box_solid(Vec3::new(0.0, -10.5, -100.0), Vec3::new(48.5, 0.0, 0.0)).unwrap();
+        let plate = kernel::fillet(&plate, &[Vec3::new(48.5, -5.25, 0.0)], 16.0).unwrap();
+        let boss = kernel::cylinder(Vec3::new(14.388009991673611, -14.038301415494109, -24.0), Vec3::Z, 12.90348790056394, 24.0).unwrap();
+        let body = kernel::boolean(&plate, &boss, kernel::BoolOp::Union).unwrap().unwrap();
+        let cut = kernel::box_solid(Vec3::new(-1.0, -11.0, -64.0), Vec3::new(26.796894836538296, 1.0, -24.0)).unwrap();
+        let body = kernel::boolean(&body, &cut, kernel::BoolOp::Cut).unwrap().unwrap();
+        let edge = Vec3::new(26.796894836538296, -10.5, -12.0);
+        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 6.0, kernel::ChamferSide::Distance(12.0), false).unwrap_err();
+        assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
+        let twelve = Some(crate::Expr::new("12 mm"));
+        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 6.0, &twelve, &None, false).unwrap_err().to_string();
+        let words = "the operation failed: not supported yet: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
+        assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
+    }
+
     /// A refusal naming 0 mm as the largest radius that fits names no size at all: the clause is
     /// dropped, and the rest of the refusal is kept. A size a round can have stays.
     #[test]
