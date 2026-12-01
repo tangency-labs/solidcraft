@@ -1128,11 +1128,10 @@ impl Body {
 
     /// The record to read edge `edge` (canonical index) exactly in a plane from, and the edge's
     /// index in it: the body's own record for a body solidcore holds. For a body another kernel
-    /// holds, a record of that edge alone, made from the exact curve, vertices and tolerance its
-    /// kernel gives ([`Body::edge_exact`], [`Body::vertex_point`]), when every face the edge
-    /// bounds is one its kernel says is not a cylinder: an edge of a cylinder is read along the
-    /// cylinder's axis by that face ([`Body::cylinder_edge_projection`]), which takes the faces.
-    /// Its record (counted here) otherwise.
+    /// holds, a record of that edge alone, made from the exact curve, vertices, tolerance and
+    /// face surfaces its kernel gives ([`Body::edge_exact`], [`Body::vertex_point`]), when its
+    /// kernel names the surface of every face the edge bounds. Its record (counted here)
+    /// otherwise.
     #[track_caller]
     fn projection_record(&self, edge: usize) -> (std::sync::Arc<Brep>, usize) {
         if let Some(alone) = self.held_edge_record(edge) {
@@ -1148,12 +1147,17 @@ impl Body {
     }
 
     /// A record of edge `edge` of a body another kernel holds alone ([`Body::projection_record`]):
-    /// no faces, the edge's vertices (one for a closed edge) and the edge on its exact curve.
-    /// `None` when no other kernel holds the body, or its kernel does not give all of it.
+    /// the edge's vertices (one for a closed edge), the edge on its exact curve, and the
+    /// cylinders it bounds as faces with no loops, which the edge uses: an edge of a cylinder is
+    /// read along the cylinder's axis by that face ([`Body::cylinder_edge_projection`]). The
+    /// other faces it bounds are left out (only a cylinder is read). `None` when no other kernel
+    /// holds the body, or its kernel does not give all of it.
     fn held_edge_record(&self, edge: usize) -> Option<Brep> {
         use solidcraft_kernel_api::HeldSurface;
         let RecordCell::Held(cell) = &self.record else { return None };
         let topology = crate::topology::BodyTopology::Held(cell.topology()?);
+        let mut faces = Vec::new();
+        let mut uses = Vec::new();
         for face in topology.edge_faces(edge) {
             match self.held_face_surface(face)? {
                 HeldSurface::Plane { .. }
@@ -1161,7 +1165,20 @@ impl Body {
                 | HeldSurface::Sphere { .. }
                 | HeldSurface::Torus { .. }
                 | HeldSurface::Spline => {}
-                HeldSurface::Cylinder { .. } | HeldSurface::Other => return None,
+                HeldSurface::Cylinder { origin, axis, radius } => {
+                    // Only the axis (x × y) and a point on it are read of the frame.
+                    let [x_axis, y_axis] = solidcore_ops::affine::frame_axes(axis, [1.0, 0.0, 0.0])
+                        .or_else(|_| solidcore_ops::affine::frame_axes(axis, [0.0, 1.0, 0.0]))
+                        .ok()?;
+                    uses.push(brep::EdgeUseRef { face: u32::try_from(faces.len()).ok()?, r#loop: 0, position: 0, upper: false });
+                    faces.push(brep::Face {
+                        surface: Surface::Cylinder { frame: brep::Frame { origin, x_axis, y_axis }, radius },
+                        nurbs: None,
+                        domain: [[0.0, std::f64::consts::TAU], [0.0, 0.0]],
+                        loops: Vec::new(),
+                    });
+                }
+                HeldSurface::Other => return None,
             }
         }
         let [v0, v1] = topology.edge_vertices(edge)?;
@@ -1186,8 +1203,8 @@ impl Body {
             tolerance,
             regions: Vec::new(),
             shells: Vec::new(),
-            faces: Vec::new(),
-            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses: Vec::new() }],
+            faces,
+            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses }],
             vertices,
         })
     }

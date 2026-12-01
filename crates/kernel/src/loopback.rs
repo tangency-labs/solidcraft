@@ -277,16 +277,19 @@ mod tests {
     /// An edge is projected onto a sketch plane from the exact curve, vertices and tolerance
     /// its kernel gives, as solidcore projects it from the record: the same sketch geometry, in
     /// planes it lies in, is parallel to, and is seen edge on or at a slant from. An edge of a
-    /// cylinder is read along the cylinder's axis by that face, from the record (counted); every
-    /// other edge reads none.
+    /// cylinder is read along the cylinder's axis by that face, from the cylinder its kernel
+    /// gives, whichever way the axis runs (a hole along z, and one along x where the frame's
+    /// first guess is the axis itself). No edge reads the record.
     #[test]
     fn a_held_edge_projects_as_solidcore_projects_it() {
         let ball = crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap();
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let across = crate::cylinder(Vec3::new(-1.0, 12.0, 20.0), Vec3::new(1.0, 0.0, 0.0), 2.5, 20.0).unwrap();
+        let cross_drilled = crate::boolean(&drilled, &across, crate::BoolOp::Cut).unwrap().unwrap();
         let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.6, 0.8) };
         let planes = [solidcore_record::Plane::XY, solidcore_record::Plane::XZ, solidcore_record::Plane::YZ, slant];
-        for (what, solid, reads) in [("box", boxed(), false), ("ball", ball, false), ("drilled box", drilled, true)] {
+        for (what, solid) in [("box", boxed()), ("ball", ball), ("drilled box", drilled), ("cross-drilled box", cross_drilled)] {
             let held = hold(solid.clone());
             for e in 0..=solid.edge_count() {
                 assert_eq!(held.edge_exact(e), solid.edge_exact(e), "{what}: edge {e}");
@@ -300,7 +303,7 @@ mod tests {
                 let all: Vec<usize> = (0..solid.edge_count()).collect();
                 assert_eq!(held.planar_edges(plane, &all), solid.planar_edges(plane, &all), "{what}");
             }
-            assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), reads, "{what}: {:?}", crate::record_reads().sites);
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
     }
 
