@@ -5647,6 +5647,36 @@ mod tests {
     }
 
     #[test]
+    fn occurrence_context_menu_lists_its_assembly_mates() {
+        let (mut h, [occ_a, occ_b, _occ_c]) = three_component_assembly();
+        h.app.run(
+            "joint.create",
+            json!({
+                "type": "revolute",
+                "name": "HingeAB",
+                "a": {"occurrence": "CompA:1", "face": [10, 10, 10]},
+                "b": {"occurrence": "CompB:1", "face": [40, 10, 0]}
+            }),
+        ).unwrap();
+
+        let menu = items(&h.app, &Target::Occurrence { path: vec![occ_a] });
+        let view = menu.iter().find(|item| item.id == "ui.viewOccurrenceMates")
+            .expect("a placement with a mate offers View Mates");
+        assert_eq!(view.params, Some(json!({"path": [occ_a]})));
+
+        let mates = items(&h.app, &Target::OccurrenceMates { path: vec![occ_a] });
+        let edit = mates.iter().find(|item| item.id == "ui.editJoint")
+            .expect("the View Mates list offers the matching joint");
+        assert_eq!(edit.params, Some(json!({"joint": h.app.session.doc.assembly.joints[0].id})));
+        assert!(mates.iter().all(|item| !item.label.contains("CompC")), "unrelated placements must not appear: {mates:?}");
+
+        let unrelated = items(&h.app, &Target::Occurrence { path: vec![occ_b] });
+        assert!(unrelated.iter().any(|item| item.id == "ui.viewOccurrenceMates"));
+        let other = items(&h.app, &Target::OccurrenceMates { path: vec![occ_b] });
+        assert_eq!(other.iter().filter(|item| item.id == "ui.editJoint").count(), 1);
+    }
+
+    #[test]
     fn occurrence_selection_isolates_multiple_occurrences_from_viewport_and_browser() {
         let (mut h, [occ_a, occ_b, occ_c]) = three_component_assembly();
         let a_bodies = h.app.session.occurrence_bodies(&[occ_a], true).unwrap();
