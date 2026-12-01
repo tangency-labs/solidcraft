@@ -41,7 +41,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, _acts:
         toggle(app, key, start_open);
     }
     if r.eye {
-        app.intent_shown.set(!shown);
+        let _ = app.run("intent.show", json!({"visible": !shown}));
     }
     if !open {
         return;

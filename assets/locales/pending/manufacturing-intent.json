@@ -1,5 +1,9 @@
 {
   "ar": {
+    "MANUFACTURING": "التصنيع",
+    "Print Bridges": "جسور الطباعة",
+    "Setups...": "الإعدادات...",
+    "Show Intent": "إظهار النية",
     "cmd.intent.detect": "العثور على نية التصنيع",
     "cmd.intent.list": "سرد نية التصنيع",
     "cmd.intent.set": "نية التصنيع",
@@ -8,6 +12,8 @@
     "cmd.intent.setup.export": "التصدير من إعداد",
     "cmd.intent.setup.remove": "إزالة إعداد التصنيع",
     "cmd.intent.setup.set": "تغيير إعداد التصنيع",
+    "cmd.intent.setups": "إعدادات التصنيع",
+    "cmd.intent.show": "إظهار نية التصنيع",
     "error.intent_layer": "يجب أن تكون ارتفاع الطبقة وعرض الخط والحد الأدنى للجدار أرقامًا بالمليمترات، مثل 0.2 مم.",
     "help.intent.set": "يضيف أشياء إلى النموذج دون تغييره. في إعداد FDM تُوضع أرضية بطبقة واحدة داخل ثقب سيُطبع بلا دعم، مثل ثقب مُعمَّق يُطبع مقلوبًا. اختر الثقوب لتشغيل أرضياتها أو إيقافها؛ لا يتغير النموذج أبدًا. ملف > تصدير يكتب التصميم كما هو: صدّر من إعداد (إعدادات المستند > التصنيع) لإضافة الأرضيات.",
     "ui.intent.add_setup": "إضافة إعداد",
@@ -58,6 +64,10 @@
     "ui.intent_title": "نية التصنيع"
   },
   "de": {
+    "MANUFACTURING": "FERTIGUNG",
+    "Print Bridges": "Druckbrücken",
+    "Setups...": "Setups...",
+    "Show Intent": "Absicht zeigen",
     "cmd.intent.detect": "Fertigungsabsicht finden",
     "cmd.intent.list": "Fertigungsabsicht auflisten",
     "cmd.intent.set": "Fertigungsabsicht",
@@ -66,6 +76,8 @@
     "cmd.intent.setup.export": "Aus Setup exportieren",
     "cmd.intent.setup.remove": "Fertigungs-Setup entfernen",
     "cmd.intent.setup.set": "Fertigungs-Setup ändern",
+    "cmd.intent.setups": "Fertigungs-Setups",
+    "cmd.intent.show": "Fertigungsabsicht anzeigen",
     "error.intent_layer": "Schichthöhe, Linienbreite und Mindestwand müssen Zahlen in Millimetern sein, etwa 0,2 mm.",
     "help.intent.set": "Fügt dem Modell Dinge hinzu, ohne es zu ändern. In einem FDM-Setup kommt in ein Loch, das ungestützt gedruckt würde (etwa eine kopfüber gedruckte Senkung), ein einlagiger Boden. Löcher anklicken, um ihre Böden ein- oder auszuschalten; das Modell ändert sich nie. Datei > Exportieren schreibt den Entwurf unverändert: Aus einem Setup exportieren (Dokumenteinstellungen > Fertigung), um die Böden hinzuzufügen.",
     "ui.intent.add_setup": "Setup hinzufügen",
@@ -116,6 +128,10 @@
     "ui.intent_title": "FERTIGUNGSABSICHT"
   },
   "en": {
+    "MANUFACTURING": "MANUFACTURING",
+    "Print Bridges": "Print Bridges",
+    "Setups...": "Setups...",
+    "Show Intent": "Show Intent",
     "cmd.intent.detect": "Find Manufacturing Intent",
     "cmd.intent.list": "List Manufacturing Intent",
     "cmd.intent.set": "Manufacturing Intent",
@@ -124,6 +140,8 @@
     "cmd.intent.setup.export": "Export from Setup",
     "cmd.intent.setup.remove": "Remove Manufacturing Setup",
     "cmd.intent.setup.set": "Change Manufacturing Setup",
+    "cmd.intent.setups": "Manufacturing Setups",
+    "cmd.intent.show": "Show manufacturing intent",
     "error.intent_layer": "The layer height, line width and minimum wall must be numbers of millimetres, such as 0.2 mm.",
     "help.intent.set": "Adds things to the model without changing it. In an FDM setup, a one-layer floor goes inside a hole that would print unsupported, such as a counterbore printed upside down. Pick holes to switch their floors on or off; the model never changes. File > Export writes the design as it is: export from a setup (Document Settings > Manufacturing) to add the floors.",
     "ui.intent.add_setup": "Add setup",
@@ -174,6 +192,10 @@
     "ui.intent_title": "MANUFACTURING INTENT"
   },
   "he": {
+    "MANUFACTURING": "ייצור",
+    "Print Bridges": "גשרי הדפסה",
+    "Setups...": "הגדרות...",
+    "Show Intent": "הצג כוונה",
     "cmd.intent.detect": "מציאת כוונת ייצור",
     "cmd.intent.list": "רשימת כוונת ייצור",
     "cmd.intent.set": "כוונת ייצור",
@@ -182,6 +204,8 @@
     "cmd.intent.setup.export": "ייצוא מהגדרה",
     "cmd.intent.setup.remove": "הסרת הגדרת ייצור",
     "cmd.intent.setup.set": "שינוי הגדרת ייצור",
+    "cmd.intent.setups": "הגדרות ייצור",
+    "cmd.intent.show": "הצגת כוונת ייצור",
     "error.intent_layer": "גובה השכבה, רוחב הקו והדופן המינימלית חייבים להיות מספרים במילימטרים, כמו 0.2 מ\"מ.",
     "help.intent.set": "מוסיף דברים למודל בלי לשנות אותו. בהגדרת FDM נוספת רצפה בשכבה אחת בתוך חור שיודפס בלי תמיכה, כמו חריטה שמודפסת הפוכה. בחרו חורים כדי להדליק או לכבות את הרצפות שלהם; המודל אינו משתנה לעולם. קובץ > ייצוא כותב את התכנון כפי שהוא: ייצאו מהגדרה (הגדרות מסמך > ייצור) כדי להוסיף את הרצפות.",
     "ui.intent.add_setup": "הוספת הגדרה",
@@ -232,6 +256,10 @@
     "ui.intent_title": "כוונת ייצור"
   },
   "ja": {
+    "MANUFACTURING": "製造",
+    "Print Bridges": "プリントブリッジ",
+    "Setups...": "セットアップ...",
+    "Show Intent": "意図を表示",
     "cmd.intent.detect": "製造意図を検索",
     "cmd.intent.list": "製造意図を一覧表示",
     "cmd.intent.set": "製造意図",
@@ -240,6 +268,8 @@
     "cmd.intent.setup.export": "セットアップからエクスポート",
     "cmd.intent.setup.remove": "製造セットアップを削除",
     "cmd.intent.setup.set": "製造セットアップを変更",
+    "cmd.intent.setups": "製造セットアップ",
+    "cmd.intent.show": "製造意図を表示",
     "error.intent_layer": "積層ピッチ、線幅、最小肉厚は、0.2 mm のようなミリメートルの数値にしてください。",
     "help.intent.set": "モデルを変えずにモデルへ要素を加えます。FDM のセットアップでは、逆さに造形するザグリ穴のようにサポートなしで造形される穴の中に、1 層の床が入ります。穴を選んでその床のオンとオフを切り替えます。モデルは変わりません。ファイル > エクスポートは設計をそのまま書き出します。床を加えるには、セットアップ（ドキュメント設定 > 製造）からエクスポートしてください。",
     "ui.intent.add_setup": "セットアップを追加",
@@ -290,6 +320,10 @@
     "ui.intent_title": "製造意図"
   },
   "ko": {
+    "MANUFACTURING": "제조",
+    "Print Bridges": "프린트 브리지",
+    "Setups...": "설정...",
+    "Show Intent": "의도 표시",
     "cmd.intent.detect": "제조 의도 찾기",
     "cmd.intent.list": "제조 의도 목록",
     "cmd.intent.set": "제조 의도",
@@ -298,6 +332,8 @@
     "cmd.intent.setup.export": "설정에서 내보내기",
     "cmd.intent.setup.remove": "제조 설정 제거",
     "cmd.intent.setup.set": "제조 설정 변경",
+    "cmd.intent.setups": "제조 설정",
+    "cmd.intent.show": "제조 의도 표시",
     "error.intent_layer": "레이어 높이, 선 너비, 최소 벽 두께는 0.2 mm처럼 밀리미터 숫자여야 합니다.",
     "help.intent.set": "모델을 바꾸지 않고 모델에 요소를 더합니다. FDM 설정에서는 거꾸로 출력되는 카운터보어처럼 지지대 없이 출력될 구멍 안에 한 겹짜리 바닥이 들어갑니다. 구멍을 골라 바닥을 켜거나 끕니다. 모델은 바뀌지 않습니다. 파일 > 내보내기는 설계를 그대로 씁니다. 바닥을 더하려면 설정(문서 설정 > 제조)에서 내보내세요.",
     "ui.intent.add_setup": "설정 추가",
@@ -348,6 +384,10 @@
     "ui.intent_title": "제조 의도"
   },
   "vi": {
+    "MANUFACTURING": "SẢN XUẤT",
+    "Print Bridges": "Cầu in",
+    "Setups...": "Thiết lập...",
+    "Show Intent": "Hiện ý định",
     "cmd.intent.detect": "Tìm ý định chế tạo",
     "cmd.intent.list": "Liệt kê ý định chế tạo",
     "cmd.intent.set": "Ý định chế tạo",
@@ -356,6 +396,8 @@
     "cmd.intent.setup.export": "Xuất từ thiết lập",
     "cmd.intent.setup.remove": "Xóa thiết lập chế tạo",
     "cmd.intent.setup.set": "Đổi thiết lập chế tạo",
+    "cmd.intent.setups": "Thiết lập sản xuất",
+    "cmd.intent.show": "Hiện ý định sản xuất",
     "error.intent_layer": "Chiều cao lớp, độ rộng đường và độ dày thành tối thiểu phải là số milimét, chẳng hạn 0,2 mm.",
     "help.intent.set": "Thêm các thứ vào mô hình mà không đổi nó. Trong thiết lập FDM, một sàn một lớp được đặt vào lỗ sẽ in không có đỡ, chẳng hạn lỗ khoét bậc in lật ngược. Chọn lỗ để bật hoặc tắt sàn của nó; mô hình không bao giờ đổi. Tệp > Xuất ghi thiết kế như hiện có: hãy xuất từ một thiết lập (Cài đặt tài liệu > Chế tạo) để thêm các sàn.",
     "ui.intent.add_setup": "Thêm thiết lập",
@@ -406,6 +448,10 @@
     "ui.intent_title": "Ý ĐỊNH CHẾ TẠO"
   },
   "zh": {
+    "MANUFACTURING": "制造",
+    "Print Bridges": "打印桥",
+    "Setups...": "设置...",
+    "Show Intent": "显示意图",
     "cmd.intent.detect": "查找制造意图",
     "cmd.intent.list": "列出制造意图",
     "cmd.intent.set": "制造意图",
@@ -414,6 +460,8 @@
     "cmd.intent.setup.export": "从设置导出",
     "cmd.intent.setup.remove": "移除制造设置",
     "cmd.intent.setup.set": "更改制造设置",
+    "cmd.intent.setups": "制造设置",
+    "cmd.intent.show": "显示制造意图",
     "error.intent_layer": "层高、线宽和最小壁厚必须是以毫米为单位的数字，例如 0.2 mm。",
     "help.intent.set": "在不改变模型的前提下为模型添加内容。在 FDM 设置中，会在无支撑打印的孔内加一层底板，例如倒置打印的沉孔。点选孔即可开启或关闭其底板；模型始终不变。文件 > 导出会按原样写出设计：要加入底板，请从设置（文档设置 > 制造）导出。",
     "ui.intent.add_setup": "添加设置",

@@ -378,3 +378,32 @@ mod tests {
         assert_keys(input_schema_for::<SetParams>(), &["body", "face", "kind", "point", "setup", "state", "value", "visible"]);
     }
 }
+
+/// `intent.show`: show or hide the manufacturing intent in the view. A view setting the window
+/// keeps: not saved with the design, not an undo step, and it never opens a dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShowParams {
+    /// True shows the active setup's intent over the model, false hides it; omitted toggles it.
+    #[serde(default, deserialize_with = "super::types::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub visible: Option<bool>,
+}
+
+/// What `intent.show` returns: the request echoed. The window applies it to its view and the
+/// design is not changed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ShowResult {
+    /// The requested state; absent when the call asked to toggle it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `intent.setups`: the design's manufacturing setups. It takes nothing; the app's Setups button
+/// opens Document Settings, Manufacturing, and a programmatic call never opens a window.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetupsParams {}

@@ -2397,6 +2397,9 @@ impl SolveApp {
                 }
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
+                // The view's Show manufacturing intent: one setting for the ribbon, the View menu and
+                // the Browser's eye (`intent_shown`).
+                "intent.show" => self.intent_shown.set(v.get("visible").and_then(Value::as_bool).unwrap_or(!self.intent_shown.get())),
                 "view.grid" => self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid),
                 "view.ground_shadow" if v.get("mode").is_none() => {
                     self.ui.ground_shadow = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.ground_shadow);
@@ -3239,6 +3242,7 @@ impl SolveApp {
                 | "view.ground_shadow"
                 | "view.navigation_bar"
                 | "view.browser"
+                | "intent.show"
                 | "view.parts_library"
                 | "view.next_tab"
                 | "view.previous_tab"
@@ -3511,6 +3515,12 @@ impl SolveApp {
         }
         if id == "document.inspect" {
             design_report::open(self);
+            return;
+        }
+        // Setups...: the Manufacturing tab of Document Settings. Only the app's button opens it;
+        // the command over the control channel answers with the setups and opens nothing.
+        if id == "intent.setups" {
+            manufacturing_settings::open(self);
             return;
         }
         if id == "assembly.bom" {

@@ -697,6 +697,9 @@ pub const SECTIONS: &[Section] = &[
         promoted: 3,
         ids: &["construct.plane", "construct.axis", "construct.point", "construct.plane.offset"],
     },
+    // Manufacturing intent (#21070, RFC 0023), authored while modelling: mark a print bridge, show
+    // the intent over the model, open the setups. Needs no Manufacture workspace and no setup.
+    Section { tab: "MODEL", panel: "MANUFACTURING", promoted: 3, ids: &["intent.set", "intent.show", "intent.setups"] },
     // Only while a component other than the design is active (`toolbar::panel_shown`), pinned at
     // the right as FINISH SKETCH is. The next group comes after it when both show.
     Section { tab: "MODEL", panel: "ACTIVE COMPONENT", promoted: 1, ids: &["component.activate.parent"] },
@@ -1039,6 +1042,9 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("contact.check", "Contact"),
     ("contact.enable_sets", "Contact Sets"),
     ("document.inspect", "Inspect"),
+    ("intent.set", "Print Bridges"),
+    ("intent.setups", "Setups..."),
+    ("intent.show", "Show Intent"),
     ("drawing.annotations.align", "Align"),
     ("drawing.annotations.space", "Space"),
     ("drawing.check.planned", "Check Drawing"),
@@ -2276,6 +2282,20 @@ mod tests {
             ("SURFACE", "EDIT", "solid.split_body"),
         ] {
             assert!(layout(tab, panel, &specs).unwrap().0.iter().any(|c| c.id == id));
+        }
+    }
+
+    /// Manufacturing intent is authored while modelling (RFC 0023): the MODEL tab has a Manufacturing
+    /// group with the Print Bridges tool, the view toggle and Setups..., and no workspace is needed.
+    #[test]
+    fn the_model_tab_has_a_manufacturing_group_with_the_intent_commands() {
+        let specs = solidcraft_engine::command_specs();
+        let (commands, count) = layout("MODEL", "MANUFACTURING", &specs).unwrap();
+        assert_eq!(commands.iter().take(count).map(|c| c.id).collect::<Vec<_>>(), ["intent.set", "intent.show", "intent.setups"]);
+        assert!(panels("MODEL").contains(&"MANUFACTURING"));
+        for id in ["intent.set", "intent.show", "intent.setups"] {
+            let spec = solidcraft_engine::find_command(id).unwrap();
+            assert_eq!(destination(spec), Some(("MODEL", "MANUFACTURING")), "{id}");
         }
     }
 

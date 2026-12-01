@@ -701,7 +701,9 @@ fn display_pick(app: &mut SolveApp, item: &str) {
         "browser_tree" => {
             let _ = app.run("view.browser", json!({}));
         }
-        "intent_shown" => app.intent_shown.set(!app.intent_shown.get()),
+        "intent_shown" => {
+            let _ = app.run("intent.show", json!({}));
+        }
         "agent_cursor" => app.ui.agent_cursor.show = !app.ui.agent_cursor.show,
         "agent_chat" => {
             app.agent_chat.open = !app.agent_chat.open;

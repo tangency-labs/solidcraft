@@ -535,6 +535,28 @@ fn a_double_toggle_of_the_browser_tree_leaves_it_open() {
     assert!(crate::browser::panel_open(&h.app), "the tree is open again");
 }
 
+/// The Design ribbon's Manufacturing group, the View menu and the Browser's eye are one setting:
+/// `intent.show` sets and toggles it, and Setups... opens Document Settings, Manufacturing, while a
+/// programmatic `intent.setups` opens nothing.
+#[test]
+fn the_manufacturing_group_shows_intent_and_opens_the_setups_without_a_dialog_from_a_call() {
+    let mut h = Harness::new();
+    assert!(!h.app.intent_shown.get());
+    h.app.run("intent.show", json!({})).unwrap();
+    assert!(h.app.intent_shown.get(), "no parameter toggles it on");
+    h.app.run("intent.show", json!({"visible": false})).unwrap();
+    assert!(!h.app.intent_shown.get(), "visible: false hides it");
+    h.app.run("intent.show", json!({"visible": true})).unwrap();
+    assert!(h.app.intent_shown.get(), "visible: true shows it");
+    assert!(h.app.run("intent.show", json!({"nope": 1})).is_err(), "an unknown key is refused");
+    // A call reads the setups and opens no window; the ribbon's button opens the window.
+    let answer = h.app.run("intent.setups", json!({})).unwrap();
+    assert!(answer.get("setups").is_some(), "{answer}");
+    assert!(h.app.manufacturing_settings.is_none(), "a call opens no window");
+    h.app.start("intent.setups");
+    assert!(h.app.manufacturing_settings.is_some(), "Setups... opens the Manufacturing window");
+}
+
 #[test]
 fn origin_axes_display_menu_and_preferences_share_an_opt_in_setting() {
     let mut h = Harness::new();

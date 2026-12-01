@@ -19,7 +19,9 @@ use solidcraft_doc::{FabricationMode, FdmSettings, IntentSetup, IntentState, Int
 use super::CommandSpec;
 use crate::intent::{self, Entry};
 use crate::params::{bad, string_list};
-use crate::schema::intent::{IntentResult, ItemOut, LeftOut, SetResult, SetupExportResult, SetupOut, SetupResult};
+use crate::schema::intent::{
+    IntentResult, ItemOut, LeftOut, SetResult, SetupExportResult, SetupOut, SetupResult, SetupsParams, ShowParams, ShowResult,
+};
 use crate::{EngineError, Result, Session};
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -65,12 +67,30 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("bodies?: name | [names] (default every solid body); kind?: print_bridge; setup?: id or name (default the active one) → as intent.list, only what the rules find now, on the exact geometry. Print bridge: a planar step facing down with a smaller hole continuing upward from it (a counterbore printed upside down, a hole opening onto a ledge above), and the round roof of a horizontal hole, along the print direction; each held by the persistent name of its hole wall (the first of target). Read-only"),
     CommandSpec::new("intent.set", "Manufacturing Intent", crate::checked!("intent.set", set))
         .icon("print_face")
-        .at("SOLID", "INSPECT")
+        .at("MODEL", "MANUFACTURING")
         .contract(&SET_CONTRACT)
         .output(crate::schema::output_schema_for::<SetResult>)
         .params("body; kind?: print_bridge (default the first kind that finds something there); face?: the item's first face by persistent name | point?: [x, y, z] on one of its faces or the edge between them, in mm; state?: auto | on | off | toggle (default toggle: auto, off, on, auto); visible?: bool (the item's eye in the view, apart from state); value?: {mode, number? | text? | flag?} (for kinds that take one; none of the three forgets it); setup?: read the intent as this setup (id or name; default the active one, required: an item is read in a process) → {item}: auto follows the search, on applies wherever the search finds the thing, off never applies. On where no rule finds anything is allowed at a picked circular edge (point on it): the floor uses that circle, with a warning in param_warnings (the item is then `detected: false`, variant `picked`); anywhere else it is refused, nothing is guessed. A print bridge's value, in the fdm mode, is its style as text: `floor` (one whole layer across the hole, drilled out) or `criss_cross` (no drilling: two layers over the counterbore, the first its outline less a slot as wide as the hole, the second the outline less a square the hole's diameter across); the default is criss_cross for a hole at least two 0.45 mm line widths across, else floor. A floor fills whole layers: it starts at the step plane and its top snaps up to the next multiple of the layer height from the body's lowest point along the print direction. Saved in the design as manufacturing intent, held by the exact face name so it follows edits that keep the face. The body's shape never changes. Undoable"),
+    CommandSpec::new("intent.show", "Show Manufacturing Intent", crate::checked!("intent.show", show))
+        .icon("select")
+        .at("MODEL", "MANUFACTURING")
+        .noundo()
+        .doc_only()
+        .contract(&SHOW_CONTRACT)
+        .output(crate::schema::output_schema_for::<ShowResult>)
+        .params("visible?: bool (omitted: toggle) → visible?; show or hide the active setup's manufacturing intent over the model, the same view setting as the View menu's Show manufacturing intent (a view setting: not saved, not an undo step)"),
+    CommandSpec::new("intent.setups", "Manufacturing Setups", crate::checked!("intent.setups", setups))
+        .icon("settings")
+        .at("MODEL", "MANUFACTURING")
+        .noundo()
+        .read_only()
+        .contract(&SETUPS_CONTRACT)
+        .output(crate::schema::output_schema_for::<SetupResult>)
+        .params("no parameters → {setup?, setups}: the design's setups and the active one, read-only; in the app the command opens Document Settings, Manufacturing, where they are edited (a call over the control channel opens nothing; edit with intent.setup.add, intent.setup.set, intent.setup.remove and intent.setup.activate)"),
 ];
 
+const SHOW_CONTRACT: crate::schema::TypedContract<ShowParams> = crate::schema::TypedContract::new();
+const SETUPS_CONTRACT: crate::schema::TypedContract<SetupsParams> = crate::schema::TypedContract::new();
 const SETUP_ADD_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetupAddParams> = crate::schema::TypedContract::new();
 const SETUP_SET_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetupSetParams> = crate::schema::TypedContract::new();
 const SETUP_REMOVE_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetupRemoveParams> = crate::schema::TypedContract::new();
@@ -206,6 +226,30 @@ fn body_target(cmd: &str, s: &Session, name: &str) -> Result<SetupTarget> {
 fn setup_reply(s: &Session, id: Option<&str>) -> Result<Value> {
     let setup = id.and_then(|id| s.doc.manufacturing_intent.setup(id)).map(|x| setup_out(&s.doc, x));
     reply(SetupResult { setup, setups: setups_out(&s.doc), param_warnings: Vec::new() })
+}
+
+/// `intent.show`: the view setting is the window's, so the engine checks the request and echoes it.
+fn show(_s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "intent.show";
+    let p = match p {
+        Value::Null => serde_json::json!({}),
+        Value::Object(_) => p.clone(),
+        _ => return Err(bad(cmd, "parameters must be an object")),
+    };
+    let request: ShowParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    reply(ShowResult { visible: request.visible, param_warnings: Vec::new() })
+}
+
+/// `intent.setups`: read the setups; the window opens its own editor for the app's button.
+fn setups(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "intent.setups";
+    match p {
+        Value::Null => {}
+        Value::Object(map) if map.is_empty() => {}
+        _ => return Err(bad(cmd, "takes no parameters")),
+    }
+    let id = s.doc.manufacturing_intent.active_setup.clone();
+    setup_reply(s, id.as_deref())
 }
 
 fn setup_add(s: &mut Session, p: &Value) -> Result<Value> {
