@@ -28,11 +28,13 @@ pub(crate) fn needs_repair(model: &Model, body: &ModelBody) -> bool {
         || (!body.body.is_mesh() && import_defects::body_import_issues(model, body).iter().any(|i| i.kind == IssueKind::NeedsRepair))
 }
 
-/// The first of `bodies` (names) flagged as needing repair in `model`.
-pub(crate) fn needs_repair_among<'a>(model: &Model, bodies: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let st = model.state();
+/// The first of `bodies` (names) flagged as needing repair in `st`, falling back to
+/// `model.state()` for any name absent from `st` (e.g. when placement fails and
+/// `session_world` is empty).
+pub(crate) fn needs_repair_among<'a>(model: &Model, st: &ModelState, bodies: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut fallback = None;
     bodies.into_iter().find_map(|name| {
-        let b = st.body(name)?;
+        let b = st.body(name).or_else(|| fallback.get_or_insert_with(|| model.state()).body(name))?;
         needs_repair(model, b).then(|| name.to_string())
     })
 }

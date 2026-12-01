@@ -6946,3 +6946,89 @@ fn countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole() {
     assert_eq!(plate.solid_count().unwrap(), 1);
     assert_eq!(plate.check(CheckLevel::All).unwrap().failures, 0);
 }
+
+/// SolidCraft #24635: a tilted sketch extrusion cuts the tube close to its seam.
+/// In the cutter's circular cross section, each axial interval runs through the
+/// radial wall from `sqrt(36 − z²)` to `sqrt(144 − z²)`, divided
+/// by the y component of the cutter axis. Where the cutter starts inside the
+/// wall, its start plane clips that interval. Integrating over the disk gives
+/// a remaining volume of 2932.707733 mm³ throughout the tested offsets.
+#[test]
+#[allow(clippy::disallowed_methods)] // unit normalization of the issue's sketch frame
+fn a_tilted_extrusion_cuts_the_tube_just_off_its_seam() {
+    all_fixes();
+    let mut failures = Vec::new();
+    let x = [1.0, 0.0, 0.0];
+    let stock_rim = |radius, axis| Curve::Arc {
+        center: [-4.0, 0.0, 0.0],
+        axis,
+        reference: [0.0, 1.0, 0.0],
+        radius,
+        start: 0.0,
+        end: TAU,
+    };
+    let stock = extrude(
+        &[stock_rim(12.0, x), stock_rim(6.0, [-1.0, 0.0, 0.0])],
+        x,
+        9.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+
+    let length = (0.984_808_f64 * 0.984_808 + 0.173_648_f64 * 0.173_648).sqrt();
+    let (s, c) = (0.173_648 / length, 0.984_808 / length);
+    let direction = [s, c, 0.0];
+    for (offset, seam) in [
+        (0.0, 0.0),
+        (5e-6, 0.0),
+        (10e-6, 0.0),
+        (20e-6, 0.0),
+        (30e-6, 0.0),
+        (12e-6, 0.0),
+        (15e-6, 0.0),
+        (-12e-6, 0.0),
+        (-15e-6, 0.0),
+        (12e-6, 0.6131),
+        (15e-6, 0.6131),
+        (20e-6, 0.6131),
+    ] {
+        let hole = Curve::Arc {
+            center: [0.910_402 - 1.939_873 * c, 5.163_145 + 1.939_873 * s, offset],
+            axis: direction,
+            reference: [c, -s, 0.0],
+            radius: 2.5,
+            start: seam,
+            end: seam + TAU,
+        };
+        let cutter = extrude(&[hole], direction, 8.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        match boolean(stock.copy().unwrap(), cutter, BooleanOp::Subtract) {
+            Ok(Some(result)) => {
+                let record = result.to_record().unwrap().0;
+                let decoded = Body::from_record(&record, true).unwrap().0;
+                for (representation, body) in [("held", result), ("decoded", decoded)] {
+                    let report = body.check(CheckLevel::All).unwrap();
+                    let measured = volume(&body);
+                    if !report.is_valid()
+                        || body.solid_count().unwrap() != 1
+                        || (measured - 2_932.707_732_997).abs() > 1e-6
+                    {
+                        failures.push(format!(
+                            "{representation}, offset {offset}, seam {seam}: volume {measured}; {}",
+                            report.text
+                        ));
+                    }
+                }
+            }
+            outcome => failures.push(format!(
+                "offset {offset}, seam {seam}: {}; {:?}",
+                outcome
+                    .err()
+                    .map_or_else(|| "empty cut".into(), |e| format!("{e:?}")),
+                session::take_failure_detail()
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

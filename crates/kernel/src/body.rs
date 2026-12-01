@@ -631,6 +631,22 @@ pub fn display_tolerance(size: f64) -> MeshTolerance {
     MeshTolerance { chord: (size * 1e-3).max(1e-3), angle: Some(DISPLAY_ANGLE) }
 }
 
+/// How far [`Body::planar_edges`] lets a piece lie from its edge's curve on a part of size
+/// `size` (mm): `(size * 1e-7).max(1e-9) * 10`. The three numbers are this kernel's
+/// conventions, set when exact edge projection came in, not derived from one bound:
+/// - `1e-7` of the size is the relative resolution the kernel treats as one point on a part of
+///   that size (the same fraction sets `blend_variable`'s edge tolerance and `delete_face`'s
+///   point match), far above f64 rounding (about 2e-16 of the size) so that evaluating,
+///   intersecting and refitting a curve stays inside it;
+/// - `1e-9` mm is the floor for a size that gives no scale (an empty or degenerate box), so the
+///   tolerance is never zero;
+/// - `10` is the margin over that resolution for a projected or fitted piece, whose ends come
+///   from separate evaluations of the curve and of its fit, so that an exact edge is not refused
+///   (solidcore's `planar_edges_tolerance` uses the same factor).
+pub(crate) fn planar_edges_tolerance_at(size: f64) -> f64 {
+    (size * 1e-7).max(1e-9) * 10.0
+}
+
 /// Box diagonal of a record's vertices and points along its edges (0 when it has none or no
 /// finite extent). The edges count: SMLib closes a sphere, a cylinder or a torus along seams, so
 /// its vertices alone can be two poles or a single point (a torus came out 1 mm across, and its
@@ -947,6 +963,14 @@ impl Body {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
+    /// [`Body::from_record`] as solidcore holds it, whatever kernel the build holds the bodies
+    /// solidcore makes with: a solidcore body's file read back as it was written
+    /// ([`crate::decode_native_body`]), and what the loopback kernel holds
+    /// ([`crate::loopback::restore`]).
+    pub(crate) fn from_record_unheld(record: Brep) -> Result<Body> {
+        Ok(Body::bare(solid_record(record)?, None))
+    }
+
     /// The body of SMLib's export of a B-rep (its record, in canonical order). The SMLib body
     /// the export came from is not kept: the export is not exact to the bit (its parameters,
     /// radians, pcurves), so that body measures and operates a little differently from the
@@ -1126,13 +1150,26 @@ impl Body {
         given.or_else(|| self.record().edges.get(edge).map(edge_exact_of))
     }
 
+    /// Face `face`'s surface exactly (canonical index), in the exchange form
+    /// ([`solidcraft_kernel_api::FaceExact`]): what comparing a free-form face with another
+    /// takes. `None` past the body's faces. A body another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::face_exact`]) and reads its record (counted here) only
+    /// when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn face_exact(&self, face: usize) -> Option<solidcraft_kernel_api::FaceExact> {
+        match self.held_item_answer("face exact", face, crate::topology::Numbering::face_id, |b, id| b.face_exact(id)) {
+            Err(()) => None,
+            Ok(Some(exact)) => Some(exact),
+            Ok(None) => self.record().faces.get(face).map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.clone() }),
+        }
+    }
+
     /// The record to read edge `edge` (canonical index) exactly in a plane from, and the edge's
     /// index in it: the body's own record for a body solidcore holds. For a body another kernel
-    /// holds, a record of that edge alone, made from the exact curve, vertices and tolerance its
-    /// kernel gives ([`Body::edge_exact`], [`Body::vertex_point`]), when every face the edge
-    /// bounds is one its kernel says is not a cylinder: an edge of a cylinder is read along the
-    /// cylinder's axis by that face ([`Body::cylinder_edge_projection`]), which takes the faces.
-    /// Its record (counted here) otherwise.
+    /// holds, a record of that edge alone, made from the exact curve, vertices, tolerance and
+    /// face surfaces its kernel gives ([`Body::edge_exact`], [`Body::vertex_point`]), when its
+    /// kernel names the surface of every face the edge bounds. Its record (counted here)
+    /// otherwise.
     #[track_caller]
     fn projection_record(&self, edge: usize) -> (std::sync::Arc<Brep>, usize) {
         if let Some(alone) = self.held_edge_record(edge) {
@@ -1148,12 +1185,17 @@ impl Body {
     }
 
     /// A record of edge `edge` of a body another kernel holds alone ([`Body::projection_record`]):
-    /// no faces, the edge's vertices (one for a closed edge) and the edge on its exact curve.
-    /// `None` when no other kernel holds the body, or its kernel does not give all of it.
+    /// the edge's vertices (one for a closed edge), the edge on its exact curve, and the
+    /// cylinders it bounds as faces with no loops, which the edge uses: an edge of a cylinder is
+    /// read along the cylinder's axis by that face ([`Body::cylinder_edge_projection`]). The
+    /// other faces it bounds are left out (only a cylinder is read). `None` when no other kernel
+    /// holds the body, or its kernel does not give all of it.
     fn held_edge_record(&self, edge: usize) -> Option<Brep> {
         use solidcraft_kernel_api::HeldSurface;
         let RecordCell::Held(cell) = &self.record else { return None };
         let topology = crate::topology::BodyTopology::Held(cell.topology()?);
+        let mut faces = Vec::new();
+        let mut uses = Vec::new();
         for face in topology.edge_faces(edge) {
             match self.held_face_surface(face)? {
                 HeldSurface::Plane { .. }
@@ -1161,7 +1203,20 @@ impl Body {
                 | HeldSurface::Sphere { .. }
                 | HeldSurface::Torus { .. }
                 | HeldSurface::Spline => {}
-                HeldSurface::Cylinder { .. } | HeldSurface::Other => return None,
+                HeldSurface::Cylinder { origin, axis, radius } => {
+                    // Only the axis (x × y) and a point on it are read of the frame.
+                    let [x_axis, y_axis] = solidcore_ops::affine::frame_axes(axis, [1.0, 0.0, 0.0])
+                        .or_else(|_| solidcore_ops::affine::frame_axes(axis, [0.0, 1.0, 0.0]))
+                        .ok()?;
+                    uses.push(brep::EdgeUseRef { face: u32::try_from(faces.len()).ok()?, r#loop: 0, position: 0, upper: false });
+                    faces.push(brep::Face {
+                        surface: Surface::Cylinder { frame: brep::Frame { origin, x_axis, y_axis }, radius },
+                        nurbs: None,
+                        domain: [[0.0, std::f64::consts::TAU], [0.0, 0.0]],
+                        loops: Vec::new(),
+                    });
+                }
+                HeldSurface::Other => return None,
             }
         }
         let [v0, v1] = topology.edge_vertices(edge)?;
@@ -1186,8 +1241,8 @@ impl Body {
             tolerance,
             regions: Vec::new(),
             shells: Vec::new(),
-            faces: Vec::new(),
-            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses: Vec::new() }],
+            faces,
+            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses }],
             vertices,
         })
     }
@@ -1717,6 +1772,20 @@ impl Body {
             return Vec::new();
         }
         let chord = (self.size() * 1e-3).max(1e-4);
+        // A body another kernel holds: the faces by the topology it gives, the points on the
+        // exact curves it gives ([`Body::edge_exact`]).
+        if let RecordCell::Held(cell) = &self.record
+            && let Some(held) = cell.topology()
+        {
+            let topology = crate::topology::BodyTopology::Held(held);
+            return (0..held.edges.len())
+                .map(|e| {
+                    let fs: Vec<u32> = topology.edge_faces(e).into_iter().filter_map(|f| u32::try_from(f).ok()).collect();
+                    let pts = self.edge_exact(e).and_then(|x| edge_points(&edge_of_exact(x), chord).ok()).unwrap_or_default();
+                    (fs, pts)
+                })
+                .collect();
+        }
         self.record
             .edges
             .iter()
@@ -2303,19 +2372,18 @@ impl Body {
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
     }
 
-    /// A box around the body worked out without meshing it: its vertices and its edges' control
-    /// points (a spline lies in the hull of its controls; a face's surface does not count, as an
-    /// imported face is often trimmed from a far larger one). A face curving out beyond all of
+    /// A box around the body worked out without meshing it: its vertices and the control points
+    /// of the piece of curve each edge spans (a spline lies in the hull of its controls; neither
+    /// a face's surface nor the rest of an edge's curve counts, as an imported face or edge is
+    /// often trimmed from a far larger one). A face curving out beyond all of
     /// its edges (a dome on a circle) can reach past it, so it frames a view while the body is
     /// still being meshed; [`Body::exact_bounds`] is the exact one. A mesh body's box is its
-    /// triangles'.
+    /// triangles'; a body another kernel holds gives that kernel's tight box when it has one.
     pub fn outline_bounds(&self) -> Aabb3 {
-        let mut b = Aabb3::EMPTY;
-        if self.held_body().is_some()
-            && let Some(held) = self.bounds.lock().ok().and_then(|g| *g)
-        {
+        if let Some(held) = self.held_bounds() {
             return held;
         }
+        let mut b = Aabb3::EMPTY;
         if let Some(m) = &self.mesh {
             for p in &m.positions {
                 b.add(*p);
@@ -2340,6 +2408,23 @@ impl Body {
         record_outline(&self.record)
     }
 
+    /// The box of a body another kernel holds: the one kept for it, else the one its kernel gives
+    /// ([`solidcraft_kernel_api::HeldBody::bounds`]), kept. `None` when no other kernel holds it
+    /// or its kernel gives no box. Its kernel is asked with the cell unlocked: a kernel may keep
+    /// the box in this very cell as it measures it (the loopback's body shares it).
+    fn held_bounds(&self) -> Option<Aabb3> {
+        let held = self.held_body()?;
+        if let Some(kept) = self.bounds.lock().ok().and_then(|g| *g) {
+            return Some(kept);
+        }
+        let given = crate::guard("held body bounds", || Ok(held.bounds())).ok().flatten()?;
+        let b = Aabb3 { min: v3(given[0]), max: v3(given[1]) };
+        if !(b.min.is_finite() && b.max.is_finite()) || b.is_empty() {
+            return None;
+        }
+        Some(*self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(b))
+    }
+
     /// Whether [`Body::exact_bounds`] is already cached for this body.
     pub(crate) fn has_cached_bounds(&self) -> bool {
         self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some())
@@ -2349,6 +2434,10 @@ impl Body {
     /// is its triangles'. Measured once per record: a boolean asks for the box of every body it
     /// meets, and the same bodies come back feature after feature. A failure is not kept.
     pub fn exact_bounds(&self) -> Result<Aabb3> {
+        // Another kernel's box, when it gives one: a tight box, as this is.
+        if let Some(held) = self.held_bounds() {
+            return Ok(held);
+        }
         // Held while measuring, so callers on other threads wait for this measurement.
         let mut slot = self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(b) = *slot {
@@ -2405,7 +2494,9 @@ impl Body {
     }
 
     /// Rough heap footprint, for the evaluation cache's byte budget: the B-rep topology is what
-    /// makes a kept timeline snapshot expensive, so it dominates the estimate.
+    /// makes a kept timeline snapshot expensive, so it dominates the estimate. A body another
+    /// kernel holds is counted by the topology its kernel gives ([`Body::topology`]), with no
+    /// record made for it.
     pub fn retained_bytes(&self) -> usize {
         if let Some(m) = &self.mesh {
             return m
@@ -2415,8 +2506,8 @@ impl Body {
                 .saturating_add(m.triangles.len().saturating_mul(12))
                 .saturating_add(m.corner_normals.len().saturating_mul(72));
         }
-        let uses: usize = self.record.faces.iter().flat_map(|f| &f.loops).map(|l| if let Loop::Edges { edges } = l { edges.len() } else { 1 }).sum();
-        self.record.faces.len() * 2048 + uses * (512 + 96)
+        let topology = self.topology();
+        topology.face_count() * 2048 + topology.loop_places() * (512 + 96)
     }
 
     /// The body's triangles, `t` from its exact surfaces: SolidCraft's one mesher (the planner,
@@ -2729,6 +2820,15 @@ impl Body {
         Ok(m)
     }
 
+    /// Whether [`Body::mesh`] gives this body's mesh with its edges flagged by
+    /// [`Body::flag_mesh_edges`] for this body itself: a B-rep body solidcore meshes through
+    /// the recent meshes ([`crate::mesh_cache`], found by this record, split lines and size,
+    /// all the flags read). Not a placed copy (flagged for its original), a body keeping its
+    /// own meshes (kept by record only), a body another kernel holds or a mesh body.
+    pub(crate) fn mesh_flagged_for_itself(&self) -> bool {
+        !self.is_mesh() && self.held_body().is_none() && self.display_of.is_none() && self.memo().filter(|memo| memo.meshes).is_none()
+    }
+
     /// Classify display edges from polylines and face adjacency in this body's coordinates and
     /// record order. This does not require a triangle mesh.
     pub fn flag_mesh_edges(&self, mesh: &mut Mesh) {
@@ -2752,6 +2852,20 @@ impl Body {
                 })
                 .collect());
         }
+        // A body another kernel holds: each edge on the exact curve its kernel gives
+        // ([`Body::edge_exact`]), in canonical order.
+        if let RecordCell::Held(cell) = &self.record
+            && let Some(topology) = cell.topology()
+        {
+            let mut out = Vec::with_capacity(topology.edges.len());
+            for index in 0..topology.edges.len() {
+                let exact = self.edge_exact(index).ok_or_else(|| KernelError::Invalid(format!("edge {index} has no curve")))?;
+                let points = edge_points(&edge_of_exact(exact), tol)?;
+                let (mid, length) = polyline_mid(&points);
+                out.push(EdgeInfo { index, points, mid, length });
+            }
+            return Ok(out);
+        }
         let rec = self.record();
         let mut out = Vec::with_capacity(rec.edges.len());
         for (index, edge) in rec.edges.iter().enumerate() {
@@ -2766,7 +2880,21 @@ impl Body {
     /// edge's curve (a NURBS within this of a circle is that arc), so how far a piece's ends may
     /// lie from the edge's vertices.
     pub fn planar_edges_tolerance(&self) -> f64 {
-        (self.size() * 1e-7).max(1e-9) * 10.0
+        planar_edges_tolerance_at(self.size())
+    }
+
+    /// [`Body::planar_edges_tolerance`] at this body's exact size: the diagonal of
+    /// [`Body::exact_bounds`], the exact box of its faces, edges and vertices. [`Body::size`] is
+    /// measured when the body is made and can fall back to a mesh's triangles; this reads the
+    /// B-rep alone, so a decision about the model can rest on it. A mesh body has no exact faces
+    /// and is refused.
+    pub fn exact_planar_edges_tolerance(&self) -> Result<f64> {
+        self.require_brep("the precision of a body's faces")?;
+        let size = self.exact_bounds()?.diagonal();
+        if !size.is_finite() {
+            return Err(KernelError::Failed("the precision of a body's faces: its exact box has no finite size".into()));
+        }
+        Ok(planar_edges_tolerance_at(size))
     }
 
     /// Edges `indices` (record edge indices) as planar curves in `plane`'s coordinates:
@@ -3662,6 +3790,9 @@ impl Body {
     }
     /// B-rep vertices (none for a mesh body).
     pub fn vertex_count(&self) -> usize {
+        if let RecordCell::Held(_) = &self.record {
+            return self.topology().vertex_count();
+        }
         self.record.topology().vertices.len()
     }
 
@@ -3941,6 +4072,12 @@ fn edge_exact_of(e: &brep::Edge) -> solidcraft_kernel_api::EdgeExact {
     solidcraft_kernel_api::EdgeExact { curve: e.curve.clone(), form: e.nurbs.clone(), interval: e.interval }
 }
 
+/// An edge on `exact`'s curve alone (no vertices, no uses), for reading points along it.
+fn edge_of_exact(exact: solidcraft_kernel_api::EdgeExact) -> brep::Edge {
+    let solidcraft_kernel_api::EdgeExact { curve, form, interval } = exact;
+    brep::Edge { curve, nurbs: form, interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
+}
+
 /// What kind of curve an edge runs on ([`EdgeCurve::kind`]): the kind its kernel holds it as,
 /// not its shape (a straight B-spline is a spline), with the defining numbers of a circle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4064,10 +4201,11 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     ts.into_iter().map(at).collect()
 }
 
-/// Grow `b` by a curve's hull over `interval`: its control points for splines, its points for
-/// lines, circles and ellipses (their exact extreme points), the leader's hull for an
-/// intersection curve.
+/// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
+/// and polylines (an edge is often a short piece of a far larger curve), its points for lines,
+/// circles and ellipses (their exact extreme points), the leader's hull for an intersection curve.
 fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
+    use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {
             if let Ok(e) = solidcraft_geom::brep::eval::CurveEval::new(c) {
@@ -4079,16 +4217,44 @@ fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
                 }
             }
         }
-        Curve::Polyline { points } | Curve::Spline { points, .. } => points.iter().for_each(|p| b.add(v3(*p))),
-        Curve::RationalSpline { homogeneous, .. } => {
-            for h in homogeneous {
-                if h[3] > 0.0 {
-                    b.add(Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
-                }
-            }
+        Curve::Polyline { points } => polyline_hull(points, interval, b),
+        Curve::Spline { knots, points } => spline_hull(knots, &points.iter().map(|p| HPoint::weighted(v3(*p), 1.0)).collect::<Vec<_>>(), interval, b),
+        Curve::RationalSpline { knots, homogeneous } => {
+            spline_hull(knots, &homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect::<Vec<_>>(), interval, b);
         }
         Curve::SurfaceIntersection { leader, .. } => curve_hull(leader, interval, b),
     }
+}
+
+/// Grow `b` by the control points of a spline's piece on `interval`, which hold that piece. The
+/// piece's points lie in the hull of all of them, so it is cut out only when all of them would
+/// grow `b`; all of them when it cannot be. Points of weight 0 or less are left out.
+fn spline_hull(knots: &[f64], ctrl: &[solidcraft_geom::bspline::HPoint], [t0, t1]: [f64; 2], b: &mut Aabb3) {
+    use solidcraft_geom::bspline::{HPoint, MAX_SPLINE_DEGREE, segment};
+    let add = |b: &mut Aabb3, points: &[HPoint]| points.iter().filter(|h| h.w > 0.0).filter_map(|h| h.project()).for_each(|p| b.add(p));
+    let mut all = *b;
+    add(&mut all, ctrl);
+    if all == *b {
+        return;
+    }
+    let n = ctrl.len();
+    let piece = knots.len().checked_sub(n + 1).filter(|&p| p <= MAX_SPLINE_DEGREE).and_then(|p| {
+        let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
+        let (a, z) = (t0.max(lo), t1.min(hi));
+        if a > lo || z < hi { segment(p, knots, ctrl, a, z).ok() } else { None }
+    });
+    match piece {
+        Some((_, points)) => add(b, &points),
+        None => *b = all,
+    }
+}
+
+/// Grow `b` by the points of a polyline's segments that meet `interval` (segment i spans
+/// [i, i + 1]); all of them when none does.
+fn polyline_hull(points: &[[f64; 3]], [t0, t1]: [f64; 2], b: &mut Aabb3) {
+    let near = |i: usize| (t0 - 1.0..=t1 + 1.0).contains(&(i as f64));
+    let all = !(0..points.len()).any(near);
+    points.iter().enumerate().filter(|&(i, _)| all || near(i)).for_each(|(_, p)| b.add(v3(*p)));
 }
 
 #[cfg(test)]
