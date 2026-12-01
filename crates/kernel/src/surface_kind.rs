@@ -101,8 +101,9 @@ pub(crate) fn held_label(b: &Body, face: usize) -> HeldSurface {
 pub enum FaceSurfaceKind {
     /// A plane, cylinder, cone, sphere or torus ([`face_surface`]).
     Analytic(FaceSurface),
-    /// A B-spline or NURBS surface in which [`face_surface`] finds no analytic surface. A flat
-    /// face held as a B-spline is one too: the record's label is read, not the face's shape.
+    /// A B-spline or NURBS surface in which [`face_surface`] finds no analytic surface. A flat or
+    /// round face held as one is [`FaceSurfaceKind::Analytic`] where its whole net is proved to
+    /// lie on a plane, cylinder, cone, sphere or torus.
     Spline,
     /// Any other face: a blend or sweep held by its definition that is not a torus, a profile
     /// revolved and placed (even one whose profile is a line or an arc: such a face is not read
@@ -923,7 +924,7 @@ mod tests {
         let Some(FaceSurface::Plane { normal, point }) = face_surface(&body, top) else {
             panic!("not a plane: {:?}", face_surface(&body, top));
         };
-        assert!((point.z - 10.0).abs() < 1e-9 || normal.vec().dot(Vec3::new(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9);
+        assert!((point.z - 10.0).abs() < 1e-9, "a point of the plane z = 10: {point:?}");
         assert!((normal.vec().z - 1.0).abs() < 1e-9, "outward normal of the top: {normal:?}");
         // the middle control row raised 1: no plane
         record.faces[top].surface = plane(1.0);
