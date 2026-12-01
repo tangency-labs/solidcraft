@@ -60,7 +60,8 @@ pub(super) fn check_center_sides(a: &JointOrigin, b: &JointOrigin, cmd: &str) ->
 /// The references a rule takes, for its refusal.
 fn needs(c: Constraint) -> &'static str {
     match c {
-        Constraint::Mate | Constraint::Flush => "two planar faces",
+        Constraint::Mate => "two planar faces, a planar face and a point, or two points",
+        Constraint::Flush => "two planar faces",
         Constraint::Distance => "two planar faces, or a planar face and a point",
         Constraint::Concentric => "two round faces, round edges or axes",
         Constraint::Insert => "two round edges",
@@ -168,6 +169,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let rule = kept(c, &j.a, &j.b, cmd)?;
         kind = rule.kind;
         let (a, b) = if rule.swap { (&j.b, &j.a) } else { (&j.a, &j.b) };
+        if rule.kind == JointKind::Ball && p.get("offset").is_some() {
+            return Err(bad(cmd, "a point-to-point mate cannot have an offset"));
+        }
         if c == Constraint::Angle && p.get("angle").is_none() && j.kind != JointKind::Angle {
             return Err(bad(cmd, "angle needs `angle`"));
         }
@@ -175,8 +179,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let flip = facing(s, &rule, a, b, turn, cmd)?;
         q.insert("type".into(), serde_json::to_value(rule.kind).map_err(|e| bad(cmd, e.to_string()))?);
         q.insert("flip".into(), json!(flip));
-        // The gap carries over to the new rule.
-        if p.get("offset").is_none() {
+        // A point-to-point mate has no gap; other rules keep the previous gap when omitted.
+        if rule.kind == JointKind::Ball {
+            q.remove("offset");
+        } else if p.get("offset").is_none() {
             q.insert("offset".into(), gap(&j));
         }
         swap = rule.swap;
@@ -357,6 +363,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let rule = kept(c, &a, &b, cmd)?;
+    if rule.kind == JointKind::Ball && p.get("offset").is_some() {
+        return Err(bad(cmd, "a point-to-point mate cannot have an offset"));
+    }
     let (a, b) = if rule.swap { (b, a) } else { (a, b) };
     if c == Constraint::Distance && p.get("offset").is_none() {
         return Err(bad(cmd, "distance needs `offset`"));
