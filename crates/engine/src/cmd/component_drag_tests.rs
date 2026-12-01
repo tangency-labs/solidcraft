@@ -386,3 +386,56 @@ fn an_unknown_name_or_a_number_that_is_no_occurrence_stays_a_plain_refusal() {
         assert!(e.ends_with(want), "{e}");
     }
 }
+
+#[test]
+fn ground_selected_treats_the_set_as_one_toggle_and_solves_once() {
+    let mut s = Session::default();
+    let (_, first) = part(&mut s, "A", [0.0, 0.0, 0.0]);
+    let (_, second) = part(&mut s, "B", [20.0, 0.0, 0.0]);
+    let (_, third) = part(&mut s, "C", [40.0, 0.0, 0.0]);
+    assert!(grounded(&s, first));
+    assert!(!grounded(&s, second) && !grounded(&s, third));
+
+    let result = run(
+        &mut s,
+        "occurrence.ground_selected",
+        json!({"occurrences": [first, second, second]}),
+    );
+    assert_eq!(result["grounded"], true);
+    assert_eq!(result["occurrences"].as_array().unwrap().len(), 2);
+    assert!(grounded(&s, first) && grounded(&s, second));
+    assert!(!grounded(&s, third));
+
+    let result = run(
+        &mut s,
+        "occurrence.ground_selected",
+        json!({"occurrences": [first, second]}),
+    );
+    assert_eq!(result["grounded"], false);
+    assert!(!grounded(&s, first) && !grounded(&s, second));
+
+    run(
+        &mut s,
+        "occurrence.ground_selected",
+        json!({"occurrences": [first, second], "grounded": true}),
+    );
+    assert!(grounded(&s, first) && grounded(&s, second));
+}
+
+#[test]
+fn ground_selected_rejects_invalid_ids_without_partially_changing_the_set() {
+    let mut s = Session::default();
+    let (_, first) = part(&mut s, "A", [0.0, 0.0, 0.0]);
+    let (_, second) = part(&mut s, "B", [20.0, 0.0, 0.0]);
+    let err = s
+        .execute(
+            "occurrence.ground_selected",
+            &json!({"occurrences": [second, 999_999]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("999999"));
+    assert!(!grounded(&s, second));
+    assert!(grounded(&s, first));
+}
+
