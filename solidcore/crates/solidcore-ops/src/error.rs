@@ -2,6 +2,7 @@
 //! [`std::fmt::Display`] here is a plain statement of the variant for logs and tests.
 
 use solidcore::error::blend::BlendFailure;
+use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
 use std::borrow::Cow;
 
@@ -481,7 +482,8 @@ pub enum Error {
     },
     /// An offset, shell, thicken, sheet offset or draft the kernel refuses with a reason of
     /// its own (its `OffsetFailure`, other than those [`Error::WallsTouch`],
-    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry): why, and the face it names, by
+    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry, or a surface extension it
+    /// refuses, [`OffsetRefusal::NotExtended`]): why, and the face it names, by
     /// its record index where the call takes the body's [`crate::Order`] (else by its index
     /// among the body's faces), when it names one the body holds.
     OffsetRefused {
@@ -692,7 +694,9 @@ pub enum OpenLoop {
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
-/// `OffsetFailure` names it. More reasons get names of their own, so match it with a wildcard.
+/// `OffsetFailure` names it, or its refusal to extend a face's surface
+/// ([`OffsetRefusal::NotExtended`]). More reasons get names of their own, so match it with a
+/// wildcard.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OffsetRefusal {
@@ -806,13 +810,16 @@ pub enum OffsetRefusal {
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
-    /// A face's surface cannot be extended past its edges as far as the offsets of the faces
-    /// beside it need to meet it (a B-spline's weight would vanish within the distance, a
-    /// sphere would run past its pole, a cone past its apex). `longest` is the longest
-    /// extension the kernel found that works, where it names one.
+    /// A face's surface cannot be extended past its edges as far as the faces beside it need
+    /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
+    /// B-spline's weight would not stay positive within the distance, a sphere would run past
+    /// its pole, a cone past its apex, a length was not measured). `largest` is an extension
+    /// the kernel found to work, where it names one; not proved the largest.
     NotExtended {
-        /// The longest extension that works, where the kernel names one.
-        longest: Option<f64>,
+        /// Why the kernel refuses the extension.
+        refusal: ExtendRefusal,
+        /// An extension that works, where the kernel names one.
+        largest: Option<f64>,
     },
     /// The body built fails what the input did not: what.
     Unsound {
@@ -928,14 +935,25 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
             ),
-            OffsetRefusal::NotExtended { longest } => {
+            OffsetRefusal::NotExtended { refusal, largest } => {
+                let why = match refusal {
+                    ExtendRefusal::WeightVanishes => "a weight of its B-spline would not stay positive",
+                    ExtendRefusal::PastPole => "it would run past a sphere's pole",
+                    ExtendRefusal::PastApex => "it would run past a cone's apex",
+                    ExtendRefusal::OverATurn => "it would run over a full turn",
+                    ExtendRefusal::NotExact => {
+                        "its length across the side could not be measured to the kernel's stop"
+                    }
+                    ExtendRefusal::LengthNotMet => "the extended length is not certified",
+                    _ => "the kernel refuses the extension",
+                };
                 write!(
                     f,
-                    "a face's surface cannot be extended past its edges as far as the offsets \
-                     of the faces beside it need to meet it"
+                    "a face's surface cannot be extended past its edges as far as the faces \
+                     beside it need to meet it: {why}"
                 )?;
-                match longest {
-                    Some(l) => write!(f, "; it extends at most {}", down_to_4_places(*l)),
+                match largest {
+                    Some(l) => write!(f, "; an extension of {} works", down_to_4_places(*l)),
                     None => Ok(()),
                 }
             }

@@ -51,18 +51,23 @@ use solidcore::offset::draft::drafted_through;
 const MAX_DISTANCE: f64 = 1e6;
 
 /// An offset's kernel error as the operation's: its offset refusal where it is one
-/// ([`typed`]); a face's surface the offset could not extend for its neighbours' offsets to
-/// meet as [`OffsetRefusal::NotExtended`] (solidcraft#18802: the kernel's typed
-/// `ExtendRefused`, which [`crate::error::status`] gives no type and so read as a bare
-/// `SM_ERR`); else as [`crate::error::status`].
+/// ([`typed`]); a face's surface the kernel refuses to extend as far as the faces beside it
+/// need, its `ExtendRefused` as it reaches the operation unwrapped, as
+/// [`OffsetRefusal::NotExtended`] (solidcraft#18802: [`crate::error::status`] gives it no type,
+/// so it read as a bare `SM_ERR`); else as [`crate::error::status`].
 fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Error {
     match typed(&e, index) {
         Some(r) => crate::session::noted(&e, r),
         None => match e {
-            SolidError::ExtendRefused { distance, .. } => {
+            SolidError::ExtendRefused {
+                refusal, distance, ..
+            } => {
                 let r = Error::OffsetRefused {
                     face: None,
-                    why: OffsetRefusal::NotExtended { longest: distance },
+                    why: OffsetRefusal::NotExtended {
+                        refusal,
+                        largest: distance,
+                    },
                 };
                 crate::session::noted(&e, r)
             }
@@ -73,7 +78,8 @@ fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> E
 
 /// A kernel error as ops' offset refusal, for a caller that holds no [`Order`] of the body (any
 /// entity it names is unnamed): what the offset operations give for it ([`typed`]), `None` where
-/// they give the kernel's status instead.
+/// they give the kernel's status instead, and for a surface extension the kernel refuses, which
+/// only the operations' own [`status`] types (SolidCraft's fillets read this too).
 #[must_use]
 pub fn refusal(e: &SolidError) -> Option<Error> {
     typed(e, &|_| None)

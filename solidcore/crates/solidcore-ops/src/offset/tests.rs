@@ -3382,15 +3382,26 @@ fn the_offset_refusals_are_typed() {
         refusal: solidcore::surface::extend::ExtendRefusal::WeightVanishes,
         distance,
     };
-    for longest in [None, Some(0.25)] {
+    for largest in [None, Some(0.25)] {
         assert_eq!(
-            super::status(not_extended(longest), &none),
+            super::status(not_extended(largest), &none),
             Error::OffsetRefused {
                 face: None,
-                why: crate::OffsetRefusal::NotExtended { longest },
+                why: crate::OffsetRefusal::NotExtended {
+                    refusal: solidcore::surface::extend::ExtendRefusal::WeightVanishes,
+                    largest,
+                },
             }
         );
+        // the refusal SolidCraft's fillets also read stays as it was
+        assert_eq!(super::refusal(&not_extended(largest)), None);
     }
+    assert_eq!(
+        super::status(not_extended(Some(0.25)), &none).to_string(),
+        "the offset is refused: a face's surface cannot be extended past its edges as far as \
+         the faces beside it need to meet it: a weight of its B-spline would not stay \
+         positive; an extension of 0.2500 works"
+    );
 }
 
 /// Each of the kernel's other offset refusals as [`Error::OffsetRefused`] (#14783): its reason,
@@ -5984,8 +5995,16 @@ fn a_closed_shell_of_a_rounded_notched_spline_prism_names_its_refusal() {
                 volume(&b)
             );
         }
+        // a refusal by name, not a bare status, a defect or a failed check
         Err(e) => assert!(
-            !matches!(e, Error::Status(_)),
+            matches!(
+                e,
+                Error::OffsetRefused { ref why, .. }
+                    if !matches!(why, crate::OffsetRefusal::Phrase { defect: true, .. })
+            ) || matches!(
+                e,
+                Error::WallFolds { .. } | Error::WallsTouch | Error::NoRoom
+            ),
             "the refusal names no cause: {e:?}"
         ),
     }
