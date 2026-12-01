@@ -1497,6 +1497,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         dims_stage: usize::MAX,
         dims_focus: false,
         polygon_settings: Default::default(),
+        square: false,
         arc_turn: 0.0,
         lined: Vec::new(),
         chain: Default::default(),

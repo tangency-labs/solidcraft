@@ -116,6 +116,11 @@ pub fn mode(app: &SolveApp) -> u8 {
 /// Switch the drawing line type (with a status hint).
 pub fn set_mode(app: &mut SolveApp, m: u8) {
     MODE.with(|c| c.set((m, app.session.active_sketch)));
+    if let Some(d) = app.dialog.as_mut()
+        && let crate::dialogs::Kind::SketchProject { construction, .. } | crate::dialogs::Kind::SketchIntersect { construction, .. } = &mut d.kind
+    {
+        *construction = m == 1;
+    }
     let hint = match m {
         1 => "Construction mode: new curves are construction geometry (X or the palette's Normal to leave)",
         2 => "Centerline mode: new lines are centerlines",
@@ -526,6 +531,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         _ => false,
     };
     let mut set: Option<(String, bool)> = None;
+    let hide_design_unit = app.ui.dimension_hide_design_unit;
+    let mut toggle_hide_design_unit = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
     let open_view = app.ui.sketch_open_view;
@@ -667,6 +674,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             {
                 set = Some((key.to_string(), !shown(key)));
             }
+            if key == "show_dimensions" {
+                toggle_hide_design_unit = crate::ui_kit::checkbox_row(
+                    ui,
+                    "dimension_hide_design_unit",
+                    solidcraft_ui_text::tr("ui.palette_hide_design_unit"),
+                    hide_design_unit,
+                );
+            }
         }
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
@@ -744,6 +759,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     if set.is_none() && slice_changed {
         set = Some(("slice".into(), !opts.slice));
+    }
+    if toggle_hide_design_unit {
+        // A view-only palette choice; never modify the sketch or its undo history.
+        app.ui.dimension_hide_design_unit = !hide_design_unit;
     }
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
@@ -831,6 +850,23 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sketch_palette_controls_dimension_unit_suffix_without_a_saved_preference() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.settle();
+        assert!(!h.app.ui.dimension_hide_design_unit, "old label display stays the default");
+        let undo = h.app.session.undo.len();
+        let at = crate::scenario::handle_at("sketch_palette:toggle:dimension_hide_design_unit")
+            .expect("Sketch Palette exposes the display choice beside Dimensions");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.ui.dimension_hide_design_unit);
+        assert_eq!(h.app.session.undo.len(), undo, "changing a view label never edits geometry");
+        let at = crate::scenario::handle_at("sketch_palette:toggle:dimension_hide_design_unit").unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(!h.app.ui.dimension_hide_design_unit);
+    }
 
     #[test]
     fn existing_sketch_open_view_is_a_palette_option_with_face_default() {

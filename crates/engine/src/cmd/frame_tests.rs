@@ -1088,6 +1088,98 @@ fn a_sketch_and_extrude_on_a_moving_tube_keep_their_faces_when_the_frame_is_resi
     assert!(rel(grown, tubes) < 1e-3, "{grown} vs {tubes}");
 }
 
+/// #23812: every face of a Frame Member made now has a name no other body has, the pieces of a tube split where
+/// another overlaps it too, so a reference finds its face by name alone, not by the point it was picked at (which
+/// a resize can move off it). The brace of [`rail_and_brace`] is built whole and then cut where the rail overlaps it
+/// (`resolve_overlaps`), into two pieces, `T (2)` and `T (2) · T`.
+#[test]
+fn every_piece_of_a_split_tube_has_face_names_of_its_own() {
+    let mut s = rail_and_brace(0.0, "auto", json!({}));
+    let faces = built(&mut s).1;
+    assert_eq!(faces.keys().collect::<Vec<_>>(), ["T", "T (2)", "T (2) · T"]);
+    // Each face named after its own tube: `F<n>:<member>:…`, never a bare `F<n>:face:…`, `F<n>:overlap:…` or
+    // `F<n>:corner_…` that every tube of the frame can have.
+    for (body, names) in &faces {
+        for name in names {
+            let own = name.split_once(':').map_or("", |(_, r)| r);
+            assert!(!["face:", "overlap:", "corner_"].iter().any(|bare| own.starts_with(bare)), "{body}: `{name}` in {names:?}");
+        }
+    }
+    let mut owner: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for (body, names) in &faces {
+        for name in names.iter().filter(|n| !n.is_empty()) {
+            if let Some(other) = owner.insert(name, body)
+                && other != body
+            {
+                panic!("`{name}` names a face of both `{other}` and `{body}`");
+            }
+        }
+    }
+}
+
+/// #23812: a reference to a face of each piece of a split tube still finds that piece after the tubes move. A rail
+/// (0, 0)…(600, 0) and two braces across it at x = 200 and x = 400, from y = −200 to 200, all point pairs on the sketch
+/// `Marks`: each brace is built whole and then cut where the rail overlaps it, into two pieces. A pin is extruded
+/// (Join) through each of the four pieces, from a sketch on the piece's side x + 20 to its side x − 20. Then both
+/// braces move 50 along the rail, off the points the faces were picked at. Without names of their own, the pieces
+/// of the two braces shared their face names, and the pins lost their faces.
+#[test]
+fn references_on_the_pieces_of_split_tubes_follow_them_when_they_move() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+    for (id, p) in [("r0", [0, 0]), ("r1", [600, 0]), ("a0", [200, -200]), ("a1", [200, 200]), ("b0", [400, -200]), ("b1", [400, 200])] {
+        run(&mut s, "sketch.point", json!({"point": p, "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let mark = |a: &str, b: &str| json!({"a": {"sketch": "Marks", "point": a}, "b": {"sketch": "Marks", "point": b}});
+    run(
+        &mut s,
+        "frame.member",
+        json!({"profile": tube(), "pairs": [mark("r0", "r1"), mark("a0", "a1"), mark("b0", "b1")], "corner": "auto", "body_name": "T"}),
+    );
+    let names: Vec<String> = bodies(&mut s).into_iter().map(|b| b.0).collect();
+    assert_eq!(names, ["T", "T (2)", "T (2) · T", "T (3)", "T (3) · T"]);
+    // A pin of radius 5 through each piece's bore, at y = ±110, from its side x + 20 to its side x − 20.
+    for (k, (x, y)) in [(200.0, -110.0), (200.0, 110.0), (400.0, -110.0), (400.0, 110.0)].into_iter().enumerate() {
+        run(&mut s, "sketch.create", json!({"plane": {"face": [x + 20.0, y, 0.0]}, "name": format!("Pin{k}")}));
+        let plane = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().plane;
+        let ([ox, oy, oz], u, v): ([f64; 3], [f64; 3], [f64; 3]) = (plane.origin.into(), plane.x.into(), plane.y.into());
+        let at = [x + 20.0 - ox, y - oy, -oz];
+        let dot = |d: [f64; 3]| at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+        run(&mut s, "sketch.circle.center", json!({"center": [dot(u), dot(v)], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": format!("Pin{k}"), "to": [x - 20.0, y, 0.0], "operation": "join", "name": format!("Pin{k}")}));
+    }
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    let volumes = |s: &mut Session| bodies(s).into_iter().map(|b| (b.0, b.1)).collect::<Vec<_>>();
+    let before = volumes(&mut s);
+    // Each piece holds its pin: 34 of bore filled, radius 5.
+    let pin = PI * 25.0 * 34.0;
+    let piece = tube_area() * 180.0;
+    for (name, v) in &before {
+        if name != "T" {
+            assert!(rel(*v, piece + pin) < 1e-3, "{name}: {v} vs {}", piece + pin);
+        }
+    }
+    // Both braces move 50 along the rail.
+    run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
+    for (id, to) in [("a0", [250, -200]), ("a1", [250, 200]), ("b0", [450, -200]), ("b1", [450, 200])] {
+        run(&mut s, "sketch.move_point", json!({"point": id, "to": to}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    // Every piece still holds its own pin, and moved with it.
+    let after = volumes(&mut s);
+    assert_eq!(after.iter().map(|b| &b.0).collect::<Vec<_>>(), before.iter().map(|b| &b.0).collect::<Vec<_>>());
+    for ((name, a), (_, b)) in after.iter().zip(&before) {
+        assert!(rel(*a, *b) < 1e-6, "{name}: {a} vs {b}");
+    }
+    for b in bodies(&mut s).into_iter().filter(|b| b.0 != "T") {
+        let x = (b.2[0] + b.3[0]) / 2.0;
+        assert!((x - 250.0).abs() < 1e-6 || (x - 450.0).abs() < 1e-6, "{b:?}");
+    }
+}
+
 /// Edit Feature keeps how a Frame Member names its faces (#23812): one made now keeps `section_face_order` and its
 /// tubes' own names when a setting changes, and one of an older design keeps neither, so its stored names keep their
 /// meaning.

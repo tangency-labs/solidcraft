@@ -80,6 +80,20 @@ pub fn hold(body: Body) -> Body {
     held
 }
 
+/// The loopback kernel's version, as it tags the bodies it stores
+/// ([`solidcraft_kernel_api::HeldBody::store`]).
+const VERSION: &str = concat!("loopback (solidcraft-kernel ", env!("CARGO_PKG_VERSION"), ")");
+
+/// The body the loopback kernel stored as `stored` ([`HeldBody::store`]: solidcore's native file
+/// of the body it holds), held by it again. `Err` for another version's.
+pub(crate) fn restore(stored: &solidcraft_kernel_api::StoredBody) -> crate::Result<Body> {
+    if stored.version != VERSION {
+        return Err(crate::KernelError::Invalid(format!("native B-rep: a body of {}, not {VERSION}", stored.version)));
+    }
+    let body = crate::native::decode_record_body(&stored.bytes, Body::from_record_unheld)?;
+    Ok(hold(body))
+}
+
 /// A body the loopback kernel holds: solidcore's body, which answers in the record's own
 /// numbering, so nothing is renumbered.
 #[derive(Debug)]
@@ -165,6 +179,29 @@ impl HeldBody for Loopback {
         )
     }
 
+    fn store(&self) -> Option<Result<solidcraft_kernel_api::StoredBody, BackendError>> {
+        // Only the kernel's part: the shape. What the app keeps on a body (colour, paint, face
+        // splits and sources, history, measured size) the router stores beside it from the body
+        // it holds; the copy made at hold time may carry other values of them.
+        let shape = Body {
+            color: None,
+            paint: None,
+            splits: None,
+            face_sources: None,
+            regularization_protected: false,
+            history: None,
+            size: 0.0,
+            ..self.body.clone()
+        };
+        let bytes = crate::native::encode_native_body(&shape).map_err(BackendError::from);
+        Some(bytes.map(|bytes| solidcraft_kernel_api::StoredBody { version: VERSION.to_owned(), bytes }))
+    }
+
+    fn face_exact(&self, face: u64) -> Option<Result<solidcraft_kernel_api::FaceExact, BackendError>> {
+        let exact = usize::try_from(face).ok().and_then(|f| self.body.face_exact(f));
+        Some(exact.ok_or_else(|| BackendError::Invalid(format!("no face {face}"))))
+    }
+
     fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
         let t = usize::try_from(edge).ok().and_then(|e| self.body.edge_tolerance(e));
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))))
@@ -201,6 +238,10 @@ impl HeldCurve for LoopbackCurve {
 
     fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
         self.0.kind().to_held()
+    }
+
+    fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+        self.0.exact()
     }
 }
 
@@ -268,6 +309,102 @@ mod tests {
         let b = crate::boolean(&held, &tool, crate::BoolOp::Union).unwrap().unwrap();
         assert_eq!(a.record(), b.record());
         assert!(held.held_record_reads().is_some_and(|(made, _)| made));
+    }
+
+    /// An edge is projected onto a sketch plane from the exact curve, vertices and tolerance
+    /// its kernel gives, as solidcore projects it from the record: the same sketch geometry, in
+    /// planes it lies in, is parallel to, and is seen edge on or at a slant from. An edge of a
+    /// cylinder is read along the cylinder's axis by that face, from the cylinder its kernel
+    /// gives, whichever way the axis runs (a hole along z, and one along x where the frame's
+    /// first guess is the axis itself). No edge reads the record.
+    #[test]
+    fn a_held_edge_projects_as_solidcore_projects_it() {
+        let ball = crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap();
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let across = crate::cylinder(Vec3::new(-1.0, 12.0, 20.0), Vec3::new(1.0, 0.0, 0.0), 2.5, 20.0).unwrap();
+        let cross_drilled = crate::boolean(&drilled, &across, crate::BoolOp::Cut).unwrap().unwrap();
+        let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.6, 0.8) };
+        let planes = [solidcore_record::Plane::XY, solidcore_record::Plane::XZ, solidcore_record::Plane::YZ, slant];
+        for (what, solid) in [("box", boxed()), ("ball", ball), ("drilled box", drilled), ("cross-drilled box", cross_drilled)] {
+            let held = hold(solid.clone());
+            for e in 0..=solid.edge_count() {
+                assert_eq!(held.edge_exact(e), solid.edge_exact(e), "{what}: edge {e}");
+                for plane in &planes {
+                    let project = |b: &Body| b.projected_edge(plane, e, 1000, 1e6);
+                    assert_eq!(project(&held), project(&solid), "{what}: edge {e} in {plane:?}");
+                    assert_eq!(held.cylinder_edge_projection(plane, e), solid.cylinder_edge_projection(plane, e), "{what}: edge {e}");
+                }
+            }
+            for plane in &planes {
+                let all: Vec<usize> = (0..solid.edge_count()).collect();
+                assert_eq!(held.planar_edges(plane, &all), solid.planar_edges(plane, &all), "{what}");
+            }
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// A face's exact surface comes from its kernel, as solidcore reads it from the record, and
+    /// compares the same: no face reads the record.
+    #[test]
+    fn a_held_face_gives_its_exact_surface_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        for (what, solid) in [("box", boxed()), ("drilled box", drilled)] {
+            let held = hold(solid.clone());
+            for f in 0..=solid.face_count() {
+                assert_eq!(held.face_exact(f), solid.face_exact(f), "{what}: face {f}");
+            }
+            let all = |b: &Body| (0..b.face_count()).filter_map(|f| b.face_exact(f)).collect::<Vec<_>>();
+            for (a, b) in all(&held).iter().zip(&all(&solid)) {
+                assert!(crate::same_exact_surface(a, b, 1e-9), "{what}");
+            }
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// The evaluation cache weighs a held body by the topology its kernel gives, as solidcore
+    /// weighs it by its record, with no record made.
+    #[test]
+    fn a_held_body_is_weighed_by_its_topology_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        assert_eq!(held.retained_bytes(), drilled.retained_bytes());
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The model cache stores a held body in its kernel's own form, with no record made, and
+    /// reads it back held by that kernel: the same record, colour and size. A body of a kernel
+    /// the build does not have, or of another version of it, is not read (the design replays).
+    #[test]
+    fn a_held_body_is_stored_in_its_kernels_form_and_read_back_held() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap().with_color(Some([0.25, 0.5, 0.75]));
+        let held = hold(drilled.clone());
+        let bytes = crate::encode_native_body(&held).unwrap();
+        assert!(bytes.starts_with(crate::native::HELD_MAGIC));
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        let back = crate::decode_native_body(&bytes).unwrap();
+        assert_eq!(back.held_body().map(|b| b.backend()), Some(BackendId(NAME)));
+        assert_eq!(back.record(), drilled.record());
+        assert_eq!((back.color, back.size), (drilled.color, drilled.size));
+        // A solidcore body's file is as it was.
+        assert_eq!(
+            crate::encode_native_body(&drilled).unwrap(),
+            crate::encode_native_body(&crate::decode_native_body(&crate::encode_native_body(&drilled).unwrap()).unwrap()).unwrap()
+        );
+        // Retagged in place, the same length, so the header still reads.
+        let retag = |from: &str, to: &str| {
+            assert_eq!(from.len(), to.len());
+            let at = bytes.windows(from.len()).position(|w| w == from.as_bytes()).unwrap();
+            let mut b = bytes.clone();
+            b.splice(at..at + from.len(), to.bytes());
+            b
+        };
+        assert!(crate::decode_native_body(&retag(NAME, "loopbacc")).is_err(), "another kernel's body");
+        assert!(crate::decode_native_body(&retag(VERSION, &VERSION.replace(')', "]"))).is_err(), "another version's body");
+        assert!(crate::decode_native_body(&retag(VERSION, VERSION)).is_ok());
     }
 
     #[test]
