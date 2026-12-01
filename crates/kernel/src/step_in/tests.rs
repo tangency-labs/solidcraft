@@ -4247,6 +4247,149 @@ fn a_band_round_a_closed_spline_with_its_seam_off_the_knots_start_reads_whole() 
     }
 }
 
+/// A cylinder of radius 5 and height 4 with a pocket 1 deep in its wall: 0.6 rad wide about
+/// angle 0, from z = 1 to z = 3. The wall is an exact rational spline closed round u whose
+/// knots start at angle `start`, and the file gives it no seam: it is bounded by the two rims
+/// and by the pocket's mouth, as a wall that goes right round is written. Volume
+/// 100π − 0.3·(5² − 4²)·2, area 90π − 6 + 4.8 + 4 + 5.4.
+fn spline_wall_with_pocket_step(start: f64) -> String {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, SQRT_2, TAU};
+    let (r, r_in, h, half, z1, z2) = (5.0, 4.0, 4.0, 0.3_f64, 1.0, 3.0);
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |s: String| {
+        out.push(format!("#{}={s};", out.len() + 1));
+        out.len()
+    };
+    let point = |p: [f64; 3]| format!("CARTESIAN_POINT('',({:.16},{:.16},{:.16}))", p[0], p[1], p[2]);
+    let direction = |d: [f64; 3]| format!("DIRECTION('',({:.16},{:.16},{:.16}))", d[0], d[1], d[2]);
+    let ids = |v: &[usize]| v.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+    let at = |radius: f64, angle: f64, z: f64| [radius * angle.cos(), radius * angle.sin(), z];
+    let mut vertex = |p: [f64; 3]| {
+        let p = add(point(p));
+        add(format!("VERTEX_POINT('',#{p})"))
+    };
+    // The pocket's corners on the wall (a) and on its floor (b): low left, low right, high
+    // right, high left, seen from outside with z up.
+    let corners = [(-half, z1), (half, z1), (half, z2), (-half, z2)];
+    let a = corners.map(|(angle, z)| vertex(at(r, angle, z)));
+    let b = corners.map(|(angle, z)| vertex(at(r_in, angle, z)));
+    let (rim_b, rim_t) = (vertex(at(r, 0.0, 0.0)), vertex(at(r, 0.0, h)));
+    let mut frame = |z: f64| {
+        let (o, n, x) = (add(point([0.0, 0.0, z])), add(direction([0.0, 0.0, 1.0])), add(direction([1.0, 0.0, 0.0])));
+        add(format!("AXIS2_PLACEMENT_3D('',#{o},#{n},#{x})"))
+    };
+    let frames = [frame(0.0), frame(z1), frame(z2), frame(h)];
+    // An edge on a circle about the axis, counter-clockwise from its first vertex to its second.
+    let mut arc = |frame: usize, radius: f64, from: usize, to: usize| {
+        let c = add(format!("CIRCLE('',#{frame},{radius:.16})"));
+        add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"))
+    };
+    let (bottom, top) = (arc(frames[0], r, rim_b, rim_b), arc(frames[3], r, rim_t, rim_t));
+    let (outer_low, outer_high) = (arc(frames[1], r, a[0], a[1]), arc(frames[2], r, a[3], a[2]));
+    let (inner_low, inner_high) = (arc(frames[1], r_in, b[0], b[1]), arc(frames[2], r_in, b[3], b[2]));
+    // A straight edge from `from` at `p` along `d` to `to`.
+    let mut line = |p: [f64; 3], d: [f64; 3], from: usize, to: usize| {
+        let (o, d) = (add(point(p)), add(direction(d)));
+        let v = add(format!("VECTOR('',#{d},1.)"));
+        let l = add(format!("LINE('',#{o},#{v})"));
+        add(format!("EDGE_CURVE('',#{from},#{to},#{l},.T.)"))
+    };
+    let up = [0.0, 0.0, 1.0];
+    let (outer_left, outer_right) = (line(at(r, -half, z1), up, a[0], a[3]), line(at(r, half, z1), up, a[1], a[2]));
+    let (inner_left, inner_right) = (line(at(r_in, -half, z1), up, b[0], b[3]), line(at(r_in, half, z1), up, b[1], b[2]));
+    // The four edges from the floor's corners out to the wall's.
+    let out_at = |i: usize| at(1.0, corners[i].0, 0.0);
+    let radial = [0, 1, 2, 3].map(|i| line(at(r_in, corners[i].0, corners[i].1), out_at(i), b[i], a[i]));
+
+    // The wall, as `spline_band_step` writes it: four quarter arcs from angle `start`.
+    let quarters = |z: f64| -> Vec<([f64; 3], f64)> {
+        (0..9)
+            .map(|k| {
+                let angle = start + f64::from(k) * FRAC_PI_4;
+                let (d, w) = if k % 2 == 0 { (r, 1.0) } else { (r * SQRT_2, FRAC_1_SQRT_2) };
+                (at(d, angle, z), w)
+            })
+            .collect()
+    };
+    let quarter_knots = format!("(0.,{FRAC_PI_2:.16},{:.16},{:.16},{TAU:.16})", 2.0 * FRAC_PI_2, 3.0 * FRAC_PI_2);
+    let (lo, hi) = (quarters(0.0), quarters(h));
+    let rows: Vec<String> = lo.iter().zip(&hi).map(|((p, _), (q, _))| format!("(#{},#{})", add(point(*p)), add(point(*q)))).collect();
+    let weights: Vec<String> = lo.iter().map(|(_, w)| format!("({w:.16},{w:.16})")).collect();
+    let wall = add(format!(
+        "( BOUNDED_SURFACE() B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.T.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(2,2),{quarter_knots},(0.,{h:.16}),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(({})) REPRESENTATION_ITEM('') SURFACE() )",
+        rows.join(","),
+        weights.join(",")
+    ));
+    let floor = add(format!("CYLINDRICAL_SURFACE('',#{},{r_in:.16})", frames[0]));
+    let mut plane = |o: [f64; 3], n: [f64; 3], x: [f64; 3]| {
+        let (o, n, x) = (add(point(o)), add(direction(n)), add(direction(x)));
+        let f = add(format!("AXIS2_PLACEMENT_3D('',#{o},#{n},#{x})"));
+        add(format!("PLANE('',#{f})"))
+    };
+    let level = |z: f64| ([0.0, 0.0, z], up, [1.0, 0.0, 0.0]);
+    let planes = [level(0.0), level(z1), level(z2), level(h)].map(|(o, n, x)| plane(o, n, x));
+    // The pocket's two sides, each facing into the pocket: at +half towards lower angles, at
+    // −half towards higher ones.
+    let side_right = plane(at(r_in, half, z1), [half.sin(), -half.cos(), 0.0], at(1.0, half, 0.0));
+    let side_left = plane(at(r_in, -half, z1), [half.sin(), half.cos(), 0.0], up);
+
+    let mut face = |bounds: &[&[(usize, bool)]], surface: usize, sense: bool| {
+        let bs: Vec<usize> = bounds
+            .iter()
+            .map(|uses| {
+                let oes: Vec<usize> =
+                    uses.iter().map(|(e, o)| add(format!("ORIENTED_EDGE('',*,*,#{e},{})", if *o { ".T." } else { ".F." }))).collect();
+                let l = add(format!("EDGE_LOOP('',({}))", ids(&oes)));
+                add(format!("FACE_BOUND('',#{l},.T.)"))
+            })
+            .collect();
+        add(format!("ADVANCED_FACE('',({}),#{surface},{})", ids(&bs), if sense { ".T." } else { ".F." }))
+    };
+    // Seen from outside, each face's material on the left of its loops: the wall round its
+    // rims and clockwise round the pocket's mouth; the pocket's faces counter-clockwise.
+    let faces = [
+        face(&[&[(bottom, true)], &[(top, false)], &[(outer_left, true), (outer_high, true), (outer_right, false), (outer_low, false)]], wall, true),
+        face(&[&[(inner_low, true), (inner_right, true), (inner_high, false), (inner_left, false)]], floor, true),
+        face(&[&[(radial[1], true), (outer_right, true), (radial[2], false), (inner_right, false)]], side_right, true),
+        face(&[&[(inner_left, true), (radial[3], true), (outer_left, false), (radial[0], false)]], side_left, true),
+        face(&[&[(outer_low, true), (radial[1], false), (inner_low, false), (radial[0], true)]], planes[1], true),
+        face(&[&[(outer_high, false), (radial[3], false), (inner_high, true), (radial[2], true)]], planes[2], false),
+        face(&[&[(bottom, false)]], planes[0], false),
+        face(&[&[(top, true)]], planes[3], true),
+    ];
+    let shell = add(format!("CLOSED_SHELL('',({}))", ids(&faces)));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('Pocket',#{shell})"));
+    add(format!("SHAPE_REPRESENTATION('',(#{solid}),$)"));
+    format!("{HEAD}{}\n{TAIL}", out.join("\n"))
+}
+
+/// A wall that goes right round a closed spline, with a pocket lying across the place where
+/// the spline's knots start. The wall has no seam in the file, so it is given one along the
+/// knots' start: straight through the pocket's mouth, whose edges then crossed the seam, and
+/// the wall was left out ("the imported face's seam edit left a trim crossing the base
+/// period"), the part read as surfaces. With the knots' start clear of the pocket (1 and 3 rad)
+/// the same part always read whole.
+#[test]
+fn a_wall_round_a_closed_spline_with_a_pocket_across_the_knots_start_reads_whole() {
+    use std::f64::consts::{PI, TAU};
+    let (volume, area) = (100.0 * PI - 0.3 * 9.0 * 2.0, 90.0 * PI - 6.0 + 4.8 + 4.0 + 5.4);
+    // In the middle of the pocket, off its middle on either side, and clear of it.
+    for start in [0.0, 0.2, TAU - 0.2, 1.0, 3.0] {
+        let imp = step_import(&spline_wall_with_pocket_step(start)).unwrap_or_else(|e| panic!("start {start}: {e}"));
+        assert!(
+            !imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported") || w.contains("as surfaces")),
+            "start {start}: {:?}",
+            imp.warnings
+        );
+        assert_eq!(imp.bodies.len(), 1, "start {start}");
+        assert!(imp.bodies[0].closed, "start {start}");
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!(m.faces, 8, "start {start}");
+        assert!(rel(m.volume, volume) < 1e-6, "start {start}: volume {} vs {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-6, "start {start}: area {} vs {area}", m.area);
+    }
+}
+
 /// A seam bowed across the closed spline's cut needs a continuous lift of the
 /// projected parameters before interpolation. Wrapped samples made a cubic that
 /// swung across the opposite side of the surface and the wall was left out.
