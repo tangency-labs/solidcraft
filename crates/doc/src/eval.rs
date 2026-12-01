@@ -12865,8 +12865,7 @@ fn ray_face(b: &ModelBody, o: Vec3, d: Vec3) -> Option<(f64, usize)> {
 /// None when the sketch or a point is not there.
 pub fn sketch_hole_direction(st: &ModelState, sketch: u64, ids: &[String], flip: bool) -> Option<Vec3> {
     let ss = st.sketch(sketch)?;
-    let spots: Vec<Vec3> =
-        ids.iter().map(|id| ss.sketch.points.iter().find(|p| &p.id == id).map(|p| ss.plane.to_world(p.pos))).collect::<Option<_>>()?;
+    let spots: Vec<Vec3> = ids.iter().map(|id| ss.sketch.point_by_ref(id).map(|p| ss.plane.to_world(p.pos))).collect::<Option<_>>()?;
     let dir = sketch_hole_dir(st, spots.iter().copied(), ss.plane.normal(), &[]);
     Some(if flip { -dir } else { dir })
 }
@@ -12989,7 +12988,7 @@ fn in_hole_scope(scope: &[String], b: &ModelBody) -> bool {
 fn hole_points_gone<'a>(st: &ModelState, f: &'a Feature) -> Vec<&'a str> {
     let FeatureKind::Hole { points: Some(sp), .. } = &f.kind else { return Vec::new() };
     let Some(ss) = st.sketch(sp.sketch.0).filter(|_| !sp.single) else { return Vec::new() };
-    sp.ids.iter().filter(|id| !ss.sketch.points.iter().any(|p| &p.id == *id)).map(String::as_str).collect()
+    sp.ids.iter().filter(|id| ss.sketch.point_by_ref(id).is_none()).map(String::as_str).collect()
 }
 
 /// Ids in backticks, comma-separated.
@@ -13004,12 +13003,19 @@ pub(crate) struct HoleSpot<'a> {
 }
 
 fn sketch_hole_spots<'a>(points: &'a crate::SketchPoints, sketch: &crate::SolvedSketch, limit: usize) -> Vec<HoleSpot<'a>> {
+    // Two ids of one point (a point merged into another keeps its id through its curve, #24862)
+    // drill one hole, in the place of the first id. It is named after the point's own id when the
+    // list holds it, as before such ids were read, so references to its faces still find them.
+    let listed: std::collections::BTreeSet<&str> = points.ids.iter().map(String::as_str).collect();
+    let mut drilled = std::collections::BTreeSet::new();
     let mut spots: Vec<_> = points
         .ids
         .iter()
         .filter_map(|id| {
-            let p = sketch.sketch.points.iter().find(|p| &p.id == id)?;
-            Some(HoleSpot { at: sketch.plane.to_world(p.pos), point: Some(id) })
+            let i = sketch.sketch.resolve_point(id).filter(|i| drilled.insert(*i))?;
+            let p = sketch.sketch.points.get(i)?;
+            let name = listed.get(p.id.as_str()).copied().unwrap_or(id.as_str());
+            Some(HoleSpot { at: sketch.plane.to_world(p.pos), point: Some(name) })
         })
         .take(limit)
         .collect();
@@ -13216,7 +13222,7 @@ fn single_hole_position(
     let Some(sp) = points else { return hole_position(vals, position, at) };
     let ss = st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sp.sketch)))?;
     let id = sp.ids.first().ok_or_else(|| DocError::Invalid("a Single hole needs its sketch point".into()))?;
-    let p = ss.sketch.points.iter().find(|p| &p.id == id).ok_or_else(|| DocError::Unknown(format!("sketch point `{id}`")))?;
+    let p = ss.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("sketch point `{id}`")))?;
     Ok(ss.plane.to_world(p.pos))
 }
 
@@ -15849,7 +15855,7 @@ fn feature_tools_with_constructor(
             refuse_loft_holes(r)?;
             let ps = st.sketch(pt.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", pt.sketch)))?;
             let id = pt.point.as_deref().unwrap_or_default();
-            let q = ps.sketch.points.iter().find(|p| p.id == id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
+            let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
             let apex = ps.plane.to_world(q.pos);
             let body = if pt.tip == crate::LoftTip::Tangent {
                 // A dome instead of a point (#12195).
