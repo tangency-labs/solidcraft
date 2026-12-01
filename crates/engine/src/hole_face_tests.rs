@@ -2202,6 +2202,10 @@ fn hole_cut(s: &mut Session, bodies: &[&str], hole: Value) -> Result<Vec<f64>, S
 /// Along +Z the block's face is edge-on (its normal is square to the direction), so the
 /// direction is kept: the cone is not touched and the block loses the half of the cylinder
 /// that lies in x < 0 between z = 10 and its top at z = 11, pi 0.5^2 1 / 2 = 0.393.
+///
+/// By hand for +Z: the block spans x -10..0 and z 9..11; the hole is radius 0.5 from z 10 to 12 on
+/// x = 0, so the block loses half a cylinder of height 1, pi 0.25 / 2 = 0.3927, giving 301.80 -
+/// 0.39 = 301.41. The 300.53 that main gives came from a tilted mesh-facet normal off the cone.
 #[test]
 fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
     for dir in [Some([1.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0]), None, Some([0.0, 0.0, 1.0])] {
