@@ -13,6 +13,8 @@
 // Each file keeps the `#[path]` support modules it had as a binary of its own.
 #![allow(clippy::duplicate_mod)]
 
+#[path = "../bead_corners_among.rs"]
+mod bead_corners_among;
 #[path = "../blend_bead_section.rs"]
 mod blend_bead_section;
 #[path = "../blend_refusal.rs"]

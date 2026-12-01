@@ -1957,12 +1957,33 @@ impl FootBlend {
         legs: [f64; 2],
         within: &[[f64; 2]],
     ) -> Result<()> {
+        let square = [BeadEnd::Square; 2];
+        self.toes_on_bodies_except(k, targets, legs, within, square, &|_| false)
+    }
+
+    /// [`FootBlend::toes_on_bodies`] under the shaped ends' leg laws `ends`, with the toes
+    /// `excused` holds counting as on their faces, as [`FootBlend::toes_on_faces_except`] on
+    /// one body: a bead between two bodies cut at a neighbour's wall at a corner
+    /// (`weld_bead::beads_among`). The hook weakens the toe check, so it stays in the crate.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toes_on_bodies`], the size named searched under the ends' leg
+    /// laws.
+    pub(crate) fn toes_on_bodies_except(
+        &self,
+        k: &Kernel,
+        targets: [&Brep; 2],
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+        ends: [BeadEnd; 2],
+        excused: &dyn Fn(Point3) -> bool,
+    ) -> Result<()> {
         let [first, second] = targets;
         let mut first = first.clone_standing_for_self()?;
         let mut second = second.clone_standing_for_self()?;
         let targets = Toes::Two([&mut first, &mut second]);
-        let square = [BeadEnd::Square; 2];
-        self.toes_held(k, targets, legs, within, square, &|_| false, true)
+        self.toes_held(k, targets, legs, within, ends, excused, true)
     }
 
     /// [`FootBlend::toes_on_faces`] on `targets`, under the shaped ends' leg laws `ends` with
