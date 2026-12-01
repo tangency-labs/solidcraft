@@ -396,4 +396,7 @@ pub trait Modelling: Backend {
     fn loft_regions(&self, sections: &[(Plane, Region2)]) -> Result<Self::Form, Self::Error>;
     /// A solid from a planar loop to an apex off its plane, following 0 to 2 guide `rails`.
     fn loft_to_point(&self, plane: &Plane, section: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
+    /// A solid from a planar loop to an apex off its plane that closes in a dome instead of a
+    /// point: its walls reach the apex tangent to the plane through it parallel to the section's.
+    fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Self::Form, Self::Error>;
 }

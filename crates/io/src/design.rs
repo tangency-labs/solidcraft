@@ -4,16 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(test)]
 use std::io::Write;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 mod drawing;
 mod import_cache;
-// Known limitation: the model cache key (`native_cache::KERNEL`, a constant, and the evaluation
-// digest from `build.rs`, which hashes source only) doesn't record the active kernel backend.
-// That is fine for the builds we ship, but the opt-in `backend-occt` build can share cached bodies
-// with a normal build; see #23125 (https://github.com/tangency-labs/solidcraft/issues/23125).
-// The note lives here because comments in those two files change the digest itself.
 mod native_cache;
 mod provenance;
 mod text;
@@ -462,8 +457,19 @@ fn write_container(
     let metadata = serde_json::to_vec(&metadata).map_err(invalid)?;
     writer.part("document.json", &metadata, true)?;
     // What a newer build's file holds beside the design goes back as it came.
-    let container = doc.newer_file.as_ref().and_then(|file| file.container.clone()).unwrap_or_else(|| json!({"format": VERSION}));
+    let mut container = doc.newer_file.as_ref().and_then(|file| file.container.clone()).unwrap_or_else(|| json!({"format": VERSION}));
+    if let Some(generator) = &doc.container_generator {
+        if !is_generator_metadata(generator) {
+            return Err(invalid("container generator must be a string or object"));
+        }
+        if let Some(fields) = container.as_object_mut() {
+            fields.insert("generator".into(), generator.clone());
+        }
+    }
     let container_bytes = serde_json::to_vec(&container).map_err(invalid)?;
+    if container_bytes.len() > 4096 {
+        return Err(invalid("container metadata too large"));
+    }
     writer.part("container.json", &container_bytes, false)?;
     for (name, bytes) in doc.newer_file.iter().flat_map(|file| &file.parts) {
         // A signed save writes the chain the caller carries; older raw records cannot be checked
@@ -1044,6 +1050,118 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     }
 }
 
+/// Fingerprint the authored design. A container contributes its document and every other
+/// authoritative part, by name and uncompressed content. Model/display caches, signatures,
+/// container packaging metadata, compression and entry order do not contribute.
+pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
+    let mut hash = Sha256::new();
+    if is_design_container(bytes) {
+        let mut reader = PackageReader::new(Cursor::new(bytes))?;
+        if drawing::container_kind(&mut reader)? == FileKind::Drawing {
+            return Err(invalid("this file is a SolidCraft drawing, not a design"));
+        }
+        hash.update(b"container\0");
+        hash.update(provenance::sha256(&reader.document(max_design())?));
+        let mut names = reader.part_names();
+        names.sort_unstable();
+        for name in names.into_iter().filter(|name| provenance::is_authoritative(name)) {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update(provenance::sha256(&reader.limited_part(&name, part_limit(&name))?));
+        }
+    } else {
+        // Plain designs have no cache entries. Ignore layout of JSON text and object order.
+        let doc: Value = serde_json::from_slice(bytes).map_err(invalid)?;
+        if !doc.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_doc::format::version_of(f).is_some()) {
+            return Err(invalid("this JSON is not a SolidCraft design"));
+        }
+        hash.update(b"json\0");
+        hash.update(serde_json::to_vec(&doc).map_err(invalid)?);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[derive(serde::Deserialize)]
+struct LinkPath {
+    path: String,
+}
+
+/// Serde skips the rest of the document, including any inline geometry.
+#[derive(serde::Deserialize)]
+struct ComponentLinks {
+    #[serde(default, deserialize_with = "design_format_tag")]
+    format: Option<String>,
+    #[serde(default)]
+    links: std::collections::BTreeMap<u64, LinkPath>,
+}
+
+fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(input).map(Some)
+}
+
+impl ComponentLinks {
+    fn paths(self) -> Result<Vec<String>> {
+        // The design reader also accepts untagged format 1 documents.
+        if self.format.as_deref().is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
+            return Err(invalid("this file is not a SolidCraft design"));
+        }
+        Ok(self.links.into_values().map(|link| link.path).collect())
+    }
+}
+
+fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) -> Result<ComponentLinks> {
+    reader.read_part_with("document.json", max_design(), |part, _| serde_json::from_reader(BufReader::new(part)).map_err(invalid))
+}
+
+/// Read only the component links from an already read design. There is no evaluation or blob
+/// hydration.
+pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
+    crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
+    let links: ComponentLinks = if is_design_container(bytes) {
+        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)?
+    } else {
+        serde_json::from_slice(bytes).map_err(invalid)?
+    };
+    links.paths()
+}
+
+/// Read a dependency's component links without buffering its document or reading its other
+/// container payloads. Paths a design names must pass the design-path policy first. Skip a
+/// document that would exceed the remaining scan budget and return `None`.
+pub fn read_design_link_paths_file(path: &str, from: Option<&str>, scan_left: &mut u64) -> Result<Option<Vec<String>>> {
+    let mut charge = |length| {
+        let Some(left) = scan_left.checked_sub(length) else { return false };
+        *scan_left = left;
+        true
+    };
+    crate::vfs::check_design_path(path, from).map_err(invalid)?;
+    let mut source = open_regular_file(path)?;
+    let links: ComponentLinks = if is_container_source(&mut source)? {
+        let mut reader = PackageReader::new(source)?;
+        if !charge(reader.part_length("document.json")?) {
+            return Ok(None);
+        }
+        read_package_component_links(&mut reader)?
+    } else {
+        let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
+        crate::limits::check(crate::limits::Kind::Design, length).map_err(invalid)?;
+        if !charge(length) {
+            return Ok(None);
+        }
+        source.seek(SeekFrom::Start(0)).map_err(invalid)?;
+        let mut source = source.take(length + 1);
+        let links = serde_json::from_reader(BufReader::new(&mut source)).map_err(invalid)?;
+        if source.limit() != 1 {
+            return Err(invalid("design length changed while checking links"));
+        }
+        links
+    };
+    links.paths().map(Some)
+}
+
 pub(super) fn read(bytes: &[u8]) -> Result<Document> {
     DesignContainerReader::new(Cursor::new(bytes))?.read_document()
 }
@@ -1438,11 +1556,19 @@ fn hydrate_plugin_data<R: Read + Seek>(doc: &mut Document, reader: &mut PackageR
     }
 }
 
-/// A `container.json` that says only a format this build writes or wrote.
+/// An optional, self-declared generator label or record.
+fn is_generator_metadata(value: &Value) -> bool {
+    value.is_string() || value.is_object()
+}
+
+/// A `container.json` whose format and fields this build understands.
 fn is_known_container(container: &Value) -> bool {
-    *container == json!({"format": VERSION})
-        || *container == json!({"format": LEGACY_VERSION})
-        || container.get("content").is_some_and(|c| c == "drawing")
+    container.get("content").is_some_and(|c| c == "drawing")
+        || container.as_object().is_some_and(|fields| {
+            matches!(fields.get("format").and_then(Value::as_str), Some(VERSION | LEGACY_VERSION))
+                && fields.keys().all(|key| matches!(key.as_str(), "format" | "generator"))
+                && fields.get("generator").is_none_or(is_generator_metadata)
+        })
 }
 
 /// A container format of ours, this build's or a later one's: `solidcraft-container/N`.
@@ -1463,8 +1589,20 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
     let newer_container = !is_known_container(&container);
+    // Recognizing generator must not lose extension parts that previously went through
+    // the newer-file preservation path. A generator by itself needs no such path.
+    let unknown_parts = !newer_container
+        && container.get("generator").is_some()
+        && reader.part_names().iter().any(|name| {
+            !matches!(name.as_str(), "document.json" | "container.json" | provenance::ENTRY)
+                && !name.starts_with("blobs/")
+                && !name.starts_with("cache/")
+                && !name.starts_with("drawings/")
+                && plugin_part(name).is_none()
+        });
+    let generator = container.get("generator").filter(|value| is_generator_metadata(value)).cloned();
     let text = std::str::from_utf8(&bytes).map_err(invalid)?;
-    let newer = newer_container || solidcraft_doc::format::says_newer(text);
+    let newer = newer_container || unknown_parts || solidcraft_doc::format::says_newer(text);
 
     let check_empty_mesh = |mesh: &MeshData| {
         if !mesh.positions.is_empty() || !mesh.triangles.is_empty() {
@@ -1473,10 +1611,11 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
         Ok(())
     };
     let mut doc = if newer {
-        read_newer_document(reader, &bytes, container, newer_container, record_bodies, &check_empty_mesh)?
+        read_newer_document(reader, &bytes, container, newer_container, unknown_parts, record_bodies, &check_empty_mesh)?
     } else {
         read_known_document(reader, &bytes, text, record_bodies, &check_empty_mesh)?
     };
+    doc.container_generator = generator;
     let (drawings, kept) = drawing::read(reader)?;
     doc.drawings = drawings;
     // A drawing a newer build saved that this build can't read is kept as it came: the rest of the
@@ -1587,6 +1726,7 @@ fn read_newer_document<R: Read + Seek>(
     bytes: &[u8],
     container: Value,
     newer_container: bool,
+    unknown_parts: bool,
     record_bodies: usize,
     check_empty_mesh: &impl Fn(&MeshData) -> Result<()>,
 ) -> Result<Document> {
@@ -1618,9 +1758,11 @@ fn read_newer_document<R: Read + Seek>(
     if !doc.drawings.is_empty() {
         return Err(invalid("ambiguous drawings in document.json and in their own entries"));
     }
-    if newer_container && doc.newer_file.is_none() {
+    if (newer_container || unknown_parts) && doc.newer_file.is_none() {
         let current = solidcraft_doc::format::FORMAT;
-        let says = container.get("format").and_then(Value::as_str).unwrap_or("a later container").to_string();
+        let says =
+            if newer_container { container.get("format").and_then(Value::as_str).unwrap_or("a later container") } else { "unknown container parts" }
+                .to_string();
         let file = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
             format: current,
             reads_up_to: current,
@@ -2571,7 +2713,14 @@ mod tests {
         let step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n".repeat(64);
         let mut doc = Document::new("Reuse");
         doc.add_feature(
-            FeatureKind::Import { file: "reuse.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "reuse.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2590,6 +2739,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -2688,7 +2838,14 @@ mod tests {
         crate::limits::test_cap::set(Some(1 << 20));
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "huge.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "huge.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2745,7 +2902,14 @@ mod tests {
         let mut doc = Document::new("Deferred source");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3279,7 +3443,14 @@ mod tests {
         let mut doc = Document::new("Native cache");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3382,6 +3553,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
+            body_index: None,
         };
         doc.add_feature(kind, None).unwrap();
         let volume = |doc: &Document| {
@@ -3422,7 +3594,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&[&named], "named").unwrap();
         let mut doc = Document::new("Named colours");
         doc.add_feature(
-            FeatureKind::Import { file: "named.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "named.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3535,6 +3714,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -4322,7 +4502,7 @@ mod tests {
         assert!(read_design_geometry(&package(&entries)).is_none());
         // The kernel that computed it is recorded, and a model the C++ kernel computed (an earlier
         // build's) is evaluated again (a cache without one is a miss too).
-        assert_eq!(written(&original)["kernel"], json!(native_cache::KERNEL));
+        assert_eq!(written(&original)["kernel"], json!(solidcraft_kernel::active_backend()));
         let bytes = with(&[("kernel", "smlib")]);
         assert!(read_design_geometry(&bytes).is_none(), "the C++ kernel's cache");
         assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
@@ -4331,6 +4511,38 @@ mod tests {
         manifest.as_object_mut().unwrap().remove("kernel");
         entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
         assert!(read_design_geometry(&package(&entries)).is_none());
+    }
+
+    #[test]
+    fn model_and_import_caches_distinguish_geometry_kernels() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let mut entries = parts(&bytes);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        let active = solidcraft_kernel::active_backend();
+        assert_eq!(manifest["kernel"], json!(active));
+        assert!(read_design_geometry(&bytes).is_some());
+
+        let legacy_identity = json!([manifest["format"], manifest["producer"], manifest["app"], manifest["build"]]);
+        assert_eq!(native_cache::identity_for_kernel("solidcore"), legacy_identity);
+        let mut occt_identity = legacy_identity;
+        occt_identity.as_array_mut().unwrap().push(json!("occt"));
+        assert_eq!(native_cache::identity_for_kernel("occt"), occt_identity);
+        assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
+
+        let other = if active == "solidcore" { "occt" } else { "solidcore" };
+        manifest["kernel"] = json!(other);
+        for evaluation in [manifest["evaluation"].clone(), json!("other-evaluation")] {
+            manifest["evaluation"] = evaluation;
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            let bytes = package(&entries);
+            assert!(read_design_geometry(&bytes).is_none());
+            assert!(
+                DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().is_none(),
+                "another backend must not even appear as stale geometry"
+            );
+            assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+        }
     }
 
     #[test]
@@ -4464,6 +4676,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -4638,6 +4851,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.into()),
+            body_index: None,
         };
         doc.add_feature(kind, Some("Imported block")).unwrap();
         let entries = parts(&write_design_container(&doc).unwrap());
@@ -4761,6 +4975,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
+            body_index: None,
         }
     }
 
@@ -5292,6 +5507,55 @@ mod tests {
     }
 
     #[test]
+    fn generator_metadata_round_trips_without_a_newer_file_warning() {
+        let original = Document::new("Generated");
+        let mut entries = parts(&write_design_container(&original).unwrap());
+        for generator in [json!("ExampleTool 1.2.3"), json!({"name": "ExampleTool", "version": "1.2.3", "source": {"id": 7, "tags": ["example"]}})] {
+            let header = json!({"format": VERSION, "generator": generator});
+            entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
+            let mut opened = crate::read_design(&package(&entries)).unwrap();
+            assert!(opened.newer_file.is_none());
+            assert_eq!(opened.container_generator.as_ref(), Some(&generator));
+            opened.name = "Renamed".into();
+            let resaved = parts(&write_design_container(&opened).unwrap());
+            assert_eq!(serde_json::from_slice::<Value>(&resaved["container.json"]).unwrap(), header);
+            let document: Value = serde_json::from_slice(&resaved["document.json"]).unwrap();
+            assert!(document.get("generator").is_none());
+            assert!(document.get("container_generator").is_none());
+            let reopened = crate::read_design(&package(&resaved)).unwrap();
+            assert_eq!(reopened, opened);
+        }
+    }
+
+    #[test]
+    fn generator_does_not_hide_unknown_container_fields_or_versions() {
+        let mut entries = parts(&write_design_container(&Document::new("Generated")).unwrap());
+        for header in [
+            json!({"format": VERSION, "generator": {"name": "ExampleTool"}, "future": {"value": 42}}),
+            json!({"format": VERSION, "generator": "ExampleTool"}),
+            json!({"format": "solidcraft-container/999", "generator": "ExampleTool"}),
+            json!({"format": VERSION, "generator": 42}),
+        ] {
+            entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
+            entries.insert("extra/note.txt".into(), b"keep me".to_vec());
+            let opened = crate::read_design(&package(&entries)).unwrap();
+            assert!(opened.newer_file.is_some());
+            let resaved = parts(&write_design_container(&opened).unwrap());
+            assert_eq!(serde_json::from_slice::<Value>(&resaved["container.json"]).unwrap(), header);
+            assert_eq!(resaved["extra/note.txt"], b"keep me");
+        }
+    }
+
+    #[test]
+    fn invalid_or_oversized_generator_cannot_be_written() {
+        let mut doc = Document::new("Generated");
+        doc.container_generator = Some(json!(42));
+        assert!(write_design_container(&doc).is_err());
+        doc.container_generator = Some(json!("x".repeat(4096)));
+        assert!(write_design_container(&doc).is_err());
+    }
+
+    #[test]
     fn hostile_archive_paths_versions_and_truncations_are_errors() {
         let bytes = write_design_container(&document()).unwrap();
         let mut entries = parts(&bytes);
@@ -5539,7 +5803,14 @@ mod tests {
         let mut doc = Document::new("Bomb");
         let step = format!("ISO-10303-21;{}", " ".repeat(64 << 20));
         doc.add_feature(
-            FeatureKind::Import { file: "bomb.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "bomb.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -5926,7 +6197,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&bodies.iter().collect::<Vec<_>>(), "SolidCraft storage benchmark").unwrap();
         let mut doc = Document::new("Generated STEP benchmark");
         doc.add_feature(
-            FeatureKind::Import { file: "generated.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "generated.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();

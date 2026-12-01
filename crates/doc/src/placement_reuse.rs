@@ -112,7 +112,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
         | FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation: Operation::NewBody, references: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation: Operation::NewBody }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation: Operation::NewBody }
-        | FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _ }
+        | FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => true,
         FeatureKind::Sketch { plane, sketch } => sketch.links.is_empty() && sketch.wires.is_empty() && local_plane(plane, 0),
         FeatureKind::Extrude { sketch, profiles: _, extent, operation: Operation::NewBody, targets: _, thin: _ } => {
@@ -138,12 +138,14 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 corner: _,
                 to_body_apart: _,
                 from_level: _,
+                pick_clamped: _,
                 from_curved_level: _,
                 picked_placements: _,
                 one_sided_direction: _,
                 to_ref: _,
                 from_ref: _,
                 extend_to_face: _,
+                to_snapped_face: _,
             } = extent;
             to.is_none() && from.is_none() && !through_all && !through_all2 && to2.is_none() && components.get(&sketch.0) == Some(&f.component)
         }
@@ -293,6 +295,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             start: _,
             start_fraction: _,
             follow_frame: _,
+            // Reads only where the patterned bodies sit, which the caller requires to be local.
+            from_seed: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
@@ -348,9 +352,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         return false;
     }
     match &f.kind {
-        FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _ } | FeatureKind::MeshImport { file: _, meshes: _ } => {
-            no_attachments(f)
-        }
+        FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
+        | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
             no_attachments(f)
                 && sketch.links.is_empty()
@@ -387,6 +390,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 to2,
                 to_offset2: _,
                 from_level: _,
+                pick_clamped: _,
                 from_curved_level: _,
                 to_body_apart: _,
                 picked_placements,
@@ -394,6 +398,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 to_ref,
                 from_ref,
                 extend_to_face: _,
+                to_snapped_face: _,
                 through_all_to_corner: _,
                 through_all_by_direction: _,
             } = extent;
@@ -451,14 +456,14 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             no_attachments(f)
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
-                && rails.iter().all(|r| own_sketch(doc, components, r.sketch.0, f.component))
+                && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
         FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _ } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
-                && rails.iter().all(|r| own_sketch(doc, components, r.sketch.0, f.component))
+                && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
         FeatureKind::Fillet { edges: _, radius: _, body, style: _, fit: _, corner: _, setbacks: _, turn: _, tangent_chain: _, edge_radii: _ }
@@ -505,6 +510,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             references,
             old_surface_start: _,
             hardware: _,
+            far: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -515,6 +521,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         }
         FeatureKind::Pattern {
             body_name_template: _,
+            body_name_start: _,
             features,
             pattern,
             bodies,
@@ -553,7 +560,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _ } => {
+        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
             no_attachments(f)
                 && matches!(about, None | Some(ScaleAbout::Centre))
                 && !bodies.is_empty()
@@ -618,7 +625,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                     None => modified_or_created_bodies_owned_by(doc, before, after, f.component, true),
                 }
         }
-        FeatureKind::SheetPerforate { diameter: _, pitch: _, margin: _, pattern: _, body, sketch, profiles: _ } => {
+        FeatureKind::SheetPerforate { diameter: _, pitch: _, margin: _, pattern: _, body, sketch, profiles: _, cut: _ } => {
             no_attachments(f)
                 && sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
                 && match body {
@@ -801,6 +808,10 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         notes: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
+        // Display only: where a plugin's canvas is drawn shapes nothing.
+        plugin_screens: _,
+        // Container provenance is informational and cannot affect geometry.
+        container_generator: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
     } = a;
@@ -881,6 +892,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        section_face_order,
         pattern_names_in_order,
         inserted,
         link_faces,
@@ -904,6 +916,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces
@@ -922,15 +935,27 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
                     })
             }
             (
-                FeatureKind::Import { file: a, step, components, skip, records },
-                FeatureKind::Import { file: b, step: other, components: other_components, skip: other_skip, records: other_records },
+                FeatureKind::Import { file: a, step, components, skip, records, body_index },
+                FeatureKind::Import {
+                    file: b,
+                    step: other,
+                    components: other_components,
+                    skip: other_skip,
+                    records: other_records,
+                    body_index: other_index,
+                },
             ) => {
                 let same_records = match (records, other_records) {
                     (Some(r), Some(o)) => crate::SharedRecords::ptr_eq(r, o),
                     (None, None) => true,
                     _ => false,
                 };
-                a == b && Arc::ptr_eq(step, other) && components == other_components && skip == other_skip && same_records
+                a == b
+                    && Arc::ptr_eq(step, other)
+                    && components == other_components
+                    && skip == other_skip
+                    && body_index == other_index
+                    && same_records
             }
             (a, b) => a == b,
         }

@@ -170,12 +170,19 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     let tol = pick_tolerance(b);
     let pts = points(&face_points(b, &opened)?);
     let seen = std::cell::RefCell::new(None);
+    // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
+    // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
+    // wall the refusal names does build. The kernel's shell gives its result by the topology test
+    // alone (the plain call's contract), so this check is the one the result gets.
     let attempt = |t: f64| {
-        run("shell", b, Some(t), |s| {
-            s.shell(&pts, tol, -t).inspect_err(|e| {
-                *seen.borrow_mut() = Some(e.clone());
+        crate::validation::validating(crate::Validation::EachStep, || {
+            run("shell", b, Some(t), |s| {
+                s.shell(&pts, tol, -t).inspect_err(|e| {
+                    *seen.borrow_mut() = Some(e.clone());
+                })
             })
         })
+        .0
     };
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,
@@ -264,6 +271,9 @@ fn shell_refusal_cause(failure: &SmError) -> String {
                                   (a thin crest or ridge, for example)"
                 .into(),
             Why::LoopGapUncertified => "a gap in the outline of a face's offset cannot be bridged within tolerance".into(),
+            Why::TangentGapUncertified => "where an open face is tangent to a round, an end of the step between them falls off its edge \
+                                           (a hole or a boss that crosses the round's edge on the open face, for example)"
+                .into(),
             Why::Collapses { radius, .. } => {
                 format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
             }

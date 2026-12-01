@@ -468,7 +468,7 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
             split_edges: 0,
         });
     }
-    let tol = 10.0 * pieces.iter().map(|(_, b)| b.record().tolerance).fold(0.0, f64::max);
+    let tol = 10.0 * pieces.iter().map(|(_, b)| b.tolerance()).fold(0.0, f64::max);
     let bodies: Vec<&Body> = pieces.iter().map(|(_, b)| b).collect();
     let body = crate::surfaces::stitch(&bodies, tol)?;
     // Each stitched face is the one face of the piece it was sewn from.
