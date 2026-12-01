@@ -24,6 +24,29 @@ fn ids(items: &[Item]) -> Vec<&str> {
     items.iter().filter(|i| i.id != "-" && !i.id.starts_with('#')).map(|i| i.id.as_str()).collect()
 }
 
+/// A single selected occurrence gets a breadcrumb pointing at the exact placement path.
+#[test]
+fn occurrence_selection_builds_a_placement_breadcrumb() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let created = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let occurrence = created["occurrence"].as_u64().expect("new occurrence id");
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![occurrence] }];
+
+    let crumbs = breadcrumbs(&h.app);
+    assert_eq!(crumbs.len(), 1);
+    assert!(crumbs[0].0.contains("Part"), "{crumbs:?}");
+    assert_eq!(crumbs[0].1, Sel::Occurrence { path: vec![occurrence] });
+}
+
+/// A multi-selection is not represented by a misleading single-object breadcrumb.
+#[test]
+fn multiple_selection_has_no_single_object_breadcrumb() {
+    let mut h = sketch();
+    h.app.session.selection = vec![curve("l1"), curve("l2")];
+    assert!(breadcrumbs(&h.app).is_empty());
+}
+
 /// The commands the selection fits come from their own specs, with only the constraints whose
 /// kinds suit it: two lines, a line and a circle, two circles.
 #[test]
