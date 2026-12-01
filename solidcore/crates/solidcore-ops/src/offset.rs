@@ -287,6 +287,16 @@ fn offset_refused(
         }
         OffsetFailure::ReachUncertified { .. } => OffsetRefusal::ReachUncertified,
         OffsetFailure::LoopGapUncertified { .. } => OffsetRefusal::LoopGapUncertified,
+        OffsetFailure::SideMissesFace {
+            side,
+            vertex,
+            clear,
+            ..
+        } => OffsetRefusal::SideMissesFace {
+            side: face_index(index(EntityRef::Face(side))),
+            vertex: vertex_index(index(EntityRef::Vertex(vertex))),
+            clear,
+        },
         OffsetFailure::ShellTangentCurveUncertified => OffsetRefusal::TangentGapUncertified,
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
@@ -300,6 +310,22 @@ fn offset_refused(
         },
     };
     Error::OffsetRefused { face, why }
+}
+
+/// A record face's index, `None` for another entity or none.
+fn face_index(e: Option<RecordEntity>) -> Option<usize> {
+    match e {
+        Some(RecordEntity::Face(i)) => Some(i),
+        _ => None,
+    }
+}
+
+/// A record vertex's index, `None` for another entity or none.
+fn vertex_index(e: Option<RecordEntity>) -> Option<usize> {
+    match e {
+        Some(RecordEntity::Vertex(i)) => Some(i),
+        _ => None,
+    }
 }
 
 /// A kernel offset failure ops does not name, as [`OffsetRefusal::Phrase`]: the kernel's class
@@ -458,6 +484,24 @@ fn replace_closed(
 /// valid solid facing out (facing in, or invalid); [`Error::NoRoom`] for an inward wall of a solid the kernel's room test shows no
 /// cavity for; the kernel's refusals; those of [`finish`].
 pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Result<()> {
+    shell_with(body, order, open, thickness, Contract::Proved)
+}
+
+/// [`shell`] under `contract`. [`Contract::Proved`] is [`shell`]'s own: the input proved a
+/// valid solid facing out before the room test, and the result proved so too. Under
+/// [`Contract::Closed`] the input counts as a solid by its topology and the result is given by
+/// the topology test alone ([`finish_closed`]), for a caller that checks the result itself
+/// (SolidCraft checks every wall it tries once): the proof is not made a second time.
+///
+/// # Errors
+/// Those of [`shell`], the result's under `contract`.
+pub fn shell_with(
+    body: &Body,
+    order: &Order,
+    open: &[usize],
+    thickness: f64,
+    contract: Contract,
+) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
@@ -466,7 +510,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = Expect::of(k, b)?;
+        let expect = match contract {
+            Contract::Proved => Expect::of(k, b)?,
+            Contract::Closed => Expect::under(k, b, Proof::default(), Contract::Closed)?,
+        };
         // a closed manifold body that is no solid (facing in, or invalid) has no inside the
         // room test can read off its faces
         if is_manifold_solid(b)? && !expect.solid() {
@@ -483,7 +530,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
             }
         }
         match shell_brep_full(k, b, thickness, &open) {
-            Ok(made) => replace(k, b, made, expect),
+            Ok(made) => match contract {
+                Contract::Proved => replace(k, b, made, expect),
+                Contract::Closed => replace_closed(k, b, made, expect),
+            },
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
     })?

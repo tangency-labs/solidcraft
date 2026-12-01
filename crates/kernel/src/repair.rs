@@ -116,6 +116,12 @@ pub enum RepairRefusal {
     /// The check fails the part, at the tests it names, for nothing the repair fixes.
     #[error("SMLib's check fails the part, and none of it is what the repair fixes (faces SMLib refuses, gaps, holes): {0}")]
     CheckFails(crate::validation::CheckFailure),
+    /// The check fails the part and the bad-gap repair could not cover the bad gaps.
+    #[error(
+        "SMLib's check fails the part ({check}), and the bad-gap repair could not cover it: {}",
+        .refused.join("; ")
+    )]
+    GapRepairRefused { check: crate::validation::CheckFailure, refused: Vec<String> },
 }
 
 /// What a repair did.
@@ -219,10 +225,15 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     // 0b. A part SMLib takes whose check still fails: certify and repair `SmBrep::Test #0–#4 Bad Gap`
     // defects within `opts.gap`, keeping the result only when SMLib takes it and its check strictly
     // improves with zero regressed test classes.
+    let mut gap_refused = Vec::new();
     let gap_repaired = if body_step0.smlib().is_ok() && report.healed.as_ref().is_none_or(|h| h.check.is_some()) {
         let own = report.healed.as_ref().and_then(|h| h.check.as_ref());
         match crate::tolerance_heal::repair_bad_gaps(body_step0, opts.gap, own) {
-            Ok(repaired) => repaired,
+            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report)) => Some((*repaired, gap_report)),
+            Ok(crate::tolerance_heal::GapRepairOutcome::Unchanged { refused }) => {
+                gap_refused = refused;
+                None
+            }
             Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
             Err(KernelError::Internal(e)) => {
                 log::warn!(target: "repair", "the bad-gap repair failed: kernel internal error: {e}");
@@ -319,6 +330,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             return Err(match (crate::validation::failing_check(&current)?, report.heal_failed.take()) {
                 (None, _) => RepairRefusal::NothingToRepair.into(),
                 (Some(_), Some(e)) => KernelError::Internal(format!("the tolerance heal failed: {e}")),
+                (Some(check), None) if !gap_refused.is_empty() => RepairRefusal::GapRepairRefused { check, refused: gap_refused }.into(),
                 (Some(check), None) => RepairRefusal::CheckFails(check).into(),
             });
         }
@@ -779,13 +791,21 @@ mod tests {
         let check = bad.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
         let failure = crate::validation::CheckFailure::of(&check).expect("the check fails it");
         let err = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap_err();
-        assert_eq!(err, KernelError::Repair(RepairRefusal::CheckFails(failure.clone())));
+        let refused = match &err {
+            KernelError::Repair(RepairRefusal::GapRepairRefused { check, refused }) => {
+                assert_eq!(check, &failure);
+                assert!(!refused.is_empty());
+                refused.clone()
+            }
+            other => panic!("expected GapRepairRefused, got {other:?}"),
+        };
         let text = err.to_string();
         assert!(!text.contains("nothing to repair"), "{text}");
         assert_eq!(
             text,
             format!(
-                "the operation failed: SMLib's check fails the part, and none of it is what the repair fixes (faces SMLib refuses, gaps, holes): {failure}"
+                "the operation failed: SMLib's check fails the part ({failure}), and the bad-gap repair could not cover it: {}",
+                refused.join("; ")
             )
         );
     }
@@ -846,5 +866,22 @@ mod tests {
         let gap_rep2 = report2.gap_repaired.as_ref().expect("gap_repaired report populated");
         assert!(gap_rep2.moved_vertices >= 1, "{gap_rep2:?}");
         assert!(crate::validation::failing_check(&repaired2).unwrap().is_none(), "check passes after vertex repair");
+    }
+
+    #[test]
+    fn repair_reports_bad_gap_refusal_reason_when_gap_exceeds_limit() {
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut record = good.record().clone();
+        if let solidcore_record::brep::Curve::Line { start, end } = &mut record.edges[0].curve {
+            start[2] += 0.35;
+            end[2] += 0.35;
+        } else {
+            panic!("expected box line edge");
+        }
+        let bad = Body::from_record(record).unwrap();
+        let err = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap_err();
+        assert!(matches!(err, KernelError::Repair(RepairRefusal::GapRepairRefused { .. })), "expected typed GapRepairRefused, got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("could not be certified within repair limit"), "expected gap refusal reason in error: {msg}");
     }
 }

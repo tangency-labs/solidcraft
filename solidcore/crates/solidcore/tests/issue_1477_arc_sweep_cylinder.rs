@@ -652,17 +652,103 @@ fn short_arc() -> Curve {
     Curve::from(BSplineCurve::from_nurb(nurb, 3, false))
 }
 
+/// The same 0.005 degree arc as [`short_arc`] as the curve that is one: its rational
+/// quadratic, the middle control point where the end tangents meet (`r / cos(sweep / 2)`
+/// from the centre) with the weight `cos(sweep / 2)`, an ulp or two off the plane z = -53
+/// like `short_arc`'s inner points.
+fn short_rational_arc() -> Curve {
+    let (cx, cy, r) = (-8.185_840_780_2, 145.979_194_294, 88.295_980_686);
+    let (a0, sweep) = (SHORT_ARC_START, 0.005_f64.to_radians());
+    let on = |a: f64, r: f64| (cx + r * det::cos(a), cy + r * det::sin(a));
+    let w = det::cos(sweep / 2.0);
+    let (p0, p1, p2) = (on(a0, r), on(a0 + sweep / 2.0, r / w), on(a0 + sweep, r));
+    let points = [
+        (p0.0, p0.1, -53.0, 1.0),
+        (p1.0, p1.1, -53.000_000_000_000_01, w),
+        (p2.0, p2.1, -53.0, 1.0),
+    ]
+    .into_iter()
+    .map(|(x, y, z, w)| CPoint::new(x * w, y * w, z * w, w))
+    .collect();
+    let nurb = NurbCurve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    Curve::from(BSplineCurve::from_nurb(nurb, 3, false))
+}
+
+/// SolidCraft #17462: 0.008 mm of a spline, a cubic within rounding of a 0.005 degree arc of
+/// radius 88.3. The sweep took it for that arc and built its cylinder on the arc fit's
+/// normal, 5e-8 rad off the plane's, so the wall leaned across the sweep, its far edge
+/// 2.6e-6 mm off the swept curve. A polynomial curve is no arc (SolidCraft #11394): the
+/// cubic is swept as itself, a surface of extrusion along the sweep direction, which cannot
+/// lean whatever a circle fitted to the curve says. The profile is its base edge and the
+/// profile moved along the sweep its far edge.
+#[test]
+fn issue_17462_a_very_short_cubic_is_swept_as_itself() {
+    let mut k = Kernel::default();
+    k.fixes.linear_sweep_arc_is_cylinder = true;
+    let cubic = short_arc();
+    // The arc test alone takes the cubic for an arc, on a normal off the sweep: the frame
+    // the sweep built its cylinder on.
+    // (the sweep's zero, `1000 SM_EFF_ZERO (1 + the ends' largest coordinate)`)
+    let (frame, ..) = cubic
+        .is_arc(&k, 8, 1e-9 * (1.0 + 146.0))
+        .unwrap()
+        .expect("an arc to the arc test");
+    let normal = frame.z_axis();
+    assert!(
+        normal.x != 0.0 || normal.y != 0.0,
+        "the fitted normal is exact: {normal:?}"
+    );
+
+    let ends = cubic.ends(&k).unwrap();
+    let chord = seg(ends.end, ends.start);
+    let sweep = Vec3::new(0.0, 0.0, 53.0);
+    let b = create_linear_sweep(
+        &mut k,
+        &[Some(&cubic), Some(&chord)],
+        Vec3::new(0.0, 0.0, 1.0),
+        53.0,
+        true,
+    )
+    .unwrap();
+    assert!(is_manifold_solid(&b).unwrap(), "not a manifold solid");
+    assert_eq!(kinds(&b), ["extrusion", "plane"]);
+    // The wall's four corners are the profile's ends and those moved along the sweep.
+    let wall = b.face(b.face_list()[0]).unwrap().surface.as_ref().unwrap();
+    let domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
+    let corners: Vec<Vec3> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .into_iter()
+        .map(|(u, v)| wall.evaluate_point(&k, domain.evaluate(u, v)).unwrap())
+        .collect();
+    for p in [ends.start, ends.end, ends.start + sweep, ends.end + sweep] {
+        let off = corners
+            .iter()
+            .map(|c| (*c - p).length())
+            .fold(f64::INFINITY, f64::min);
+        assert!(off < 1e-9, "{p:?} is {off:e} off the wall's corners");
+    }
+    // The cubic keeps within rounding of the arc, so the body is the segment swept square to
+    // its plane; 8.4e-8 wide, a sliver. Last, as its check turns the body; the chord's
+    // normal is the arc's middle direction (`short_arc`'s start angle plus half its sweep).
+    let (r, theta) = (88.295_980_686, 0.005_f64.to_radians());
+    let want = segment_area(r, theta) * 53.0;
+    let middle = SHORT_ARC_START + theta / 2.0;
+    let chord_normal = Vec3::new(det::cos(middle), det::sin(middle), 0.0);
+    assert_sliver(&mut k, b, r, theta, chord_normal, want, "short cubic");
+}
+
 /// SolidCraft #17462: a very short arc fitted from a planar curve has an ill-conditioned
 /// frame, its normal 5e-8 rad off the plane's. The sweep accepted it (53 mm times that is
 /// under the B-rep tolerance) and built the cylinder on that normal, so the wall leaned
 /// across the sweep, its far edge 2.6e-6 mm off the swept curve. A profile whose control
 /// points lie in a plane square to the sweep now gets a cylinder about the sweep direction,
-/// with the profile on its base edge.
+/// with the profile on its base edge. The profile is the arc's rational quadratic: the
+/// cubic of the same arc is no arc, and is swept as itself
+/// ([`issue_17462_a_very_short_cubic_is_swept_as_itself`]).
 #[test]
 fn issue_17462_a_very_short_arc_swept_square_is_a_cylinder_about_the_sweep_direction() {
     let mut k = Kernel::default();
     k.fixes.linear_sweep_arc_is_cylinder = true;
-    let arc = short_arc();
+    let arc = short_rational_arc();
     // The case needs the fit's normal off the sweep: it is what the sweep corrects.
     // (the sweep's zero, `1000 SM_EFF_ZERO (1 + the ends' largest coordinate)`)
     let (frame, ..) = arc

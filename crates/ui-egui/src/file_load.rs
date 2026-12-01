@@ -1997,6 +1997,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
+            app.say_link_open_warning(&made.result);
             request.answer(Ok(made.result));
         }
         Err(e) => {
@@ -2154,6 +2155,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // A tab of its own at the place asked for, or the blank design's place.
                     // Opened by a program, not the user: nothing is asked about its links.
                     app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
+                    app.docs.keep_saved_links_on_open = made.result["link_warning"].is_string();
                     // The design keeps the folders its caller may use: what it reads by itself stays within them.
                     app.docs.opening_scope = request.link_scope();
                     let shown = if provisional.is_some() {
@@ -2162,10 +2164,17 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| match request.new_tab_at {
                             Some(at) => crate::documents::open_tab_at(app, made.session, at).map_err(|e| app.set_status(e, true)).is_ok(),
                             None if request.new_tab => crate::documents::adopt_in_new_tab(app, made.session),
+                            None if app.preferences.agent_shared_session
+                                && request.chat_turn.is_some()
+                                && !crate::agent_chat::is_turn_on_active_tab(app) =>
+                            {
+                                crate::documents::adopt_in_new_tab(app, made.session)
+                            }
                             None => crate::documents::adopt(app, made.session),
                         })
                     };
                     app.docs.quiet_open = false;
+                    app.docs.keep_saved_links_on_open = false;
                     app.docs.opening_scope = None;
                     // No tab left for it: the status said why, and nothing else of the open happens.
                     if !shown {
@@ -2250,6 +2259,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
+                }
+                if !request.insert() {
+                    app.say_link_open_warning(&made.result);
                 }
                 request.answer(Ok(made.result));
             }
@@ -2562,6 +2574,9 @@ mod tests {
                 pictures: Vec::new(),
                 updates: None,
                 themes: Vec::new(),
+                screen: None,
+                screen_shader: None,
+                screen_frames: false,
             }];
             h.app.plugin_menu.loaded = true;
             crate::plugin_menu::open_entry(&mut h.app, 0, 0);

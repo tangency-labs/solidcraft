@@ -2,7 +2,8 @@
 //! (#763): analytic areas and shapes, G1 and G2 measured across the edge a surface shares with a
 //! body (`inspect.continuity`), and refusals of hostile networks that never panic.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -570,4 +571,25 @@ fn a_circle_of_four_arcs_is_a_flat_disc_that_stitches() {
         let faces = run(&mut s, "model.faces", json!({"body": disc}));
         assert_eq!(faces["faces"].as_array().map(Vec::len), Some(2), "{params}: {faces}");
     }
+}
+
+/// #24604: the bow profile of a 10 m hull, a control point spline nearly straight for 1260 mm
+/// that turns 90° into the keel within its last 100 mm, lofted to a fit point spline 5 m aft.
+/// The fit of equal spans, doubled to 288 and refused past 512, left the bow 1.71e-4 mm off the
+/// 1e-4 mm fit tolerance ("a curve that turns very sharply can't be part of a boundary
+/// surface"). Spans refined where the fit misses build it: one face.
+#[test]
+fn a_bow_that_turns_tightly_into_the_keel_lofts() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Bow"}));
+    let bow = run(&mut s, "sketch.spline.control_point_5", json!({"points": [[73.47, 1200], [55.96, -59.92], [49.44, -160], [0, -160]]}));
+    let bow = first(&bow["curves"]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [5000, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Aft"}));
+    let aft = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, -598.27], [677.78, -566.21], [1217.13, -396.47], [1650, 1200]]}));
+    let aft = first(&aft["curves"]);
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "surface.boundary", json!({"u": [{"sketch": "Bow", "curves": [bow]}, {"sketch": "Aft", "curves": [aft]}]}));
+    let faces = run(&mut s, "model.faces", json!({"body": first(&made["created_bodies"])}));
+    assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
 }

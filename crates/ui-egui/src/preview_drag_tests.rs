@@ -17,6 +17,7 @@ fn colors() -> Colors {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
+        wireframe: false,
     }
 }
 
