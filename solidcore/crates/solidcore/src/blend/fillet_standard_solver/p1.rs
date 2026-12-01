@@ -2879,6 +2879,153 @@ fn equalise_singular_rows(
     Ok(surface)
 }
 
+/// Not upstream (WR-20446): makes a skin C1 across its seam when its first and last sections
+/// are one section (a round closing smoothly on itself along a closed edge). Upstream skins
+/// the ring as an open strip, so the rows next to its two ends come from independent end
+/// conditions and the ring kinks across its seam, which an offset opens into a gap of the
+/// distance times the kink. The last row is set to the first (a move within the zone
+/// tolerance, rail ends included) and each interior column's end legs to one derivative, the
+/// span-weighted mean of the two, which moves both rows next to the seam by the same, least
+/// amount. In homogeneous form, with equal end weights, so the projection is C1 too. The rail
+/// columns' legs are left as they are: the gate holds them C1 within the zone tolerance.
+///
+/// Left alone where the end rows differ by more than the zone tolerance, where a `u` side is
+/// singular (`[B597]` has made its first interior row one point), where a rail closes at a
+/// corner or is not C1 across the seam, or where the surface would move by more than
+/// `approx_tol_3d` next to the seam (an interior far from C1 is not this defect).
+fn equalise_closed_seam_rows(
+    k: &Kernel,
+    surface: BSplineSurface,
+    approx_tol_3d: f64,
+    op: &'static str,
+) -> Result<BSplineSurface> {
+    let num_u = surface.number_control_points(SurfParamType::U);
+    let num_v = surface.number_control_points(SurfParamType::V);
+    let degree = surface.degree(SurfParamType::U);
+    let (knots, mults) = surface.knots(SurfParamType::U, None)?;
+    let clamped = mults.first() == Some(&(degree + 1)) && mults.last() == Some(&(degree + 1));
+    if num_u < 4 || num_v < 2 || knots.len() < 2 || !clamped {
+        return Ok(surface);
+    }
+    let last = num_u - 1;
+    let h0 = knot(&knots, 1, op)? - knot(&knots, 0, op)?;
+    let h1 = knot(&knots, knots.len() - 1, op)? - knot(&knots, knots.len() - 2, op)?;
+    let whole = Surface::from(surface);
+    let tol = zone_tol_3d(k, &whole)?;
+    let singular = u64::from(whole.get_singularities(k, false, false)?.approx_singular);
+    let SurfaceKind::BSpline(surface) = whole.into_kind() else {
+        return Err(defect(
+            op,
+            "a surface made from a B-spline surface stays one",
+        ));
+    };
+    if singular & (SS_UMIN | SS_UMAX) != 0 {
+        return Ok(surface);
+    }
+    let home = ControlPointForm::HomogeneousRational;
+    let euclid = ControlPointForm::EuclideanRational;
+    let leg = |s: &BSplineSurface, i: usize, j: usize| -> Result<(Vec3, f64)> {
+        let (a, wa) = s.control_point(home, i, j)?;
+        let (b, wb) = s.control_point(home, i + 1, j)?;
+        Ok((b - a, wb - wa))
+    };
+    for j in 0..num_v {
+        let (p0, w0) = surface.control_point(euclid, 0, j)?;
+        let (pn, wn) = surface.control_point(euclid, last, j)?;
+        if !p0.closer_than(tol, pn) || (w0 - wn).abs() > EFF_ZERO * w0.abs().max(1.0) {
+            return Ok(surface);
+        }
+    }
+    let max_turn = crate::math::det::sin(crate::geom::tol::ANG_TOL_RAD);
+    for j in [0, num_v - 1] {
+        let (p0, _) = surface.control_point(euclid, 0, j)?;
+        let (p1, _) = surface.control_point(euclid, 1, j)?;
+        let (pm, _) = surface.control_point(euclid, last - 1, j)?;
+        let (pn, _) = surface.control_point(euclid, last, j)?;
+        let (ea, eb) = (p1 - p0, pn - pm);
+        let turn = ea.cross(eb).length() / (ea.length() * eb.length());
+        if turn.is_nan() || turn > max_turn || ea.dot(eb) <= 0.0 {
+            return Ok(surface);
+        }
+        let (a, wa) = leg(&surface, 0, j)?;
+        let (b, wb) = leg(&surface, last - 1, j)?;
+        let (a, wa, b, wb) = (a / h0, wa / h0, b / h1, wb / h1);
+        if (a - b).length() > tol / h0.min(h1)
+            || (wa - wb).abs() > EFF_ZERO_SQRT * wa.abs().max(1.0)
+        {
+            return Ok(surface);
+        }
+    }
+    let start = (0..num_v)
+        .map(|j| surface.control_point(home, 0, j))
+        .collect::<Result<Vec<_>>>()?;
+    let mut edited = surface.clone();
+    let mut largest: f64 = 0.0;
+    for (j, &(p, w)) in start.iter().enumerate() {
+        edited.set_control_point(home, last, j, p, w)?;
+    }
+    for (j, &(p, w)) in start.iter().enumerate().take(num_v - 1).skip(1) {
+        let (a, wa) = leg(&surface, 0, j)?;
+        let (b, wb) = leg(&surface, last - 1, j)?;
+        let d = (a + b) / (h0 + h1);
+        let dw = (wa + wb) / (h0 + h1);
+        for (i, q, wq) in [
+            (1, p + d * h0, w + dw * h0),
+            (last - 1, p - d * h1, w - dw * h1),
+        ] {
+            let (old, _) = surface.control_point(euclid, i, j)?;
+            largest = largest.max((old - q / wq).length());
+            edited.set_control_point(home, i, j, q, wq)?;
+        }
+    }
+    // With the weights all but unchanged, the surface moves about no more than its control
+    // points; past the fit tolerance, measure it over the spans the moved rows reach.
+    if largest > approx_tol_3d
+        && seam_edit_moves(k, &surface, &edited, &knots, degree)? > approx_tol_3d
+    {
+        return Ok(surface);
+    }
+    Ok(edited)
+}
+
+/// How far `edited` lies from `skin` over the first and last `degree` `u` spans (`knots` the
+/// distinct `u` knots), sampled eight times in each of those spans and in each `v` span.
+fn seam_edit_moves(
+    k: &Kernel,
+    skin: &BSplineSurface,
+    edited: &BSplineSurface,
+    knots: &[f64],
+    degree: usize,
+) -> Result<f64> {
+    let (v_knots, _) = skin.knots(SurfParamType::V, None)?;
+    if v_knots.len() < 2 {
+        return Ok(f64::INFINITY);
+    }
+    let eighths = |lo: f64, hi: f64| (0..=8).map(move |a| lo + (hi - lo) * f64::from(a) / 8.0);
+    let mut vs = Vec::new();
+    for pair in v_knots.windows(2) {
+        let &[lo, hi] = pair else { continue };
+        vs.extend(eighths(lo, hi));
+    }
+    let (before, after) = (Surface::from(skin.clone()), Surface::from(edited.clone()));
+    let spans = knots.len().saturating_sub(1);
+    let mut worst: f64 = 0.0;
+    for (s, pair) in knots.windows(2).enumerate() {
+        if s >= degree && s + degree < spans {
+            continue;
+        }
+        let &[lo, hi] = pair else { continue };
+        for u in eighths(lo, hi) {
+            for &v in &vs {
+                let uv = Point2::new(u, v);
+                let gap = before.evaluate_point(k, uv)? - after.evaluate_point(k, uv)?;
+                worst = worst.max(gap.length());
+            }
+        }
+    }
+    Ok(worst)
+}
+
 impl CircularCrossSectionFsg {
     /// `GetFilletSurfaceGeneratorType`.
     #[must_use]
@@ -3225,7 +3372,8 @@ impl CircularCrossSectionFsg {
         // internal points on that first internal row that are not the same.  We fix this
         // by making them all the same.  This means that all of the u-derivatives at the
         // singularity will be parallel: that's legal and doesn't cause problems. [B597]
-        equalise_singular_rows(k, fillet_surface, OP)
+        let fillet_surface = equalise_singular_rows(k, fillet_surface, OP)?;
+        equalise_closed_seam_rows(k, fillet_surface, approx_tol_3d, OP)
     }
 
     /// One cross section of `CreateSurfaceFromCurves` (the body of its loop over
@@ -3588,6 +3736,81 @@ mod tests {
             expected
         );
     }
+
+    /// A closed skin over a ring whose rails close C1 (the section's end legs are equal), its
+    /// interior column at `v = 1/2` with its first interior point moved off by `off`: six rows,
+    /// cubic in `u` on equal end spans, three columns.
+    fn closed_ring(off: f64) -> BSplineSurface {
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let ring = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (2.0, 5.0),
+            (-2.0, 5.0),
+            (-1.0, 0.0),
+            (0.0, 0.0),
+        ];
+        let net = ring
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| {
+                (0..3)
+                    .map(|j| {
+                        let lift = if i == 1 && j == 1 { off } else { 0.0 };
+                        CPoint::new(x, y + lift, f64::from(j), NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0];
+        let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        BSplineSurface::from_gw_nurb(&NurbSurface::new(net, 3, 2, u, v).expect("net"))
+    }
+
+    fn net_of(s: &BSplineSurface) -> Vec<(Point3, f64)> {
+        let form = ControlPointForm::HomogeneousRational;
+        (0..6)
+            .flat_map(|i| (0..3).map(move |j| (i, j)))
+            .map(|(i, j)| s.control_point(form, i, j).expect("point"))
+            .collect()
+    }
+
+    /// WR-20446: a closed skin whose interior is far from C1 across its seam (the edit would
+    /// move it far past the fit tolerance) is left exactly as it was; one off by 1e-7 is made
+    /// C1 there, its rails untouched; one off by 3e-5 moves a control point 1.5e-5, past the
+    /// 1e-5 tolerance, but the surface by less, so it is made C1 too.
+    #[test]
+    fn closed_seam_rows_are_equalised_only_within_the_fit_tolerance() {
+        let k = Kernel::default();
+        let far = closed_ring(1.0);
+        let kept = equalise_closed_seam_rows(&k, far.clone(), 1e-5, "test").expect("kept");
+        assert_eq!(net_of(&kept), net_of(&far));
+
+        let near = closed_ring(1e-7);
+        let made = equalise_closed_seam_rows(&k, near.clone(), 1e-5, "test").expect("made");
+        let form = ControlPointForm::EuclideanRational;
+        let pt = |s: &BSplineSurface, i, j| s.control_point(form, i, j).expect("point").0;
+        let start = pt(&made, 1, 1) - pt(&made, 0, 1);
+        let end = pt(&made, 5, 1) - pt(&made, 4, 1);
+        assert!((start - end).length() <= 1e-15, "{start:?} {end:?}");
+        for j in [0, 2] {
+            for i in 0..6 {
+                assert_eq!(pt(&made, i, j), pt(&near, i, j));
+            }
+        }
+
+        let past = closed_ring(3e-5);
+        let made = equalise_closed_seam_rows(&k, past.clone(), 1e-5, "test").expect("made");
+        let moved = (pt(&made, 1, 1) - pt(&past, 1, 1)).length();
+        let (knots, _) = past.knots(SurfParamType::U, None).expect("knots");
+        let surface = seam_edit_moves(&k, &past, &made, &knots, 3).expect("moves");
+        eprintln!("closed ring 3e-5: control move {moved:e}, surface move {surface:e}");
+        assert!(moved > 1e-5 && surface < 1e-5, "{moved:e} {surface:e}");
+        let start = pt(&made, 1, 1) - pt(&made, 0, 1);
+        let end = pt(&made, 5, 1) - pt(&made, 4, 1);
+        assert!((start - end).length() <= 1e-15, "{start:?} {end:?}");
+    }
+
     use crate::blend::fillet_solver::p1::OffsetSurfaceSlot;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW};
