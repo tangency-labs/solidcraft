@@ -403,6 +403,36 @@ fn a_picked_seam_sets_where_a_closed_blend_starts() {
 }
 
 #[test]
+fn a_blend_leaves_each_face_square_to_its_rim() {
+    // Two 40-long boxes 10 apart in y, the second 5 higher and 3 along x: the chord between the
+    // rims' middles runs (3, 10, 5). Each side still leaves its top face square to its rim,
+    // (0, ±1, 0), so the ends of the blend run on from the boxes' side faces without a corner.
+    // With `align` along that chord each side leaves along it instead, 16.7° off square.
+    let a = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 10.0, 10.0)).unwrap();
+    let b = box_solid(Vec3::new(3.0, 20.0, 5.0), Vec3::new(43.0, 30.0, 15.0)).unwrap();
+    let (picks_a, picks_b) = ([Vec3::new(20.0, 10.0, 10.0)], [Vec3::new(23.0, 20.0, 15.0)]);
+    let off_square = |align: Option<[Vec3; 2]>| -> f64 {
+        let made = blend_between(&a, &picks_a, &b, &picks_b, [Continuity::G1; 2], [0.0, 0.0], align, None, 9, false).unwrap().0;
+        let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+        let mut worst = 0.0f64;
+        for i in 0..=16 {
+            let u = u0 + (u1 - u0) * i as f64 / 16.0;
+            for v in [v0, v1] {
+                let (_, _, sv) = surf.derivs(u, v).unwrap();
+                worst = worst.max(angle_deg(Vec3::new(0.0, sv.y, sv.z), sv));
+            }
+        }
+        worst
+    };
+    let square = off_square(None);
+    assert!(square < 1e-6, "each side leaves square to its rim: {square}° off");
+    let chord = Vec3::new(3.0, 10.0, 5.0);
+    let along = off_square(Some([Vec3::new(20.0, 10.0, 10.0) + chord, Vec3::new(23.0, 20.0, 15.0) - chord]));
+    let asked = (3f64 / 10.0).atan().to_degrees();
+    assert!((along - asked).abs() < 1e-6, "`align` sets the direction: {along}° off square, {asked}° asked");
+}
+
+#[test]
 fn a_blend_between_offset_tubes_reads_stations_on_the_walls_seams() {
     // A radius-10 tube and a radius-6 one standing 8 off its axis: the blend leaves each rim at an
     // angle, so a station on the vertex where a wall's two halves meet is at a corner of one
