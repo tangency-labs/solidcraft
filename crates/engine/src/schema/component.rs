@@ -253,7 +253,7 @@ impl JsonSchema for AlignPlaneParam {
         "AlignPlane".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let expr_point = generator.subschema_for::<PointExpr3>();
         json_schema!({
             "description": "XY, XZ, YZ, a construction plane name or feature id, or an explicit plane {origin?, normal} / {origin?, x_dir, y_dir}.",
@@ -262,12 +262,12 @@ impl JsonSchema for AlignPlaneParam {
                 {"type": "integer", "minimum": 0, "maximum": u64::MAX},
                 json!({
                     "type": "object",
-                    "properties": {"origin": expr_point.clone(), "normal": point.clone()},
+                    "properties": {"origin": expr_point.clone(), "normal": direction.clone()},
                     "required": ["normal"]
                 }),
                 json!({
                     "type": "object",
-                    "properties": {"origin": expr_point, "x_dir": point.clone(), "y_dir": point},
+                    "properties": {"origin": expr_point, "x_dir": direction.clone(), "y_dir": direction},
                     "required": ["x_dir", "y_dir"]
                 })
             ]
@@ -1023,6 +1023,16 @@ pub struct TotalProperties {
     pub first_moment_g_mm: Vec3,
     /// The inertia tensor about the centre of mass, in world axes (g·mm²); null when it is not known.
     pub inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    /// Present only when `inertia_g_mm2` is null because some closed bodies' meshes do not close
+    /// (`inertia_omitted_bodies` names them): the tensor of the closed bodies whose inertia is
+    /// known, in world axes (g·mm²), about the same point as `inertia_g_mm2` would be (the centre
+    /// of mass of ALL the closed bodies, the omitted ones included). The full tensor is this one
+    /// plus the omitted bodies' own terms about that point. Never a substitute for the inertia.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    /// The closed bodies whose inertia is unknown; omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inertia_omitted_bodies: Vec<String>,
     /// The principal moments, smallest first (g·mm²).
     pub principal_moments_g_mm2: Option<[f64; 3]>,
     /// The principal axes: unit vectors, right-handed.
@@ -1049,8 +1059,19 @@ pub struct PhysicalProperties {
     pub descendants: bool,
     pub placement_count: usize,
     pub body_count: usize,
+    /// The bodies measured. A body that could not be measured (a degenerate or zero-volume
+    /// body: "nonpositive mass or volume") is not listed: `unmeasured_bodies` and `warnings`
+    /// name it.
     pub bodies: Vec<BodyProperties>,
     pub total: TotalProperties,
+    /// What was left out and why, one line per body that could not be measured. Omitted when
+    /// every body measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// The bodies left out of every figure because the kernel could not measure them (not
+    /// counted in `total.open_bodies_skipped`). Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_bodies: Vec<String>,
 }
 
 /// What `component.properties` returns.
