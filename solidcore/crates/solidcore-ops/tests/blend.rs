@@ -2678,6 +2678,71 @@ fn chamfers_by_sides_take_the_face_facing_a_direction() {
     assert!(rel(volume(&b), ABC) < 1e-12);
 }
 
+/// The slot bar with a post on its rounded end of the kernel case
+/// `24060-chamfer-slot-rim-running-into-post-foot` (its operand body `b8`), and its four top
+/// edges: the rims y = 10 and y = -10, the left arc and the post's foot (the half circle
+/// x <= 25 at z = 10), which the rims run into tangentially.
+fn slot_and_post() -> (Body, [usize; 4]) {
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "24060-chamfer-slot-rim-running-into-post-foot.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b8"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let edges = [
+        [0.0, 10.0, 10.0],
+        [-35.0, 0.0, 10.0],
+        [0.0, -10.0, 10.0],
+        [15.0, 0.0, 10.0],
+    ]
+    .map(|p| nearest_edge(&b, p));
+    (b, edges)
+}
+
+/// #24691: on the slot whose rims run into the post's foot tangentially, the chamfers by sides
+/// (as the application builds them, the first distance along the face facing up) are built in
+/// two turns as the chamfer of one distance is. Every wedge is a right angle, so Two Distances
+/// 1/1 and Distance + Angle 1/45 degrees are that chamfer: its 11 faces (the base's 7 and one
+/// bevel per edge) and its hand-derived volume (the kernel case's `method`). With unequal
+/// distances each edge keeps its first face through the turns: one step gives the convex edges
+/// chamfered first and the foot after, each 1 along the face facing up and 0.5 on the other,
+/// which the distances the other way round do not: the left arc's bevel and the foot's are
+/// half turns of a triangle of area 0.25 about the axis at radius 10, their centroids a third
+/// of the horizontal leg (1 or 0.5) off radius 10, so 1/6 apart (Pappus): the two results are
+/// about 2 * 0.25 * pi / 6 = 0.26 mm^3 apart, 1.6e-5 of the volume.
+#[test]
+fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
+    const V: f64 = 16_230.653_924_441;
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    let faces = |b: &Body| kernel_copy(b).1.face_list().len();
+    for second in [ChamferSecond::Distance(1.0), ChamferSecond::Angle(PI / 4.0)] {
+        let (b, edges) = slot_and_post();
+        chamfer_sides_facing(&b, &edges, 1.0, second, up).unwrap();
+        assert_eq!(faces(&b), 11, "{second:?}");
+        assert!(rel(volume(&b), V) < 1e-9, "{second:?}: {}", volume(&b));
+    }
+    let (one_step, edges) = slot_and_post();
+    chamfer_sides_facing(&one_step, &edges, 1.0, ChamferSecond::Distance(0.5), up).unwrap();
+    let (by_hand, edges) = slot_and_post();
+    chamfer_sides_facing(&by_hand, &edges[..3], 1.0, ChamferSecond::Distance(0.5), up).unwrap();
+    let foot = nearest_edge(&by_hand, [15.0, 0.0, 10.0]);
+    chamfer_sides_facing(&by_hand, &[foot], 1.0, ChamferSecond::Distance(0.5), up).unwrap();
+    let (swapped, edges) = slot_and_post();
+    chamfer_sides_facing(&swapped, &edges, 0.5, ChamferSecond::Distance(1.0), up).unwrap();
+    assert_eq!(faces(&one_step), 11);
+    assert_eq!(faces(&one_step), faces(&by_hand));
+    let (v, by_hand, swapped) = (volume(&one_step), volume(&by_hand), volume(&swapped));
+    assert!(rel(v, by_hand) < 1e-9, "{v} {by_hand}");
+    assert!(rel(v, swapped) > 1e-6, "{v} {swapped}");
+}
+
 /// The chamfers by sides and the variable rounds take the contract in their `_with` forms: on
 /// the block, whose results are valid solids facing out, [`Contract::Proved`] builds the body
 /// [`Contract::Closed`] does (the plain call's), each of the six calls.

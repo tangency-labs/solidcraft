@@ -2556,7 +2556,7 @@ fn in_turns(
             for &i in &mine {
                 let mut left = false;
                 for (place, &e) in b.edge_list().to_vec().iter().enumerate() {
-                    if !picked_on(b, e).is_some_and(|(_, p)| p == i) {
+                    if picked_on(b, e).is_none_or(|(_, p)| p != i) {
                         continue;
                     }
                     if sides.is_some() {
