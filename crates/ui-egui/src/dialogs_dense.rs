@@ -29,7 +29,6 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Sketch => Some("sketch.create"),
         Kind::ScaleInk { .. } => Some(crate::brush_3d::SCALE),
         Kind::EditInk(_) => Some(crate::brush_3d::EDIT),
-        Kind::MoveFace { .. } => Some("solid.transform_face"),
         Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchProject { .. } => Some("sketch.project"),
         Kind::SketchModify(k) => Some(crate::sketch_modify_ui::command(k)),
@@ -1659,35 +1658,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         }
         Kind::OffsetFaces { distance } => {
             enter |= expr_row(ui, "Distance", distance);
-        }
-        Kind::MoveFace { mode, distance, translate, axis, custom_axis, angle, explicit_pivot, origin } => {
-            choice_row(ui, "Mode", "move_face_mode", mode, &["Offset", "Translate", "Rotate", "Translate + Rotate"]);
-            if *mode == 0 {
-                enter |= expr_row(ui, "Distance", distance);
-            } else {
-                if matches!(*mode, 1 | 3) {
-                    for (label, value) in ["X Distance", "Y Distance", "Z Distance"].into_iter().zip(translate) {
-                        enter |= expr_row(ui, label, value);
-                    }
-                }
-                if matches!(*mode, 2 | 3) {
-                    form_row(ui, "Rotation Axis", |ui| {
-                        ui_kit::segmented(ui, axis, &["X", "Y", "Z", "Custom"], Default::default());
-                    });
-                    if *axis == 3 {
-                        for (label, value) in ["Axis X", "Axis Y", "Axis Z"].into_iter().zip(custom_axis) {
-                            enter |= ui_kit::text_row(ui, label, value, "").0;
-                        }
-                    }
-                    enter |= expr_row(ui, "Angle", angle);
-                    ui_kit::checkbox(ui, "Use custom pivot", explicit_pivot);
-                    if *explicit_pivot {
-                        for (label, value) in ["Pivot X", "Pivot Y", "Pivot Z"].into_iter().zip(origin) {
-                            enter |= expr_row(ui, label, value);
-                        }
-                    }
-                }
-            }
         }
         Kind::TransformFace { translate, axis, custom_axis, angle, explicit_pivot, origin } => {
             for (label, v) in ["X Distance", "Y Distance", "Z Distance"].into_iter().zip(translate) {
