@@ -2744,6 +2744,31 @@ fn point_merge_protects_expression_referenced_points_and_remaps_draw_point_reply
     assert!(sketch(&s).resolve_point("B").is_some(), "point B still exists for C's expression");
 }
 
+/// A point given an `id` that lands on an existing point keeps its id: it is made coincident
+/// with that point, not merged into it, so later commands can name it (#24863).
+#[test]
+fn a_point_with_an_id_landing_on_a_point_keeps_its_id() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [1, 2], "id": "first"}));
+    let r = run(&mut s, "sketch.point", json!({"point": [1, 2], "id": "second"}));
+    assert_eq!(r["point"], "second", "{r}");
+    let k = r["constraints"].as_array().unwrap();
+    assert_eq!(k.len(), 1, "one coincident with `first`: {r}");
+    let sk = sketch(&s);
+    let (a, b) = (sk.resolve_point("first").unwrap(), sk.resolve_point("second").unwrap());
+    assert_ne!(a, b, "two points");
+    let c = sk.constraints.iter().find(|c| c.id == k[0].as_str().unwrap()).unwrap();
+    assert!(matches!(c.kind, ConstraintKind::Coincident { p, q } if [p, q] == [a, b] || [p, q] == [b, a]), "{:?}", c.kind);
+
+    // The issue's script runs through: `second` can be dimensioned, and stays on `first`.
+    run(&mut s, "sketch.point", json!({"point": [5, 2], "id": "third"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["second", "third"], "value": "4", "type": "distance"}));
+    let sk = sketch(&s);
+    let at = |id: &str| sk.points[sk.resolve_point(id).unwrap()].pos;
+    assert!((at("second").dist(at("third")) - 4.0).abs() < 1e-9, "{:?} {:?}", at("second"), at("third"));
+    assert!(at("first").dist(at("second")) < 1e-9);
+}
+
 #[test]
 fn saved_sketch_with_coincident_constraints_replays_unchanged() {
     let mut s = new_sketch();
