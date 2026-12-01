@@ -4,7 +4,8 @@
 //! trimmed into the outline. The feature falls back to the best match and warns; it no longer
 //! fails and takes its body (and everything after it) with it.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
 use crate::Session;

@@ -4705,16 +4705,19 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
 fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
-    let pts = involved_points(sk, cs, ps);
+    let mut pts = involved_points(sk, cs, ps);
     // A point the sketch holds fixed, or one it projects from a body or another sketch, follows
     // its source: it cannot move by itself. The refusal names the point and says which of the
-    // two it is, so the user knows what to move instead (#16164).
+    // two it is, so the user knows what to move instead (#16164). One the transform takes onto
+    // itself, as a turn or scale about the origin takes the origin, is left where it is (#24823).
+    let held = |x: &solidcraft_sketch::SPoint| x.fixed || x.link.is_some();
     if let Some((id, reason)) = pts.iter().find_map(|q| {
         let x = sk.points.get(*q)?;
-        (x.fixed || x.link.is_some()).then(|| (x.id.as_str(), if x.link.is_some() { "projected" } else { "fixed" }))
+        (held(x) && (f(x.pos) - x.pos).len() > TOL).then(|| (x.id.as_str(), if x.link.is_some() { "projected" } else { "fixed" }))
     }) {
         return Err(bad(cmd, format!("point `{id}` is {reason} and cannot move")));
     }
+    pts.retain(|q| sk.points.get(*q).is_some_and(|x| !held(x)));
     // A point the origin holds goes where the move takes it: the coincidence that held it
     // there is dropped (#5034).
     let moved: Vec<usize> = pts

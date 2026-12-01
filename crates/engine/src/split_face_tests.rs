@@ -1,6 +1,7 @@
 //! Split Face: the top of a box divided by a plane, by another body's face and by sketch curves.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 

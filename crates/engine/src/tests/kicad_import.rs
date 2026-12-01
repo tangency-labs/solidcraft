@@ -2,7 +2,7 @@
 //! chosen by the options, the board's own thickness unless overridden, and every option checked
 //! before the board is read.
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::{run, volume};
 use crate::*;

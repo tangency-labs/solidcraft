@@ -366,6 +366,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         }
         validate(declarations(result), runtime)
     })();
+    let expired = store.data().deadline.expired(store.data().now());
     host = store.into_data().host;
-    (host, outcome.map_err(|error| with_limits(error, limits.deadline_ms)))
+    (host, outcome.map_err(|error| with_limits(deadline_instead_of_late_fuel(error, expired), limits.deadline_ms)))
 }
