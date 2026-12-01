@@ -39,6 +39,7 @@ pub const MAX_MEMORY_MIB: usize = 4096;
 /// The user's Max plugin fuel remains the default for packages without an approval.
 pub const MAX_APPROVED_FUEL: u64 = 10_000_000_000_000;
 
+pub mod screen;
 pub mod shader;
 pub mod theme;
 
@@ -225,6 +226,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
     ("themes", (0, 1)),
@@ -979,6 +981,10 @@ pub struct RuntimeManifest {
     /// Static panel declarations listed before the plugin is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<ui::Declarations>,
+    /// A live screen (capability `screen@0.1`): the component is world `screen-plugin`, and the
+    /// runtime declares no entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<screen::ScreenSpec>,
 }
 
 /// A plugin's opt-in ribbon button and the entries its menu lists, in order.
@@ -1009,7 +1015,13 @@ impl RuntimeManifest {
     }
     /// The largest component this runtime may ship: a format converter may be larger.
     pub fn max_component_bytes(&self) -> usize {
-        if self.is_importer() || self.is_exporter() { MAX_IMPORTER_COMPONENT_BYTES } else { MAX_COMPONENT_BYTES }
+        if self.is_importer() || self.is_exporter() {
+            MAX_IMPORTER_COMPONENT_BYTES
+        } else if self.screen.is_some() {
+            screen::MAX_COMPONENT_BYTES
+        } else {
+            MAX_COMPONENT_BYTES
+        }
     }
     /// The importer entry that claims `path`'s extension, if any.
     pub fn importer_for(&self, path: &Path) -> Option<&Entry> {
@@ -1018,6 +1030,21 @@ impl RuntimeManifest {
     pub fn validate(&self) -> Result<()> {
         if !valid_id(self.module.strip_suffix(".wasm").unwrap_or("")) {
             return Err(invalid("runtime.module", "must be one lowercase .wasm file name"));
+        }
+        if let Some(screen) = &self.screen {
+            // A screen runs no entries and no app commands: it only draws what it is asked to.
+            if !self.entries.is_empty() || !self.commands.is_empty() || self.ui.is_some() || !self.listeners.is_empty() {
+                return Err(invalid("runtime.screen", "a screen plugin declares no entries, commands, panels or listeners"));
+            }
+            if !self.permissions.files.is_empty() || !self.permissions.command_groups.is_empty() || self.permissions.input_folder {
+                return Err(invalid(
+                    "runtime.permissions",
+                    "a screen reads only the file the user picks for it; it asks for no folders or command groups",
+                ));
+            }
+            screen.validate()?;
+            self.limits.validate()?;
+            return Ok(());
         }
         if self.entries.is_empty() || self.entries.len() > 32 {
             return Err(invalid("runtime.entries", format!("declares {} entries; a plugin has 1 to 32", self.entries.len())));
@@ -1555,6 +1582,10 @@ pub fn parse_manifest_with_layouts(
             }
         } else if granted.iter().any(|capability| capability.starts_with("evaluate@")) {
             return Err(invalid("capabilities", "evaluate checks an importer's result: only an importer (formats) asks for it"));
+        } else if runtime.screen.is_some() {
+            if !manifest.capabilities.iter().any(|capability| capability.starts_with("screen@")) {
+                return Err(invalid("capabilities", "a screen needs the screen capability: \"capabilities\": [\"screen@0.1\"]"));
+            }
         } else if !manifest.capabilities.iter().any(|capability| capability.starts_with("commands@")) {
             return Err(invalid("capabilities", "a plugin with a runtime needs the commands capability: \"capabilities\": [\"commands@0.1\"]"));
         }
@@ -1573,6 +1604,11 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
     }
     check_storage(&manifest)?;
+    if manifest.capabilities.iter().any(|capability| capability.starts_with("screen@"))
+        && manifest.runtime.as_ref().and_then(|runtime| runtime.screen.as_ref()).is_none()
+    {
+        return Err(invalid("runtime.screen", "screen@0.1 needs a runtime.screen declaration"));
+    }
     let has_ui = manifest.capabilities.iter().any(|cap| cap.starts_with("ui@"));
     if has_ui && manifest.runtime.as_ref().is_none_or(RuntimeManifest::is_importer) {
         return Err(invalid("capabilities", "ui requires a command plugin runtime"));

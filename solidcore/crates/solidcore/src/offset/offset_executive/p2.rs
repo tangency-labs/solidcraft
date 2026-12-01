@@ -1735,6 +1735,13 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         let original = given(original, OP_EXTENDED, SM_ERR_NULL_POINTER)?;
         self.check_resolvable(OP_EXTENDED, original)?;
+        // (not upstream, solidcraft#18301) a local operation's moved face whose loops touch
+        // at a vertex has that vertex split into one per fan first: the moved surface meets
+        // each side's walls in its own point (`split_moved_face_pinches`). The input here is
+        // the local operation's own copy, which the built faces replace
+        if self.operation() == OffsetOperation::LocalOperation {
+            self.split_moved_face_pinches(kernel, original)?;
+        }
         self.allocate_offset_brep(kernel, notifications)?;
         let faces = bp1::faces(original, None)?;
         for id in faces {
@@ -2376,6 +2383,51 @@ impl OffsetExecutive {
                     .into_error(),
             );
         }
+        Ok(())
+    }
+
+    /// (not upstream, solidcraft#18301) In a local operation, the vertices where a moved
+    /// face's loops touch split into one per fan of faces
+    /// ([`crate::topology::brep::vertex_fans::split_moved_face_pinches`]), the move at a
+    /// vertex the distance from it to the face's new surface (a point drop; a drop that
+    /// finds nothing reads as no move, which keeps the vertex).
+    ///
+    /// # Errors
+    ///
+    /// Those of the split and of the drops other than finding no point.
+    fn split_moved_face_pinches(&self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::DropPointOptions;
+        let moved: Vec<FaceId> = self
+            .local_faces
+            .iter()
+            .copied()
+            .filter(|f| self.moved_faces.contains(f))
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let surfaces = &self.local_surfaces;
+        let faces = &self.local_faces;
+        let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
+            let Some(surface) = faces
+                .iter()
+                .position(|&g| g == f)
+                .and_then(|i| surfaces.get(i))
+            else {
+                return Ok(0.0);
+            };
+            let p = crate::topology::vertex::point(b, v)?;
+            let domain = surface.natural_uv_domain_if_built();
+            match surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default()) {
+                Ok(dropped) if dropped.success && dropped.gap.is_finite() => Ok(dropped.gap),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Ok(_) | Err(_) => Ok(0.0),
+            }
+        };
+        crate::topology::brep::vertex_fans::split_moved_face_pinches(
+            kernel, original, &moved, &mut moves,
+        )?;
         Ok(())
     }
 

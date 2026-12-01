@@ -106,6 +106,7 @@ pub(crate) use face::face_ref_form;
 pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub(crate) use features::PLANE_FORMS;
+pub(crate) use features::and_list;
 pub use features::auto_operation;
 #[cfg(test)]
 pub(crate) use features::auto_operation_point_tests;
@@ -352,6 +353,7 @@ mod surface_offset_curve;
 mod tab_layouts;
 mod tab_views;
 mod tolerance_stack;
+mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
 mod view_pick;
@@ -716,6 +718,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_links::COMMANDS.iter());
     v.extend(features::COMMANDS.iter());
     v.extend(dogbone::COMMANDS.iter());
+    v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
     v.extend(cam::COMMANDS.iter());
     v.extend(cell_grid::COMMANDS.iter());

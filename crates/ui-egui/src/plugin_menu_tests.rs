@@ -2184,6 +2184,7 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         pictures: Vec::new(),
         updates: None,
         themes: Vec::new(),
+        screen: None,
     }
 }
 
