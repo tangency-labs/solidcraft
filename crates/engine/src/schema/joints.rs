@@ -961,6 +961,9 @@ pub struct CreateConstraintParams {
     /// For a concentric mate, keep the current twist and allow only axial sliding.
     #[serde(default)]
     pub lock_rotation: Option<bool>,
+    /// Resolve picks inside a subassembly against its top-level placement, moving the subassembly as one unit.
+    #[serde(default)]
+    pub rigid_subassemblies: Option<bool>,
     /// The constraint's name. Default: the rule and the first free number (Mate1).
     #[serde(default)]
     pub name: Option<String>,
@@ -980,6 +983,7 @@ impl<'de> Deserialize<'de> for CreateConstraintParams {
             angle: given(&m, "angle", JointValue::read)?,
             flip: flag(&m, "flip")?,
             lock_rotation: flag(&m, "lock_rotation")?,
+            rigid_subassemblies: flag(&m, "rigid_subassemblies")?,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
         })
