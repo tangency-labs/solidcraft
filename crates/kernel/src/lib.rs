@@ -534,6 +534,7 @@ pub use route::hole_stacks;
 pub use route::loft;
 pub use route::loft_regions;
 pub use route::loft_to_point;
+pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::member_along;
