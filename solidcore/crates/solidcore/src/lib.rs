@@ -75,6 +75,7 @@ pub mod surface;
 pub mod sweep;
 pub mod tab_slot;
 pub mod teeth;
+pub mod vertex_chamfer;
 pub mod weld_symbol;
 
 pub use error::EntityRef;

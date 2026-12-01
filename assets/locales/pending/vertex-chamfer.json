@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.solid_vertex_chamfer": "Vertex Chamfer"
+  },
+  "ar": {
+    "cmd.solid_vertex_chamfer": "شطف الرأس"
+  },
+  "de": {
+    "cmd.solid_vertex_chamfer": "Eckenfase"
+  },
+  "he": {
+    "cmd.solid_vertex_chamfer": "שיפוע קודקוד"
+  },
+  "ja": {
+    "cmd.solid_vertex_chamfer": "頂点面取り"
+  },
+  "ko": {
+    "cmd.solid_vertex_chamfer": "꼭짓점 모따기"
+  },
+  "vi": {
+    "cmd.solid_vertex_chamfer": "Vát mép đỉnh"
+  },
+  "zh": {
+    "cmd.solid_vertex_chamfer": "顶点倒角"
+  }
+}

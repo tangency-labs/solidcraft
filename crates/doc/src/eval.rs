@@ -9526,7 +9526,7 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
 /// of bodies copies them.
 fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
     match &f.kind {
-        FeatureKind::Hole { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Fillet { .. } => true,
+        FeatureKind::Hole { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. } | FeatureKind::Fillet { .. } => true,
         FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
         | FeatureKind::Box { operation, .. }
@@ -23731,6 +23731,25 @@ fn eval_feature_kind(
         }
         FeatureKind::FrameEndCap { .. } => crate::end_cap::evaluate(doc, vals, f, st),
         FeatureKind::Dogbone { .. } => crate::dogbone::evaluate(doc, vals, f, st, warning),
+        FeatureKind::VertexChamfer { vertices, distance, distance2, distance3, body } => {
+            let d = val(vals, distance, Kind::Length)?;
+            let or_first = |e: &Option<crate::Expr>| e.as_ref().map_or(Ok(d), |e| val(vals, e, Kind::Length));
+            let distances = [d, or_first(distance2)?, or_first(distance3)?];
+            let picks: Vec<Vec3> = crate::plain(vertices);
+            if picks.is_empty() {
+                return Err(DocError::Invalid("Vertex Chamfer: pick a vertex".into()));
+            }
+            let i = body_at(st, body, &picks)?;
+            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            if mb.body.is_mesh() {
+                return Err(DocError::Invalid(format!("{} is a mesh body: a vertex chamfer needs a solid", mb.name)));
+            }
+            let nb = Traced::step(kernel::chamfer_vertices(&mb.body, &picks, distances)?, &[&mb.traced()]);
+            if let Some(slot) = st.bodies.get_mut(i) {
+                *slot = mb.remade(nb);
+            }
+            Ok(())
+        }
         FeatureKind::FrameMemberTurn { .. } => frame_member::check_turn(doc, vals, f, st),
         FeatureKind::FrameGusset { .. } => crate::gusset::evaluate(doc, vals, f, st),
         FeatureKind::FrameMember { .. } => frame_member::evaluate(doc, vals, f, st),

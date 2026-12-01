@@ -204,6 +204,7 @@ pub mod tab_windows;
 pub mod timeline_clipboard;
 pub mod tolerance_stack;
 pub mod ui_prefs;
+pub mod vertex_chamfer;
 pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;

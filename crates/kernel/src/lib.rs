@@ -203,6 +203,7 @@ mod tspline;
 mod untouched_faces_tests;
 mod validation;
 mod validity;
+mod vertex_chamfer;
 pub mod watch;
 
 pub use backend::Solidcore;
@@ -812,6 +813,7 @@ pub use validity::SmlibCheck;
 pub use validity::Validity;
 pub use validity::smlib_dump_dir;
 pub use validity::validity;
+pub use vertex_chamfer::chamfer_vertices;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum KernelError {
