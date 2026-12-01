@@ -134,7 +134,13 @@ pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge:
 
 /// Refuses an object anchored at `anchor` whose leaders point at the model through `references`,
 /// when its view doesn't draw a part they point at. A note's, and anything else placed as a note is.
-pub(super) fn check_on_view<'a>(s: &Session, record: &Drawing, anchor: &Anchor, references: impl IntoIterator<Item = Reference<'a>>, cmd: &str) -> Result<()> {
+pub(super) fn check_on_view<'a>(
+    s: &Session,
+    record: &Drawing,
+    anchor: &Anchor,
+    references: impl IntoIterator<Item = Reference<'a>>,
+    cmd: &str,
+) -> Result<()> {
     match anchor.view() {
         Some(view) => check_drawn(s, record, view, references, cmd),
         None => Ok(()),
