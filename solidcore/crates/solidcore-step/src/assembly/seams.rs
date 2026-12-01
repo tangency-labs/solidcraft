@@ -346,7 +346,7 @@ fn meridian(profile: &BCurve, o: Vec3, k: Vec3, angle: f64) -> R<BCurve> {
 /// piece from `s` to the end followed by the piece from the start to `s`, moved on by a period.
 /// The same points at parameters a period apart before `s`; `None` for another surface or an `s`
 /// outside the open domain.
-fn restarted(surface: &BSurface, s: f64, period: f64) -> Option<BSurface> {
+pub(crate) fn restarted(surface: &BSurface, s: f64, period: f64) -> Option<BSurface> {
     use solidcore::eval::pcurve::segment;
     let (u_knots, v_knots, rows): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>) = match surface {
         BSurface::Spline { u_knots, v_knots, points } => {

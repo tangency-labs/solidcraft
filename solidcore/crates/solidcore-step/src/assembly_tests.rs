@@ -966,6 +966,31 @@ fn a_closed_patch_started_elsewhere_is_the_same_surface_a_period_on() {
     assert!(reseam::reseamed(&half_cylinder(), 0, 1.0).is_none());
 }
 
+/// A closed patch started within rounding of one of its knots starts at the knot. A start found
+/// from samples lands that far off a knot where the stretch a face leaves free has a knot at
+/// its middle; started there, the patch kept a span between the two narrower than any trim can
+/// use, whose two ends read as one knot repeated more often than the degree allows ("knot
+/// multiplicity"), and the face on it was left out.
+#[test]
+fn a_closed_patch_started_a_rounding_error_from_a_knot_starts_at_the_knot() {
+    let s = whole_cylinder();
+    let (old, exact) = (SurfaceEval::new(&s).unwrap(), seams::restarted(&s, 2.0, 4.0).expect("started at the knot"));
+    for off in [-3e-13, 3e-13] {
+        let moved = seams::restarted(&s, 2.0 + off, 4.0).expect("started elsewhere");
+        assert_eq!(moved, exact, "{off}");
+        assert_eq!(knot_range(&moved)[0], [2.0, 6.0], "{off}");
+        let new = SurfaceEval::new(&moved).unwrap();
+        for i in 0..=40 {
+            let u = 2.0 + 4.0 * f64::from(i) / 40.0;
+            let back = if u > 4.0 { u - 4.0 } else { u };
+            let (p, q) = (new.point([u, 0.3]).unwrap(), old.point([back, 0.3]).unwrap());
+            assert!(crate::vec::Vec3Geom::len(p - q) < 1e-12, "{off}, {u}: {p:?} against {q:?}");
+        }
+    }
+    // Inside a span, clear of its knots, the start stays where it is asked for.
+    assert_eq!(knot_range(&seams::restarted(&s, 2.5, 4.0).expect("started elsewhere"))[0], [2.5, 6.5]);
+}
+
 /// The seam goes in the middle of the widest gap a face's boundary leaves round the closed
 /// direction, the gap across the old seam counted; none where that gap already holds the seam.
 #[test]
