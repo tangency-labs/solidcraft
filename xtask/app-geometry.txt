@@ -553,7 +553,6 @@ crates/engine/src/cmd/sketch.rs:ellipse_half_axis cross,dot
 crates/engine/src/cmd/sketch.rs:infer_at_start dot,normalized
 crates/engine/src/cmd/sketch.rs:polygon_edge normalized
 crates/engine/src/cmd/sketch.rs:rect_edge_center dot
-crates/engine/src/cmd/sketch.rs:rect_three_point dot,normalized
 crates/engine/src/cmd/sketch.rs:slot_overall normalized
 crates/engine/src/cmd/sketch.rs:slot_parts normalized
 crates/engine/src/cmd/sketch.rs:tangent_at dot,normalized
@@ -624,7 +623,6 @@ crates/engine/src/drawing_view_exact.rs:circular dot
 crates/engine/src/drawing_view_exact.rs:lines cross,dot
 crates/engine/src/drawing_view_exact.rs:view_box cross,dot
 crates/engine/src/drawing_view_flat.rs:Turn::apply dot
-crates/engine/src/drawing_view_hatch.rs:facing_out_on dot
 crates/engine/src/drawing_view_lines.rs:exact_arcs dot
 crates/engine/src/drawing_view_lines.rs:lines_with triangles
 crates/engine/src/drawing_view_lines.rs:meshed triangles
@@ -942,7 +940,6 @@ crates/kernel/src/emboss.rs:OnForm::of atan2,cross,dot,normalized
 crates/kernel/src/emboss.rs:OnForm::on atan2,dot
 crates/kernel/src/emboss.rs:Wrap::exact_piece cross,dot,normalized (emboss wrap: wrapped_loop's flat side wall moved out unchanged, moves to solidcore with the rest of the wrap)
 crates/kernel/src/emboss.rs:Wrap::fitted dot
-crates/kernel/src/emboss.rs:angle atan2,dot
 crates/kernel/src/emboss.rs:complete_wall dot
 crates/kernel/src/emboss.rs:cylinder_emboss_anchor dot,normalized
 crates/kernel/src/emboss.rs:emboss_anchor dot,normalized

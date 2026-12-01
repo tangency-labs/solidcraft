@@ -4140,6 +4140,40 @@ mod tests {
             assert!((removed - both_chamfers_removed).abs() < 1e-4, "at ({cx}, {cy}): {removed} vs {both_chamfers_removed}");
         }
     }
+
+    /// core#3429: an open square tube sharing its sheet body with a separate circular tube.
+    fn square_and_circular_tubes() -> Body {
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(80.0, 0.0), Vec2::new(80.0, 80.0), Vec2::new(0.0, 80.0)];
+        let square = (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect();
+        let pi = std::f64::consts::PI;
+        let circle = vec![
+            Seg2::Arc { center: Vec2::new(35.0, 35.0), radius: 15.0, start: 0.0, sweep: pi },
+            Seg2::Arc { center: Vec2::new(35.0, 35.0), radius: 15.0, start: pi, sweep: pi },
+        ];
+        crate::extrude_sheet(&Plane::XY, &[square, circle], 0.0, 10.0).unwrap()
+    }
+
+    #[test]
+    fn a_corner_chamfer_beside_a_separate_circular_tube_builds() {
+        let body = square_and_circular_tubes();
+        let pick = [Vec3::new(0.0, 0.0, 5.0)];
+        let faces = body.faces(0.01).unwrap().len();
+        let open = body.validity();
+        for d in [2.0, 5.0, 9.0, 20.0] {
+            let made = [
+                ("equal", crate::chamfer(&body, &pick, d)),
+                ("two distances", crate::chamfer_sides(&body, &pick, d, crate::ChamferSide::Distance(d), false)),
+                ("carrying", crate::chamfer_sides_carrying_face(&body, &pick, d, crate::ChamferSide::Distance(d), false)),
+            ];
+            for (how, made) in made {
+                let made = made.unwrap_or_else(|e| panic!("{how} {d}: {e}"));
+                assert_eq!(made.validity(), open, "{how} {d}");
+                assert_eq!(made.faces(0.01).unwrap().len(), faces + 1, "{how} {d}");
+            }
+        }
+        let too_large = crate::chamfer(&body, &pick, 85.0).map(|_| ()).unwrap_err().to_string();
+        assert!(too_large.contains("that fits"), "{too_large}");
+    }
 }
 
 #[cfg(test)]

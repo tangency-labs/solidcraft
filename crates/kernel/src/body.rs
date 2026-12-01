@@ -631,6 +631,22 @@ pub fn display_tolerance(size: f64) -> MeshTolerance {
     MeshTolerance { chord: (size * 1e-3).max(1e-3), angle: Some(DISPLAY_ANGLE) }
 }
 
+/// How far [`Body::planar_edges`] lets a piece lie from its edge's curve on a part of size
+/// `size` (mm): `(size * 1e-7).max(1e-9) * 10`. The three numbers are this kernel's
+/// conventions, set when exact edge projection came in, not derived from one bound:
+/// - `1e-7` of the size is the relative resolution the kernel treats as one point on a part of
+///   that size (the same fraction sets `blend_variable`'s edge tolerance and `delete_face`'s
+///   point match), far above f64 rounding (about 2e-16 of the size) so that evaluating,
+///   intersecting and refitting a curve stays inside it;
+/// - `1e-9` mm is the floor for a size that gives no scale (an empty or degenerate box), so the
+///   tolerance is never zero;
+/// - `10` is the margin over that resolution for a projected or fitted piece, whose ends come
+///   from separate evaluations of the curve and of its fit, so that an exact edge is not refused
+///   (solidcore's `planar_edges_tolerance` uses the same factor).
+pub(crate) fn planar_edges_tolerance_at(size: f64) -> f64 {
+    (size * 1e-7).max(1e-9) * 10.0
+}
+
 /// Box diagonal of a record's vertices and points along its edges (0 when it has none or no
 /// finite extent). The edges count: SMLib closes a sphere, a cylinder or a torus along seams, so
 /// its vertices alone can be two poles or a single point (a torus came out 1 mm across, and its
@@ -2477,9 +2493,10 @@ impl Body {
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
     }
 
-    /// A box around the body worked out without meshing it: its vertices and its edges' control
-    /// points (a spline lies in the hull of its controls; a face's surface does not count, as an
-    /// imported face is often trimmed from a far larger one). A face curving out beyond all of
+    /// A box around the body worked out without meshing it: its vertices and the control points
+    /// of the piece of curve each edge spans (a spline lies in the hull of its controls; neither
+    /// a face's surface nor the rest of an edge's curve counts, as an imported face or edge is
+    /// often trimmed from a far larger one). A face curving out beyond all of
     /// its edges (a dome on a circle) can reach past it, so it frames a view while the body is
     /// still being meshed; [`Body::exact_bounds`] is the exact one. A mesh body's box is its
     /// triangles'; a body another kernel holds gives that kernel's tight box when it has one.
@@ -2829,15 +2846,15 @@ impl Body {
                 (d.dot(u), d.dot(v))
             };
             // The face's boundary segments, in its plane: each edge followed at its own chord
-            // ([`edge_chord`]), or, where that is more than the cap, at the body's chord. A face
-            // too large for either is not checked.
-            let segments = |fine: bool| -> Result<Option<Vec<((f64, f64), (f64, f64))>>> {
+            // ([`edge_chord`]) over `fine`, or, where that is more than the cap, at the body's
+            // chord. A face too large for either is not checked.
+            let segments = |fine: f64| -> Result<Option<Vec<((f64, f64), (f64, f64))>>> {
                 let mut segs = Vec::new();
                 for l in &f.loops {
                     let Loop::Edges { edges } = l else { continue };
                     for use_ in edges {
                         let e = self.record.edges.get(use_.edge as usize).ok_or_else(|| KernelError::Invalid("edge reference".into()))?;
-                        let pts = edge_points(e, if fine { edge_chord(e, chord) } else { chord })?;
+                        let pts = edge_points(e, if fine > 0.0 { edge_chord(e, chord) / fine } else { chord })?;
                         segs.extend(pts.windows(2).filter_map(|q| Some((flat(*q.first()?), flat(*q.get(1)?)))));
                         if segs.len() > MAX_SEGMENTS {
                             return Ok(None);
@@ -2845,13 +2862,6 @@ impl Body {
                     }
                 }
                 Ok(Some(segs))
-            };
-            let all = match segments(true)? {
-                Some(s) => s,
-                None => match segments(false)? {
-                    Some(s) => s,
-                    None => continue,
-                },
             };
             // Proper crossings only: each segment's ends strictly on either side of the other.
             let side = |a: (f64, f64), b: (f64, f64), p: (f64, f64)| {
@@ -2867,21 +2877,49 @@ impl Body {
             // Two segments cross only where their spans in u and in v overlap: sweep them in
             // order of their lowest u, keeping those still open there.
             let span = |s: &((f64, f64), (f64, f64))| (s.0.0.min(s.1.0), s.0.0.max(s.1.0), s.0.1.min(s.1.1), s.0.1.max(s.1.1));
-            let mut order: Vec<usize> = (0..all.len()).collect();
-            order.sort_by(|a, b| span(&all[*a]).0.total_cmp(&span(&all[*b]).0));
-            let mut open: Vec<usize> = Vec::new();
-            let mut bad = false;
-            'sweep: for &i in &order {
-                let (u0, _, v0, v1) = span(&all[i]);
-                open.retain(|&j| span(&all[j]).1 >= u0 - tol);
-                for &j in &open {
-                    let (_, _, w0, w1) = span(&all[j]);
-                    if w0 <= v1 + tol && v0 <= w1 + tol && cross(&all[i], &all[j]) {
-                        bad = true;
-                        break 'sweep;
+            let crosses = |all: &[((f64, f64), (f64, f64))]| {
+                let mut order: Vec<&((f64, f64), (f64, f64))> = all.iter().collect();
+                order.sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
+                let mut open: Vec<&((f64, f64), (f64, f64))> = Vec::new();
+                for s in order {
+                    let (u0, _, v0, v1) = span(s);
+                    open.retain(|t| span(t).1 >= u0 - tol);
+                    for t in &open {
+                        let (_, _, w0, w1) = span(t);
+                        if w0 <= v1 + tol && v0 <= w1 + tol && cross(s, t) {
+                            return true;
+                        }
                     }
+                    open.push(s);
                 }
-                open.push(i);
+                false
+            };
+            let Some(all) = (match segments(1.0)? {
+                Some(s) => Some(s),
+                None => segments(0.0)?,
+            }) else {
+                continue;
+            };
+            if !crosses(&all) {
+                continue;
+            }
+            // Polylines a chord off their curves can cross where the curves are less than two
+            // chords apart: two rims of a 1 mm wide face on a 1000 mm ring, followed at a
+            // thousandth of their size (#24998). Follow the edges ever closer, and the face is
+            // crossed only when its boundary still crosses with every edge within the tolerance
+            // of its curve (or when following it closer would pass the cap).
+            let mut fine = 1.0;
+            let mut bad = true;
+            while chord / fine > tol {
+                fine *= 8.0;
+                match segments(fine)? {
+                    Some(closer) if !crosses(&closer) => {
+                        bad = false;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
             }
             if bad {
                 let k = all.len().max(1) as f64;
@@ -2928,6 +2966,15 @@ impl Body {
     fn flagged(&self, mut m: Mesh) -> Result<Mesh> {
         self.flag_mesh_edges(&mut m);
         Ok(m)
+    }
+
+    /// Whether [`Body::mesh`] gives this body's mesh with its edges flagged by
+    /// [`Body::flag_mesh_edges`] for this body itself: a B-rep body solidcore meshes through
+    /// the recent meshes ([`crate::mesh_cache`], found by this record, split lines and size,
+    /// all the flags read). Not a placed copy (flagged for its original), a body keeping its
+    /// own meshes (kept by record only), a body another kernel holds or a mesh body.
+    pub(crate) fn mesh_flagged_for_itself(&self) -> bool {
+        !self.is_mesh() && self.held_body().is_none() && self.display_of.is_none() && self.memo().filter(|memo| memo.meshes).is_none()
     }
 
     /// Classify display edges from polylines and face adjacency in this body's coordinates and
@@ -2981,7 +3028,21 @@ impl Body {
     /// edge's curve (a NURBS within this of a circle is that arc), so how far a piece's ends may
     /// lie from the edge's vertices.
     pub fn planar_edges_tolerance(&self) -> f64 {
-        (self.size() * 1e-7).max(1e-9) * 10.0
+        planar_edges_tolerance_at(self.size())
+    }
+
+    /// [`Body::planar_edges_tolerance`] at this body's exact size: the diagonal of
+    /// [`Body::exact_bounds`], the exact box of its faces, edges and vertices. [`Body::size`] is
+    /// measured when the body is made and can fall back to a mesh's triangles; this reads the
+    /// B-rep alone, so a decision about the model can rest on it. A mesh body has no exact faces
+    /// and is refused.
+    pub fn exact_planar_edges_tolerance(&self) -> Result<f64> {
+        self.require_brep("the precision of a body's faces")?;
+        let size = self.exact_bounds()?.diagonal();
+        if !size.is_finite() {
+            return Err(KernelError::Failed("the precision of a body's faces: its exact box has no finite size".into()));
+        }
+        Ok(planar_edges_tolerance_at(size))
     }
 
     /// Edges `indices` (record edge indices) as planar curves in `plane`'s coordinates:
@@ -4306,10 +4367,11 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     ts.into_iter().map(at).collect()
 }
 
-/// Grow `b` by a curve's hull over `interval`: its control points for splines, its points for
-/// lines, circles and ellipses (their exact extreme points), the leader's hull for an
-/// intersection curve.
+/// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
+/// and polylines (an edge is often a short piece of a far larger curve), its points for lines,
+/// circles and ellipses (their exact extreme points), the leader's hull for an intersection curve.
 fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
+    use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {
             if let Ok(e) = solidcraft_geom::brep::eval::CurveEval::new(c) {
@@ -4321,16 +4383,44 @@ fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
                 }
             }
         }
-        Curve::Polyline { points } | Curve::Spline { points, .. } => points.iter().for_each(|p| b.add(v3(*p))),
-        Curve::RationalSpline { homogeneous, .. } => {
-            for h in homogeneous {
-                if h[3] > 0.0 {
-                    b.add(Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
-                }
-            }
+        Curve::Polyline { points } => polyline_hull(points, interval, b),
+        Curve::Spline { knots, points } => spline_hull(knots, &points.iter().map(|p| HPoint::weighted(v3(*p), 1.0)).collect::<Vec<_>>(), interval, b),
+        Curve::RationalSpline { knots, homogeneous } => {
+            spline_hull(knots, &homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect::<Vec<_>>(), interval, b);
         }
         Curve::SurfaceIntersection { leader, .. } => curve_hull(leader, interval, b),
     }
+}
+
+/// Grow `b` by the control points of a spline's piece on `interval`, which hold that piece. The
+/// piece's points lie in the hull of all of them, so it is cut out only when all of them would
+/// grow `b`; all of them when it cannot be. Points of weight 0 or less are left out.
+fn spline_hull(knots: &[f64], ctrl: &[solidcraft_geom::bspline::HPoint], [t0, t1]: [f64; 2], b: &mut Aabb3) {
+    use solidcraft_geom::bspline::{HPoint, MAX_SPLINE_DEGREE, segment};
+    let add = |b: &mut Aabb3, points: &[HPoint]| points.iter().filter(|h| h.w > 0.0).filter_map(|h| h.project()).for_each(|p| b.add(p));
+    let mut all = *b;
+    add(&mut all, ctrl);
+    if all == *b {
+        return;
+    }
+    let n = ctrl.len();
+    let piece = knots.len().checked_sub(n + 1).filter(|&p| p <= MAX_SPLINE_DEGREE).and_then(|p| {
+        let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
+        let (a, z) = (t0.max(lo), t1.min(hi));
+        if a > lo || z < hi { segment(p, knots, ctrl, a, z).ok() } else { None }
+    });
+    match piece {
+        Some((_, points)) => add(b, &points),
+        None => *b = all,
+    }
+}
+
+/// Grow `b` by the points of a polyline's segments that meet `interval` (segment i spans
+/// [i, i + 1]); all of them when none does.
+fn polyline_hull(points: &[[f64; 3]], [t0, t1]: [f64; 2], b: &mut Aabb3) {
+    let near = |i: usize| (t0 - 1.0..=t1 + 1.0).contains(&(i as f64));
+    let all = !(0..points.len()).any(near);
+    points.iter().enumerate().filter(|&(i, _)| all || near(i)).for_each(|(_, p)| b.add(v3(*p)));
 }
 
 #[cfg(test)]
