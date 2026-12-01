@@ -375,10 +375,12 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 // Which way the sketch faces on its new plane (#25157), right under the plane
                 // choices so it is in view at 1280x720. A dropdown, not segments: four segments
                 // don't fit the panel with their labels whole in most languages, and the panel
-                // should look the same in every language. A face already faces outward, so the
+                // should look the same in every language. The row is there from the start, so
+                // choosing a plane doesn't push the buttons under it down, and a choice made
+                // first applies to the plane chosen next. A face already faces outward, so the
                 // choice stays visible but unavailable there, and the hint says why.
-                if let Some(candidate) = &draft.candidate {
-                    let on_face = is_face(candidate);
+                {
+                    let on_face = draft.candidate.as_ref().is_some_and(is_face);
                     let options = [
                         tr!("sketch_panel.flip_auto"),
                         tr!("sketch_panel.flip_vertical"),

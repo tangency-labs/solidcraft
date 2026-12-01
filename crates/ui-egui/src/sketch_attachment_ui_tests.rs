@@ -505,13 +505,15 @@ fn redefine_panel_flip_turns_a_sketch_moved_onto_xz_upright() {
     {
         crate::browser::redefine_sketch(&mut h.app, sketch);
         h.frames(5);
-        assert!(scenario::rect_of("dialog:Flip").is_none(), "no Flip row before a plane is chosen");
-        h.step(&json!({"widget":"Use XZ plane"})).unwrap();
-        h.frames(3);
+        // The row is there from the start, and a choice made before the plane applies to it.
+        let plane_buttons = scenario::rect_of("dialog:button::Reattach selected face");
         h.step(&json!({"click":{"handle":"dialog:Flip"}})).unwrap();
         h.frames(2);
         h.step(&json!({"click":{"handle":option}})).unwrap();
         h.frames(3);
+        h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+        h.frames(3);
+        assert_eq!(scenario::rect_of("dialog:button::Reattach selected face"), plane_buttons, "choosing a plane moves no button");
         let draft = h.app.tree.redefine_draft.as_ref().unwrap();
         assert_eq!(draft.flip, flip);
         let params = &crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1;
