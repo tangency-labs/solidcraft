@@ -20,6 +20,8 @@
 
 #[cfg(not(target_os = "macos"))]
 use solidcraft_viewport::app_icon;
+#[cfg(target_os = "windows")]
+mod cli_console;
 #[cfg(test)]
 mod clipboard_tests;
 mod come_forward;
@@ -1301,7 +1303,9 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x08000000);
             }
-            let _ = command.spawn();
+            if let Ok(mut child) = command.spawn() {
+                std::thread::spawn(move || child.wait());
+            }
         })),
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
@@ -1762,7 +1766,6 @@ impl Drop for DriverClient {
 ///
 /// `main` returns the window's [`eframe::Result`], which carries no status of its own, and
 /// `process::exit` skips the flush the runtime does when `main` returns.
-#[cfg(unix)]
 fn cli_exit(code: std::process::ExitCode) -> ! {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
@@ -1777,12 +1780,13 @@ fn main() -> eframe::Result {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
     }
-    // One engine binary serves the window and the CLI on macOS, Linux and FreeBSD: each package's
-    // `solidcraft-cli` starts this program with `--cli` (packaging/*/package.*). Windows keeps the
-    // real CLI, which must start on a headless Server Core box. The CLI never enters the watchdog:
-    // it has no window to lose and no design to restore.
-    #[cfg(unix)]
+    // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
+    // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
+    // window to lose and no design to restore. On Windows it loads none of the window's libraries
+    // (they are delay-loaded, build.rs), so it also runs on Server Core.
     if solidcraft_cli::invoked_as_cli() {
+        #[cfg(target_os = "windows")]
+        cli_console::attach_to_the_launchers_console();
         cli_exit(solidcraft_cli::run());
     }
     // macOS: the helper that starts the app again after a crash; it never shows anything.
@@ -1989,11 +1993,31 @@ fn main() -> eframe::Result {
     // for, this one starts on the plain path (`startup::SafeGraphics`). Decided and saved before
     // any graphics device is created, so a launch that dies in the driver counts. An out-of-memory
     // loss does not force safe graphics / software rendering (#23651).
+    // Failures are counted per app build and graphics drivers: an update of either tries the
+    // graphics driver again (#24655).
     let tracked = control_port.is_none();
     let previous_failed = failed_starts > 0 || after_driver_loss;
+    let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT, gpu_probe::drivers_fingerprint());
     let safe_graphics = match backend_path_for_safe.as_ref() {
-        Some(path) => match startup::update_safe_graphics(path, |record| record.begin(previous_failed, tracked, safe_mode)) {
-            Ok(reason) => reason,
+        Some(path) => match startup::update_safe_graphics(path, |record| {
+            if let Some((failures, sticky)) = record.for_build(&safe_build) {
+                log::info!(
+                    "graphics: forgot {failures} failed full-graphics launch(es){} from another build or other graphics drivers; trying the graphics driver again",
+                    if sticky { " that kept safe graphics mode on" } else { "" }
+                );
+            }
+            let reason = record.begin(previous_failed, tracked, safe_mode);
+            (reason, record.failures)
+        }) {
+            Ok((reason, failures)) => {
+                if let Some(reason) = reason {
+                    log::warn!(
+                        "graphics: {}; drawing on the software renderer",
+                        startup::safe_graphics_why(reason, failures, failed_starts, after_driver_loss)
+                    );
+                }
+                reason
+            }
             Err(reason) => {
                 log::warn!("graphics: safe graphics record not saved: {reason}");
                 (safe_mode || (tracked && previous_failed)).then_some(startup::SafeGraphicsReason::Failed)

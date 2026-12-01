@@ -111,7 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          closed loop follow, and the motion stops where the loop can no longer close → stopped_by_loop); quiet?: bool (leave out dof \
          and fixed) → values: [{name, value, unit: deg|mm, limits}] as joint.list gives them; requested: the values asked for, in the same form; \
          held: [{name, requested, value, unit, why}] for each driven value that ended up elsewhere (a motion link sets it, as a screw's \
-         travel follows its turn; a limit; contact; a closed loop); moved: whether any occurrence moved; \
+         travel follows its turn; a limit; contact; a closed loop); warnings?: [string] (one for each value asked for beyond its limits, which holds it at the limit); moved: whether any occurrence moved; \
          reason: why the joint can move nothing (suppressed: nothing is stored; its origins lost; its chain joined to nothing grounded → unconnected: \
          the occurrence named; or, when nothing moved, the first held value's why); index?: zero-based coordinate to drive with value (the other coordinates follow); continuous?: bool (drag frame, suppress UI echo); stop_at_budget?: bool (default false: a contact check past its sample or work budget fails the drive; true: the drive stops at the last placement checked clear → stopped_by_budget {budget: samples|work|intersections, fraction})",
     ),
@@ -2402,10 +2402,22 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
         held: None,
         reason: None,
         unconnected: None,
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
         out.requested = Some(named_value_list(j, &requested));
+        // A value asked for beyond a limit is held at it: say so (#24243).
+        for &i in &driven {
+            if let Some(past) = requested.get(i).and_then(|v| super::limit_warnings::beyond(j, i, *v)) {
+                out.warnings.push(format!(
+                    "joint `{}`: the requested {} is {}; the value is held at the limit (joint.limits changes it)",
+                    j.name,
+                    past.name,
+                    past.phrase()
+                ));
+            }
+        }
         let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
         if let Some(first) = held.first()
             && !out.moved
@@ -3616,7 +3628,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         && k != was_kind
         && s.doc.assembly.studies.iter().any(|m| {
             m.keys.iter().any(|key| {
-                key.has_exprs() && key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
+                (key.has_exprs() || key.has_curves())
+                    && key.joint == id
+                    && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
             })
         })
     {
@@ -3624,6 +3638,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
             for key in &mut study.keys {
                 if key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index)) {
                     key.exprs.clear();
+                    key.curves.clear();
                 }
             }
         }

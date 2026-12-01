@@ -884,7 +884,7 @@ fn host_limits_have_typed_failures() {
         stopped("deadline_ms", 5000),
         "ran longer than its time limit of 5000 ms and was stopped; raise runtime.limits.deadline_ms and, if needed, Max plugin guest time (ms) in Preferences > Plugins (max_deadline_ms in --plugin-limits)"
     );
-    assert_eq!(stopped("design_mib", 256), "made a design larger than 256 MiB, the most an importer may hand over");
+    assert_eq!(stopped("memory_mib", 4096), "needed more than 4 GiB of memory, the most a 32-bit WebAssembly plugin can address, and was stopped");
     assert_eq!(HostError::Unsupported { reason: "no solids".into() }.to_string(), "not supported: no solids");
 }
 
