@@ -4103,7 +4103,7 @@ fn composed_piece_bound(
             }
         }
     }
-    let mut x: Vec<Vec<Ivl>> = (0..4).map(|_| Vec::with_capacity(cw.len())).collect();
+    let mut x: Vec<Vec<Ivl>> = (0..4).map(|_| Vec::new()).collect();
     for &h in cw {
         let point = moved_point(h);
         for (xd, &coord) in x.iter_mut().zip(point.iter()) {
@@ -4171,10 +4171,10 @@ fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
         };
         // (the coordinate at `s` on the points' midpoints, by de Casteljau)
         let at = |s: f64| -> Option<f64> {
-            let mut pts: Vec<[f64; 2]> = Vec::with_capacity(tw.len());
-            for t in tw {
-                pts.push([t.get(c)?.mid(), t.get(2)?.mid()]);
-            }
+            let mut pts: Vec<[f64; 2]> = tw
+                .iter()
+                .map(|t| Some([t.get(c)?.mid(), t.get(2)?.mid()]))
+                .collect::<Option<_>>()?;
             for level in 1..pts.len() {
                 for i in 0..pts.len() - level {
                     let (x0, x1) = (*pts.get(i)?, *pts.get(i + 1)?);
@@ -4215,8 +4215,8 @@ fn split_bezier<const N: usize>(pts: &[[Ivl; N]], s: f64) -> (Vec<[Ivl; N]>, Vec
     let t = Ivl::from(s);
     let mut work: Vec<[Ivl; N]> = pts.to_vec();
     let n = work.len();
-    let mut left = Vec::with_capacity(n);
-    let mut right = Vec::with_capacity(n);
+    let mut left = Vec::new();
+    let mut right = Vec::new();
     for level in 0..n {
         left.extend(work.first().copied());
         right.extend(work.get(n - 1 - level).copied());
