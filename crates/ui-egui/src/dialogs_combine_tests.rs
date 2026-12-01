@@ -90,8 +90,11 @@ fn picked_references_place_the_tool() {
     placing(&mut app, &["Pin"]);
     let labels: Vec<&str> = app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
     assert!(labels.contains(&TOOL_REFERENCE) && labels.contains(&TARGET_REFERENCE), "{labels:?}");
+    // The first pick goes to the tool's reference, as the hint asks.
+    let d = app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.get(d.active).map(|i| i.label), Some(TOOL_REFERENCE), "{labels:?}");
     let text = shown(&mut app);
-    assert!(text.iter().any(|t| t == tr("ui.combine_placement_hint")), "{text:?}");
+    assert!(text.iter().any(|t| t == tr!("ui.combine_placement_hint")), "{text:?}");
     // A rule already added (the pin's top flush with the plate's top), and one picked.
     form(&mut app).rules.push(json!({"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}}));
     pick(&mut app, TOOL_REFERENCE, Vec3::new(205.0, 200.0, 15.0));
@@ -150,15 +153,15 @@ fn placement_needs_one_tool_and_a_rule() {
     app.session.execute("solid.box", &json!({"corner": [300, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Other"})).unwrap();
     placing(&mut app, &["Pin", "Other"]);
     let text = shown(&mut app);
-    assert!(text.iter().any(|t| t == tr("ui.combine_placement_one_tool")), "{text:?}");
+    assert!(text.iter().any(|t| t == tr!("ui.combine_placement_one_tool")), "{text:?}");
     let labels: Vec<&str> = app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
     assert!(!labels.contains(&TOOL_REFERENCE), "no reference inputs with two tools: {labels:?}");
     let e = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap_err();
-    assert_eq!(e, tr("ui.combine_placement_one_tool"));
+    assert_eq!(e, tr!("ui.combine_placement_one_tool"));
     let mut app = plate_and_pin();
     placing(&mut app, &["Pin"]);
     let e = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap_err();
-    assert_eq!(e, tr("ui.combine_placement_empty"));
+    assert_eq!(e, tr!("ui.combine_placement_empty"));
 }
 
 /// The preview says how free the rules leave the tool, and the section says it in the Constrain
@@ -171,8 +174,8 @@ fn the_section_says_how_free_the_tool_is() {
     let concentric = json!({"type": "concentric", "target": {"circle": [32, 20, 5]}, "tool": {"circle": [205, 200, 15]}});
     let flush = json!({"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}});
     for (rules, dof, want) in [
-        (vec![concentric.clone()], 2, solidcraft_ui_text::format("constrain.dof", &[("part", "Pin"), ("count", "2")])),
-        (vec![concentric, flush], 1, solidcraft_ui_text::format("constrain.dof_one", &[("part", "Pin")])),
+        (vec![concentric.clone()], 2, tr!("constrain.dof", part = "Pin", count = "2")),
+        (vec![concentric, flush], 1, tr!("constrain.dof_one", part = "Pin")),
     ] {
         form(&mut app).rules = rules;
         let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
@@ -185,4 +188,50 @@ fn the_section_says_how_free_the_tool_is() {
     // Rules that can't be met together: the solver's reason, as a warning.
     app.preview.placed = Some(json!({"error": "the placement's constraints disagree"}));
     assert!(shown(&mut app).iter().any(|t| t == "the placement's constraints disagree"));
+}
+
+/// Ctrl+Z after picking bodies into Combine undid the design under the open window and left the
+/// picks (#24385). It takes back the last pick first, Ctrl+Y picks it again, and with no pick left
+/// Ctrl+Z undoes the design as before.
+#[test]
+fn undo_takes_back_the_last_body_picked_before_the_design() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    for (name, corner, size) in [("Plate", [0, 0, 0], [40, 40, 10]), ("PegA", [5, 5, 10], [10, 10, 10]), ("PegB", [25, 25, 10], [10, 10, 10])] {
+        let box_ = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name});
+        h.app.run("solid.box", box_).unwrap();
+    }
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+    let depth = h.app.session.undo.len();
+    h.step(&json!({"start": "solid.combine"})).unwrap();
+    for at in [[20, 20, 10], [10, 5, 15], [30, 25, 15]] {
+        h.step(&json!({"click": {"world": at}})).unwrap();
+        h.frames(2);
+    }
+    let picks = |h: &crate::scenario::Harness| -> Vec<Vec<Sel>> {
+        h.app.dialog.as_ref().map(|d| d.inputs.iter().map(|i| i.items.clone()).collect()).unwrap_or_default()
+    };
+    let body = |name: &str| Sel::Body { name: name.into() };
+    let key = |h: &mut crate::scenario::Harness, key: &str| {
+        h.step(&json!({"key": key, "cmd": true})).unwrap();
+        h.frames(4);
+    };
+    assert_eq!(picks(&h), vec![vec![body("Plate")], vec![body("PegA"), body("PegB")]]);
+    key(&mut h, "Z");
+    assert_eq!(picks(&h), vec![vec![body("Plate")], vec![body("PegA")]], "the last pick goes");
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+    assert_eq!(h.app.session.doc.features.len(), 3);
+    key(&mut h, "Z");
+    key(&mut h, "Z");
+    assert_eq!(picks(&h), vec![vec![], vec![]], "each Undo takes back one pick");
+    assert_eq!(h.app.dialog.as_ref().map(|d| d.active), Some(0), "Target Body waits for its pick again");
+    key(&mut h, "Y");
+    assert_eq!(picks(&h), vec![vec![body("Plate")], vec![]], "Redo picks it again");
+    key(&mut h, "Z");
+    assert_eq!(h.app.session.undo.len(), depth);
+    key(&mut h, "Z");
+    assert_eq!(h.app.session.undo.len(), depth - 1, "no pick left: the design's Undo, as before");
 }

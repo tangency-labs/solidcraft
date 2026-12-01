@@ -352,6 +352,14 @@ fn fs_solid_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) ve
     return c;
 }
 
+/// `fs_solid_flat` while no section is shown (`solid_whole`).
+@fragment
+fn fs_solid_whole_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let t = flat_fragment(i, front);
+    let c = solid_whole(t, front);
+    return c;
+}
+
 @fragment
 fn fs_solid_cut_flat(i: FOut, @builtin(front_facing) front: bool) -> CutOut {
     let t = flat_fragment(i, front);
@@ -415,6 +423,13 @@ fn fs_ao_depth_flat(i: FOut, @builtin(front_facing) front: bool) -> AoDepth {
 @fragment
 fn fs_solid(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = solid(i, front);
+    return c;
+}
+
+/// `fs_solid` while no section is shown (`solid_whole`).
+@fragment
+fn fs_solid_whole(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = solid_whole(i, front);
     return c;
 }
 
@@ -570,6 +585,22 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
     if (clipped(i.wp)) { discard; }
+    return solid_shaded(i, front, k, ndv, fw);
+}
+
+/// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
+/// that defers shading until it knows which fragment is nearest (Apple's hidden surface removal)
+/// can't do so for a shader that may discard, and then shades every face under a pixel that
+/// passes the depth test when drawn, back faces too, since these pipelines cull none.
+fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
+    let k = curvature(i);
+    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let fw = fwidth(ndv);
+    return solid_shaded(i, front, k, ndv, fw);
+}
+
+/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
+fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
@@ -968,10 +999,18 @@ fn sky_lit(base: vec3<f32>, n: vec3<f32>, diff: f32, fill: f32, visibility: f32)
 }
 
 /// Whether opaque faces get a material finish (`finished`): the modeling viewport sends the
-/// world's up with bit 1 of `sky.w` set (Preferences › Graphics); the product preview and
-/// captures send none.
+/// world's up with bit 1 of `sky.w` set (Preferences › Graphics); the product preview sends
+/// none. A headless picture sends bit 1 with bit 2, which finishes only the faces whose
+/// appearance has a finish (see `only_finished`).
 fn finishes() -> bool {
     return (u32(u.sky.w) & 2u) != 0u && dot(u.sky.xyz, u.sky.xyz) > 0.25;
+}
+
+/// Whether a face without a finish keeps the plain shading, the faces with one finished: a
+/// headless picture (bit 2 of `sky.w`), whose picture must not change where the design's
+/// appearance has no finish.
+fn only_finished() -> bool {
+    return (u32(u.sky.w) & 4u) != 0u;
 }
 
 // The studio finished faces are lit by (`Environment` in environment.rs), as is (exposure 1),
@@ -1229,7 +1268,11 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         return vec4<f32>(encoded,base.a);
     }
     if (finish && finishes()) {
-        return finished(i, n, visibility, base);
+        // A face with a finish is shaded with it; a face without one keeps the plain shading
+        // where only the faces with a finish are finished (a headless picture).
+        if (!only_finished() || (i.h >> 24u) != 0u) {
+            return finished(i, n, visibility, base);
+        }
     }
     let key = normalize(v * 0.8 + vec3<f32>(-0.3, 0.2, 0.6));
     let diff = max(dot(n, key), 0.0);

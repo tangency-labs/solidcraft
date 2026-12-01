@@ -1585,9 +1585,16 @@ fn page_list_sized<S>(
                     ui.add_space(t.space_8);
                     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.space_24), egui::Sense::hover());
                     let rect = rect.shrink2(vec2(t.space_10, 0.0));
-                    paint_text(ui, rect, &solidcraft_ui_text::tr(group).to_uppercase(), crate::type_face::semibold(t.font_small), t.form_dim, true);
+                    paint_text(
+                        ui,
+                        rect,
+                        &solidcraft_ui_text::tr_by_id(group).to_uppercase(),
+                        crate::type_face::semibold(t.font_small),
+                        t.form_dim,
+                        true,
+                    );
                 }
-                let label = solidcraft_ui_text::tr(page.label);
+                let label = solidcraft_ui_text::tr_by_id(page.label);
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height + t.space_4), egui::Sense::click());
                 if response.clicked() {
@@ -1603,7 +1610,8 @@ fn page_list_sized<S>(
                 if on || response.hovered() || response.has_focus() {
                     ui.painter().rect_filled(rect, t.control_radius, if on { t.selected_bg } else { t.hover });
                 }
-                let ink = if on { t.form_primary } else { t.form_ink };
+                // On SolidCraft 95 and CGA the primary colour is the selected fill: the selection ink reads instead.
+                let ink = if on { super::layout::selection_ink(&t) } else { t.form_ink };
                 let icon =
                     egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_10 + t.space_8, rect.center().y), vec2(t.space_16, t.space_16));
                 match page.icon {

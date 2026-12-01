@@ -11,9 +11,9 @@ use super::reflection;
 use super::{BuildLimits, Bvh, BvhBuilder, Ray, TraceError, Triangle, WorkBudget};
 use crate::ProductScene;
 use crate::job::{self, Admission, CancelToken, ErrorCode, ImageRequest, JobError, Phase, Progress, RaytraceOptions, TaskPoll};
-use solidcore_record::Vec3;
 use solidcraft_color::srgb::encode8;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
 
 #[cfg(test)]
@@ -240,6 +240,7 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
     }
     let camera_sampling = options.camera_sampling()?;
     options.budget.validate_image(width, height, camera_sampling)?;
+    options.budget.validate_camera_samples(width, height, options)?;
     if let Some(lens) = options.lens {
         lens.validate_camera(&request.camera)?;
     }

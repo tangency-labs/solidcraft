@@ -623,8 +623,9 @@ impl BlendQuadric {
             return Ok(Self::default());
         }
 
-        // the offset there, along the base's normal
-        let (p, n) = point_and_normal(k, base, uv)?;
+        // the offset there, along the base's normal at its foot (SolidCraft #19679: past a
+        // periodic seam, `uv` wrapped as the offset wraps it)
+        let (p, n) = point_and_normal(k, base, offset.evaluated_uv(k, uv)?)?;
         let q = surface.evaluate_point(k, uv)?;
         Ok(base_q.offset((q - p).dot(n), tol))
     }
@@ -668,6 +669,23 @@ impl BlendQuadric {
                     o.tube = -o.tube;
                     o.side = -self.side;
                 }
+            }
+            // a collapsed line, point or circle moved off it is the cylinder, sphere or torus of
+            // that radius about it, on the side the offset goes
+            QuadricKind::Line if dist.abs() > tol => {
+                o.kind = QuadricKind::Cylinder;
+                o.radius = dist.abs();
+                o.side = dist.signum();
+            }
+            QuadricKind::Point if dist.abs() > tol => {
+                o.kind = QuadricKind::Sphere;
+                o.radius = dist.abs();
+                o.side = dist.signum();
+            }
+            QuadricKind::Circle if dist.abs() > tol => {
+                o.kind = QuadricKind::Torus;
+                o.tube = dist.abs();
+                o.side = dist.signum();
             }
             QuadricKind::None | QuadricKind::Line | QuadricKind::Point | QuadricKind::Circle => {}
         }
@@ -722,7 +740,14 @@ impl BlendQuadric {
                 let nappe = radial * det::sin(self.angle) + self.dir * det::cos(self.angle);
                 Some(self.point + nappe * w.dot(nappe))
             }
-            _ => None,
+            QuadricKind::Line => Some(self.point + self.dir * (m - self.point).dot(self.dir)),
+            QuadricKind::Point => Some(self.point),
+            // the circle the tube is centred on, as a torus of tube radius 0
+            QuadricKind::Circle => {
+                let radial = across(m - self.point, self.dir).unitize().ok()?;
+                Some(self.point + radial * self.radius)
+            }
+            QuadricKind::None => None,
         }
     }
 
@@ -1678,12 +1703,18 @@ pub fn classify_exact_blend(
         let q = slot.surface.surface.evaluate_point_extending(k, uv)?;
         // A station past the face's edge is read where its offset was: on the extension
         // just made, which a base surface does not reach (its point there clamps to the
-        // edge, and `q - p` is no offset).
+        // edge, and `q - p` is no offset). Not the fork (SolidCraft #19679): and at the
+        // point the offset read, which past a periodic seam (a sphere's or cone's section
+        // beside its seam) is `uv` wrapped across it; read at `uv` itself the base clamps
+        // to the seam, and `q - p` was the offset only to 1.7e-8 (a 0.22 round 0.0036 of a
+        // turn past it): the class built from it put its spine that far off the face's
+        // offset, and the section's arc failed.
+        let at = slot.surface.surface.evaluated_uv(k, uv)?;
         let base = slot.surface.base_surface();
         let (p, n) = slot
             .surface
             .surface
-            .with_extended_base_surface(|ext| point_and_normal(k, ext.unwrap_or(base), uv))?;
+            .with_extended_base_surface(|ext| point_and_normal(k, ext.unwrap_or(base), at))?;
         if let (Some(f), Some(u), Some(o)) = (faces.get_mut(i), uvs.get_mut(i), offs.get_mut(i)) {
             *f = face;
             *u = uv;
@@ -4148,6 +4179,103 @@ mod tests {
         // centre runs on a circle about it, so the spine is that circle (exact), not traced
         let e = classify(t, plane(Point3::ZERO, z), 1.0, p);
         assert_eq!(e.spine, BlendSpine::Circle);
+    }
+
+    fn circle(point: Point3, axis: Vec3, radius: f64) -> BlendQuadric {
+        BlendQuadric {
+            kind: QuadricKind::Circle,
+            point,
+            dir: axis,
+            radius,
+            ..BlendQuadric::default()
+        }
+    }
+
+    fn classify_pair(faces: [BlendQuadric; 2], offsets: [f64; 2], centre: Point3) -> ExactBlend {
+        let inputs = ClassInputs {
+            uv: [Point2::new(0.0, 0.0); 2],
+            offsets,
+            centre,
+            tol: 1e-7,
+            ball_on_collapsed: false,
+            radii_can_change: false,
+        };
+        classify_faces(faces, &inputs)
+    }
+
+    #[test]
+    fn a_circle_and_a_line_offset_to_a_torus_and_a_cylinder() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let ring = circle(Point3::new(0.0, 0.0, 10.0), z, 7.0);
+        let up = ring.offset(10.0, 1e-6);
+        assert_eq!(
+            (up.kind, up.radius, up.tube, up.side),
+            (QuadricKind::Torus, 7.0, 10.0, 1.0)
+        );
+        let down = ring.offset(-10.0, 1e-6);
+        assert_eq!(
+            (down.kind, down.radius, down.tube, down.side),
+            (QuadricKind::Torus, 7.0, 10.0, -1.0)
+        );
+        let axis = BlendQuadric {
+            kind: QuadricKind::Line,
+            point: Point3::new(1.5, 0.0, 0.0),
+            dir: z,
+            ..BlendQuadric::default()
+        };
+        let tube = axis.offset(10.0, 1e-6);
+        assert_eq!(
+            (tube.kind, tube.radius, tube.side),
+            (QuadricKind::Cylinder, 10.0, 1.0)
+        );
+        assert_eq!(ring.offset(1e-9, 1e-6).kind, QuadricKind::Circle);
+        let foot = ring.foot(Point3::new(15.5, 0.0, 15.2678)).unwrap();
+        assert!(
+            foot.distance(Point3::new(7.0, 0.0, 10.0)) < 1e-12,
+            "{foot:?}"
+        );
+        assert!(ring.foot(Point3::new(0.0, 0.0, 30.0)).is_none());
+    }
+
+    #[test]
+    fn a_round_on_a_step_s_outer_circle_is_the_circle_spine() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let step = cylinder(Point3::ZERO, z, 5.5, 1.0);
+        let ring = circle(Point3::new(0.0, 0.0, 10.0), z, 7.0);
+        let centre = Point3::new(15.5, 0.0, 10.0 + 27.75f64.sqrt());
+        let e = classify_pair([step, ring], [10.0, 10.0], centre);
+        assert_eq!(e.spine, BlendSpine::Circle);
+        assert!(
+            e.dir.distance(z) < 1e-12 || e.dir.distance(-z) < 1e-12,
+            "{:?}",
+            e.dir
+        );
+        assert!(
+            Vec3::new(e.point.x, e.point.y, 0.0).length() < 1e-12,
+            "{:?}",
+            e.point
+        );
+    }
+
+    #[test]
+    fn a_wall_and_an_edge_line_offset_to_a_line_spine() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let wall = plane(Point3::ZERO, x);
+        let edge = BlendQuadric {
+            kind: QuadricKind::Line,
+            point: Point3::new(1.5, 0.0, 0.0),
+            dir: z,
+            ..BlendQuadric::default()
+        };
+        let centre = Point3::new(3.0, 6.75f64.sqrt(), 0.0);
+        let e = classify_pair([wall, edge], [3.0, 3.0], centre);
+        assert_eq!(e.spine, BlendSpine::Line);
+        assert!(
+            e.dir.distance(z) < 1e-12 || e.dir.distance(-z) < 1e-12,
+            "{:?}",
+            e.dir
+        );
     }
 
     #[test]

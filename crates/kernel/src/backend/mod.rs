@@ -15,7 +15,7 @@ mod cell_grid;
 mod curves;
 mod develop;
 mod dxf;
-mod exchange;
+pub(crate) mod exchange;
 mod frames;
 mod hatch;
 mod hole_stacks;
@@ -99,6 +99,7 @@ impl From<KernelError> for BackendError {
             KernelError::Repair(r) => BackendError::Failed(r.to_string()),
             KernelError::Heal(h) => BackendError::Failed(h.to_string()),
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
+            KernelError::WallFolds { op, largest } => BackendError::Invalid(crate::fold_words(&op, &largest)),
         }
     }
 }

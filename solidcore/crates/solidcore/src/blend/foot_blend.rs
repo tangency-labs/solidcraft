@@ -22,6 +22,17 @@
 //! (`FootBlend::piece_foot`), so a foot that is not found there is a defect, not a leg too
 //! large.
 //!
+//! A span's end is square (a planar cap in the station's plane), tapered or rounded
+//! ([`BeadEnd`]). A shaped end is a **leg law** ([`FootRamp`]): over the end's zone the legs
+//! and the sagitta shrink together by one share, down to the root itself at the tip; nothing
+//! is cut. Each station's feet are solved on the supports at those legs: between two planes
+//! that is the full section scaled about the root, on a curved support a section of its own.
+//! A taper's share falls in a straight line over a zone as long as the bead is high (the
+//! bead's middle comes down at 45 degrees); a rounded end's share is `sin(theta)` over a zone
+//! one bead reach long, its stations placed by the angle `theta`, so on flat plates each toe's
+//! outline is a quarter ellipse, the zone's length along the joint and that toe's leg across
+//! it: a round where the leg is the reach.
+//!
 //! A station refused is a typed failure ([`crate::error::blend::BlendFailure`]): no toe at
 //! the leg on the face's side, or an arc that would cut into a face, are refusals that name
 //! a size that builds where one is proved (a leg at which that side's feet are proved over
@@ -66,7 +77,6 @@ use crate::surface::surface::Surface;
 use crate::sweep::section_blend::Motion;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{Brep, EdgeId, FaceId};
 
 const OP: &str = "blend::foot_blend";
@@ -135,6 +145,9 @@ pub struct FootBlend {
     sides: [FootSide; 2],
     /// Whether the joint closes on itself (its start vertex is its end vertex).
     pub closed: bool,
+    /// Whether the supports' faces are of two bodies ([`FootBlend::of_faces`]): a face id
+    /// alone then does not say whose face it is, so refusals name no face.
+    bodies: bool,
     /// The wedge between the faces of a straight edge between two planes, as the planar
     /// bead's frame reads it (from the edge uses' binormals at the middle of the edge):
     /// there the sagitta's bound is the planar bead's own
@@ -221,7 +234,7 @@ fn leader_of(curve: &Curve) -> Result<BSplineCurve> {
 
 /// The support's unnormalised normal `S_u x S_v` at `uv`, or `None` where its derivatives are
 /// missing.
-fn normal_at(k: &Kernel, surface: &Surface, uv: Point2) -> Result<Option<Vec3>> {
+pub(crate) fn normal_at(k: &Kernel, surface: &Surface, uv: Point2) -> Result<Option<Vec3>> {
     let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
     Ok(
         match (
@@ -254,29 +267,6 @@ fn dropped(
     Ok(d.success.then_some(d.result_uv))
 }
 
-/// The binormal of edge use `eu` of `target` at `t` ([`evaluate_binormal`], in 3D only),
-/// reading the part only: the evaluation builds the face's trimmed surface cache, and that
-/// build attaches uv trim curves to the face's edge uses that had none, which the part's
-/// file would then hold. So it runs on an exact copy of the part, which is then dropped
-/// ([`Brep::with_rollback_untouched`]); the part keeps the caches it had.
-///
-/// # Errors
-///
-/// Those of the evaluation and of the copy.
-fn binormal_reading(
-    k: &Kernel,
-    target: &mut Brep,
-    eu: crate::topology::EdgeuseId,
-    t: f64,
-) -> Result<crate::topology::edgeuse::p2::BinormalEval> {
-    // shortcut: one copy of the part per reading (twenty per edge), not one per edge; share
-    // one copy per edge when beads on large parts get slow
-    target.with_rollback_untouched(
-        |copy| evaluate_binormal(k, copy, eu, t, true, &BinormalOptions::default()),
-        |_| false,
-    )
-}
-
 impl FootBlend {
     /// The joint edge of the part, where the blend was made from one.
     #[must_use]
@@ -296,29 +286,40 @@ impl FootBlend {
         &self.interval
     }
 
+    /// Whether the joint is a straight edge between two planes, as the planar bead's frame
+    /// reads it ([`FootBlend::of_edge`]): there the planar bead is built, exact
+    /// ([`crate::blend::weld_bead::bead_body`]).
+    #[must_use]
+    pub fn is_planar(&self) -> bool {
+        self.planar.is_some()
+    }
+
     /// The two supports, support 1 first.
     #[must_use]
     pub fn sides(&self) -> &[FootSide; 2] {
         &self.sides
     }
 
-    /// The foot blend of `edge` of `target`: its curve as its B-spline form, and its two faces
-    /// through the edge uses on the void's side (whose faces' normals point out of the
-    /// material), each with its side read from the edge use's binormal at the middle of the
-    /// edge. With `first` a face of the edge, that face is support 1. `target` is only read:
-    /// it is mutable for the binormals' evaluation ([`binormal_reading`]), which leaves it as
-    /// it was.
+    /// The foot blend of `edge` of `target`: its curve as its B-spline form, and its two
+    /// supports, the faces of `pair` in its order (support 1 first) or, where none is given,
+    /// the edge's two faces, each read on its edge use toward the other face
+    /// ([`crate::blend::weld_bead::bead_pair`]: on a sheet as on a solid, the blend lies in the
+    /// angle under 180 degrees between them), with its side read from that use's direction
+    /// into the face at the middle of the edge. `target` is only read
+    /// ([`crate::blend::weld_bead::read_edge_use`]: no surface cache is built on it and no copy
+    /// of it is made).
     ///
     /// # Errors
     ///
     /// Native invalid input for an edge with no curve or no B-spline form of it in its own
-    /// parameter, not between two faces on the void's side, a face with no surface, or a
-    /// face that does not leave the edge across it; those of the evaluations.
+    /// parameter, a face with no surface, a face that does not leave the edge across it, an
+    /// outside or tangent stretch at the stations read, and those of the pair; those of the
+    /// evaluations.
     pub fn of_edge(
         k: &Kernel,
-        target: &mut Brep,
+        target: &Brep,
         edge_id: EdgeId,
-        first: Option<FaceId>,
+        pair: Option<[FaceId; 2]>,
     ) -> Result<Self> {
         let curve = target
             .edge(edge_id)?
@@ -345,75 +346,57 @@ impl FootBlend {
                 ));
             }
         }
-        let void = target.infinite_region();
         let middle = interval.evaluate(0.5);
         let (_, tangent) = blend.root_at(k, middle)?;
+        let picked = crate::blend::weld_bead::bead_pair(k, target, edge_id, pair, middle)?;
         let mut sides: Vec<FootSide> = Vec::with_capacity(2);
-        let mut uses = Vec::with_capacity(2);
-        let mut into_faces = Vec::new();
-        for eu in edge::edgeuses(target, edge_id, None, None)? {
-            let Some(face) = eu1::face(target, eu)? else {
-                continue;
-            };
-            let region = match eu1::shell(target, eu)? {
-                Some(shell) => target.shell(shell)?.region,
-                None => None,
-            };
-            if void.is_some() && region != void {
-                continue;
-            }
-            if sides.iter().any(|s| s.face == Some(face)) {
-                continue;
-            }
+        for side in &picked {
             let surface = target
-                .face(face)?
+                .face(side.face)?
                 .surface
                 .clone()
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face with no surface"))?;
-            let into = binormal_reading(k, target, eu, middle)?;
-            let across = normal_at(k, &surface, into.uv)?
+            let across = normal_at(k, &surface, side.uv)?
                 .map(|n| n.cross(tangent))
-                .ok_or_else(|| defect("the support's surface had no normal at the joint's middle, where the edge use's binormal was just evaluated on it"))?;
-            let dot = across.dot(into.binormal);
-            // the binormal lies in the face, square to the edge, as `n x e'` does: on a face
-            // that lies on its surface the two are parallel and their cosine is 1 or -1, whose
-            // sign is the face's side. A half (60 degrees) sits midway between a cosine that
-            // tells the side and 0, where it tells nothing: chosen, not derived
-            if dot.abs() <= 0.5 * across.length() * into.binormal.length() {
+                .ok_or_else(|| defect("the support's surface had no normal at the joint's middle, where the edge use was just read on it"))?;
+            let dot = across.dot(side.into);
+            // the direction into the face lies in it, square to the edge, as `n x e'` does: on
+            // a face that lies on its surface the two are parallel and their cosine is 1 or -1,
+            // whose sign is the face's side. A half (60 degrees) sits midway between a cosine
+            // that tells the side and 0, where it tells nothing: chosen, not derived
+            if dot.abs() <= 0.5 * across.length() * side.into.length() {
                 return Err(SolidError::invalid_input(
                     OP,
                     "a face that does not leave the edge across it",
                 ));
             }
             sides.push(FootSide {
-                face: Some(face),
+                face: Some(side.face),
                 surface,
                 side: dot.signum(),
             });
-            uses.push(eu);
-            into_faces.push((into.face_normal, into.binormal));
         }
         // an inside corner all along: the second face rises on the first one's outer side,
-        // `n1 . b2` the sine of its rise (both unit), read against the angle zero; an outside
-        // or tangent stretch would bury the bead in the part or close it through the edge.
-        // Read at 9 stations here, the quick refusal; between them the rise is proved to keep
-        // its sign (FootBlend::prove_rise)
-        if let [eu1, eu2] = uses[..] {
-            for i in 1..=9 {
-                let t = interval.evaluate(f64::from(i) / 10.0);
-                let first = binormal_reading(k, target, eu1, t)?;
-                let second = binormal_reading(k, target, eu2, t)?;
-                let rise = first.face_normal.unitize()?.dot(second.binormal.unitize()?);
-                if rise <= EFF_ZERO_RAD {
-                    return Err(SolidError::invalid_input(
-                        OP,
-                        "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
-                    ));
-                }
+        // `n1 . b2` the sine of its rise (both unit), read against the angle zero on the uses
+        // the pair was read on (checked at the middle there); an outside or tangent stretch
+        // would bury the bead in the part or close it through the edge. Read at 9 stations
+        // here, the quick refusal; between them the rise is proved to keep its sign
+        // (FootBlend::prove_rise)
+        let [first, second] = picked;
+        for i in 1..=9 {
+            let t = interval.evaluate(f64::from(i) / 10.0);
+            let (_, n1, _) = crate::blend::weld_bead::read_edge_use(k, target, first.eu, t)?;
+            let (b2, _, _) = crate::blend::weld_bead::read_edge_use(k, target, second.eu, t)?;
+            if n1.unitize()?.dot(b2) <= EFF_ZERO_RAD {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
+                ));
             }
         }
+        let into_faces = [(first.normal, first.into), (second.normal, second.into)];
         let [a, b] = <[FootSide; 2]>::try_from(sides)
-            .map_err(|_| SolidError::invalid_input(OP, "an edge between two faces"))?;
+            .map_err(|_| defect("the bead's pair gave other than its two faces"))?;
         // a straight edge between two planes: the wedge as the planar bead's frame takes it
         // (`weld_bead::frame`: each face's direction its normal crossed with the line the
         // bead runs along, on the binormal's side; the same readings, the same expressions,
@@ -426,7 +409,7 @@ impl FootBlend {
         };
         let straight = matches!(curve.kind(), crate::curve::curve::p2::CurveKind::Line(_));
         let planes = straight && flat(&a) && flat(&b);
-        if let (true, &[(n1, b1), (n2, b2)]) = (planes, into_faces.as_slice()) {
+        if let (true, [(n1, b1), (n2, b2)]) = (planes, into_faces) {
             let at = |t: f64| -> Result<Point3> {
                 curve
                     .evaluate(k, interval.evaluate(t), 0, false, false)?
@@ -442,13 +425,230 @@ impl FootBlend {
             let (u1, u2) = (into(n1, b1)?, into(n2, b2)?);
             blend.planar = Some(det::atan2(u1.cross(u2).length(), u1.dot(u2)));
         }
-        blend.sides = if first.is_some() && first == b.face {
-            [b, a]
-        } else {
-            [a, b]
-        };
+        blend.sides = [a, b];
         let (start, end) = edge::start_end_vertices(target, edge_id)?;
         blend.closed = start.is_some() && start == end;
+        Ok(blend)
+    }
+
+    /// The foot blend between `face1` of `body1` and `face2` of `body2`, two bodies it only
+    /// reads, along `joint`: a piece of the line where the two faces meet (as the faces'
+    /// intersection gives it, `intersect_faces` on read-only copies of the bodies), over its
+    /// own interval. The faces' surfaces are the supports, in that order.
+    ///
+    /// Each foot's side is read from its own face: the side `s` of `s (n_i x e')` (`n_i` its
+    /// surface's normal, `e'` the joint's tangent) along which the face holds the point
+    /// a step of the bead's fit tolerance from the root, at the middle of the joint. Where the face holds both (the
+    /// joint runs inside it), the side heading to the other face's outer side, `(n_i x e') .
+    /// m_j > 0` (`m_j` that face's outward normal, out of its material); where it holds
+    /// neither, the joint is not on the face. Read at 11 stations, its ends included: each
+    /// face holds its side's step, and each foot heads to the other face's outer side past
+    /// the angle zero (an inside corner). Sampled, the quick refusals: the strip from the
+    /// root to each toe is proved on its face by [`FootBlend::toes_on_bodies`], and the rise
+    /// between the stations by [`FootBlend::prove_feet`]. A joint whose two ends meet (to
+    /// the faces' tolerance) is closed, as an edge with one vertex is ([`FootBlend::of_edge`]).
+    ///
+    /// (not upstream, #15130: a bead between two separate bodies; [`FootBlend::of_edge`] reads
+    /// the sides from one edge's binormals, which two bodies do not share.)
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for the same face of the same body twice, a joint with no
+    /// B-spline form in its own parameter, a face with no surface, no face use or no outer
+    /// side (its outer face use not on the void: material on both sides), a joint that does
+    /// not lie on both faces (off a surface, or neither side of it on the face), a face that
+    /// does not hold its side's step all along, and faces that do not meet in an inside
+    /// corner all along (an outside or a tangent stretch); [`SolidError::UnsureRegion`] for a
+    /// face use on a region the kernel is unsure of (not read as void or material); those of
+    /// the evaluations.
+    pub fn of_faces(
+        k: &Kernel,
+        body1: &Brep,
+        face1: FaceId,
+        body2: &Brep,
+        face2: FaceId,
+        joint: &Curve,
+    ) -> Result<Self> {
+        if std::ptr::eq(body1, body2) && face1 == face2 {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the same face twice: a joint lies between two faces",
+            ));
+        }
+        let leader = leader_of(joint)?;
+        let interval = joint.natural_interval();
+        let supports = [(body1, face1), (body2, face2)];
+        // the faces' points are classified on a standing copy of each body (`face_holds`
+        // takes the part mutably, to classify on a copy where it would make a trim curve), so
+        // both bodies are only read
+        let copies = std::cell::RefCell::new([
+            body1.clone_standing_for_self()?,
+            body2.clone_standing_for_self()?,
+        ]);
+        // the joint is read at the faces' own tolerances: the faces' intersection is fitted at
+        // its first face's ([`crate::intersect::api_intersectors::intersect_faces`])
+        let mut tol = 1e-9_f64;
+        let mut surfaces = Vec::new();
+        let mut outward = [1.0_f64; 2];
+        for ((body, face), out) in supports.iter().zip(outward.iter_mut()) {
+            tol = tol
+                .max(body.tolerance())
+                .max(crate::topology::face::p2::tolerance(body, *face)?);
+            let surface = body
+                .face(*face)?
+                .surface
+                .clone()
+                .ok_or_else(|| SolidError::invalid_input(OP, "a face with no surface"))?;
+            let up = crate::topology::face::p2::outer_faceuse(body, *face)?
+                .ok_or_else(|| SolidError::invalid_input(OP, "a face with no face use"))?;
+            // the face's outer use is the one on a void: the infinite region or a cavity
+            // (`outer_faceuse` gives the mate where the upward use is not on the infinite
+            // region, without asking whether the mate is on a void); material on both sides
+            // leaves the face no outer side
+            let fu = if on_a_void(body, up)? {
+                up
+            } else {
+                match body.faceuse(up)?.mate {
+                    Some(mate) if on_a_void(body, mate)? => mate,
+                    _ => {
+                        return Err(SolidError::invalid_input(
+                            OP,
+                            "a face with no outer side (material on both sides)",
+                        ))
+                    }
+                }
+            };
+            if eu1::faceuse_orientation(body, fu)?
+                != crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same
+            {
+                *out = -1.0;
+            }
+            surfaces.push(surface);
+        }
+        let [s1, s2] = <[Surface; 2]>::try_from(surfaces)
+            .map_err(|_| defect("two faces gave other than two surfaces"))?;
+        let mut blend = Self::from_parts(leader, interval, [Some(s1), Some(s2)], [1.0, 1.0])?;
+        blend.bodies = !std::ptr::eq(body1, body2);
+        // the leader's form runs as the joint: the same points at the same parameters
+        for t in [interval.min(), interval.evaluate(0.5), interval.max()] {
+            let p = joint.evaluate_point(k, t)?;
+            if p.distance(blend.curve.evaluate_point(k, t)?) > tol {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a joint whose curve's B-spline form runs in another parameter",
+                ));
+            }
+        }
+        let mut frames = Vec::new();
+        for side in &blend.sides {
+            let domain = side.surface.natural_uv_domain_with_nurb(k)?;
+            let periods = periods_of(k, &side.surface, &domain)?;
+            frames.push((domain, periods));
+        }
+        // at `t`: the root, and for each support the root's parameters on it, `n_i x e'` and
+        // the face's outward normal
+        let read = |t: f64| -> Result<Reading> {
+            let (root, tangent) = blend.root_at(k, t)?;
+            let mut out = [(Point2::new(0.0, 0.0), Vec3::ZERO, Vec3::ZERO); 2];
+            for (i, (side, (domain, _))) in blend.sides.iter().zip(&frames).enumerate() {
+                let uv = dropped(k, &side.surface, domain, root, None)?
+                    .filter(|&uv| {
+                        side.surface
+                            .evaluate_point(k, uv)
+                            .is_ok_and(|q| q.distance(root) <= tol)
+                    })
+                    .ok_or_else(|| {
+                        SolidError::invalid_input(OP, "a joint that does not lie on both faces")
+                    })?;
+                let n = normal_at(k, &side.surface, uv)?.ok_or_else(|| {
+                    SolidError::invalid_input(OP, "a face with no normal on the joint")
+                })?;
+                if let (Some(slot), Some(&o)) = (out.get_mut(i), outward.get(i)) {
+                    *slot = (uv, n.cross(tangent), n * o);
+                }
+            }
+            Ok((root, out))
+        };
+        // whether support `i`'s face holds the point of its surface `SIDE_STEP` from `root`
+        // along `dir` (`uv` the root's parameters there)
+        let held = |i: usize, root: Point3, uv: Point2, dir: Vec3| -> Result<bool> {
+            let (Some(side), Some((domain, periods)), Some(&(_, face))) =
+                (blend.sides.get(i), frames.get(i), supports.get(i))
+            else {
+                return Ok(false);
+            };
+            let Ok(step) = dir.unitize() else {
+                return Ok(false);
+            };
+            let point = root + step * SIDE_STEP;
+            let Some(q) = dropped(k, &side.surface, domain, point, Some(uv))? else {
+                return Ok(false);
+            };
+            // the drop stops at the surface's domain: a step past its rim lands back on the
+            // rim (on the face's edge, held), so the step must be where it was dropped from
+            // (a curved surface leaves it far nearer than half the step)
+            if side.surface.evaluate_point(k, q)?.distance(point) > 0.5 * SIDE_STEP {
+                return Ok(false);
+            }
+            let mut copies = copies.borrow_mut();
+            let Some(copy) = copies.get_mut(i) else {
+                return Ok(false);
+            };
+            face_holds(k, copy, face, wrapped(domain, *periods, q))
+        };
+        // each side from its face at the middle of the joint
+        let (root, [(u1, a1, m1), (u2, a2, m2)]) = read(interval.evaluate(0.5))?;
+        let mut sides = [1.0_f64; 2];
+        for (i, ((uv, a, other), side)) in [(u1, a1, m2), (u2, a2, m1)]
+            .into_iter()
+            .zip(sides.iter_mut())
+            .enumerate()
+        {
+            *side = match (held(i, root, uv, a)?, held(i, root, uv, a * -1.0)?) {
+                (true, false) => 1.0,
+                (false, true) => -1.0,
+                // the joint runs inside the face: the foot heads to the other face's outer side
+                (true, true) => a.dot(other).signum(),
+                (false, false) => {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "a joint that does not lie on both faces",
+                    ))
+                }
+            };
+        }
+        // all along: each face holds its side's step, and each foot heads to the other face's
+        // outer side, the sine of that heading read against the angle zero; an outside or
+        // tangent stretch would bury the bead in a part or close it through the joint
+        let [o1, o2] = sides;
+        let rise = |a: Vec3, m: Vec3, side: f64| -> Result<f64> {
+            Ok(side * a.unitize()?.dot(m.unitize()?))
+        };
+        for j in 0..=10 {
+            let (root, [(u1, a1, m1), (u2, a2, m2)]) =
+                read(interval.evaluate(f64::from(j) / 10.0))?;
+            if !held(0, root, u1, a1 * o1)? || !held(1, root, u2, a2 * o2)? {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a face that does not leave the joint on its side all along",
+                ));
+            }
+            if rise(a1, m2, o1)? <= EFF_ZERO_RAD || rise(a2, m1, o2)? <= EFF_ZERO_RAD {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a weld bead lies in an inside corner between the faces only, not on an outside or a tangent stretch",
+                ));
+            }
+        }
+        for ((side, o), face) in blend.sides.iter_mut().zip(sides).zip([face1, face2]) {
+            side.side = o;
+            side.face = Some(face);
+        }
+        let (start, end) = (
+            joint.evaluate_point(k, interval.min())?,
+            joint.evaluate_point(k, interval.max())?,
+        );
+        blend.closed = start.distance(end) <= tol;
         Ok(blend)
     }
 
@@ -508,12 +708,13 @@ impl FootBlend {
                 },
             ],
             closed: false,
+            bodies: false,
             planar: None,
         })
     }
 
     /// The root `e(t)` and the leader's unit tangent there.
-    fn root_at(&self, k: &Kernel, t: f64) -> Result<(Point3, Vec3)> {
+    pub(crate) fn root_at(&self, k: &Kernel, t: f64) -> Result<(Point3, Vec3)> {
         let at = self.curve.evaluate(k, t, 1, false, false)?;
         let (Some(&root), Some(&d)) = (at.first(), at.get(1)) else {
             return Err(defect("evaluating the leader at a parameter of its own interval returned no point or no tangent"));
@@ -802,10 +1003,12 @@ impl FootBlend {
                 let at = self.root_at_or_none(t);
                 match kind {
                     MissKind::NoToe => {
+                        // a face id alone does not say which of two bodies it is a face of
                         let face = self
                             .sides
                             .get(side)
                             .and_then(|s| s.face)
+                            .filter(|_| !self.bodies)
                             .map(crate::error::TargetFace::of_target);
                         let f = Failure::new(
                             OP,
@@ -1292,6 +1495,11 @@ impl FootBlend {
     /// are proved segment by segment ([`FootBlend::prove_feet`]), by the build, by a size's
     /// search and by a record's rebuild alike.
     fn segments_of(&self, within: &[[f64; 2]]) -> Vec<[f64; 2]> {
+        // shortcut: a size's search does not know a weld's shaped ends: it proves the feet at
+        // the whole legs over each span, not under an end's leg law over its zone
+        // ([`FootBlend::span_segments`]), so the size it names is proved for the bead with
+        // square ends; search under the law when a shaped bead's retry at a size named is
+        // refused
         let whole = [[self.interval.min(), self.interval.max()]];
         let spans: &[[f64; 2]] = if within.is_empty() { &whole } else { within };
         let mut segments = Vec::new();
@@ -1615,8 +1823,17 @@ impl FootBlend {
                 let ([fa1, fa2], [fb1, fb2]) = (a.feet, b.feet);
                 let mut paths = Vec::new();
                 for (form, leg, fa, fb) in [(&first, leg1, fa1, fb1), (&second, leg2, fa2, fb2)] {
-                    let Some((.., path)) =
-                        Self::prove_piece(k, form, &leader, a.t, b.t, leg, fa, fb, &mut None)?
+                    let Some((.., path)) = Self::prove_piece(
+                        k,
+                        form,
+                        &leader,
+                        a.t,
+                        b.t,
+                        Ivl::from(leg),
+                        fa,
+                        fb,
+                        &mut None,
+                    )?
                     else {
                         break;
                     };
@@ -1659,11 +1876,12 @@ impl FootBlend {
         })
     }
 
-    /// Checks that each toe lies on its face of `target` at the legs `legs`: at
-    /// [`FootBlend::check_stations`] of `within` (sampled), each foot's parameters
+    /// Checks that each toe lies on its face of `target` at the legs `legs`, with square ends:
+    /// at [`FootBlend::check_stations`] of `within` (sampled), each foot's parameters
     /// classified on its face (trims included; `weld_bead`'s `face_holds`, on a copy of the
     /// part where the classification would make a trim curve in it). Stations not made are
-    /// skipped (the build refuses them). `target` is left as it came in.
+    /// skipped (the build refuses them). `target` is left as it came in. Shaped ends:
+    /// [`Self::toes_on_faces_except`].
     ///
     /// # Errors
     ///
@@ -1682,11 +1900,108 @@ impl FootBlend {
         legs: [f64; 2],
         within: &[[f64; 2]],
     ) -> Result<()> {
+        let (one, square) = (Toes::One(target), [BeadEnd::Square; 2]);
+        self.toes_held(k, one, legs, within, square, &|_| false, false)
+    }
+
+    /// [`Self::toes_on_faces`] for a weld whose spans end as `ends` says, a toe for which
+    /// `excused` holds counting as on its face: a bead's toe inside the block a neighbour's
+    /// wall cuts from it afterwards at an inside corner, so just what the cut removes. The
+    /// hook weakens the toe check, so it stays in the crate.
+    ///
+    /// In a shaped end's zone each station's toes are those of the zone's own legs there
+    /// ([`FootBlend::toe_laws`]: the zones a flat bead of these legs takes, the shortest any
+    /// sagitta gives, so no station's leg is below the bead's own and the check does not
+    /// depend on the sagitta, which is read after the legs). A zone's station where a leg has
+    /// fallen below the smallest the body builds ([`is_radius_supported`]) is passed over:
+    /// its toe lies that close to the root, on the joint edge both faces share. A size named
+    /// for a toe off its face is searched the same way: each leg tried on that side takes
+    /// the zones of the legs it gives, so a retry at it passes this check.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::toes_on_faces`], the size named searched under the ends' leg laws.
+    pub(crate) fn toes_on_faces_except(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+        ends: [BeadEnd; 2],
+        excused: &dyn Fn(Point3) -> bool,
+    ) -> Result<()> {
+        self.toes_held(k, Toes::One(target), legs, within, ends, excused, false)
+    }
+
+    /// [`FootBlend::toes_on_faces`] with each support's face on its own body (support `i`'s
+    /// face a face of `targets[i]`, as [`FootBlend::of_faces`] makes them: two bodies, or the
+    /// same one twice), and the strip
+    /// from the root to each toe **proved** on its face over the whole joint
+    /// (`FootBlend::strip_off_face`), not only the toes at the stations: the face's own
+    /// boundary does not cross it and one point of it is on the face. Both bodies are only
+    /// read: the toes are classified on a standing copy of each
+    /// ([`Brep::clone_standing_for_self`]).
+    ///
+    /// (not upstream, #15130: a bead between two separate bodies.)
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toes_on_faces`], and a station with no toe refused as the build
+    /// refuses it (with the leg that fits) rather than skipped;
+    /// [`crate::error::blend::WeldGap::StripNotProved`] where the strip's proof does not finish
+    /// (at the point where it stopped); the strip's refusal the same as a toe's (at the
+    /// point of the face's boundary found in it), each leg tried for the fit checked so too,
+    /// the smallest leg a body builds being that of the body the toe is off. Where the proof
+    /// does not finish at a leg the search for the fit tries (the face's boundary at about
+    /// that leg's reach), that leg is taken as not holding and the search goes on below it,
+    /// down to the strip's margin; with no leg proved to hold, the strip is refused as not
+    /// proved. Where the faces
+    /// are of two bodies the refusal names no face (a face id does not say whose): its point
+    /// is the toe's, or the boundary's, on the support refused. Those of the copies.
+    pub fn toes_on_bodies(
+        &self,
+        k: &Kernel,
+        targets: [&Brep; 2],
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+    ) -> Result<()> {
+        let [first, second] = targets;
+        let mut first = first.clone_standing_for_self()?;
+        let mut second = second.clone_standing_for_self()?;
+        let targets = Toes::Two([&mut first, &mut second]);
+        let square = [BeadEnd::Square; 2];
+        self.toes_held(k, targets, legs, within, square, &|_| false, true)
+    }
+
+    /// [`FootBlend::toes_on_faces`] on `targets`, under the shaped ends' leg laws `ends` with
+    /// the toes `excused` holds counting as on their faces
+    /// ([`FootBlend::toes_on_faces_except`]), and with the strips proved where `prove`
+    /// ([`FootBlend::toes_on_bodies`]).
+    #[allow(clippy::too_many_arguments)]
+    fn toes_held(
+        &self,
+        k: &Kernel,
+        mut targets: Toes<'_>,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+        ends: [BeadEnd; 2],
+        excused: &dyn Fn(Point3) -> bool,
+        prove: bool,
+    ) -> Result<()> {
         check_legs(legs)?;
-        // shortcut: a tapered or rounded end is checked at the span's full legs, so one whose
-        // smaller legs would fit near a face's end is refused; check the end's own legs when
-        // such a refusal comes up
         let ts = self.check_stations(within)?;
+        let laws = self.toe_laws(k, legs, within, ends)?;
+        // in a zone, a leg below the bodies' resolution: its toe is at the root
+        let resolution = (0..2)
+            .filter_map(|i| targets.read(i).map(Brep::tolerance))
+            .fold(f64::INFINITY, f64::min);
+        let passed = |law: &LegLaw, t: f64| {
+            law.ramp.is_some()
+                && law
+                    .at(t)
+                    .iter()
+                    .any(|&z| !is_radius_supported(z, resolution))
+        };
         // each support's domain and periods: a foot past a periodic support's seam is moved
         // into the domain by whole periods before it is classified
         let mut frames = Vec::new();
@@ -1695,94 +2010,168 @@ impl FootBlend {
             let periods = periods_of(k, &side.surface, &domain)?;
             frames.push((domain, periods));
         }
-        let on_face = |target: &mut Brep, i: usize, face: FaceId, uv: Point2| -> Result<bool> {
-            let Some((domain, periods)) = frames.get(i) else {
-                return Ok(true);
+        let on_face =
+            |targets: &mut Toes<'_>, i: usize, face: FaceId, uv: Point2| -> Result<bool> {
+                let (Some((domain, periods)), Some(target)) = (frames.get(i), targets.get(i))
+                else {
+                    return Ok(true);
+                };
+                face_holds(k, target, face, wrapped(domain, *periods, uv))
             };
-            face_holds(k, target, face, wrapped(domain, *periods, uv))
-        };
         // the stations, each from the one before; and the first toe off its face
         let mut off: Option<(usize, Point3)> = None;
         let mut near: Option<FootStation> = None;
         'stations: for &t in &ts {
-            let Ok(s) = self.try_station(k, t, legs, near.as_ref())? else {
+            let law = law_at(&laws, legs, t);
+            if passed(&law, t) {
                 continue;
+            }
+            let s = match self.try_station(k, t, law.at(t), near.as_ref())? {
+                Ok(s) => s,
+                // two bodies: a station with no toe is refused here, not left to the build, its
+                // leg proved over the segments the build proves (the whole joint's for no spans)
+                Err(miss) if prove => {
+                    return Err(self.refusal(k, miss, &self.segments_of(within), legs)?);
+                }
+                Err(_) => continue,
             };
             for (i, side) in self.sides.iter().enumerate() {
                 let (Some(face), Some(&uv), Some(&foot)) = (side.face, s.uv.get(i), s.feet.get(i))
                 else {
                     continue;
                 };
-                if !on_face(target, i, face, uv)? {
+                if !excused(foot) && !on_face(&mut targets, i, face, uv)? {
                     off = Some((i, foot));
                     break 'stations;
                 }
             }
             near = Some(s);
         }
+        // the strips over the whole joint, once the stations' toes hold
+        if prove && off.is_none() {
+            for (i, side) in self.sides.iter().enumerate() {
+                let (Some(face), Some(target)) = (side.face, targets.get(i)) else {
+                    continue;
+                };
+                match self.strip_off_face(k, i, target, face, legs)? {
+                    Strip::Held => {}
+                    Strip::Off(at) => {
+                        off = Some((i, at));
+                        break;
+                    }
+                    Strip::Unproved(at) => return Err(self.strip_not_proved(i, at)),
+                }
+            }
+        }
         let Some((i, foot)) = off else {
             return Ok(());
         };
         let face = self.sides.get(i).and_then(|s| s.face);
         let z = legs.get(i).copied().unwrap_or(0.0);
-        // the largest leg on that side whose toes stay on the face, halved down from the leg
-        let holds = |target: &mut Brep, leg: f64| -> Result<bool> {
-            let Some(face) = face else {
-                return Ok(true);
-            };
-            let mut near: Option<FootStation> = None;
-            for &t in &ts {
-                let (root, tangent) = self.root_at(k, t)?;
-                let Ok((p, uv, r)) = self.foot(k, i, root, tangent, leg, near.as_ref())? else {
-                    return Ok(false);
+        // the largest leg on that side whose toes stay on the face, halved down from the leg,
+        // each leg tried under the zones of the legs it gives; `Err(at)` where the strip's
+        // proof did not finish at that leg (at `at`)
+        let holds =
+            |targets: &mut Toes<'_>, leg: f64| -> Result<std::result::Result<bool, Point3>> {
+                let Some(face) = face else {
+                    return Ok(Ok(true));
                 };
-                if !on_face(target, i, face, uv)? {
-                    return Ok(false);
+                let mut tried = legs;
+                if let Some(own) = tried.get_mut(i) {
+                    *own = leg;
                 }
-                let mut s = near.unwrap_or(FootStation {
-                    t,
-                    root,
-                    tangent,
-                    feet: [p; 2],
-                    uv: [uv; 2],
-                    root_uv: [r; 2],
-                });
-                if let (Some(f), Some(u), Some(q)) =
-                    (s.feet.get_mut(i), s.uv.get_mut(i), s.root_uv.get_mut(i))
-                {
-                    (*f, *u, *q) = (p, uv, r);
+                let laws = self.toe_laws(k, tried, within, ends)?;
+                let mut near: Option<FootStation> = None;
+                for &t in &ts {
+                    let law = law_at(&laws, tried, t);
+                    if passed(&law, t) {
+                        continue;
+                    }
+                    let Some(at) = law.leg(i, t) else {
+                        continue;
+                    };
+                    let (root, tangent) = self.root_at(k, t)?;
+                    let Ok((p, uv, r)) = self.foot(k, i, root, tangent, at, near.as_ref())? else {
+                        return Ok(Ok(false));
+                    };
+                    if !excused(p) && !on_face(targets, i, face, uv)? {
+                        return Ok(Ok(false));
+                    }
+                    let mut s = near.unwrap_or(FootStation {
+                        t,
+                        root,
+                        tangent,
+                        feet: [p; 2],
+                        uv: [uv; 2],
+                        root_uv: [r; 2],
+                    });
+                    if let (Some(f), Some(u), Some(q)) =
+                        (s.feet.get_mut(i), s.uv.get_mut(i), s.root_uv.get_mut(i))
+                    {
+                        (*f, *u, *q) = (p, uv, r);
+                    }
+                    near = Some(s);
                 }
-                near = Some(s);
-            }
-            Ok(true)
-        };
+                match targets.get(i) {
+                    Some(target) if prove => match self.strip_off_face(k, i, target, face, {
+                        let mut at = legs;
+                        if let Some(l) = at.get_mut(i) {
+                            *l = leg;
+                        }
+                        at
+                    })? {
+                        Strip::Held => Ok(Ok(true)),
+                        Strip::Off(_) => Ok(Ok(false)),
+                        Strip::Unproved(at) => Ok(Err(at)),
+                    },
+                    _ => Ok(Ok(true)),
+                }
+            };
         // of the leg found, not of the leg asked: a face far shorter than the leg asked still
         // gets its fit
         let (mut lo, mut hi) = (0.0_f64, z);
+        // where the strip's proof did not finish at a leg tried (an edge of the face at about
+        // that leg's reach, enclosed no tighter within the budget): that leg is not shown to
+        // hold, and the halving goes on below it; it stops once the bracket is within the
+        // strip's margin, as each such leg spends the whole budget
+        let mut unproved: Option<Point3> = None;
         for _ in 0..FIT_STEPS {
             if hi - lo <= LEG_FIT_BRACKET * (1.0 + hi) {
                 break;
             }
-            let mid = 0.5 * (lo + hi);
-            if holds(target, mid)? {
-                lo = mid;
-            } else {
-                hi = mid;
+            if unproved.is_some() && hi - lo <= strip_margin(hi) {
+                break;
             }
+            let mid = 0.5 * (lo + hi);
+            match holds(&mut targets, mid)? {
+                Ok(true) => lo = mid,
+                Ok(false) => hi = mid,
+                Err(at) => {
+                    unproved = Some(at);
+                    hi = mid;
+                }
+            }
+        }
+        // no leg proved to hold, and one left unproved: the strip is refused as not proved
+        if let Some(at) = unproved.filter(|_| lo <= 0.0) {
+            return Err(self.strip_not_proved(i, at));
         }
         // a toe holds up to the face's tolerance past its edge: the fit named is that much
         // less, as the exact bead's (`weld_bead`'s `toes_on_faces`), which puts the toe on the
         // face itself where the face's edge is square to the toe's travel and no farther past
         // it than the tolerance elsewhere
-        if let Some(face) = face {
+        let target = targets.read(i);
+        if let (Some(face), Some(target)) = (face, target) {
             lo = (lo - target.face(face)?.tolerance).max(0.0);
         }
         // a leg below the body's resolution is refused for its size before the toes are read
         // (`weld_bead::bead_body`'s first pass), so a retry at it would not build: no leg fits
-        if !is_radius_supported(lo, target.tolerance()) {
+        if !is_radius_supported(lo, target.map_or(0.0, Brep::tolerance)) {
             lo = 0.0;
         }
         let edge = self.edge.map(TargetEdge::of_target);
+        // a face id alone does not say which of two bodies it is a face of
+        let face = face.filter(|_| !self.bodies);
         Err(Failure::new(
             OP,
             BlendFailure::NoRoom(crate::blend::fillet_executive::NoRoomReason::LegPastFace),
@@ -1795,6 +2184,60 @@ impl FootBlend {
         })
         .with_fit(Fit::new(lo, FitMeasure::Leg, edge))
         .into_error())
+    }
+
+    /// The shaped ends' zones a weld's toes are checked under ([`Self::toes_on_faces_except`]):
+    /// the segments with a leg law of each span of `within` (none: the whole interval), as
+    /// [`FootBlend::add_span_capped`] cuts them for the ends `ends`, with no shaped end where
+    /// two spans meet across a closed joint's seam ([`FootBlend::meets_across_seam`]) and none
+    /// on a ring. Each zone is the one a flat bead of the legs `legs` takes: a zone's length is
+    /// the whole section's height or reach at the span's end, the most of the section's
+    /// points, which a concave arc (between the chord and the root) leaves at the feet and a
+    /// convex one raises, so the flat zone is the shortest of any sagitta, and its share at
+    /// each station the largest. A span whose zones are not made (too short for them, or a
+    /// station refused) is checked at its whole legs: the build refuses it.
+    ///
+    /// # Errors
+    ///
+    /// The defects of the lengths and the end sections.
+    fn toe_laws(
+        &self,
+        k: &Kernel,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+        ends: [BeadEnd; 2],
+    ) -> Result<Vec<(f64, f64, Option<FootRamp>)>> {
+        if ends == [BeadEnd::Square; 2] {
+            return Ok(Vec::new());
+        }
+        let whole = [[self.interval.min(), self.interval.max()]];
+        let spans: &[[f64; 2]] = if within.is_empty() { &whole } else { within };
+        let across = self.meets_across_seam(spans);
+        let mut laws = Vec::new();
+        for (j, &span) in spans.iter().enumerate() {
+            if self.cuts(span).1 {
+                continue;
+            }
+            let [start, end] = ends;
+            let shapes = [
+                if across && j == 0 {
+                    BeadEnd::Square
+                } else {
+                    start
+                },
+                if across && j + 1 == spans.len() {
+                    BeadEnd::Square
+                } else {
+                    end
+                },
+            ];
+            match self.span_segments(k, legs, 0.0, span, shapes) {
+                Ok(segments) => laws.extend(segments.into_iter().filter(|s| s.2.is_some())),
+                Err(e) if !e.is_defect() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(laws)
     }
 
     /// Refuses a convex arc where another face of `target` stands over the bead beyond a toe
@@ -1922,6 +2365,648 @@ impl FootBlend {
     }
 }
 
+/// The margin of the strip's proof (`FootBlend::strip_off_face`): the bead's fit tolerance
+/// ([`WELD_FIT_TOLERANCE`]), the least the bead is made to, or an eighth of the leg where
+/// that is less (so the proof's band is never empty).
+fn strip_margin(z: f64) -> f64 {
+    WELD_FIT_TOLERANCE.min(0.125 * z)
+}
+
+/// The most pairs of a boundary edge's piece and a piece of the joint
+/// [`FootBlend::strip_off_face`] looks at for one face before it refuses the strip as not
+/// proved (`WeldGap::StripNotProved`, not as off the face): far past what a face's edges
+/// take, halved from their spans (a few per edge far from the joint or square to it at an
+/// end, some hundreds along a curved edge on the root). An edge of a curved face lying on a
+/// curved root costs more as the leg shrinks (its pieces must fit inside the margin, a share
+/// of the leg): on a rod of radius 15 the proof finishes at a leg of 0.01 and refuses as not
+/// proved at 1e-3 (brett19's measurement on #22031), sooner on a larger radius; the bead
+/// body itself refuses those legs on the build path today.
+const STRIP_PAIRS: usize = 1 << 18;
+
+/// The most stations and pieces [`FootBlend::strip_cover`] makes and proves for one strip
+/// before it gives up on enclosing it (the strip is then not enclosed and no pair is cleared
+/// by it, as where a piece's chain is not proved). It bounds the cover's cost as
+/// [`STRIP_PAIRS`] bounds the pairs'; the cover is made again for each leg the search for one
+/// that fits tries.
+const STRIP_COVER_PIECES: usize = 1 << 14;
+
+/// The least `|v|` over an enclosure `v` (each component's least magnitude), rounded down.
+fn ivl_least(v: crate::blend::fillet_section::series::V3<Ivl>) -> f64 {
+    let m = [v.x.mig(), v.y.mig(), v.z.mig()];
+    (m.iter().map(|c| c * c).sum::<f64>()).sqrt() * (1.0 - 4.0 * f64::EPSILON)
+}
+
+/// The parameter range `[a, b]` cut at the `knots` inside it: the B-spline form's spans,
+/// where the proof starts (it halves from there as it needs, so the pieces do not grow in
+/// number as the leg shrinks).
+fn pieces_of(knots: &[f64], a: f64, b: f64) -> Vec<[f64; 2]> {
+    let mut cuts = vec![a];
+    for &u in knots {
+        if u > a && u < b && cuts.last().is_some_and(|&l| u > l) {
+            cuts.push(u);
+        }
+    }
+    cuts.push(b);
+    cuts.windows(2)
+        .filter_map(|w| match *w {
+            [p, q] if q > p => Some([p, q]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What [`FootBlend::strip_off_face`] found for a pair of an edge's piece and a joint's.
+enum StripPair {
+    /// No point of the edge's piece is in the strip's band from the joint's piece.
+    Clear,
+    /// A point of the edge's piece is proved in the band: the face's boundary crosses it.
+    Off,
+    /// Neither, yet: halve.
+    Split,
+}
+
+/// The bodies whose faces a foot blend's toes are classified on
+/// ([`FootBlend::toes_on_faces`]): one part both supports' faces are faces of, or each
+/// support's face on its own body ([`FootBlend::toes_on_bodies`]). Mutable because the
+/// classification may run on an exact copy of the part (`weld_bead`'s `face_holds`), which
+/// leaves the part as it came in.
+enum Toes<'a> {
+    One(&'a mut Brep),
+    Two([&'a mut Brep; 2]),
+}
+
+impl Toes<'_> {
+    /// Support `i`'s body.
+    fn get(&mut self, i: usize) -> Option<&mut Brep> {
+        match self {
+            Toes::One(target) => (i < 2).then_some(&mut **target),
+            Toes::Two(targets) => targets.get_mut(i).map(|target| &mut **target),
+        }
+    }
+
+    /// Support `i`'s body, to read.
+    fn read(&self, i: usize) -> Option<&Brep> {
+        match self {
+            Toes::One(target) => (i < 2).then_some(&**target),
+            Toes::Two(targets) => targets.get(i).map(|target| &**target),
+        }
+    }
+}
+
+/// The strip of a support over the whole joint, enclosed: boxes of space, each with the piece
+/// of the leader it holds the strip's points over (`[t0, t1]`), from the chains from the root
+/// to the toe ([`FootBlend::prove_chain`]); together they hold every point of the strip at
+/// every station, from the root (the points nearer it than the chain's first box, in a ball
+/// about the joint) to the toe.
+#[derive(Debug, Default)]
+struct StripCover {
+    boxes: Vec<([f64; 2], crate::blend::fillet_section::series::V3<Ivl>)>,
+    /// How far the support's form, whose strip the boxes enclose, may be from the support:
+    /// a procedural blend's net is within its certified bound of the definition the face's
+    /// edges lie on ([`crate::surface::procedural_blend::ProceduralBlend::bound`]); every
+    /// other form the proof takes is the surface itself (0).
+    widen: f64,
+}
+
+impl StripCover {
+    /// Whether points `p`, each within `pad` of an edge's curve (the edge's and the face's
+    /// tolerances), lie outside every box over the stations `ts`, the points taken that far
+    /// and the form's distance from the support ([`StripCover::widen`]) farther about them.
+    /// Not where no box is over `ts`: a gap clears nothing. One box over `ts` is enough to
+    /// ask, because the boxes cover the whole joint: the pieces they are made over run from
+    /// station to station ([`FootBlend::check_stations`]), each starting where the one
+    /// before it ends. Not for a pad that is not finite and non-negative.
+    fn clears(&self, p: crate::blend::fillet_section::series::V3<Ivl>, ts: Ivl, pad: f64) -> bool {
+        use crate::blend::fillet_section::series::V3;
+        let pad = pad + self.widen;
+        if !(pad.is_finite() && pad >= 0.0) {
+            return false;
+        }
+        let grow = Ivl::new(-pad, pad);
+        let p = V3 {
+            x: p.x + grow,
+            y: p.y + grow,
+            z: p.z + grow,
+        };
+        let apart = |a: Ivl, b: Ivl| a.hi < b.lo || b.hi < a.lo;
+        let mut over = false;
+        for (_, b) in self
+            .boxes
+            .iter()
+            .filter(|([t0, t1], _)| *t0 <= ts.hi && ts.lo <= *t1)
+        {
+            over = true;
+            if !(apart(b.x, p.x) || apart(b.y, p.y) || apart(b.z, p.z)) {
+                return false;
+            }
+        }
+        over
+    }
+}
+
+/// What [`FootBlend::strip_off_face`] proved of a support's strip.
+enum Strip {
+    /// On the face over the whole joint.
+    Held,
+    /// Off the face: the point found (a point of the face's boundary proved in the strip, or
+    /// the strip's anchor off the face).
+    Off(Point3),
+    /// Not proved either way within [`STRIP_PAIRS`] pairs or down to rounding: the point of
+    /// the face's boundary where the proof stopped.
+    Unproved(Point3),
+}
+
+impl FootBlend {
+    /// Whether the strip of support `i` at the leg `z`, from the root to the toe over the
+    /// whole joint, lies on `face` of `target`: [`Strip::Held`] where it is **proved** to,
+    /// [`Strip::Off`] at a point where it is proved not to, [`Strip::Unproved`] where the proof
+    /// stopped (past [`STRIP_PAIRS`] pairs, or a piece halved down to rounding).
+    ///
+    /// The band is the points `P` of the station planes `(P − e(t))·e′(t) = 0` with `t` over
+    /// the joint, less [`strip_margin`] (`η`, along the joint) from an open joint's ends, and
+    /// `|P − e(t)|` from `η` to `z − η`: the strip less a margin of the bead's fit tolerance
+    /// at the root, at the toe and at the ends, where the face may end (the face's own edge on
+    /// the root, its side at a square end) or the toe lie on its boundary. Two parts:
+    ///
+    /// - one point of the band is on the face: the foot at half the leg at the middle of the
+    ///   joint, classified on it (trims included);
+    /// - no edge of the face's boundary (a seam, used twice by the face, is not its boundary;
+    ///   an edge with no curve, a pole, neither) has a point in the band: each edge's
+    ///   parameter and the joint's cut at their knots, each pair cleared
+    ///   in intervals ([`crate::blend::fillet_section::certificate::curve_derivs_over_about`],
+    ///   rounded outward), else halved. A pair is cleared where every point of the edge's
+    ///   piece is farther than the leg from the joint's piece, or in no station plane of it
+    ///   (`(c − e)·e′` keeps its sign), or the joint's piece is in an end's margin; else where
+    ///   the station's parameter `t*(τ)` of each point `c(τ)` of the edge's piece is the only
+    ///   root in the joint's piece (interval Newton on `g = (c − e)·e′`, `g_t = (c − e)·e″ −
+    ///   |e′|²` of one sign, its image inside the piece) and, by the mean value form about the
+    ///   piece's middle, `w = c(τ) − e(t*(τ))` with `w′ = c′ − e′ (c′·e′)/(|e′|² − w·e″)`, the
+    ///   point is nearer the root than `η`, farther than `z − η`, or (a plane support, whose
+    ///   strip is the ray along the side) on the side away from the face's, `w·s (n × e′) <
+    ///   0`, or (a curved support) outside every box of the strip's enclosure over the
+    ///   stations `t*` reaches, the edge's points widened by the edge's and the face's
+    ///   tolerances, with at least one box over those stations ([`FootBlend::strip_cover`]: the
+    ///   chains' boxes, every point of the strip from the root to the toe in one of them); or
+    ///   `t*` is in an end's margin.
+    ///
+    /// The band's points on the strip are one connected piece (one point at each `t` and
+    /// distance, [`FootBlend::prove_chain`]), on the face's surface: with no boundary in it and
+    /// one point on the face, all of it is on the face. On a curved support whose strip is not
+    /// enclosed (a piece's chain not proved, the cover past its budget, or its making refused),
+    /// an edge of the face in the band but off the strip is refused too (a pair not cleared):
+    /// conservative.
+    ///
+    /// # Errors
+    ///
+    /// A defect for a support that is not one; those of the topology, the evaluations and the
+    /// enclosures.
+    fn strip_off_face(
+        &self,
+        k: &Kernel,
+        i: usize,
+        target: &mut Brep,
+        face: FaceId,
+        legs: [f64; 2],
+    ) -> Result<Strip> {
+        use crate::blend::fillet_section::certificate::{
+            curve_derivs_over, curve_derivs_over_about, NurbsCurve,
+        };
+        use crate::blend::fillet_section::series::{v_add, v_scale, v_sub, V3};
+        use crate::surface::surface::SurfaceKind;
+        let z = legs.get(i).copied().unwrap_or(0.0);
+        let Some(side) = self.sides.get(i) else {
+            return Err(defect(
+                "a strip was asked of a support the foot blend does not have",
+            ));
+        };
+        let eta = strip_margin(z);
+        let (lo, hi) = (self.interval.min(), self.interval.max());
+        let domain = side.surface.natural_uv_domain_with_nurb(k)?;
+        let periods = periods_of(k, &side.surface, &domain)?;
+        // one point of the band on the face: the foot at half the leg at the middle
+        let (root, tangent) = self.root_at(k, self.interval.evaluate(0.5))?;
+        let root_uv = match self.foot(k, i, root, tangent, 0.5 * z, None)? {
+            Ok((p, uv, r)) => {
+                let uv = wrapped(&domain, periods, uv);
+                if !face_holds(k, target, face, uv)? {
+                    return Ok(Strip::Off(p));
+                }
+                r
+            }
+            Err(_) => return Ok(Strip::Off(root)),
+        };
+        // a plane support's side, `s (n × e′)` as `n` times the side: its strip is the ray
+        // along it
+        let across = match side.surface.kind() {
+            SurfaceKind::Plane(_) => normal_at(k, &side.surface, root_uv)?
+                .map(|n| n * side.side)
+                .map(|n| V3 {
+                    x: Ivl::from(n.x),
+                    y: Ivl::from(n.y),
+                    z: Ivl::from(n.z),
+                }),
+            _ => None,
+        };
+        let joint = NurbsCurve::of(&self.leader)?;
+        let (joint_knots, _) = self.leader.knots(None)?;
+        let joint_pieces = pieces_of(&joint_knots, lo, hi);
+        // an open joint's ends' margins, in its parameter: `η` over the joint's top speed
+        let speed = curve_derivs_over(&joint, Ivl::new(lo, hi), 1, None)?
+            .get(1)
+            .map(|d| ivl_norm(*d))
+            .ok_or_else(|| {
+                defect("the leader's derivatives over its own interval came back without the first")
+            })?;
+        let margin = if self.closed || !(speed.is_finite() && speed > 0.0) {
+            0.0
+        } else {
+            eta / speed
+        };
+        let in_margin = |t: Ivl| margin > 0.0 && (t.hi <= lo + margin || t.lo >= hi - margin);
+        // the face's boundary edges, each with how many uses it has in the face's loops
+        let mut edges: Vec<(EdgeId, usize)> = Vec::new();
+        for l in crate::topology::face::p2::loops(target, face, false, None)? {
+            for eu in crate::topology::loopuse::loop_edgeuses(target, l)? {
+                let Some(e) = eu1::edge(target, eu)? else {
+                    continue;
+                };
+                match edges.iter_mut().find(|(f, _)| *f == e) {
+                    Some((_, uses)) => *uses += 1,
+                    None => edges.push((e, 1)),
+                }
+            }
+        }
+        // a curved support's strip enclosed over the whole joint, made the first time a pair
+        // needs it ([`FootBlend::strip_cover`]); a cover refused for a reason not the kernel's
+        // fault is not made (no pair is then cleared by it), a defect or a cancel is reported
+        let face_tolerance = crate::topology::face::p2::tolerance(target, face)?;
+        let cover: std::cell::RefCell<Option<Option<StripCover>>> = std::cell::RefCell::new(None);
+        // whether the edge's points `p`, each within `pad` of the edge's curve, lie outside
+        // the strip's enclosure over the stations `ts` ([`StripCover::clears`])
+        let outside_strip = |p: V3<Ivl>, ts: Ivl, pad: f64| -> Result<bool> {
+            let mut slot = cover.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(match self.strip_cover(k, i, legs) {
+                    Ok(c) => c,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(e) if !e.is_defect() => None,
+                    Err(e) => return Err(e),
+                });
+            }
+            let Some(Some(c)) = slot.as_ref() else {
+                return Ok(false);
+            };
+            Ok(c.clears(p, ts, pad))
+        };
+        let mut pairs = 0_usize;
+        for (e, uses) in edges {
+            // a seam: the face on both sides of it
+            if uses > 1 {
+                continue;
+            }
+            let Some(curve) = edge::curve(target, e)? else {
+                continue;
+            };
+            let form = leader_of(curve)?;
+            let cn = NurbsCurve::of(&form)?;
+            let (knots, _) = form.knots(None)?;
+            let range = edge::interval(target, e)?;
+            // the edge is on the face's surface only to the edge's and the face's tolerances:
+            // its points are taken that far about its curve against the strip's enclosure
+            let pad = edge::tolerance(target, e)? + face_tolerance;
+            // one pair of an edge's piece and a joint's piece
+            let pair = |ep: [f64; 2], jp: [f64; 2]| -> Result<StripPair> {
+                let [ta, tb] = jp;
+                let [ua, ub] = ep;
+                let um = 0.5 * (ua + ub);
+                let o = curve.evaluate_point(k, um)?;
+                let about = [o.x, o.y, o.z];
+                let over = curve_derivs_over_about(&cn, Ivl::new(ua, ub), 1, None, about)?;
+                let along = curve_derivs_over_about(&joint, Ivl::new(ta, tb), 1, None, about)?;
+                let (Some(&c), Some(&c1), Some(&j), Some(&d)) =
+                    (over.first(), over.get(1), along.first(), along.get(1))
+                else {
+                    return Err(defect(
+                        "a curve's derivatives over a piece of its own range came back short",
+                    ));
+                };
+                let w = v_sub(c, j);
+                if ivl_least(w) > z || ivl_norm(w) < eta || in_margin(Ivl::new(ta, tb)) {
+                    return Ok(StripPair::Clear);
+                }
+                let g = idot(w, d);
+                if g.lo > 0.0 || g.hi < 0.0 {
+                    return Ok(StripPair::Clear);
+                }
+                let one_sign = |x: Ivl| x.lo > 0.0 || x.hi < 0.0;
+                // interval Newton on g in t about the joint's piece's middle, for every τ: on
+                // the piece, then on it widened by half on each side (within the joint), for a
+                // root next to the piece's end; the roots in the wider piece hold those in it
+                let width = tb - ta;
+                let wide = [(ta - 0.5 * width).max(lo), (tb + 0.5 * width).min(hi)];
+                let mut found = None;
+                // the roots in the piece where the image did not fit inside it (all of them
+                // in it, unproved one per point)
+                let mut roots = None;
+                for [sa, sb] in [jp, wide] {
+                    let over_t = curve_derivs_over_about(&joint, Ivl::new(sa, sb), 2, None, about)?;
+                    let (Some(&js), Some(&ds), Some(&dds)) =
+                        (over_t.first(), over_t.get(1), over_t.get(2))
+                    else {
+                        return Err(defect("the leader's derivatives over a piece of its own interval came back short"));
+                    };
+                    let gt = idot(v_sub(c, js), dds) - idot(ds, ds);
+                    if !one_sign(gt) {
+                        continue;
+                    }
+                    let sm = 0.5 * (sa + sb);
+                    let at = curve_derivs_over_about(&joint, Ivl::from(sm), 1, None, about)?;
+                    let (Some(&jm), Some(&dm)) = (at.first(), at.get(1)) else {
+                        return Err(defect("the leader's derivatives at a parameter of its own interval came back short"));
+                    };
+                    let n = Ivl::from(sm) - idot(v_sub(c, jm), dm) / gt;
+                    let ts = Ivl::new(n.lo.max(sa), n.hi.min(sb));
+                    // no root in the piece, or all of them in an end's margin
+                    if ts.lo > ts.hi || ts.lo.is_nan() || ts.hi.is_nan() || in_margin(ts) {
+                        return Ok(StripPair::Clear);
+                    }
+                    roots = Some(ts);
+                    // a root for every τ of the piece, the only one: the image inside it
+                    if n.lo > sa && n.hi < sb {
+                        found = Some((sm, gt, jm, dm, ts));
+                        break;
+                    }
+                }
+                // the edge's points as they are, the strip's enclosure's frame
+                let [ax, ay, az] = about;
+                let at = V3 {
+                    x: Ivl::from(ax),
+                    y: Ivl::from(ay),
+                    z: Ivl::from(az),
+                };
+                let Some((tm, gt, jm, dm, ts)) = found else {
+                    // where the roots are not proved one per point (a root at the piece's end,
+                    // as at a closed joint's seam), the edge's points may still lie outside the
+                    // strip's enclosure over every station they can have
+                    if let (true, Some(ts)) = (across.is_none(), roots) {
+                        if outside_strip(v_add(c, at), ts, pad)? {
+                            return Ok(StripPair::Clear);
+                        }
+                    }
+                    return Ok(StripPair::Split);
+                };
+                // at the roots: w about the edge's piece's middle, its rate along the edge
+                let mid = curve_derivs_over_about(&cn, Ivl::from(um), 0, None, about)?;
+                let Some(&cm) = mid.first() else {
+                    return Err(defect(
+                        "a curve's point at a parameter of its own range came back short",
+                    ));
+                };
+                let nm = Ivl::from(tm) - idot(v_sub(cm, jm), dm) / gt;
+                let tsm = Ivl::new(nm.lo.max(ts.lo), nm.hi.min(ts.hi));
+                if tsm.lo > tsm.hi || tsm.lo.is_nan() || tsm.hi.is_nan() {
+                    return Err(defect("interval Newton lost the root at the piece's middle, which every point of the piece has"));
+                }
+                let at_root = curve_derivs_over_about(&joint, tsm, 0, None, about)?;
+                let roots = curve_derivs_over_about(&joint, ts, 2, None, about)?;
+                let (Some(&jr), Some(&js), Some(&ds), Some(&dds)) =
+                    (at_root.first(), roots.first(), roots.get(1), roots.get(2))
+                else {
+                    return Err(defect(
+                        "the leader's derivatives over a piece of its own interval came back short",
+                    ));
+                };
+                let gts = idot(v_sub(c, js), dds) - idot(ds, ds);
+                if !one_sign(gts) {
+                    return Ok(StripPair::Split);
+                }
+                let rate = idot(c1, ds) / (Ivl::from(0.0) - gts);
+                let wc = v_add(
+                    v_sub(cm, jr),
+                    v_scale(
+                        v_sub(c1, v_scale(ds, rate)),
+                        Ivl::new(ua, ub) - Ivl::from(um),
+                    ),
+                );
+                let (least, most) = (ivl_least(wc), ivl_norm(wc));
+                if most < eta || least > z - eta {
+                    return Ok(StripPair::Clear);
+                }
+                let sigma = across.map(|n| idot(wc, icross(n, ds)));
+                if sigma.is_some_and(|s| s.hi < 0.0) {
+                    return Ok(StripPair::Clear);
+                }
+                // a curved support: the edge's points outside the strip's enclosure at their
+                // stations are not on it (on the other side of the root, or another sheet)
+                if across.is_none() && outside_strip(v_add(c, at), ts, pad)? {
+                    return Ok(StripPair::Clear);
+                }
+                let inside = margin <= 0.0 || (ts.lo > lo + margin && ts.hi < hi - margin);
+                if least > eta && most < z - eta && inside && sigma.is_none_or(|s| s.lo > 0.0) {
+                    return Ok(StripPair::Off);
+                }
+                Ok(StripPair::Split)
+            };
+            for span in pieces_of(&knots, range.min(), range.max()) {
+                // this edge span's pairs with the joint's spans, only within what is left of the
+                // budget: an edge and a joint of many spans would otherwise take their product in
+                // memory before the budget is read
+                if joint_pieces.len() > STRIP_PAIRS.saturating_sub(pairs) {
+                    let [a, b] = span;
+                    return Ok(Strip::Unproved(curve.evaluate_point(k, 0.5 * (a + b))?));
+                }
+                let mut work: Vec<([f64; 2], [f64; 2])> =
+                    joint_pieces.iter().map(|&jp| (span, jp)).collect();
+                while let Some((ep, jp)) = work.pop() {
+                    pairs += 1;
+                    let [ua, ub] = ep;
+                    let [ta, tb] = jp;
+                    let here = || curve.evaluate_point(k, 0.5 * (ua + ub));
+                    if pairs > STRIP_PAIRS {
+                        return Ok(Strip::Unproved(here()?));
+                    }
+                    match pair(ep, jp)? {
+                        StripPair::Clear => {}
+                        StripPair::Off => return Ok(Strip::Off(here()?)),
+                        StripPair::Split => {
+                            // the longer piece halved; pieces down to rounding are not proved
+                            // each piece's size by the polygon through its ends and middle (a
+                            // closed piece's chord is nothing)
+                            let size = |c: &Curve, a: f64, b: f64| -> Result<f64> {
+                                let (p, m, q) = (
+                                    c.evaluate_point(k, a)?,
+                                    c.evaluate_point(k, 0.5 * (a + b))?,
+                                    c.evaluate_point(k, b)?,
+                                );
+                                Ok(p.distance(m) + m.distance(q))
+                            };
+                            let edge_length = size(curve, ua, ub)?;
+                            let joint_length = size(&self.curve, ta, tb)?;
+                            let tiny =
+                                |a: f64, b: f64| b - a <= 1e-12 * (1.0 + a.abs().max(b.abs()));
+                            if edge_length >= joint_length {
+                                if tiny(ua, ub) {
+                                    return Ok(Strip::Unproved(here()?));
+                                }
+                                let m = 0.5 * (ua + ub);
+                                work.push(([ua, m], jp));
+                                work.push(([m, ub], jp));
+                            } else {
+                                if tiny(ta, tb) {
+                                    return Ok(Strip::Unproved(here()?));
+                                }
+                                let m = 0.5 * (ta + tb);
+                                work.push((ep, [ta, m]));
+                                work.push((ep, [m, tb]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Strip::Held)
+    }
+
+    /// Support `i`'s strip at the legs `legs` over the whole joint, enclosed ([`StripCover`]):
+    /// the stations over the joint ([`FootBlend::check_stations`]), each span cut and halved
+    /// as [`FootBlend::prove_feet`] cuts it, and over each piece the foot proved
+    /// ([`FootBlend::prove_piece`]) and the chain from the root to it
+    /// ([`FootBlend::prove_chain`]), its boxes kept. `None` where the support has no NURBS
+    /// form, the leg is not positive and finite, a station is not made, a piece stays
+    /// unproved, or the pieces pass [`STRIP_COVER_PIECES`]: the strip is then not enclosed (and
+    /// no point is cleared by it).
+    ///
+    /// # Errors
+    ///
+    /// Those of the stations, the evaluations and the enclosures.
+    fn strip_cover(&self, k: &Kernel, i: usize, legs: [f64; 2]) -> Result<Option<StripCover>> {
+        use crate::blend::fillet_section::certificate::NurbsCurve;
+        let (Some(side), Some(&z)) = (self.sides.get(i), legs.get(i)) else {
+            return Ok(None);
+        };
+        if !(z.is_finite() && z > 0.0) {
+            return Ok(None);
+        }
+        let Some(support) = ProofSupport::of(k, &side.surface)? else {
+            return Ok(None);
+        };
+        // the form's distance from the support (`StripCover::widen`)
+        let widen = match side.surface.kind_with_nurb(k)? {
+            crate::surface::surface::SurfaceKind::ProceduralBlend(pb) => pb.bound(),
+            _ => 0.0,
+        };
+        let leader = NurbsCurve::of(&self.leader)?;
+        // the stations and pieces made, against the budget
+        let mut made = 0_usize;
+        let mut solved: Vec<FootStation> = Vec::new();
+        for t in self.check_stations(&[])? {
+            made += 1;
+            match self.try_station(k, t, legs, solved.last())? {
+                Ok(s) => solved.push(s),
+                Err(_) => return Ok(None),
+            }
+        }
+        let reach = z * PIECE_OF_LEG;
+        let mut work: Vec<(FootStation, FootStation, usize)> = Vec::new();
+        for w in solved.windows(2) {
+            let &[a, b] = w else { continue };
+            let count = (a.root.distance(b.root) / reach)
+                .ceil()
+                .clamp(1.0, MAX_PIECES) as usize;
+            let mut from = a;
+            for j in 1..=count {
+                made += 1;
+                if made > STRIP_COVER_PIECES {
+                    return Ok(None);
+                }
+                let to = if j == count {
+                    b
+                } else {
+                    let t = a.t + (b.t - a.t) * j as f64 / count as f64;
+                    match self.try_station(k, t, legs, Some(&from))? {
+                        Ok(s) => s,
+                        Err(_) => return Ok(None),
+                    }
+                };
+                work.push((from, to, 0));
+                from = to;
+            }
+        }
+        work.reverse();
+        let mut cover = StripCover {
+            boxes: Vec::new(),
+            widen,
+        };
+        let mut guess: Option<Point2> = None;
+        while let Some((a, b, depth)) = work.pop() {
+            made += 1;
+            if made > STRIP_COVER_PIECES {
+                return Ok(None);
+            }
+            let (Some(&fa), Some(&fb)) = (a.feet.get(i), b.feet.get(i)) else {
+                return Ok(None);
+            };
+            if depth > 0 {
+                guess = None;
+            }
+            let path = Self::prove_piece(
+                k,
+                &support,
+                &leader,
+                a.t,
+                b.t,
+                Ivl::from(z),
+                fa,
+                fb,
+                &mut guess,
+            )?
+            .map(|(.., path)| path);
+            let chained = match path {
+                Some(path) => self
+                    .prove_chain(k, &support, &leader, i, &a, &b, z, path, Some(&mut cover))?
+                    .is_some(),
+                None => false,
+            };
+            if chained {
+                continue;
+            }
+            if depth >= PROOF_HALVINGS {
+                return Ok(None);
+            }
+            let m = 0.5 * (a.t + b.t);
+            let Ok(mid) = self.try_station(k, m, legs, Some(&a))? else {
+                return Ok(None);
+            };
+            work.push((mid, b, depth + 1));
+            work.push((a, mid, depth + 1));
+        }
+        Ok(Some(cover))
+    }
+
+    /// The refusal of support `i`'s strip as not proved at `at`
+    /// ([`crate::error::blend::WeldGap::StripNotProved`]): no face named where the faces are of
+    /// two bodies (a face id does not say whose).
+    fn strip_not_proved(&self, i: usize, at: Point3) -> SolidError {
+        let face = self
+            .sides
+            .get(i)
+            .and_then(|side| side.face)
+            .filter(|_| !self.bodies)
+            .map(crate::error::TargetFace::of_target);
+        Failure::new(
+            OP,
+            BlendFailure::WeldNotBuilt(crate::error::blend::WeldGap::StripNotProved),
+        )
+        .or_at(Site {
+            edge: self.edge.map(TargetEdge::of_target),
+            face,
+            at: Some(at),
+            ..Site::default()
+        })
+        .into_error()
+    }
+}
+
 /// Whether `uv` lies on the rim of `domain` (to a millionth of its size): where a Newton the
 /// surface's evaluation holds inside its domain stops when the point it seeks is past it.
 /// Held there, the parameter is the rim's to rounding (about 1e-16 of the domain's size); a
@@ -1970,6 +3055,16 @@ fn wrapped(domain: &Extent2d, periods: [Option<f64>; 2], uv: Point2) -> Point2 {
     };
     let [pu, pv] = periods;
     Point2::new(wrap(uv.x, lo.x, pu), wrap(uv.y, lo.y, pv))
+}
+
+/// The weld's legs `legs` at the leader's parameter `t` under the zones `laws`
+/// ([`FootBlend::toe_laws`]): the zone's law where `t` is in one, else the legs themselves.
+fn law_at(laws: &[(f64, f64, Option<FootRamp>)], legs: [f64; 2], t: f64) -> LegLaw {
+    let ramp = laws
+        .iter()
+        .find(|&&(a, b, _)| a.min(b) <= t && t <= a.max(b))
+        .and_then(|&(_, _, ramp)| ramp);
+    LegLaw { legs, ramp }
 }
 
 /// Legs finite and positive.
@@ -2044,6 +3139,41 @@ fn newton(
 /// many stations the face between them needs, which is where the time goes.
 pub const WELD_FIT_TOLERANCE: f64 = 0.01;
 
+/// How far from the root [`FootBlend::of_faces`] steps along a side to read whether the face
+/// holds it: the bead's fit tolerance, the least the bead is made to, and a thousand times a
+/// face's zone tolerance (`1e-5`), within which a point next to the face's boundary
+/// classifies as on it either side.
+const SIDE_STEP: f64 = WELD_FIT_TOLERANCE;
+
+/// Whether the face use `fu` of `body` bounds a void: the infinite region, or a region the
+/// kernel classifies as void (a cavity). A region it is unsure of is refused, not guessed
+/// (`crate::mass::integrator::properties::region_material`): read as void, a face whose upward
+/// use is on it would take the material side as its outer side.
+///
+/// # Errors
+///
+/// [`SolidError::UnsureRegion`] for a region the kernel is unsure of;
+/// [`SolidError::NotFound`] for a dangling id.
+fn on_a_void(body: &Brep, fu: crate::topology::FaceuseId) -> Result<bool> {
+    let Some(shell) = body.faceuse(fu)?.shell else {
+        return Ok(false);
+    };
+    let region = body.shell(shell)?.region;
+    if region == body.infinite_region() {
+        return Ok(true);
+    }
+    match region {
+        Some(r) => Ok(!crate::mass::integrator::properties::region_material(
+            body, r,
+        )?),
+        None => Ok(false),
+    }
+}
+
+/// What [`FootBlend::of_faces`] reads at a parameter of the joint: the root, and for each
+/// support the root's parameters on it, `n_i x e'` and the face's outward normal.
+type Reading = (Point3, [(Point2, Vec3, Vec3); 2]);
+
 /// The most times [`FootBlend::section_face`] doubles its stations.
 const REFINEMENTS: usize = 9;
 
@@ -2089,7 +3219,7 @@ impl FootBlend {
     fn whole_segment(&self, k: &Kernel, legs: [f64; 2], sagitta: f64, tol: f64) -> Result<Segment> {
         let (lo, hi) = (self.interval.min(), self.interval.max());
         self.sagitta_within(k, legs, sagitta, [lo, hi])?;
-        self.segment(k, legs, sagitta, tol, lo, hi)
+        self.segment(k, legs, sagitta, tol, lo, hi, None)
     }
 
     /// Refuses a sagitta above the one that fits over `span`
@@ -2158,11 +3288,14 @@ impl FootBlend {
     }
 
     /// [`Self::section_face`] over the leader's parameters `a..b` inside its interval, with
-    /// its sides (the feet's curves) and the root's curve through the same stations.
+    /// its sides (the feet's curves) and the root's curve through the same stations; with
+    /// `ramp`, `a..b` is its zone and each station's legs and sagitta are the weld's times its
+    /// share there, the tip's section the root alone.
     ///
     /// # Errors
     ///
-    /// Those of [`Self::section_face`].
+    /// Those of [`Self::section_face`]; native invalid input for a ramp whose zone is not
+    /// `a..b`.
     #[allow(clippy::too_many_arguments)]
     fn segment(
         &self,
@@ -2172,14 +3305,33 @@ impl FootBlend {
         tol: f64,
         a: f64,
         b: f64,
+        ramp: Option<FootRamp>,
     ) -> Result<Segment> {
         check_legs(legs)?;
+        if let Some(r) = ramp {
+            let [lo, hi] = r.piece();
+            let gap = 1e-12 * (1.0 + a.abs().max(b.abs()));
+            if (lo - a).abs() > gap || (hi - b).abs() > gap || r.shape == BeadEnd::Square {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a shaped end's zone is its segment, tapered or rounded",
+                ));
+            }
+        }
+        let law = LegLaw { legs, ramp };
+        let share = |t: f64| ramp.map_or(1.0, |r| r.share(t));
+        let scaled = |t: f64| (law.at(t), sagitta * share(t));
         // the feet proved over the segment first, each side on pieces the segment sets
         // itself: the proof is the definition's, not the net's, and a leg too large is
-        // refused here, with a leg that is proved over the segment
-        let proof = self.prove_segment(k, legs, [a, b])?;
-        // the net's stations take their feet from the pieces just proved, not from a search
+        // refused here, with a leg that is proved over the segment. A shaped end's zone is
+        // proved under its leg law, over the part of it the proof reaches
+        // ([`LegLaw::proved`])
+        let proof = self.prove_law(k, law, [a, b])?;
+        // the net's stations take their feet from the pieces just proved, not from a search;
+        // a zone's stations nearer its tip than the proof reaches are searched (sampled, not
+        // proved)
         let forms = self.proof_forms(k)?;
+        let [proved_lo, proved_hi] = law.proved([a, b]);
         let mut breaks = vec![a];
         breaks.extend(
             self.breaks()?
@@ -2193,24 +3345,46 @@ impl FootBlend {
         let mut worst = f64::INFINITY;
         let mut made = 0;
         for _ in 0..REFINEMENTS {
-            // each span between the leader's knots split evenly: a station on every knot, where
-            // the leader may turn less smoothly
-            let mut stations = Vec::new();
-            for pair in breaks.windows(2) {
-                let &[lo, hi] = pair else { continue };
-                stations.extend((0..count).map(|i| lo + (hi - lo) * i as f64 / count as f64));
-            }
-            if let Some(&last) = breaks.last() {
-                stations.push(last);
-            }
+            // each station's net parameter and the leader's, the same but in a rounded end's
+            // zone (its net runs in the angle)
+            let pairs: Vec<(f64, f64)> = if let Some(r) = ramp {
+                r.stations((count * spans).max(4))
+            } else {
+                // each span between the leader's knots split evenly: a station on every knot,
+                // where the leader may turn less smoothly
+                let mut stations = Vec::new();
+                for pair in breaks.windows(2) {
+                    let &[lo, hi] = pair else { continue };
+                    stations.extend((0..count).map(|i| lo + (hi - lo) * i as f64 / count as f64));
+                }
+                if let Some(&last) = breaks.last() {
+                    stations.push(last);
+                }
+                stations.into_iter().map(|t| (t, t)).collect()
+            };
+            let params: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+            let stations: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+            let station_of = |u: f64| ramp.map_or(u, |r| r.station_of(u));
             made = stations.len();
             let mut rows = Vec::new();
             let mut roots = Vec::new();
             let mut solved: Vec<FootStation> = Vec::new();
             for &t in &stations {
-                let proved = (&forms, &proof.sides);
-                match self.section_rows(k, t, legs, sagitta, solved.last(), proved)? {
+                let (z, h) = scaled(t);
+                if share(t) == 0.0 {
+                    // the tip: the section the root alone, its weights the next row's
+                    let s = self.tip_station(k, t, solved.last())?;
+                    rows.push((vec![s.root; if sagitta == 0.0 { 2 } else { 5 }], Vec::new()));
+                    roots.push(s.root);
+                    solved.push(s);
+                    continue;
+                }
+                let proved = (t >= proved_lo && t <= proved_hi).then_some((&forms, &proof.sides));
+                match self.section_rows(k, t, z, h, solved.last(), proved)? {
                     Ok((row, s)) => {
+                        if ramp.is_some() {
+                            self.ramp_sagitta(k, &s, h)?;
+                        }
                         rows.push(row);
                         roots.push(s.root);
                         solved.push(s);
@@ -2218,12 +3392,14 @@ impl FootBlend {
                     Err(miss) => return Err(self.refusal(k, miss, &[[a, b]], legs)?),
                 }
             }
-            // the net certified where its feet's series are enclosed; else the net through the
-            // rows, sampled
-            let certified = if sagitta == 0.0 {
-                self.chord_net(k, legs, &solved, tol)?
-            } else {
-                self.arc_net(k, legs, &solved, sagitta, tol)?
+            weigh_tips(&mut rows)?;
+            // the net certified where the segment has no shaped end (its net parameter is the
+            // leader's, its legs and sagitta the weld's) and its feet's series are enclosed;
+            // else the net through the rows, sampled
+            let certified = match ramp {
+                Some(_) => Chord::NotEnclosed,
+                None if sagitta == 0.0 => self.chord_net(k, legs, &solved, tol)?,
+                None => self.arc_net(k, legs, &solved, sagitta, tol)?,
             };
             let (face, feet, bound) = match certified {
                 Chord::Net(face, feet, bound) => (face, feet, Some(bound)),
@@ -2233,32 +3409,40 @@ impl FootBlend {
                     continue;
                 }
                 Chord::NotEnclosed => {
-                    let (face, feet) = net_through_rows(&stations, &rows, sagitta)?;
+                    let (face, feet) = net_through_rows(&params, &rows, sagitta)?;
                     (face, feet, None)
                 }
             };
+            // the root's curve in the leader's own parameter (in the angle it would stand still
+            // at a rounded end's tip)
             let root = through_at(&roots, &stations)?;
-            // sampled, not proved: at the midpoint between each two stations, the root, and
-            // where the net is not certified the feet and the section's middle
+            // sampled, not proved: at the midpoint between each two stations (in the net's
+            // parameter), the root, and where the net is not certified the feet and the
+            // section's middle
             worst = bound.unwrap_or(0.0);
-            for (j, pair) in stations.windows(2).enumerate() {
+            for (j, pair) in params.windows(2).enumerate() {
                 let &[lo, hi] = pair else { continue };
-                let t = 0.5 * (lo + hi);
-                let proved = (&forms, &proof.sides);
-                let made = self.section_rows(k, t, legs, sagitta, solved.get(j), proved)?;
+                let u = 0.5 * (lo + hi);
+                let t = station_of(u);
+                let (z, h) = scaled(t);
+                let proved = (t >= proved_lo && t <= proved_hi).then_some((&forms, &proof.sides));
+                let made = self.section_rows(k, t, z, h, solved.get(j), proved)?;
                 let (row, s) = match made {
                     Ok(made) => made,
                     Err(miss) => {
                         return Err(self.refusal(k, miss, &[[a, b]], legs)?);
                     }
                 };
+                if ramp.is_some() {
+                    self.ramp_sagitta(k, &s, h)?;
+                }
                 let (Some(&first), Some(&last)) = (row.0.first(), row.0.last()) else {
                     continue;
                 };
-                let middle = section_middle(&row.0, sagitta);
+                let middle = section_middle(&row.0, h);
                 if bound.is_none() {
                     for (v, want) in [(0.0, first), (0.5, middle), (1.0, last)] {
-                        let got = face.evaluate_point(Point2::new(t, v))?;
+                        let got = face.evaluate_point(Point2::new(u, v))?;
                         worst = worst.max(got.distance(want));
                     }
                 }
@@ -2288,6 +3472,104 @@ impl FootBlend {
                 rounds: REFINEMENTS,
             },
         ))
+    }
+
+    /// Whether the joint runs straight between two planes, read from the blend's own parts:
+    /// both supports planes and the leader's control points on one line, to rounding. The
+    /// edge's reading ([`FootBlend::of_edge`], which keeps the wedge) says so only where this
+    /// does; a definition's blend ([`FootBlendDefinition::blend`]) has no edge to read, so
+    /// what a build and its rebuild have to decide alike is decided from here.
+    ///
+    /// # Errors
+    ///
+    /// Those of reading the leader's control points.
+    fn straight_between_planes(&self) -> Result<bool> {
+        let flat = |side: &FootSide| {
+            matches!(
+                side.surface.geometry().kind(),
+                crate::surface::surface::p2::SurfaceKind::Plane(_)
+            )
+        };
+        if !self.sides.iter().all(flat) {
+            return Ok(false);
+        }
+        let (points, _) = self.leader.control_polygon()?;
+        let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+            return Ok(false);
+        };
+        let run = last - first;
+        let length = run.length();
+        if length <= 0.0 {
+            return Ok(false);
+        }
+        let dir = run * (1.0 / length);
+        // a control point off the line by rounding only: a few ulps of the leader's length
+        let slack = 1e-12 * (1.0 + length);
+        Ok(points.iter().all(|&p| {
+            let v = p - first;
+            (v - dir * v.dot(dir)).length() <= slack
+        }))
+    }
+
+    /// Refuses a shaped end's section at the station `s` whose sagitta `sagitta` (the weld's,
+    /// scaled with the section) is not below the station's bound
+    /// ([`FootBlend::station_bound`]). Sampled, at the end's stations and between them, as the
+    /// end's net is: the bound proved over the span ([`FootBlend::sagitta_within`]) is the
+    /// full section's, and a section at smaller legs has its own on a curved support.
+    /// On a straight joint between two planes nothing is read: the bound is the legs' times a
+    /// number of the wedge alone, so the scaled sagitta is below the scaled section's bound
+    /// wherever the weld's is below the full section's, which the span's check has shown (the
+    /// planar bead's own size; a station's bound in floats could miss it by a last place).
+    /// That joint is known from the blend's own parts
+    /// ([`FootBlend::straight_between_planes`]), so a definition's rebuild, whose blend keeps
+    /// no wedge, skips the station's bound where its build did: read there, a convex sagitta
+    /// between the overhang bound and the planar bead's would build and then not rebuild.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::blend::fillet_executive::NoRoomReason::BeadCutsFace`] at the station's root,
+    /// with no size; those of [`FootBlend::station_bound`].
+    fn ramp_sagitta(&self, k: &Kernel, s: &FootStation, sagitta: f64) -> Result<()> {
+        if self.planar.is_some() || self.straight_between_planes()? {
+            return Ok(());
+        }
+        if sagitta != 0.0 && sagitta.abs() >= self.station_bound(k, s, sagitta)? {
+            return Err(self
+                .miss_error(
+                    Miss::Cuts {
+                        t: s.t,
+                        root: s.root,
+                    },
+                    None,
+                )
+                .into_error());
+        }
+        Ok(())
+    }
+
+    /// The station at a tip, `t`: the root, both feet on it, its parameters on each support
+    /// (near `near`'s).
+    ///
+    /// # Errors
+    ///
+    /// A defect where the root does not drop onto a support; those of the evaluations.
+    fn tip_station(&self, k: &Kernel, t: f64, near: Option<&FootStation>) -> Result<FootStation> {
+        let (root, tangent) = self.root_at(k, t)?;
+        let mut root_uv = [Point2::new(0.0, 0.0); 2];
+        for (i, (side, uv)) in self.sides.iter().zip(root_uv.iter_mut()).enumerate() {
+            let domain = side.surface.natural_uv_domain_with_nurb(k)?;
+            let guess = near.and_then(|s| s.root_uv.get(i).copied());
+            *uv = dropped(k, &side.surface, &domain, root, guess)?
+                .ok_or_else(|| defect("dropping a tip's root onto its support found no parameter, though the leader runs on that support"))?;
+        }
+        Ok(FootStation {
+            t,
+            root,
+            tangent,
+            feet: [root; 2],
+            uv: root_uv,
+            root_uv,
+        })
     }
 
     /// The refusal of `miss`, met in the segments `segments` with the legs `legs`: where it is
@@ -2364,7 +3646,9 @@ impl FootBlend {
     }
 
     /// One station's section as control rows across, and the station, its feet solved from
-    /// the segment's proved pieces `proved` ([`FootBlend::proved_station`]): the chord's two
+    /// the segment's proved pieces `proved` ([`FootBlend::proved_station`]), or searched
+    /// where there are none ([`FootBlend::try_station`]: a shaped end's zone nearer its tip
+    /// than its proof reaches, and the section a zone's length is read from): the chord's two
     /// feet (weights 1), or the arc's five rows of [`BeadArc::rows`] with their weights; or
     /// the miss: a foot not found. The sagitta is not read against its bound here: a span's is
     /// below the bound at every parameter before its stations are made
@@ -2378,10 +3662,14 @@ impl FootBlend {
         legs: [f64; 2],
         sagitta: f64,
         near: Option<&FootStation>,
-        proved: ProvedFeet<'_>,
+        proved: Option<ProvedFeet<'_>>,
     ) -> Result<std::result::Result<(SectionRow, FootStation), Miss>> {
         use crate::surface::procedural_blend::bead::BeadArc;
-        let s = match self.proved_station(k, t, legs, proved, near)? {
+        let made = match proved {
+            Some(proved) => self.proved_station(k, t, legs, proved, near)?,
+            None => self.try_station(k, t, legs, near)?,
+        };
+        let s = match made {
             Ok(s) => s,
             Err(miss) => return Ok(Err(miss)),
         };
@@ -2444,6 +3732,31 @@ fn section_middle(row: &[Point3], sagitta: f64) -> Point3 {
     } else {
         row.get(2).copied().unwrap_or(Point3::ZERO)
     }
+}
+
+/// Gives each tip's row (left with no weights: the root repeated) the weights of the row next
+/// to it, so the net's weights stay the arc's along the zone.
+///
+/// # Errors
+///
+/// A defect where every row is a tip's.
+fn weigh_tips(rows: &mut [SectionRow]) -> Result<()> {
+    let weights: Vec<Option<Vec<f64>>> = (0..rows.len())
+        .map(|i| {
+            let near = [i.checked_add(1), i.checked_sub(1)];
+            near.into_iter()
+                .flatten()
+                .filter_map(|j| rows.get(j))
+                .find(|r| !r.1.is_empty())
+                .map(|r| r.1.clone())
+        })
+        .collect();
+    for (row, w) in rows.iter_mut().zip(weights) {
+        if row.1.is_empty() {
+            row.1 = w.ok_or_else(|| defect("a tip's row found no neighbouring row's weights, though a span holds full stations beside its tips"))?;
+        }
+    }
+    Ok(())
 }
 
 /// The rational net through the section rows at `stations`: each row's control points in
@@ -2545,6 +3858,8 @@ pub struct SectionFace {
     pub face: FaceId,
     /// The leader's parameters it runs over.
     pub interval: [f64; 2],
+    /// Its leg law, where it is a shaped end's zone.
+    pub ramp: Option<FootRamp>,
 }
 
 impl FootBlend {
@@ -2562,7 +3877,8 @@ impl FootBlend {
         let mut body = Brep::new_with_infinite_region()?;
         body.set_editing_enabled(true);
         let (lo, hi) = (self.interval.min(), self.interval.max());
-        let made = match self.add_span(k, &mut body, legs, sagitta, tol, [lo, hi]) {
+        let ends = [BeadEnd::Square; 2];
+        let made = match self.add_span(k, &mut body, legs, sagitta, tol, [lo, hi], ends) {
             Ok(made) => made,
             // a refusal's size over all of the joint, not the failed segment's alone
             Err(refused) => return Err(self.fit_over(k, legs, sagitta, &[], refused)?),
@@ -2572,7 +3888,7 @@ impl FootBlend {
             legs,
             sagitta,
             spans: vec![[lo, hi]],
-            ends: [BeadEnd::Square; 2],
+            ends,
             tol,
         };
         self.define_faces(&mut body, &made, &weld)?;
@@ -2581,15 +3897,19 @@ impl FootBlend {
 
     /// The faces of one span `span` of the leader (inside its interval) added to `body`
     /// unstitched (several beads and spans go into one body before it is closed with
-    /// [`close_bead_body`]): the section face and the two strips per segment, and square end
-    /// caps in the stations' planes at the span's ends, unless the span is the whole of a
-    /// closed joint (built in four (`CLOSED_SEGMENTS`) segments, no caps). The section faces added,
-    /// with their pieces of the leader.
+    /// [`close_bead_body`]): the section face and the two strips per segment, and at the
+    /// span's start and end the shape `ends`: a square end's planar cap in the station's
+    /// plane, or a shaped end's zone ([`FootRamp`]), its own segment, whose section shrinks to
+    /// the root at the tip (no cap: the faces close on the tip's point). A span that is the
+    /// whole of a closed joint has no ends (built in four (`CLOSED_SEGMENTS`) segments). The
+    /// section faces added, with their pieces of the leader and their leg laws.
     ///
     /// # Errors
     ///
-    /// Native invalid input for a span not inside the interval; those of
+    /// Native invalid input for a span not inside the interval, or too short for its shaped
+    /// ends (a taper's zone is the bead's height, a rounded end's its reach); those of
     /// [`Self::section_face`] and of the curves and faces.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_span(
         &self,
         k: &mut Kernel,
@@ -2598,8 +3918,9 @@ impl FootBlend {
         sagitta: f64,
         tol: f64,
         span: [f64; 2],
+        ends: [BeadEnd; 2],
     ) -> Result<Vec<SectionFace>> {
-        self.add_span_capped(k, body, legs, sagitta, tol, span, [true; 2])
+        self.add_span_capped(k, body, legs, sagitta, tol, span, ends, [true; 2])
     }
 
     /// [`FootBlend::add_span`] with the square end cap at the span's start (`caps[0]`) and at
@@ -2620,6 +3941,7 @@ impl FootBlend {
         sagitta: f64,
         tol: f64,
         span: [f64; 2],
+        ends: [BeadEnd; 2],
         caps: [bool; 2],
     ) -> Result<Vec<SectionFace>> {
         use crate::blend::fillet_cliff_overflow::{face_of_loop, LoopCurve};
@@ -2638,16 +3960,22 @@ impl FootBlend {
         // the arc below its bound at every parameter of the span, before a station is made
         self.sagitta_within(k, legs, sagitta, span)?;
         let (cuts, ring) = self.cuts(span);
-        let within: Vec<[f64; 2]> = cuts
-            .iter()
-            .zip(cuts.iter().skip(1))
-            .map(|(&a, &b)| [a, b])
-            .collect();
+        // the segments: (from, to, leg law), in order along the span: a closed joint's
+        // quarters, or an open span's shaped ends' zones and the rest between
+        let segments: Vec<(f64, f64, Option<FootRamp>)> = if ring {
+            cuts.iter()
+                .zip(cuts.iter().skip(1))
+                .map(|(&a, &b)| (a, b, None))
+                .collect()
+        } else {
+            self.span_segments(k, legs, sagitta, [lo, hi], ends)?
+        };
+        let within: Vec<[f64; 2]> = segments.iter().map(|&(a, b, _)| [a, b]).collect();
         // each segment's net first: its feet are proved before anything of it is made
         // ([`FootBlend::segment`]), so a leg too large is refused by the proof
         let mut nets = Vec::new();
-        for &[a, b] in &within {
-            nets.push(self.segment(k, legs, sagitta, tol, a, b)?);
+        for &(a, b, ramp) in &segments {
+            nets.push(self.segment(k, legs, sagitta, tol, a, b, ramp)?);
         }
         let same = |curve: &BSplineCurve| LoopCurve {
             curve: Curve::from(curve.clone()),
@@ -2657,26 +3985,46 @@ impl FootBlend {
             curve: Curve::from(curve.clone()),
             orient: OrientType::Opposite,
         };
-        // the cuts' rungs (one per support) and sections, shared by the faces either side
-        let mut rungs: Vec<[BSplineCurve; 2]> = Vec::new();
-        let mut sections: Vec<BSplineCurve> = Vec::new();
+        // the cuts between and at the ends of the segments: their rungs (one per support) and
+        // sections, shared by the faces either side; none at a tip
+        let mut stops: Vec<(f64, bool)> = Vec::new();
+        for (j, &(from, to, ramp)) in segments.iter().enumerate() {
+            let tip = |t: f64| ramp.is_some_and(|r| r.tip == t);
+            if j == 0 {
+                stops.push((from, tip(from)));
+            }
+            stops.push((to, tip(to)));
+        }
+        let mut rungs: Vec<Option<[BSplineCurve; 2]>> = Vec::new();
+        let mut sections: Vec<Option<BSplineCurve>> = Vec::new();
         let forms = self.proof_forms(k)?;
-        for (j, &t) in cuts.iter().enumerate() {
+        let plain = |j: usize| segments.get(j).is_some_and(|s| s.2.is_none());
+        for (j, &(t, tip)) in stops.iter().enumerate() {
+            if tip {
+                rungs.push(None);
+                sections.push(None);
+                continue;
+            }
             // a cut's feet from the pieces of the segment that starts there (the last cut's
-            // from the segment that ends there)
-            let Some(net) = nets.get(j).or_else(|| nets.last()) else {
+            // from the segment that ends there); beside a shaped end's zone from the segment
+            // that is not the zone, where there is one (a zone's pieces are proved without
+            // their chains)
+            let pick = match j.checked_sub(1) {
+                Some(before) if j >= nets.len() || (!plain(j) && plain(before)) => before,
+                _ => j,
+            };
+            let Some(net) = nets.get(pick) else {
                 return Err(defect(
                     "a span had no segment, though at least one is built for every span",
                 ));
             };
             let proved = (&forms, &net.proof.sides);
             let (r1, r2, section) = self.cut_curves(k, t, legs, sagitta, &within, proved)?;
-            rungs.push([r1, r2]);
-            sections.push(section);
+            rungs.push(Some([r1, r2]));
+            sections.push(Some(section));
         }
         let mut made = Vec::new();
-        for (j, pair) in cuts.windows(2).enumerate() {
-            let &[a, b] = pair else { continue };
+        for (j, &(a, b, ramp)) in segments.iter().enumerate() {
             let (Some(seg), Some(ra), Some(rb), Some(sa), Some(sb)) = (
                 nets.get(j),
                 rungs.get(j),
@@ -2690,39 +4038,40 @@ impl FootBlend {
             };
             let [f1, f2] = &seg.feet;
             // the section face: foot 1 along, the far section, foot 2 back, the near section
-            let face = face_of_loop(
-                k,
-                body,
-                Surface::from(seg.face.clone()),
-                vec![same(f1), same(sb), opposite(f2), opposite(sa)],
-            )?;
+            // (a tip's section is its point: left out)
+            let mut lp = vec![same(f1)];
+            lp.extend(sb.as_ref().map(same));
+            lp.push(opposite(f2));
+            lp.extend(sa.as_ref().map(opposite));
+            let face = face_of_loop(k, body, Surface::from(seg.face.clone()), lp)?;
             made.push(SectionFace {
                 face,
                 interval: [a, b],
+                ramp,
             });
             // the strips: the root along, the far rung out, the foot back, the near rung in
             for (i, (side, foot)) in self.sides.iter().zip([f1, f2]).enumerate() {
-                let (Some(near), Some(far), Some(&start)) =
-                    (ra.get(i), rb.get(i), seg.start_uv.get(i))
-                else {
+                let Some(&start) = seg.start_uv.get(i) else {
                     continue;
                 };
-                strip_face(
-                    k,
-                    body,
-                    side.surface.clone(),
-                    vec![same(&seg.root), same(far), opposite(foot), opposite(near)],
-                    start,
-                )?;
+                let near = ra.as_ref().and_then(|r| r.get(i));
+                let far = rb.as_ref().and_then(|r| r.get(i));
+                let mut lp = vec![same(&seg.root)];
+                lp.extend(far.map(same));
+                lp.push(opposite(foot));
+                lp.extend(near.map(opposite));
+                strip_face(k, body, side.surface.clone(), lp, start)?;
             }
         }
         // the square end caps of an open span, in the stations' planes, where asked
         if !ring {
-            for ((end, t), capped) in [(0_usize, lo), (cuts.len() - 1, hi)].into_iter().zip(caps) {
+            for ((end, t), capped) in [(0_usize, lo), (stops.len() - 1, hi)].into_iter().zip(caps) {
                 if !capped {
                     continue;
                 }
-                let (Some([r1, r2]), Some(section)) = (rungs.get(end), sections.get(end)) else {
+                let (Some(Some([r1, r2])), Some(Some(section))) =
+                    (rungs.get(end), sections.get(end))
+                else {
                     continue;
                 };
                 let (root, tangent) = self.root_at(k, t)?;
@@ -2731,6 +4080,122 @@ impl FootBlend {
             }
         }
         Ok(made)
+    }
+
+    /// An open span's segments `(from, to, leg law)` in order: a shaped end's zone at each end
+    /// that has one ([`FootRamp`], its length by arc length: the bead's height for a taper, its
+    /// reach for a rounded end, both read at that end's whole section), and the rest between.
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a span shorter than its ends' zones; those of the lengths and
+    /// the end sections.
+    fn span_segments(
+        &self,
+        k: &Kernel,
+        legs: [f64; 2],
+        sagitta: f64,
+        span: [f64; 2],
+        ends: [BeadEnd; 2],
+    ) -> Result<Vec<(f64, f64, Option<FootRamp>)>> {
+        let [lo, hi] = span;
+        if ends == [BeadEnd::Square; 2] {
+            return Ok(vec![(lo, hi, None)]);
+        }
+        let length = self
+            .curve
+            .length(k, &Extent1d::from_min_max(lo, hi), 1e-12)?;
+        let [start, end] = ends;
+        let zone = |t: f64, shape: BeadEnd| -> Result<f64> {
+            if shape == BeadEnd::Square {
+                return Ok(0.0);
+            }
+            let (height, reach) = self.section_size(k, t, legs, sagitta, span)?;
+            Ok(if shape == BeadEnd::Taper {
+                height
+            } else {
+                reach
+            })
+        };
+        let (zs, ze) = (zone(lo, start)?, zone(hi, end)?);
+        if zs + ze > length * (1.0 + 1e-12) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a span shorter than its two ends need (a bead height tapered, a bead reach rounded, at each)",
+            ));
+        }
+        let at = |d: f64| -> Result<f64> {
+            if d <= 0.0 {
+                return Ok(lo);
+            }
+            if d >= length {
+                return Ok(hi);
+            }
+            let found = self.curve.find_parameter_at_arc_length(k, lo, d)?;
+            if !found.converged || found.past_end {
+                return Err(defect("the arc-length search along the leader did not converge or ran past its end for a length inside the span"));
+            }
+            Ok(found.end_param.max(lo).min(hi))
+        };
+        let (m0, m1) = (at(zs)?, at(length - ze)?);
+        let mut out = Vec::with_capacity(3);
+        if start != BeadEnd::Square {
+            out.push((
+                lo,
+                m0,
+                Some(FootRamp {
+                    full: m0,
+                    tip: lo,
+                    shape: start,
+                }),
+            ));
+        }
+        if m1 - m0 > 1e-9 * (hi - lo) {
+            out.push((m0, m1, None));
+        }
+        if end != BeadEnd::Square {
+            out.push((
+                m1,
+                hi,
+                Some(FootRamp {
+                    full: m1,
+                    tip: hi,
+                    shape: end,
+                }),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// How high the whole section at `t` stands from the root (along the direction to the
+    /// chord's middle) and how far it reaches from it: the most over 65 points of the section
+    /// (sampled; it sets a zone's length, not a bound).
+    ///
+    /// # Errors
+    ///
+    /// The refusals of the station; those of the section.
+    fn section_size(
+        &self,
+        k: &Kernel,
+        t: f64,
+        legs: [f64; 2],
+        sagitta: f64,
+        span: [f64; 2],
+    ) -> Result<(f64, f64)> {
+        let ((row, weights), s) = match self.section_rows(k, t, legs, sagitta, None, None)? {
+            Ok(made) => made,
+            Err(miss) => return Err(self.refusal(k, miss, &[span], legs)?),
+        };
+        let section = section_curve(&row, &weights, sagitta)?;
+        let [a, b] = s.feet;
+        let up = ((a + (b - a) * 0.5) - s.root).unitize()?;
+        let (mut height, mut reach) = (0.0_f64, 0.0_f64);
+        for i in 0..=64 {
+            let p = section.evaluate_point(f64::from(i) / 64.0)?;
+            height = height.max((p - s.root).dot(up));
+            reach = reach.max(p.distance(s.root));
+        }
+        Ok((height, reach))
     }
 
     /// Gives each of the section faces `made` of `body` its definition: this blend with the
@@ -2756,6 +4221,7 @@ impl FootBlend {
                 sagitta: weld.sagitta,
                 spans: weld.spans.clone(),
                 ends: weld.ends,
+                ramp: m.ramp,
                 tol: weld.tol,
                 motions: Vec::new(),
             };
@@ -2768,6 +4234,33 @@ impl FootBlend {
                 .set_foot_blend_definition(definition);
         }
         Ok(())
+    }
+
+    /// The section between the feet at the leader's parameter `t` (the chord, or the arc),
+    /// its feet a search's there, not a proof's pieces': the end section an outside corner's
+    /// wrap-around turns (`weld_bead`'s corners), beside a bead whose own end is cut from
+    /// its proved feet ([`FootBlend::cut_curves`]).
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::station`]; those of the curve. The sagitta is not read
+    /// against its bound here ([`FootBlend::section_rows`]).
+    pub(crate) fn end_section(
+        &self,
+        k: &Kernel,
+        t: f64,
+        legs: [f64; 2],
+        sagitta: f64,
+    ) -> Result<BSplineCurve> {
+        let made = self.section_rows(k, t, legs, sagitta, None, None)?;
+        let (row, weights) = match made {
+            Ok((section, _)) => section,
+            Err(miss) => {
+                let whole = [[self.interval.min(), self.interval.max()]];
+                return Err(self.refusal(k, miss, &whole, legs)?);
+            }
+        };
+        section_curve(&row, &weights, sagitta)
     }
 
     /// At the leader's parameter `t`: each support's rung (its section by the station's plane
@@ -2790,8 +4283,7 @@ impl FootBlend {
         within: &[[f64; 2]],
         proved: ProvedFeet<'_>,
     ) -> Result<(BSplineCurve, BSplineCurve, BSplineCurve)> {
-        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
-        let made = self.section_rows(k, t, legs, sagitta, None, proved)?;
+        let made = self.section_rows(k, t, legs, sagitta, None, Some(proved))?;
         let ((row, weights), full) = match made {
             Ok(made) => made,
             Err(miss) => return Err(self.refusal(k, miss, within, legs)?),
@@ -2843,24 +4335,36 @@ impl FootBlend {
             }
             count *= 2;
         };
-        let (degree, mults, knots): (usize, &[usize], &[f64]) = if sagitta == 0.0 {
-            (1, &[2, 2], &[0.0, 1.0])
-        } else {
-            (2, &[3, 2, 3], &[0.0, 0.5, 1.0])
-        };
-        let section = BSplineCurve::create_canonical(&CanonicalData {
-            dim: 3,
-            degree,
-            control_points: &row,
-            form: BSplineCurveForm::Unspecified,
-            knot_multiplicities: mults,
-            knots,
-            knot_type: KnotType::Unspecified,
-            weights: if sagitta == 0.0 { None } else { Some(&weights) },
-            trim: None,
-        })?;
-        Ok((r1, r2, section))
+        Ok((r1, r2, section_curve(&row, &weights, sagitta)?))
     }
+}
+
+/// A station's section as a curve from foot 1 to foot 2: the chord (`sagitta` 0), or the arc
+/// as a rational quadratic with [`BeadArc::rows`]' points and weights.
+///
+/// [`BeadArc::rows`]: crate::surface::procedural_blend::bead::BeadArc::rows
+///
+/// # Errors
+///
+/// Those of the curve.
+fn section_curve(row: &[Point3], weights: &[f64], sagitta: f64) -> Result<BSplineCurve> {
+    use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+    let (degree, mults, knots): (usize, &[usize], &[f64]) = if sagitta == 0.0 {
+        (1, &[2, 2], &[0.0, 1.0])
+    } else {
+        (2, &[3, 2, 3], &[0.0, 0.5, 1.0])
+    };
+    BSplineCurve::create_canonical(&CanonicalData {
+        dim: 3,
+        degree,
+        control_points: row,
+        form: BSplineCurveForm::Unspecified,
+        knot_multiplicities: mults,
+        knots,
+        knot_type: KnotType::Unspecified,
+        weights: if sagitta == 0.0 { None } else { Some(weights) },
+        trim: None,
+    })
 }
 
 /// The largest distance from `rung` to `surface` at `samples` points spread evenly over the
@@ -3101,12 +4605,155 @@ pub struct BeadWeld {
     pub tol: f64,
 }
 
+/// A shaped end's leg law (#15129): over the leader's parameters from `full` (the whole
+/// section) to `tip` (the root alone), the legs and the sagitta are the weld's times
+/// [`FootRamp::share`]. `x`, the fraction of the zone's parameters from the tip, runs from 0 at
+/// the tip to 1 at `full`; a taper's share is `x`, a rounded end's `sin(theta)` with
+/// `x = 1 - cos(theta)`. The zone is set by arc length where the bead is made (a taper's as
+/// long as the bead is high, a rounded end's one bead reach), and kept as these parameters.
+/// The zone's net runs over its piece, in the leader's parameter for a taper and evenly in the
+/// angle for a rounded end ([`FootRamp::station_of`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FootRamp {
+    /// Where the whole section stands: the zone's other end from the tip.
+    pub full: f64,
+    /// Where the bead ends in a point on the root.
+    pub tip: f64,
+    /// The shape: [`BeadEnd::Taper`] or [`BeadEnd::Round`].
+    pub shape: BeadEnd,
+}
+
+impl FootRamp {
+    /// The fraction of the zone's parameters from the tip to `t`, clamped to `0..=1`.
+    fn x(&self, t: f64) -> f64 {
+        let length = self.full - self.tip;
+        if length == 0.0 {
+            return 1.0;
+        }
+        ((t - self.tip) / length).clamp(0.0, 1.0)
+    }
+
+    /// The share of the weld's legs and sagitta at the leader's parameter `t`: 0 at the tip, 1
+    /// at `full` and past it.
+    #[must_use]
+    pub fn share(&self, t: f64) -> f64 {
+        let x = self.x(t);
+        match self.shape {
+            BeadEnd::Square => 1.0,
+            BeadEnd::Taper => x,
+            BeadEnd::Round => (x * (2.0 - x)).max(0.0).sqrt(),
+        }
+    }
+
+    /// The leader's parameter where the zone's net stands at its own parameter `u` (over the
+    /// zone's piece): `u` itself for a taper; for a rounded end the net runs evenly in the
+    /// angle, `u` from the tip at `theta = (pi / 2) (u - tip) / (full - tip)`, so its curves
+    /// follow `sin(theta)` and `1 - cos(theta)`, smooth to the tip (in the leader's parameter
+    /// the toe would move as the square root of the distance from it).
+    #[must_use]
+    pub fn station_of(&self, u: f64) -> f64 {
+        let length = self.full - self.tip;
+        if self.shape != BeadEnd::Round || length == 0.0 {
+            return u;
+        }
+        let s = ((u - self.tip) / length).clamp(0.0, 1.0);
+        if s >= 1.0 {
+            return self.full;
+        }
+        if s <= 0.0 {
+            return self.tip;
+        }
+        self.tip + length * (1.0 - det::cos(0.5 * core::f64::consts::PI * s))
+    }
+
+    /// The zone's `n + 1` stations `(u, t)`, ascending: the net's parameter evenly over the
+    /// piece, the leader's where it stands ([`Self::station_of`]).
+    fn stations(&self, n: usize) -> Vec<(f64, f64)> {
+        let n = n.max(1);
+        let [lo, hi] = self.piece();
+        (0..=n)
+            .map(|i| {
+                let u = if i == n {
+                    hi
+                } else {
+                    lo + (hi - lo) * i as f64 / n as f64
+                };
+                (u, self.station_of(u))
+            })
+            .collect()
+    }
+
+    /// The zone's parameters, ascending.
+    fn piece(&self) -> [f64; 2] {
+        [self.full.min(self.tip), self.full.max(self.tip)]
+    }
+
+    /// The leader's parameter at which the share is `q` (taken between 0 and 1): the inverse
+    /// of [`Self::share`].
+    fn at_share(&self, q: f64) -> f64 {
+        let q = q.clamp(0.0, 1.0);
+        let x = match self.shape {
+            BeadEnd::Square => 0.0,
+            BeadEnd::Taper => q,
+            BeadEnd::Round => 1.0 - (1.0 - q * q).max(0.0).sqrt(),
+        };
+        self.tip + (self.full - self.tip) * x
+    }
+}
+
+/// The legs along a segment of the leader: the weld's `legs` at every parameter, or in a
+/// shaped end's zone (`ramp`) the weld's times the zone's share there ([`FootRamp::share`]).
+/// What the feet's proof takes ([`FootBlend::prove_law`]), so a zone is proved by the same
+/// proof as the rest of a span.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LegLaw {
+    legs: [f64; 2],
+    ramp: Option<FootRamp>,
+}
+
+impl LegLaw {
+    /// The same legs at every parameter.
+    const fn whole(legs: [f64; 2]) -> Self {
+        Self { legs, ramp: None }
+    }
+
+    /// The legs at the leader's parameter `t`.
+    fn at(&self, t: f64) -> [f64; 2] {
+        match self.ramp {
+            Some(r) => {
+                let share = r.share(t);
+                self.legs.map(|z| z * share)
+            }
+            None => self.legs,
+        }
+    }
+
+    /// Support `i`'s leg at `t`, or `None` where `i` is not one of the two.
+    fn leg(&self, i: usize, t: f64) -> Option<f64> {
+        self.at(t).get(i).copied()
+    }
+
+    /// The part of the segment `segment` the feet are proved over: all of it, or of a shaped
+    /// end's zone the part from its whole section to where the legs have fallen to
+    /// [`PROOF_LEG_SHARE`] of the weld's. Nearer the tip the feet close on the root and the
+    /// proof's pieces, a share of the leg, on nothing: that last part of a zone is sampled,
+    /// not proved.
+    fn proved(&self, segment: [f64; 2]) -> [f64; 2] {
+        let Some(r) = self.ramp else {
+            return segment;
+        };
+        let edge = r.at_share(PROOF_LEG_SHARE);
+        [r.full.min(edge), r.full.max(edge)]
+    }
+}
+
 /// A foot blend's section face's definition (#15129), kept on its net: the supports by value
 /// and their sides, the leader (the joint edge's curve as its B-spline form) and the face's
-/// piece of it, the legs, the sagitta, the weld's spans and end shapes, the fit tolerance,
-/// and the motions the net took since it was made, in order. The net is
-/// [`FootBlend::section_face`] of the piece made from these, then each motion. No part is
-/// read: the sides stand in for the faces' directions off the edge.
+/// piece of it, the legs, the sagitta, the weld's spans and end shapes, the face's leg law
+/// where it is a shaped end's zone ([`FootRamp`]), the fit tolerance, and the motions the net
+/// took since it was made, in order. The net is [`FootBlend::section_face`] of the piece made
+/// from these (under its leg law), then each motion. No part is read: the sides stand in for
+/// the faces' directions off the edge.
 #[derive(Debug, Clone)]
 pub struct FootBlendDefinition {
     supports: [Surface; 2],
@@ -3117,6 +4764,7 @@ pub struct FootBlendDefinition {
     sagitta: f64,
     spans: Vec<[f64; 2]>,
     ends: [BeadEnd; 2],
+    ramp: Option<FootRamp>,
     tol: f64,
     motions: Vec<Motion>,
 }
@@ -3140,6 +4788,8 @@ pub struct FootBlendParts {
     pub spans: Vec<[f64; 2]>,
     /// The end shape at each span's start and end.
     pub ends: [BeadEnd; 2],
+    /// The face's leg law, where it is a shaped end's zone (its piece is the zone).
+    pub ramp: Option<FootRamp>,
     /// The fit tolerance.
     pub tol: f64,
     /// The motions, in order.
@@ -3161,6 +4811,7 @@ impl FootBlendDefinition {
             sagitta: parts.sagitta,
             spans: parts.spans,
             ends: parts.ends,
+            ramp: parts.ramp,
             tol: parts.tol,
             motions: parts.motions,
         }
@@ -3178,6 +4829,7 @@ impl FootBlendDefinition {
             sagitta: self.sagitta,
             spans: self.spans.clone(),
             ends: self.ends,
+            ramp: self.ramp,
             tol: self.tol,
             motions: self.motions.clone(),
         }
@@ -3218,6 +4870,12 @@ impl FootBlendDefinition {
     #[must_use]
     pub const fn interval(&self) -> [f64; 2] {
         self.interval
+    }
+
+    /// The face's leg law, where it is a shaped end's zone.
+    #[must_use]
+    pub const fn ramp(&self) -> Option<FootRamp> {
+        self.ramp
     }
 
     /// The net's distance from the definition it states: the fit tolerance, checked at the
@@ -3265,7 +4923,7 @@ impl FootBlendDefinition {
         let [a, b] = self.interval;
         let mut net = self
             .blend()?
-            .segment(k, self.legs, self.sagitta, self.tol, a, b)?
+            .segment(k, self.legs, self.sagitta, self.tol, a, b, self.ramp)?
             .face;
         for m in &self.motions {
             net.transform(&m.rotate_n_move, m.scale)?;
@@ -3432,7 +5090,7 @@ fn net_in_plane(net: &BSplineSurface, plane: &crate::surface::plane::Plane, eps:
 mod tests {
     use super::{
         foot_on_cell, least_bound, on_rim, part_bound, toe_bound_over, wrapped, ArcBound,
-        BoundPiece, BoundSide, Ft, PiecePath,
+        BoundPiece, BoundSide, Ft, PiecePath, StripCover,
     };
     use crate::blend::fillet_section::certificate::NurbsCurve;
     use crate::blend::fillet_section::interval::Ivl;
@@ -3441,6 +5099,57 @@ mod tests {
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Point2;
     use crate::math::det;
+
+    /// The strip's enclosure clears an edge's points only where they lie farther than the pad
+    /// (the edge's and the face's tolerances) and the form's distance from the support
+    /// outside every box over their stations, and never where no box is over them: one box
+    /// `[0, 1]^3` over the stations `[0, 1]`, pad `1e-3`, a point past its face at `x = 1`.
+    #[test]
+    fn the_strip_s_enclosure_clears_a_point_only_past_the_pad() {
+        let unit = Ivl::new(0.0, 1.0);
+        let cover = |widen: f64| StripCover {
+            boxes: vec![(
+                [0.0, 1.0],
+                V3 {
+                    x: unit,
+                    y: unit,
+                    z: unit,
+                },
+            )],
+            widen,
+        };
+        let at = |x: f64| V3 {
+            x: Ivl::new(x, x),
+            y: Ivl::new(0.5, 0.5),
+            z: Ivl::new(0.5, 0.5),
+        };
+        let (pad, ts) = (1e-3, Ivl::new(0.25, 0.5));
+        assert!(
+            !cover(0.0).clears(at(1.0 + 0.5 * pad), ts, pad),
+            "within the pad"
+        );
+        assert!(
+            cover(0.0).clears(at(1.0 + 2.0 * pad), ts, pad),
+            "past the pad"
+        );
+        assert!(
+            !cover(0.0).clears(at(1.0 + 2.0 * pad), ts, 3.0 * pad),
+            "a wider pad"
+        );
+        assert!(
+            !cover(2.0 * pad).clears(at(1.0 + 2.0 * pad), ts, pad),
+            "the form's distance"
+        );
+        assert!(
+            !cover(0.0).clears(at(5.0), Ivl::new(2.0, 3.0), pad),
+            "no box over the stations"
+        );
+        assert!(
+            !cover(0.0).clears(at(5.0), ts, f64::NAN),
+            "a pad not finite"
+        );
+        assert!(!cover(0.0).clears(at(5.0), ts, -pad), "a negative pad");
+    }
 
     /// A Newton that stops past a periodic direction's seam has not met the face's end; past
     /// a bounded direction's end (or on it) it has. A foot past the seam is moved into the
@@ -3994,26 +5703,27 @@ mod tests {
     /// pieces moved off the foot that side's foot is a defect, never "no toe".
     #[test]
     fn a_foot_on_the_other_branch_is_not_proved() {
-        use super::{FootStation, Miss, MissKind, SideMiss};
+        use super::{FootStation, LegLaw, Miss, MissKind, SideMiss};
         use crate::kernel::{Kernel, KernelOptions};
         let k = Kernel::new(&KernelOptions::default());
         let (blend, [lo, hi]) = square_corner(&k);
         let legs = [5.0, 5.0];
+        let law = LegLaw::whole(legs);
         let mut stations: Vec<FootStation> = Vec::new();
         for share in [0.0, 0.25, 0.5] {
             let t = lo + share * (hi - lo);
             let made = blend.side_station(&k, 0, t, 5.0, stations.last()).unwrap();
             stations.push(made.unwrap());
         }
-        let work = blend.side_work(&k, 0, legs, &stations).unwrap().unwrap();
-        let proved = blend.prove_work(&k, 0, legs, work).unwrap();
+        let work = blend.side_work(&k, 0, law, &stations).unwrap().unwrap();
+        let proved = blend.prove_work(&k, 0, law, work).unwrap();
         let pieces = proved.as_ref().map(|p| p.pieces.len());
         assert!(pieces.is_ok_and(|n| n >= 2), "{proved:?}");
         let last = stations.last_mut().unwrap();
         let [foot, _] = last.feet;
         last.feet = [last.root - (foot - last.root); 2];
-        let work = blend.side_work(&k, 0, legs, &stations).unwrap().unwrap();
-        let moved = blend.prove_work(&k, 0, legs, work).unwrap();
+        let work = blend.side_work(&k, 0, law, &stations).unwrap().unwrap();
+        let moved = blend.prove_work(&k, 0, law, work).unwrap();
         assert!(matches!(moved, Err(SideMiss::Unproved { .. })), "{moved:?}");
         // a station of the net takes its feet from the proved pieces: the feet a search
         // finds, where the pieces are the proof's
@@ -4049,6 +5759,11 @@ const PROOF_HALVINGS: usize = 4;
 /// The longest piece [`FootBlend::side_work`] cuts for a foot's proof, as a share of
 /// the smaller leg (the root's travel over it).
 const PIECE_OF_LEG: f64 = 0.125;
+
+/// The least share of the weld's legs a shaped end's zone is proved at
+/// ([`LegLaw::proved`]): nearer the tip the feet close on the root, and the pieces (a share
+/// of the leg) on nothing.
+const PROOF_LEG_SHARE: f64 = 0.25;
 
 /// The most pieces [`FootBlend::side_work`] cuts one stretch between two stations into.
 const MAX_PIECES: f64 = 1024.0;
@@ -4957,24 +6672,44 @@ impl FootBlend {
     ///
     /// Those of [`FootBlend::prove_feet`].
     fn prove_segment(&self, k: &Kernel, legs: [f64; 2], segment: [f64; 2]) -> Result<SegmentProof> {
+        self.prove_law(k, LegLaw::whole(legs), segment)
+    }
+
+    /// [`FootBlend::prove_segment`] under the leg law `law`: the weld's legs, or in a shaped
+    /// end's zone the legs falling to the tip. A zone's feet are proved over the part of it
+    /// [`LegLaw::proved`] gives, each piece's leg enclosed between its ends' (the law is
+    /// monotone along a zone, so the test holds for every leg between), and without the
+    /// chains from the root (the leg changes over a piece: the feet alone are proved); the
+    /// rise is proved over all of the zone. With the weld's legs it is
+    /// [`FootBlend::prove_segment`] itself.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::prove_feet`].
+    fn prove_law(&self, k: &Kernel, law: LegLaw, segment: [f64; 2]) -> Result<SegmentProof> {
+        let legs = law.legs;
         check_legs(legs)?;
+        let within = law.proved(segment);
         // both sides' stations first, then their pieces: a station that is not made (a leg
         // too large, with its size; a solve that does not converge) is refused before a
         // piece that is not proved. Each side's stations and pieces are its own either way
         let mut works = Vec::new();
         for i in 0..self.sides.len() {
-            match self.side_pieces(k, i, legs, segment)? {
+            match self.side_pieces(k, i, law, within)? {
                 Ok(work) => works.push(work),
                 Err(miss) => return Err(self.side_refusal(k, i, miss, segment, legs)?),
             }
         }
         let mut proof = SegmentProof::default();
         for (i, work) in works.into_iter().enumerate() {
-            match self.prove_work(k, i, legs, work)? {
+            match self.prove_work(k, i, law, work)? {
                 Ok(side) => {
                     proof.counts.pieces += side.pieces.len();
                     proof.counts.halvings += side.halvings;
-                    proof.counts.chains += side.pieces.len();
+                    // (a zone's pieces are proved without their chains)
+                    if law.ramp.is_none() {
+                        proof.counts.chains += side.pieces.len();
+                    }
                     proof.counts.stations += side.stations;
                     if let Some(pieces) = proof.sides.get_mut(i) {
                         *pieces = side.pieces;
@@ -5035,8 +6770,9 @@ impl FootBlend {
         legs: [f64; 2],
         segment: [f64; 2],
     ) -> Result<std::result::Result<SideProof, SideMiss>> {
-        match self.side_pieces(k, i, legs, segment)? {
-            Ok(work) => self.prove_work(k, i, legs, work),
+        let law = LegLaw::whole(legs);
+        match self.side_pieces(k, i, law, segment)? {
+            Ok(work) => self.prove_work(k, i, law, work),
             Err(miss) => Ok(Err(miss)),
         }
     }
@@ -5053,23 +6789,23 @@ impl FootBlend {
         &self,
         k: &Kernel,
         i: usize,
-        legs: [f64; 2],
+        law: LegLaw,
         segment: [f64; 2],
     ) -> Result<std::result::Result<SideWork, SideMiss>> {
-        let Some(&z) = legs.get(i) else {
-            return Err(defect(
-                "a side's proof was asked for a support that is not one of the blend's two",
-            ));
-        };
         let [a, b] = segment;
         let mut solved: Vec<FootStation> = Vec::new();
         for t in self.proof_stations(a, b)? {
+            let Some(z) = law.leg(i, t) else {
+                return Err(defect(
+                    "a side's proof was asked for a support that is not one of the blend's two",
+                ));
+            };
             match self.side_station(k, i, t, z, solved.last())? {
                 Ok(s) => solved.push(s),
                 Err(kind) => return Ok(Err(SideMiss::Foot { t, kind })),
             }
         }
-        self.side_work(k, i, legs, &solved)
+        self.side_work(k, i, law, &solved)
     }
 
     /// Support `i`'s pieces between its stations `solved` (consecutive, in order along the
@@ -5087,20 +6823,22 @@ impl FootBlend {
         &self,
         k: &Kernel,
         i: usize,
-        legs: [f64; 2],
+        law: LegLaw,
         solved: &[FootStation],
     ) -> Result<std::result::Result<SideWork, SideMiss>> {
-        let Some(&z) = legs.get(i) else {
+        if law.legs.get(i).is_none() {
             return Err(defect(
                 "a side's proof was asked for a support that is not one of the blend's two",
             ));
-        };
-        let reach = legs.iter().fold(f64::INFINITY, |m, leg| m.min(*leg)) * PIECE_OF_LEG;
-        if !(reach.is_finite() && reach > 0.0) {
-            return Err(SolidError::invalid_input(OP, "a leg that is not positive"));
         }
+        // the smaller leg at a parameter: the weld's, or in a zone the law's there
+        let least = |t: f64| law.at(t).iter().fold(f64::INFINITY, |m, leg| m.min(*leg));
         let mut work: Vec<(FootStation, FootStation, usize)> = Vec::new();
         for (&a, &b) in solved.iter().zip(solved.iter().skip(1)) {
+            let reach = least(a.t).min(least(b.t)) * PIECE_OF_LEG;
+            if !(reach.is_finite() && reach > 0.0) {
+                return Err(SolidError::invalid_input(OP, "a leg that is not positive"));
+            }
             let count = (a.root.distance(b.root) / reach)
                 .ceil()
                 .clamp(1.0, MAX_PIECES) as usize;
@@ -5110,6 +6848,9 @@ impl FootBlend {
                     b
                 } else {
                     let t = a.t + (b.t - a.t) * j as f64 / count as f64;
+                    let Some(z) = law.leg(i, t) else {
+                        return Err(defect("a side's proof was asked for a support that is not one of the blend's two"));
+                    };
                     match self.side_station(k, i, t, z, Some(&from))? {
                         Ok(s) => s,
                         Err(kind) => return Ok(Err(SideMiss::Foot { t, kind })),
@@ -5141,11 +6882,11 @@ impl FootBlend {
         &self,
         k: &Kernel,
         i: usize,
-        legs: [f64; 2],
+        law: LegLaw,
         work: SideWork,
     ) -> Result<std::result::Result<SideProof, SideMiss>> {
         use crate::blend::fillet_section::certificate::NurbsCurve;
-        let (Some(side), Some(&z)) = (self.sides.get(i), legs.get(i)) else {
+        let (Some(side), Some(_)) = (self.sides.get(i), law.legs.get(i)) else {
             return Err(defect(
                 "a side's proof was asked for a support that is not one of the blend's two",
             ));
@@ -5171,11 +6912,21 @@ impl FootBlend {
             if depth > 0 {
                 guess = None;
             }
+            // the leg over the piece: the weld's, or in a zone enclosed between its ends'
+            let (Some(za), Some(zb)) = (law.leg(i, a.t), law.leg(i, b.t)) else {
+                return Err(defect(
+                    "a side's proof was asked for a support that is not one of the blend's two",
+                ));
+            };
+            let z = Ivl::new(za.min(zb), za.max(zb));
             let proved =
                 match Self::prove_piece(k, &support, &leader, a.t, b.t, z, fa, fb, &mut guess)? {
-                    Some((.., path)) => self
-                        .prove_chain(k, &support, &leader, i, &a, &b, z, path)?
+                    // the chain where the leg holds over the piece; in a shaped end's zone,
+                    // where it changes, the feet alone are proved
+                    Some((.., path)) if za == zb => self
+                        .prove_chain(k, &support, &leader, i, &a, &b, za, path, None)?
                         .map(|_| path),
+                    Some((.., path)) => Some(path),
                     None => None,
                 };
             if let Some(path) = proved {
@@ -5194,7 +6945,12 @@ impl FootBlend {
                 }));
             }
             let m = 0.5 * (a.t + b.t);
-            let mid = match self.side_station(k, i, m, z, Some(&a))? {
+            let Some(zm) = law.leg(i, m) else {
+                return Err(defect(
+                    "a side's proof was asked for a support that is not one of the blend's two",
+                ));
+            };
+            let mid = match self.side_station(k, i, m, zm, Some(&a))? {
                 Ok(s) => s,
                 Err(kind) => return Ok(Err(SideMiss::Foot { t: m, kind })),
             };
@@ -5472,7 +7228,8 @@ impl FootBlend {
     }
 
     /// Krawczyk's test for one support's foot over a piece `[ta, tb]` of the leader, `fa` and
-    /// `fb` the feet at its ends and `z` the leg. The foot is taken as the straight path
+    /// `fb` the feet at its ends and `z` the leg (an interval where a leg law changes it over
+    /// the piece: the test then holds for every leg in it). The foot is taken as the straight path
     /// between the ends' feet on the support's form plus a correction `δ`, `x(t) = x̃ + s (t −
     /// t̃) + δ` about the middle `t̃`, and `w(t) = S(x(t)) − e(t)` is enclosed in its centred
     /// form `w(t̃) + w′(X, T) (t − t̃)`, `w′ = S_u s_u + S_v s_v − e′`: the root and the toe move
@@ -5489,7 +7246,7 @@ impl FootBlend {
         leader: &crate::blend::fillet_section::certificate::NurbsCurve,
         ta: f64,
         tb: f64,
-        z: f64,
+        z: Ivl,
         fa: Point3,
         fb: Point3,
         guess: &mut Option<Point2>,
@@ -5562,7 +7319,7 @@ impl FootBlend {
             let w = add(wm, scale(slope_w, dt));
             Ok(Some((w, slope_w, su, sv, wm)))
         };
-        let zz = Ivl::from(z) * Ivl::from(z);
+        let zz = z * z;
         let two = Ivl::from(2.0);
         // the equations centred along the path: G(t̃) + G′(T) (t − t̃), G′ their total rate
         // along it, (w′·e′ + w·e″, 2 w·w′), which nearly vanishes where the path follows the
@@ -5640,7 +7397,10 @@ impl FootBlend {
     ///
     /// `Some(n)` where it is proved, `n` the form's normal `S_u × S_v` over the root's path
     /// in its own sense (the first step reads it; the corner's rise encloses its own,
-    /// [`FootBlend::prove_rise`]); `None` where any of it is not proved.
+    /// [`FootBlend::prove_rise`]); `None` where any of it is not proved. With `cover`, each
+    /// box's points of the branch are enclosed and added to it (the form over the box's
+    /// region of the parameters, at the box's `t` and `ρ`), with how near the root the first
+    /// reaches ([`StripCover`]).
     ///
     /// # Errors
     ///
@@ -5656,6 +7416,7 @@ impl FootBlend {
         b: &FootStation,
         z: f64,
         foot: PiecePath,
+        mut cover: Option<&mut StripCover>,
     ) -> Result<Option<crate::blend::fillet_section::series::V3<Ivl>>> {
         use crate::blend::fillet_section::certificate::curve_derivs_over;
         use crate::blend::fillet_section::series::{v_add, v_scale, v_sub, V3};
@@ -5831,6 +7592,29 @@ impl FootBlend {
         if into.lo <= 0.0 {
             return Ok(None);
         }
+        // the strip's points below the first step, `x = r(t) + ρ y` with `ρ` from `start` to
+        // the first step and `y` in Krawczyk's box: their enclosure; and those nearer the root
+        // than `start`, in the ball of that radius about the joint's piece
+        if let Some(c) = cover.as_deref_mut() {
+            let [ky0, ky1] = ky;
+            let Some(q) = support.partials([p0 + reach * ky0, p1 + reach * ky1], 0)? else {
+                return Ok(None);
+            };
+            c.boxes.push(([lo, hi], q.at(0, 0)));
+            // nearer the root than `start`, the strip's points are within `start` of `e(t)`
+            let Some(&e) = over.first() else {
+                return Ok(None);
+            };
+            let ball = Ivl::new(-start, start);
+            c.boxes.push((
+                [lo, hi],
+                V3 {
+                    x: e.x + ball,
+                    y: e.y + ball,
+                    z: e.z + ball,
+                },
+            ));
+        }
         // the point at (t̃, ρ₁) in its region: y = (x − r(t̃))/ρ₁
         let inside = |e: Ivl, r: Ivl| e.lo > r.lo && e.hi < r.hi;
         let Some(&[p0u, p0v]) = held.first() else {
@@ -5862,7 +7646,7 @@ impl FootBlend {
                 [rs0 + (fs0 - rs0) * r1 / z, rs1 + (fs1 - rs1) * r1 / z]
             };
             let out = [(u1 - u0) / (r1 - r0), (v1 - v0) / (r1 - r0)];
-            let Some((_, yq)) = Self::prove_box(
+            let Some((kq, yq)) = Self::prove_box(
                 support,
                 leader,
                 [lo, hi],
@@ -5876,6 +7660,22 @@ impl FootBlend {
             else {
                 return Ok(None);
             };
+            // the strip's points over the step: `x = mid + along (t − t̃) + out (ρ − r1) + δ`,
+            // `δ` in Krawczyk's box, and their enclosure
+            if let Some(c) = cover.as_deref_mut() {
+                let [o0, o1] = out;
+                let [l0, l1] = along;
+                let [d0, d1] = kq;
+                let back = Ivl::new(r0, r1) - Ivl::from(r1);
+                let x = [
+                    Ivl::from(u1) + Ivl::from(l0) * dt + Ivl::from(o0) * back + d0,
+                    Ivl::from(v1) + Ivl::from(l1) * dt + Ivl::from(o1) * back + d1,
+                ];
+                let Some(q) = support.partials(x, 0)? else {
+                    return Ok(None);
+                };
+                c.boxes.push(([lo, hi], q.at(0, 0)));
+            }
             // the points at (t̃, r0) and (t̃, r1) in this box's region there
             let [y0, y1] = yq;
             let [o0, o1] = out;
@@ -6074,8 +7874,17 @@ impl FootBlend {
                 else {
                     return Err(defect("a station lacked the foot of a support it is solved on, though every station is built with both"));
                 };
-                let proved =
-                    Self::prove_piece(k, support, &leader, a.t, b.t, z, fa, fb, &mut None)?;
+                let proved = Self::prove_piece(
+                    k,
+                    support,
+                    &leader,
+                    a.t,
+                    b.t,
+                    Ivl::from(z),
+                    fa,
+                    fb,
+                    &mut None,
+                )?;
                 let crosses =
                     |iv: Ivl, knots: &[f64]| knots.iter().any(|&u| iv.lo < u && u < iv.hi);
                 let series = match proved {

@@ -109,6 +109,7 @@ impl FeatureKind {
         if let FeatureKind::Sketch { sketch, .. } = self {
             inputs.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()));
             inputs.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values().map(String::as_str)));
+            inputs.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions().map(String::as_str)));
         }
         inputs
     }
@@ -274,6 +275,12 @@ impl Document {
         if let Some(err) = self.driven_timeline_violations().1 {
             return Err(DocError::Expr(err));
         }
+        // A sketch's dimension that would depend on itself through a driven dimension of the same
+        // sketch (#11138). Checked here, before a change is kept, and not on every evaluation of
+        // the parameters: it solves the sketches that do this.
+        if let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self)) {
+            return Err(DocError::Expr(err));
+        }
         Ok(())
     }
 
@@ -294,7 +301,9 @@ impl Document {
         for (name, e, _) in self.all_param_exprs() {
             refs_map.insert(name, expr::references(&e));
         }
-        let first_bad = |start: &[String], feat_idx: usize| -> Option<String> {
+        // `own`: a driven dimension of the feature itself is allowed (a sketch's planar
+        // dimensions, #11138; `own_driven_problem` refuses the loops).
+        let first_bad_in = |start: &[String], feat_idx: usize, own: bool| -> Option<String> {
             let mut stack: Vec<String> = start.to_vec();
             let mut seen: BTreeSet<String> = BTreeSet::new();
             while let Some(cur) = stack.pop() {
@@ -303,6 +312,7 @@ impl Document {
                 }
                 if let Some(&(owner_idx, owner_name)) = driven_owner.get(cur.as_str())
                     && owner_idx >= feat_idx
+                    && !(own && owner_idx == feat_idx)
                 {
                     return Some(if owner_idx == feat_idx {
                         format!("circular reference: driven dimension `{cur}` cannot be used in the sketch `{owner_name}` that defines it")
@@ -318,6 +328,7 @@ impl Document {
             }
             None
         };
+        let first_bad = |start: &[String], feat_idx: usize| first_bad_in(start, feat_idx, false);
         let mut param_errors: BTreeMap<String, String> = BTreeMap::new();
         let mut first_error: Option<String> = None;
         for (feat_idx, f) in self.features.iter().enumerate() {
@@ -337,14 +348,16 @@ impl Document {
                 }
             }
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                for p in sketch.dimension_params() {
-                    if let Some(err) = first_bad(std::slice::from_ref(p), feat_idx) {
+                let planar = sketch.constraints.iter().filter_map(|c| c.param.as_ref()).map(|p| (p, true));
+                let wire = sketch.wire_constraints.iter().filter_map(|c| c.param.as_ref()).map(|p| (p, false));
+                for (p, own) in planar.chain(wire) {
+                    if let Some(err) = first_bad_in(std::slice::from_ref(p), feat_idx, own) {
                         param_errors.entry(p.clone()).or_insert_with(|| err.clone());
                         first_error.get_or_insert(err);
                     }
                 }
                 for p in &sketch.patterns {
-                    for e in p.count_expression.iter().chain(p.expressions.values()) {
+                    for e in p.count_expression.iter().chain(p.expressions.values()).chain(p.kind.row_expressions()) {
                         let refs = expr::references(e);
                         if let Some(err) = first_bad(&refs, feat_idx) {
                             first_error.get_or_insert(err);
@@ -1103,7 +1116,9 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, old: &str
             *param = Some(new.to_string());
         }
     }
-    for e in sketch.patterns.iter_mut().flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut())) {
+    for e in
+        sketch.patterns.iter_mut().flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut()).chain(p.kind.row_expressions_mut()))
+    {
         let r = rename(e, old, new);
         if r != *e {
             *e = r;
@@ -1343,8 +1358,10 @@ impl Document {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: format!("{} Quantity", pattern.id) });
                     }
                 }
-                for (what, e) in
-                    sketch.text_exprs().into_iter().chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e))))
+                for (what, e) in sketch
+                    .text_exprs()
+                    .into_iter()
+                    .chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs())))
                 {
                     if expr::references(e).iter().any(|r| r == name) {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: what.to_string() });
@@ -1374,6 +1391,31 @@ impl Document {
             if expr::references(e).iter().any(|r| r == name) {
                 let jname = self.assembly.joints.iter().find(|j| j.id == joint).map(|j| j.name.clone()).unwrap_or_else(|| joint.to_string());
                 out.push(ParamUser::Joint { joint, name: jname, input });
+            }
+        }
+        if name != "step" && name != "t" {
+            for study in &self.assembly.studies {
+                for key in &study.keys {
+                    for e in key.curves.iter().flatten() {
+                        if expr::references(e).iter().any(|r| r == name) {
+                            let jname = self
+                                .assembly
+                                .joints
+                                .iter()
+                                .find(|j| j.id == key.joint)
+                                .map(|j| j.name.clone())
+                                .unwrap_or_else(|| key.joint.to_string());
+                            out.push(ParamUser::Joint { joint: key.joint, name: jname, input: format!("motion study {} curve", study.name) });
+                        }
+                    }
+                }
+            }
+        }
+        for study in &self.assembly.studies {
+            for pk in &study.params {
+                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                    out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
+                }
             }
         }
         for c in &self.components {
@@ -1492,6 +1534,17 @@ impl Document {
                 )));
             }
         }
+        // Outside a motion study curve's own `step`/`t` locals, renaming a referenced parameter to
+        // `step` or `t` would make those curves read the local variable instead.
+        if (new == "step" || new == "t")
+            && old != "step"
+            && old != "t"
+            && self.assembly.study_curve_exprs().iter().any(|e| expr::references(e).iter().any(|r| r == old))
+        {
+            return Err(DocError::Invalid(format!(
+                "`{old}` can't be renamed to `{new}`: motion study curve formulas reserve `{new}` for local step/progress"
+            )));
+        }
         // Check before mutating any parameter, expression or feature.
         for f in &self.features {
             if let Some(source) = f.kind.thread_size()
@@ -1597,6 +1650,31 @@ impl Document {
                 n += 1;
             }
         }
+        if old != "step" && old != "t" {
+            for e in self.assembly.study_curve_exprs_mut() {
+                let r = rename(e, old, new);
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
+            }
+        }
+        for study in &mut self.assembly.studies {
+            for pk in &mut study.params {
+                let target_is_text = texts.contains(&pk.name);
+                if pk.name == old {
+                    pk.name = new.to_string();
+                    n += 1;
+                }
+                if !text && !target_is_text {
+                    let r = rename(&pk.value, old, new);
+                    if r != pk.value {
+                        pk.value = r;
+                        n += 1;
+                    }
+                }
+            }
+        }
         for c in &mut self.components {
             let Some(e) = c.metadata.bom_quantity() else { continue };
             let r = expr::rename_reference(e, old, new);
@@ -1690,6 +1768,7 @@ impl Document {
         names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
@@ -2081,6 +2160,7 @@ pub(crate) mod param_rows_tests {
         let mut names = BTreeSet::new();
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
@@ -2215,7 +2295,7 @@ pub(crate) mod param_rows_tests {
 
     fn cube(sizes: [&str; 3]) -> FeatureKind {
         let [length, width, height] = sizes.map(Expr::new);
-        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false }
+        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false, turn: None }
     }
 
     /// A feature as `add_feature` makes one, to give another id, name, kind and input names.
@@ -2496,5 +2576,28 @@ pub(crate) mod param_rows_tests {
         // `p0` lists every feature, in timeline order.
         let all: Vec<String> = (0..features).map(|i| format!("Feature:F{i}")).collect();
         assert_eq!(rows[0].used_by, all);
+    }
+
+    #[test]
+    fn renaming_numeric_param_keeps_text_study_param_values_unchanged() {
+        let mut doc = Document::new("rename-study-param");
+        doc.set_param("width", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "width", None).unwrap();
+        doc.set_param("height", "20 mm", None, None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![
+                crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "width".into() },
+                crate::motion::StudyParamKey { step: 0, name: "height".into(), value: "width * 2".into() },
+            ],
+        });
+        doc.rename_param("width", "span").unwrap();
+        let pks = &doc.assembly.studies[0].params;
+        assert_eq!(pks[0].value, "width");
+        assert_eq!(pks[1].value, "span * 2");
     }
 }

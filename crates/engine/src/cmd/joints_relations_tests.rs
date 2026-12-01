@@ -2,8 +2,9 @@
 //! ties only part of a placement, several between two parts add up, they start from where the
 //! parts are, and they keep holding as the parts change size.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use super::tests::{occ, place, run};

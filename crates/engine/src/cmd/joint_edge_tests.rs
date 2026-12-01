@@ -1,7 +1,7 @@
 //! Joint origins on an edge of a face (its middle, or a corner) follow the face as it changes size.
 
-use serde_json::json;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use super::tests::{place, run};

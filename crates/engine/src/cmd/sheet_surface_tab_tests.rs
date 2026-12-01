@@ -2,7 +2,8 @@
 //! its region to that panel, through the thickness. These are the cases of the flat-first Tab
 //! (#8326), the spec for the rebuild.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -430,5 +431,36 @@ fn a_tab_under_a_slanted_panel_builds_and_one_into_its_metal_is_refused() {
     assert_eq!(r["changed_bodies"], json!(["Body1"]));
     assert!((volume(&mut s) - before - 13.0 * 22.7 * 1.6).abs() < 1e-3, "{}", volume(&mut s) - before);
     assert!(contains(&s, [99.2, 20.0, 52.0]));
+    assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1));
+}
+
+/// Issue #24365's part: a 1.6 mm rule (R 1, K 0.48), a 101 x 60 plate with a 1 x 40 notch out of
+/// its x = 101 end, a 40 mm wall on its y = 0 edge bent at R 10 (its inner face a quarter circle
+/// of R 10 about y = z = 11.6), and a 30 mm end wall on the notch's x = 100 edge. A tab on the end
+/// wall's face, widening it to y 5 into the hollow inside the R 10 bend, has its corner (5, 5)
+/// 0.67 clear of the bend's metal: it builds, though the bend zone's box holds it. From (4, 4),
+/// 0.75 into the metal, it is refused.
+#[test]
+fn a_tab_in_the_hollow_of_a_bend_builds_and_one_into_its_metal_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.6 mm", "bend_radius": "1 mm", "k_factor": 0.48, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [101, 0], [101, 20], [100, 20], [100, 60], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"edges": [[50, 0, 0]], "height": "40 mm", "angle": "90 deg", "radius": "10 mm", "position": "inside", "flip": true}),
+    );
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 40, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true}));
+    let before = volume(&mut s);
+    end_rectangle(&mut s, "Into", (4.0, 25.0), (4.0, 25.0));
+    refused(&mut s, json!({"sketch": "Into"}), solidcraft_doc::sheet::TAB_OVERLAPS);
+    end_rectangle(&mut s, "Hollow", (5.0, 25.0), (5.0, 25.0));
+    let r = run(&mut s, "sheet.tab", json!({"sketch": "Hollow"}));
+    assert_eq!(r["changed_bodies"], json!(["Body1"]));
+    assert!((volume(&mut s) - before - 15.0 * 20.0 * 1.6).abs() < 1e-3, "{}", volume(&mut s) - before);
+    assert!(contains(&s, [99.2, 5.5, 5.5]));
     assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1));
 }

@@ -1,7 +1,7 @@
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::EvaluateMesh as _;
 use solidcraft_kernel::{Body, BoolOp};
+use solidcraft_kernel_api::Vec3;
 
 use solidcraft_kernel::services::tess::EvalSurface;
 use solidcraft_kernel::services::tess::TessPlan;
@@ -481,6 +481,32 @@ fn a_spheres_pole_normal_is_the_surfaces_normal_on_the_gpu() {
     assert!(poles >= 2, "both poles are vertices");
 }
 
+/// A cone's apex has a node of its own for each triangle there, at the triangle's own place on
+/// the collapsed side, and the shader gives each its own normal, near the CPU's (#24803). It
+/// takes it from a step inside, where f32 leaves the tangent round the axis short, so there the
+/// two agree only to a degree or so (0.011 rad on an RTX 3050, 0.020 on llvmpipe).
+#[test]
+fn a_cones_apex_has_each_triangles_normal_on_the_gpu() {
+    let Some(gpu) = gpu() else { return };
+    let mut session = solidcraft_engine::Session::default();
+    ok(session.execute("solid.cone", &serde_json::json!({"radius": 10, "height": 20})));
+    let state = session.model.state();
+    let body = ok(state.bodies.first().ok_or("no cone"));
+    let plan = ok(body.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(0.01)));
+    let cpu = plan.evaluate_mesh();
+    let got = ok(gpu.evaluate(&gpu_form(&plan)));
+    let (mut corners, mut across) = (0, std::collections::BTreeSet::new());
+    for (k, ((p, n), m)) in got.positions.iter().zip(&got.normals).zip(&cpu.normals).enumerate() {
+        let apex = p.dist(Vec3::Z * 20.0) < 1e-4;
+        assert!(n.dist(*m) < if apex { 3e-2 } else { 2e-3 }, "normal {k} {n:?}, CPU {m:?}");
+        if apex {
+            corners += 1;
+            across.insert([(n.x * 100.0).round() as i64, (n.y * 100.0).round() as i64]);
+        }
+    }
+    assert!(corners > 8 && across.len() > 8, "{corners} corners at the apex with {} normals", across.len());
+}
+
 /// A plan drawn straight from the GPU: `prepare` and `record` into an encoder, as the viewport
 /// does, give the vertices and triangles the CPU evaluator gives (read back here only to check).
 #[test]
@@ -569,7 +595,7 @@ fn a_scene_in_one_dispatch_matches_each_body_on_the_cpu() {
 #[test]
 #[ignore]
 fn bench_plate() {
-    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use solidcraft_kernel_api::{Loop2, Plane, Region2, Seg2, Vec2};
     let rect = |w: f64| Loop2 {
         segs: vec![
             Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(w, 0.0) },

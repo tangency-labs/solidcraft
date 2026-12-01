@@ -1,5 +1,8 @@
 //! Conservative bounds and positive uniform transforms for owned DXF geometry.
 //!
+//! An unclamped spline's curve lies in its control points' hull too, and maps with them, so it
+//! has bounds and transforms like a clamped one.
+//!
 //! POINT bounds are its stored location; the positive transform maps that point.
 //! ARC bounds enclose its supporting circle; ELLIPSE uses an outward L1 box;
 //! clamped continuous positive-weight SPLINE uses its control-point hull.
@@ -10,7 +13,7 @@
 //! array scans/copies using MAX_DRAWING_BYTES. Neither bound promises peak RAM,
 //! final encoded file size, callback cost or exact floating-point equivalence.
 
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 
 use super::super::{DxfShape, DxfVertex};
 use super::DxfFile;
@@ -125,11 +128,6 @@ fn valid_spline(degree: u8, knots: &[f64], ctrl: &[Vec2], weights: Option<&[f64]
     let end = *knots.get(ctrl.len()).ok_or_else(|| invalid("missing DXF spline end knot"))?;
     if start >= end {
         return Err(invalid("DXF spline parameter domain must be nonempty"));
-    }
-    let prefix = knots.get(..=degree).ok_or_else(|| invalid("missing DXF spline start clamp"))?;
-    let suffix = knots.get(ctrl.len()..).ok_or_else(|| invalid("missing DXF spline end clamp"))?;
-    if prefix.iter().any(|value| *value != start) || suffix.iter().any(|value| *value != end) {
-        return Err(invalid("not supported yet: unclamped DXF spline bounds/transform"));
     }
     let interior = knots.get(degree + 1..ctrl.len()).ok_or_else(|| invalid("invalid DXF spline interior knot range"))?;
     let mut previous = None;
@@ -1028,7 +1026,8 @@ mod tests {
         assert!(valid_spline(2, &knots[..5], &ctrl, None).is_err());
         assert!(valid_spline(2, &[0.0, 0.0, 0.0, 1.0, 0.5, 1.0], &ctrl, None).is_err());
         assert!(valid_spline(2, &[0.0; 6], &ctrl, None).is_err());
-        assert!(valid_spline(2, &[0.0, 0.25, 0.5, 1.0, 1.0, 1.0], &ctrl, None).is_err());
+        // Unclamped (domain [0.5, 1]) used to be refused; its curve is in the hull too.
+        assert!(valid_spline(2, &[0.0, 0.25, 0.5, 1.0, 1.0, 1.0], &ctrl, None).is_ok());
         assert!(valid_spline(2, &[0.0, 0.0, 0.0, f64::NAN, 1.0, 1.0], &ctrl, None).is_err());
         for weights in [vec![1.0, 1.0], vec![1.0, 0.0, 1.0], vec![1.0, -1.0, 1.0], vec![1.0, f64::INFINITY, 1.0]] {
             assert!(valid_spline(2, &knots, &ctrl, Some(&weights)).is_err());
@@ -1092,7 +1091,7 @@ mod tests {
             DxfEntityWeight as Weight, DxfLinetype as LineType, DxfShape as Shape, DxfStandardWeight as Standard, DxfTextHorizontalAlignment as H,
             DxfTextVerticalAlignment as V, DxfVertex as Vertex, read_dxf_file,
         };
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::record::Vec2;
 
         let modes = [
             (0, 0, H::Left, V::Baseline),
@@ -1181,7 +1180,7 @@ mod tests {
             DxfStandardWeight as Standard, DxfTextHorizontalAlignment as H, DxfTextVerticalAlignment as V, DxfVertex as Vertex, write_dxf_file,
             write_dxf_file_with_text_bounds,
         };
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::record::Vec2;
 
         fn records<'a>(pairs: &'a [(i32, &'a str)], kind: &str) -> Vec<&'a [(i32, &'a str)]> {
             pairs
@@ -1339,7 +1338,7 @@ mod tests {
             DxfEntityWeight as Weight, DxfLinetype as LineType, DxfShape as Shape, DxfStandardWeight as Standard, DxfTextHorizontalAlignment as H,
             DxfTextVerticalAlignment as V, DxfVertex as Vertex,
         };
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::record::Vec2;
 
         let modes = [
             (0, 0, H::Left, V::Baseline),

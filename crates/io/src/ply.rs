@@ -5,7 +5,7 @@
 //! and property (normals, intensity, edges, …) is passed over. The file is untrusted: counts are
 //! checked against its size and capped.
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::threemf::MeshObject;
 use crate::{IoError, Result};
@@ -150,17 +150,20 @@ pub(crate) fn header(bytes: &[u8]) -> Result<Header> {
         return Err(invalid("not a PLY file (it must start with `ply`)"));
     }
     let head = bytes.get(..bytes.len().min(MAX_HEADER)).unwrap_or(bytes);
-    let end = head.windows(10).position(|w| w == b"end_header").ok_or_else(|| invalid("no `end_header` in the first megabyte"))?;
-    // The rows start after the end of that line (`\n`, `\r\n` or a lone `\r`).
-    let mut body = end + 10;
-    while head.get(body).is_some_and(|b| *b == b' ' || *b == b'\t') {
+    // Comments and obj_info may mention the marker. Only a complete directive line ends the header.
+    let mut offset = 0;
+    let (end, mut body) = head
+        .split_inclusive(|b| matches!(b, b'\n' | b'\r'))
+        .find_map(|line| {
+            let start = offset;
+            offset += line.len();
+            let complete = line.ends_with(b"\n") || line.ends_with(b"\r") || offset == bytes.len();
+            (complete && line.trim_ascii() == b"end_header").then_some((start, offset))
+        })
+        .ok_or_else(|| invalid("no `end_header` in the first megabyte"))?;
+    // split_inclusive stops at CR; consume the LF of CRLF without consuming any binary data.
+    if bytes.get(body.saturating_sub(1)) == Some(&b'\r') && bytes.get(body) == Some(&b'\n') {
         body += 1;
-    }
-    match (head.get(body), head.get(body + 1)) {
-        (Some(b'\r'), Some(b'\n')) => body += 2,
-        (Some(b'\n' | b'\r'), _) => body += 1,
-        (None, _) => {}
-        _ => return Err(invalid("`end_header` is not on a line of its own")),
     }
     let text = String::from_utf8_lossy(head.get(..end).unwrap_or_default());
     let mut encoding = None;
@@ -567,6 +570,59 @@ mod tests {
         let (v, _, _) = vertices(points.as_bytes(), 1).unwrap();
         assert_eq!(v, [([1.0, 2.0, 3.0], None)]);
         assert!(read_ply_mesh(points.as_bytes(), "x").is_err(), "a point cloud is not a mesh");
+    }
+
+    #[test]
+    fn header_marker_inside_comments_does_not_end_the_header() {
+        for ending in ["\n", "\r\n", "\r"] {
+            for comment in ["comment end_header", "comment end_header marks the data", "comment prefix_end_header", "obj_info end_header"] {
+                let src = format!(
+                    "ply\nformat ascii 1.0\n{comment}\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n\
+                     element face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n"
+                )
+                .replace('\n', ending);
+                assert_eq!(ply_counts(src.as_bytes()).unwrap(), (3, 1), "{comment:?}, {ending:?}");
+                let (mesh, warnings) = read_ply_mesh(src.as_bytes(), "Tri").unwrap();
+                assert!(warnings.is_empty());
+                assert_eq!(mesh[0].positions, [Vec3::ZERO, Vec3::X, Vec3::Y]);
+                assert_eq!(mesh[0].triangles, [[0, 1, 2]]);
+            }
+        }
+    }
+
+    #[test]
+    fn binary_header_marker_in_comment_keeps_the_data_offset() {
+        for big in [false, true] {
+            let original = binary(big);
+            let mut src = b"ply\r\ncomment end_header\r\n".to_vec();
+            src.extend_from_slice(&original[5..]);
+            assert_eq!(ply_counts(&src).unwrap(), (3, 1));
+            let (mesh, warnings) = read_ply_mesh(&src, "Tri").unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(mesh[0].positions, [Vec3::ZERO, Vec3::new(1.5, 0.0, 0.0), Vec3::new(0.0, 2.5, -3.0)]);
+            assert_eq!(mesh[0].triangles, [[0, 1, 2]]);
+        }
+    }
+
+    #[test]
+    fn header_limit_preserves_complete_directives_and_line_endings() {
+        let padded = |len: usize| {
+            let mut bytes = b"ply\nformat ascii 1.0\ncomment ".to_vec();
+            bytes.resize(len - 1, b' ');
+            bytes.push(b'\n');
+            bytes
+        };
+        let mut bytes = padded(MAX_HEADER - b"end_header".len());
+        bytes.extend(b"end_header_suffix\n");
+        assert!(header(&bytes).is_err(), "a line cut off by the header limit is not a directive");
+        bytes.truncate(MAX_HEADER);
+        assert_eq!(header(&bytes).unwrap().body, MAX_HEADER, "a complete directive at EOF needs no newline");
+
+        let mut bytes = padded(MAX_HEADER - b"end_header\r".len());
+        bytes.extend(b"end_header\r\npayload");
+        let body = header(&bytes).unwrap().body;
+        assert_eq!(body, MAX_HEADER + 1, "consume both bytes of CRLF at the header limit");
+        assert_eq!(&bytes[body..], b"payload");
     }
 
     #[test]

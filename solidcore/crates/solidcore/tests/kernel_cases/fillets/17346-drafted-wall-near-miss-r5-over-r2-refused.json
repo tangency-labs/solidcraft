@@ -1,0 +1,381 @@
+{
+  "area": "fillets",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                40.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                40.0,
+                20.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                20.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                20.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                20.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 10.0,
+        "draft": 0.08726646259971647,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                30.0,
+                -5.0,
+                10.0
+              ],
+              "start": [
+                10.0,
+                -5.0,
+                10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                30.0,
+                10.0,
+                10.0
+              ],
+              "start": [
+                30.0,
+                -5.0,
+                10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                10.0,
+                10.0,
+                10.0
+              ],
+              "start": [
+                30.0,
+                10.0,
+                10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                10.0,
+                -5.0,
+                10.0
+              ],
+              "start": [
+                10.0,
+                10.0,
+                10.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b1",
+        "b2"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b3"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  10.0,
+                  10.0,
+                  10.0
+                ],
+                [
+                  10.87488663525924,
+                  9.12511336474076,
+                  20.0
+                ]
+              ],
+              "index": 22
+            },
+            {
+              "at": [
+                [
+                  30.0,
+                  10.0,
+                  10.0
+                ],
+                [
+                  29.12511336474076,
+                  9.125113364740757,
+                  20.0
+                ]
+              ],
+              "index": 23
+            }
+          ],
+          "points": [
+            [
+              10.43744331762962,
+              9.56255668237038,
+              15.0
+            ],
+            [
+              29.56255668237038,
+              9.562556682370379,
+              15.0
+            ]
+          ],
+          "tolerance": 0.01
+        },
+        "kind": "round",
+        "sizes": [
+          2.0,
+          2.0
+        ]
+      }
+    },
+    {
+      "error": "too large: the largest Radius that fits is 1.9999999999999583",
+      "inputs": [
+        "b4"
+      ],
+      "op": "blend_dropping",
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  28.00761060381651,
+                  10.000000000000002,
+                  9.999999999999968
+                ],
+                [
+                  30.0,
+                  8.007610603816511,
+                  9.999999999999968
+                ]
+              ],
+              "index": 16
+            },
+            {
+              "at": [
+                [
+                  28.00761060381651,
+                  10.000000000000002,
+                  9.999999999999968
+                ],
+                [
+                  11.992389396183487,
+                  10.000000000000002,
+                  9.999999999999968
+                ]
+              ],
+              "index": 17
+            },
+            {
+              "at": [
+                [
+                  9.999999999999998,
+                  8.007610603816511,
+                  9.999999999999968
+                ],
+                [
+                  11.992389396183487,
+                  10.000000000000002,
+                  9.999999999999968
+                ]
+              ],
+              "index": 18
+            },
+            {
+              "at": [
+                [
+                  9.999999999999998,
+                  8.007610603816511,
+                  9.999999999999968
+                ],
+                [
+                  10.0,
+                  0.0,
+                  10.0
+                ]
+              ],
+              "index": 19
+            },
+            {
+              "at": [
+                [
+                  30.0,
+                  0.0,
+                  10.0
+                ],
+                [
+                  30.0,
+                  8.007610603816511,
+                  9.999999999999968
+                ]
+              ],
+              "index": 20
+            }
+          ],
+          "points": [
+            [
+              29.41,
+              9.41,
+              10.0
+            ],
+            [
+              20.0,
+              10.0,
+              10.0
+            ],
+            [
+              10.59,
+              9.41,
+              10.0
+            ],
+            [
+              10.0,
+              4.0,
+              10.0
+            ],
+            [
+              30.0,
+              4.0,
+              10.0
+            ]
+          ],
+          "tolerance": 0.01
+        },
+        "kind": "round",
+        "sizes": [
+          5.0,
+          5.0,
+          5.0,
+          5.0,
+          5.0
+        ]
+      },
+      "refused_as": "too large: the largest Radius that fits is 1.99"
+    }
+  ],
+  "case": "17346-drafted-wall-near-miss-r5-over-r2-refused",
+  "expected": {
+    "method": "The open pocket walls are drafted 5 degrees inward, so the vertical corners are tilted and the r=2 corner rounds are neither orthogonal to the planar floor z=10 nor cylindrical perpendicular to the base plane. TightCorner refuses the non-orthogonal corner cleanly and keeps the existing BallDoesNotFit refusal naming r=2.",
+    "outcome": "refused",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#17346"
+    ],
+    "what": "near-miss of #17346: open pocket with 5-degree drafted walls whose inside corners are rounded r=2, then floor chain attempted at R=5, which must be refused rather than misclassified as a TightCorner"
+  },
+  "expressible": true,
+  "gallery_note": "Near-miss guard for TightCorner: 5-degree drafted pocket walls are not orthogonal to the floor plane, so R=5 over r=2 preserves the existing BallDoesNotFit refusal naming r=2.",
+  "operation_expressible": true,
+  "result": [],
+  "sources": [
+    "tangency-labs/solidcraft#17346"
+  ],
+  "ungraded": [],
+  "what": "near-miss of #17346: open pocket with 5-degree drafted walls whose inside corners are rounded r=2, then floor chain attempted at R=5, which must be refused rather than misclassified as a TightCorner",
+  "why_not": []
+}

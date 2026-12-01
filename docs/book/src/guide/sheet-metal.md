@@ -196,9 +196,32 @@ stays, and the rule's **bend relief** (`relief_width` and `relief_depth`; Relief
 Relief Depth in Sheet Metal Rules) is cut into it beside the bend's end: a slot the relief
 width wide, from the relief depth before the bend line to the relief width past the flange's
 far edge in the flat pattern. The bend and the flange are then free of the base, folded and
-flat. A relief that can't be cut (a width under 0.01 mm, one as wide as the base beside the
-bend, or a slot that would cut the base apart) is left out, and the flange feature reports a
-warning saying where.
+flat. Where the base runs on past the bend's end by less than the relief width, no slot is
+cut: the base is cut back to the bend's tangent line there instead, so that none of it lies
+against the bend's end. A relief that can't be
+cut (a width under 0.01 mm, or a slot that would cut the base apart) is left out, and the
+flange feature reports a warning saying where.
+
+An edge flange can also stand short of its edge's ends, or run past them. `start_setback` and
+`end_setback` (Start Set-back and End Set-back under Advanced in the Flange dialog) stop the
+flange, its bend with it, that far short of each end of its edge. The base keeps its edge
+beyond, and the bend relief above is cut beside each end that stops short where the base runs on
+past it. `start_extension` and `end_extension` carry the flange's flat on past its bend's ends,
+from the bend's tangent line out, and the bend stays as long as its edge: a wall extended by
+R + T reaches past a neighbouring wall's outside. The start is the end you reach first walking
+along the edge with the sheet on your left, seen from the sheet's top face. All four are length
+expressions and apply at each end of an edge that no other edge of the feature meets: where two
+of its edges meet, the corner closes as it would without them, so a set-back on a U of three
+edges stops its two free ends short and leaves its corners alone. They never apply at the
+junctions between an edge's segments, and are left off the further bends of `then`. They are
+zero or more.
+
+```json
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
+ "start_setback":"2 mm","end_setback":"2 mm"}}
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
+ "start_extension":"4 mm","end_extension":"4 mm"}}
+```
 
 Where a cut-out has taken part of an edge away (a corner cut off the plate, a notch in the
 middle of an edge), an edge flange picked on that edge runs along the stretch the cut-outs
@@ -697,9 +720,15 @@ but a pocket crossing a bend zone cannot yet be refolded. Machining folded bend 
 tapered sheet cuts and other unsupported 3D sheet Cut/Intersect operations report an error before changing
 the design; they cannot silently restore removed material during a later sheet rebuild.
 
-Other features that change a sheet body's material without the sheet knowing it (a fillet or
-chamfer on a corner, an extrude joined onto it, a Mirror or Combine joined into it) are not in
-the flat pattern yet. Such a feature warns, and while the body carries its change the flat
+A fillet or chamfer on a corner through the thickness (an edge from one face of the sheet to the
+other) is read back onto the sheet like a cut: an arc or a straight cut of the flat's outline,
+kept through Unfold / Refold and in the DXF. A fillet or chamfer on an edge of the sheet's outline
+across the thickness (where a face meets the edge of the sheet) can't be kept in sheet metal yet
+and is refused, and the sheet stays as it was: round the corner through the thickness instead.
+
+Other features that change a sheet body's material without the sheet knowing it (an extrude
+joined onto it, a Mirror or Combine joined into it) are not in the flat pattern yet. Such a
+feature warns, and while the body carries its change the flat
 pattern, the DXF and the bend table are refused with an error that names it, rather than writing
 a part that does not match the body. A later sheet metal feature rebuilds the body from its sheet
 features and says that the change is not kept. Moving the body, splitting its faces and cosmetic

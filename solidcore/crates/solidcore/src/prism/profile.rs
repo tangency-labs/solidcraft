@@ -229,6 +229,58 @@ pub struct Region2 {
 }
 
 impl Region2 {
+    /// The region moved by `shift`, its shape unchanged.
+    #[must_use]
+    pub fn translated(&self, shift: Vec2) -> Self {
+        let mut out = self.clone();
+        for l in std::iter::once(&mut out.outer).chain(out.holes.iter_mut()) {
+            for seg in &mut l.segs {
+                seg.translate(shift);
+            }
+        }
+        out
+    }
+
+    /// The region carried by the rigid motion of the plane that takes the origin to `shift` and
+    /// the x axis to the unit direction `x` (the y axis to `x` turned a quarter turn
+    /// counter-clockwise), its shape and the sense of its loops unchanged.
+    #[must_use]
+    pub fn placed(&self, x: Vec2, shift: Vec2) -> Self {
+        let mut out = self.clone();
+        for l in std::iter::once(&mut out.outer).chain(out.holes.iter_mut()) {
+            for seg in &mut l.segs {
+                seg.place(x, shift);
+            }
+        }
+        out
+    }
+
+    /// The region whose loops' segments are `segs`, one loop after another, the outer loop
+    /// first: a loop ends with the segment that comes back within `tol` of where the loop
+    /// started. `None` for no segments, or when the last loop is left open.
+    #[must_use]
+    pub fn of_loops(segs: &[Seg2], tol: f64) -> Option<Self> {
+        let mut loops: Vec<Loop2> = Vec::new();
+        let mut open: Vec<Seg2> = Vec::new();
+        for seg in segs {
+            open.push(*seg);
+            let start = open.first()?.start();
+            if seg.end().distance(start) <= tol {
+                loops.push(Loop2 {
+                    segs: std::mem::take(&mut open),
+                });
+            }
+        }
+        if !open.is_empty() {
+            return None;
+        }
+        let mut loops = loops.into_iter();
+        Some(Self {
+            outer: loops.next()?,
+            holes: loops.collect(),
+        })
+    }
+
     /// The outer loop, then the holes.
     pub fn loops(&self) -> impl Iterator<Item = &Loop2> + Clone {
         std::iter::once(&self.outer).chain(&self.holes)
@@ -524,6 +576,42 @@ impl Seg2 {
             Self::Bezier { p, .. } => {
                 for q in p {
                     *q += shift;
+                }
+            }
+        }
+    }
+
+    /// Carry it by the rigid motion of [`Region2::placed`]: its control points moved, an arc's
+    /// start angle turned by the angle of `x`.
+    pub(crate) fn place(&mut self, x: Vec2, shift: Vec2) {
+        let at = |p: Point2| {
+            Point2::new(
+                shift.x + p.x * x.x - p.y * x.y,
+                shift.y + p.x * x.y + p.y * x.x,
+            )
+        };
+        match self {
+            Self::Line { a, b } => {
+                *a = at(*a);
+                *b = at(*b);
+            }
+            Self::Arc { center, start, .. } => {
+                *center = at(*center);
+                *start += det::atan2(x.y, x.x);
+            }
+            Self::Conic { a, apex, b, .. } => {
+                for p in [a, apex, b] {
+                    *p = at(*p);
+                }
+            }
+            Self::Cubic { p0, p1, p2, p3 } => {
+                for p in [p0, p1, p2, p3] {
+                    *p = at(*p);
+                }
+            }
+            Self::Bezier { p, .. } => {
+                for q in p {
+                    *q = at(*q);
                 }
             }
         }
@@ -990,18 +1078,24 @@ impl Loop2 {
         for s in &self.segs {
             spans.extend(s.spans()?);
         }
-        let ends = |c: &[H2]| Some((point_of(*c.first()?), point_of(*c.last()?)));
-        let mut odd = false;
-        for (here, next) in spans.iter().zip(spans.iter().cycle().skip(1)) {
-            odd ^= crossings_odd(here.clone(), p)?;
-            let (_, end) = ends(here)?;
-            let (start, _) = ends(next)?;
-            if end != start {
-                odd ^= crossings_odd(vec![[end.x, end.y, 1.0], [start.x, start.y, 1.0]], p)?;
-            }
-        }
-        Some(odd)
+        spans_hold(&spans, p)
     }
+}
+
+/// [`Loop2::holds`] for a loop given as its Bézier spans in order, the straight joins between
+/// them included.
+pub(crate) fn spans_hold(spans: &[Vec<H2>], p: Point2) -> Option<bool> {
+    let ends = |c: &[H2]| Some((point_of(*c.first()?), point_of(*c.last()?)));
+    let mut odd = false;
+    for (here, next) in spans.iter().zip(spans.iter().cycle().skip(1)) {
+        odd ^= crossings_odd(here.clone(), p)?;
+        let (_, end) = ends(here)?;
+        let (start, _) = ends(next)?;
+        if end != start {
+            odd ^= crossings_odd(vec![[end.x, end.y, 1.0], [start.x, start.y, 1.0]], p)?;
+        }
+    }
+    Some(odd)
 }
 
 /// Whether the ray from `p` along +x crosses `span` an odd number of times by the half-open
@@ -1127,29 +1221,43 @@ fn flat_chord(c: &[H2], tol: f64) -> Option<(Point2, Point2)> {
 /// Two points: a box `(lo, hi)` or a chord `(start, end)`.
 type Segment2 = (Point2, Point2);
 
+/// A piece of a flattened boundary ([`flat_pieces`]): its box, and its chord when it is flat.
+type FlatPiece = (Segment2, Option<Segment2>);
+
 /// A region's boundary halved until each piece lies within `tol` of its chord, or after
 /// [`MAX_OVERLAP_DEPTH`] halvings: the pieces' boxes (all of them, so together they cover the
-/// boundary) and the chords of the flat ones, each within `tol` of the boundary.
+/// boundary), each with its chord when the piece is flat, and the chords of the flat ones,
+/// each within `tol` of the boundary.
 ///
 /// Cost: halving a span shrinks how far its control points stray from its chord about four
 /// times a level, so a span whose control points stray `d` from its chord gives about
 /// `sqrt(d / tol)` pieces (a quarter circle of radius 0.5 at 2.5e-7: about 2^10).
-fn flat_pieces(r: &Region2, tol: f64) -> Option<(Vec<Segment2>, Vec<Segment2>)> {
-    let (mut boxes, mut chords) = (Vec::new(), Vec::new());
+fn flat_pieces(r: &Region2, tol: f64) -> Option<(Vec<FlatPiece>, Vec<Segment2>)> {
+    let (mut pieces, mut chords) = (Vec::new(), Vec::new());
     let mut todo: Vec<(Vec<H2>, u32)> = boundary_spans(r)?.into_iter().map(|c| (c, 0)).collect();
     while let Some((c, depth)) = todo.pop() {
         if let Some(chord) = flat_chord(&c, tol) {
-            boxes.push(hull_box(&c));
+            pieces.push((hull_box(&c), Some(chord)));
             chords.push(chord);
         } else if depth < MAX_OVERLAP_DEPTH {
             let (l, r) = halves(&c);
             todo.push((l, depth + 1));
             todo.push((r, depth + 1));
         } else {
-            boxes.push(hull_box(&c));
+            pieces.push((hull_box(&c), None));
         }
     }
-    Some((boxes, chords))
+    Some((pieces, chords))
+}
+
+/// Whether the chord `p`–`q` passes through the box `bx` grown by `m` on every side: one of
+/// its points has both coordinates within `m` of the box's. A chord that does not lies
+/// farther than `m` from every point of the box.
+fn chord_meets_box(p: Point2, q: Point2, bx: Segment2, m: f64) -> bool {
+    let (lo, hi) = bx;
+    let (x0, x1) = band_params(p.x, q.x - p.x, lo.x - m, hi.x + m);
+    let (y0, y1) = band_params(p.y, q.y - p.y, lo.y - m, hi.y + m);
+    x0.max(y0).max(0.0) <= x1.min(y1).min(1.0)
 }
 
 /// The parameters `t` (any real) where `lo <= alpha + beta * t <= hi`, as `(from, to)`; empty
@@ -1274,9 +1382,17 @@ fn merge_collinear(chords: Vec<(Point2, Point2)>, eps: f64) -> Vec<(Point2, Poin
 /// inside `b`, and the pieces left within `eps` of `b`'s boundary (as chords, in boundary order,
 /// collinear neighbours merged).
 ///
+/// A piece of `a` is clear of a piece of `b` when their boxes lie more than `eps` apart, or
+/// when `b`'s piece is flat and its chord stays more than `1.5 eps` from the box of `a`'s
+/// ([`chord_meets_box`]): `b`'s piece is within `eps / 4` of its chord, so it is then farther
+/// than `eps` from `a`'s, with `eps / 4` to spare for the rounding of that test. The box of a
+/// long slanted line holds far more than the line: by boxes alone a piece of `a` inside it was
+/// never clear, however far from the line, and was halved down to `eps` (two triangles sharing
+/// a corner of their area left the overlap undecided at [`MAX_OVERLAP_PIECES`]).
+///
 /// Cost: `b`'s boundary is flattened once ([`flat_pieces`] at `eps / 4`: `n` pieces, about
 /// `sqrt(d / tol)` per span, one per straight span). A piece of `a` is halved only while it
-/// meets the box of one of them and is not flat within `eps / 4` with its chord wholly within
+/// is not clear of one of them and is not flat within `eps / 4` with its chord wholly within
 /// `eps / 2` of `b`'s chords ([`segment_within`], which may run over several of them). A stretch
 /// running along `b`'s boundary, straight or curved, is therefore kept whole once it is flat,
 /// and only the pieces at a place where the boundaries meet, cross or part go on halving, one
@@ -1304,7 +1420,11 @@ pub(super) fn pieces_against(
             return None;
         }
         let bx = hull_box(&c);
-        if !other.iter().any(|o| boxes_meet(bx, *o, eps)) {
+        let meets = |(o, chord): &FlatPiece| {
+            boxes_meet(bx, *o, eps)
+                && chord.is_none_or(|(p, q)| chord_meets_box(p, q, bx, 1.5 * eps))
+        };
+        if !other.iter().any(meets) {
             if region_holds(b, point_of(casteljau(&c, 0.5)))? {
                 return Some((true, near));
             }
@@ -1405,6 +1525,73 @@ pub fn regions_overlap(a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
     } else {
         Some(false)
     }
+}
+
+/// Whether a section drawn on the frame `start` and the same section drawn on the frame `end`
+/// lie back to back in one plane and share area there ([`regions_overlap`], `eps = tol`). That
+/// is how the two ends of a sweep stand when its path comes back onto the plane it left,
+/// heading the way it set out, less than the section's width from where it started: the end
+/// cap faces one way and the start cap the other, and where the two share area the swept
+/// solid goes on through the plane, so that area bounds nothing. `section` is the section's
+/// boundary: its loops' segments one after another, the outer loop first
+/// ([`Region2::of_loops`]).
+///
+/// `Some(false)` when the frames face opposite ways or are square to each other (the dot
+/// product of their normals not positive), or when a corner of the section's box, drawn on
+/// `end`, is proved farther than `tol` from `start`'s plane ([`side`]; the box is the extent of
+/// the segments along the frame's two axes, lines and arcs exactly, conics and Béziers to
+/// within `tol`). The height over `start`'s plane is affine over `end`'s, so it is greatest at
+/// a corner of the box: with no corner proved past `tol`, the section on `end` lies in
+/// `start`'s plane to `tol` and the rounding of that test. It is then the section carried in
+/// `start`'s plane by the motion that takes `start`'s origin to `end`'s and its x axis to
+/// `end`'s, both dropped onto the plane ([`Region2::placed`]), and the two regions are compared
+/// there.
+///
+/// `None` for a `tol` that is not finite and positive, a frame that is not orthonormal or a
+/// segment whose extent is not found; and, for two sections in one plane facing the same way,
+/// when the segments do not make closed loops (each within `10 tol`, the distance
+/// [`check_regions`] closes a loop at) or [`regions_overlap`] leaves the two undecided.
+#[must_use]
+pub fn sections_back_to_back(
+    section: &[Seg2],
+    start: &Frame,
+    end: &Frame,
+    tol: f64,
+) -> Option<bool> {
+    if !(tol.is_finite() && tol > 0.0 && frame_is_orthonormal(start) && frame_is_orthonormal(end)) {
+        return None;
+    }
+    let (_, xs, ys, ns) = axes(start);
+    let (oe, xe, _, ne) = axes(end);
+    if !(ns.dot(ne) > 0.0) {
+        return Some(false);
+    }
+    let (ex, ey) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
+    let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+    for seg in section {
+        hi = Vec2::new(
+            hi.x.max(seg_max_along(seg, ex, tol)?),
+            hi.y.max(seg_max_along(seg, ey, tol)?),
+        );
+        lo = Vec2::new(
+            lo.x.min(-seg_max_along(seg, -ex, tol)?),
+            lo.y.min(-seg_max_along(seg, -ey, tol)?),
+        );
+    }
+    for corner in [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)] {
+        if side(start, to_world(end, corner, 0.0), tol).is_some() {
+            return Some(false);
+        }
+    }
+    let region = Region2::of_loops(section, 10.0 * tol)?;
+    let x = Vec2::new(xe.dot(xs), xe.dot(ys));
+    let length = x.length();
+    if !(length > 0.0) {
+        return None;
+    }
+    let on_start = region.placed(Vec2::new(x.x / length, x.y / length), to_local(start, oe));
+    regions_overlap(&region, &on_start, tol)
 }
 
 /// Why a profile is refused ([`check_regions`]).

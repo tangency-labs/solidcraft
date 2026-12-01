@@ -488,7 +488,7 @@ fn future_application_panel_record_is_retained_without_legacy_reimport() {
     app.load_prefs(&serde_json::json!({"panel_layout":future,"preferences":{"browser_width":777.0}}).to_string());
     assert_eq!(preferences_value(&app), Some(future.clone()));
     super::specimen::control_specimen(&mut app, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
-    assert_eq!(app.status.as_ref().map(|status| status.0.as_str()), Some(app.tr("prefs.panel_layout.recovery")));
+    assert_eq!(app.status.as_ref().map(|status| status.0.as_str()), Some(app.tr_by_id("prefs.panel_layout.recovery")));
     prepare_preference_fixture(&mut app);
     let value = preferences_value(&app).unwrap();
     assert_eq!(value.get("rejected"), Some(&future));
@@ -654,7 +654,7 @@ fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
         h.call("ui.resize", serde_json::json!({"width":200,"height":100}));
         *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         h.app.load_prefs(&saved);
-        let recovery = h.app.tr("prefs.panel_layout.recovery").to_string();
+        let recovery = h.app.tr_by_id("prefs.panel_layout.recovery").to_string();
         h.frame();
         let runtime = h.app.panel_runtime.as_ref().unwrap();
         assert_eq!(runtime.last_error().unwrap().rule, Rule::NoSpace);
@@ -680,6 +680,83 @@ fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
             assert!(h.app.status.is_none());
         }
     }
+}
+
+/// Saved production preferences holding the user layout "Mine" and a 320-point browser column:
+/// the record 0.52 and 0.53 write (version 1, a plain JSON catalogue), as parsed JSON.
+fn saved_production_record_with_a_user_layout() -> (serde_json::Value, f32) {
+    let mut h = crate::scenario::Harness::new();
+    h.app
+        .run_panel_command(
+            "panel.resize",
+            &serde_json::json!({"target":{"type":"column","id":"panel-column-browser"},"size":{"width":320,"height":600},"thickness_only":true}),
+        )
+        .unwrap();
+    h.app.run_panel_command("layout.save", &serde_json::json!({"name":"Mine"})).unwrap();
+    let width = browser_column_width(&h.app);
+    let saved: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+    (saved, width)
+}
+
+fn browser_column_width(app: &crate::SolveApp) -> f32 {
+    app.panel_runtime().unwrap().layout().layout().columns.iter().find(|column| column.id.0 == "panel-column-browser").unwrap().width
+}
+
+/// One saved workspace whose default layout does not read (a plugin's workspace whose panels
+/// changed, say), plus a field a newer build writes. Before #16674 was fixed either one set
+/// every saved layout aside for Classic.
+fn with_one_unreadable_workspace(panel_layout: &mut serde_json::Value) {
+    let catalogue = &mut panel_layout["catalogue"];
+    catalogue["builtins"].as_array_mut().unwrap().push(serde_json::json!({"name":"Gone","record":{"text":"{\"format\":"}}));
+    catalogue["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id":"plugin.gone.workspace","title_key":"ui.plugin_workspace.panel","default_preset":"Gone"}));
+    panel_layout["written_by_a_newer_build"] = serde_json::json!({"anything": [1, 2]});
+}
+
+fn restart_with(h: &mut crate::scenario::Harness, saved: &serde_json::Value) {
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    h.app.load_prefs(&saved.to_string());
+    h.frames(3);
+}
+
+#[test]
+fn one_unreadable_saved_workspace_never_costs_the_other_saved_layouts() {
+    let (mut saved, width) = saved_production_record_with_a_user_layout();
+    with_one_unreadable_workspace(&mut saved["panel_layout"]);
+    let mut h = crate::scenario::Harness::new();
+    let recovery = h.app.tr_by_id("prefs.panel_layout.recovery").to_string();
+    restart_with(&mut h, &saved);
+    let state = h.app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.pending.is_none() && !state.failed && state.rejected.is_none(), "the record is restored, not set aside");
+    assert_eq!(user_preset_names(&h.app), ["Mine"]);
+    assert_eq!(browser_column_width(&h.app), width);
+    assert!(state.unread.iter().any(|entry| entry.name == "Gone"), "the unreadable layout is kept verbatim");
+    let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+    assert_ne!(status, recovery);
+    assert!(status.contains("Gone"), "only the unreadable entry is named: {status}");
+}
+
+#[test]
+fn saved_layouts_set_aside_at_an_earlier_start_come_back_once_they_read() {
+    // What an earlier build saved after it set the whole record aside: the fallback layouts, with
+    // the person's own record kept in `rejected`. Every later start showed the recovery notice.
+    let (mut own, width) = saved_production_record_with_a_user_layout();
+    with_one_unreadable_workspace(&mut own["panel_layout"]);
+    let mut fallback: serde_json::Value = serde_json::from_str(&crate::scenario::Harness::new().app.prefs()).unwrap();
+    fallback["panel_layout"]["rejected"] = own["panel_layout"].clone();
+    let mut h = crate::scenario::Harness::new();
+    restart_with(&mut h, &fallback);
+    assert_eq!(user_preset_names(&h.app), ["Mine"], "the kept record is restored");
+    assert_eq!(browser_column_width(&h.app), width);
+    let state = h.app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.rejected.is_none(), "nothing is set aside any more");
+    // A kept record that still does not read (a newer build's) stays kept, exactly.
+    let future = serde_json::json!({"version":99,"future":true});
+    fallback["panel_layout"]["rejected"] = future.clone();
+    restart_with(&mut h, &fallback);
+    assert_eq!(preferences_value(&h.app).and_then(|value| value.get("rejected").cloned()), Some(future));
 }
 
 #[test]
@@ -734,7 +811,12 @@ fn invalid_packed_catalogue_and_unknown_legacy_fields_remain_recoverable() {
     let mut restored = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     restored.load_prefs(&serde_json::json!({"panel_layout":unknown_legacy}).to_string());
     super::specimen::control_specimen(&mut restored, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
-    assert_eq!(preferences_value(&restored).unwrap()["rejected"], unknown_legacy);
+    // A legacy snapshot this build can't read only seeds a first layout: it is left out, and the
+    // saved layouts themselves restore instead of being set aside whole (#16674).
+    let value = preferences_value(&restored).unwrap();
+    assert!(value.get("rejected").is_none());
+    assert!(value["legacy"].is_null());
+    assert_eq!(value["catalogue"], valid["catalogue"]);
 }
 
 #[test]
@@ -14846,7 +14928,7 @@ fn plugin_panels_unknown_widgets_draw_a_newer_host_placeholder() {
     panel.panel.layout.nodes = vec![solidcraft_engine::plugin::ui::Node { widget: solidcraft_engine::plugin::ui::Widget::Unknown }];
     let ctx = crate::fonts::test_context();
     let output = crate::test_support::frame(&ctx, Default::default(), |ui| super::plugin::draw(ui, &panel, 0, &mut Vec::new(), "in", 0));
-    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == solidcraft_ui_text::tr("ui.plugin_panel_newer")));
+    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == tr!("ui.plugin_panel_newer")));
 }
 
 #[test]
@@ -14865,7 +14947,10 @@ fn production_browser_and_history_mount_existing_content_once_and_preserve_combi
             assert_eq!(crate::scenario::handle_at(&format!("timeline:{name}")).is_some(), !combined);
         }
         if combined {
-            assert!(rows.iter().any(|row| row.0 == solidcraft_ui_text::tr("ui.history_title")), "combined History keeps its real Browser folder");
+            assert!(
+                rows.iter().any(|row| row.0 == solidcraft_ui_text::tr_by_id("ui.history_title")),
+                "combined History keeps its real Browser folder"
+            );
         } else {
             let history = frame.layout.sections.iter().find(|card| card.instance == id("history")).unwrap();
             assert!(history.inline, "Bottom History uses the generic one-row composition");
@@ -15309,7 +15394,7 @@ fn universal_chrome_controls_have_real_accessible_widgets_and_stable_ids_at_both
                     };
                     assert_eq!(node.role(), expected_role, "the actual widget role follows its typed target: {control:?}");
                     if matches!(&control.target, HostControlTarget::Pointer(HostPointerTarget::Menu { .. })) {
-                        assert_eq!(control.accessible_name, solidcraft_ui_text::tr("ui.panel_host.menu"));
+                        assert_eq!(control.accessible_name, solidcraft_ui_text::tr_by_id("ui.panel_host.menu"));
                     }
                 }
             }
@@ -15466,8 +15551,8 @@ fn universal_inline_specimen_uses_one_total_row_with_real_content_and_shared_con
     assert!(runtime.layout().registry().get(&instance.kind).unwrap().header_actions.is_empty(), "the inline log declares no custom or debug actions");
     assert!(frame.controls.iter().any(|control| matches!(control.target, HostControlTarget::Pointer(HostPointerTarget::Menu { .. }))));
     assert!(frame.controls.iter().any(|control| matches!(control.target, HostControlTarget::Pointer(HostPointerTarget::Collapse { .. }))));
-    assert!(h.widget(solidcraft_ui_text::tr("ui.panel_fixture.inline")).is_some());
-    assert!(h.widget(solidcraft_ui_text::tr("ui.panel_fixture.caption")).is_none());
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("ui.panel_fixture.inline")).is_some());
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("ui.panel_fixture.caption")).is_none());
 }
 
 #[test]

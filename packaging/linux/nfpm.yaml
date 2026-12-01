@@ -58,6 +58,13 @@ overrides:
       - mesa-vulkan-drivers
       - xdg-desktop-portal
 
+# xz instead of nfpm's default gzip: the .deb and .rpm are about 20 MB smaller, and every dpkg and
+# rpm reads it.
+deb:
+  compression: xz
+rpm:
+  compression: xz
+
 contents:
   - src: ${STAGE}/usr/bin/solidcraft
     dst: /usr/bin/solidcraft
@@ -65,6 +72,9 @@ contents:
   - src: ${STAGE}/usr/bin/solidcraft-cli
     dst: /usr/bin/solidcraft-cli
     file_info: { mode: 0755 }
+  - src: ${STAGE}/usr/lib/solidcraft/SolidCraft.sym.gz
+    dst: /usr/lib/solidcraft/SolidCraft.sym.gz
+    file_info: { mode: 0644 }
   - src: ${STAGE}/usr/share/
     dst: /usr/share/
     type: tree
