@@ -317,7 +317,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
-            "plane: XY|XZ|YZ|construction plane name or id|{origin, normal}|{origin, x_dir, y_dir} (origin coordinates may be length expressions; the mirror follows them, or a construction plane)",
+            "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin)",
         )),
     CommandSpec::new("solid.hole", "Hole", hole).begins_edit()
         .at("SOLID", "CREATE")
@@ -3868,7 +3868,14 @@ fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_do
 /// (the root, say) would otherwise build local geometry about a world plane or axis.
 /// `kind` is in the world, or in the active component's frame when `frames` mapped it. Features
 /// of two components are refused.
-fn add_copy_of_features(s: &mut Session, p: &Value, mut kind: FeatureKind, features: &[solidcraft_doc::FeatureId], cmd: &str) -> Result<Value> {
+fn add_copy_of_features(
+    s: &mut Session,
+    p: &Value,
+    mut kind: FeatureKind,
+    features: &[solidcraft_doc::FeatureId],
+    cmd: &str,
+    captured_plane: bool,
+) -> Result<Value> {
     let mut owners: Vec<u64> = features.iter().filter_map(|f| s.doc.feature(f.0)).map(|f| f.component).collect();
     owners.sort_unstable();
     owners.dedup();
@@ -3876,33 +3883,44 @@ fn add_copy_of_features(s: &mut Session, p: &Value, mut kind: FeatureKind, featu
         [] => s.active_component,
         [one] => *one,
         // Features of several components keep the replay's own mapping, as before.
-        _ => return add_feature(s, p, kind),
+        _ => return add_feature_in(s, p, kind, !captured_plane),
     };
     if !crate::frames::placed(s) {
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     if owner == s.active_component {
         // Authored in the active component's frame, where `frames` leaves a named plane as it is.
         let target = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
         mirror_plane_into(s, &mut kind, &target);
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     // Only features that make bodies of their own are copied in their component's frame. A join,
     // cut or round acts on bodies that may belong to other components, which replay maps itself.
     let own_bodies = features.iter().all(|f| s.model.state().bodies.iter().any(|b| b.feature == f.0));
     if !own_bodies {
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     let owner_frame = s.placed_document().component_transform(owner);
     let to_owner = solidcraft_doc::mat_inverse(&owner_frame)
         .ok_or_else(|| bad(cmd, "the component holding the features to copy is in a singular frame, so the copy cannot be placed"))?;
     // From the frame the kind is in to the owner's.
     let from = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
-    kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
-    mirror_plane_into(s, &mut kind, &owner_frame);
+    if !captured_plane {
+        kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
+        mirror_plane_into(s, &mut kind, &owner_frame);
+    }
     let saved = (s.active_component, s.active_occurrence_path.take());
     s.active_component = owner;
-    let reply = add_feature_in(s, p, kind, false);
+    // A face attachment carries its author occurrence path as well as its
+    // plane. Recapture in the new owner rather than just moving the plane.
+    let reply = (|| {
+        if captured_plane && let FeatureKind::Mirror { plane, .. } = &mut kind {
+            let pick = p.get("plane").ok_or_else(|| bad(cmd, "missing mirror face"))?;
+            *plane = super::sketch::face::capture(s, pick, cmd)?;
+            super::sketch::face::capture_positions(s, plane)?;
+        }
+        add_feature_in(s, p, kind, false)
+    })();
     (s.active_component, s.active_occurrence_path) = saved;
     reply
 }
@@ -3955,7 +3973,7 @@ fn finish_pattern(
             occurrences: Vec::new(),
             join,
         };
-        let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern")?;
+        let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern", false)?;
         if let Some(template) = body_name_template {
             reply["body_name_template"] = json!(template);
         }
@@ -4347,6 +4365,14 @@ fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {
     finish_pattern(s, p, features, pattern, bodies)
 }
 
+/// Read the same plane in Mirror execution and its read-only body-contact preview.
+fn mirror_plane(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::PlaneRef> {
+    match p.get("plane").filter(|value| value.get("face").is_some()) {
+        Some(face) => super::sketch::face::capture(s, face, cmd),
+        None => plane_param(s, p.get("plane"), cmd),
+    }
+}
+
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.mirror";
     let bodies = string_list(cmd, p, "bodies")?;
@@ -4355,16 +4381,20 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`placements` requires `bodies`"));
     }
     let features = if bodies.is_empty() { source_features(s, p, cmd)? } else { Vec::new() };
-    let plane = plane_param(s, p.get("plane"), cmd)?;
+    let picked_face = p.get("plane").filter(|value| value.get("face").is_some());
+    let plane = mirror_plane(s, p, cmd)?;
     let combine = bool_(p, "combine").unwrap_or(false);
     let ResolvedBodies { bodies, placements, warning } = if explicit_placements.is_empty() {
         placed_bodies(s, bodies, cmd)?
     } else {
         resolve_explicit_placements(s, bodies, explicit_placements, cmd)?
     };
+    if picked_face.is_some() {
+        super::sketch::face::capture_positions(s, &plane)?;
+    }
     let sources = features.clone();
     let kind = FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements };
-    let mut reply = add_copy_of_features(s, p, kind, &sources, cmd)?;
+    let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
         copies_keep_looks(s, &reply, &bodies)?;
@@ -4466,7 +4496,7 @@ impl Session {
         if sources.is_empty() {
             return Ok(None);
         }
-        let plane = plane_param(self, p.get("plane"), cmd)?;
+        let plane = mirror_plane(self, p, cmd)?;
         let state = self.model.state();
         let (vals, _) = self.doc.param_values();
         let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
@@ -5023,7 +5053,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         let direction = match p.get("direction").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => {
-                let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
+                let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
                 if !(d.len() > 1e-12) {
                     return Err(bad(cmd, "`direction` must not be zero"));
                 }

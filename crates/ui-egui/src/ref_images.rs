@@ -70,6 +70,16 @@ fn forget_removed(app: &SolveApp) {
     TEX.with(|t| t.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
 }
 
+/// Canvas `c` is drawn: shown, in play at the timeline's position, and not hidden by an Isolate.
+/// An Isolate leaves only what was picked, so with the other parts set to Hidden the images go
+/// too, all but the one whose canvas panel is open.
+fn drawn(app: &SolveApp, c: &Canvas) -> bool {
+    use solidcraft_engine::schema::view_navigation::IsolateShow;
+    let isolated = app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
+    let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
+    c.visible && !app.session.doc.canvas_rolled_back(c) && (!isolated || edited)
+}
+
 /// The visible canvases as GPU quads.
 pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
     forget_removed(app);
@@ -81,7 +91,7 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
     let state = app.session.model.state();
     doc.canvases
         .iter()
-        .filter(|c| c.visible && c.opacity > 0.0 && !doc.canvas_rolled_back(c))
+        .filter(|c| c.opacity > 0.0 && drawn(app, c))
         .filter_map(|c| {
             // An anchored canvas follows its sketch's points.
             let corners = doc.canvas_corners(&vals, c, &state).ok()?;
@@ -121,7 +131,7 @@ pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj)
     }
     let (vals, _) = doc.param_values();
     let state = app.session.model.state();
-    for c in doc.canvases.iter().filter(|c| c.visible && !doc.canvas_rolled_back(c)) {
+    for c in doc.canvases.iter().filter(|c| drawn(app, c)) {
         let Ok([bl, br, _, tl]) = doc.canvas_corners(&vals, c, &state) else { continue };
         let Some(tex) = texture(ui.ctx(), c) else { continue };
         let arr = |p: solidcore_record::Vec3| [p.x, p.y, p.z];
@@ -266,6 +276,35 @@ mod codec_tests {
         h.app.run("timeline.rollback", json!({ "position": "end" })).unwrap();
         assert!(!h.app.session.doc.canvas_rolled_back(&h.app.session.doc.canvases[0]));
         assert_eq!(super::gpu_images(&h.app).len(), 1, "rolled forward again, the image is back");
+    }
+
+    /// An Isolate with the other parts hidden hides the reference images too (#24736).
+    #[test]
+    fn a_canvas_is_hidden_while_an_isolate_hides_the_other_parts() {
+        use serde_json::json;
+        use solidcraft_engine::schema::view_navigation::IsolateShow;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let id = h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
+        let body = h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let name = h.app.session.model.state().bodies[0].name.clone();
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "{body}");
+
+        h.app.run("browser.visibility", json!({"visible": true, "items": [name], "isolate": true})).unwrap();
+        assert!(super::gpu_images(&h.app).is_empty(), "Isolate hides the image with the other parts");
+        h.app.preferences.isolate_others = IsolateShow::Transparent;
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "with the others see-through the image stays");
+        h.app.preferences.isolate_others = IsolateShow::Hidden;
+        // The image being edited stays in sight.
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        assert_eq!(super::gpu_images(&h.app).len(), 1);
+        h.app.tree.canvas_panel = None;
+
+        h.app.run("browser.unisolate", json!({})).unwrap();
+        assert_eq!(super::gpu_images(&h.app).len(), 1, "Unisolate brings the image back");
     }
 
     #[test]

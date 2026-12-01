@@ -2991,6 +2991,21 @@ fn every_other_offset_refusal_says_why_and_where() {
             None,
             R::LoopGapUncertified,
         ),
+        // (#18252) a kept face beside a moved one that it meets nowhere near their edge's end
+        (
+            O::SideMissesFace {
+                face: other,
+                side: named,
+                vertex: solidcore::VertexId::from_index(2),
+                clear: 4.5,
+            },
+            None,
+            R::SideMissesFace {
+                side: Some(7),
+                vertex: None,
+                clear: 4.5,
+            },
+        ),
         // (#17882) the step between an open face and a round tangent to it
         (
             O::ShellTangentCurveUncertified,
@@ -4745,6 +4760,81 @@ mod drafts {
             };
             assert!(check(&[side]).is_err());
             assert!(check(&[side, cavity]).is_ok());
+        }
+    }
+
+    /// #18252 (stress corpus S0034): a frustum r 25 at z = 0 to r 10 at z = 50 with a notch
+    /// r 1.2 about (0, 10) from z = 40 up through its rim, its side drafted 3 degrees about
+    /// z = 0, leaning in: r = 25 - k z, k = tan(atan(0.3) + 3 degrees). The notch spans radii 8.8
+    /// to 11.2 from the axis, and the drafted side is inside 8.8 above z = 16.2 / k = 45.25: there
+    /// the side and the notch's wall share no point, so the edge between them, which runs up to
+    /// z = 50, has nowhere to go. The right body keeps the notch only as a bite in the side
+    /// between z = 40 and 45.25 (44645.6729051: the drafted frustum, 44654.4707451, less the
+    /// notch's overlap with it); building it means cutting the notch's wall back, which the local
+    /// operation does not do. So the draft is refused naming the notch's wall and how far from
+    /// the edge's end the two are proved apart (not "no certified bound"), and the part is left
+    /// as it was. Building it is #18252's open part (the kernel rig's
+    /// `booleans/18252-draft-cone-side-past-a-notch-in-its-rim`). The same draft builds without
+    /// the notch and with the notch inside the top (about (0, 5)).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+    fn a_cones_side_drafted_past_a_notch_in_its_rim_is_refused_naming_the_notchs_wall() {
+        // tan(atan(0.3) + 3 degrees)
+        const K: f64 = 0.358_036_955_809_613_87;
+        all_fixes();
+        let top = 25.0 - 50.0 * K;
+        let drafted = PI * 50.0 / 3.0 * (25.0 * 25.0 + 25.0 * top + top * top);
+        for centre in [None, Some(5.0), Some(10.0)] {
+            let mut b = make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
+            if let Some(y) = centre {
+                let notch = make_cylinder([0.0, y, 40.0], 1.2, 10.0).unwrap();
+                b = crate::boolean::boolean(b, notch, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            let o = order(&b);
+            let side = face(&b, &o, |bx| bx.max().x > 24.0 && bx.max().z > 49.0);
+            let before = volume(&b);
+            let got = draft(&b, &o, &[side], [0.0; 3], Z, Z, THREE);
+            match centre {
+                // no notch: the drafted frustum
+                None => {
+                    assert_eq!(got, Ok(()));
+                    assert!(rel(volume(&b), drafted) < 1e-9, "{}", volume(&b));
+                }
+                // the notch inside the top (radii 3.8 to 6.2, inside the drafted side's 7.1 at
+                // the top): the drafted frustum less the notch's whole disc
+                Some(5.0) => {
+                    assert_eq!(got, Ok(()));
+                    let want = drafted - PI * 1.2 * 1.2 * 10.0;
+                    assert!(rel(volume(&b), want) < 1e-9, "{}", volume(&b));
+                }
+                _ => {
+                    let e = got.unwrap_err();
+                    let Error::OffsetRefused {
+                        face: refused_at,
+                        why:
+                            crate::OffsetRefusal::SideMissesFace {
+                                side: Some(wall),
+                                clear,
+                                ..
+                            },
+                    } = &e
+                    else {
+                        panic!("{e:?}");
+                    };
+                    assert_eq!(*refused_at, Some(side));
+                    let notch = face(&b, &o, |bx| {
+                        bx.min().y > 8.7 && bx.max().z - bx.min().z > 5.0
+                    });
+                    assert_eq!(*wall, notch);
+                    // the edge's ends are at z = 40 to 50, and nothing of the two above 45.25
+                    // meets: the proof holds at least past the tolerance, at most past 50 - 45.25
+                    assert!(*clear > 1e-5 && *clear < 50.0 - 16.2 / K, "{clear}");
+                    assert!(e.to_string().contains("never meets its new surface"), "{e}");
+                    assert!(rel(volume(&b), before) < 1e-12);
+                }
+            }
         }
     }
 
