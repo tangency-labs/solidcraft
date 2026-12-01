@@ -1495,6 +1495,7 @@ impl Body {
 
     /// The very same shape (shared record or mesh), whatever its colour, paint or face splits.
     pub fn same_shape(&self, other: &Body) -> bool {
+        let _span = solidcraft_profile::span("kernel", "same_shape");
         self.record.same(&other.record)
             && match (&self.mesh, &other.mesh) {
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -2434,6 +2435,7 @@ impl Body {
     /// is its triangles'. Measured once per record: a boolean asks for the box of every body it
     /// meets, and the same bodies come back feature after feature. A failure is not kept.
     pub fn exact_bounds(&self) -> Result<Aabb3> {
+        let _span = solidcraft_profile::span("kernel", "exact_bounds");
         // Another kernel's box, when it gives one: a tight box, as this is.
         if let Some(held) = self.held_bounds() {
             return Ok(held);
@@ -3124,6 +3126,7 @@ impl Body {
     /// within the record's tolerance of a triangle, else inside when rays from the point cross
     /// it an odd number of times.
     pub fn classify_point(&self, p: Vec3) -> Result<PointClass> {
+        let _span = solidcraft_profile::span("kernel", "classify_point");
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return Err(KernelError::Invalid(format!("point classification: the point {p} is not finite")));
         }
@@ -3834,6 +3837,7 @@ impl Body {
     /// several carry their history over `[self]` (their faces and edges are its own), so
     /// whoever names them can follow it.
     pub fn lumps(&self) -> Result<Vec<Body>> {
+        let _span = solidcraft_profile::span("kernel", "lumps");
         // A body in one piece is itself, with no record read when its topology says so.
         if self.is_mesh() || self.material_region_count() < 2 {
             return Ok(vec![self.clone()]);

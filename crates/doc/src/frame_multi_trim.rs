@@ -185,6 +185,7 @@ fn tool(plane: &Plane, outline: &[Region2], start: f64, end: f64, cuts: &[Cut], 
         return Err(DocError::Invalid("a tube's fitting tool is not one solid".into()));
     };
     for cut in cuts {
+        let _span = solidcraft_profile::span("doc", "fit_tool_cut");
         let plane = Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("a tube's corner cut has no plane".into()))?;
         body = kernel::half_space(&body, &plane, true)?.0.ok_or_else(|| DocError::Invalid("a tube's fitting tool was cut away completely".into()))?;
     }
@@ -229,9 +230,15 @@ fn fitted(
     let w = diagonal(&member.body, end_point, toward, middle);
     // The zone runs `w` past the member's own end: an end built past its line's end (an open section fitted at an
     // angle) is cut over the whole crossing it reaches, and every tool that far off is looked at.
-    let out = w + kernel::reach_past(&member.body, end_point, toward)?;
-    let half = end_point.dist(middle);
     let end = Plane::from_normal(end_point, toward).ok_or_else(|| DocError::Invalid(format!("the member on line `{id}` has no end plane")))?;
+    // Its box's reach is enough here (never less than its own): a zone run on too far only meets tools that cut
+    // nothing of the member, and those are passed over.
+    let out = w + if EXACT_REACH.with(std::cell::Cell::get) {
+        kernel::reach_past(&member.body, end_point, toward)?
+    } else {
+        box_levels(&member.body, &end)?[1].max(0.0)
+    };
+    let half = end_point.dist(middle);
     // The tools that reach the end zone, each with how deep its crossing may run: the section plus the tool's
     // own size.
     let mut reach = Vec::new();
@@ -245,6 +252,7 @@ fn fitted(
         }
         let size = b.max - b.min;
         let depth = w + size.x.min(size.y).min(size.z);
+        let _span = solidcraft_profile::span("doc", "fit_gate");
         let gate = zone(end_point, toward, (w, out), depth.min(half / 2.0))?;
         if kernel::boolean(&tool.body, &gate, BoolOp::Intersect)?.is_none() {
             continue;
@@ -266,49 +274,86 @@ fn fitted(
     let roles = (0..clip.face_count()).map(|k| vec![format!("fit_zone:{k}")]).collect();
     let clip = Traced::made(clip, Some(roles));
     let mut fitted: Option<Traced> = None;
-    // Where each tool lies along the member from its end (out of it).
-    let mut spans: Vec<(&Traced, [f64; 2])> = Vec::new();
-    for &(tool, _) in &reach {
-        // ponytail: every tool is clipped, even one wholly inside the zone; skip those if the boolean shows.
-        let Some(part) = kernel::boolean(&tool.body, &clip.body, BoolOp::Intersect)? else { continue };
-        let span = kernel::levels_along(&part, &end)?;
-        let part = Traced::step(part, &[tool, &clip]);
+    // The tools that cut the member, each with its part in the zone.
+    let mut cutting: Vec<(&Traced, kernel::Body)> = Vec::new();
+    // Each tool's part in the zone, all at once: they don't depend on each other.
+    // ponytail: every tool is clipped, even one wholly inside the zone; skip those if the boolean shows.
+    let parts = kernel::map_on_threads(&reach, PART_THREADS, |&(tool, _)| {
+        let _span = solidcraft_profile::span("doc", "fit_part");
+        kernel::boolean(&tool.body, &clip.body, BoolOp::Intersect)
+    });
+    for (&(tool, _), part) in reach.iter().zip(parts) {
+        let _span = solidcraft_profile::span("doc", "fit_cut");
+        let Some(part) = part.ok_or_else(|| DocError::Invalid(format!("fitting the member on line `{id}` failed")))?? else { continue };
+        let traced = Traced::step(part.clone(), &[tool, &clip]);
         let from = fitted.as_ref().unwrap_or(member);
-        let Some(cut) = kernel::boolean(&from.body, &part.body, BoolOp::Cut)? else { return Ok(None) };
+        let Some(cut) = kernel::boolean(&from.body, &traced.body, BoolOp::Cut)? else { return Ok(None) };
         // Only a tool that cuts the member is one it ends at (one beside it may lie in the zone too).
         if !cut.same_shape(&from.body) {
-            spans.push((tool, span));
+            cutting.push((tool, part));
         }
-        fitted = Some(Traced::step(cut, &[from, &part]));
+        fitted = Some(Traced::step(cut, &[from, &traced]));
     }
     let Some(fitted) = fitted else { return Ok(Some(member.clone())) };
-    // Nothing is kept past the far side of the tools it ends at (those reaching back to its end, else the nearest
-    // past it): a member deeper than a tube it ends at (a 120 mm tube on a 100 mm beam) isn't cut through by it, and
-    // is notched over it rather than run on past it, through what lies beyond: it ends at their outer faces.
-    let mut at_end: Vec<_> = spans.iter().filter(|(_, [lo, _])| *lo <= 1e-6).collect();
+    // Nothing is kept past the far side of the tools it ends at (those whose part reaches back to its end, else the
+    // nearest past it): a member deeper than a tube it ends at (a 120 mm tube on a 100 mm beam) isn't cut through by
+    // it, and is notched over it rather than run on past it, through what lies beyond: it ends at their outer faces.
+    let meshed = kernel::map_on_threads(&cutting, PART_THREADS, |(_, part)| mesh_points(part));
+    let mut cutting_points = Vec::with_capacity(cutting.len());
+    for ((tool, part), points) in cutting.iter().zip(meshed) {
+        let points = points.ok_or_else(|| DocError::Invalid(format!("fitting the member on line `{id}` failed")))??;
+        cutting_points.push((*tool, part, points));
+    }
+    let mut at_end: Vec<&(&Traced, &kernel::Body, Vec<Vec3>)> = cutting_points.iter().filter(|c| reaches_back(&c.2, &end)).collect();
     if at_end.is_empty() {
-        at_end.extend(spans.iter().min_by(|a, b| a.1[0].total_cmp(&b.1[0])));
+        let level = |c: &&(&Traced, &kernel::Body, Vec<Vec3>)| c.2.iter().map(|p| (*p - end_point).dot(end.normal())).fold(f64::INFINITY, f64::min);
+        at_end.extend(cutting_points.iter().min_by(|a, b| level(a).total_cmp(&level(b))));
     }
     let mut sides = Vec::new();
-    for (tool, [_, hi]) in &at_end {
-        let others: Vec<&kernel::Body> = at_end.iter().filter(|(t, _)| !std::ptr::eq(*t, *tool)).map(|(t, _)| &t.body).collect();
-        let faces = far_faces(&tool.body, &others, toward, gap)?;
+    for (tool, part, points) in at_end.iter().copied() {
+        let others: Vec<&[Vec3]> = at_end.iter().filter(|c| !std::ptr::eq(c.0, *tool)).map(|c| c.2.as_slice()).collect();
+        let faces = far_faces(&tool.body, points, &others, toward, gap);
         if faces.is_empty() {
             // The tools stand `gap` off the tubes: the tube's own far side is `gap` nearer.
+            let hi = kernel::levels_along(part, &end)?[1];
             sides.extend(Plane::from_normal(end_point + toward * (hi - gap), toward));
         } else {
             sides.extend(faces);
         }
     }
-    let mut fitted = fitted;
-    for side in &sides {
-        if kernel::half_space(&fitted.body, side, true)?.0.is_none() {
-            continue;
+    // The piece kept is chosen first, then cut at the sides: what lay past the tools in pieces of its own is gone
+    // already, and nothing is cut where it lies flush with a side.
+    let Some(mut kept) = chosen(fitted, (end_point, toward, middle), far, &reach)? else { return Ok(None) };
+    let mut split = false;
+    {
+        let _span = solidcraft_profile::span("doc", "far_side_cut");
+        // One boolean for all the sides, none where its box lies behind them: what reaches past is cut off. A cut the
+        // kernel can't make is tried a hair further out, then passed over.
+        // ponytail: sides passed over leave what reaches past them; report it if one shows.
+        // Only the sides something of it lies past (by more than a micron, read from its mesh): a side it lies
+        // flush with would leave edges barely apart, which later booleans can't imprint.
+        let points = mesh_points(&kept.body)?;
+        let sides: Vec<Plane> = sides.into_iter().filter(|side| points.iter().any(|p| (*p - side.origin).dot(side.normal()) > 1e-3)).collect();
+        let further: Vec<Plane> = sides.iter().map(|side| side.offset(1e-4)).collect();
+        if sides.is_empty() {
+        } else if let Ok((part, region)) = kernel::behind_planes(&kept.body, &sides).or_else(|_| kernel::behind_planes(&kept.body, &further)) {
+            let Some(part) = part else { return Ok(None) };
+            if let Some(region) = region {
+                split = part.lumps()?.len() > 1;
+                kept = Traced::step(part, &[&kept, &numbered_tool(region)]);
+            }
         }
-        let (kept, tool) = kernel::half_space(&fitted.body, side, false)?;
-        let Some(kept) = kept else { return Ok(None) };
-        fitted = Traced::step(kept, &[&fitted, &numbered_tool(tool)]);
     }
+    if split {
+        return chosen(kept, (end_point, toward, middle), far, &reach);
+    }
+    Ok(Some(kept))
+}
+
+/// The piece of `fitted` (a member fitted at its end at `end_point`, `toward` out of it, with `reach` its tools) that
+/// is kept: the one holding `middle`, else (or with `far`, [`fit_piece_end`]) the one reaching farthest from the end,
+/// dropped when it lies wholly inside the tools.
+fn chosen(fitted: Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), far: bool, reach: &[(&Traced, f64)]) -> Result<Option<Traced>> {
     let lumps = fitted.body.lumps()?;
     let lineages = Lineage::lumps(&fitted.body, fitted.lineage.as_ref(), &lumps);
     let mut pieces: Vec<Traced> = lumps.into_iter().zip(lineages).map(|(body, lineage)| Traced { body, lineage, recipe: None }).collect();
@@ -344,38 +389,99 @@ fn fitted(
     // when it comes out of them, and dropped when it lies wholly inside them (ruling C4).
     // ponytail: a coplanar cut's sliver counts as sticking out and keeps the piece; measure what is left if one shows.
     let mut rest = Some(piece.body.clone());
-    for &(tool, _) in &reach {
+    for &(tool, _) in reach {
         let Some(b) = rest else { break };
         rest = kernel::boolean(&b, &tool.body, BoolOp::Cut)?;
     }
     Ok(rest.map(|_| piece))
 }
 
+thread_local! {
+    /// Whether [`fitted`] measures how far the member reaches past its end exactly ([`with_exact_reach`]).
+    static EXACT_REACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` with fitting measuring how far each member reaches past its end exactly, where it otherwise takes its box's
+/// reach (never less, and far cheaper: the zone a tool is clipped to only runs on further, where it cuts nothing).
+/// For a fit that failed: the kernel's booleans can fail on one zone and not on the other.
+pub(crate) fn with_exact_reach<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXACT_REACH.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(EXACT_REACH.with(|c| c.replace(true)));
+    f()
+}
+
+/// The most threads one end's tools are clipped to its zone on at once.
+const PART_THREADS: usize = 4;
+
+/// How far `body`'s box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own reach
+/// ([`kernel::levels_along`]), and only its box's corners to read, where that copies and turns the whole body.
+fn box_levels(body: &kernel::Body, plane: &Plane) -> Result<[f64; 2]> {
+    let b = body.exact_bounds()?;
+    let n = plane.normal();
+    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
+    for k in 0..8 {
+        let c = Vec3::new(
+            if k & 1 == 0 { b.min.x } else { b.max.x },
+            if k & 2 == 0 { b.min.y } else { b.max.y },
+            if k & 4 == 0 { b.min.z } else { b.max.z },
+        );
+        let level = (c - plane.origin).dot(n);
+        span = [span[0].min(level), span[1].max(level)];
+    }
+    Ok(span)
+}
+
 /// The outer faces of `tool` (grown by `gap`) that a member running into it along unit `toward` must not pass: its
-/// flat faces facing within 60° of `toward` that it lies wholly behind and none of `others` (the other tools the
-/// member ends at) reaches past, each `gap` back to the tube's own face, its normal out of the tube. None for a tube
-/// with no such face (a round tube across the member).
-fn far_faces(tool: &kernel::Body, others: &[&kernel::Body], toward: Vec3, gap: f64) -> Result<Vec<Plane>> {
+/// flat faces facing within 60° of `toward` that its part at the member's end (the points of its mesh, `part`) lies
+/// wholly behind, and none of `others` (the other tools' parts the member ends at) reaches past, each `gap` back to
+/// the tube's own face, its normal out of the tube. None for a tube with no such face (a round tube across the member).
+///
+/// Behind and past are read from the parts' meshes ([`FIT_CHORD`]): their points lie on the parts, so a part a mesh
+/// point lies past reaches past; one none does reaches at most a chord past, which is taken as behind.
+fn far_faces(tool: &kernel::Body, part: &[Vec3], others: &[&[Vec3]], toward: Vec3, gap: f64) -> Vec<Plane> {
+    let past = |points: &[Vec3], face: &Plane| {
+        let n = face.normal();
+        points.iter().any(|p| (*p - face.origin).dot(n) > 1e-6)
+    };
     let mut faces = Vec::new();
     for k in 0..tool.face_count() {
         let Some(face) = tool.planar_face(k) else { continue };
-        if face.normal().dot(toward) < 0.5 || kernel::levels_along(tool, &face)?[1] > 1e-6 {
+        if face.normal().dot(toward) < 0.5 || past(part, &face) || others.iter().any(|o| past(o, &face)) {
             continue;
         }
-        let mut covered = false;
-        for other in others {
-            covered |= kernel::levels_along(other, &face)?[1] > 1e-6;
-        }
-        if !covered {
-            faces.extend(Plane::from_normal(face.origin - face.normal() * gap, face.normal()));
-        }
+        faces.extend(Plane::from_normal(face.origin - face.normal() * gap, face.normal()));
     }
-    Ok(faces)
+    faces
+}
+
+/// The chord (mm) a tool's part at a member's end is meshed with, to read what lies behind its faces and its end.
+const FIT_CHORD: f64 = 0.01;
+
+/// The points of `part`'s mesh ([`FIT_CHORD`]), its vertices among them: each on the part, and none of the part
+/// farther than a chord from them.
+fn mesh_points(part: &kernel::Body) -> Result<Vec<Vec3>> {
+    let _span = solidcraft_profile::span("doc", "fit_part_mesh");
+    let mut points: Vec<Vec3> = part.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+    points.extend(part.mesh(&kernel::MeshTolerance::chord(FIT_CHORD))?.positions);
+    Ok(points)
+}
+
+/// Whether a part, the points of its mesh `points`, reaches back to the member's end (`end`, its normal out of the
+/// member).
+fn reaches_back(points: &[Vec3], end: &Plane) -> bool {
+    let n = end.normal();
+    points.iter().any(|p| (*p - end.origin).dot(n) <= 1e-6)
 }
 
 /// Whether `tool` cuts `member` short of its end (`end`, its normal out of the member): a piece of what is left,
 /// without `middle`, reaches back from the end towards it.
 fn crosses_short(member: &kernel::Body, tool: &kernel::Body, end: &Plane, middle: Vec3) -> Result<bool> {
+    let _span = solidcraft_profile::span("doc", "crosses_short");
     let Some(cut) = kernel::boolean(member, tool, BoolOp::Cut)? else { return Ok(false) };
     for lump in cut.lumps()? {
         if lump.classify_point(middle)? == PointClass::Outside && kernel::half_space(&lump, end, false)?.0.is_some() {

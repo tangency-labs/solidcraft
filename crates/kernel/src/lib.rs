@@ -445,6 +445,7 @@ pub use offset_curve::OffsetFrom;
 pub use offset_curve::offset_on_face;
 pub use ops::BoolOp;
 pub use ops::apart;
+pub use ops::behind_planes;
 pub use ops::half_space;
 pub use ops::intersect_prism;
 pub use ops::join_apart;

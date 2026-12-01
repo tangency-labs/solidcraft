@@ -1,6 +1,7 @@
 use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
+use solidcraft_geom::prelude::*;
 
 use crate::Result;
 use crate::body::Body;
@@ -192,6 +193,25 @@ pub fn measure_mass_many(bodies: &[&Body]) -> Vec<Result<MassMeasure>> {
 /// its exact box read there), so the span is the body's own, not the shadow of its world box.
 /// A mesh body has no solidcore form and is refused.
 pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
+    let _span = solidcraft_profile::span("kernel", "levels_along");
+    // Along an axis the body's own exact box gives the span: no copy turned into the plane's frame.
+    let n = plane.x.cross(plane.y);
+    let len = n.len();
+    if len.is_finite() && len > 0.0 && !b.is_mesh() {
+        let n = n / len;
+        let axes = [n.x, n.y, n.z];
+        if let Some(axis) = axes.iter().position(|c| (c.abs() - 1.0).abs() <= 1e-12) {
+            let sign = axes.get(axis).copied().unwrap_or(1.0).signum();
+            let bb = b.exact_bounds()?;
+            let pick = |v: solidcore_record::Vec3| [v.x, v.y, v.z].get(axis).copied().unwrap_or(f64::NAN);
+            let at = pick(plane.origin);
+            let (lo, hi) = ((pick(bb.min) - at) * sign, (pick(bb.max) - at) * sign);
+            let span = if sign > 0.0 { [lo, hi] } else { [hi, lo] };
+            if span.iter().all(|v| v.is_finite()) {
+                return Ok(span);
+            }
+        }
+    }
     let form = b.ops_body_result("the body's reach along the plane's normal", || {
         crate::KernelError::Failed("the body's reach along the plane's normal: the body has no solidcore form".into())
     })?;
@@ -215,6 +235,7 @@ pub fn line_meets_box(b: &Aabb3, o: Vec3, d: Vec3) -> bool {
 /// ([`solidcore_ops::section_corners::reach_past`]); 0 when none of it lies past. A mesh body has
 /// no solidcore form and is refused.
 pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_record::Vec3) -> Result<f64> {
+    let _span = solidcraft_profile::span("kernel", "reach_past");
     let Some(form) = b.ops_body() else {
         return Err(crate::KernelError::Failed("how far the body runs past its end: the body has no solidcore form".into()));
     };

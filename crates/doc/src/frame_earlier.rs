@@ -271,6 +271,7 @@ fn extent((a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to: &Mat) -> Opt
 fn span(tool: &Traced, (a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to_f: &Mat) -> Result<Traced> {
     let d = (b - a).normalized().ok_or_else(|| DocError::Invalid("an earlier tube's line has no length".into()))?;
     let (from, to) = extent((a, b), piece, to_f).ok_or_else(|| DocError::Invalid("an earlier piece has no span".into()))?;
+    let _span = solidcraft_profile::span("doc", "earlier_span");
     let mut body = tool.body.clone();
     for (at, normal) in [(from, d), (to, -d)] {
         let plane =
