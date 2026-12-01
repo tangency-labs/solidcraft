@@ -124,7 +124,7 @@
         return
       end
       local.get $c
-      i32.const 115
+      i32.const 107
       i32.eq
       if
         i32.const 2300
@@ -137,7 +137,7 @@
         return
       end
       local.get $c
-      i32.const 111
+      i32.const 113
       i32.eq
       if
         i32.const 2300

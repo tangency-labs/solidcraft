@@ -5736,8 +5736,8 @@ mod exporters {
         assert_eq!(files(&root), Vec::<String>::new());
     }
 
-    /// The fixture's `stored` and `silent` slots reply with `storage.get` of plugin `smp`, and
-    /// `other` and `outsider` with that of plugin `other`; `stored` and `other` ask for plugin
+    /// The fixture's `kept` and `kin` slots reply with `storage.get` of plugin `smp`, and
+    /// `qother` and `quiet` with that of plugin `other` (slots are told apart by first letter, `k` and `q`); `kept` and `qother` ask for plugin
     /// data. The design keeps data of both plugins, or only `other`'s.
     fn with_plugin_data(name: &str, own: bool) -> (Session, Fixture) {
         let (mut s, root) = installed(name);
@@ -5751,7 +5751,7 @@ mod exporters {
             }
             slot
         };
-        manifest["runtime"]["entries"] = json!([slot("stored", true), slot("silent", false), slot("other", true), slot("outsider", false)]);
+        manifest["runtime"]["entries"] = json!([slot("kept", true), slot("kin", false), slot("qother", true), slot("quiet", false)]);
         std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
         s.doc_mut().plugin_data.insert("other/data.json".into(), br#"{"secret":true}"#.as_slice().into());
         if own {
@@ -5770,9 +5770,9 @@ mod exporters {
     fn a_slot_that_asks_for_plugin_data_receives_its_own_plugins_data_and_no_warning() {
         let (mut s, root) = with_plugin_data("data-flagged", true);
         let before = s.doc.to_json();
-        let (reply, data) = exported(&mut s, &root, "stored");
+        let (reply, data) = exported(&mut s, &root, "kept");
         assert_eq!((data["document"].clone(), data["format"].clone(), data["plugin"].clone()), (json!({"teeth":24}), json!(2), json!("smp")));
-        assert_eq!(reply["warnings"], json!([]), "a slot that is passed its data has nothing to warn of");
+        assert!(reply.get("warnings").is_none(), "a slot that is passed its data has nothing to warn of");
         assert_eq!(s.doc.to_json(), before, "an export never changes the design");
         assert!(s.doc.plugin_data.contains_key("other/data.json") && s.doc.plugin_data.contains_key("smp/data.json"));
         assert!(s.plugin_state.storage_caller.is_none(), "the caller is set on the export's copy alone");
@@ -5781,30 +5781,30 @@ mod exporters {
     #[test]
     fn a_slot_without_the_flag_receives_no_plugin_data() {
         let (mut s, root) = with_plugin_data("data-unflagged", true);
-        let (reply, data) = exported(&mut s, &root, "silent");
+        let (reply, data) = exported(&mut s, &root, "kin");
         assert_eq!((data["document"].clone(), data["format"].clone(), data["blobs"].clone()), (Value::Null, Value::Null, json!([])));
-        assert_eq!(reply["warnings"], json!([]));
+        assert!(reply.get("warnings").is_none());
     }
 
     #[test]
     fn an_exporter_never_sees_another_plugins_data() {
         let (mut s, root) = with_plugin_data("data-other", true);
         // A slot that asks for data, naming another plugin, is refused and writes nothing.
-        let refused = s.execute("file.export", &json!({"path": at(&root, "other.dat"), "format": "smp.other"})).unwrap_err().to_string();
+        let refused = s.execute("file.export", &json!({"path": at(&root, "qother.dat"), "format": "smp.qother"})).unwrap_err().to_string();
         assert!(refused.contains("reads only its own data"), "{refused}");
         assert_eq!(files(&root), Vec::<String>::new());
         // One that does not ask is told of none at all.
-        let (_, data) = exported(&mut s, &root, "outsider");
+        let (_, data) = exported(&mut s, &root, "quiet");
         assert_eq!((data["document"].clone(), data["format"].clone()), (Value::Null, Value::Null));
-        assert!(!String::from_utf8_lossy(&std::fs::read(at(&root, "outsider.dat")).unwrap()).contains("secret"));
+        assert!(!String::from_utf8_lossy(&std::fs::read(at(&root, "quiet.dat")).unwrap()).contains("secret"));
     }
 
     #[test]
     fn a_slot_that_asks_for_plugin_data_exports_when_the_design_has_none() {
         let (mut s, root) = with_plugin_data("data-missing", false);
-        let (reply, data) = exported(&mut s, &root, "stored");
+        let (reply, data) = exported(&mut s, &root, "kept");
         assert_eq!((data["document"].clone(), data["format"].clone(), data["blobs"].clone()), (Value::Null, Value::Null, json!([])));
-        assert_eq!(reply["warnings"], json!([]));
+        assert!(reply.get("warnings").is_none());
     }
 
     #[test]
