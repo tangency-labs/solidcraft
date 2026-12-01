@@ -524,9 +524,11 @@ fn edge_point(k: &Kernel, b: &Brep, e: EdgeId, t: f64) -> Result<Point3> {
 
 /// The direction edge use `eu`'s face leaves the edge in at `t` (with its point,
 /// tangent and face normal): its binormal, or with `step_off` (WR-540) the direction to
-/// its point `step_off_dist` into the face, square to the edge (kept as the binormal when
-/// the step or a unitisation fails); with `certified` (#18639) the direction it holds for
-/// `eu`.
+/// its point `step_off_dist` into the face, square to the edge; with `certified` (#18639)
+/// the direction it holds for `eu`. The step's direction is the binormal turned by the
+/// face's exact bend ([`crate::eval::radial`], the answer import's radial order reads at
+/// the same ties); where the face's second derivatives give no bend it is read from the
+/// stepped point itself (kept as the binormal when the step or a unitisation fails).
 fn sector_direction(
     k: &Kernel,
     b: &mut Brep,
@@ -544,6 +546,10 @@ fn sector_direction(
         return Ok(eval);
     }
     if !step_off {
+        return Ok(eval);
+    }
+    if let Some(dir) = bent_direction(k, b, eu, &eval, step_off_dist)? {
+        eval.binormal = dir;
         return Ok(eval);
     }
     let Some(stepped) = crate::error::ignored(evaluate_binormal_step_off(
@@ -566,6 +572,35 @@ fn sector_direction(
         eval.binormal = away;
     }
     Ok(eval)
+}
+
+/// Not upstream: the direction to edge use `eu`'s face a distance `step` into it, square to
+/// the edge, from its binormal and its exact bend at the edge point
+/// ([`crate::eval::radial::turned`]); `None` without a face surface, or where its second
+/// derivatives fail or give no bend.
+fn bent_direction(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    eval: &crate::topology::edgeuse::p2::BinormalEval,
+    step: f64,
+) -> Result<Option<crate::math::Vec3>> {
+    let Some(f) = eu1::face(b, eu)? else {
+        return Ok(None);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some([_, du, dv, duv, duu, dvv]) =
+        crate::error::ignored(surface.evaluate_2nd_derivatives(k, eval.uv, false, false))?
+    else {
+        return Ok(None);
+    };
+    let (ray, tangent) = (eval.binormal, eval.tangent);
+    Ok(
+        crate::eval::radial::bend(du, dv, duu, duv, dvv, ray, tangent)
+            .and_then(|bend| crate::eval::radial::turned(ray, tangent, bend, step)),
+    )
 }
 
 /// Not upstream: the radial edge-use walk of [`edge`] alone, where [`edge`] runs it (a
@@ -1328,6 +1363,56 @@ mod tests {
                 check_brep_full(&mut k, &mut b, CheckLevel::Level2, ValidityScope::Body).unwrap();
             assert_eq!(check.lines(), Vec::<String>::new(), "body {i}");
         }
+    }
+
+    /// The walk's step into a face round WR-540's tangent edge is read from the face's exact
+    /// bend ([`bent_direction`]). Box (20, 5, 5)-(35, 20, 32.5) less a z cylinder about
+    /// (25, 12.5) of radius r = 5: the box faces are planes, which do not bend, so the step's
+    /// direction is the binormal itself; the cylinder bends 1/r about every line edge on it
+    /// (and not about the circles, along its rulings). Stepping s = 0.1 along a ray tangent to
+    /// the circle and dropping the point radially onto it lands at angle atan(s/r) round the
+    /// axis, so the chord from the edge point turns by atan(s/r)/2 = s/(2r) - (s/r)^3/6 + ...
+    /// from the ray, while the second-order reading turns by s/(2r): they differ by
+    /// (s/r)^3/6 = 1.3e-6 rad, and the test allows 2e-6. Every use reads one of the two, and
+    /// the line edges on the cylinder (the tangency among them) read the turning one, whose
+    /// cross product with the ray has length sin(s/(2r)).
+    #[test]
+    fn wr_540_step_reads_the_exact_bend() {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(20.0, 5.0, 5.0), 15.0, 15.0, 27.5).unwrap();
+        let pin = create_cylinder(&mut k, Point3::new(25.0, 12.5, 22.5), 5.0, 25.0).unwrap();
+        let mut b = boolean_difference(&mut k, block, pin).unwrap();
+        let (r, s) = (5.0, 0.1);
+        let axis = |p: Point3| Point3::new(25.0, 12.5, p.z);
+        let options = BinormalOptions::default();
+        let mut turning = 0;
+        for eu in b.edgeuses().ids().collect::<Vec<_>>() {
+            if !eu1::is_loop_edgeuse(&b, eu).unwrap() {
+                continue;
+            }
+            let e = b.edgeuse(eu).unwrap().edge.unwrap();
+            let t = b.edge(e).unwrap().interval.evaluate(0.456);
+            let eval = evaluate_binormal(&k, &mut b, eu, t, true, &options).unwrap();
+            let dir = bent_direction(&k, &b, eu, &eval, s).unwrap().unwrap();
+            let ray = eval.binormal.unitize().unwrap();
+            if (dir - ray).length() <= 1e-15 {
+                continue;
+            }
+            // the cylinder, about a line edge: the stepped point dropped onto it
+            let p = eval.point;
+            let out = p + s * ray - axis(p);
+            let landed = axis(p) + out * (r / out.length());
+            let chord = (landed - p).unitize().unwrap();
+            let off = dir.cross(chord).length();
+            assert!(off <= 2e-6, "use {eu:?}: {off}");
+            let turn = dir.cross(ray).length();
+            assert!(
+                (turn - det::sin(s / (2.0 * r))).abs() <= 1e-12,
+                "use {eu:?}: {turn}"
+            );
+            turning += 1;
+        }
+        assert!(turning >= 2, "{turning}");
     }
 
     /// [`Binormals`] gives back, bit for bit, what `evaluate_binormal` returns on the same

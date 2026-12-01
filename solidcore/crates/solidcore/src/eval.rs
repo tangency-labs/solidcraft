@@ -37,6 +37,7 @@ pub mod plan;
 pub mod planar_tensor;
 pub mod pole;
 pub mod query;
+pub mod radial;
 pub mod ray_spline;
 pub mod ray_tensor;
 pub mod ruling;
