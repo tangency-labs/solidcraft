@@ -245,7 +245,10 @@ names a face by its place among the body's faces, and no edge or vertex). `Offse
 `#[non_exhaustive]`, so ops matches it with a wildcard: a reason ops does not name yet takes the
 error of its class where that has one (walls that touch, a fold, a vanishing edge); it and the routines' phrase causes (`OffsetFailure::is_phrase`)
 otherwise arrive as the transitional `OffsetRefusal::Phrase`, with the kernel's class, whether it
-is a defect (`OffsetFailure::is_defect`) and the kernel's words. In the sheet offset and the
+is a defect (`OffsetFailure::is_defect`) and the kernel's words. A face's surface the kernel
+refuses to extend as far as the faces beside it need (`SolidError::ExtendRefused`, no
+`OffsetFailure`) becomes `OffsetRefusal::NotExtended`, with the extension's refusal and the
+extension the kernel names as working, where it reaches the operation unwrapped (`status`). In the sheet offset and the
 symmetric thicken, a refusal `offset_brep` returns before its executive runs (such as
 `DistanceUnresolved`) and the
 merge check's `Unsound` reach ops with their reasons; what the executive itself fails with is

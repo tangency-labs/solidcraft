@@ -33,9 +33,9 @@ use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::products::{Occurrence, OccurrenceParent, ProductDefinition, PrototypeReference};
 use cadmpeg_ir::tessellation::Tessellation;
 use cadmpeg_ir::topology::Color;
-use solidcore_record::Vec3;
 use solidcraft_doc::MeshData;
 use solidcraft_doc::appearance::Look;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::convert::decode_at;
 use crate::{GltfImport, MeshFeature, MeshPlan, PlanPlace};

@@ -68,6 +68,7 @@ pub mod dogbone;
 pub mod dome;
 pub mod dxf;
 pub mod edge_contacts;
+pub mod entry_rise;
 pub mod error;
 pub mod eval_curve;
 pub mod extend;
