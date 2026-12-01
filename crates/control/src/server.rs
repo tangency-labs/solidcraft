@@ -53,6 +53,11 @@ pub trait Protocol: Send + Sync {
     /// version has, for a client to find out before it relies on it (an older app answers
     /// `control.capabilities` with "unknown method").
     fn capabilities(&self) -> Value;
+    /// Whether `method` with `params` is a read-only inspection query that may run without
+    /// waiting behind or replacing a timed-out `pending` request on the same connection.
+    fn is_read_only(&self, _method: &str, _params: &Value) -> bool {
+        false
+    }
     /// Work the app runs for no connection's request in particular (a plugin package job, say) that
     /// still holds something the others need. `control.pending` and `control.running` list it, so a
     /// client that is refused can see what holds the app. Each entry is a JSON object.
@@ -470,6 +475,30 @@ struct Pending {
     job: Arc<Ticket>,
 }
 
+fn format_cancel_outcome(id: Value, method: String, what: &str, outcome: Cancel, document: &str) -> Value {
+    let note = match outcome {
+        Cancel::Removed => format!("cancelled: {what} was still waiting its turn and will not run; nothing was applied"),
+        Cancel::Stopped { writes_file: false } => format!("stopped: {what} was computing off the window thread; nothing was applied"),
+        Cancel::Stopped { writes_file: true } => {
+            format!("stopped: {what} was computing on a copy of the {document}, which is unchanged; its worker may still write the file")
+        }
+        Cancel::Already => format!("{what} was already cancelled or stopped; nothing of it was applied"),
+        Cancel::Running => {
+            return json!({"ok": false, "cancellable": false, "error": format!(
+                "cannot be cancelled: {what} already runs in the app (on its window thread, or as a file it opens) and will \
+                 still finish; ask `control.pending` for its result. Only a request still waiting its turn, or a change or \
+                 export computing off the window thread, can be cancelled"
+            )});
+        }
+    };
+    let how = match outcome {
+        Cancel::Removed => "removed",
+        Cancel::Stopped { .. } => "stopped",
+        _ => "already",
+    };
+    json!({"ok": true, "result": {"cancelled": id, "method": Some(method), "outcome": how, "note": note}})
+}
+
 /// `control.cancel {id?}`: cancel the request this connection still waits for (the one
 /// `control.pending` reports; `id`, when given, must name it). A connection can only cancel its
 /// own requests. Waiting its turn, it is removed; computing off the window thread, it is stopped
@@ -496,32 +525,17 @@ fn cancel(pending: &mut Option<Pending>, late: Option<Value>, id: Option<&Value>
         return pending.take().map_or(Value::Null, |p| finished(p, reply));
     }
     let outcome = p.job.cancel();
-    let note = match outcome {
-        Cancel::Removed => format!("cancelled: {what} was still waiting its turn and will not run; nothing was applied"),
-        Cancel::Stopped { writes_file: false } => format!("stopped: {what} was computing off the window thread; nothing was applied"),
-        Cancel::Stopped { writes_file: true } => {
-            format!("stopped: {what} was computing on a copy of the {document}, which is unchanged; its worker may still write the file")
-        }
-        Cancel::Already => format!("{what} was already cancelled or stopped; nothing of it was applied"),
-        Cancel::Running => {
-            // It may have just finished.
-            if let Some(reply) = pending.as_ref().and_then(|p| p.reply.try_recv().ok()) {
-                return pending.take().map_or(Value::Null, |p| finished(p, reply));
-            }
-            return json!({"ok": false, "cancellable": false, "error": format!(
-                "cannot be cancelled: {what} already runs in the app (on its window thread, or as a file it opens) and will \
-                 still finish; ask `control.pending` for its result. Only a request still waiting its turn, or a change or \
-                 export computing off the window thread, can be cancelled"
-            )});
-        }
-    };
-    let method = pending.take().map(|p| p.method);
-    let how = match outcome {
-        Cancel::Removed => "removed",
-        Cancel::Stopped { .. } => "stopped",
-        _ => "already",
-    };
-    json!({"ok": true, "result": {"cancelled": id, "method": method, "outcome": how, "note": note}})
+    if outcome == Cancel::Running
+        && let Some(reply) = pending.as_ref().and_then(|p| p.reply.try_recv().ok())
+    {
+        return pending.take().map_or(Value::Null, |p| finished(p, reply));
+    }
+    if outcome != Cancel::Running
+        && let Some(removed) = pending.take()
+    {
+        return format_cancel_outcome(id, removed.method, &what, outcome, document);
+    }
+    format_cancel_outcome(id, p.method.clone(), &what, outcome, document)
 }
 
 /// Every request the app has been sent and not answered yet, from every connection, for
@@ -543,6 +557,8 @@ struct InFlight {
     steps: Option<usize>,
     since: Instant,
     started: Arc<AtomicBool>,
+    owner: Option<String>,
+    ticket: Arc<Ticket>,
 }
 
 impl Running {
@@ -556,7 +572,15 @@ impl Running {
 
     /// List `req`, sent on `connection`, until the returned ticket is dropped; `command` and
     /// `steps` as the app's [`Protocol`] summarised it.
-    fn add(self: &Arc<Self>, connection: u64, id: &Value, req: &ControlRequest, command: Option<&'static str>, steps: Option<usize>) -> Listing {
+    fn add(
+        self: &Arc<Self>,
+        connection: u64,
+        id: &Value,
+        req: &ControlRequest,
+        command: Option<&'static str>,
+        steps: Option<usize>,
+        owner: Option<String>,
+    ) -> Listing {
         let key = self.keys.fetch_add(1, Ordering::Relaxed);
         // Ids and methods come from the client: only short ones are repeated to the others.
         let id = match id {
@@ -566,8 +590,22 @@ impl Running {
         };
         let method = req.method.chars().take(64).collect();
         let started = req.started.clone();
-        self.lock().push(InFlight { key, connection, id, method, command, steps, since: Instant::now(), started });
+        let ticket = Arc::clone(&req.ticket);
+        self.lock().push(InFlight { key, connection, id, method, command, steps, since: Instant::now(), started, owner, ticket });
         Listing { running: Arc::clone(self), key }
+    }
+
+    /// Cancel an active request owned by `owner` (from an authorized out-of-band side channel of
+    /// the same client [`Connection`]).
+    fn cancel_by_owner(&self, owner: &str, document: &str) -> Option<Value> {
+        let found = {
+            let list = self.lock();
+            list.iter().rev().find(|e| e.owner.as_deref() == Some(owner)).map(|e| (e.id.clone(), e.method.clone(), Arc::clone(&e.ticket)))
+        };
+        let (id, method, ticket) = found?;
+        let what = format!("request {id} (`{method}`)");
+        let outcome = ticket.cancel();
+        Some(format_cancel_outcome(id, method, &what, outcome, document))
     }
 
     /// The `control.running` result, as `asker`'s connection sees it.
@@ -885,14 +923,15 @@ impl Hub {
                     let id = msg.get("id").cloned().unwrap_or(Value::Null);
                     let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
                     let params = msg.get("params").cloned().unwrap_or(json!({}));
-                    // A request that timed out may have finished since (#1618). `control.running` and
-                    // `control.capabilities` only look, so they leave that reply where it is.
-                    let late = pending.as_ref().filter(|_| !matches!(method.as_str(), "control.running" | "control.capabilities")).and_then(|p| {
-                        match p.reply.try_recv() {
-                            Ok(reply) => Some(reply),
-                            Err(TryRecvError::Disconnected) => Some(json!({"ok": false, "error": "the app ended the request without a reply"})),
-                            Err(TryRecvError::Empty) => None,
-                        }
+                    let owner = msg.get("owner").and_then(Value::as_str).map(|s| s.chars().take(64).collect::<String>());
+                    let read_only = self.protocol.is_read_only(&method, &params);
+                    // A request that timed out may have finished since (#1618). `control.running`,
+                    // `control.capabilities`, and read-only inspection queries leave that reply where it is.
+                    let inspect_only = matches!(method.as_str(), "control.running" | "control.capabilities") || read_only;
+                    let late = pending.as_ref().filter(|_| !inspect_only).and_then(|p| match p.reply.try_recv() {
+                        Ok(reply) => Some(reply),
+                        Err(TryRecvError::Disconnected) => Some(json!({"ok": false, "error": "the app ended the request without a reply"})),
+                        Err(TryRecvError::Empty) => None,
                     });
                     let mut r = if method == "control.running" {
                         self.orphans.prune();
@@ -900,7 +939,15 @@ impl Hub {
                     } else if method == "control.capabilities" {
                         json!({"ok": true, "result": self.protocol.capabilities()})
                     } else if method == "control.cancel" {
-                        let r = cancel(&mut pending, late, params.get("id"), self.protocol.document());
+                        let r = if pending.is_none()
+                            && params.get("id").is_none_or(Value::is_null)
+                            && let Some(target_owner) = params.get("owner").and_then(Value::as_str)
+                            && let Some(cancelled) = running.cancel_by_owner(target_owner, self.protocol.document())
+                        {
+                            cancelled
+                        } else {
+                            cancel(&mut pending, late, params.get("id"), self.protocol.document())
+                        };
                         (self.wake)();
                         r
                     } else if method == "control.pending" {
@@ -915,7 +962,7 @@ impl Hub {
                                 r
                             }
                         }
-                    } else if let Some(p) = pending.as_ref().filter(|_| late.is_none()) {
+                    } else if let Some(p) = pending.as_ref().filter(|_| !read_only && late.is_none()) {
                         // Nothing more is queued behind it, to run unseen when it ends.
                         json!({"ok": false, "busy": true, "error": busy_message(p, &method)})
                     } else if method == "control.subscribe" && events.is_some() {
@@ -931,7 +978,7 @@ impl Hub {
                             json!({"ok": false, "error": format!("already subscribed: this connection is sent {event} lines; ask {revision} for the {document} now")})
                         }
                     } else {
-                        if late.is_some() {
+                        if !read_only && late.is_some() {
                             // Finished, and the client moved on without asking: it is dropped.
                             pending = None;
                         }
@@ -944,7 +991,7 @@ impl Hub {
                         let (mut req, rrx) = ControlRequest::new(method.clone(), params);
                         req.connection = Some(Arc::downgrade(&connection_owner));
                         let job = Arc::clone(&req.ticket);
-                        let ticket = running.add(connection, &id, &req, command, steps);
+                        let ticket = running.add(connection, &id, &req, command, steps, owner);
                         if reader.get_ref().stop_requested() {
                             break;
                         }
@@ -956,7 +1003,9 @@ impl Hub {
                             Ok(Some(r)) => r,
                             Ok(None) => {
                                 let r = json!({"ok": false, "running": true, "error": timeout_message(&what, effect, self.protocol.document())});
-                                pending = Some(Pending { id: id.clone(), method, what, reply: watch(rrx, ticket), job });
+                                if pending.is_none() {
+                                    pending = Some(Pending { id: id.clone(), method, what, reply: watch(rrx, ticket), job });
+                                }
                                 r
                             }
                             // The client hung up: the seat goes now, not when the window answers
@@ -1982,5 +2031,145 @@ mod tests {
             bound = TcpListener::bind(("127.0.0.1", port));
         }
         assert!(bound.is_ok(), "the port is free again: {:?}", bound.err());
+    }
+
+    #[test]
+    fn read_only_queries_do_not_wait_behind_pending_request() {
+        struct ReadProtocol;
+        impl Protocol for ReadProtocol {
+            fn summary(&self, method: &str, p: &Value) -> Summary {
+                Plain.summary(method, p)
+            }
+            fn document(&self) -> &'static str {
+                "design"
+            }
+            fn change_event(&self) -> &'static str {
+                "design.changed"
+            }
+            fn revision_method(&self) -> &'static str {
+                "document.revision"
+            }
+            fn docs(&self) -> &'static str {
+                "docs/control-protocol.md"
+            }
+            fn capabilities(&self) -> Value {
+                json!({})
+            }
+            fn is_read_only(&self, method: &str, params: &Value) -> bool {
+                method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("document.list")
+            }
+        }
+
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let (gate_tx, gate_rx) = channel::<()>();
+        std::thread::spawn(move || {
+            for req in rx {
+                if req.method == "slow" {
+                    let _ = gate_rx.recv();
+                }
+                let _ = req.reply.send(json!({"ok": true, "result": req.method}));
+            }
+        });
+        let waits = Waits { short: Duration::from_millis(80), long: Duration::from_millis(80), token: TOKEN_WAIT };
+        let hub = Arc::new(Hub::new(ReadProtocol, || {}, MAX_LINE).with_waits(waits));
+        std::thread::spawn(move || {
+            if let Some(stream) = listener.incoming().flatten().next() {
+                hub.serve(stream, token, tx, false);
+            }
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut out = s.try_clone().unwrap();
+        let mut lines = BufReader::new(s);
+        let mut ask = |v: Value| -> Value {
+            writeln!(out, "{v}").unwrap();
+            let mut l = String::new();
+            lines.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+
+        let r = ask(json!({"id": 1, "method": "slow", "token": token}));
+        assert_eq!(r["running"], true, "{r}");
+
+        // Non-read-only still gets busy refusal.
+        let r = ask(json!({"id": 2, "method": "ui.view"}));
+        assert_eq!(r["busy"], true, "{r}");
+
+        // Read-only query succeeds immediately on the same connection without dropping `pending`.
+        let r = ask(json!({"id": 3, "method": "engine.execute", "params": {"command": "document.list"}}));
+        assert_eq!((&r["ok"], &r["result"]), (&json!(true), &json!("engine.execute")), "{r}");
+
+        gate_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let r = loop {
+            let r = ask(json!({"id": 4, "method": "control.pending"}));
+            if r["result"]["done"] == true || Instant::now() > deadline {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!((&r["result"]["pending"], &r["result"]["reply"]["result"]), (&json!(1), &json!("slow")), "{r}");
+    }
+
+    #[test]
+    fn side_channel_cancel_by_owner_cancels_in_flight_request() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let (gate_tx, gate_rx) = channel::<()>();
+        let ticket_seen = Arc::new(Mutex::new(None));
+        let ticket_store = Arc::clone(&ticket_seen);
+        std::thread::spawn(move || {
+            for req in rx {
+                assert!(req.ticket.take());
+                req.ticket.computing(false);
+                *ticket_store.lock().unwrap() = Some(Arc::clone(&req.ticket));
+                let _ = gate_rx.recv();
+                let _ = req.reply.send(json!({"ok": false, "error": "cancelled"}));
+            }
+        });
+        let waits = Waits { short: Duration::from_secs(10), long: Duration::from_secs(10), token: TOKEN_WAIT };
+        let hub = hub(waits, &DOCUMENT_WATCH);
+        let _stop = hub.listen_stoppable(listener, token.into(), tx, false).unwrap();
+
+        let connect = || {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let out = s.try_clone().unwrap();
+            (out, BufReader::new(s))
+        };
+        let (mut out_a, mut lines_a) = connect();
+        let (mut out_b, mut lines_b) = connect();
+
+        writeln!(out_a, "{}", json!({"id": 11, "method": "engine.execute", "owner": "owner-a", "token": token})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ticket_seen.lock().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Plain control.cancel without matching owner on another connection still cancels nothing.
+        writeln!(out_b, "{}", json!({"id": 1, "method": "control.cancel", "token": token})).unwrap();
+        let mut line = String::new();
+        lines_b.read_line(&mut line).unwrap();
+        let plain: Value = serde_json::from_str(&line).unwrap();
+        assert!(plain["result"]["cancelled"].is_null(), "{plain}");
+
+        // Side-channel control.cancel with matching owner cancels the active in-flight request.
+        writeln!(out_b, "{}", json!({"id": 2, "method": "control.cancel", "params": {"owner": "owner-a"}})).unwrap();
+        line.clear();
+        lines_b.read_line(&mut line).unwrap();
+        let cancelled: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((&cancelled["ok"], &cancelled["result"]["cancelled"]), (&json!(true), &json!(11)), "{cancelled}");
+        assert!(ticket_seen.lock().unwrap().as_ref().unwrap().is_cancelled());
+
+        gate_tx.send(()).unwrap();
+        line.clear();
+        lines_a.read_line(&mut line).unwrap();
+        let reply_a: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply_a["id"], 11, "{reply_a}");
     }
 }

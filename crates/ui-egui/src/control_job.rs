@@ -969,28 +969,30 @@ impl SolveApp {
 
     /// The design changes held behind what is running, in the order they run, as (serial, command).
     pub(crate) fn agent_held(&self) -> Vec<(u64, String)> {
-        let held = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method));
-        held.map(|r| {
-            let first = match r.method.as_str() {
-                "engine.execute" | "command" => executed(&r.params).map(|(c, _)| c),
-                _ => r.params.get("commands").and_then(Value::as_array).and_then(|s| s.first()).and_then(crate::control::batch_step_command),
-            };
-            let is_batch = matches!(r.method.as_str(), "engine.batch" | "engine.script");
-            let steps: Vec<String> = if is_batch {
-                let all = r.params.get("commands").and_then(Value::as_array);
-                all.into_iter().flatten().take(4).filter_map(crate::control::batch_step_command).map(|c| label(self, c)).collect()
-            } else {
-                Vec::new()
-            };
-            if steps.len() > 1 {
-                let count = r.params.get("commands").and_then(Value::as_array).map_or(0, Vec::len);
-                let names = if count > steps.len() { steps[..3.min(steps.len())].iter().cloned().chain(["…".into()]).collect() } else { steps };
-                let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
-                return (r.serial, crate::agent_label::batch_in(language, &names));
-            }
-            (r.serial, label(self, first.unwrap_or(&r.method)))
-        })
-        .collect()
+        let mut held: Vec<&ControlRequest> = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method)).collect();
+        held.sort_by_key(|r| r.serial);
+        held.into_iter()
+            .map(|r| {
+                let first = match r.method.as_str() {
+                    "engine.execute" | "command" => executed(&r.params).map(|(c, _)| c),
+                    _ => r.params.get("commands").and_then(Value::as_array).and_then(|s| s.first()).and_then(crate::control::batch_step_command),
+                };
+                let is_batch = matches!(r.method.as_str(), "engine.batch" | "engine.script");
+                let steps: Vec<String> = if is_batch {
+                    let all = r.params.get("commands").and_then(Value::as_array);
+                    all.into_iter().flatten().take(4).filter_map(crate::control::batch_step_command).map(|c| label(self, c)).collect()
+                } else {
+                    Vec::new()
+                };
+                if steps.len() > 1 {
+                    let count = r.params.get("commands").and_then(Value::as_array).map_or(0, Vec::len);
+                    let names = if count > steps.len() { steps[..3.min(steps.len())].iter().cloned().chain(["…".into()]).collect() } else { steps };
+                    let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                    return (r.serial, crate::agent_label::batch_in(language, &names));
+                }
+                (r.serial, label(self, first.unwrap_or(&r.method)))
+            })
+            .collect()
     }
 
     /// Cancel the held request with this serial (its client is told it was cancelled; it never runs).

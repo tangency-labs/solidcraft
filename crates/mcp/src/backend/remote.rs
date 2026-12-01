@@ -45,6 +45,9 @@ fn echoed(v: &Value) -> Option<ParamCheck> {
 /// folders on every request and the calls checked against their commands' contracts.
 pub struct Remote {
     conn: Connection,
+    /// When created as a side-channel for an active [`Remote`], carries the primary connection's
+    /// owner token so `control.cancel` can cancel that connection's active request.
+    cancel_target_owner: Option<String>,
     /// How calls are checked (`--param-check`): by the app, when it checks a request's own
     /// level, else here before they are sent.
     param_check: ParamCheck,
@@ -55,6 +58,19 @@ pub struct Remote {
     plugin_tools: Option<(u64, bool)>,
     /// The level the app said it checked the last reply at (`param_check` beside `ok`).
     echoed: Option<ParamCheck>,
+}
+
+/// Whether `method` with `params` is a pure read-only inspection query that should never wait
+/// behind an earlier pending/wedged request on the connection.
+fn is_read_only_query(method: &str, params: &Value) -> bool {
+    match method {
+        "document.revision" | "document.selection" | "document.inspect" | "mcp.options" => true,
+        "engine.execute" | "command" => params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).is_some_and(|c| {
+            matches!(c, "document.list" | "document.revision" | "document.inspect" | "document.selection" | "engine.commands" | "engine.describe")
+        }),
+        "ui.documents" => params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        _ => false,
+    }
 }
 
 /// A long wait for a request still running, on stderr.
@@ -86,6 +102,7 @@ impl Remote {
     pub fn new(addr: &str, token: Option<&str>) -> Self {
         Self {
             conn: Connection::new(solidcraft_engine::control_auth::APP, addr, token).with_progress(note),
+            cancel_target_owner: None,
             param_check: ParamCheck::Off,
             app_checks: None,
             plugin_tools: None,
@@ -116,7 +133,11 @@ impl Remote {
     /// `notifications/cancelled`). Unlike [`Backend::call`] for `control.cancel`, this connects
     /// first because a side channel starts unconnected.
     pub(crate) fn cancel_side_channel(&mut self) -> Result<Value, String> {
-        self.conn.quick("control.cancel", Self::scoped(json!({})), OPTIONS_TIMEOUT).map_err(Into::into)
+        let mut params = json!({});
+        if let Some(owner) = &self.cancel_target_owner {
+            params["owner"] = json!(owner);
+        }
+        self.conn.quick("control.cancel", Self::scoped(params), OPTIONS_TIMEOUT).map_err(Into::into)
     }
 
     /// See whether the app is there now (`new` does not); the error says why not. The connection
@@ -149,6 +170,7 @@ impl Remote {
             let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
             Duration::from_millis(wait_ms.saturating_add(ASSISTANT_WAIT_MARGIN_MS))
         });
+        let read_only = is_read_only_query(method, &params);
         let request = Request {
             method: method.to_string(),
             what: control_pending::describe(method, &params),
@@ -163,6 +185,7 @@ impl Remote {
                 || method == "assistant.stop"
                 || method == "assistant.reset"
                 || (method == "ui.documents" && params.get("action").and_then(Value::as_str).is_some()),
+            read_only,
             params: Self::scoped(params),
         };
         let reply = self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?;
@@ -344,7 +367,9 @@ impl Backend for Remote {
     }
     /// The same app with this bridge's token, not yet connected: it connects when asked.
     fn side_channel(&self) -> Option<Remote> {
-        Some(Remote::new(self.conn.addr(), self.conn.explicit_token()).with_param_check(self.param_check))
+        let mut r = Remote::new(self.conn.addr(), self.conn.explicit_token()).with_param_check(self.param_check);
+        r.cancel_target_owner = Some(self.conn.owner().to_string());
+        Some(r)
     }
     fn set_progress(&mut self, progress: Option<ProgressReporter>) {
         let sink = progress.map(|reporter| {

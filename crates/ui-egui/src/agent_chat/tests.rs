@@ -9198,3 +9198,301 @@ fn per_tab_mode_refuses_view_tab_cycling_without_stranding_assistant() {
     ended(&script, "");
     poll(&mut app, &ctx);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pump_open_file(app: &mut SolveApp, ctx: &egui::Context, path: &std::path::Path) {
+    let path_str = path.to_string_lossy().into_owned();
+    app.open_chosen_file(&path_str);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.file_load.idle() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for file open: {path_str}");
+        crate::file_load::tick(app, ctx);
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_box_design(path: &std::path::Path, x: f64) {
+    let mut s = solidcraft_engine::Session::default();
+    s.execute("solid.box", &boxed(x)["params"]).unwrap();
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+}
+
+/// Opening a document while a blank tab has a busy or starting Assistant turn must open in a new
+/// tab rather than replacing the blank tab and cancelling or wiping the active turn (both per-tab
+/// and shared-session modes).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn user_open_document_on_blank_tab_keeps_busy_or_starting_assistant_alive() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-blank-keep-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("opened_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    for shared in [false, true] {
+        // Case 1: Active busy turn on a blank tab.
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        assert!(crate::documents::active_is_blank(&app));
+
+        send(&mut app, &ctx, "build on blank".into());
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+        pump_open_file(&mut app, &ctx, &doc_path);
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1), "must open in a new tab (shared={shared})");
+        assert_eq!(app.session.doc.features.len(), 1, "new tab shows the opened design");
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed), "assistant turn must stay alive (shared={shared})");
+        assert!(!script.calls().iter().any(|c| c == "cancel"), "opening doc must not cancel assistant (shared={shared})");
+
+        script.report(Event::Text { thought: false, text: "built box".into() });
+        let built = ask(&tx, "engine.execute", boxed(30.0));
+        frame(&mut app);
+        assert_eq!(built.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.session.doc.features.len(), 1, "opened Tab 1 must stay untouched by Tab 0 tool");
+        assert_eq!(app.docs.slot(0).expect("Tab 0 parked").session.doc.features.len(), 1, "Tab 0 received the box (shared={shared})");
+
+        ended(&script, "");
+        frame(&mut app);
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        if shared {
+            assert!(app.agent_chat.turn.is_none());
+            assert_eq!(app.docs.slot(0).unwrap().session.undo.len(), 1);
+        } else {
+            crate::documents::switch(&mut app, 0);
+            assert_eq!(app.agent_chat.state(), State::Ready);
+            assert_eq!(app.session.doc.features.len(), 1);
+            assert_eq!(app.session.undo.len(), 1);
+            assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Agent { text, .. } if text == "built box")));
+        }
+
+        // Case 2: Queued prompt while Starting on a blank tab.
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        app.agent_chat.state = Some(State::Starting);
+        assert!(crate::documents::active_is_blank(&app));
+
+        send(&mut app, &ctx, "queued on starting blank tab".into());
+        assert!(app.agent_chat.queued.is_some());
+
+        pump_open_file(&mut app, &ctx, &doc_path);
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1), "must open in a new tab while Starting (shared={shared})");
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        if shared {
+            assert_eq!(app.agent_chat.pending.len(), 1, "shared starting prompt stays preserved");
+            assert!(app.agent_chat.stopped);
+        } else {
+            script.report(Event::Ready { agent: "fake".into(), images: false });
+            poll(&mut app, &ctx);
+            assert!(script.calls().iter().any(|c| c.starts_with("prompt:")), "Tab 0 must start once Ready");
+            let built = ask(&tx, "engine.execute", boxed(40.0));
+            frame(&mut app);
+            assert_eq!(built.try_recv().unwrap()["ok"], true);
+            ended(&script, "");
+            frame(&mut app);
+            crate::documents::switch(&mut app, 0);
+            assert_eq!(app.agent_chat.state(), State::Ready);
+            assert_eq!(app.session.doc.features.len(), 1);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opening a document while a non-blank tab has a busy or starting Assistant turn opens a new
+/// tab and lets the originating tab's Assistant finish cleanly without cutting it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn user_open_document_on_non_blank_tab_keeps_busy_or_starting_assistant_alive() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-nonblank-keep-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("other_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    for shared in [false, true] {
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+        assert!(!crate::documents::active_is_blank(&app));
+
+        send(&mut app, &ctx, "modify existing part".into());
+        let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+        pump_open_file(&mut app, &ctx, &doc_path);
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        let added = ask(&tx, "engine.execute", boxed(30.0));
+        frame(&mut app);
+        assert_eq!(added.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.session.doc.features.len(), 1);
+        assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), 2);
+
+        ended(&script, "");
+        frame(&mut app);
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    // Also verify queued Starting turn on non-blank Tab 0 completes in per-tab background.
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    app.agent_chat.state = Some(State::Starting);
+    send(&mut app, &ctx, "queued on non-blank".into());
+
+    pump_open_file(&mut app, &ctx, &doc_path);
+    assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+    script.report(Event::Ready { agent: "fake".into(), images: false });
+    poll(&mut app, &ctx);
+    assert!(script.calls().iter().any(|c| c.starts_with("prompt:")));
+    let added = ask(&tx, "engine.execute", boxed(50.0));
+    frame(&mut app);
+    assert_eq!(added.try_recv().unwrap()["ok"], true);
+    ended(&script, "");
+    frame(&mut app);
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.session.doc.features.len(), 2);
+    assert_eq!(app.agent_chat.state(), State::Ready);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In shared-session mode, opening a document while viewing a separate blank Tab 1 must preserve
+/// the busy shared turn running on Tab 0 (`reset_chat` must not cancel it).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_session_open_document_on_blank_other_tab_preserves_busy_turn() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-shared-open-blank-tab2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("tab1_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "Origin".into();
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+
+    send(&mut app, &ctx, "keep working on origin".into());
+    let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+    // User switches to blank Tab 1 and opens a document into it.
+    crate::documents::switch(&mut app, 1);
+    assert!(crate::documents::active_is_blank(&app));
+    assert_eq!(busy_other_tab(&app), Some((0, "Origin".to_string())));
+
+    pump_open_file(&mut app, &ctx, &doc_path);
+    assert_eq!(app.session.doc.features.len(), 1, "opened file replaced blank Tab 1");
+    assert!(app.agent_chat.has_active_turn(), "reset_chat must not drop busy shared turn");
+    assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!script.calls().iter().any(|c| c == "cancel"));
+    assert_eq!(busy_other_tab(&app), Some((0, "Origin".to_string())));
+
+    let added = ask(&tx, "engine.execute", boxed(30.0));
+    frame(&mut app);
+    assert_eq!(added.try_recv().unwrap()["ok"], true);
+    assert_eq!(app.session.doc.features.len(), 1, "Tab 1 stays untouched");
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), 2, "Tab 0 received the edit");
+
+    ended(&script, "");
+    frame(&mut app);
+    assert!(app.agent_chat.turn.is_none());
+    assert!(busy_other_tab(&app).is_none());
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.session.doc.features.len(), 2);
+    assert_eq!(app.session.undo.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// External MCP `doc.open` (`new_tab: true`) and `document.activate` while the built-in Assistant
+/// has an active turn must complete cleanly without cancelling or dropping that Assistant turn.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn external_mcp_doc_open_and_document_activate_keep_busy_assistant_turn_alive() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-open-activate-keep-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("mcp_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    for shared in [false, true] {
+        let (mut app, script, ctx) = app_with_script();
+        let (agent_tx, agent_rx) = channel();
+        let (mcp_tx, mcp_rx) = channel();
+        app.agent_chat.tools_rx = Some(agent_rx);
+        app.control_rx = Some(mcp_rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+
+        let origin_id = app.session.document_id.clone();
+        send(&mut app, &ctx, "keep working during external mcp".into());
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+        let path_str = doc_path.to_string_lossy().into_owned();
+        let open_reply = ask(&mcp_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": path_str, "new_tab": true}}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let opened = loop {
+            crate::file_load::tick(&mut app, &ctx);
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            poll(&mut app, &ctx);
+            if let Ok(v) = open_reply.try_recv() {
+                break v;
+            }
+            assert!(std::time::Instant::now() < deadline, "MCP doc.open timed out (shared={shared})");
+            std::thread::yield_now();
+        };
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1), "opened in new tab (shared={shared})");
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed), "Assistant turn must remain alive (shared={shared})");
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        // Assistant tool mutation lands on Tab 0 cleanly even while Tab 1 is foreground.
+        let added = ask(&agent_tx, "engine.execute", boxed(30.0));
+        frame(&mut app);
+        assert_eq!(added.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), 1);
+        assert_eq!(app.session.doc.features.len(), 1);
+
+        // External MCP activates Tab 0 again; turn still must not be cancelled.
+        let activate_reply = ask(&mcp_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": origin_id}}));
+        frame(&mut app);
+        assert_eq!(activate_reply.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.docs.active, 0);
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        ended(&script, "");
+        frame(&mut app);
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(app.session.doc.features.len(), 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

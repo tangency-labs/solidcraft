@@ -295,3 +295,68 @@ fn a_request_that_finishes_during_cancellation_returns_its_result() {
     assert!(!connection.has_outstanding());
     worker.join().unwrap();
 }
+
+#[test]
+fn read_only_request_skips_settle_earlier_when_outstanding() {
+    struct ReadProbe;
+    impl Protocol for ReadProbe {
+        fn summary(&self, method: &str, p: &Value) -> Summary {
+            Probe.summary(method, p)
+        }
+        fn document(&self) -> &'static str {
+            "design"
+        }
+        fn change_event(&self) -> &'static str {
+            "design.changed"
+        }
+        fn revision_method(&self) -> &'static str {
+            "document.revision"
+        }
+        fn docs(&self) -> &'static str {
+            "docs/control-protocol.md"
+        }
+        fn capabilities(&self) -> Value {
+            json!({})
+        }
+        fn is_read_only(&self, method: &str, params: &Value) -> bool {
+            method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("document.list")
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = channel::<ControlRequest>();
+    let (gate_tx, gate_rx) = channel::<()>();
+    std::thread::spawn(move || {
+        for req in rx {
+            if req.method == "slow" {
+                let _ = gate_rx.recv();
+            }
+            let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+        }
+    });
+    let waits = ServerWaits { short: Duration::from_millis(60), long: Duration::from_millis(60), token: Duration::from_secs(5) };
+    let hub = Arc::new(Hub::new(ReadProbe, || {}, 1 << 20).with_waits(waits));
+    let _stop = hub.listen_stoppable(listener, TOKEN.into(), tx, false).unwrap();
+
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.set_waits(Waits { pending: Duration::from_millis(80), settle: Duration::from_secs(5), poll: Duration::from_millis(20) });
+
+    let err = c.call(Request::new("slow", json!({}))).unwrap_err();
+    assert!(matches!(err, CallError::StillRunning(_)), "{err:?}");
+    assert!(c.has_outstanding());
+
+    // A read_only request executes immediately without blocking for `settle` (5s) or failing StillRunning.
+    let started = Instant::now();
+    let mut read_req = Request::new("engine.execute", json!({"command": "document.list"}));
+    read_req.read_only = true;
+    let listed = c.call(read_req).unwrap();
+    assert_eq!(listed["method"], "engine.execute", "{listed}");
+    assert!(started.elapsed() < Duration::from_secs(2), "read_only bypassed settle_earlier: {:?}", started.elapsed());
+    assert!(c.has_outstanding(), "outstanding request stays tracked");
+
+    gate_tx.send(()).unwrap();
+    let settled = c.pending();
+    assert_eq!((&settled["done"], &settled["reply"]["result"]["method"]), (&json!(true), &json!("slow")), "{settled}");
+    assert!(!c.has_outstanding());
+}
