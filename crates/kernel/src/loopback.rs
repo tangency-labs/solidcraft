@@ -331,6 +331,17 @@ mod tests {
         }
     }
 
+    /// The evaluation cache weighs a held body by the topology its kernel gives, as solidcore
+    /// weighs it by its record, with no record made.
+    #[test]
+    fn a_held_body_is_weighed_by_its_topology_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        assert_eq!(held.retained_bytes(), drilled.retained_bytes());
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
     #[test]
     fn a_body_held_already_is_held_as_it_is() {
         let held = hold(boxed());
