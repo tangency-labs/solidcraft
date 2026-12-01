@@ -471,7 +471,7 @@ mod imp {
         guard(what, || {
             let (sb, order) = smlib_body_ordered(body)?;
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
-            let (r, extra) = op(&tagged).map_err(|e| match e {
+            let (r, extra) = op(&tagged).map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
@@ -536,7 +536,7 @@ mod imp {
                     })
                 }
                 e => failed(what, "operation", e),
-            })?;
+            }))?;
             let step = crate::validation::step();
             let (out, result_order) = body_from_smlib_ordered(&r)?;
             // Checked here when the evaluation's validation mode checks each step
@@ -544,7 +544,10 @@ mod imp {
             if step == crate::validation::Step::Check
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
-                return Err(failed(what, &crate::validation::refuses([sb.check(CheckLevel::All)].into_iter()), detail));
+                let input = [sb.check(CheckLevel::All)];
+                if !crate::validation::inherited(&detail, &input) {
+                    return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
+                }
             }
             let history = match (order, &result_order) {
                 (Some(o), Some(ro)) => match r.history().map_err(|e| failed(what, "history", e))?.history(&[o], ro) {

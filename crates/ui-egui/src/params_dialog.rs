@@ -342,7 +342,7 @@ fn draw_entries(
             Entry::Group(i) => {
                 if let Some((group, members)) = groups.get(*i) {
                     let label = if d.redesign.selected_group.as_deref() == Some(group) {
-                        solidcraft_ui_text::format("parameters.redesign.selected_group", &[("group", group)])
+                        tr!("parameters.redesign.selected_group", group = group)
                     } else {
                         group.to_string()
                     };
@@ -477,7 +477,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let held_status = if live { None } else { held_status(held(&d, &all).len()) };
     let mut resize = crate::card_resize::Resize::None;
     d.previewing = false;
-    let shown = panel.window(ctx).show(ctx, |ui| {
+    panel.window(ctx).show(ctx, |ui| {
         outcome = panel.feature_with_left(
             ui,
             ui_kit::FeatureOptions {
@@ -520,7 +520,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             apply_held(app, &mut d, &all);
         }
     }
-    SIZE.apply(ctx, resize, shown.as_ref().map(|r| r.response.rect), panel.last_body_height(ctx), viewport);
+    SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
     // Held edits (#9279) are set by Apply and OK; Cancel, the close button and Escape drop them.
     // Cancel and Escape also put back what was applied live (#15377); the close button keeps it,
@@ -762,7 +762,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let Some(r) = self.row(row) else { return Err(String::new()) };
         match col {
             NAME if !redesign::named(r) => redesign::validate_name(self.app, &r.name, text, true),
-            NAME if text.trim().is_empty() => Err(solidcraft_ui_text::tr("parameters.grid_name_required").to_owned()),
+            NAME if text.trim().is_empty() => Err(tr!("parameters.grid_name_required").to_owned()),
             UNIT => unit_from(text).map(|_| ()),
             EXPRESSION if r.read_only => Err(String::new()),
             // Applied as you go, an expression is checked before it is handed back, so a wrong one
@@ -903,11 +903,7 @@ const ACTIONS: usize = 6;
 /// The unit a Unit cell's text names: its label ("none" for no unit) or the unit itself.
 fn unit_from(text: &str) -> Result<&'static str, String> {
     let text = text.trim();
-    UNITS
-        .iter()
-        .copied()
-        .find(|u| *u == text || unit_label(u) == text)
-        .ok_or_else(|| solidcraft_ui_text::format("parameters.grid_unknown_unit", &[("unit", text)]))
+    UNITS.iter().copied().find(|u| *u == text || unit_label(u) == text).ok_or_else(|| tr!("parameters.grid_unknown_unit", unit = text))
 }
 
 /// The grid state of section `salt` in this opening of the window: a new opening starts clean.
@@ -926,7 +922,7 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     let column_state = columns_id().with((d.redesign.view == redesign::View::Dimensions, d.redesign.narrow));
     let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(column_state)).unwrap_or_default();
     let layout: Vec<_> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
-    ui_kit::table_custom(ui, "parameters", &layout, solidcraft_ui_text::tr("manage.empty"), |ui, table| {
+    ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
         redesign::bulk(app, ui, d, all);
         table.headers_resizable(ui, column_state, |ui, index| {
             if cols.get(index) != Some(&NAME) {
@@ -939,8 +935,8 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
             true
         });
         if d.redesign.view == redesign::View::Named {
-            band(app, ui, table, d, ("fav", solidcraft_ui_text::tr("parameters.redesign.key"), &sections.favorites), &columns);
-            band(app, ui, table, d, ("user", solidcraft_ui_text::tr("parameters.redesign.named"), &sections.users), &columns);
+            band(app, ui, table, d, ("fav", tr!("parameters.redesign.key"), &sections.favorites), &columns);
+            band(app, ui, table, d, ("user", tr!("parameters.redesign.named"), &sections.users), &columns);
         } else {
             // The Dimensions view keeps the component tree and flat-list preference.
             let order = {
@@ -1003,7 +999,7 @@ fn band_at(
         return;
     }
     if salt == "fav" && rows.is_empty() {
-        ui_kit::text(ui, solidcraft_ui_text::tr("parameters.redesign.empty_key"), ui_kit::Text::Hint("empty_key"));
+        ui_kit::text(ui, tr!("parameters.redesign.empty_key"), ui_kit::Text::Hint("empty_key"));
     }
     // The band has a namespaced key, while the grid keeps its original agent-facing id.
     let salt = salt.strip_prefix("model:").unwrap_or(salt);
@@ -1176,7 +1172,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
     for [name, unit_text, expression, comment] in new_rows.into_values() {
         if name.trim().is_empty() || expression.trim().is_empty() {
-            let message = solidcraft_ui_text::tr("parameters.grid_new_needs").to_owned();
+            let message = tr!("parameters.grid_new_needs").to_owned();
             ui_kit::Grid::refuse(ctx, grid_state(d, salt), &message);
             d.error = Some(message);
             return;
@@ -1299,15 +1295,15 @@ fn held(d: &ParamsDialog, rows: &[Row]) -> serde_json::Map<String, Value> {
 
 /// The hint at the top of the dialog: when edits apply, as the check box under it says.
 fn hint(live: bool) -> &'static str {
-    solidcraft_ui_text::tr(if live { "manage.parameters_hint" } else { "parameters.held_hint" })
+    if live { tr!("manage.parameters_hint") } else { tr!("parameters.held_hint") }
 }
 
 /// The footer's note of the edits waiting for Apply, if any.
 fn held_status(count: usize) -> Option<String> {
     match count {
         0 => None,
-        1 => Some(solidcraft_ui_text::tr("parameters.held_one").to_string()),
-        n => Some(solidcraft_ui_text::format("parameters.held", &[("count", &n.to_string())])),
+        1 => Some(tr!("parameters.held_one").to_string()),
+        n => Some(tr!("parameters.held", count = &n.to_string())),
     }
 }
 
@@ -1364,8 +1360,8 @@ fn revert_applied(app: &mut SolveApp, d: &mut ParamsDialog) -> bool {
 /// "Apply each change as you leave its field", remembered across sessions (#9279). Turning it
 /// back on applies what was waiting.
 fn apply_live_checkbox(ui: &mut egui::Ui, live: &mut bool, status: Option<&str>) {
-    let response = ui_kit::checkbox(ui, solidcraft_ui_text::tr("parameters.apply_live"), live)
-        .backing_on_hover_text(solidcraft_ui_text::tr("parameters.apply_live_tip"))
+    let response = ui_kit::checkbox(ui, tr!("parameters.apply_live"), live)
+        .backing_on_hover_text(tr!("parameters.apply_live_tip"))
         .backing_on_hover_text(status.unwrap_or_else(|| hint(*live)));
     crate::scenario::publish_target("params:apply_live", response.rect);
 }
@@ -1373,7 +1369,7 @@ fn apply_live_checkbox(ui: &mut egui::Ui, live: &mut bool, status: Option<&str>)
 /// "Group model parameters by component" (#20648), remembered across sessions; off lists the model
 /// parameters flat, in listing order.
 fn group_checkbox(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let response = ui_kit::checkbox(ui, solidcraft_ui_text::tr("parameters.group_by_component"), &mut app.preferences.params_group_by_component);
+    let response = ui_kit::checkbox(ui, tr!("parameters.group_by_component"), &mut app.preferences.params_group_by_component);
     crate::scenario::publish_handle("params:group_by_component", response.rect.center());
 }
 
@@ -1595,17 +1591,17 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
             prefixes.push(first);
         }
     }
-    for prefix in prefixes {
-        if let Ok(v) = app.session.execute("parameters.complete", &json!({ "prefix": prefix })) {
-            for s in v["suggestions"].as_array().into_iter().flatten() {
-                let text = s["text"].as_str().unwrap_or_default().to_string();
-                if !text.is_empty() && !all.iter().any(|x| x.text == text) {
-                    all.push(Suggestion {
-                        text,
-                        kind: s["kind"].as_str().unwrap_or_default().into(),
-                        detail: s["detail"].as_str().unwrap_or_default().into(),
-                    });
-                }
+    // The first of each text is kept: a set, as the list holds up to 200 names a prefix.
+    let mut seen = std::collections::HashSet::new();
+    for v in solidcraft_engine::parameter_completions(&app.session, &prefixes) {
+        for s in v["suggestions"].as_array().into_iter().flatten() {
+            let text = s["text"].as_str().unwrap_or_default().to_string();
+            if !text.is_empty() && seen.insert(text.clone()) {
+                all.push(Suggestion {
+                    text,
+                    kind: s["kind"].as_str().unwrap_or_default().into(),
+                    detail: s["detail"].as_str().unwrap_or_default().into(),
+                });
             }
         }
     }
@@ -1793,11 +1789,11 @@ mod tests {
         for (key, rect) in
             [("parameters.redesign.import", import), ("parameters.redesign.export_csv", csv), ("parameters.redesign.export_json", json)]
         {
-            assert!(!solidcraft_ui_text::tr(key).ends_with(['…', '.']));
+            assert!(!solidcraft_ui_text::tr_by_id(key).ends_with(['…', '.']));
             assert!(
-                h.shapes
-                    .iter()
-                    .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == solidcraft_ui_text::tr(key) && rect.contains(t.pos))),
+                h.shapes.iter().any(
+                    |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == solidcraft_ui_text::tr_by_id(key) && rect.contains(t.pos))
+                ),
                 "{key} should have a visible label"
             );
         }
@@ -2123,7 +2119,7 @@ mod tests {
         assert!(h.app.params.is_none());
         let (message, _, error) = h.app.status.as_ref().unwrap();
         assert!(*error);
-        assert_eq!(message, h.app.tr("forms.context.finish_before_parameters"));
+        assert_eq!(message, tr!(h.app, "forms.context.finish_before_parameters"));
         h.app.run("form.prototype.close", json!({})).unwrap();
         assert!(h.app.params.is_none());
         h.app.start("parameters.change");
@@ -2622,7 +2618,7 @@ mod tests {
         crate::i18n::install();
         assert!(crate::prefs::Prefs::default().parameters_apply_live, "live updates stay the default");
         // The footer check box's tooltip says when edits apply, whichever way it is set.
-        assert_eq!(hint(true), solidcraft_ui_text::tr("manage.parameters_hint"));
+        assert_eq!(hint(true), tr!("manage.parameters_hint"));
         assert_ne!(hint(false), hint(true));
         assert!(hint(false).contains("Apply") && !hint(false).contains("leaving"), "{}", hint(false));
         let mut h = held_dialog();

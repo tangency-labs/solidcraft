@@ -33,9 +33,26 @@ path tracer. The view says "Started in safe graphics mode"; **Try full graphics*
 full graphics at the next start and offers a restart.
 
 The launch after a single failure tries full graphics again. If two full-graphics launches in a
-row fail, safe graphics mode stays on until you click **Try full graphics**. A full-graphics
+row fail, safe graphics mode stays on until you click **Try full graphics**, or until SolidCraft or
+a graphics driver is updated: a new version or driver tries full graphics again. The log says
+why a launch is in safe graphics mode. A full-graphics
 launch that runs a minute without losing its device clears the failures. To try it yourself, tick
 Preferences › Graphics › **Start in safe graphics mode**; it applies to the next launch only.
+
+## The window misbehaves after an update (window runner)
+
+SolidCraft now runs its window on its own window runner, which keeps pop-out windows smooth.
+Safe graphics mode, and the software renderer it falls back to, use the earlier runner. If
+the window misbehaves in a way it didn't before (a key or text input that no longer works, a
+pop-out window, the title bar, the window's size or place), start SolidCraft with
+`SOLIDCRAFT_WINDOW_RUNNER=eframe` to run the earlier runner, and please report what you saw:
+
+```sh
+SOLIDCRAFT_WINDOW_RUNNER=eframe solidcraft
+```
+
+On Windows, run it once from PowerShell in a PowerShell of its own, so the setting doesn't stay for
+later launches: `powershell -NoProfile -Command '$env:SOLIDCRAFT_WINDOW_RUNNER="eframe"; & "C:\Program Files\SolidCraft\solidcraft.exe"'`.
 
 ## "Using software rendering because the graphics driver failed a start-up test"
 

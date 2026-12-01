@@ -37,6 +37,8 @@ pub use solidcore_record::develop::FlatPanel;
 pub use solidcore_record::develop::FormEdge;
 pub use solidcore_record::develop::FormFace;
 pub use solidcore_record::develop::FormSurface;
+pub use solidcore_record::develop::HoleMass;
+pub use solidcore_record::develop::HolePanel;
 pub use solidcore_record::develop::Joint;
 pub use solidcore_record::develop::JointKind;
 pub use solidcore_record::develop::Lap;
@@ -60,20 +62,29 @@ pub use solidcraft_kernel::develop::CornerTailParent;
 pub use solidcraft_kernel::develop::CornerTailRefusal;
 pub use solidcraft_kernel::develop::CornerTailWithHistory;
 pub use solidcraft_kernel::develop::Fold;
+pub use solidcraft_kernel::develop::HoleBend;
+pub use solidcraft_kernel::develop::HoleRefusal;
 pub use solidcraft_kernel::develop::MIN_BEAD_RADIUS;
 pub use solidcraft_kernel::develop::bead_against;
 pub use solidcraft_kernel::develop::bead_flank_angle;
 pub use solidcraft_kernel::develop::bead_footprint;
 pub use solidcraft_kernel::develop::crossings;
 pub use solidcraft_kernel::develop::curve_through;
+pub use solidcraft_kernel::develop::cut_holes;
+pub use solidcraft_kernel::develop::flat_hole_masses;
 pub use solidcraft_kernel::develop::hermite;
+pub use solidcraft_kernel::develop::hole_masses;
 pub use solidcraft_kernel::develop::offset_contour;
+pub use solidcraft_kernel::develop::overlap_across;
 pub use solidcraft_kernel::develop::retarget_corner_tail;
 pub use solidcraft_kernel::develop::retarget_corner_tail_with_history;
 pub use solidcraft_kernel::develop::segment_in_region;
 pub use solidcraft_kernel::develop::set_back_past;
 pub use solidcraft_kernel::develop::set_back_past_with_history;
+pub use solidcraft_kernel::develop::shared_edge_ways;
 pub use solidcraft_kernel::develop::tear_slit;
+pub use solidcraft_kernel::develop::zone_middle;
+pub use solidcraft_kernel::develop::zones_cross;
 pub use solidcraft_kernel::query::Query;
 
 /// The maths of the record's motions, bends and laps (solidcore's), as methods.
@@ -165,3 +176,8 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
 pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, DevelopError> {
     solidcraft_kernel::develop::fold(sheet, dev, roots).map_err(DevelopError::from)
 }
+
+/// Shared compile-time input: `skills/solidcraft-sheetmetal/reference.md`.
+pub const SHEETMETAL_REFERENCE: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/reference.md"));
+/// Path for file-based readers of `skills/solidcraft-sheetmetal/reference.md`.
+pub const SHEETMETAL_REFERENCE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills/solidcraft-sheetmetal/reference.md");

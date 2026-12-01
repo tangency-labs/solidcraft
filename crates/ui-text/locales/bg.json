@@ -62,5 +62,12 @@
   "prefs.viewport": "Viewport",
   "prefs.wheel": "Wheel",
   "prefs.wheel_trackpad": "Wheel and trackpad",
-  "prefs.zoom_toward_cursor": "Zoom, toward the cursor"
+  "prefs.zoom_toward_cursor": "Zoom, toward the cursor",
+  "ui.colour_vision": "Цветово зрение",
+  "ui.colour_vision_deutan": "Деутеран",
+  "ui.colour_vision_mode": "Режим",
+  "ui.colour_vision_off": "Изкл.",
+  "ui.colour_vision_protan": "Протаран",
+  "ui.colour_vision_tritan": "Тритан",
+  "ui.theme": "Тема"
 }

@@ -61,7 +61,7 @@ const MAX_VOLUMES: usize = 16;
 const MAX_BOOLEANS: usize = 256;
 
 /// How many samples `p` asks for (`min`…`MAX_SAMPLES`, default the study's steps + 1).
-fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
+pub(in crate::cmd) fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
     if m.steps == 0 {
         return Err(bad(cmd, "the study has no steps"));
     }
@@ -84,7 +84,13 @@ fn step_of(m: &MotionStudy, k: usize, n: usize) -> f64 {
 /// closed loops follow on their branch, as `motion.play` places them; contact sets stop it only
 /// when `contact`). `each` sees the copy at every sample and answers whether to go on. Returns
 /// where the motion stopped short (all `None` when it did not).
-fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl FnMut(&Session, usize) -> Result<bool>) -> Result<Stopped> {
+pub(in crate::cmd) fn play(
+    s: &Session,
+    m: &MotionStudy,
+    n: usize,
+    contact: bool,
+    mut each: impl FnMut(&Session, usize) -> Result<bool>,
+) -> Result<Stopped> {
     let mut t = s.scratch();
     // Played from where the parts are placed: moves only shown are not where joints are solved.
     t.clear_pending_moves();
@@ -109,9 +115,9 @@ fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl Fn
 
 /// Where [`play`] stopped short: the replies' `stopped_at` and `stopped_by_loop`, and the
 /// contact that stopped it (which only a plot reports: interference plays without contact).
-struct Stopped {
-    stop: StudyStop,
-    by_contact: Option<Map<String, Value>>,
+pub(in crate::cmd) struct Stopped {
+    pub(in crate::cmd) stop: StudyStop,
+    pub(in crate::cmd) by_contact: Option<Map<String, Value>>,
 }
 
 /// The derivative of samples `v` spaced `h` apart: central differences inside, second-order
@@ -191,6 +197,7 @@ fn plotted(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(u64, usize)>> {
 pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.plot";
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = super::resolve_study(s, &m, cmd)?;
     let n = samples(p, &m, 3, cmd)?;
     let duration = match p.get("duration") {
         None | Some(Value::Null) => None,
@@ -481,6 +488,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
     let deadline = seconds.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
     let budget = if deadline.is_some() { usize::MAX } else { budget };
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = super::resolve_study(s, &m, cmd)?;
     let n = samples(p, &m, 2, cmd)?;
     let geometry = checked_pairs(s, p, cmd)?;
     let mut found: BTreeMap<(u64, u64), Collision> = BTreeMap::new();

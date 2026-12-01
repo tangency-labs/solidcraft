@@ -11,6 +11,8 @@
 mod api;
 #[cfg(any(target_arch = "wasm32", test))]
 mod channel;
+#[cfg(target_arch = "wasm32")]
+mod compute_worker;
 #[cfg(any(target_arch = "wasm32", test))]
 mod disk;
 #[cfg(target_arch = "wasm32")]
@@ -1067,7 +1069,7 @@ mod web {
                             files::pick_from_disk(&self.files, Intent::Open);
                         }
                         if ui_kit::button(ui, "Insert from computer…", ui_kit::Button::Normal)
-                            .backing_on_hover_text(solidcraft_ui_text::tr("web.files.insert_drawings_hint"))
+                            .backing_on_hover_text(solidcraft_ui_egui::tr!("web.files.insert_drawings_hint"))
                             .clicked()
                         {
                             files::pick_from_disk(&self.files, Intent::Insert);
@@ -1121,7 +1123,7 @@ mod web {
                                         let design = solidcraft_engine::io::is_design_path(&e.name);
                                         if !design
                                             && ui_kit::button(ui, "Insert", ui_kit::Button::Small)
-                                                .backing_on_hover_text(solidcraft_ui_text::tr("web.files.insert_stored_drawings_hint"))
+                                                .backing_on_hover_text(solidcraft_ui_egui::tr!("web.files.insert_stored_drawings_hint"))
                                                 .clicked()
                                         {
                                             act = Some(("insert", e.name.clone()));
@@ -1189,7 +1191,7 @@ mod web {
                 },
                 "download_open" => {
                     if self.app.session.forms_prototype.is_some() {
-                        self.app.set_status(self.app.tr("forms.prototype.finish_before_save").to_owned(), true);
+                        self.app.set_status(solidcraft_ui_egui::tr!(self.app, "forms.prototype.finish_before_save").to_owned(), true);
                         return;
                     }
                     let d = &self.app.session.doc;
@@ -1300,15 +1302,16 @@ mod web {
             let Some(pending) = self.form_restoring.as_ref() else { return };
             let (done, total) = pending.opening.progress();
             let mut cancel = false;
-            let _ = ui_kit::Window::new(egui::Id::unique("sc_browser_form_recovery"), "restore", self.app.tr("file_load.opening"))
-                .required()
-                .show_body(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("{done} / {total}"));
+            let _ =
+                ui_kit::Window::new(egui::Id::unique("sc_browser_form_recovery"), "restore", solidcraft_ui_egui::tr!(self.app, "file_load.opening"))
+                    .required()
+                    .show_body(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("{done} / {total}"));
+                        });
+                        cancel = ui_kit::button(ui, solidcraft_ui_egui::tr!(self.app, "ui.cancel"), ui_kit::Button::Normal).clicked();
                     });
-                    cancel = ui_kit::button(ui, self.app.tr("ui.cancel"), ui_kit::Button::Normal).clicked();
-                });
             let Some(mut pending) = self.form_restoring.take() else { return };
             if cancel {
                 return;
@@ -1541,7 +1544,7 @@ mod web {
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             if self.launch.embed {
                 ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Chrome).edge("embed_header", ui_kit::Edge::Top).show(ui, |ui| {
-                    if ui_kit::button(ui, solidcraft_ui_text::tr("web.open_full"), ui_kit::Button::Normal).clicked()
+                    if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.open_full"), ui_kit::Button::Normal).clicked()
                         && let (Some(window), Some(url)) = (web_sys::window(), &self.full_url)
                     {
                         let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener");
@@ -1854,6 +1857,11 @@ mod web {
 fn main() {
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // The same wasm runs the Forms compute worker (`compute-worker.js` starts it in a worker): there
+    // it answers the page's checks, previews and transforms, with no window, UI or GPU.
+    if compute_worker::start() {
+        return;
+    }
     web::start();
 }
 

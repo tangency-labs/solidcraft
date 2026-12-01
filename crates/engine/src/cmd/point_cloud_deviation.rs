@@ -347,7 +347,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         failures,
         distances: per_point.then_some(distances),
         closest: per_point.then_some(closest_points),
-        body_tolerance_mm: body.record().tolerance,
+        body_tolerance_mm: body.tolerance(),
         point_precision_mm,
         warnings,
         param_warnings: Vec::new(),
