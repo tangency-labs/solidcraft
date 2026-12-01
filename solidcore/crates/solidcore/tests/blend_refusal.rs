@@ -707,7 +707,7 @@ fn block(k: &mut Kernel) -> Brep {
 /// is the first moved along the edge. 148 on main.
 #[test]
 fn a_block_edge_skips_the_search_between_its_stations() {
-    for (xsect, lost) in [(1, (1.0 - std::f64::consts::PI / 4.0) * 4.0), (0, 2.0)] {
+    for (xsect, lost) in [(1, (1.0 - PI / 4.0) * 4.0), (0, 2.0)] {
         let mut k = Kernel::default();
         let b = block(&mut k);
         let (sections, v) = blend(&mut k, b, &[Point3::new(20.0, 0.0, 20.0)], 2.0, xsect);
@@ -728,7 +728,7 @@ fn a_cylinder_rim_skips_the_search_between_its_stations() {
     let b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
     let (sections, v) = blend(&mut k, b, &[Point3::new(0.0, 5.0, 10.0)], 1.0, 1);
     // Pappus: the corner's area (1 - pi/4) at its centroid's radius 5 - (10 - 3 pi)/(12 - 3 pi)
-    let pi = std::f64::consts::PI;
+    let pi = PI;
     let rho = 5.0 - (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi);
     let want = pi * 250.0 - (1.0 - pi / 4.0) * 2.0 * pi * rho;
     assert!((v - want).abs() <= 1e-7 * want, "{v} vs {want}");
@@ -759,7 +759,7 @@ fn the_break_through_check_reuses_the_cut_check_s_sections() {
     let pocket = create_box(&mut k, Point3::new(5.0, 5.0, -1.0), 30.0, 20.0, 16.0).unwrap();
     let b = boolean_difference(&mut k, b, pocket).unwrap();
     let (sections, v) = blend(&mut k, b, &[Point3::new(20.0, 0.0, 20.0)], 2.0, 1);
-    let want = 24000.0 - 30.0 * 20.0 * 15.0 - 40.0 * (1.0 - std::f64::consts::PI / 4.0) * 4.0;
+    let want = 24000.0 - 30.0 * 20.0 * 15.0 - 40.0 * (1.0 - PI / 4.0) * 4.0;
     assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
     // the regularity's 32, the cut check's 32 and 2 of the break-through check's own; 182 on
     // main (116, 32 and 34)
