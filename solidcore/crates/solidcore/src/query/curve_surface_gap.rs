@@ -407,7 +407,7 @@ pub(crate) struct NetSurface {
     ends: EndContinuation,
     offset: Option<Ivl>,
     far_from_origin: bool,
-    memo: MiddleMemo,
+    memo: Box<MiddleMemo>,
 }
 
 impl NetSurface {
@@ -452,7 +452,7 @@ impl NetSurface {
             ends,
             offset: None,
             far_from_origin,
-            memo: MiddleMemo::default(),
+            memo: Box::default(),
         }
         .probed(k, surface, probe)
     }
@@ -508,7 +508,7 @@ impl NetSurface {
             ends: EndContinuation::default(),
             offset: Some(Ivl::from(d)),
             far_from_origin,
-            memo: MiddleMemo::default(),
+            memo: Box::default(),
         }
         .probed(k, surface, probe)
     }
@@ -561,7 +561,7 @@ impl NetSurface {
                 ends: self.ends,
                 offset: None,
                 far_from_origin,
-                memo: MiddleMemo::default(),
+                memo: Box::default(),
             },
             slack,
         ))
@@ -744,7 +744,7 @@ impl NetSurface {
                 lk,
                 None,
                 shift,
-                Some(&self.memo),
+                Some(&*self.memo),
             );
         };
         let (q, s) =
@@ -10181,7 +10181,7 @@ mod tests {
             ends: EndContinuation::default(),
             offset: None,
             far_from_origin: is_far_from_origin(net),
-            memo: MiddleMemo::default(),
+            memo: Box::default(),
         };
         let mid = |v: V3<Ivl>| crate::math::Vec3::new(v.x.mid(), v.y.mid(), v.z.mid());
         let mut worst = 0.0_f64;
