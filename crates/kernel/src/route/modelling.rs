@@ -393,6 +393,9 @@ pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn)
 /// Constant-radius rounds set back from the corners at the vertices nearest each point by its
 /// distance, with a patch between the rounds there.
 pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_setback(h, edges, radius, setbacks)) {
+        return made;
+    }
     match which(OpKind::Fillet) {
         Which::Solidcore => Solidcore.fillet_setback(body, edges, radius, setbacks),
     }
@@ -401,6 +404,9 @@ pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec
 /// [`chamfer`], and where a single concave chamfer runs off the flat face it rolls on, that face
 /// carried on.
 pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer_carrying_face(h, edges, distance)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Chamfer, &[body], |k, f| match f {
         [fb] => k.chamfer_carrying_face(fb, edges, distance).map(Some),
@@ -415,6 +421,9 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 
 /// [`chamfer_sides`], carrying a flat face on as [`chamfer_carrying_face`].
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+    if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer_sides_carrying_face(h, edges, d1, side, flip)) {
+        return made;
+    }
     match which(OpKind::Chamfer) {
         Which::Solidcore => Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip),
     }

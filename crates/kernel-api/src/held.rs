@@ -505,6 +505,43 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Constant-radius rounds of the edges of `body` nearest `edges`, set back from the corners at
+    /// the vertices nearest each point of `setbacks` by its distance, with a patch between the
+    /// rounds there; held by this kernel. `None`: the router runs solidcore's.
+    fn fillet_setback(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _radius: f64,
+        _setbacks: &[(crate::Vec3, f64)],
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::chamfer`], and where a single concave chamfer runs off the flat face it rolls
+    /// on, that face carried on. `None`: the router runs solidcore's.
+    fn chamfer_carrying_face(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _distance: f64,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::chamfer_sides`], carrying a flat face on as
+    /// [`HeldKernel::chamfer_carrying_face`]. `None`: the router runs solidcore's.
+    fn chamfer_sides_carrying_face(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _d1: f64,
+        _side: crate::ChamferSide,
+        _flip: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// An equal chamfer of the edges of `body` (a body this kernel holds) nearest `edges`, held by
     /// this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
     fn chamfer(&self, _body: &dyn HeldBody, _edges: &[crate::Vec3], _distance: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
