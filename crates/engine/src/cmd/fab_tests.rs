@@ -498,8 +498,13 @@ fn a_mesh_body_is_sliced_and_its_defects_and_gaps_are_worded() {
     let closed: Vec<&Value> = r["warnings"].as_array().unwrap().iter().filter(|w| w["code"] == "gaps_closed").collect();
     assert_eq!(closed.len(), 5, "{r}");
     let messages: Vec<&str> = closed.iter().map(|w| w["message"].as_str().unwrap()).collect();
-    assert!(messages.iter().all(|m| m.starts_with("Slice at Z = ") && m.contains("the mesh is open there; closed 1 gap (") && m.ends_with(" mm) with a straight line")), "{messages:?}");
-    assert!(messages.iter().any(|m| m.contains("(widest 18.00 mm) with straight lines")), "{messages:?}");
+    assert!(
+        messages.iter().all(|m| m.starts_with("Slice at Z = ")
+            && m.contains("the mesh is open there; closed 1 gap (")
+            && m.ends_with(" mm) with a straight line")),
+        "{messages:?}"
+    );
+    assert!(messages.iter().any(|m| m.contains("closed 1 gap (18.00 mm) with a straight line")), "{messages:?}");
     let e = s.execute("fab.slice", &json!({"mesh_gap": -1})).unwrap_err().to_string();
     assert!(e.contains("`mesh_gap` is out of range: it must be "), "{e}");
 }
