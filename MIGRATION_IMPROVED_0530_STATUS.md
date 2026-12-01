@@ -3,7 +3,7 @@
 **Target base:** upstream tag `v0.53.0`  
 **Upstream tag commit:** `3e72c48cab23928618506027d7832d0477d56b56`  
 **Working branch:** `migration/solidcraft-0.53.0-release`  
-**Status:** initial Assembly/Mate source ports committed; compile and runtime validation pending.
+**Status:** multiple Assembly, Mate, Selection and UI source ports committed; compile and runtime validation pending.
 
 The base was verified against the upstream tag before edits: the Fork branch's `Cargo.toml` and `crates/io/src/lib.rs` blob SHAs exactly matched upstream `v0.53.0`. Use this `-release` branch as the 0.53.0 migration baseline. The earlier `migration/improved-0.53.0` branch was created from the Fork's moving `main` and is superseded.
 
@@ -143,7 +143,7 @@ Adds `Shift+C` to the existing `browser.collapse_all` command. No new command or
 Changed file:
 - `crates/engine/src/cmd/browser.rs`
 
-### 5. Selection Breadcrumbs and compact Selection Toolbar
+### 8. Selection Breadcrumbs and compact Selection Toolbar
 
 Adds SolidWorks-preset selection breadcrumbs and a compact toolbar without replacing the 0.53.0 Quick Menu.
 
@@ -166,6 +166,20 @@ Changed files:
 - `assets/locales/vi.json`
 
 Added tests for single-occurrence breadcrumb paths and the absence of a misleading breadcrumb for multi-selection. The existing synthetic Quick Menu click tests now explicitly mark their pointer press as a viewport click.
+
+### 9. View Mates from an Occurrence
+
+Adds a context-menu action for an occurrence when one or more assembly joints reference that placement.
+
+- Resolves direct and nested joint-origin references against the selected occurrence path.
+- Lists only the joints that touch the selected placement or its nested child references.
+- Each row opens the existing joint/constraint editor.
+- Does not copy or replace the Browser Joints subsystem.
+
+Changed file:
+- `crates/ui-egui/src/context_menu.rs`
+
+Added a UI test covering a revolute mate between two placements and verifies the selected occurrence's list does not include an unrelated placement.
 
 ## Existing 0.53.0 features — preserve upstream
 
