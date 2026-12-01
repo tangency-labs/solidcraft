@@ -29,7 +29,7 @@ use crate::flat::region;
 use std::collections::VecDeque;
 
 use crate::flat::section::{drop_repeats, near, nudge, sorted_coords, MAX_SECTION_SAMPLES};
-use crate::flat::slice::{Axis, Sectioner, Warning};
+use crate::flat::slice::{Axis, Sectioner, Warning, MAX_LENGTH, MESH_GAP_LIMIT};
 use crate::flat::{FlatError, FlatResult, Region, Ring, P2};
 use crate::math::det;
 
@@ -265,10 +265,10 @@ impl MeshSection {
                 limit: "numbers (the mesh has a point that is not a number)",
             });
         }
-        if mesh_gap.is_some_and(|g| !(g >= 0.0 && g.is_finite())) {
+        if mesh_gap.is_some_and(|g| !(0.0..=MAX_LENGTH).contains(&g)) {
             return Err(FlatError::Setting {
                 name: "mesh_gap",
-                limit: "at least 0 mm",
+                limit: MESH_GAP_LIMIT,
             });
         }
         if triangles.len() > MAX_MESH_TRIANGLES {

@@ -335,7 +335,10 @@ pub const MAX_SPACERS: u64 = 100_000;
 pub const MAX_PARTS: usize = 20_000;
 
 /// The largest size (mm) of a length setting: ten metres.
-const MAX_LENGTH: f64 = 10_000.0;
+pub(crate) const MAX_LENGTH: f64 = 10_000.0;
+
+/// The limit text of `mesh_gap`, the same in [`validate`] and the mesh sectioner.
+pub(crate) const MESH_GAP_LIMIT: &str = "automatic or 0 to 10000 mm";
 
 /// How close (mm) to a whole number of sheets a gap between rod slices must be for its
 /// spacers to count as exact: half a millimetre, about what sheet stock varies by and the
@@ -445,7 +448,7 @@ pub fn validate(s: &FabSettings) -> FlatResult<()> {
         (
             s.mesh_gap.is_none_or(|g| within(g, 0.0, MAX_LENGTH)),
             "mesh_gap",
-            "automatic or 0 to 10000 mm",
+            MESH_GAP_LIMIT,
         ),
     ];
     if let Some(&(_, name, limit)) = checks.iter().find(|(ok, ..)| !ok) {
