@@ -1130,3 +1130,64 @@ fn cell_grid_wall_speed() {
         );
     }
 }
+
+/// Two grids of about 500 cells on one tube (#23010): the outside wall (radius 30, 20 round) and
+/// the bore (radius 27, 20 round), each 1 mm deep so that the two never meet in the 3 mm wall.
+/// The wall grid fills its whole wall, so two grids at different heights of one wall are not a
+/// case it has. Times each grid alone on a fresh tube, then the outside and the bore one after
+/// the other on one tube, so the second grid's time can be set against its time alone.
+/// Run by hand, on a quiet machine: `cargo test --release -p solidcraft-engine --lib
+/// cell_grid_wall_speed_two_grids -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing: run by hand"]
+fn cell_grid_wall_speed_two_grids() {
+    let p = 2.0 * std::f64::consts::PI * 30.0 / 20.0;
+    let h = p * 25.0 + 2.0;
+    let tube = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 30, "height": h, "base": [0, 0, 0], "body_name": "Tube"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 27, "height": h + 10.0, "base": [0, 0, -5], "operation": "cut", "targets": ["Tube"]}));
+        s
+    };
+    // One grid on the wall of radius `r`: its cells (from the kernel's plan, as the feature
+    // makes it), the command's time and the feature's ms.
+    let grid = |s: &mut Session, r: f64| {
+        use solidcore_record::cell_grid::{CellShape, Clip};
+        use solidcraft_kernel::cell_grid_wall::{CellGridSpec, WallDepth};
+        let cells = {
+            let st = s.model.state();
+            let [b] = st.bodies.as_slice() else { panic!("one tube") };
+            let wall = (0..b.body.face_count())
+                .filter_map(|f| solidcraft_kernel::cylinder_wall(&b.body, f).ok())
+                .find(|w| (w.radius - r).abs() < 1e-6)
+                .expect("the wall");
+            let pitch = 2.0 * std::f64::consts::PI * r / 20.0;
+            let mut spec =
+                CellGridSpec { shape: CellShape::Square, size: pitch - 2.0, web: 2.0, clip: Clip::Whole, ..solidcraft_kernel::default_cell_grid() };
+            spec.anchor = solidcraft_kernel::default_wall_anchor(&wall, &spec).unwrap();
+            solidcraft_kernel::plan_wall_cell_grid(&wall, &spec, WallDepth::Through).unwrap().sectors.len()
+        };
+        let size = format!("2 * pi * {r} mm / 20 - 2 mm");
+        let t = std::time::Instant::now();
+        let out = s
+            .execute("solid.cell_grid", &json!({"face": [r, 0, h / 2.0], "shape": "square", "size": size, "web": 2, "clip": "whole", "depth": 1}))
+            .unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        (cells, secs, out["ms"].clone())
+    };
+    let mut total = 0.0;
+    for (label, radii) in [("outside alone", &[30.0][..]), ("bore alone", &[27.0][..]), ("outside then bore", &[30.0, 27.0][..])] {
+        let mut s = tube();
+        let mut sum = 0.0;
+        for (i, &r) in radii.iter().enumerate() {
+            let (cells, secs, ms) = grid(&mut s, r);
+            sum += secs;
+            eprintln!("{label}: grid {} (r {r}): {cells} cells; command {secs:.2} s (feature ms {ms:?})", i + 1);
+        }
+        let st = s.model.state();
+        assert!(st.bodies.iter().all(|b| b.body.validity().is_empty() && b.body.shell_count() == 1));
+        eprintln!("{label}: total {sum:.2} s");
+        total += sum;
+    }
+    eprintln!("all runs: {total:.2} s");
+}
