@@ -427,6 +427,18 @@ impl HeldKernel for ProbeKernel {
         )
     }
 
+    fn restore(&self, stored: &StoredBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        if stored.version != VERSION {
+            return Some(Err(BackendError::Invalid(format!("a body of {}, not {VERSION}", stored.version))));
+        }
+        let values: Vec<f64> = stored.bytes.chunks_exact(8).filter_map(|c| c.try_into().ok().map(f64::from_le_bytes)).collect();
+        let body = match values[..] {
+            [a, b, c, d, e, f] if stored.bytes.len() == 48 => ProbeBox::new([a, b, c], [d, e, f]),
+            _ => None,
+        };
+        Some(body.map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>).ok_or_else(|| BackendError::Invalid("not a probe box".into())))
+    }
+
     fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: BoolOp) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
         // Two boxes meet in a box; the probe takes no other boolean.
         let (BoolOp::Intersect, Some(a), Some(b)) = (op, a.as_any().downcast_ref::<ProbeBox>(), b.as_any().downcast_ref::<ProbeBox>()) else {
