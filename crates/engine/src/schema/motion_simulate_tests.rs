@@ -10,8 +10,10 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<SimulateParams>(),
         &[
             "apply_overrides",
+            "dampers",
             "drives",
             "duration",
+            "end_stops",
             "forces",
             "gravity",
             "include_reactions",

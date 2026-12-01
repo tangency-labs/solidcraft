@@ -176,6 +176,51 @@ fn a_referenced_hole_can_be_patterned_and_mirrored() {
 }
 
 #[test]
+fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() {
+    // #24660: an 80 × 40 × 10 extrude of a sketch rectangle, a hole 15 mm from the right top
+    // edge (x = 40) and 12 mm from the front top edge (y = -20), so at (25, -8), and then a fillet
+    // on that right edge. The copies place the hole as it was placed: the rounded edge's name
+    // finds no edge in the model after the fillet, and they were refused ("the reference …
+    // no longer exists as it was picked").
+    for (command, params, copy) in [
+        ("solid.mirror", json!({"features": ["H"], "plane": "YZ", "name": "M"}), (-25.0, -8.0)),
+        ("solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 12, "name": "P"}), (25.0, 4.0)),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-40, -20], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": 10}));
+        let measure = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+        let block = measure(&mut s);
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [20, 5, 10], "diameter": 5, "depth": 4, "name": "H", "references": [{"edge": [40, 0, 10], "distance": 15}, {"edge": [0, -20, 10], "distance": 12}]}),
+        );
+        bore_at(&s, 25.0, -8.0, 10.0);
+        let drilled = measure(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 2}));
+        let rounded = measure(&mut s);
+        let r = s.execute(command, &params);
+        assert!(r.is_ok(), "{command}: {r:?}");
+        bore_at(&s, 25.0, -8.0, 10.0);
+        bore_at(&s, copy.0, copy.1, 10.0);
+        // The copy is one more bore like the hole's, in the same one shell.
+        let copied = measure(&mut s);
+        let volume = |m: &Value| m["volume_mm3"].as_f64().expect("a volume");
+        let want = volume(&rounded) - (volume(&block) - volume(&drilled));
+        assert!((volume(&copied) - want).abs() < 1e-6 * want, "{command}: {} mm³, expected {want} mm³", volume(&copied));
+        let count = |m: &Value, what: &str| m[what].as_i64().expect("a count");
+        assert_eq!(copied["kernel"]["shells"].as_i64(), Some(1), "{command}: {copied}");
+        for what in ["faces", "edges", "vertices"] {
+            let want = count(&rounded, what) + count(&drilled, what) - count(&block, what);
+            assert_eq!(count(&copied, what), want, "{command}: {what}: block {block}, drilled {drilled}, rounded {rounded}, copied {copied}");
+        }
+    }
+}
+
+#[test]
 fn a_bad_reference_is_refused() {
     let mut s = plate();
     run(&mut s, "solid.hole", json!({"position": [25, 20, 10], "diameter": 10, "name": "Bore"}));

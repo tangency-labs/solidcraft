@@ -43,6 +43,8 @@ mod tree;
 
 #[path = "component_link_check.rs"]
 mod check;
+#[path = "robot_links.rs"]
+pub(super) mod robot_links;
 
 #[cfg(test)]
 #[path = "component_relink_tests.rs"]

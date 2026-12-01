@@ -122,6 +122,8 @@ pub mod metadata;
 pub mod motion;
 pub mod motion_analysis;
 pub mod motion_animation;
+pub mod motion_end_stops;
+pub mod motion_load_case;
 pub mod motion_play;
 pub mod motion_simulate;
 pub mod motion_trace;
