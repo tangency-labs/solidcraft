@@ -212,6 +212,7 @@ pub(crate) mod inspect;
 mod interference;
 pub(crate) mod joints;
 mod libraries;
+mod live;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -748,6 +749,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(bom::COMMANDS.iter());
     v.extend(assembly_stability::COMMANDS.iter());
     v.extend(mass_properties::COMMANDS.iter());
+    v.extend(live::COMMANDS.iter());
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
