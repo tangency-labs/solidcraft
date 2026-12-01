@@ -4467,6 +4467,8 @@
   "prefs.graphics_api_unavailable": "Có thể chọn API đồ họa trong ứng dụng máy tính.",
   "prefs.graphics_note": "Cân đối giữa tốc độ và độ mượt mà. Mỗi tùy chọn đều hiển thị hiệu ứng trực quan trên mẫu thử.",
   "prefs.graphics_page.reference_geometry_through_bodies": "Hình học tham chiếu xuyên qua các khối",
+  "prefs.graphics_page.low_spec_viewport": "Chế độ máy tính cấu hình thấp",
+  "prefs.graphics_page.low_spec_viewport_help": "Tắt Ambient Occlusion, ánh sáng nền và hiệu ứng vật liệu studio để giảm tải dựng hình khung nhìn. Không thay đổi hình học hoặc dữ liệu thiết kế đã lưu; có thể chọn mức Thô trong mục Bề mặt cong để giảm thêm độ chi tiết lưới hiển thị.",
   "prefs.graphics_page.single_surface_analysis": "Phân tích bề mặt duy nhất",
   "prefs.graphics_page.supersampling_adaptive": "Chỉ trong khi góc nhìn đứng yên",
   "prefs.graphics_presets_note": "Các cấu hình định sẵn sẽ thiết lập đồng thời các tùy chọn bên dưới.",
