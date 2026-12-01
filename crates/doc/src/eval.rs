@@ -13465,8 +13465,16 @@ fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Ve
         }
         // The same in the hole's frame, where the box is tight about its axis: a convex face (a
         // radial hole into a round bar) has all its body below the face's plane. Much cheaper
-        // than the intersect below; unknown goes on to it.
-        if kernel::transform_matrix(&b.body, frame).and_then(|t| t.exact_bounds()).is_ok_and(|t| t.max.z <= 2.0 * slack) {
+        // than the intersect below; unknown goes on to it. Along a world axis the exact box's
+        // corners above already gave that top, so the body is not moved into the frame for it:
+        // a moved copy is a new record, read into the kernel again with every blend face of it
+        // proved again (a filleted part paid that on every hole drilled into it).
+        let below_in_frame = || {
+            #[cfg(test)]
+            cost_tests::count(|c| c.run_on_frames += 1);
+            kernel::transform_matrix(&b.body, frame).and_then(|t| t.exact_bounds()).is_ok_and(|t| t.max.z <= 2.0 * slack)
+        };
+        if !(bb.is_some() && along_an_axis(n)) && below_in_frame() {
             continue;
         }
         // The piece of the body in the column and how high its lowest point is, or nothing.
@@ -13494,6 +13502,12 @@ fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Ve
         }
     }
     (if lowest.is_finite() { top.min(lowest / 2.0) } else { top }, near)
+}
+
+/// Whether `n` is a world axis, either way (one component non-zero): a box's extent along it is
+/// then the box's own, exactly.
+fn along_an_axis(n: Vec3) -> bool {
+    [n.x, n.y, n.z].iter().filter(|c| **c != 0.0).count() == 1
 }
 
 /// The cutting tools of one hole at `position`, drilling along `dir` (`kept_inside`: see

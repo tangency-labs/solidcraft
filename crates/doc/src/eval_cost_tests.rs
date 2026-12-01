@@ -60,6 +60,8 @@ pub(crate) struct Counts {
     pub grouped_thread_fallbacks: usize,
     pub hole_tools: usize,
     pub run_on_probes: usize,
+    /// Bodies a hole moved into its own frame to measure their box there ([`super::hole_run_on`]).
+    pub run_on_frames: usize,
     pub tight_boxes: usize,
     pub blends: usize,
     pub fit_searches: usize,
@@ -104,6 +106,7 @@ thread_local! {
             grouped_thread_fallbacks: 0,
             hole_tools: 0,
             run_on_probes: 0,
+            run_on_frames: 0,
             tight_boxes: 0,
             blends: 0,
             fit_searches: 0,
@@ -208,6 +211,7 @@ pub(crate) fn add(delta: Counts) {
         grouped_thread_fallbacks,
         hole_tools,
         run_on_probes,
+        run_on_frames,
         tight_boxes,
         blends,
         fit_searches,
@@ -245,6 +249,7 @@ pub(crate) fn add(delta: Counts) {
         c.grouped_thread_fallbacks += grouped_thread_fallbacks;
         c.hole_tools += hole_tools;
         c.run_on_probes += run_on_probes;
+        c.run_on_frames += run_on_frames;
         c.tight_boxes += tight_boxes;
         c.blends += blends;
         c.fit_searches += fit_searches;
@@ -10740,6 +10745,29 @@ fn combined_mirror_thread_dedup_preserves_distinct_markings() {
     state.threads.extend(variants);
     super::dedup_threads(&mut state);
     assert_eq!(state.threads.len(), 8);
+}
+
+/// A hole along a world axis beside a wall of the part it drills reads how high the part rises
+/// from the part's exact box, without moving the part into the hole's frame: the moved copy was
+/// a new record, which the kernel read in again with every blend face proved again, so on a
+/// filleted part that was most of every hole drilled into it. A slanted hole still measures the
+/// part in its own frame, where the box is tight about its axis.
+#[test]
+fn a_hole_along_an_axis_reads_the_part_beside_it_without_moving_it() {
+    let plate = kernel::box_solid(Vec3::new(-50.0, -50.0, -5.0), Vec3::new(50.0, 50.0, 0.0)).unwrap();
+    let wall = kernel::box_solid(Vec3::new(10.0, -50.0, 0.0), Vec3::new(20.0, 50.0, 10.0)).unwrap();
+    let part = kernel::boolean(&plate, &wall, kernel::BoolOp::Union).unwrap().unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Part".into(), part, 0));
+    // Into the plate's top at the origin, square to it: the wall beside it is not in the way.
+    let square = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
+    let (run_on, work) = measure(|| super::hole_run_on(&state, &square, 1.5, 0.5));
+    assert_eq!((run_on.0, run_on.1.len()), (0.5, 0), "the run-on is kept whole");
+    assert_eq!(work.run_on_frames, 0, "{work:?}");
+    // Slanted, the part's box says nothing tight about the axis: it is measured in the frame.
+    let slanted = Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.3, 1.0)).unwrap();
+    let (_, work) = measure(|| super::hole_run_on(&state, &slanted, 1.5, 0.5));
+    assert_eq!(work.run_on_frames, 1, "{work:?}");
 }
 
 /// A hole's direction never skips a body silently. A body whose exact box the kernel can't
