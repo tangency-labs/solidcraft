@@ -759,6 +759,7 @@ pub(crate) fn with_strip<T>(
     documents::park_active_look(app);
     app.view_windows.parked = Some((tab, app.docs.views.ids().collect()));
     std::mem::swap(&mut app.docs.views, &mut window.views);
+    let part_receiver = documents::PartReceiver::bind(app);
     host.swap(app);
     let workspace = documents::view_workspace(app.docs.views.active().kind);
     if host.ribbon_view_workspace != workspace {
@@ -803,6 +804,9 @@ pub(crate) fn with_strip<T>(
     std::mem::swap(&mut app.docs.views, &mut window.views);
     app.docs.views.put_window(window);
     crate::sketch_view::project(app);
+    if let Some(part) = part_receiver {
+        part.restore(app);
+    }
     documents::show_active_look(app);
     if let Some(scope) = receiver_scope {
         scope.restore(app);
@@ -1965,6 +1969,7 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
                 (!ui.input(|input| input.viewport().focused == Some(true))).then(|| crate::drawing_workspace::ReceiverScope::capture(app));
             app.view_windows.foreign_views = available_strip_views(app).map(|(owner, view)| (owner, view.clone())).collect();
             std::mem::swap(&mut app.docs.views, &mut window.views);
+            let part_receiver = documents::PartReceiver::bind(app);
             host.swap(app);
             let decorations = (app.custom_titlebar, app.integrated_titlebar);
             (app.custom_titlebar, app.integrated_titlebar) = (custom, !custom);
@@ -2064,6 +2069,9 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
             host.swap(app);
             documents::exchange_window_views(app, tab, &mut window.views);
             crate::sketch_view::project(app);
+            if let Some(part) = part_receiver {
+                part.restore(app);
+            }
             if let Some(scope) = receiver_scope {
                 scope.restore(app);
             }
