@@ -19194,6 +19194,12 @@ fn copy_plan<'a>(
         let mut features = features.to_vec();
         features.sort_by_cached_key(|id| doc.features.iter().position(|x| x.id == id.0).unwrap_or(usize::MAX));
         features.dedup();
+        // A sketch picked with the features built from it is carried along by them, not copied
+        // itself (#24969): it is left out. A pick of sketches alone still fails, naming one.
+        let sketch = |id: &FeatureId| doc.feature(id.0).is_some_and(|x| matches!(x.kind, FeatureKind::Sketch { .. }));
+        if features.iter().any(|id| !sketch(id)) {
+            features.retain(|id| !sketch(id));
+        }
         for id in &features {
             if doc.feature(id.0).is_some_and(|x| x.suppressed) {
                 continue;

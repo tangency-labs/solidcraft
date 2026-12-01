@@ -594,9 +594,9 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
     let picked = kernel::FaceSurface::Cylinder { origin: cyl.axis_point, axis: cyl.axis, radius: cyl.radius };
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let host = CylinderFace { axis_point: arr(cyl.axis_point), axis: arr(*cyl.axis), radius: cyl.radius, material_toward_axis: !cyl.internal };
-    let q = solidcraft_develop::Query::new(body.record());
+    let q = solidcraft_develop::Query::of(body);
     let (mut count, mut lo, mut hi) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
-    for f in 0..body.record().faces.len() {
+    for f in 0..body.face_count() {
         let Some(s @ kernel::FaceSurface::Cylinder { origin, axis, radius }) = kernel::face_surface(body, f) else { continue };
         if !kernel::same_surface(&picked, &s, tol * 100.0, &region) {
             continue;

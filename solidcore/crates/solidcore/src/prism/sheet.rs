@@ -117,6 +117,96 @@ pub fn region_loops(region: &Region2, tol: f64) -> Result<RegionLoops> {
     })
 }
 
+/// The box of `lp` (least x, least y, greatest x, greatest y), each side moved outward by
+/// `eps`, past the tightness [`Region2::extent_along`] reads it to: a box that holds the
+/// loop. `None` where the extent is not read.
+fn loop_box(lp: &Loop2, eps: f64) -> Option<[f64; 4]> {
+    let region = Region2 {
+        outer: lp.clone(),
+        holes: Vec::new(),
+    };
+    let (x0, x1) = region.extent_along(crate::math::Vec2::new(1.0, 0.0), eps)?;
+    let (y0, y1) = region.extent_along(crate::math::Vec2::new(0.0, 1.0), eps)?;
+    Some([x0 - eps, y0 - eps, x1 + eps, y1 + eps])
+}
+
+/// Whether boxes `a` and `b` are more than `by` apart along x or y.
+fn boxes_apart(a: &[f64; 4], b: &[f64; 4], by: f64) -> bool {
+    a[2] + by < b[0] || b[2] + by < a[0] || a[3] + by < b[1] || b[3] + by < a[1]
+}
+
+/// Which of `boxes` lie more than `by` apart from every other, swept in order of their least
+/// x, each against the boxes that start before it ends.
+fn apart_from_rest(boxes: &[[f64; 4]], by: f64) -> Vec<bool> {
+    let mut apart = vec![true; boxes.len()];
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&a, &b| {
+        let x = |i: usize| boxes.get(i).map_or(f64::NAN, |b| b[0]);
+        x(a).total_cmp(&x(b))
+    });
+    for (n, &i) in order.iter().enumerate() {
+        let Some(a) = boxes.get(i) else { continue };
+        for &j in order.iter().skip(n + 1) {
+            let Some(b) = boxes.get(j) else { continue };
+            if b[0] > a[2] + by {
+                break;
+            }
+            if !boxes_apart(a, b, by) {
+                for k in [i, j] {
+                    if let Some(slot) = apart.get_mut(k) {
+                        *slot = false;
+                    }
+                }
+            }
+        }
+    }
+    apart
+}
+
+/// Which of `loops` are proved more than `by` (mm) from every other: their boxes (which hold
+/// them) are that far apart. A loop so proved meets no other, and holds none. `None` where a
+/// loop's box is not read.
+#[must_use]
+pub fn loops_apart(loops: &[&Loop2], by: f64) -> Option<Vec<bool>> {
+    let boxes = loops
+        .iter()
+        .map(|lp| loop_box(lp, by / 100.0))
+        .collect::<Option<Vec<_>>>()?;
+    Some(apart_from_rest(&boxes, by))
+}
+
+/// Which of `holes` are proved more than `by` (mm) from every other hole and from `material`'s
+/// loop, and inside it: their boxes that far apart from the other holes' and from the box of
+/// each segment of `material`, and the start of each held by `material` ([`Loop2::holds`]).
+/// Such a hole is a hole of the material as it is, whatever the booleans would make of the
+/// others. `None` where a box is not read.
+#[must_use]
+pub fn holes_apart(material: &Loop2, holes: &[&Loop2], by: f64) -> Option<Vec<bool>> {
+    let eps = by / 100.0;
+    let boxes = holes
+        .iter()
+        .map(|lp| loop_box(lp, eps))
+        .collect::<Option<Vec<_>>>()?;
+    let sides = material
+        .segs
+        .iter()
+        .map(|s| loop_box(&Loop2 { segs: vec![*s] }, eps))
+        .collect::<Option<Vec<_>>>()?;
+    Some(
+        apart_from_rest(&boxes, by)
+            .into_iter()
+            .zip(boxes.iter().zip(holes))
+            .map(|(free, (b, hole))| {
+                free && sides.iter().all(|s| boxes_apart(b, s, by))
+                    && hole
+                        .segs
+                        .first()
+                        .is_some_and(|s| material.holds(s.start()) == Some(true))
+            })
+            .collect(),
+    )
+}
+
 /// The same normalization carrying aligned data through reversals and splits.
 ///
 /// # Errors
