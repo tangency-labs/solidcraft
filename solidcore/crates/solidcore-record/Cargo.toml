@@ -13,7 +13,7 @@ categories = ["data-structures", "encoding", "science"]
 # Layers §3: the record depends on no geometry crate, and on no maths crate (§4).
 [dependencies]
 # The kernel-neutral values (points, planes, profiles), re-exported under the record's paths.
-cad-values = { path = "../cad-values" }
+cad-values = { version = "0.1.0", path = "../cad-values" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror.workspace = true
