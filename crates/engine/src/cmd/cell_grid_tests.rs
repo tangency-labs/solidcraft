@@ -1094,8 +1094,7 @@ fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
 #[test]
 #[ignore = "timing: run by hand"]
 fn cell_grid_wall_speed() {
-    use solidcore_record::cell_grid::{CellShape, Clip};
-    use solidcraft_kernel::cell_grid_wall::{CellGridSpec, WallDepth};
+    use solidcraft_kernel::cell_grid_wall::{CellGridSpec, CellShape, Clip, WallDepth};
     for (n, rows) in [(20usize, 5usize), (20, 25), (40, 25)] {
         let pitch = 2.0 * std::f64::consts::PI * 30.0 / n as f64;
         let h = pitch * rows as f64 + 2.0;
@@ -1152,8 +1151,7 @@ fn cell_grid_wall_speed_two_grids() {
     // One grid on the wall of radius `r`: its cells (from the kernel's plan, as the feature
     // makes it), the command's time and the feature's ms.
     let grid = |s: &mut Session, r: f64| {
-        use solidcore_record::cell_grid::{CellShape, Clip};
-        use solidcraft_kernel::cell_grid_wall::{CellGridSpec, WallDepth};
+        use solidcraft_kernel::cell_grid_wall::{CellGridSpec, CellShape, Clip, WallDepth};
         let cells = {
             let st = s.model.state();
             let [b] = st.bodies.as_slice() else { panic!("one tube") };
