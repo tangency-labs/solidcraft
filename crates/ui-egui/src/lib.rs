@@ -2105,6 +2105,9 @@ impl SolveApp {
         if id == "document.close" {
             return documents::close_clean(self, &params);
         }
+        if id == "file.save_all" {
+            return save_job::run_save_all(self, &params);
+        }
         if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
             return Err(documents::per_tab_cycle_refusal(id));
         }
@@ -3065,6 +3068,10 @@ impl SolveApp {
         timeline::stop_playback(self);
         // A file is loading: the design waits for it.
         if self.file_load_holds() || self.file_picker.is_some() {
+            return;
+        }
+        if id == "file.save_all" {
+            toolbar::save_all(self);
             return;
         }
         if matches!(id, "drawing.sheet_sketch" | "drawing.sketch.create")

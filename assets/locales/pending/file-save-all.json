@@ -1,0 +1,18 @@
+{
+  "en": {
+    "cmd.file.save_all": "Save All",
+    "ui.save_all_failed": "Save All: {failed} failed ({error})",
+    "ui.save_all_none_saved": "No designs saved; skipped {skipped} ({reasons})",
+    "ui.save_all_nothing": "All open designs are already saved",
+    "ui.save_all_reason_active_form": "active form",
+    "ui.save_all_reason_busy": "save in progress",
+    "ui.save_all_reason_changed_on_disk": "changed on disk",
+    "ui.save_all_reason_outside_scope": "outside allowed folders",
+    "ui.save_all_reason_read_only": "read-only",
+    "ui.save_all_reason_refreshing": "refreshing links",
+    "ui.save_all_reason_uncaptured": "uncaptured position",
+    "ui.save_all_reason_untitled": "untitled",
+    "ui.save_all_saved": "Saved {count} designs",
+    "ui.save_all_saved_skipped": "Saved {saved}, skipped {skipped} ({reasons})"
+  }
+}

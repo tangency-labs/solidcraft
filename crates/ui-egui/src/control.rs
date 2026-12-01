@@ -118,6 +118,19 @@ fn post_open_close(app: &mut SolveApp, watch: &DocumentWatch) {
 /// Posts `design.saved` after a save of the design file finished on success. `document_id` is the
 /// saved design's; `previous` is the path it had before the save.
 pub(crate) fn post_design_saved(app: &mut SolveApp, document_id: &str, previous: Option<String>) {
+    let path = app.session.path.clone();
+    let disk = app.session.disk;
+    post_design_saved_for(app, document_id, path, disk, previous);
+}
+
+/// [`post_design_saved`] for a specific tab's saved `path` and `disk` stamp (active or background).
+pub(crate) fn post_design_saved_for(
+    app: &mut SolveApp,
+    document_id: &str,
+    path: Option<String>,
+    disk: Option<solidcraft_engine::io::design_lock::FileStamp>,
+    previous: Option<String>,
+) {
     let watch = app.design_watch;
     if !watch.subscribed() {
         return;
@@ -125,13 +138,12 @@ pub(crate) fn post_design_saved(app: &mut SolveApp, document_id: &str, previous:
     // A design opened since the last comparison is reported first, so its save never comes before
     // its `design.opened` (a script that starts a design and saves it, a save held behind a load).
     post_open_close(app, watch);
-    let path = app.session.path.clone();
     // The old file is named only when the design moved to another path.
     let previous_path = previous.filter(|old| match path.as_deref() {
         Some(new) => !crate::documents::same_path(old, new),
         None => true,
     });
-    let disk = app.session.disk.as_ref().map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
+    let disk = disk.map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
     watch.post("design.saved", json!({"document_id": document_id, "path": path, "previous_path": previous_path, "disk": disk}));
 }
 
@@ -2295,6 +2307,7 @@ fn background_only_refusal(id: &str) -> Option<String> {
                 | "file.import"
                 | "file.insert_gerber"
                 | "file.revert_saved"
+                | "file.save_all"
                 | "file.send_to_slicer"
                 | "component.insert_design"
                 | "doc.recover"

@@ -202,6 +202,7 @@ mod config;
 mod design_link;
 mod documents;
 mod file;
+pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 mod file_library;

@@ -2852,6 +2852,31 @@ pub fn any_dirty(app: &SolveApp) -> bool {
     (0..app.docs.count()).any(|i| dirty(app, i))
 }
 
+/// Visit each open tab's session in tab order (`0..count()`), passing `(index, is_active, &mut Session)`.
+pub(crate) fn for_each_session_mut(app: &mut SolveApp, mut f: impl FnMut(usize, bool, &mut Session)) {
+    if app.docs.slots.is_empty() {
+        f(0, true, &mut app.session);
+        return;
+    }
+    let active = app.docs.active;
+    for (i, slot) in app.docs.slots.iter_mut().enumerate() {
+        match slot.as_mut() {
+            Some(d) => f(i, i == active, &mut d.session),
+            None => f(i, true, &mut app.session),
+        }
+    }
+}
+
+/// Find an open tab's session (active or background) by `(uid, document_id)`.
+pub(crate) fn session_by_uid_mut<'a>(app: &'a mut SolveApp, uid: u64, document_id: &str) -> Option<(bool, &'a mut Session)> {
+    let owns = |session: &Session| session.uid == uid && session.document_id == document_id;
+    if owns(&app.session) {
+        Some((true, &mut app.session))
+    } else {
+        app.docs.background_mut().find(|slot| owns(&slot.session)).map(|slot| (false, &mut slot.session))
+    }
+}
+
 /// Every open design, in tab order (the shown one in its place): what the web app keeps a copy
 /// of in the browser when "keep unsaved work in this browser" is on (#10220).
 pub fn open_sessions(app: &SolveApp) -> Vec<&Session> {

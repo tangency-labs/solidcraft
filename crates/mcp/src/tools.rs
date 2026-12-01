@@ -2176,6 +2176,7 @@ fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
     let always_side_effect = matches!(
         canonical,
         "file.save"
+            | "file.save_all"
             | "file.save_as"
             | "file.save_mesh"
             | "file.stl_to_step"

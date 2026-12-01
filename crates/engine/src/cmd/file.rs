@@ -35,7 +35,7 @@ use crate::schema::file::{
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
 use crate::schema::insert_step::{InsertStepParams, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
-use crate::schema::save::{PackageParams, PackageResult, SaveAsParams, SaveParams, SaveResult, SignedSave};
+use crate::schema::save::{PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams, SaveResult, SignedSave};
 use crate::schema::save_mesh::{SaveMeshResult, SlicerDelivery};
 use crate::schema::slicers::{SlicerInfo, SlicersParams, SlicersResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -190,6 +190,17 @@ pub static COMMANDS: &[CommandSpec] = &[
             "format?: container|json (default: json for .json, otherwise container); compression?: fast|compact (default: compact); ",
             "keep_history?: bool (default true; false: the bodies only, with no timeline, each exact B-rep or, named in as_mesh?: [body names], a mesh; quality?/chord? as the mesh exports take them) ",
             "→ path, bytes, brought_in, not_included, notices, breps?, meshes?, left_out?, warnings",
+        )),
+    CommandSpec::new("file.save_all", "Save All", crate::checked!("file.save_all", save_all)).any_part()
+        .icon("save")
+        .key("Ctrl+Alt+S")
+        .noundo()
+        .contract(&SAVE_ALL_CONTRACT)
+        .output(output_schema_for::<SaveAllResult>)
+        .params(concat!(
+            "no parameters → {saved, skipped, saved_count, skipped_count}: saves every open design tab that has unsaved changes ",
+            "and a writable file path, without prompting for untitled tabs or overwriting read-only or externally changed files; ",
+            "clean tabs are ignored and ineligible dirty tabs are reported in `skipped`",
         )),
     CommandSpec::new("file.verify", "Verify Signature", crate::checked!("file.verify", verify)).any_part()
         .icon("shield")
@@ -470,6 +481,7 @@ const EXPORT_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportP
 const SAVE_CONTRACT: TypedContract<SaveParams> = TypedContract::new();
 const SAVE_AS_CONTRACT: TypedContract<SaveAsParams> = TypedContract::new();
 const PACKAGE_CONTRACT: TypedContract<PackageParams> = TypedContract::new();
+const SAVE_ALL_CONTRACT: TypedContract<SaveAllParams> = TypedContract::new();
 const VERIFY_CONTRACT: TypedContract<VerifyParams> = TypedContract::new();
 const GPG_KEYS_CONTRACT: TypedContract<GpgKeysParams> = TypedContract::new();
 const EXPORT_STEP_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportStepParams> = crate::schema::TypedContract::new();
@@ -3710,44 +3722,6 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// `file.package` (#23178): the design with every link broken
-/// ([`super::component_link::unlinked`]), written to a new file without the rebuild cache. The
-/// session's own design and file stay as they are.
-fn package(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "file.package";
-    let path = path_arg(p, cmd)?.to_string();
-    let format = str_(p, "format").unwrap_or(default_design_format(&path));
-    let compression = str_(p, "compression").unwrap_or("compact");
-    let keep_history = bool_(p, "keep_history").unwrap_or(true);
-    let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect();
-    if keep_history && !as_mesh.is_empty() {
-        return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
-    }
-    let quality = mesh_quality(p, cmd)?;
-    // The package is a new file: never the design it is made from, nor a file that design links.
-    let target = std::path::Path::new(&path);
-    if s.path.as_deref().is_some_and(|own| super::design_link::same_file(std::path::Path::new(own), target)) {
-        return Err(bad(cmd, format!("{path} is this design's own file: package it to a new file, so the design stays as it is")));
-    }
-    if let Some(link) = s.doc.links.values().find(|l| super::design_link::same_file(&super::design_link::resolve(s.path.as_deref(), &l.path), target))
-    {
-        return Err(bad(cmd, format!("{path} is a file this design links ({}): package it to a new file", link.path)));
-    }
-    let unlinked = super::component_link::unlinked(s)?;
-    // Without history: the bodies only, each exact B-rep or a mesh (#23179).
-    let (mut package, breps, meshes, left_out) = if keep_history {
-        (unlinked.session, Vec::new(), Vec::new(), Vec::new())
-    } else {
-        use super::package_flatten::{BodyKind, FlattenOptions, flattened};
-        let bodies = as_mesh.into_iter().map(|name| (name, BodyKind::Mesh)).collect();
-        let flat = flattened(&unlinked.session, &FlattenOptions { default: BodyKind::Brep, bodies, quality, joints: None })?;
-        (flat.session, flat.breps, flat.meshes, flat.left_out)
-    };
-    // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
-    // the history. No links are left, so every imported body is in the file.
-    let saved = write(&mut package, cmd, &path, format, compression, false, false, Some(true), false, false, None)?;
-    let mut warnings = unlinked.warnings;
-    warnings.extend(saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     serde_json::to_value(PackageResult {
         path,
         bytes: saved["bytes"].as_u64().and_then(|b| usize::try_from(b).ok()).unwrap_or(0),
@@ -3761,6 +3735,71 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     })
     .map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Why `file.save_all` skips a dirty session without writing or prompting (`None`: eligible to save).
+pub fn save_all_skip_reason(s: &Session) -> Option<&'static str> {
+    let Some(path) = s.path.as_deref() else {
+        return Some("untitled");
+    };
+    if solidcraft_io::vfs::check(path).is_err() {
+        return Some("outside_allowed_paths");
+    }
+    if s.read_only {
+        return Some("read_only");
+    }
+    if s.disk_changed() {
+        return Some("changed_on_disk");
+    }
+    if s.forms_prototype.is_some() {
+        return Some("active_form");
+    }
+    if s.moved_uncaptured() {
+        return Some("uncaptured_position");
+    }
+    None
+}
+
+fn save_all(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.save_all";
+    if !p.is_null() && !p.is_object() {
+        return Err(bad(cmd, "parameters must be a JSON object"));
+    }
+    let p = if p.is_null() { Value::Object(Default::default()) } else { p.clone() };
+    let SaveAllParams {} = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    let mut saved = Vec::new();
+    let mut skipped = Vec::new();
+    if s.is_dirty() && !s.unchanged_import() {
+        if let Some(reason) = save_all_skip_reason(s) {
+            let path = s.path.clone().filter(|path| solidcraft_io::vfs::check(path).is_ok());
+            skipped.push(SaveAllSkipped {
+                document_id: s.document_id.clone(),
+                name: s.doc.name.clone(),
+                path,
+                reason: reason.to_owned(),
+                error: None,
+            });
+        } else {
+            match save(s, &json!({})) {
+                Ok(v) => {
+                    let result: SaveResult = serde_json::from_value(v).map_err(|e| bad(cmd, e.to_string()))?;
+                    saved.push(result);
+                }
+                Err(e) => {
+                    let path = s.path.clone().filter(|path| solidcraft_io::vfs::check(path).is_ok());
+                    skipped.push(SaveAllSkipped {
+                        document_id: s.document_id.clone(),
+                        name: s.doc.name.clone(),
+                        path,
+                        reason: "error".to_owned(),
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        }
+    }
+    let reply = SaveAllResult { saved_count: saved.len(), skipped_count: skipped.len(), saved, skipped, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A mesh export's `quality`: standard (as every export was) unless asked for (#4747), or one
@@ -5121,6 +5160,44 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(s.execute("file.revert_saved", &json!({})).is_err());
         assert_eq!(s.doc.features.len(), before, "a failed revert keeps the design");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_all_saves_dirty_saved_session_and_skips_untitled_read_only_and_changed() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-all-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part.sc").to_string_lossy().to_string();
+
+        // Clean untitled session: nothing saved, nothing skipped.
+        let mut s = Session::default();
+        let reply = s.execute("file.save_all", &json!({})).unwrap();
+        assert_eq!((reply["saved_count"].as_u64(), reply["skipped_count"].as_u64()), (Some(0), Some(0)));
+
+        // Dirty untitled session: skipped as untitled.
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let reply = s.execute("file.save_all", &json!({})).unwrap();
+        assert_eq!(reply["saved_count"], 0);
+        assert_eq!(reply["skipped_count"], 1);
+        assert_eq!(reply["skipped"][0]["reason"], "untitled");
+
+        // Saved, then modified: save_all writes it and leaves it clean.
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        s.execute("solid.sphere", &json!({"diameter": 5})).unwrap();
+        assert!(s.is_dirty());
+        let reply = s.execute("file.save_all", &json!({})).unwrap();
+        assert_eq!((reply["saved_count"].as_u64(), reply["skipped_count"].as_u64()), (Some(1), Some(0)));
+        assert!(!s.is_dirty());
+        assert_eq!(solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap().features.len(), 2);
+
+        // Read-only session: skipped cleanly.
+        s.read_only = true;
+        s.execute("solid.sphere", &json!({"diameter": 3})).unwrap();
+        let reply = s.execute("file.save_all", &json!({})).unwrap();
+        assert_eq!(reply["saved_count"], 0);
+        assert_eq!(reply["skipped"][0]["reason"], "read_only");
+        assert!(s.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

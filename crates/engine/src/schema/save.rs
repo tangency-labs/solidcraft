@@ -146,7 +146,7 @@ pub struct SaveAsParams {
 }
 
 /// What a signed save put in the file.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SignedSave {
     /// The signature scheme: `gpg` for an OpenPGP record made by GnuPG.
     pub method: String,
@@ -158,7 +158,7 @@ pub struct SignedSave {
 }
 
 /// What `file.save` and `file.save_as` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SaveResult {
     /// The file written.
     pub path: String,
@@ -187,6 +187,7 @@ pub struct SaveResult {
     pub signature: Option<SignedSave>,
 }
 
+<<<<<<< HEAD
 /// File → Package: save a copy of the design and everything it links as one plain design file
 /// for sending. Every linked design, and every design those link, all the way down, comes in as
 /// a component with its own history, as Break Link brings it; the links are cut and the rebuild
@@ -259,6 +260,46 @@ pub struct PackageResult {
     pub left_out: Vec<String>,
     /// Anything else to know: joints the history now places, and the save's own warnings.
     pub warnings: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Save every open design that has unsaved changes and a writable file.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveAllParams {}
+
+/// A dirty open design skipped by `file.save_all`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SaveAllSkipped {
+    /// The design's id (`document_id`).
+    pub document_id: String,
+    /// The design's name.
+    pub name: String,
+    /// The design's file path, when it has one within the caller's allowed folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Why it was not saved: `untitled`, `read_only`, `changed_on_disk`, `active_form`,
+    /// `uncaptured_position`, `outside_allowed_paths`, `refreshing`, `busy`, or `error`.
+    pub reason: String,
+    /// Error detail when `reason` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What `file.save_all` returns.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SaveAllResult {
+    /// Files written, in tab order.
+    pub saved: Vec<SaveResult>,
+    /// Dirty tabs that were skipped without writing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SaveAllSkipped>,
+    /// Number of designs saved.
+    pub saved_count: usize,
+    /// Number of dirty designs skipped.
+    pub skipped_count: usize,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
