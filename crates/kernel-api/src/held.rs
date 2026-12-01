@@ -222,6 +222,18 @@ pub struct FaceExact {
     pub form: Option<Surface>,
 }
 
+/// A held body's volume, area and centre, as its kernel integrates them on its exact faces
+/// ([`HeldBody::mass`]): a sheet's volume is 0, its area its faces', its centre theirs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldMass {
+    /// The volume (mm³) of its material.
+    pub volume: f64,
+    /// The area (mm²) of its faces.
+    pub area: f64,
+    /// The centre of its material (of its faces, for a sheet).
+    pub centroid: [f64; 3],
+}
+
 /// What a kernel's own validity check says of a body it holds ([`HeldBody::check`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Validity {
@@ -398,6 +410,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// body exactly (a placed copy of a part reads as the part read, moved). `None`: the router
     /// moves the record.
     fn moved(&self, _matrix: [[f64; 4]; 4]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The body's volume, area and centre, integrated by its kernel on its exact faces: what
+    /// measuring the body reads. `None`: the router integrates the record's (a fallback for a
+    /// kernel outside solidcore).
+    fn mass(&self) -> Option<Result<HeldMass, BackendError>> {
         None
     }
 

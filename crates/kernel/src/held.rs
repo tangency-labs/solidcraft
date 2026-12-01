@@ -704,4 +704,17 @@ mod tests {
         assert!(has("chamfer: probe does not take it"), "{fallbacks:?}");
         assert!(has("a solidcore operation on a body of probe"), "{fallbacks:?}");
     }
+
+    /// A body a kernel outside the tree holds is measured by that kernel: its volume, area and
+    /// centre, with no record asked for and no fallback.
+    #[test]
+    fn a_probe_box_is_measured_by_its_kernel() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]).unwrap()));
+        let m = crate::measure_mass(&body).unwrap();
+        assert_eq!((m.volume, m.area, m.measured_by), (6000.0, 2200.0, "probe"));
+        assert_eq!(m.centroid, Vec3::new(5.0, 10.0, 15.0));
+        let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+    }
 }
