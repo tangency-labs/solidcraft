@@ -25,6 +25,17 @@ use egui::{Event, PointerButton, Pos2, Vec2};
 /// on. Off unless the platform turns it on.
 pub static TOUCH_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The ids of the touches that start among `events`.
+pub fn touch_starts(events: &[Event]) -> Vec<u64> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Touch { id, phase: egui::TouchPhase::Start, .. } => Some(id.0),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The most samples a frame carries. A pen reports a few hundred times a second, so this is
 /// about a second of them.
 pub const MAX_SAMPLES: usize = 256;

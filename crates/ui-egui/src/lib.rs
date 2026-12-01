@@ -1202,6 +1202,9 @@ pub struct SolveApp {
     /// A pen has been used since the app started: it does the tools' work, so fingers move the
     /// view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
+    /// `?touch-log`: the fingers that started in the frame the app's input hook last saw, followed
+    /// on their way into the ui pass ([`SolveApp::trace_touch_stage`]).
+    touch_trace: Vec<u64>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -1531,6 +1534,7 @@ impl SolveApp {
             click_dist_before_pen: None,
             touch_nav_seen: None,
             pen_seen: false,
+            touch_trace: Vec::new(),
             synthetic_press: false,
             control_rx: None,
             control_switch: Default::default(),
@@ -5281,7 +5285,10 @@ impl SolveApp {
     pub fn raw_input_hook_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut pen: pen::PenFrame) {
         pen.sanitize();
         self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &pen);
+        self.touch_trace = pen::touch_starts(&raw.events);
+        self.log_touch_stage("reached the app's input hook", &raw.events, ctx);
         pencil::filter(self, ctx, raw, &pen);
+        self.log_touch_stage("after the pen's touches left", &raw.events, ctx);
         // A pen press gets more room to wobble than a mouse click, from the frame it lands until
         // the frame it lifts in, and the click distance goes back to what it was after. egui has
         // one distance for a click and for a double click's nearness, so a pen's double tap gets
@@ -5300,6 +5307,28 @@ impl SolveApp {
             _ => {}
         }
         self.input_hook(raw, pen);
+        self.log_touch_stage("after the app's input hook", &raw.events, ctx);
+    }
+
+    /// `?touch-log`: whether the fingers that started in this frame are still among `events`, at
+    /// `stage` of their way into the ui pass.
+    fn log_touch_stage(&self, stage: &str, events: &[egui::Event], ctx: &egui::Context) {
+        if self.touch_trace.is_empty() || !pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let here = pen::touch_starts(events);
+        let missing: Vec<u64> = self.touch_trace.iter().copied().filter(|id| !here.contains(id)).collect();
+        log::warn!("touch-log: frame {}: finger start {:?} {stage}: missing {missing:?}", ctx.cumulative_frame_nr(), self.touch_trace);
+    }
+
+    /// `?touch-log`: [`SolveApp::log_touch_stage`] for a stage inside the pass, read from the
+    /// pass's input. The web app calls it as its logic begins; the app as its ui begins.
+    pub fn trace_touch_stage(&self, ctx: &egui::Context, stage: &str) {
+        if self.touch_trace.is_empty() {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        self.log_touch_stage(stage, &events, ctx);
     }
 
     /// Touchscreen navigation has taken the touches down: they move the view. For the web app's
@@ -5459,6 +5488,8 @@ impl SolveApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.trace_touch_stage(ui.ctx(), "at the start of the app's ui pass");
+        self.touch_trace.clear();
         let host = self.view_windows.current_window();
         let opening_host = self.view_windows.opening_host(Some(host));
         plugins::tick(self, ui.ctx(), false);

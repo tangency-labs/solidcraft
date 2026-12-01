@@ -1518,6 +1518,7 @@ mod web {
             // First: what the browser did with the last right-click (#20011, #21229). A browser may
             // take a right-click for itself and open its own menu; the app then closes or skips
             // its own menu once.
+            self.app.trace_touch_stage(ctx, "at the start of the web app's logic");
             self.app.menu.browser_menu = self.mouse_buttons.borrow_mut().take_menu();
             // First: a language another tab chose fetches its font this frame.
             self.load_other_tabs_prefs();

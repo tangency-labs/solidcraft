@@ -976,7 +976,23 @@ mod tests {
     #[test]
     fn every_recorded_session_keeps_the_pen_off_touch_navigation() {
         // (fixture, width, height, pixels a point, opened the Sample Plate from Home)
-        let sessions: [(&str, &str, f32, f32, f32, bool); 4] = [
+        let sessions: [(&str, &str, f32, f32, f32, bool); 6] = [
+            (
+                "chrome155-linux-elan2513-beta15-session",
+                include_str!("../../../crates/ui-egui/src/test_data/pen/chrome155-linux-elan2513-beta15-session.jsonl"),
+                1504.0,
+                702.0,
+                1.25,
+                true,
+            ),
+            (
+                "vivaldi-chrome152-linux-elan2513-beta15-session",
+                include_str!("../../../crates/ui-egui/src/test_data/pen/vivaldi-chrome152-linux-elan2513-beta15-session.jsonl"),
+                1495.0,
+                746.0,
+                1.25,
+                true,
+            ),
             (
                 "chrome152-linux-elan2513-beta13-session",
                 include_str!("../../../crates/ui-egui/src/test_data/pen/chrome152-linux-elan2513-beta13-session.jsonl"),
