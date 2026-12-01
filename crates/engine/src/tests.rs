@@ -7195,7 +7195,7 @@ fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
         let st = s.model.state();
         let [body] = st.bodies.as_slice() else { panic!("one body, got {}", st.bodies.len()) };
         assert_eq!(body.body.face_count(), 4);
-        let at = |x: f64| body.body.classify_point(solidcore_record::Vec3::new(x, 0.0, 2.5)).expect("classify a point in the disc");
+        let at = |x: f64| body.body.classify_point([x, 0.0, 2.5].into()).expect("classify a point in the disc");
         assert_eq!(at(10.0), solidcraft_kernel::PointClass::Outside, "the hole is at the merged point");
         assert_eq!(at(0.0), solidcraft_kernel::PointClass::Inside, "and nowhere else");
         let f = s.doc.find_feature("Hole1").unwrap();
@@ -7224,7 +7224,7 @@ fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
     let st = s.model.state();
     let [body] = st.bodies.as_slice() else { panic!("one body, got {}", st.bodies.len()) };
     assert_eq!(body.body.face_count(), 5);
-    let at = |z: f64| body.body.classify_point(solidcore_record::Vec3::new(10.0, 0.0, z)).expect("classify a point in the disc");
+    let at = |z: f64| body.body.classify_point([10.0, 0.0, z].into()).expect("classify a point in the disc");
     assert_eq!((at(1.5), at(4.0)), (solidcraft_kernel::PointClass::Outside, solidcraft_kernel::PointClass::Inside));
 
     // The Hole first, at the circle's own centre point; the merge comes later, in the sketch.
