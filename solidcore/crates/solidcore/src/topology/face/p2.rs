@@ -3198,9 +3198,11 @@ const END_MOVE_REACH: f64 = 20.0;
 /// 1.7e-5 on the surface, and the end control point moved alone bent the trim's image to a
 /// radius of 1.3e-4. Only where the move stops changes; the shares stay `1 - d_i / d_j` of
 /// the gap in (u, v), so every bound above holds as stated, the legs before the stop
-/// turning by less. Where the surface does not ask for a farther stop (a surface whose
-/// parameters do not stretch the gap, or a point the surface does not evaluate), the
-/// edit is the one without the surface, bit for bit.
+/// turning by less. The farther stop is taken only where every control point it moves stays
+/// on the surface's domain: past it the trim would leave its face, so the stop in (u, v)
+/// stands. Where the surface does not ask for a farther stop (a surface whose parameters do
+/// not stretch the gap) or its stop is not taken, the edit is the one without the surface,
+/// bit for bit.
 ///
 /// # Errors
 ///
@@ -3258,10 +3260,34 @@ fn spread_end_move(
     let Some((stop, length)) = stop else {
         return Ok(());
     };
-    // the farther stop the same test asks for on the surface, its length still in (u, v)
-    let (stop, length) = match on.and_then(|(k, s)| surface_stop(k, s, &poles, target, last)) {
-        Some(q) if q > stop => (q, reach.get(q).copied().unwrap_or(length)),
-        _ => (stop, length),
+    // the farther stop the same test asks for on the surface, its length still in (u, v),
+    // taken where every control point it moves stays on the surface's domain
+    let farther = match on {
+        Some((k, s)) => surface_stop(k, s, &poles, target, last)?
+            .filter(|&q| q > stop)
+            .map(|q| (k, s, q)),
+        None => None,
+    };
+    let (stop, length) = match farther {
+        Some((k, s, q)) => {
+            let length_q = reach.get(q).copied().unwrap_or(length);
+            let domain = s.natural_uv_domain_with_nurb(k)?;
+            let stays = poles
+                .iter()
+                .zip(&reach)
+                .take(q)
+                .skip(1)
+                .all(|(&(p, ..), &d)| {
+                    let moved = p + delta * (1.0 - d / length_q);
+                    domain.contains_point(Point2::new(moved.x, moved.y), 0.0)
+                });
+            if stays {
+                (q, length_q)
+            } else {
+                (stop, length)
+            }
+        }
+        None => (stop, length),
     };
     if gap <= 0.0 || length <= 0.0 {
         return Ok(());
@@ -3289,20 +3315,30 @@ fn spread_end_move(
 /// the surface `s`: the gap between the surface's points at the end control point and at
 /// `target`, the reach along the polygon of the surface's points at the control points
 /// `poles` (from the moved end, each with whether the knots keep the curve
-/// tangent-continuous there; `last` the far end's index). `None` where a point does not
-/// evaluate or its distance is not finite: the test in (u, v) then decides alone.
+/// tangent-continuous there; `last` the far end's index). A control point off the surface's
+/// domain (a curve's control points need not lie on it) is measured at the nearest point of
+/// the domain. `None` without control points or where a distance is not finite: the test in
+/// (u, v) then decides alone.
+///
+/// # Errors
+///
+/// Those of the surface's domain and evaluation.
 fn surface_stop(
     k: &Kernel,
     s: &Surface,
     poles: &[(Point3, f64, bool)],
     target: Point3,
     last: usize,
-) -> Option<usize> {
-    let at = |p: Point3| s.evaluate_point(k, Point2::new(p.x, p.y)).ok();
-    let mut previous = at(poles.first()?.0)?;
+) -> Result<Option<usize>> {
+    let domain = s.natural_uv_domain_with_nurb(k)?;
+    let at = |p: Point3| s.evaluate_point(k, domain.clamp_point(Point2::new(p.x, p.y)));
+    let Some(&(first, ..)) = poles.first() else {
+        return Ok(None);
+    };
+    let mut previous = at(first)?;
     let gap = at(target)?.distance(previous);
     if !gap.is_finite() {
-        return None;
+        return Ok(None);
     }
     let mut d = 0.0;
     for (q, &(p, _, smooth)) in poles.iter().enumerate() {
@@ -3310,13 +3346,13 @@ fn surface_stop(
         d += here.distance(previous);
         previous = here;
         if !d.is_finite() {
-            return None;
+            return Ok(None);
         }
         if q == last || ((q == 1 || (q > 1 && smooth)) && d >= END_MOVE_REACH * gap) {
-            return Some(q);
+            return Ok(Some(q));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Not upstream (#21226): a copy for evaluation of the surface of `eu`'s face, the surface
@@ -5036,6 +5072,93 @@ mod tests {
             .unwrap();
             assert_eq!(polygon(&plain), polygon(&on), "({su}, {sv}) gap {g}");
         }
+    }
+
+    /// #21226 review: the surface's farther stop is not taken where it would move a control
+    /// point off the surface's domain. Two cubic pieces at the domain's right edge, u = 0.01
+    /// of `[0, 0.01] x [0, 6]` on `(10000 u, v, 0)`, the start moved 0.001 to the right: in
+    /// (u, v) the gap is a thousandth of the end leg and the end moves alone; on the surface
+    /// it is 10 against a polygon about 106 long, so the reach of 200 would spread the move to
+    /// the far end and push control points 2 to 5 past u = 0.01. The stop in (u, v) stands:
+    /// the edit is the one without the surface, and every control point stays on the domain.
+    #[test]
+    fn issue_21226_a_farther_stop_that_leaves_the_surface_domain_is_not_taken() {
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = &Kernel::default();
+        let surface = Surface::from(Plane::new(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(10000.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 0.01, 6.0),
+        ));
+        let pw: Vec<CPoint> = [
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (0.01, 2.0),
+            (0.01, 3.0),
+            (0.01, 4.0),
+            (0.01, 5.0),
+            (0.01, 6.0),
+        ]
+        .iter()
+        .map(|&(u, v)| CPoint::new(u, v, 0.0, NOW))
+        .collect();
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let before = Curve::from(BSplineCurve::from_data(2, 6, 10, 3, &pw, &knots).unwrap());
+        let target = Point3::new(0.001, 0.0, 0.0);
+        let mut plain = before.clone();
+        edit_end_point(&mut plain, target, true, None, None).unwrap();
+        let mut on = before.clone();
+        edit_end_point(&mut on, target, true, None, Some((k, &surface))).unwrap();
+        let p = polygon(&on);
+        assert!(
+            p.iter()
+                .all(|q| (0.0..=0.01).contains(&q.x) && (0.0..=6.0).contains(&q.y)),
+            "{p:?}"
+        );
+        assert_eq!(p, polygon(&plain));
+        assert_eq!(p[1..], polygon(&before)[1..]);
+    }
+
+    /// #21226 review: a failure to evaluate the surface the move is judged on is passed on,
+    /// not read as a surface that asks for no farther reach; a control point off a bounded
+    /// spline surface's domain is measured at the domain's nearest point and is no failure.
+    #[test]
+    fn issue_21226_a_surface_that_does_not_evaluate_fails_the_end_move() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = &Kernel::default();
+        let before = two_piece_trim(4e-5, 0.0156, None, false);
+        let broken = Surface::from(BSplineSurface::new());
+        let mut on = before.clone();
+        assert!(edit_end_point(
+            &mut on,
+            Point3::new(0.0, 1e-6, 0.0),
+            true,
+            None,
+            Some((k, &broken))
+        )
+        .is_err());
+        // a trim whose control points run from u = 0 to 1.5, past the patch's [0, 1] in u
+        let before = two_piece_trim(4e-5, 0.5, None, false);
+        let patch = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.01, 0.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(0.01, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let mut on = before.clone();
+        edit_end_point(
+            &mut on,
+            Point3::new(0.0, 1e-6, 0.0),
+            true,
+            None,
+            Some((k, &patch)),
+        )
+        .unwrap();
     }
 
     /// #14257: a trim of degree 1 has a corner at every control point. An end move within
