@@ -111,9 +111,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if key == DESCRIPTION {
                 ui_kit::multiline_text_field(ui, label, egui::Id::unique(("sc_design_properties", key)), field);
             } else if key == FINISH {
-                ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field));
+                ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field, ui_kit::scrollable_text_field));
             } else {
-                ui_kit::row(ui, label, |ui| ui_kit::text_field(ui, field, ""));
+                ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
             }
             // Saved by another tool as something other than text: kept unless typed over.
             if metadata.get(key).is_some() && metadata.text(key).is_none() && d.opened.get(i).is_some_and(String::is_empty) {
@@ -1201,6 +1201,48 @@ mod tests {
         let m = &h.app.session.doc.metadata;
         assert_eq!((m.text("material"), m.text("finish")), (Some("5052-H32, 0.090 in"), Some("Powder coat, RAL 9005, matt")));
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    }
+
+    #[test]
+    fn scrolling_a_long_finish_keeps_its_picker_usable() {
+        let mut h = Harness::new();
+        let long = format!("Start {} End", "0123456789 ".repeat(12));
+        h.app.run("document.metadata.set", json!({"values": {"finish": long}})).unwrap();
+        h.step(&json!({"start": "document.metadata"})).unwrap();
+        h.frames(2);
+
+        let editor = solidcraft_ui_registry::rect_of("dialog:widget:Finish").unwrap();
+        let text_x = |h: &Harness| {
+            h.shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    egui::Shape::Text(text) if text.galley.text() == long => Some(text.pos.x),
+                    _ => None,
+                })
+                .expect("Finish is painted")
+        };
+        let start = text_x(&h);
+        h.frame_with(vec![
+            egui::Event::PointerMoved(editor.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-200.0, 0.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ]);
+        h.frames(3);
+        assert!(text_x(&h) < start, "the long Finish value scrolls sideways");
+
+        let shown = crate::finish_field::common().next().unwrap();
+        let stored = crate::finish_field::common_values().into_iter().next().unwrap();
+        h.step(&json!({"widget": tr!("ui.finish.pick")})).unwrap();
+        h.step(&json!({"widget": shown})).unwrap();
+        let draft = h.app.design_properties.as_ref().unwrap();
+        assert_eq!(draft.changes().get("finish"), Some(&json!(stored)));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.text("finish"), Some(stored.as_str()));
     }
 
     /// #12218: an inertia cell reads as its entry and value; a row whose label does not name each
