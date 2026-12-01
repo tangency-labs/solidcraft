@@ -19145,7 +19145,7 @@ fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f
 /// The transform of mirror `f`'s one copy, across `plane`, in its component's frame.
 fn mirror_copy(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, plane: &PlaneRef) -> Result<Mat> {
     let plane = match plane {
-        PlaneRef::Face { anchor: Some(anchor), .. } => doc.resolve_face_anchor(anchor, f.component, st)?,
+        PlaneRef::Face { anchor: Some(anchor), plane: saved, .. } => doc.resolve_face_anchor_saved(anchor, f.component, st, Some(saved))?.0,
         _ => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
     };
     Ok(mirror_matrix(&plane))
