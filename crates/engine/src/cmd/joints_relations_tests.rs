@@ -428,6 +428,33 @@ fn dof_of(r: &Value, s: &Session, component: &str) -> Option<u64> {
     r["dof"].as_array()?.iter().find(|d| d["occurrence"] == json!(o))?["dof"].as_u64()
 }
 
+/// Coincident Mate can attach a point to a plane or bring two picked points together.
+#[test]
+fn coincident_mate_places_a_point_on_a_plane_or_two_points_together() {
+    let mut s = panel();
+    let r = constrain(&mut s, "mate", json!("Top"), json!("Corner"), json!({}));
+    assert!(clean(&r), "{r}");
+    assert_eq!(dof(&r, &s), Some(5), "a point on a plane leaves two in-plane moves and three turns: {r}");
+    let corner = place(&s, "Bracket", Vec3::new(20.0, 500.0, 0.0));
+    assert!((corner.z - 2.0).abs() < 1e-6, "the selected point lies on the panel top: {corner:?}");
+
+    let mut s = panel();
+    let panel_occurrence = occ(&s, "Panel");
+    let panel_point = json!({"occurrence": panel_occurrence, "point": [20, 30, 50], "z": [0, 0, 1]});
+    let r = constrain(&mut s, "coincident", panel_point.clone(), json!("Corner"), json!({}));
+    assert!(clean(&r), "{r}");
+    assert_eq!(dof(&r, &s), Some(3), "two points together leave only three turns: {r}");
+    let corner = place(&s, "Bracket", Vec3::new(20.0, 500.0, 0.0));
+    assert!(near(corner, Vec3::new(20.0, 30.0, 50.0), 1e-6), "the two points coincide: {corner:?}");
+
+    let mut s = panel();
+    let err = s.execute(
+        "assembly.constraint.create",
+        &json!({"type":"mate","a":panel_point,"b":"Corner","offset":0}),
+    ).unwrap_err().to_string();
+    assert!(err.contains("point-to-point mate cannot have an offset"), "{err}");
+}
+
 /// Mate, flush and a distance place the bracket fully, in the panel's words, and it follows the
 /// panel as it changes size: its bottom on the top, its front flush with the panel's front, its
 /// right end 40 mm in from the panel's.
