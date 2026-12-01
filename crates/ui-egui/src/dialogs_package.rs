@@ -24,14 +24,14 @@ pub fn open(app: &mut SolveApp) {
 }
 
 pub fn rows(ui: &mut egui::Ui, f: &mut Package) {
-    let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("package.keep_history"), &mut f.keep_history);
+    let r = crate::ui_kit::checkbox(ui, tr!("package.keep_history"), &mut f.keep_history);
     crate::scenario::publish_handle("dialog:package:keep_history", r.rect.center());
     if f.keep_history {
-        crate::ui_kit::text(ui, solidcraft_ui_text::tr("package.history_help"), crate::ui_kit::Text::Note("package_history"));
+        crate::ui_kit::text(ui, tr!("package.history_help"), crate::ui_kit::Text::Note("package_history"));
         return;
     }
-    crate::ui_kit::text(ui, solidcraft_ui_text::tr("package.bodies_help"), crate::ui_kit::Text::Note("package_bodies"));
-    let kinds = [solidcraft_ui_text::tr("package.brep"), solidcraft_ui_text::tr("package.mesh")];
+    crate::ui_kit::text(ui, tr!("package.bodies_help"), crate::ui_kit::Text::Note("package_bodies"));
+    let kinds = [tr!("package.brep"), tr!("package.mesh")];
     for (i, (name, mesh)) in f.bodies.iter_mut().enumerate() {
         let mut selected = usize::from(*mesh);
         crate::ui_kit::choice_row(ui, name, &format!("package_body_{i}"), &mut selected, &kinds);
