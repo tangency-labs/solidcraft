@@ -118,5 +118,12 @@
   "prefs.wheel_trackpad": "Točkić i trackpad",
   "prefs.zoom_stop_at_model": "Zaustavi zumiranje na modelu",
   "prefs.zoom_stop_at_model_tip": "3D miš i aplikacija uređaja zumiraju prema površini u sredini prikaza; zumiranje povlačenjem drži tačku na kojoj je povlačenje počelo. Isključeno: zumiranje može proći kroz model. Točkić i štipanje zasebno koriste Zumiranje prema pokazivaču",
-  "prefs.zoom_toward_cursor": "Zumiranje prema pokazivaču"
+  "prefs.zoom_toward_cursor": "Zumiranje prema pokazivaču",
+  "ui.colour_vision": "Raspoznavanje boja",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Način rada",
+  "ui.colour_vision_off": "Isključeno",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Tema"
 }

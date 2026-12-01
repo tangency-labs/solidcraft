@@ -158,6 +158,12 @@ fn resolve_links(path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: too many levels of symbolic links", path.display())))
 }
 
+/// The path an atomic save writes after following any final symlinks. In the
+/// browser the path is a storage key and has no symlinks.
+pub fn atomic_write_path(path: &Path) -> std::io::Result<PathBuf> {
+    if cfg!(target_arch = "wasm32") { Ok(path.to_path_buf()) } else { resolve_links(path) }
+}
+
 /// Give the file that replaces `old` the permissions `old` had (a private `0600` design must not
 /// come back readable by everyone, a group's `0664` must not lose the group's write access). On
 /// Unix [`write_synced`] already gave them; elsewhere (a read-only attribute) they are set once the
@@ -436,7 +442,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<
         let _ = backup;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
     }
-    resolve_links(path).and_then(|target| write_steps(&target, bytes, backup, None)).map_err(|e| explain_denied(e, path))
+    atomic_write_path(path).and_then(|target| write_steps(&target, bytes, backup, None)).map_err(|e| explain_denied(e, path))
 }
 
 /// Write validated relative files into a folder. Every file is written through the atomic

@@ -68,6 +68,15 @@ pub fn headless_rgba(
     headless()?.rgba(scene, cam, width, height)
 }
 
+/// Start a multi-frame GPU capture sequence under `SOLIDCRAFT_GPU`, or `Ok(None)` for CPU.
+pub fn headless_sequence(
+    scene: &solidcraft_viewport::Scene,
+    width: u32,
+    height: u32,
+) -> Result<Option<solidcraft_viewport_gpu::capture::CaptureSequence>, String> {
+    headless()?.begin_sequence(scene, width, height)
+}
+
 /// A tessellation device of its own under `SOLIDCRAFT_GPU` ([`TessGpu::headless`]).
 pub fn headless_tessellation() -> Result<TessGpu, String> {
     TessGpu::headless(policy()?).map_err(|e| explain(&e))

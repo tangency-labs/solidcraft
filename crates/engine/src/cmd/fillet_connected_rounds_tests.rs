@@ -312,3 +312,52 @@ fn inside_round_at_a_pocket_opening_passes_the_face_geometry_check() {
     let gained = measure(&mut s) - before;
     assert!((gained - 65.0 * (4.0 - std::f64::consts::PI)).abs() < 1e-5, "{gained}");
 }
+
+/// #2663: three equal rounds meeting at one box corner remove three quarter-square
+/// strips and the part of the corner cube outside the remaining spherical octant.
+#[test]
+fn three_rounds_at_one_box_corner_have_the_analytic_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":30,"width":20,"height":15,"corner":[0,0,0],"body_name":"Block"}));
+    run(&mut s, "solid.fillet", json!({"body":"Block","edges":[[15,0,0],[0,10,0],[0,0,7.5]],"radius":2}));
+    let pi = std::f64::consts::PI;
+    let r = 2.0_f64;
+    let expected = 9000.0 - (65.0 - 3.0 * r) * r * r * (1.0 - pi / 4.0) - r * r * r * (1.0 - pi / 6.0);
+    let measured = valid_volume(&mut s, "Block");
+    assert!((measured - expected).abs() < 1e-6, "{measured} vs {expected}");
+    let result = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(result["bodies"][0]["closed"], true);
+    assert_eq!(result["bodies"][0]["face_types"]["cylinder"], 3);
+    assert_eq!(result["bodies"][0]["face_types"]["sphere"], 1);
+}
+
+/// Synthetic 3-edge notch corner case: a 16 mm thick block with a bottom notch (x = 0..16,
+/// height 6 mm, top corners R = 2.5) gets R = 1 outline fillets on both front (y = 0) and
+/// back (y = 16) faces, then R = 1 fillets on the two straight bottom notch edges along y.
+/// The tangent chain passes across the four R = 1 end arcs on the existing R = 1 cylinders
+/// and must close cleanly into corner balls rather than refusing as a collapsed offset.
+#[test]
+fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, 0, 0], "length": 36, "width": 16, "height": 20, "body_name": "Block"}));
+    // Sketch on y = 16 with x_dir = +X, y_dir = +Z (normal = -Y) so a +16 mm cut spans y = 0..16.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 16, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    let offset = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [0.0, 3.5]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0.0, 3.5], "end": [2.5, 6.0], "through": [2.5 - offset, 3.5 + offset]}));
+    run(&mut s, "sketch.line", json!({"points": [[2.5, 6.0], [13.5, 6.0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [13.5, 6.0], "end": [16.0, 3.5], "through": [13.5 + offset, 3.5 + offset]}));
+    run(&mut s, "sketch.line", json!({"points": [[16.0, 3.5], [16.0, 0.0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[16.0, 0.0], [0.0, 0.0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 16, "operation": "cut"}));
+
+    // Step 1: R = 1 notch outline fillets on both y = 0 and y = 16 faces.
+    run(&mut s, "solid.fillet", json!({"body": "Block", "edges": [[0.0, 0.0, 1.75], [0.0, 16.0, 1.75]], "radius": 1}));
+    let before = volume(&mut s);
+
+    // Step 2: R = 1 on the two straight bottom notch edges along y.
+    run(&mut s, "solid.fillet", json!({"body": "Block", "edges": [[0.0, 8.0, 0.0], [16.0, 8.0, 0.0]], "radius": 1}));
+    let after = volume(&mut s);
+    assert!(after < before, "expected fillet material removal: {after} < {before}");
+}

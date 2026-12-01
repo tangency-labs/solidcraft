@@ -639,6 +639,56 @@ mod tests {
         }
     }
 
+    /// A refused transform must preserve the source record rather than publish
+    /// a partial image. These are the three changed/reinstated golden cases.
+    #[test]
+    fn near_singular_refusals_preserve_source_records() {
+        for name in ["mat0020", "mat0076", "mat0094"] {
+            let case = crate::case::regression_case(&Runner, name);
+            let input: Inputs = case.parse().unwrap();
+            let file = match path(&input) {
+                Ok(file) => file,
+                Err(error) => {
+                    assert!(
+                        std::env::var_os("SOLIDCORE_REQUIRE_UPSTREAM").is_none(),
+                        "required transform fixture is unavailable: {error}"
+                    );
+                    return;
+                }
+            };
+            // Read independently so serialization or validity checking does
+            // not populate the transform's caches before the operation.
+            let read = || {
+                let mut kernel = crate::runner_kernel();
+                let mut body =
+                    crate::own_reader::read_file_rebuild(&mut kernel, &file, input.rebuild)
+                        .unwrap()
+                        .unwrap();
+                body.set_editing_enabled(input.editing);
+                (kernel, body)
+            };
+            let (mut source_kernel, mut source) = read();
+            let before = crate::dump::smb_bytes(&source_kernel, &source).unwrap();
+            let source_valid = check_brep(&mut source_kernel, &mut source, CheckLevel::Level2)
+                .unwrap()
+                .is_valid();
+            let (mut kernel, mut body) = read();
+            let result = transform_matrix(
+                &mut kernel,
+                &mut body,
+                input.matrix.as_ref().unwrap(),
+                input.scale_tol,
+            );
+            assert!(result.is_err(), "{name}: must refuse: {result:?}");
+            let after = crate::dump::smb_bytes(&kernel, &body).unwrap();
+            assert_eq!(before, after, "{name}: source record changed");
+            let after_valid = check_brep(&mut kernel, &mut body, CheckLevel::Level2)
+                .unwrap()
+                .is_valid();
+            assert_eq!(source_valid, after_valid, "{name}: source validity changed");
+        }
+    }
+
     #[test]
     fn successful_near_singular_transform_is_valid_or_known() {
         let case = crate::case::regression_case(&Runner, "mat0076");

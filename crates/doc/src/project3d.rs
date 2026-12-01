@@ -155,7 +155,7 @@ pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate:
     let chord = (ba.size().max(bb.size()) * 1e-3).max(1e-3);
     // The pieces end at the imprint's shared vertices, which the kernel places within its
     // intersection tolerance; ten times that, as when it sews sheets, joins them and nothing else.
-    let tol = 10.0 * ba.record().tolerance.max(bb.record().tolerance).max(1e-9);
+    let tol = 10.0 * ba.tolerance().max(bb.tolerance()).max(1e-9);
     Ok(join_meeting(crate::kernel::meeting_edges(ba, fa, bb, fb, chord)?, tol))
 }
 

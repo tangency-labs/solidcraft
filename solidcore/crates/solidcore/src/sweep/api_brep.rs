@@ -1347,7 +1347,9 @@ mod tests {
     use super::*;
     use crate::curve::hermite_curve::HermiteCurve;
     use crate::geom::axis2_placement::Axis2Placement;
+    use crate::geom::geom_utility::p2::ContinuityType;
     use crate::math::det;
+    use crate::nurbs::b_spline_curve::p1::BSplineCurveForm;
     use crate::primitive::api_curves;
 
     fn circle() -> Curve {
@@ -2125,5 +2127,126 @@ mod tests {
         let mut b = create_box(&mut k, origin, 5.0, 5.0, 5.0).unwrap();
         turn(&mut k, &mut b, Vec3::new(1.0, 0.0, 0.0), -90.0).unwrap();
         assert!(b.face_list().len() > 6);
+    }
+
+    #[test]
+    fn a_profile_smooth_across_its_joints_sweeps_one_wall() {
+        let mut k = Kernel::default();
+        // Two quadratic spans bending opposite ways: they meet with one tangent and one speed
+        // (C1) and curvature of opposite sides, where upstream cut the profile and made a wall
+        // face per span.
+        let s_curve = api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+            points: &[
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(2.0, 1.0, 0.0),
+                Point3::new(3.0, 2.0, 0.0),
+            ],
+            knots: &[0.0, 1.0, 2.0],
+            knot_multiplicities: &[3, 1, 3],
+            weights: None,
+            degree: 2,
+            form: BSplineCurveForm::Unspecified,
+        })
+        .unwrap();
+        let (_, joints) = s_curve.calculate_continuities(&k, 0.5).unwrap();
+        assert_eq!(joints.get(1), Some(&ContinuityType::C1), "{joints:?}");
+        let profile = Curve::from(s_curve);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 1, "one wall");
+    }
+
+    #[test]
+    fn a_profile_whose_speed_jumps_at_a_tangent_joint_sweeps_one_wall() {
+        let mut k = Kernel::default();
+        // Two cubic pieces along one tangent at their joint, the second three times as fast
+        // there (G1, not C1): the curve is smooth, so the wall is one face.
+        let curve = api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+            points: &[
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+                Point3::new(2.0, 1.0, 0.0),
+                Point3::new(3.0, 1.0, 0.0),
+                Point3::new(6.0, 1.0, 0.0),
+                Point3::new(7.0, 0.0, 0.0),
+                Point3::new(8.0, -1.0, 0.0),
+            ],
+            knots: &[0.0, 1.0, 2.0],
+            knot_multiplicities: &[4, 3, 4],
+            weights: None,
+            degree: 3,
+            form: BSplineCurveForm::Unspecified,
+        })
+        .unwrap();
+        let (_, joints) = curve.calculate_continuities(&k, 0.5).unwrap();
+        assert!(
+            matches!(joints.get(1), Some(c) if (*c as i32) >= (ContinuityType::G1 as i32) && (*c as i32) < (ContinuityType::C1 as i32)),
+            "{joints:?}"
+        );
+        let profile = Curve::from(curve);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 1, "one wall");
+    }
+
+    #[test]
+    fn a_line_and_a_tangent_arc_in_one_spline_still_sweep_a_plane_and_a_cylinder() {
+        let mut k = Kernel::default();
+        // A straight span then a quarter circle of radius 5 leaving along it (G1 at the
+        // joint), in one rational quadratic B-spline: the joint is next to a line and an arc,
+        // so it is cut as before and each sweeps into its own analytic wall.
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let curve = api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+            points: &[
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(2.5, 0.0, 0.0),
+                Point3::new(5.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 5.0, 0.0),
+            ],
+            knots: &[0.0, 1.0, 2.0],
+            knot_multiplicities: &[3, 2, 3],
+            weights: Some(&[1.0, 1.0, 1.0, w, 1.0]),
+            degree: 2,
+            form: BSplineCurveForm::Unspecified,
+        })
+        .unwrap();
+        let profile = Curve::from(curve);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 2, "a plane and a cylinder");
+    }
+
+    #[test]
+    fn a_profile_with_corners_still_sweeps_a_wall_per_side() {
+        let mut k = Kernel::default();
+        // A triangle of three straight cubic pieces: it turns at each joint (C0).
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(9.0, 0.0, 0.0),
+            Point3::new(0.0, 9.0, 0.0),
+        ];
+        let mut points = vec![corners[0]];
+        for i in 0..3 {
+            let (a, b) = (corners[i], corners[(i + 1) % 3]);
+            points.push(a + (b - a) * (1.0 / 3.0));
+            points.push(a + (b - a) * (2.0 / 3.0));
+            points.push(b);
+        }
+        let triangle = Curve::from(
+            api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+                points: &points,
+                knots: &[0.0, 1.0, 2.0, 3.0],
+                knot_multiplicities: &[4, 3, 3, 4],
+                weights: None,
+                degree: 3,
+                form: BSplineCurveForm::Unspecified,
+            })
+            .unwrap(),
+        );
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&triangle)], z, 10.0, true).unwrap();
+        assert_eq!(body.face_list().len(), 5, "three walls and two caps");
     }
 }
