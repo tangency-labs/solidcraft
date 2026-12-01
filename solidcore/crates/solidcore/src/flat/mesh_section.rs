@@ -15,7 +15,10 @@
 //! their shared nodes and filled even-odd, like the B-rep sectioner's outlines. Open ends are
 //! paired closest first and joined by straight lines: silently within [`JOIN`], counted
 //! ([`Bridged`]) within the `mesh_gap` setting; an end left farther refuses the section
-//! ([`FlatError::MeshOpen`]).
+//! ([`FlatError::MeshOpen`]). Each connected component of the mesh (triangles sharing a welded
+//! vertex, found once by union-find) is chained, gap-closed and filled on its own, and the
+//! components' regions are united: separate shells that interpenetrate (wheels through a body)
+//! unite instead of cancelling where they overlap.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -83,6 +86,8 @@ pub struct MeshSection {
     points: Vec<[f64; 3]>,
     /// The kept triangles, as indices into `points`.
     triangles: Vec<[usize; 3]>,
+    /// Each kept triangle's connected component (numbered in order of first triangle).
+    component: Vec<usize>,
     /// What was repaired or found.
     report: MeshReport,
     /// `[x0, y0, z0, x1, y1, z1]` of the used vertices; NaN when no triangle is left.
@@ -281,9 +286,11 @@ impl MeshSection {
             .filter_map(|i| Some(bounds.get(i + 3)? - bounds.get(i)?))
             .fold(0.0_f64, f64::max);
         let mesh_gap = mesh_gap.unwrap_or_else(|| MIN_AUTO_GAP.max(AUTO_GAP_SHARE * largest));
+        let component = components(points.len(), &kept);
         Ok(MeshSection {
             points,
             triangles: kept,
+            component,
             report,
             bounds,
             sorted,
@@ -341,6 +348,13 @@ impl MeshSection {
     #[must_use]
     pub fn chord(&self) -> f64 {
         self.chord
+    }
+
+    /// Each kept triangle's connected component (triangles sharing a welded vertex are one),
+    /// numbered from 0 in order of their first triangle.
+    #[must_use]
+    pub fn components(&self) -> &[usize] {
+        &self.component
     }
 
     /// The gaps wider than [`JOIN`] the last successful section bridged (none before the first).
@@ -402,8 +416,9 @@ impl Sectioner for MeshSection {
         self.bounds
     }
 
-    /// The section at the nudged position ([`MeshSection::nudged`]): the cut segments chained
-    /// into rings and filled even-odd. Its errors name the position asked for.
+    /// The section at the nudged position ([`MeshSection::nudged`]): the cut segments of each
+    /// connected component chained into rings (open ends paired within the component) and filled
+    /// even-odd, then the components' regions united. Its errors name the position asked for.
     ///
     /// # Errors
     /// [`FlatError::Setting`] for `at` not finite or a million mm or more from the origin;
@@ -417,14 +432,28 @@ impl Sectioner for MeshSection {
             });
         }
         let plane = self.nudged(axis, at);
-        let segments = self.cut(axis, plane);
-        let (rings, bridged) =
-            chain(&segments, self.mesh_gap).map_err(|gap| FlatError::MeshOpen {
+        let mut segments = self.cut(axis, plane);
+        let component = |s: &Segment| {
+            self.component
+                .get(s.triangle)
+                .copied()
+                .unwrap_or(usize::MAX)
+        };
+        // stable: one component keeps the cut order, so its rings are as without components
+        segments.sort_by_key(component);
+        let mut regions: Vec<Region> = Vec::new();
+        let mut bridged = Bridged::default();
+        for group in segments.chunk_by(|a, b| component(a) == component(b)) {
+            let (rings, b) = chain(group, self.mesh_gap).map_err(|gap| FlatError::MeshOpen {
                 axis,
                 at,
                 gap,
                 limit: self.mesh_gap,
             })?;
+            bridged.gaps += b.gaps;
+            bridged.widest = bridged.widest.max(b.widest);
+            regions.push(region::from_rings(&rings, true));
+        }
         self.bridged = bridged;
         if bridged.gaps > 0 {
             self.gap_warnings.push(Warning::GapsClosed {
@@ -434,7 +463,11 @@ impl Sectioner for MeshSection {
                 widest: bridged.widest,
             });
         }
-        Ok(region::from_rings(&rings, true))
+        Ok(if regions.len() > 1 {
+            region::union_all(&regions)
+        } else {
+            regions.pop().unwrap_or_default()
+        })
     }
 
     /// [`Warning::MeshRepaired`] the first time when the mesh was not clean, then the
@@ -687,6 +720,57 @@ fn crossing(
         edge,
         at: [dot(u), dot(v)],
     })
+}
+
+/// Each of `triangles`' connected component, numbered from 0 in order of first triangle:
+/// union-find over the `points` welded vertices, a triangle joining its three corners.
+fn components(points: usize, triangles: &[[usize; 3]]) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..points).collect();
+    for &[a, b, c] in triangles {
+        let ra = root(&mut parent, a);
+        for v in [b, c] {
+            let rv = root(&mut parent, v);
+            if let Some(p) = parent.get_mut(rv) {
+                *p = ra;
+            }
+        }
+    }
+    let mut dense = vec![usize::MAX; points];
+    let mut next = 0;
+    triangles
+        .iter()
+        .map(|&[a, _, _]| {
+            let r = root(&mut parent, a);
+            match dense.get_mut(r) {
+                Some(d) if *d != usize::MAX => *d,
+                Some(d) => {
+                    *d = next;
+                    next += 1;
+                    *d
+                }
+                None => usize::MAX,
+            }
+        })
+        .collect()
+}
+
+/// The union-find root of `v` in `parent`, halving the path on the way (a vertex out of range
+/// is its own root).
+fn root(parent: &mut [usize], v: usize) -> usize {
+    let mut v = v;
+    loop {
+        let Some(&p) = parent.get(v) else {
+            return v;
+        };
+        if p == v {
+            return v;
+        }
+        let up = parent.get(p).copied().unwrap_or(p);
+        if let Some(slot) = parent.get_mut(v) {
+            *slot = up;
+        }
+        v = up;
+    }
 }
 
 /// The weld grid key of `p`. Finite points only; a coordinate beyond the i64 range saturates.
@@ -1446,6 +1530,52 @@ mod tests {
             assert_eq!(m.bridged().gaps, 1);
             assert!((m.bridged().widest - 20.0).abs() < 1e-12);
         }
+    }
+
+    /// Two cubes of side 20 as separate shells, the second moved by `shift`.
+    fn two_cubes(shift: [f64; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        let (mut p, mut t) = cube(20.0);
+        let (q, s) = cube(20.0);
+        let base = p.len() as u32;
+        p.extend(
+            q.iter()
+                .map(|c| [c[0] + shift[0], c[1] + shift[1], c[2] + shift[2]]),
+        );
+        t.extend(s.iter().map(|tri| tri.map(|i| i + base)));
+        (p, t)
+    }
+
+    #[test]
+    fn mesh_section_interpenetrating_shells_unite() {
+        // the cubes overlap in a 10 mm cube: each section is 400 + 400 - 100, not the even-odd 600
+        let (p, t) = two_cubes([10.0, 10.0, 10.0]);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        assert!(m.report().is_clean(), "{:?}", m.report());
+        let ids = m.components();
+        assert_eq!(ids.len(), 24);
+        assert!(ids[..12].iter().all(|&c| c == 0), "{ids:?}");
+        assert!(ids[12..].iter().all(|&c| c == 1), "{ids:?}");
+        for axis in [Axis::X, Axis::Y, Axis::Z] {
+            let r = m.section(axis, 3.0).unwrap();
+            assert!((region::area(&r) - 700.0).abs() < 1e-6, "{axis}: {r:?}");
+            assert_eq!(r.len(), 1, "{axis}: {r:?}");
+            // only the first cube
+            let r = m.section(axis, -5.0).unwrap();
+            assert!((region::area(&r) - 400.0).abs() < 1e-6, "{axis}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn mesh_section_separate_shells_are_separate_pieces() {
+        let (p, t) = two_cubes([30.0, 0.0, 0.0]);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let r = m.section(Axis::Z, 3.0).unwrap();
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!((region::area(&r) - 800.0).abs() < 1e-6, "{r:?}");
+        // a plane through one cube only
+        let r = m.section(Axis::X, 30.0).unwrap();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!((region::area(&r) - 400.0).abs() < 1e-6, "{r:?}");
     }
 
     #[test]
