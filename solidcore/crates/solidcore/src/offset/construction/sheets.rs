@@ -1342,40 +1342,67 @@ impl ErrorForms {
         tau + (e + tau2) / d.abs()
     }
 
-    fn restrict(&self, u0: f64, u1: f64, v0: f64, v1: f64) -> Self {
-        Self {
-            e: self.e.restrict(u0, u1, v0, v1),
-            t: self.t.restrict(u0, u1, v0, v1),
-            x2: self.x2.restrict(u0, u1, v0, v1),
-            side: self.side.restrict(u0, u1, v0, v1),
-            w: self.w.as_ref().map(|w| w.restrict(u0, u1, v0, v1)),
-        }
+    /// The forms on the halves `[0, 1/2]` and `[1/2, 1]` of the first parameter (`along_u`)
+    /// or of the second, each reparametrised to the unit square. One de Casteljau split of
+    /// each form gives both halves, the same numbers [`Bernstein2::restrict`] gives on each.
+    fn halves(&self, along_u: bool) -> [Self; 2] {
+        let split = |p: &Bernstein2| {
+            if along_u {
+                p.split_u(0.5)
+            } else {
+                p.split_v(0.5)
+            }
+        };
+        let (e0, e1) = split(&self.e);
+        let (t0, t1) = split(&self.t);
+        let (x0, x1) = split(&self.x2);
+        let (s0, s1) = split(&self.side);
+        let (w0, w1) = match self.w.as_ref().map(split) {
+            Some((w0, w1)) => (Some(w0), Some(w1)),
+            None => (None, None),
+        };
+        [
+            Self {
+                e: e0,
+                t: t0,
+                x2: x0,
+                side: s0,
+                w: w0,
+            },
+            Self {
+                e: e1,
+                t: t1,
+                x2: x1,
+                side: s1,
+                w: w1,
+            },
+        ]
     }
 
-    /// The bound after splitting into quarters, and after halving in u and in v.
-    fn split_bounds(&self, d: f64) -> (f64, f64, f64) {
-        let q = [
-            self.restrict(0.0, 0.5, 0.0, 0.5),
-            self.restrict(0.5, 1.0, 0.0, 0.5),
-            self.restrict(0.0, 0.5, 0.5, 1.0),
-            self.restrict(0.5, 1.0, 0.5, 1.0),
-        ];
-        let quarters = q.iter().map(|f| f.bound(d)).fold(0.0, f64::max);
-        let u = [
-            self.restrict(0.0, 0.5, 0.0, 1.0),
-            self.restrict(0.5, 1.0, 0.0, 1.0),
-        ]
-        .iter()
-        .map(|f| f.bound(d))
-        .fold(0.0, f64::max);
-        let v = [
-            self.restrict(0.0, 1.0, 0.0, 0.5),
-            self.restrict(0.0, 1.0, 0.5, 1.0),
-        ]
-        .iter()
-        .map(|f| f.bound(d))
-        .fold(0.0, f64::max);
-        (quarters, u, v)
+    /// The largest bound of the pieces `forms`.
+    fn worst(forms: &[Self], d: f64) -> f64 {
+        forms.iter().map(|f| f.bound(d)).fold(0.0, f64::max)
+    }
+
+    /// The bound after splitting into quarters, and the u halves the quarters come from (each
+    /// u half split at 1/2 in v). Each piece holds the numbers that restricting the patch to
+    /// it gives, and the quarters are taken in the order the restrictions took them, so the
+    /// bound is theirs, bit for bit.
+    fn quarter_bound(&self, d: f64) -> (f64, [Self; 2]) {
+        let [low_u, high_u] = self.halves(true);
+        let [q00, q01] = low_u.halves(false);
+        let [q10, q11] = high_u.halves(false);
+        let quarters = Self::worst(&[q00, q10, q01, q11], d);
+        (quarters, [low_u, high_u])
+    }
+
+    /// The bounds after halving in u, on the u halves [`Self::quarter_bound`] gave, and after
+    /// halving in v.
+    fn half_bounds(&self, u_halves: &[Self; 2], d: f64) -> (f64, f64) {
+        (
+            Self::worst(u_halves, d),
+            Self::worst(&self.halves(false), d),
+        )
     }
 }
 
@@ -1552,9 +1579,12 @@ fn patch_bound(
     let mut bound = forms.bound(d);
     let mut splits = [None, None];
     if bound > tol {
-        let (quarters, by_u, by_v) = forms.split_bounds(d);
+        let (quarters, u_halves) = forms.quarter_bound(d);
         bound = bound.min(quarters);
         if bound > tol {
+            // (the halves only where the quarters leave the patch above `tol`: they choose the
+            // split, and change no bound)
+            let (by_u, by_v) = forms.half_bounds(&u_halves, d);
             if by_u <= by_v {
                 splits[0] = Some(mid.0);
             } else {
@@ -1673,7 +1703,7 @@ pub(crate) fn offset_net_bound(
             // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
             // same value.
             let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
-            let (quarters, _, _) = forms.split_bounds(d);
+            let (quarters, _) = forms.quarter_bound(d);
             let bound = forms.bound(d).min(quarters);
             worst = worst.max(bound);
         }
@@ -3553,6 +3583,139 @@ mod tests {
             panic!("an inset past the round's radius folds");
         };
         assert!((largest - 0.28).abs() < 1e-5, "{largest}");
+    }
+
+    /// The forms restricted to `[u0, u1] x [v0, v1]`, each form by [`Bernstein2::restrict`] on
+    /// its own: the reference the split pieces are compared with.
+    fn restricted(f: &ErrorForms, [u0, u1, v0, v1]: [f64; 4]) -> ErrorForms {
+        ErrorForms {
+            e: f.e.restrict(u0, u1, v0, v1),
+            t: f.t.restrict(u0, u1, v0, v1),
+            x2: f.x2.restrict(u0, u1, v0, v1),
+            side: f.side.restrict(u0, u1, v0, v1),
+            w: f.w.as_ref().map(|w| w.restrict(u0, u1, v0, v1)),
+        }
+    }
+
+    /// The bounds after splitting into quarters, after halving in u and after halving in v,
+    /// as the certificate first took them: each piece restricted from the whole patch.
+    fn split_bounds_by_restriction(f: &ErrorForms, d: f64) -> [f64; 3] {
+        let worst = |pieces: &[[f64; 4]]| {
+            pieces
+                .iter()
+                .map(|&piece| restricted(f, piece).bound(d))
+                .fold(0.0, f64::max)
+        };
+        [
+            worst(&[
+                [0.0, 0.5, 0.0, 0.5],
+                [0.5, 1.0, 0.0, 0.5],
+                [0.0, 0.5, 0.5, 1.0],
+                [0.5, 1.0, 0.5, 1.0],
+            ]),
+            worst(&[[0.0, 0.5, 0.0, 1.0], [0.5, 1.0, 0.0, 1.0]]),
+            worst(&[[0.0, 1.0, 0.0, 0.5], [0.0, 1.0, 0.5, 1.0]]),
+        ]
+    }
+
+    /// [`patch_bound`] as first written, on the bounds by restriction.
+    fn patch_bound_by_restriction(
+        f: &ErrorForms,
+        d: f64,
+        tol: f64,
+        mid: (f64, f64),
+    ) -> (f64, [Option<f64>; 2]) {
+        let mut bound = f.bound(d);
+        let mut splits = [None, None];
+        if bound > tol {
+            let [quarters, by_u, by_v] = split_bounds_by_restriction(f, d);
+            bound = bound.min(quarters);
+            if bound > tol {
+                if by_u <= by_v {
+                    splits[0] = Some(mid.0);
+                } else {
+                    splits[1] = Some(mid.1);
+                }
+                if !by_u.is_finite() && !by_v.is_finite() {
+                    splits = [Some(mid.0), Some(mid.1)];
+                }
+            }
+        }
+        (bound, splits)
+    }
+
+    /// The bits of a patch's bound and splits, so NaN and the sign of zero compare too.
+    fn bits((bound, splits): (f64, [Option<f64>; 2])) -> (u64, [Option<u64>; 2]) {
+        (bound.to_bits(), splits.map(|s| s.map(f64::to_bits)))
+    }
+
+    /// The distance of the net `g` from the offset of `s` by `d`, at the base's own
+    /// parameters, as [`offset_net_bound`] first proved it: on each patch the smaller of the
+    /// patch's bound and its quarters' by restriction. On every patch on the way, the patch's
+    /// [`patch_bound`] at `tol` (and at 0, so every patch splits) is checked against the one
+    /// by restriction, bit for bit.
+    fn net_bound_by_restriction(s: &Nurb, g: &Nurb, d: f64, tol: f64) -> f64 {
+        let b = Binomials::new();
+        let (ub, vb, ps) = patches(s).unwrap();
+        let (gub, _) = breakpoints(g.u_knots(), DEGREE).unwrap();
+        let (gvb, _) = breakpoints(g.v_knots(), DEGREE).unwrap();
+        let mut worst: f64 = 0.0;
+        for (iu, row) in offset_patches(g).unwrap().iter().enumerate() {
+            for (iv, gpatch) in row.iter().enumerate() {
+                let range = [gub[iu], gub[iu + 1], gvb[iv], gvb[iv + 1]];
+                let mid = (0.5 * (range[0] + range[1]), 0.5 * (range[2] + range[3]));
+                let spatch = &ps[span_of(&ub, mid.0)][span_of(&vb, mid.1)];
+                let forms = error_forms_for_patch(spatch, range, gpatch, d, &b).unwrap();
+                for at in [tol, 0.0] {
+                    assert_eq!(
+                        bits(patch_bound(spatch, range, gpatch, d, at, &b, mid).unwrap()),
+                        bits(patch_bound_by_restriction(&forms, d, at, mid)),
+                        "patch ({iu}, {iv}) at {at}"
+                    );
+                }
+                let [quarters, _, _] = split_bounds_by_restriction(&forms, d);
+                worst = worst.max(forms.bound(d).min(quarters));
+            }
+        }
+        worst
+    }
+
+    /// #24991: a patch's quarters and halves are split from the patch once (at 1/2 in u, each
+    /// half then at 1/2 in v), not restricted from it one by one, and bound bit for bit as the
+    /// restricted ones did: the proved distance of a net from its offset (`offset_net_bound`,
+    /// which a moved body's record proves again for each offset face) and each patch's bound
+    /// and splits while the offset is built. Checked on the offsets of the parabola (one span
+    /// and two), the rational quarter cylinder inset and outset, and 32 spans of the 0.28 round
+    /// on a spline outline that the issue's 0.24 shell insets.
+    #[test]
+    fn split_quarters_and_halves_bound_as_the_restricted_pieces() {
+        let k = Kernel::default();
+        let identity = [(0.0, 1.0), (0.0, 1.0)];
+        for (name, s, d, tol) in [
+            ("parabola", parabola(false), 2.0, 1e-7),
+            ("parabola, two spans", parabola(true), -3.0, 1e-7),
+            ("quarter cylinder, inset", quarter_cylinder(), -5.0, 1e-7),
+            ("quarter cylinder, outset", quarter_cylinder(), 5.0, 1e-7),
+            (
+                "#18557 round, inset 0.24",
+                spline_round_spans(),
+                -0.24,
+                1e-6,
+            ),
+        ] {
+            let g = certified_offset(&k, &s, d, tol).unwrap().surface;
+            let reference = net_bound_by_restriction(&s, &g, d, tol);
+            let proved = offset_net_bound(&k, &s, &g, identity, d).unwrap();
+            assert!(
+                reference.is_finite() && reference > 0.0,
+                "{name}: {reference}"
+            );
+            assert_eq!(
+                proved.to_bits(),
+                reference.to_bits(),
+                "{name}: {proved} vs {reference}"
+            );
+        }
     }
 
     /// The quarter cylinder (radius 10) inset close to its radius, `det(I - d W) =
