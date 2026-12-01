@@ -473,6 +473,7 @@ fn mass_size_shells_and_failures_come_when_asked() {
             height: "1".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )

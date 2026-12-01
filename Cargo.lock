@@ -6331,6 +6331,7 @@ dependencies = [
  "solidcore-record",
  "solidcraft-color",
  "solidcraft-control",
+ "solidcraft-derive",
  "solidcraft-develop",
  "solidcraft-doc",
  "solidcraft-dynamics",

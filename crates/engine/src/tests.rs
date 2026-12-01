@@ -1,7 +1,8 @@
 use solidcraft_geom::MeshGeom;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::*;
 #[cfg(test)]
@@ -1787,7 +1788,7 @@ fn only_own_ids_name_commands() {
     for old in ["Extrude", "SketchCreate", "FusionFilletEdgesCommand"] {
         assert!(find_command(old).is_none(), "{old}");
         let mut s = Session::default();
-        let err = s.execute(old, &serde_json::json!({})).unwrap_err();
+        let err = s.execute(old, &solidcraft_derive::json!({})).unwrap_err();
         assert!(matches!(err, crate::EngineError::UnknownCommand(_)), "{old}: {err}");
     }
 }
@@ -1797,7 +1798,7 @@ fn only_own_ids_name_commands() {
 #[test]
 fn unknown_commands_suggest_the_closest_ids() {
     let mut s = Session::default();
-    let mut msg = |id: &str| s.execute(id, &serde_json::json!({})).unwrap_err().to_string();
+    let mut msg = |id: &str| s.execute(id, &solidcraft_derive::json!({})).unwrap_err().to_string();
     assert_eq!(msg("file.open"), "unknown command `file.open` (did you mean `doc.open`, `panel.open` or `drawing.open`?)");
     assert!(msg("solid.extrud").starts_with("unknown command `solid.extrud` (did you mean `solid.extrude`"), "{}", msg("solid.extrud"));
     assert!(msg("tab.window.clsoe").starts_with("unknown command `tab.window.clsoe` (did you mean `tab.window.close`"));
@@ -3707,6 +3708,21 @@ fn threemf_export_open_insert() {
     run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
     assert_eq!(s.model.state().bodies.len(), 3);
     assert!(rel(volume(&mut s), 2.0 * want) < 2e-3);
+    // A STEP of solids beside a mesh, hidden or not, writes the solids and names the mesh it
+    // left out (#24825); in a design with components too, where it is a STEP assembly.
+    let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    run(&mut s, "browser.visibility", json!({"items": [mesh.clone()], "visible": false}));
+    for assembly in [false, true] {
+        if assembly {
+            run(&mut s, "component.create", json!({"name": "Pin"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [5, 5, 5]}));
+        }
+        let out = dir.join(format!("mix-{assembly}.step"));
+        let r = run(&mut s, "file.export", json!({"path": out.to_string_lossy()}));
+        assert_eq!(r["skipped"], json!([mesh.clone()]), "{r}");
+        let imp = solidcraft_kernel::step_import(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(imp.bodies.len(), if assembly { 3 } else { 2 }, "{r}");
+    }
     assert!(s.execute("file.insert_mesh", &json!({"path": dir.join("x.step").to_string_lossy()})).is_err());
     // An STL's unit scales it to millimetres as it is read: inches are 25.4 mm each. 3MF states its own.
     let mut inch = Session::default();
@@ -5331,7 +5347,8 @@ fn fillet_follows_its_edge_after_an_upstream_resize() {
 }
 
 mod naming {
-    use serde_json::{Value, json};
+    use serde_json::Value;
+    use solidcraft_derive::json;
     use solidcraft_geom::MeshGeom;
 
     use super::run;
@@ -8410,6 +8427,27 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
     let expected = 300.0 - (4.0 * 30.0 - 4.0 * 3.0);
     let actual = volume(&mut s);
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
+}
+
+/// Nine 5 x 5 squares in a 3 x 3 grid, 3 apart, overlap their neighbours and together cover
+/// [0, 11]². The centre cell [5, 6]² is bounded only by edges of the four squares beside the middle
+/// one, none of which holds it, but the middle square [3, 8]² holds it, so it is no gap (#24857).
+/// The extrude with `profiles` left out is the box [0, 11]² x 1: 121, with 6 faces.
+#[test]
+fn default_extrude_profiles_keep_a_cell_another_crossing_loop_holds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for x in [0, 3, 6] {
+        for y in [0, 3, 6] {
+            run(&mut s, "sketch.line", json!({"points": [[x, y], [x + 5, y], [x + 5, y + 5], [x, y + 5]], "closed": true}));
+        }
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 1, "operation": "new", "body_name": "E"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let actual = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(actual, 121.0) < 1e-9, "{actual} vs 121");
+    assert_eq!(m["total"]["faces"].as_u64(), Some(6), "{m}");
 }
 
 /// The face of `body` whose normal points along +x, as a plane pick.

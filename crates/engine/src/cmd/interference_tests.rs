@@ -1,6 +1,7 @@
 //! `inspect.interference`: the mesh pre-filter, the bodies it must not clear, and the budget.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
