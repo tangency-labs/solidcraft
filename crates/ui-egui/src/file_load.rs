@@ -1997,6 +1997,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
+            app.say_link_open_warning(&made.result);
             request.answer(Ok(made.result));
         }
         Err(e) => {
@@ -2154,6 +2155,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // A tab of its own at the place asked for, or the blank design's place.
                     // Opened by a program, not the user: nothing is asked about its links.
                     app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
+                    app.docs.keep_saved_links_on_open = made.result["link_warning"].is_string();
                     // The design keeps the folders its caller may use: what it reads by itself stays within them.
                     app.docs.opening_scope = request.link_scope();
                     let shown = if provisional.is_some() {
@@ -2166,6 +2168,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         })
                     };
                     app.docs.quiet_open = false;
+                    app.docs.keep_saved_links_on_open = false;
                     app.docs.opening_scope = None;
                     // No tab left for it: the status said why, and nothing else of the open happens.
                     if !shown {
@@ -2250,6 +2253,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
+                }
+                if !request.insert() {
+                    app.say_link_open_warning(&made.result);
                 }
                 request.answer(Ok(made.result));
             }

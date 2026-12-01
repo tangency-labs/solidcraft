@@ -367,15 +367,6 @@ fn finger_joint_count_row(ui: &mut egui::Ui, app: &SolveApp, value: &mut String)
     enter
 }
 
-/// The distance types a rectangular pattern direction offers, in the order of
-/// [`PatternDistance`]'s words.
-const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
-    (PatternDistance::CountSpacing, "ui.pattern_count_spacing"),
-    (PatternDistance::CountExtent, "ui.pattern_count_extent"),
-    (PatternDistance::SpacingExtent, "ui.pattern_spacing_extent"),
-    (PatternDistance::CountList, "ui.pattern_count_list"),
-];
-
 /// One rectangular pattern direction (`index` 0 or 1) as its own titled group: the direction's
 /// pick, its Distance Type, the values that type takes (Quantity, Spacing, Extent, Spacing List,
 /// Copy at the end) and (for features) Alignment, in the same order for both directions, so a direction's
@@ -1075,6 +1066,13 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
+            // A seat on the far side, where a hole that comes out of the part comes out (#17908);
+            // its sizes stand in the section below, at the bottom of the hole.
+            if crate::dialogs_hole::far_side_offered(opts, to_object) {
+                form_row(ui, "ui.hole_far_side", |ui| {
+                    ui_kit::dropdown(ui, "hole_far", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS);
+                });
+            }
             enter |= crate::dialogs_hole::rows(doc, ui, &mut d.kind, to_object, &eval);
         }
         _ => enter |= additional_rows(app, d, ui),

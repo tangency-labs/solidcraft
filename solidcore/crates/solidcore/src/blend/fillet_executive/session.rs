@@ -1372,6 +1372,67 @@ fn end_passing_over_end_face(
     Ok(failure.into_error())
 }
 
+/// Not the fork's (#3465): the failure `error` of End `failed`'s edges, where it is no refusal
+/// already and a rail of the End runs past the end of its side edge onto the face its end face
+/// runs on into tangentially ([`end_face_runs_on_past_a_side_edge`]), as the refusal of a
+/// contact line leaving the face it runs along (`RailLeavesFace`), noted at the End's vertex
+/// with no size: the End's rib on its end face alone cannot close the blend there, and an end
+/// across both faces is not built yet. A smaller blend whose rails end on the side edges
+/// builds. `error` as it is otherwise, or where the test fails.
+///
+/// [`end_face_runs_on_past_a_side_edge`]: crate::blend::blend_corner::end::end_face_runs_on_past_a_side_edge
+///
+/// # Errors
+/// [`SolidError::Unported`] and a cancellation from the test.
+fn end_running_on_past_end_face(
+    k: &Kernel,
+    target: &mut Brep,
+    corners: &[FilletCorner],
+    failed: usize,
+    executive: &mut FilletExecutive<FilletObject>,
+    error: SolidError,
+) -> Result<SolidError> {
+    use crate::blend::blend_corner::end::{
+        end_face_runs_on_past_a_side_edge, END_RUNS_ON_PAST_END_FACE,
+    };
+    use crate::blend::fillet_executive::NoRoomReason;
+    if matches!(
+        error.blend_failure(),
+        Some(crate::error::blend::BlendFailure::NoRoom(_))
+    ) {
+        return Ok(error);
+    }
+    let Some(corner) = corners.get(failed) else {
+        return Ok(error);
+    };
+    match end_face_runs_on_past_a_side_edge(k, target, corner) {
+        Ok(true) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(error),
+    }
+    let vertex = corner.filleted_vertex();
+    let location = match vertex {
+        Some(v) => crate::topology::vertex::point(target, v).ok(),
+        None => None,
+    };
+    executive.error.note_vertex_error(
+        vertex.map(|v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v))),
+        location,
+        crate::blend::fillet_geom::p1::FilStatus::Failure,
+        crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
+        Some(END_RUNS_ON_PAST_END_FACE),
+    );
+    executive.error.no_room = Some(NoRoomReason::RailLeavesFace);
+    let mut failure = crate::error::Failure::new(
+        error.operation(),
+        crate::error::blend::BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
+    );
+    if let Some(v) = vertex {
+        failure = failure.at(EntityRef::Vertex(v));
+    }
+    Ok(failure.caused_by(error).into_error())
+}
+
 /// `SmFilletCorner::CalcCornerVertGeom` of the ordinary Nx1, Nx2 (the blend corners, the
 /// closed Turn among them) and `NxN`
 /// corner `id` over the live session's objects (the corner sits in its slot of
@@ -4193,18 +4254,28 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
         match built {
             // an End whose contact line passes over its end face is refused as too large,
             // naming the radius that fits (noted, so the executive keeps it)
-            Err(e) if !e.is_unported_or_cancelled() => Err(end_passing_over_end_face(
-                k,
-                target,
-                pseudo,
-                solvers.as_slice(),
-                extended_surfaces,
-                corners.as_slice(),
-                id.0 as usize,
-                false,
-                executive,
-                e,
-            )?),
+            Err(e) if !e.is_unported_or_cancelled() => {
+                let e = end_passing_over_end_face(
+                    k,
+                    target,
+                    pseudo,
+                    solvers.as_slice(),
+                    extended_surfaces,
+                    corners.as_slice(),
+                    id.0 as usize,
+                    false,
+                    executive,
+                    e,
+                )?;
+                Err(end_running_on_past_end_face(
+                    k,
+                    target,
+                    corners.as_slice(),
+                    id.0 as usize,
+                    executive,
+                    e,
+                )?)
+            }
             built => built,
         }
     }
