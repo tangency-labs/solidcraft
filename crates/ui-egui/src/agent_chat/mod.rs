@@ -3465,7 +3465,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
 
 pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     settings::poll_tests(&mut app.agent_chat);
-    dictation::poll(app);
+    dictation::poll(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(rx) = &app.agent_chat.detecting
         && let Ok(d) = rx.try_recv()

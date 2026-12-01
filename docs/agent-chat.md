@@ -157,12 +157,15 @@ turn limit. Queue, Send now and Stop keep their existing behavior.
 ## Dictation
 
 You can dictate a message instead of typing it. The **microphone** button beside **Send**
-records what you say. Press it again to stop: the recording goes to a speech-to-text service,
-and the text it answers lands in the message box, after what you had typed. Nothing is sent
-until you send it, so you can read and correct the text first. **Ctrl+Shift+Space**
-(Cmd+Shift+Space on a Mac) does the same while the pointer or the keyboard is in the chat.
-While the text is on its way the button shows a spinner. Closing the panel while it records
-stops the recording and sends nothing.
+records what you say, and the text comes into the message box while you speak, a phrase at a
+time, after what you had typed. A short pause (under a second) ends a phrase: SolidCraft sends it to
+a speech-to-text service on its own, so its text arrives while you go on with the next one. Press
+the button again to stop: the last phrase is sent, and the button shows a spinner until its text
+is in. Nothing is sent to the agent until you send it, so you can read and correct the text
+first. **Ctrl+Shift+Space** (Cmd+Shift+Space on a Mac) does the same while the pointer or the
+keyboard is in the chat. Closing the panel while it records stops the recording; text not yet
+in is dropped. Silence and short noises are not sent, and each second of speech is sent only
+once.
 
 The button shows once a service is set under Preferences → AI → **Dictation**. The simplest
 choice is an online service with an account and an API key, such as OpenAI's: nothing to install,

@@ -1,16 +1,17 @@
 //! The microphone for dictation in the Assistant (#10883). It records the system's default input
 //! device with cpal on a thread of its own: a cpal stream may not move between threads on every
 //! system, so that thread opens it, keeps it until the recording ends and closes it. The samples
-//! are mixed down to mono as they come; [`Recording::finish`] answers them as a 16 kHz WAV file.
+//! are mixed down to mono as they come; [`Recording::take`] hands over what came since the last call,
+//! and dropping the recording turns the microphone off.
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use solidcraft_ui_egui::agent_chat::dictation::{self, Recorder, Recording};
+use solidcraft_ui_egui::agent_chat::dictation::{Recorder, Recording};
 
-/// Longest recording kept: ten minutes. Later samples are dropped.
+/// Most audio kept between two takes: ten minutes. Later samples are dropped.
 const MAX_SECONDS: usize = 600;
 /// How long the device may take to start.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,7 +30,7 @@ impl Recorder for Microphone {
             .spawn(move || match open(buffer) {
                 Ok((stream, rate)) => {
                     drop(ready_tx.send(Ok(rate)));
-                    // Until finish() or drop says stop (or the recording is gone).
+                    // Until the recording is dropped.
                     let _ = stop_rx.recv();
                     drop(stream);
                 }
@@ -121,18 +122,14 @@ impl Take {
 }
 
 impl Recording for Take {
-    fn finish(mut self: Box<Self>) -> Result<Vec<u8>, String> {
-        self.close();
+    fn take(&mut self) -> Result<(Vec<f32>, u32), String> {
         let samples = self.samples.lock().map(|mut s| std::mem::take(&mut *s)).map_err(|_| "the recording was lost".to_string())?;
-        if samples.is_empty() {
-            return Err(solidcraft_ui_text::tr("ui.dictation_nothing_recorded").to_string());
-        }
-        Ok(dictation::wav_16k(&samples, self.rate))
+        Ok((samples, self.rate))
     }
 }
 
 impl Drop for Take {
-    /// A recording dropped without finish() (the panel closed) turns the microphone off too.
+    /// The recording ended (stopped, or the panel closed): the microphone turns off.
     fn drop(&mut self) {
         self.close();
     }
