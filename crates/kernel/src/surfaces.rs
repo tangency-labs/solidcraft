@@ -697,7 +697,7 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
         let mut cap = original.clone();
         cap.loops = vec![b::Loop::Edges { edges }];
         let mut parts = Parts::of(body.record(), &[])?;
-        parts.tolerance = tolerance.max(body.record().tolerance).max(support.record().tolerance);
+        parts.tolerance = tolerance.max(body.tolerance()).max(support.tolerance());
         let forward = face_sides(support.record()).get(face).copied().ok_or_else(|| invalid("support face orientation is missing"))?;
         parts.faces.push((cap, forward));
         let canonical = parts.canonical()?;
@@ -1011,7 +1011,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
     // its thicken grows a sheet one way, so a sheet whose faces face apart is refused by name.
-    if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.record()) {
+    if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.kernel_record()) {
         return Err(invalid(format!(
             "not supported yet: thickening a sheet whose faces face different ways (faces {a} and {b}): turn them to one side with Reverse Normal first"
         )));
@@ -1028,7 +1028,7 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
     let front = crate::thicken(body, half, false)?;
     let back = crate::thicken(body, -half, false)?;
     let joined = crate::boolean(&front, &back, crate::BoolOp::Union)?.ok_or_else(|| failed("symmetric Thicken did not join the two half walls"))?;
-    if joined.is_surface() || joined.shell_count() != 1 || joined.record().material_regions().len() != 1 {
+    if joined.is_surface() || joined.shell_count() != 1 || joined.material_region_count() != 1 {
         return Err(failed("symmetric Thicken did not join the two half walls into one solid"));
     }
 
@@ -1281,7 +1281,14 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
         let (body, same) = record_body(&c.brep)?;
         return Ok(record::attach(body, &counts, faces.filter(|_| same), &[]));
     }
-    let (body, h) = imp::stitched(&c.brep, c.brep.tolerance * 10.0)?;
+    let (body, sewn) = stitch_joined(&c.brep, faces)?;
+    Ok(record::attach(body, &counts, sewn, &[]))
+}
+
+/// The joined record `r` sewn where its faces share edges, each sewn face with the history of
+/// the face of `r` it was (from `faces`; `None` where that can't be told).
+fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option<Vec<FaceProv>>)> {
+    let (body, h) = imp::stitched(r, r.tolerance * 10.0)?;
     // A stitched face keeps the tag of the joined record's face it was.
     let sewn = h.zip(faces).and_then(|(h, faces)| {
         h.faces
@@ -1292,7 +1299,18 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
             })
             .collect::<Option<Vec<_>>>()
     });
-    Ok(record::attach(body, &counts, sewn, &[]))
+    Ok((body, sewn))
+}
+
+/// [`sheet_of`]'s sewn pieces as one piece again, to be joined with others unsewn.
+pub(crate) fn sewn(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<FaceProv>)> {
+    let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
+    let (parts, offsets) = Parts::joined(&records)?;
+    let c = parts.canonical()?;
+    let faces = c.faces.iter().map(|p| owner(&offsets, *p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned())).collect();
+    let (body, faces) = stitch_joined(&c.brep, faces)?;
+    let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
+    Ok((body.record().clone(), faces))
 }
 
 /// A surface extruded from chains of sketch segments on `plane`: each chain (open, or closed such
@@ -3257,7 +3275,7 @@ mod tests {
         let at = |r: f64| [r * top.sin(), 0.0, r * top.cos()];
         // 1 − (1 − x)^(3/2) without cancellation.
         let shell = |x: f64| -(1.5 * (-x).ln_1p()).exp_m1();
-        let tau = |b: &Body| b.record().edges.iter().map(|e| e.tolerance).fold(b.record().tolerance, f64::max);
+        let tau = |b: &Body| b.record().edges.iter().map(|e| e.tolerance).fold(b.tolerance(), f64::max);
         let profile = [
             ProfileCurve::Line { start: [0.0, 0.0, inner], end: [0.0, 0.0, outer] },
             arc(outer),

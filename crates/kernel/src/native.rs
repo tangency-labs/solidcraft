@@ -38,12 +38,111 @@ pub fn encode_native_body(body: &Body) -> Result<Vec<u8>> {
         if body.face_count() > file::MAX_ITEMS || body.edge_count() > file::MAX_ITEMS {
             return Err(invalid("native geometry budget"));
         }
+        if let Some(stored) = held_store(body) {
+            return encode_held(body, &stored);
+        }
         let runtime = Runtime { size: body.size, coarse_missing: None };
         let saved = Saved { solid: body.record().clone(), metadata: metadata::encode(body)?, runtime };
         // The record's own checks: no geometric reconstruction.
         check(&saved)?;
         file::encode(&saved).map_err(refused)
     })
+}
+
+/// The first eight bytes of a body another kernel holds, stored in that kernel's own form
+/// ([`encode_held`]).
+pub(crate) const HELD_MAGIC: &[u8; 8] = b"SCHELD01";
+
+/// What the kernel holding `body` stores it as ([`solidcraft_kernel_api::HeldBody::store`]),
+/// with its name; `None` for a body solidcore holds, or a kernel that stores none (the record
+/// is stored then). A kernel's failure to store is logged and the record stored.
+fn held_store(body: &Body) -> Option<(&'static str, solidcraft_kernel_api::StoredBody)> {
+    let held = body.held_body()?;
+    match held.store()? {
+        Ok(stored) => Some((held.backend().0, stored)),
+        Err(e) => {
+            log::warn!("{}: the body could not be stored in its kernel's form ({e}); its record is stored", held.backend());
+            None
+        }
+    }
+}
+
+/// A body another kernel holds as the model cache keeps it: [`HELD_MAGIC`], then one tagged value
+/// (the kernel's name and version, the body's measured size and its metadata, as a solidcore
+/// body's file holds them), then the kernel's own bytes to the end. No record is made.
+fn encode_held(body: &Body, (kernel, stored): &(&'static str, solidcraft_kernel_api::StoredBody)) -> Result<Vec<u8>> {
+    let header = serde_json::json!({
+        "kernel": kernel,
+        "version": stored.version,
+        "size": body.size,
+        "metadata": serde_json::to_value(metadata::encode(body)?).map_err(invalid)?,
+    });
+    let mut out = HELD_MAGIC.to_vec();
+    file::write_value(&header, &mut out).map_err(refused)?;
+    out.extend_from_slice(&stored.bytes);
+    if out.len() > file::MAX_BYTES {
+        return Err(invalid("version or size"));
+    }
+    Ok(out)
+}
+
+/// The body [`encode_held`] wrote, read back by the kernel that holds it: `Err` (a cache miss:
+/// the design replays) when this build has no such kernel, another version of it wrote the body,
+/// or the kernel or its metadata refuses it.
+fn decode_held(bytes: &[u8]) -> Result<Body> {
+    if bytes.len() > file::MAX_BYTES {
+        return Err(invalid("version or size"));
+    }
+    let mut input = bytes.get(HELD_MAGIC.len()..).ok_or_else(|| invalid("header"))?;
+    let mut budget = file::MAX_VALUES;
+    let header = file::read_value(&mut input, &mut budget).map_err(refused)?;
+    let text = |key: &str| header.get(key).and_then(serde_json::Value::as_str).ok_or_else(|| invalid(format!("held body {key}")));
+    let (kernel, version) = (text("kernel")?, text("version")?);
+    let size =
+        header.get("size").and_then(serde_json::Value::as_f64).filter(|s| s.is_finite() && *s >= 0.0).ok_or_else(|| invalid("runtime values"))?;
+    let saved: solidcore_record::brep::envelope::Metadata =
+        serde_json::from_value(header.get("metadata").cloned().ok_or_else(|| invalid("held body metadata"))?).map_err(invalid)?;
+    let stored = solidcraft_kernel_api::StoredBody { version: version.to_owned(), bytes: input.to_vec() };
+    let mut body = restore(kernel, &stored)?;
+    check_held_metadata(&saved, body.face_count(), body.edge_count())?;
+    if size > 0.0 {
+        body.size = size;
+    }
+    metadata::apply(&mut body, saved)?;
+    Ok(body)
+}
+
+/// The body `kernel` stored as `stored`, held by that kernel again: `Err` when this build has
+/// no such kernel or the kernel refuses it (another version of it wrote it, say).
+fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Result<Body> {
+    #[cfg(feature = "backend-loopback")]
+    if kernel == crate::loopback::NAME {
+        return crate::loopback::restore(stored);
+    }
+    let _ = stored;
+    Err(invalid(format!("a body of the kernel `{kernel}`, which this build does not have")))
+}
+
+/// The metadata's references into the body: every face source, history entry and painted face
+/// names a face (and edge) the restored body has, as [`file::check`] holds them to the record.
+fn check_held_metadata(saved: &solidcore_record::brep::envelope::Metadata, faces: usize, edges: usize) -> Result<()> {
+    if saved.face_sources.as_ref().is_some_and(|s| s.len() != faces) {
+        return Err(invalid("face source count"));
+    }
+    if let Some(history) = &saved.history
+        && (history.faces.len() != faces
+            || history.edges.len() != edges
+            || history.operands as usize > file::MAX_ITEMS
+            || history.edges.iter().flat_map(|e| &e.faces).any(|&f| f as usize >= faces))
+    {
+        return Err(invalid("history topology"));
+    }
+    if let Some(paint) = &saved.paint
+        && paint.faces.iter().any(|p| p.face as usize >= faces)
+    {
+        return Err(invalid("face paint"));
+    }
+    Ok(())
 }
 
 /// The schema 4 record of a solid body, in canonical order with its pcurves: the body itself.
@@ -56,6 +155,15 @@ pub fn brep_record(body: &Body) -> Result<solidcore_record::brep::Brep> {
     Ok(body.record().clone())
 }
 
+/// [`brep_record`] shared with the body rather than copied: the record the body holds.
+pub(crate) fn shared_brep_record(body: &Body) -> Result<std::sync::Arc<solidcore_record::brep::Brep>> {
+    let _span = solidcraft_profile::span("kernel", "brep_record");
+    if body.mesh.is_some() {
+        return Err(invalid("mesh bodies are source blobs, not B-rep"));
+    }
+    Ok(body.kernel_record().clone())
+}
+
 /// The body in SMLib (see [`Body::smlib`]), as an owned copy.
 pub fn smlib_body(body: &Body) -> Result<solidcraft_smlib::Brep> {
     let _span = solidcraft_profile::span("kernel", "smlib_body");
@@ -66,11 +174,21 @@ pub fn smlib_body(body: &Body) -> Result<solidcraft_smlib::Brep> {
 /// Only a caller that has checked who produced the data may treat it as evaluated geometry.
 pub fn decode_native_body(bytes: &[u8]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "decode_native_body");
+    if bytes.starts_with(HELD_MAGIC) {
+        return guard("decode native B-rep", || decode_held(bytes));
+    }
+    // A body stored as solidcore's is read back as solidcore's, as it was written: a body
+    // another kernel held was stored in that kernel's form.
+    decode_record_body(bytes, Body::from_record_unheld)
+}
+
+/// [`decode_native_body`] of a solidcore body's file, the body made of its record by `make`.
+pub(crate) fn decode_record_body(bytes: &[u8], make: fn(solidcore_record::brep::Brep) -> Result<Body>) -> Result<Body> {
     guard("decode native B-rep", || {
         let saved = file::decode(bytes).map_err(refused)?;
         check(&saved)?;
         let size = saved.runtime.size;
-        let mut body = Body::from_record(saved.solid)?;
+        let mut body = make(saved.solid)?;
         if size > 0.0 {
             body.size = size;
         }
@@ -107,7 +225,7 @@ fn complete_record_import(record: &solidcore_record::brep::Brep, brep: &solidcra
 /// would visit edges in another order. Exporting just to number it builds missing UV trims.
 pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let brep = smlib_body(body)?;
-    let record = body.record();
+    let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
     }
@@ -136,7 +254,7 @@ fn operand_ordered(
     brep: std::sync::Arc<solidcraft_smlib::Brep>,
 ) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "smlib_body");
-    let record = body.record();
+    let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
     }
@@ -154,9 +272,9 @@ fn operand_ordered(
 /// [`smlib_body_ordered`] is then the operand.
 pub(crate) fn smlib_shared_operand_ordered(body: &Body) -> Result<Option<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)>> {
     body.require_brep("a boolean")?;
-    match solidcraft_smlib::Brep::from_record_touching(body.record(), true) {
+    match solidcraft_smlib::Brep::from_record_touching(body.kernel_record(), true) {
         Ok(Some(brep)) => {
-            let order = numbering(body.record(), &brep);
+            let order = numbering(body.kernel_record(), &brep);
             Ok(Some((brep, order)))
         }
         Ok(None) => Ok(None),
