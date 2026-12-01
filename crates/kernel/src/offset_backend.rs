@@ -136,7 +136,7 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     let step = crate::validation::step();
     let (body, or) = body_from_smlib_ordered(&r)?;
     if step == Step::Check
-        && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.record())?
+        && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
     {
         let input = sb.check(CheckLevel::All);
         if !crate::validation::inherited(&detail, std::slice::from_ref(&input)) {

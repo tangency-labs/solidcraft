@@ -3412,7 +3412,7 @@ impl Body {
     pub fn face_normal_at(&self, face_index: usize, point: Vec3) -> Result<Option<Vec3>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
-        if face_index >= self.record.faces.len() {
+        if face_index >= self.face_count() {
             return Ok(None);
         }
         match body.face_normal_at_point(order, face_index, [point.x, point.y, point.z]) {
