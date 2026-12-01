@@ -534,6 +534,51 @@ pub fn check_brep_local(
     })
 }
 
+/// (not upstream) Whether the faces round each of `edges` read in order round it: the radial
+/// edge-use walk of [`check_brep`]'s edge test (tests 8-11, at level 0), of a manifold or
+/// spine edge, and no other test. It reads only the edges' curves, their faces' surfaces and
+/// the edge uses round them, so unlike [`check_brep_local`] it needs no naming scheme (the
+/// owners of the geometry, which it does not test) and runs neither the tolerance pass nor the
+/// tests of the edges' vertices: `false` says only that some edge's faces are out of order.
+/// Nothing is reported or written to `b`'s topology.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for an edge `b` does not have; those of the walk (an edge
+/// use round a manifold edge that is not in a loop, a radial walk that does not close).
+pub(crate) fn edges_read_in_radial_order(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[crate::topology::EdgeId],
+) -> Result<bool> {
+    const OP: &str = "topology::brep::validation::edges_read_in_radial_order";
+    if edges.iter().any(|e| !b.edge_list().contains(e)) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "an edge to check is not an edge of the B-rep",
+        ));
+    }
+    // the walk reads no geometry owner: any identity serves
+    let keys = |e: EntityRef| crate::topology::owner_identity_of(NamingScheme::Notify, None, e);
+    let index = base::Index::new(b);
+    let mut cx = Cx {
+        rep: Rep {
+            array: None,
+            level: CheckLevel::Level0.code(),
+            stitched: false,
+        },
+        keys: &keys,
+        index,
+        edge_sets: edge::EdgeSets::default(),
+    };
+    let mut ok = true;
+    for &e in edges {
+        k.check_cancelled(OP)?;
+        ok &= edge::radial_order_alone(k, b, &mut cx, e)?;
+    }
+    Ok(ok)
+}
+
 /// [`check_brep_scoped`], also saying how many `ValidatePointers` passes its `AssertValid` ran
 /// (0 when [`check_brep_with_keys`] skipped it, or when `AssertValid` did not run).
 fn check_brep_counted(

@@ -1181,6 +1181,199 @@ fn blend_runs_out_past_vertex(
     Ok(capped.is_empty())
 }
 
+/// Not the fork's (#21936): where the End's blend runs on past the vertex (its rail past the
+/// far end of its side edge, [`blend_runs_out_past_vertex`]) into the part rather than out of
+/// it, the fork's refusal of a rail past its side edge's end
+/// (`SmBlendCorner::RefuseEndPastSideEdge`). The side edge is followed along the rail's face F
+/// across the vertices where F's next edge goes on from it smoothly (within the corner's
+/// tangency tolerance), to its end P. Where F's edge leaving P is concave (F meets a face
+/// standing over it there, as a slot's wall meets the slot's end wall), the rail past P runs
+/// into the material behind that face: the blend run on cannot leave the part there, and
+/// nothing else ends it. The fit is the ball touching F at P and the fillet's other face G
+/// ([`ball_touching_at`]), the largest whose rail still reaches P (a chamfer's by the ball
+/// whose chord it is). `None` where F's edge at P is not concave, the walk finds no single
+/// next edge of F, P lies on G, or the blend's own ball does not reach P.
+///
+/// # Errors
+/// Those of the topology walks, the convexity test and [`ball_touching_at`].
+#[allow(clippy::too_many_arguments)]
+fn run_on_into_the_part(
+    k: &Kernel,
+    target: &mut Brep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+    fil_eu: EdgeuseId,
+    side_eu: EdgeuseId,
+    other_face: FaceId,
+    rail_face: FaceId,
+) -> Result<Option<EndRefusal>> {
+    let Some(far) = side_edges_end_into_the_part(k, target, corner, side_eu, rail_face)? else {
+        return Ok(None);
+    };
+    let (on_g, within, fit) = ball_touching_at(
+        k,
+        target,
+        solvers,
+        fil_eu,
+        side_eu,
+        other_face,
+        vertex::point(target, far)?,
+    )?;
+    if on_g || !within {
+        return Ok(None);
+    }
+    Ok(Some(EndRefusal {
+        comment: describe_end_past_side_edge(fit),
+        fit,
+        edge: eu1::edge(target, fil_eu)?,
+    }))
+}
+
+/// Not the fork's (#21936): the End's side edge of `side_eu` followed along the rail's face F
+/// (`rail_face`) from the corner's vertex, across the vertices where F's next edge goes on
+/// from it smoothly (within the corner's tangency tolerance), to its end P, where F's next
+/// edge is concave: P, past which a rail on F runs into the material behind the face F meets
+/// there ([`run_on_into_the_part`]). `None` where that edge is not concave, the walk finds no
+/// single next edge of F, or a side edge is closed.
+///
+/// # Errors
+/// Those of the topology walks and the convexity test.
+fn side_edges_end_into_the_part(
+    k: &Kernel,
+    target: &mut Brep,
+    corner: &FilletCorner,
+    side_eu: EdgeuseId,
+    rail_face: FaceId,
+) -> Result<Option<VertexId>> {
+    let Some(mut at) = corner.vertex else {
+        return Ok(None);
+    };
+    let smooth = det::cos(corner.tangency_tol_radians);
+    let mut side = edge_of(target, side_eu)?;
+    for _ in 0..SIDE_EDGE_CHAIN_STEPS {
+        if edge::is_closed(target, side)? {
+            return Ok(None);
+        }
+        let Some(far) = edge::other_vertex(target, side, Some(at))? else {
+            return Ok(None);
+        };
+        let mut next = None;
+        for e in vertex::edges(target, far, None)? {
+            if e == side || !edge::faces(target, e, None)?.contains(&rail_face) {
+                continue;
+            }
+            if next.is_some() {
+                return Ok(None);
+            }
+            next = Some(e);
+        }
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        let (Some(into), Some(out)) = (
+            leaving_vertex(k, target, side, far)?,
+            leaving_vertex(k, target, next, far)?,
+        ) else {
+            return Ok(None);
+        };
+        // the next edge of F goes on from the side edge smoothly: the side edge continued
+        if -into.dot(out) >= smooth {
+            (side, at) = (next, far);
+            continue;
+        }
+        return Ok(is_concave_edge(k, target, next)?.then_some(far));
+    }
+    Ok(None)
+}
+
+/// Not the fork's (#21936): at an End on its end face whose blend runs on past the vertex
+/// ([`blend_runs_out_past_vertex`]), the radius of the ball touching the rail's face F at the
+/// end P of its side edges, where a rail on F past P would run into the part
+/// ([`side_edges_end_into_the_part`]), and the fillet's other face G: the size at which the
+/// rail reaches P, the bound [`run_on_into_the_part`] refuses past (a chamfer's by the ball
+/// whose chord it is). F is the face the blended edge shares with the edge it runs on into
+/// ([`continuing_edges`], without the run-out test). Looked for up to `cap`. With the blended
+/// edge; `None` where any of that does not apply or the ball is larger than `cap`.
+///
+/// # Errors
+/// Those of the topology walks, [`continuing_edges`] and the ball.
+pub fn fit_of_end_into_the_part(
+    k: &Kernel,
+    target: &mut Brep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+    cap: f64,
+) -> Result<Option<(f64, EdgeId)>> {
+    let on_end_face = corner
+        .blend
+        .is_some_and(super::BlendCorner::is_end_on_end_face);
+    let (true, Some(&[fil_eu]), Some(all)) = (
+        on_end_face,
+        corner.solver_eus.as_deref(),
+        corner.all_eus.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    if !blend_runs_out_past_vertex(k, target, corner)? {
+        return Ok(None);
+    }
+    let vertex = corner_vertex(corner)?;
+    let tol = rad_to_deg(corner.tangency_tol_radians);
+    let continues = continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, false)?;
+    let Some(&next) = continues.first() else {
+        return Ok(None);
+    };
+    let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
+    let mut side = None;
+    for eu in edge::edgeuses(target, next, None, None)? {
+        if fil_faces.contains(&face_of(target, eu)?) {
+            side = Some(eu);
+        }
+    }
+    let Some(side_eu) = side else {
+        return Ok(None);
+    };
+    let rail = face_of(target, side_eu)?;
+    let other_face = if fil_faces[0] == rail {
+        fil_faces[1]
+    } else {
+        fil_faces[0]
+    };
+    let Some(far) = side_edges_end_into_the_part(k, target, corner, side_eu, rail)? else {
+        return Ok(None);
+    };
+    let fs = solvers.solver_of_edgeuse(fil_eu)?;
+    let (on_g, within, fit) = ball_touching_with(
+        k,
+        target,
+        fs,
+        side_eu,
+        other_face,
+        vertex::point(target, far)?,
+        Some(cap),
+    )?;
+    if on_g || !within {
+        return Ok(None);
+    }
+    Ok(Some((fit, edge_of(target, fil_eu)?)))
+}
+
+/// The unit tangent of `e` at its end `v`, pointing away from `v`; `None` where it cannot be
+/// evaluated or vanishes.
+///
+/// # Errors
+/// Those of the vertex lookup.
+fn leaving_vertex(k: &Kernel, target: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>> {
+    let at_start = edge::start_vertex(target, e)? == Some(v);
+    let Ok(tangent) = edge::end_tangent(k, target, e, at_start) else {
+        return Ok(None);
+    };
+    let Ok(tangent) = tangent.unitize() else {
+        return Ok(None);
+    };
+    Ok(Some(if at_start { tangent } else { -tangent }))
+}
+
 /// The fork's `SmBlendCorner::DescribeEndPastSideEdge` (41a39ec): the reason of a refusal
 /// of an End whose rail runs past its side edge's far end, naming `fit`.
 #[must_use]
@@ -3275,6 +3468,21 @@ pub fn calc_end_edge_geom(
         // Not the fork's: the end face runs on tangentially past the side edge's far end
         // (`end_face_runs_on_past_side_edge`): the end rib is deleted and the global merge
         // cuts the round where it meets the end face and its continuation, as WR-303's did.
+        // Not where the rail, run on past the end of its side edges, runs into the part
+        // (#21936): nothing ends the blend there, and it is refused as the fork refuses a
+        // rail past its side edge's end.
+        if let Some(refusal) = run_on_into_the_part(
+            k,
+            target,
+            corner,
+            solvers,
+            fil_eu,
+            side_eu,
+            other_face,
+            rail_face(fil_faces, side_faces),
+        )? {
+            return Ok(EndEdges::Refused(refusal));
+        }
         let rib = rib_of(end_rib)?;
         pseudo.delete_wire_fillet_edge(k, rib)?;
         corner.edges.clear();

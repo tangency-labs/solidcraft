@@ -409,7 +409,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         let g = solidcore_record::Vec3::new(1.0, 1.0, 1.0) * if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
         let mesh_box = if bx.is_empty() { bx } else { Aabb3 { min: bx.min - g, max: bx.max + g } };
         if bx.is_empty() || seen_faces.iter().any(|&seen| !seen) {
-            let exact = b.body.exact_bounds().ok().unwrap_or_else(|| b.outline_bounds()).inflated(2.0 * b.body.record().tolerance);
+            let exact = b.body.exact_bounds().ok().unwrap_or_else(|| b.outline_bounds()).inflated(2.0 * b.body.tolerance());
             if let Some(&mask) = initial_forms.get(i) {
                 b.body.release_kernel_forms_since(mask);
             }

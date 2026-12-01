@@ -8,7 +8,7 @@ use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
-use super::{offset_faces, offset_sheet, shell, thicken, transform_face};
+use super::{offset_faces, offset_sheet, offset_solid, shell, thicken, transform_face};
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
 use crate::{make_box, make_cylinder, make_sphere, Body, Error, Order};
@@ -2501,6 +2501,55 @@ fn a_plate_thickens_and_offsets() {
     assert_eq!(p.counts().unwrap()[0], 6);
 }
 
+/// The 30 x 20 x 10 block grown and shrunk by 1 as a solid. Sharp, its convex edges extended:
+/// the block (a + 2d)(b + 2d)(c + 2d), six faces, twelve edges, eight vertices. Rounded, every
+/// point within 1 of the block (Steiner's formula for a box): abc + 2(ab + bc + ca) d +
+/// pi (a + b + c) d^2 + (4/3) pi d^3, its six faces moved out, a quarter cylinder along each of
+/// the twelve edges and an eighth of the ball at each of the eight corners: 26 faces, 48 edges
+/// (each moved face's 4 and each cylinder's 2 ends), 24 vertices (each corner's three). A sheet
+/// and the capi's bad distances are arguments, refused with the body as it came in.
+#[test]
+fn a_block_offsets_as_a_solid_sharp_or_rounded() {
+    all_fixes();
+    let (a, b, c) = (30.0, 20.0, 10.0);
+    for (d, round, v, n) in [
+        (1.0, false, 32.0 * 22.0 * 12.0, [6, 12, 8]),
+        (-1.0, false, 28.0 * 18.0 * 8.0, [6, 12, 8]),
+        (
+            1.0,
+            true,
+            ABC + 2.0 * (a * b + b * c + c * a) + PI * (a + b + c) + 4.0 / 3.0 * PI,
+            [26, 48, 24],
+        ),
+    ] {
+        let x = block();
+        offset_solid(&x, d, round).unwrap();
+        assert!(
+            rel(volume(&x), v) < 1e-9,
+            "d {d} round {round}: {} vs {v}",
+            volume(&x)
+        );
+        assert_eq!(x.counts().unwrap(), n, "d {d} round {round}");
+    }
+    let x = block();
+    for d in [0.0, f64::NAN, 2e6] {
+        assert_eq!(offset_solid(&x, d, false), Err(Error::Argument), "{d}");
+    }
+    assert_eq!(
+        volume(&x),
+        ABC,
+        "refused before the kernel, the body is as it was"
+    );
+    let p = plate();
+    let before = p.to_smb(false).unwrap();
+    assert_eq!(
+        offset_solid(&p, 1.0, true),
+        Err(Error::Argument),
+        "a sheet is not a solid"
+    );
+    assert_eq!(p.to_smb(false).unwrap(), before);
+}
+
 /// The `l` x `h` plate in y = 0 (x across, z up) with its two corners on x = 0 rounded at
 /// `r`: four lines and two quarter circles, each tangent to the lines beside it.
 fn plate_with_round_corners(l: f64, h: f64, r: f64) -> Body {
@@ -2586,8 +2635,8 @@ fn a_ball_offsets_as_a_sheet() {
 }
 
 /// A Y of three walls meeting along one edge (a sheet, not manifold there): thickened, its
-/// result is no closed solid. Refused as `NotSolidBecause(NotManifold)` (with the input's
-/// contract it passed, the input being a sheet), the sheet as it came in.
+/// result is no closed manifold solid. Refused by the plain call's topology test as `NotSolid`,
+/// the sheet as it came in.
 #[test]
 fn a_thickened_sheet_that_is_no_solid_is_refused() {
     all_fixes();
@@ -2617,10 +2666,7 @@ fn a_thickened_sheet_that_is_no_solid_is_refused() {
     .map(Body::new)
     .unwrap();
     let before = y.to_smb(false).unwrap();
-    assert_eq!(
-        thicken(&y, 1.0, false),
-        Err(Error::NotSolidBecause(crate::SolidTest::NotManifold))
-    );
+    assert_eq!(thicken(&y, 1.0, false), Err(Error::NotSolid));
     assert_eq!(y.to_smb(false).unwrap(), before);
 }
 
@@ -2944,6 +2990,12 @@ fn every_other_offset_refusal_says_why_and_where() {
             O::LoopGapUncertified { face: None },
             None,
             R::LoopGapUncertified,
+        ),
+        // (#17882) the step between an open face and a round tangent to it
+        (
+            O::ShellTangentCurveUncertified,
+            None,
+            R::TangentGapUncertified,
         ),
         (
             O::Unsound {
@@ -3904,8 +3956,8 @@ fn a_tube_joined_to_a_flared_loft_shells_open_at_both_ends() {
 /// neutral plane's, and the refusals.
 mod drafts {
     use super::{all_fixes, block, face, order, rel, top, volume, ABC};
-    use crate::offset::{draft, mark_moved, moved_faces};
-    use crate::{make_box, make_cone, make_cylinder, Error, Order};
+    use crate::offset::{draft, draft_with, mark_moved, moved_faces};
+    use crate::{make_box, make_cone, make_cylinder, Contract, Error, Order};
     use solidcore::geom::attribute::{ids, Attribute, Behavior};
     use solidcore::EntityRef;
     use std::f64::consts::PI;
@@ -4259,6 +4311,36 @@ mod drafts {
         assert_eq!(c.to_smb(false).unwrap(), before);
     }
 
+    /// A cylinder along the pull z whose axis runs parallel to the neutral plane x = c is refused
+    /// with what is wrong about it, whether the plane holds the axis (c = 0) or misses it (c = 10),
+    /// in the words SolidCraft's draft has given (its `draft_a_cylinder_about_a_plane_*` cases),
+    /// and the body is left as it came in.
+    #[test]
+    fn a_cylinder_whose_axis_runs_along_the_neutral_plane_is_refused_saying_so() {
+        all_fixes();
+        let c = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+        let o = order(&c);
+        let before = c.to_smb(false).unwrap();
+        for at in [0.0, 10.0] {
+            assert_eq!(
+                draft(
+                    &c,
+                    &o,
+                    &[curved(&c, &o)],
+                    [at, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    Z,
+                    0.1
+                ),
+                Err(Error::Unsupported(
+                    "a drafted cone or cylinder's axis is parallel to the neutral plane"
+                )),
+                "x = {at}"
+            );
+        }
+        assert_eq!(c.to_smb(false).unwrap(), before);
+    }
+
     /// Refused before the kernel or by its draft, the body as it came in: no neutral normal, no
     /// angle, a right angle, an origin not finite or past 1e9, no faces, an index past the faces
     /// or twice, the pull in the neutral plane (Argument); the top across the pull (Unsupported).
@@ -4311,7 +4393,7 @@ mod drafts {
         );
     }
 
-    /// A body facing in is no solid to draft: refused, as it came in.
+    /// A body facing in is no solid to draft under the proved contract: refused, as it came in.
     #[test]
     fn an_inside_out_body_is_not_drafted() {
         all_fixes();
@@ -4325,7 +4407,7 @@ mod drafts {
         let o = order(&b);
         let before = b.to_smb(false).unwrap();
         assert_eq!(
-            draft(&b, &o, &[0], [0.0; 3], Z, Z, 0.1),
+            draft_with(&b, &o, &[0], [0.0; 3], Z, Z, 0.1, Contract::Proved),
             Err(Error::Argument)
         );
         assert_eq!(b.to_smb(false).unwrap(), before);
@@ -4655,7 +4737,11 @@ mod drafts {
             let brep = c.lock();
             let check = |faces: &[usize]| {
                 let faces: Vec<_> = faces.iter().map(|&i| o.faces[i]).collect();
-                crate::offset::refuse_draft_closing_wall(&k, &brep, &faces, [0.0; 3], Z, Z, THREE)
+                let up = solidcore::Vec3::new(0.0, 0.0, 1.0);
+                let the_draft =
+                    solidcore::offset::draft::Draft::new(solidcore::Vec3::ZERO, up, up, THREE)
+                        .unwrap();
+                solidcore::offset::draft::refuse_closing_wall(&k, &brep, &faces, &the_draft)
             };
             assert!(check(&[side]).is_err());
             assert!(check(&[side, cavity]).is_ok());
@@ -5439,6 +5525,167 @@ fn shells_to(b: &Body, open: &[usize], t: f64, want: f64, what: &str) {
     );
 }
 
+/// A cylinder of radius `r` and height `h` standing on `base` along z, its seam turned 0.6131 rad
+/// about its axis as SolidCraft's are.
+#[allow(clippy::disallowed_methods)] // the seam turn places the test body, not ops geometry
+fn turned_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
+    let c = make_cylinder([0.0; 3], r, h).unwrap();
+    let (s, k) = det::sin_cos(0.6131_f64);
+    c.transform(&[
+        [k, s, 0.0, 0.0],
+        [-s, k, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [base[0], base[1], base[2], 1.0],
+    ])
+    .unwrap();
+    c
+}
+
+/// solidcraft#17882: the box 0 <= x <= 10, |y| <= 6, 0 <= z <= 14, its top edge at y = 6 rounded
+/// `r`, less the hole of radius 2.5 through it about x = 5, y = 0; with its top face (z = 14),
+/// by its record index.
+fn rounded_box_with_a_hole(r: f64) -> (Body, usize) {
+    let b = make_box([0.0, -6.0, 0.0], [10.0, 12.0, 14.0]).unwrap();
+    let edge = edge_at(&b, [5.0, 6.0, 14.0]);
+    blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
+    let hole = turned_cylinder([5.0, 0.0, -1.0], 2.5, 16.0);
+    let b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 14.0).abs() < 1e-9 && (bx.max().z - 14.0).abs() < 1e-9
+    });
+    (b, top)
+}
+
+/// solidcraft#17882: [`rounded_box_with_a_hole`] shelled 1 inward, open at its top, for a round
+/// that keeps clear of the hole on the top face (r 3: its tangent edge y = 3 is past the hole's
+/// y = 2.5), touches it at one point (r 3.5: y = 2.5) or is cut into by the hole (r 4: y = 2).
+/// Each was refused before 0.52 (r 3.5 as "not a manifold solid", r 4 with status 1001); r 4 was
+/// still refused on main at d05069300b, its step wall's end found 0.014 off the round's tangent
+/// line (`OffsetRefusal::TangentGapUncertified`); it builds since #23976 (merge 1e85d38a58,
+/// "Shell: a cylinder with a notch on its top edge hollows at every angle around its axis").
+///
+/// Closed form, wall 1:
+/// - the part: 10 * 12 * 14 - 10 (1 - pi/4) r^2 less the hole, pi 2.5^2 14, where it is not in
+///   the round's corner already: for r > 3.5 the hole runs into the corner, and the part of the
+///   hole there, the integral over 6 - r <= y <= 2.5 of the hole's chord 2 sqrt(2.5^2 - y^2)
+///   times the corner's height r - sqrt(r^2 - (y - 6 + r)^2), is given back;
+/// - the cavity, in the section x = const between the walls (1 <= x <= 9): the rectangle
+///   |y| <= 5, 1 <= z <= 14 (open at the top), less the round's corner: for y > 6 - r the cavity
+///   stops at the inner round, the circle of radius r - 1 about (y, z) = (6 - r, 14 - r), and
+///   the plane y = 6 - r rises from it (z = 13) to the open top. That corner is r (r - 1) less the
+///   quarter disc pi (r - 1)^2 / 4, so the section is 10 * 13 - r (r - 1) + pi (r - 1)^2 / 4,
+///   8 long in x;
+/// - less the hole's wall, the tube of radius 3.5 from z = 1 to the top (it is clear of the walls
+///   x = 1, 9 and y = -5, 5), 13 pi 3.5^2, where it is inside that section: past y = 6 - r the
+///   tube also runs through the round's corner, which the section already left out, so that
+///   part, the integral over 6 - r <= y <= 3.5 of the tube's chord 2 sqrt(3.5^2 - y^2) times
+///   the corner's height r - sqrt((r - 1)^2 - (y - 6 + r)^2), is given back. (For r = 4 every
+///   point of the cavity past y = 2 drops onto the round's face, not onto the part the hole
+///   took: its foot is farther from the hole's axis than the point.)
+///
+/// SolidCraft 0.52.0's CLI and main's give 867.724484031 (r 3) and 866.317646007 (r 3.5);
+/// solidcore-ops on main at f5ee5283c5 gives 863.932065608 (r 4).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_box_rounded_to_its_hole_s_edge_shells_open_at_its_top_to_its_closed_form() {
+    all_fixes();
+    for r in [3.0, 3.5, 4.0] {
+        let a = 6.0 - r;
+        let hole_in_corner = if a < 2.5 {
+            integral(a, 2.5, |y| {
+                let chord = 2.0 * (2.5 * 2.5 - y * y).max(0.0).sqrt();
+                let below = (r * r - (y - a) * (y - a)).max(0.0).sqrt();
+                chord * (r - below)
+            })
+        } else {
+            0.0
+        };
+        let part =
+            1680.0 - 10.0 * (1.0 - PI / 4.0) * r * r - PI * 2.5 * 2.5 * 14.0 + hole_in_corner;
+        let section = 130.0 - r * (r - 1.0) + PI * (r - 1.0) * (r - 1.0) / 4.0;
+        let back = integral(a, 3.5, |y| {
+            let chord = 2.0 * (3.5 * 3.5 - y * y).max(0.0).sqrt();
+            let below = ((r - 1.0) * (r - 1.0) - (y - a) * (y - a)).max(0.0).sqrt();
+            chord * (r - below)
+        });
+        let cavity = 8.0 * section - 13.0 * PI * 3.5 * 3.5 + back;
+        let (b, top) = rounded_box_with_a_hole(r);
+        assert!(rel(volume(&b), part) < 1e-9, "r {r}: part {}", volume(&b));
+        shells_to(&b, &[top], 1.0, part - cavity, &format!("round r {r}"));
+    }
+}
+
+/// solidcraft#17882, seed 12's assembly: the box 11.2 <= x <= 35.1, |y| <= 7.15, 0 <= z <= 11,
+/// its top edge at y = 7.15 rounded 3.3 (its tangent edge on the top at y = 3.85), joined to the
+/// boss of radius 4.3 about x = 16.5, y = 0 from z = 10.5 to 19.8, which crosses that edge,
+/// shelled 1.1 inward open at the top. Inset by 1.1 the boss's wall (radius 3.2) no longer meets
+/// the inner round, so the edge between them has no offset, and the step wall's end there is
+/// found 0.93 off the round's tangent line: refused by name
+/// (`OffsetRefusal::TangentGapUncertified`, not a bare status), the part left as it was. Building
+/// it is #17882's open part.
+#[test]
+fn a_boss_crossing_a_rounds_edge_on_the_open_face_is_refused_naming_the_tangent_step() {
+    all_fixes();
+    let b = make_box([11.2, -7.15, 0.0], [23.9, 14.3, 11.0]).unwrap();
+    let edge = edge_at(&b, [23.15, 7.15, 11.0]);
+    blend(&b, Blend::Round, &[edge], &[3.3], &[], Corners::Filled).unwrap();
+    let boss = turned_cylinder([16.5, 0.0, 10.5], 4.3, 9.3);
+    let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before = volume(&b);
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
+    });
+    let e = shell(&b, &o, &[top], -1.1).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::OffsetRefused {
+                why: crate::OffsetRefusal::TangentGapUncertified,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("tangent to an open face"), "{e}");
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
+/// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge
+/// at y = 7 rounded 3, joined to the boss of radius 4 about x = 6, y = 0 from z = 10.5 to 19.5,
+/// which touches the round's tangent edge y = 4 on the top at one point, shelled 1 inward open at
+/// the top (z = 11). It was refused with status 1001 before 0.52.
+///
+/// Closed form: the part is the box 24 * 14 * 11 less the round, 24 (1 - pi/4) 3^2, plus the boss
+/// above the top, pi 4^2 8.5 (below it the boss is inside the box). The cavity is the box's,
+/// 22 long in x (1 <= x <= 23), its section |y| <= 6, 1 <= z <= 11 less the round's corner
+/// (3 * 2 - pi 2^2 / 4, as above), and the boss's, the cylinder of radius 3 from the open top to
+/// 1 under the boss's top, pi 3^2 7.5. SolidCraft 0.52.0's CLI and main's give 1287.730061686.
+#[test]
+fn a_boss_touching_a_rounds_edge_on_the_open_face_shells_to_its_closed_form() {
+    all_fixes();
+    let b = make_box([0.0, -7.0, 0.0], [24.0, 14.0, 11.0]).unwrap();
+    let edge = edge_at(&b, [12.0, 7.0, 11.0]);
+    blend(&b, Blend::Round, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+    let boss = turned_cylinder([6.0, 0.0, 10.5], 4.0, 9.0);
+    let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let part = 24.0 * 14.0 * 11.0 - 24.0 * (1.0 - PI / 4.0) * 9.0 + PI * 16.0 * 8.5;
+    assert!(rel(volume(&b), part) < 1e-9, "part {}", volume(&b));
+    let cavity = 22.0 * (12.0 * 10.0 - (6.0 - PI)) + PI * 9.0 * 7.5;
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
+    });
+    shells_to(&b, &[top], 1.0, part - cavity, "boss r 4 on round r 3");
+}
+
 /// solidcraft#22791 (stress corpus S4981, S6660, S2241, S1020, ...): a 4.8 pad on the top of a
 /// 60 x 40 x 25 block, turned 45 degrees with its +X corner on the top's +X edge, or 0.00001
 /// or 0.00002 inside it, or 0.00001 past it. The join merges the corner into the edge, which it
@@ -5739,4 +5986,75 @@ fn the_napkin_rings_rim_tubes_are_regular_short_of_its_radius_only() {
             assert_eq!(v == TubeRegularity::Regular, regular, "d {d}: {v:?}");
         }
     }
+}
+
+/// SolidCraft's cylinder from `base` up `height` along +Z: its circle from 0.6131 rad round
+/// from +X (`SEAM_ANGLE`) swept and capped, as `solid.cylinder` extrudes it.
+fn seamed_cylinder(base: [f64; 3], radius: f64, height: f64) -> Body {
+    crate::sweep::extrude(
+        &[crate::sweep::Curve::Arc {
+            center: base,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        }],
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        crate::sweep::DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// #18277's script as SolidCraft runs it: a cylinder r 1, 3 high, its top rim rounded r 0.1,
+/// a hole r 0.12 at x 0.85 from z 2 up to the top (its side from rho 0.73 to 0.97, into the
+/// round, whose contact circle is rho 0.9), the top moved up 0.8. Both cylinders start their
+/// circles at 0.6131 rad, so the round's seam stays in it, away from the hole, and splits
+/// each of its contact lines into two edges; the face move refused that as a contact line
+/// "in pieces". The result is the part modelled 0.8 taller: the rounded cylinder 3.8 high
+/// (Pappus: the r x r square at the rim, its centroid at R - r/2, less the quarter disc, its
+/// centroid at R - r + 4r/(3 pi)) less the hole, 1.8 deep, but where the round dips under
+/// the top: the integral over rho in [0.9, 0.97] of (r - sqrt(r^2 - (rho - 0.9)^2)) times the
+/// hole's angular width 2 acos((rho^2 + c^2 - h^2) / (2 c rho)) times rho.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_small_hole_into_a_rim_round_off_its_seam_follows_the_top_up() {
+    all_fixes();
+    let (big, r, c, h) = (1.0_f64, 0.1_f64, 0.85_f64, 0.12_f64);
+    let gap = integral(big - r, c + h, |rho| {
+        let dip = r - (r * r - det::powi(rho - (big - r), 2)).max(0.0).sqrt();
+        let width =
+            2.0 * det::acos(((rho * rho + c * c - h * h) / (2.0 * c * rho)).clamp(-1.0, 1.0));
+        dip * width * rho
+    });
+    let rounded = PI * big * big * 3.8
+        - 2.0
+            * PI
+            * (r * r * (big - r / 2.0) - (PI * r * r / 4.0) * (big - r + 4.0 * r / (3.0 * PI)));
+    let want = rounded - (PI * h * h * 1.8 - gap);
+    assert!(
+        rel(want, 11.843_512_207_825_7) < 1e-12,
+        "the closed form {want}"
+    );
+
+    let part = seamed_cylinder([0.0; 3], big, 3.0);
+    let rim = edge_at(&part, [0.0, big, 3.0]);
+    blend(&part, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+    let hole = seamed_cylinder([c, 0.0, 2.0], h, 1.0);
+    let body = crate::boolean::boolean(part, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let top = face(&body, &o, |bx| {
+        (bx.min().z - 3.0).abs() < 1e-9 && (bx.max().z - 3.0).abs() < 1e-9
+    });
+    offset_faces(&body, &o, &[top], 0.8).unwrap_or_else(|e| panic!("the top moves up: {e}"));
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    let got = volume(&body);
+    assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
 }

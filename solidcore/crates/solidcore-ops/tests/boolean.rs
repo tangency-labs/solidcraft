@@ -6784,3 +6784,80 @@ fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
         assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{c}");
     }
 }
+
+/// #22596: countersinks cut one by one into a plate far from the origin. Each boolean there
+/// moves both operands to the origin and back, and each move bounds every trim of the plate
+/// again (`cover_moved_trims`): the rims of every earlier countersink's cone were bisected
+/// again on both moves of every later boolean, so each hole cost more than the one before.
+/// Each cut now bisects only the trims its own moves meet for the first time: as many for the
+/// last hole's cuts as for the second's. The bounds kept for that change no result: with the
+/// kernel's memos off, every edge keeps the same tolerance bit for bit. The plate is one closed
+/// solid of the plate's volume less each countersink's: the bore, `pi 3.5^2 9`, and the cone's
+/// flare past it, from radius 3.5 (`z = 7`) to 5.5 at the top (`z = 9`, slope 1):
+/// `pi (5.5^3 - 3.5^3) / 3 - pi 3.5^2 2`, that is `50 pi / 3`.
+#[test]
+fn countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole() {
+    all_fixes();
+    let x0 = 3600.0;
+    let holes = 4;
+    // (the plate after the cuts, its edges' tolerances and the fitted trim bisections of each
+    // hole's two cuts)
+    let cut = |memoize: bool| {
+        let mut k = solidcore::Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            memoize_curve_caches: memoize,
+            ..solidcore::Kernel::default()
+        };
+        let mut held = |b: Body| {
+            let record = b.to_record().unwrap().0;
+            solidcore_convert::brep::to_kernel(&mut k, &record, true)
+                .unwrap()
+                .0
+        };
+        let mut tools = Vec::new();
+        for i in 0..holes {
+            let x = x0 + 20.0 + 22.0 * f64::from(i);
+            let y = if i % 2 == 0 { 30.0 } else { 80.0 };
+            let bore = solidcore_ops::make_cylinder([x, y, -1.0], 3.5, 11.0).unwrap();
+            let cone = make_cone([x, y, 4.0], 0.5, 6.5, 6.0).unwrap();
+            tools.push([held(bore), held(cone)]);
+        }
+        let mut plate = held(make_box([x0, 0.0, 0.0], [150.0, 110.0, 9.0]).unwrap());
+        let mut bisections = Vec::new();
+        for [bore, cone] in tools {
+            let mut per_cut = [0; 2];
+            for (n, tool) in per_cut.iter_mut().zip([bore, cone]) {
+                k.work_counters.reset();
+                plate =
+                    solidcore::boolean::api_brep::boolean_difference(&mut k, plate, tool).unwrap();
+                *n = k.work_counters.fitted_trim_bisections();
+            }
+            bisections.push(per_cut);
+        }
+        let tolerances: Vec<u64> = plate
+            .edges()
+            .iter()
+            .map(|(_, e)| e.tolerance.to_bits())
+            .collect();
+        let (record, _) = solidcore_convert::brep::to_record(&mut k, &mut plate).unwrap();
+        (record, tolerances, bisections)
+    };
+    let (record, tolerances, bisections) = cut(true);
+    assert_eq!(
+        bisections.last(),
+        bisections.get(1),
+        "fitted trim bisections per cut, hole by hole: {bisections:?}"
+    );
+    let (_, unkept, _) = cut(false);
+    assert_eq!(
+        tolerances, unkept,
+        "edge tolerances with and without kept bounds"
+    );
+
+    let (plate, _) = Body::from_record(&record, false).unwrap();
+    let hole = PI * 3.5 * 3.5 * 9.0 + 50.0 * PI / 3.0;
+    let want = 150.0 * 110.0 * 9.0 - f64::from(holes) * hole;
+    assert!(near(volume(&plate), want), "{} {want}", volume(&plate));
+    assert_eq!(plate.solid_count().unwrap(), 1);
+    assert_eq!(plate.check(CheckLevel::All).unwrap().failures, 0);
+}

@@ -676,7 +676,15 @@ pub(crate) fn refuse_overlaps(
     let mut tongues = Vec::new();
     for (z, zone) in dev.zones.iter().enumerate() {
         let m = zone_middle(zone);
-        let in_hole_of = |p: usize| pieces.iter().any(|(x, r)| *x == Piece::Panel(p) && holds(&r.outer, m) && r.holes.iter().any(|h| holds(h, m)));
+        // In a hole of the panel's pieces, or of the panel as laid out before its trims and the
+        // flat's cuts: where a ring of flanges round a hole is ripped open at its corners (a
+        // collar converted from a solid), the corners' reliefs part the panel's pieces round the
+        // hole, which then hold no hole at all.
+        let in_hole = |r: &Region2| holds(&r.outer, m) && r.holes.iter().any(|h| holds(h, m));
+        let in_hole_of = |p: usize| {
+            pieces.iter().any(|(x, r)| *x == Piece::Panel(p) && in_hole(r))
+                || dev.panels.get(p).and_then(Option::as_ref).is_some_and(|f| in_hole(&f.region))
+        };
         let [a, b] = zone.panels;
         if in_hole_of(a) {
             tongues.push((z, a, b));
@@ -793,8 +801,18 @@ pub(crate) fn refuse_overlaps(
                 }
                 return Err(DocError::Invalid(match laid.iter().find(|(w, _, _, r)| w != z && r.contains_key(&kb) && !r.contains_key(&ka)) {
                     // Another flange laid out in the hole, whose pieces hold `kb` and not `ka`.
-                    Some((w, ..)) if dev.zones.get(*w).is_some_and(|other| zones_cross(other, bend)) => {
-                        "two flanges at a corner of a hole run into each other when laid flat: end one short of the corner".to_string()
+                    Some((w, _, w_parent, _)) if dev.zones.get(*w).is_some_and(|other| zones_cross(other, bend)) => {
+                        // Closed at the corner: a rip between the two flanges, as Convert opens a
+                        // ring of walls round a hole (a collar).
+                        let flange = |zone: usize, parent: usize| dev.zones.get(zone).and_then(|zn| zn.panels.iter().copied().find(|p| *p != parent));
+                        let ripped = |a: usize, b: usize| {
+                            sheet.joints.iter().any(|j| matches!(j.kind, JointKind::Rip(_)) && ((j.a.panel, j.b.panel) == (a, b) || (j.a.panel, j.b.panel) == (b, a)))
+                        };
+                        if matches!((flange(*z, *parent), flange(*w, *w_parent)), (Some(a), Some(b)) if ripped(a, b)) {
+                            "two flanges that meet at a corner of a hole run into each other when laid flat in it: not supported yet (their ends would have to be cut on the diagonal there). Draw the flat with a slit from each corner of the hole and Fold the flanges up, or end one short of the corner".to_string()
+                        } else {
+                            "two flanges at a corner of a hole run into each other when laid flat: end one short of the corner".to_string()
+                        }
                     }
                     Some(_) => match meets {
                         Meets::Into { overlap, .. } => format!(

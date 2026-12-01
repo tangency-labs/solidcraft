@@ -1027,7 +1027,7 @@ pub(super) fn preflight(s: &mut Session, params: &Value) -> Result<Value> {
 
 pub(super) fn start(s: &mut Session, params: &Value) -> Result<Value> {
     let p = prepare(s, params, "render.start", &solidcraft_render::job::CancelToken::default())?;
-    let status = s
+    let (status, replaced) = s
         .render_jobs
         .start_prepared(
             s.revision,
@@ -1036,25 +1036,34 @@ pub(super) fn start(s: &mut Session, params: &Value) -> Result<Value> {
             params.get("setup").and_then(Value::as_str).map(str::to_owned),
         )
         .map_err(job_error)?;
-    Ok(started("render.start", &status, &p.reply))
+    Ok(started("render.start", &status, &p.reply, &replaced))
 }
 
 /// What Render Image returns once its job is queued: the job's `status`, and for a runtime
 /// request the ignored controls of its preflight reply `checked`. The window's own preparation
 /// (`render_preparation`) returns it too.
-pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus, checked: &RenderChecked) -> Value {
+pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus, checked: &RenderChecked, replaced: &[JobId]) -> Value {
     let ignored_controls = match checked {
         RenderChecked::Runtime(runtime) => Some(runtime.ignored_controls.clone()),
         RenderChecked::Gpu(_) => None,
     };
     // The job is queued already, so this never fails: should the status ever not read as a
     // `JobState`, the reply is the status as the render crate gives it, as before the reply type.
-    let typed =
-        retyped(command, status).and_then(|state| super::typed_reply(command, RenderStarted { state, ignored_controls: ignored_controls.clone() }));
+    let typed = retyped(command, status).and_then(|state| {
+        super::typed_reply(
+            command,
+            RenderStarted { state, replaced: replaced.iter().copied().map(Job).collect(), ignored_controls: ignored_controls.clone() },
+        )
+    });
     typed.unwrap_or_else(|_| {
         let mut reply = json!(status);
-        if let (Some(out), Some(ignored)) = (reply.as_object_mut(), ignored_controls) {
-            out.insert("ignored_controls".into(), json!(ignored));
+        if let Some(out) = reply.as_object_mut() {
+            if let Some(ignored) = ignored_controls {
+                out.insert("ignored_controls".into(), json!(ignored));
+            }
+            if !replaced.is_empty() {
+                out.insert("replaced".into(), json!(replaced));
+            }
         }
         reply
     })
