@@ -1,11 +1,14 @@
 //! Manufacturing intent (#21070, RFC 0023): what the design says about how it is made, kept
 //! apart from the features and the geometry, so the model gains things (a floor over a hole that
 //! would print unsupported, later a thread callout or an insert bore) without gaining anything in
-//! its timeline or its B-rep. An export reads the intent of the design's *fabrication mode* and
-//! applies it to its own copy; a view can draw it. The same part can mean different things in
-//! different modes.
+//! its timeline or its B-rep. A design has *setups*: each names a process (none, FDM, CNC), what
+//! it is for (the whole design or one body) and the process's profile (for FDM the layer height,
+//! print direction, line width and minimum wall). One setup is active: the view draws its intent.
+//! File > Export always writes the nominal design; exporting *from a setup* applies that
+//! setup's intent to the export's own copy. The same part can mean different things in different
+//! processes.
 //!
-//! The document holds only data here: the mode, the settings of each mode, and the items. The
+//! The document holds only data here: the setups, the active one, and the items. The
 //! kinds of item (print bridges first) and the searches that find them live in the engine
 //! (`solidcraft_engine::intent`); an item names its kind by a string and its target by exact
 //! face names, so it follows edits that keep the face and says what became of it when they don't.
@@ -26,6 +29,21 @@ pub const DEFAULT_LAYER_HEIGHT: f64 = 0.2;
 pub const MIN_LAYER_HEIGHT: f64 = 0.01;
 /// The thickest layer height, in mm.
 pub const MAX_LAYER_HEIGHT: f64 = 5.0;
+/// The nozzle's line width a profile starts with, in mm.
+pub const DEFAULT_LINE_WIDTH: f64 = 0.45;
+/// The thinnest line width, in mm.
+pub const MIN_LINE_WIDTH: f64 = 0.05;
+/// The widest line width, in mm.
+pub const MAX_LINE_WIDTH: f64 = 5.0;
+/// The thinnest wall a profile starts with, in mm: an item that would leave a wall thinner than
+/// this is skipped in an export from the setup. 0 turns the check off.
+pub const DEFAULT_MIN_WALL: f64 = 0.8;
+/// The thickest minimum wall, in mm.
+pub const MAX_MIN_WALL: f64 = 100.0;
+/// Most setups a design keeps.
+pub const MAX_SETUPS: usize = 64;
+/// Longest setup name (characters).
+const MAX_SETUP_NAME_CHARS: usize = 128;
 /// Longest face, body or kind name a saved item may hold (characters).
 const MAX_NAME_CHARS: usize = 512;
 /// Most faces one item targets.
@@ -49,11 +67,19 @@ fn default_layer_height() -> f64 {
     DEFAULT_LAYER_HEIGHT
 }
 
-/// How the design is meant to be made. The mode picks which intent applies and shows.
+fn default_line_width() -> f64 {
+    DEFAULT_LINE_WIDTH
+}
+
+fn default_min_wall() -> f64 {
+    DEFAULT_MIN_WALL
+}
+
+/// The process a setup is for. It picks which intent applies and shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FabricationMode {
-    /// No process chosen: no intent applies, nothing is drawn, exports are as they always were.
+    /// No process chosen: no intent applies and nothing is drawn.
     #[default]
     None,
     /// Fused deposition printing (a layer height and a print direction).
@@ -86,7 +112,7 @@ impl FabricationMode {
     }
 }
 
-/// The settings of the FDM mode.
+/// The profile of an FDM setup (the process's settings).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FdmSettings {
     /// The direction the layers stack along (up when printing): any non-zero vector in design
@@ -96,11 +122,19 @@ pub struct FdmSettings {
     /// The thickness of a layer, in mm. Default 0.2.
     #[serde(default = "default_layer_height")]
     pub layer_height: f64,
+    /// The nozzle's line width, in mm: what a hole's size is measured in to choose a bridge's
+    /// style. Default 0.45.
+    #[serde(default = "default_line_width")]
+    pub line_width: f64,
+    /// The thinnest wall the print may keep, in mm: an intent item whose application would thin
+    /// a wall below it is skipped in an export from the setup. 0 turns the check off. Default 0.8.
+    #[serde(default = "default_min_wall")]
+    pub min_wall: f64,
 }
 
 impl Default for FdmSettings {
     fn default() -> Self {
-        Self { direction: default_direction(), layer_height: DEFAULT_LAYER_HEIGHT }
+        Self { direction: default_direction(), layer_height: DEFAULT_LAYER_HEIGHT, line_width: DEFAULT_LINE_WIDTH, min_wall: DEFAULT_MIN_WALL }
     }
 }
 
@@ -119,6 +153,19 @@ impl FdmSettings {
         }
         if !(MIN_LAYER_HEIGHT..=MAX_LAYER_HEIGHT).contains(&layer_height) {
             return Err(DocError::Invalid(format!("the layer height must be from {MIN_LAYER_HEIGHT} to {MAX_LAYER_HEIGHT} mm")));
+        }
+        Ok(())
+    }
+
+    /// Check the whole profile: [`FdmSettings::check`], a line width from [`MIN_LINE_WIDTH`] to
+    /// [`MAX_LINE_WIDTH`] and a minimum wall from 0 to [`MAX_MIN_WALL`].
+    pub fn validate(&self) -> Result<()> {
+        Self::check(self.direction, self.layer_height)?;
+        if !(MIN_LINE_WIDTH..=MAX_LINE_WIDTH).contains(&self.line_width) {
+            return Err(DocError::Invalid(format!("the line width must be from {MIN_LINE_WIDTH} to {MAX_LINE_WIDTH} mm")));
+        }
+        if !(0.0..=MAX_MIN_WALL).contains(&self.min_wall) {
+            return Err(DocError::Invalid(format!("the minimum wall must be from 0 to {MAX_MIN_WALL} mm")));
         }
         Ok(())
     }
@@ -213,16 +260,59 @@ pub struct IntentItem {
     pub visible: bool,
 }
 
+/// What a setup is for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SetupTarget {
+    /// The whole design.
+    #[default]
+    Design,
+    /// One body (its definition name): intent on other bodies is left out.
+    Body { body: String },
+}
+
+impl SetupTarget {
+    /// The setup is for the whole design.
+    pub fn is_design(&self) -> bool {
+        *self == Self::Design
+    }
+
+    /// Whether the body with this definition name is in the target.
+    pub fn includes(&self, body: &str) -> bool {
+        match self {
+            Self::Design => true,
+            Self::Body { body: only } => only == body,
+        }
+    }
+}
+
+/// One way the design is made: a process, what it covers and the process's profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntentSetup {
+    /// Stable within the design (`setup-1`).
+    pub id: String,
+    /// What the person calls it (`Prusa PLA`, `Mill`).
+    pub name: String,
+    /// The process: its intent applies and shows while this setup is active or exported from.
+    pub process: FabricationMode,
+    /// What it covers. Default the whole design.
+    #[serde(default, skip_serializing_if = "SetupTarget::is_design")]
+    pub target: SetupTarget,
+    /// The process settings (read for FDM).
+    #[serde(default, skip_serializing_if = "FdmSettings::is_default")]
+    pub profile: FdmSettings,
+}
+
 /// The manufacturing intent of a design.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ManufacturingIntent {
-    /// How the design is made now. Default none.
-    #[serde(default, skip_serializing_if = "FabricationMode::is_none")]
-    pub mode: FabricationMode,
-    /// The settings of the FDM mode.
-    #[serde(default, skip_serializing_if = "FdmSettings::is_default")]
-    pub fdm: FdmSettings,
-    /// The things the user chose, for any mode.
+    /// The ways the design is made. None by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setups: Vec<IntentSetup>,
+    /// The id of the setup the view shows and the Manufacturing window edits; none: no setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_setup: Option<String>,
+    /// The things the user chose, for any process.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<IntentItem>,
 }
@@ -233,10 +323,44 @@ impl ManufacturingIntent {
         *self == Self::default()
     }
 
-    /// The saved item of this kind held by this body's face, if any.
+    /// The saved item of this kind held by this body's face, if any. An item saved without a
+    /// body (an older design's migrated flag) is held by its face alone and matches any body.
     pub fn item(&self, kind: &str, body: &str, face: &str) -> Option<&IntentItem> {
-        self.items.iter().find(|x| x.kind == kind && x.target.body == body && x.target.faces.first().is_some_and(|f| f == face))
+        let held = |x: &&IntentItem| x.kind == kind && x.target.faces.first().is_some_and(|f| f == face);
+        self.items.iter().find(|x| held(x) && x.target.body == body).or_else(|| self.items.iter().find(|x| held(x) && x.target.body.is_empty()))
     }
+
+    /// The setup with this id, or else this name.
+    pub fn setup(&self, id_or_name: &str) -> Option<&IntentSetup> {
+        self.setups.iter().find(|s| s.id == id_or_name).or_else(|| self.setups.iter().find(|s| s.name == id_or_name))
+    }
+
+    /// The active setup.
+    pub fn active(&self) -> Option<&IntentSetup> {
+        self.active_setup.as_deref().and_then(|id| self.setups.iter().find(|s| s.id == id))
+    }
+}
+
+/// What [`Document::update_setup`] changes: each `Some` replaces that part of the setup.
+#[derive(Clone, Debug, Default)]
+pub struct SetupChange {
+    pub name: Option<String>,
+    pub process: Option<FabricationMode>,
+    pub target: Option<SetupTarget>,
+    pub profile: Option<FdmSettings>,
+}
+
+/// Check a setup's name, target and profile before they are kept.
+fn check_setup(name: &str, target: &SetupTarget, profile: &FdmSettings) -> Result<()> {
+    if name.trim().is_empty() || name.chars().count() > MAX_SETUP_NAME_CHARS {
+        return Err(DocError::Invalid(format!("a setup needs a name of 1 to {MAX_SETUP_NAME_CHARS} characters")));
+    }
+    if let SetupTarget::Body { body } = target
+        && (body.is_empty() || body.chars().count() > MAX_NAME_CHARS)
+    {
+        return Err(DocError::Invalid("a setup for a body needs the body's name".into()));
+    }
+    profile.validate()
 }
 
 /// What [`Document::set_intent_item`] should do with the item's value for one mode.
@@ -251,14 +375,86 @@ pub enum ValueChange {
 }
 
 impl Document {
-    /// The design's fabrication mode.
+    /// The process of the active setup (none when no setup is active).
     pub fn fabrication_mode(&self) -> FabricationMode {
-        self.manufacturing_intent.mode
+        self.manufacturing_intent.active().map_or(FabricationMode::None, |s| s.process)
     }
 
-    /// Choose how the design is made. Nothing else changes: the items are kept for every mode.
-    pub fn set_fabrication_mode(&mut self, mode: FabricationMode) {
-        self.manufacturing_intent.mode = mode;
+    /// The active setup.
+    pub fn active_setup(&self) -> Option<&IntentSetup> {
+        self.manufacturing_intent.active()
+    }
+
+    /// The profile of the active setup (the defaults when none is active).
+    pub fn intent_profile(&self) -> FdmSettings {
+        self.manufacturing_intent.active().map(|s| s.profile.clone()).unwrap_or_default()
+    }
+
+    /// Add a setup and return its id (`setup-<n>`, the first number unused). The first setup
+    /// added becomes the active one.
+    pub fn add_setup(&mut self, name: &str, process: FabricationMode, target: SetupTarget, profile: FdmSettings) -> Result<String> {
+        check_setup(name, &target, &profile)?;
+        let intent = &mut self.manufacturing_intent;
+        if intent.setups.len() >= MAX_SETUPS {
+            return Err(DocError::Invalid(format!("a design keeps at most {MAX_SETUPS} setups")));
+        }
+        if intent.setups.iter().any(|s| s.name == name) {
+            return Err(DocError::Invalid(format!("there is already a setup named `{name}`")));
+        }
+        let id = (1..).map(|n| format!("setup-{n}")).find(|id| intent.setups.iter().all(|s| s.id != *id)).unwrap_or_default();
+        intent.setups.push(IntentSetup { id: id.clone(), name: name.to_string(), process, target, profile });
+        if intent.active_setup.is_none() {
+            intent.active_setup = Some(id.clone());
+        }
+        Ok(id)
+    }
+
+    /// Change a setup (by id or name).
+    pub fn update_setup(&mut self, id_or_name: &str, change: SetupChange) -> Result<()> {
+        let intent = &mut self.manufacturing_intent;
+        let at = intent.setups.iter().position(|s| s.id == id_or_name).or_else(|| intent.setups.iter().position(|s| s.name == id_or_name));
+        let Some(i) = at else { return Err(DocError::Invalid(format!("no setup `{id_or_name}`"))) };
+        let was = intent.setups.get(i).cloned().ok_or_else(|| DocError::Invalid("no setup".into()))?;
+        let name = change.name.unwrap_or(was.name.clone());
+        let target = change.target.unwrap_or(was.target.clone());
+        let profile = change.profile.unwrap_or(was.profile.clone());
+        check_setup(&name, &target, &profile)?;
+        if intent.setups.iter().enumerate().any(|(k, s)| k != i && s.name == name) {
+            return Err(DocError::Invalid(format!("there is already a setup named `{name}`")));
+        }
+        if let Some(s) = intent.setups.get_mut(i) {
+            s.name = name;
+            s.process = change.process.unwrap_or(was.process);
+            s.target = target;
+            s.profile = profile;
+        }
+        Ok(())
+    }
+
+    /// Remove a setup (by id or name). The items stay: they belong to the design. When it was
+    /// the active setup, none is active.
+    pub fn remove_setup(&mut self, id_or_name: &str) -> Result<IntentSetup> {
+        let intent = &mut self.manufacturing_intent;
+        let at = intent.setups.iter().position(|s| s.id == id_or_name).or_else(|| intent.setups.iter().position(|s| s.name == id_or_name));
+        let Some(i) = at else { return Err(DocError::Invalid(format!("no setup `{id_or_name}`"))) };
+        let gone = intent.setups.remove(i);
+        if intent.active_setup.as_deref() == Some(gone.id.as_str()) {
+            intent.active_setup = None;
+        }
+        Ok(gone)
+    }
+
+    /// Make a setup (by id or name) the active one; `None` leaves none active.
+    pub fn set_active_setup(&mut self, id_or_name: Option<&str>) -> Result<()> {
+        let intent = &mut self.manufacturing_intent;
+        match id_or_name {
+            None => intent.active_setup = None,
+            Some(x) => {
+                let id = intent.setup(x).map(|s| s.id.clone()).ok_or_else(|| DocError::Invalid(format!("no setup `{x}`")))?;
+                intent.active_setup = Some(id);
+            }
+        }
+        Ok(())
     }
 
     /// Keep the user's choice for one item: `auto` without values, and visible, forgets it, anything else is
@@ -287,13 +483,20 @@ impl Document {
         }
         let items = &mut self.manufacturing_intent.items;
         let first = faces.first().map(String::as_str).unwrap_or_default();
-        let at = items.iter().position(|x| x.kind == kind && x.target.body == body && x.target.faces.first().is_some_and(|f| f == first));
+        let held = |x: &IntentItem| x.kind == kind && x.target.faces.first().is_some_and(|f| f == first);
+        let at =
+            items.iter().position(|x| held(x) && x.target.body == body).or_else(|| items.iter().position(|x| held(x) && x.target.body.is_empty()));
         match at {
             Some(i) => {
                 let mut forget = false;
                 if let Some(x) = items.get_mut(i) {
                     x.state = state;
                     x.target.faces = faces.to_vec();
+                    if x.target.body.is_empty() {
+                        // A body-less item (a migrated flag) is held by this body from now on.
+                        x.target.body = body.to_string();
+                        x.id = format!("{kind}:{body}:{first}");
+                    }
                     if let Some(v) = visible {
                         x.visible = v;
                     }

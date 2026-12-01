@@ -2514,11 +2514,11 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
             app.start("document.metadata");
         }
     }
-    // The fabrication mode and its settings: saved with the design (#21070).
+    // The design's setups and the active one: saved with the design (#21070).
     let manufacturing = format!(
         "{}: {}",
         solidcraft_ui_text::tr_by_id("ui.intent.manufacturing"),
-        solidcraft_ui_text::tr_by_id(&format!("ui.intent.mode_{}", app.session.doc.fabrication_mode().name()))
+        app.session.doc.active_setup().map_or_else(|| solidcraft_ui_text::tr_by_id("ui.intent.setup_none").to_string(), |s| s.name.clone())
     );
     if node_row(
         rows,

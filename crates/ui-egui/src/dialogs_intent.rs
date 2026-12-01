@@ -1,16 +1,17 @@
 //! Manufacturing intent in the app (#21070, RFC 0023). The Manufacturing Intent tool edits what a
 //! pick does to the item under it (the next of auto, off, on; or one of them), where the first
-//! kind is the print bridge. The design's fabrication mode and FDM settings are saved with the
-//! design and edited in Document Settings, Manufacturing (`manufacturing_settings`); whether the
-//! view shows the intent is a view toggle of the viewer toolbar (`intent_shown`, not saved).
+//! kind is the print bridge. The design's setups (a process and a profile each) and the active
+//! one are saved with the design and edited in Document Settings, Manufacturing
+//! (`manufacturing_settings`); whether the view shows the active setup's intent is a view toggle
+//! of the viewer toolbar (`intent_shown`, not saved).
 //!
-//! The view draws every visible item that applies in the design's mode as a host overlay
+//! The view draws every visible item that applies in the active setup as a host overlay
 //! whatever tool is open, with the toggle on, or while this tool is open: an active floor is a
 //! translucent green solid built into the viewport's scene (`scene`: its faces and a darker line
 //! along its edges, depth-tested against the model so the plate hides it where it is in front),
 //! and an item set to Off is a dashed ring outline (`overlay`). Nothing is added to the model:
 //! an overlay is no geometry, so it is never picked, snapped to, measured or sectioned, and an
-//! export adds the intent to its own copy. Each change is a command (`intent.set`), so it
+//! export from a setup adds the intent to its own copy (a plain export writes the nominal design). Each change is a command (`intent.set`), so it
 //! undoes.
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,7 +19,7 @@ use std::rc::Rc;
 use egui::{Painter, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::{FabricationMode, ManufacturingIntent};
+use solidcraft_engine::doc::ManufacturingIntent;
 use solidcraft_engine::intent::{Entry, OverlayShape, Overlays};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_theme::Tokens;
@@ -60,7 +61,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
         &[tr!(app, "ui.intent.next"), tr!(app, "ui.intent.auto"), tr!(app, "ui.intent.on"), tr!(app, "ui.intent.off")],
     );
     let mode = app.session.doc.fabrication_mode();
-    let shown_now = computed(app, mode);
+    let shown_now = computed(app);
     let overlays = &shown_now.overlays;
     let message = if mode.is_none() {
         tr!(app, "ui.intent.mode_is_none").to_string()
@@ -75,18 +76,17 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
 
 /// The commands OK runs: one `intent.set` for each pick.
 pub fn commands(app: &SolveApp, c: &Intent, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
-    let mode = app.session.doc.fabrication_mode();
     let mut out = Vec::new();
     let state = ["toggle", "auto", "on", "off"].get(c.state).copied().unwrap_or("toggle");
     for pick in crate::selection::items(inputs, 0) {
         let (Sel::Face { body, point, .. } | Sel::Edge { body, point, .. }) = pick else { continue };
-        out.push((COMMAND.to_string(), json!({"body": body, "point": [point.x, point.y, point.z], "state": state, "mode": mode.name()})));
+        out.push((COMMAND.to_string(), json!({"body": body, "point": [point.x, point.y, point.z], "state": state})));
     }
     Ok(out)
 }
 
-/// What the view and the Browser show, worked out again only when the model, the intent or the
-/// mode changes.
+/// What the view and the Browser show, worked out again only when the model or the intent (its
+/// setups, the active one and the items) changes.
 pub(crate) struct Computed {
     pub overlays: Overlays,
     pub entries: Vec<Entry>,
@@ -95,7 +95,6 @@ pub(crate) struct Computed {
 struct Cached {
     model: usize,
     intent: ManufacturingIntent,
-    mode: FabricationMode,
     computed: Rc<Computed>,
 }
 
@@ -103,28 +102,23 @@ thread_local! {
     static CACHE: RefCell<Option<Cached>> = const { RefCell::new(None) };
 }
 
-/// The intent of the design in `mode`: what the kinds find, and what is drawn.
-pub(crate) fn computed(app: &SolveApp, mode: FabricationMode) -> Rc<Computed> {
+/// The intent of the design's active setup: what the kinds find, and what is drawn.
+pub(crate) fn computed(app: &SolveApp) -> Rc<Computed> {
     let empty = || Rc::new(Computed { overlays: Overlays::default(), entries: Vec::new() });
     let Ok(world) = app.session.world_state() else { return empty() };
     let model = std::sync::Arc::as_ptr(&world) as usize;
     let intent = &app.session.doc.manufacturing_intent;
-    let hit = CACHE.with(|c| c.borrow().as_ref().filter(|c| c.model == model && c.mode == mode && c.intent == *intent).map(|c| c.computed.clone()));
+    let hit = CACHE.with(|c| c.borrow().as_ref().filter(|c| c.model == model && c.intent == *intent).map(|c| c.computed.clone()));
     if let Some(hit) = hit {
         return hit;
     }
     let doc = &*app.session.doc;
-    let entries = solidcraft_engine::intent::report(doc, &world, mode, None).unwrap_or_default();
-    let overlays = solidcraft_engine::intent::overlays_of(doc, &world, mode, &entries);
+    let Some(setup) = doc.active_setup() else { return empty() };
+    let entries = solidcraft_engine::intent::report(doc, &world, setup, None).unwrap_or_default();
+    let overlays = solidcraft_engine::intent::overlays_of(doc, &world, setup, &entries);
     let made = Rc::new(Computed { overlays, entries });
-    CACHE.with(|c| *c.borrow_mut() = Some(Cached { model, intent: intent.clone(), mode, computed: made.clone() }));
+    CACHE.with(|c| *c.borrow_mut() = Some(Cached { model, intent: intent.clone(), computed: made.clone() }));
     made
-}
-
-/// How many things an export applies now: the design's mode's active items.
-pub(crate) fn active(app: &SolveApp) -> usize {
-    let mode = app.session.doc.fabrication_mode();
-    if mode.is_none() { 0 } else { computed(app, mode).overlays.active }
 }
 
 /// The tool, when it is open.
@@ -141,7 +135,7 @@ pub(crate) fn shown(app: &SolveApp) -> bool {
 /// What the viewport's scene must be rebuilt for: whether the intent is drawn, and what.
 pub(crate) fn scene_key(app: &SolveApp) -> usize {
     let mode = app.session.doc.fabrication_mode();
-    if !shown(app) || mode.is_none() { 0 } else { Rc::as_ptr(&computed(app, mode)) as usize }
+    if !shown(app) || mode.is_none() { 0 } else { Rc::as_ptr(&computed(app)) as usize }
 }
 
 /// The active items as a translucent green solid in the viewport's scene: triangles of its top,
@@ -158,7 +152,7 @@ pub(crate) fn scene(app: &SolveApp, sc: &mut crate::gpu::GpuScene) {
     let t = Tokens::get();
     let fill = sc.color(crate::viewport::c4(t.intent_floor));
     let edge = sc.color(crate::viewport::c4(t.intent_floor_edge));
-    for item in computed(app, mode).overlays.items.iter().filter(|i| i.active) {
+    for item in computed(app).overlays.items.iter().filter(|i| i.active) {
         for shape in &item.shapes {
             match shape {
                 OverlayShape::Solid(solids) => {
@@ -200,7 +194,7 @@ pub(crate) fn overlay(app: &SolveApp, painter: &Painter, proj: &Proj) {
     }
     let t = Tokens::get();
     let at = |p: [f64; 3]| proj.to_screen(Vec3::new(p[0], p[1], p[2]));
-    for item in &computed(app, mode).overlays.items {
+    for item in &computed(app).overlays.items {
         for shape in &item.shapes {
             match shape {
                 OverlayShape::Polyline { points, closed } if !item.active => {

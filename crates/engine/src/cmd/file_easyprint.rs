@@ -37,17 +37,10 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
         return Err(bad(cmd, "select the bodies to send, or give `bodies`"));
     }
     let mut doc = s.doc.painted(&*s.world_state()?);
-    // The design's manufacturing intent is applied like a file export does, on this copy: a send
-    // is an export (print bridges in FDM mode go to the slicer too). Each added body is laid
-    // with the body it belongs to.
-    let added = crate::intent::apply_on_copy(&s.doc, &mut doc, &bodies, format, None).map_err(|e| bad(cmd, e))?;
-    let mut written = bodies.clone();
-    written.extend(added.names.iter().cloned());
-    let mut laid = super::print_face::lay_on_print_faces_with(s, &mut doc, &written, &[], &added.hosts);
-    laid.warnings.extend(added.warnings);
+    let mut laid = super::print_face::lay_on_print_faces(s, &mut doc, &bodies, &[]);
     // What meshing the bodies reported goes with the print-face warnings.
     let write = |format| {
-        solidcraft_io::export_with_parts_noted(&doc, &written, &[], format, &s.doc.name, &s.doc.metadata, solidcraft_io::MeshQuality::Standard, None)
+        solidcraft_io::export_with_parts_noted(&doc, &bodies, &[], format, &s.doc.name, &s.doc.metadata, solidcraft_io::MeshQuality::Standard, None)
     };
     let mut fell_back = false;
     let ((bytes, notes), ext) = match (format, write(format)) {
@@ -93,45 +86,4 @@ pub(super) fn open_in_easyprint(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({"file_name": name, "bytes": size, "format": ext, "stl_fallback": fell_back, "uploading": true});
     laid.report(&mut out);
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-    use solidcraft_io::Format;
-
-    use super::export_bodies;
-    use crate::Session;
-
-    /// A plate with a counterbore cut from below: its step at z = 4 would print unsupported.
-    fn plate() -> Session {
-        let mut s = Session::default();
-        for (id, p) in [
-            ("solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})),
-            (
-                "solid.hole",
-                json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4}),
-            ),
-        ] {
-            assert!(s.execute(id, &p).is_ok(), "{id}");
-        }
-        s
-    }
-
-    fn objects(s: &Session) -> usize {
-        let sent = export_bodies(s, "file.send_to_slicer", &["Plate".to_string()], Format::ThreeMf).map(|e| e.bytes).unwrap_or_default();
-        solidcraft_io::read_3mf(&sent).map(|(o, _)| o.len()).unwrap_or(0)
-    }
-
-    /// Send to App writes what a file export writes: the intent of the design's mode is applied
-    /// (print bridges in FDM mode), and nothing is added while the mode is none.
-    #[test]
-    fn a_send_applies_the_manufacturing_intent_like_a_file_export() {
-        let mut s = plate();
-        assert_eq!(objects(&s), 1, "mode none: the plate alone");
-        assert!(s.execute("intent.mode.set", &json!({"mode": "fdm"})).is_ok());
-        assert!(objects(&s) >= 2, "FDM: the plate and the bridge of its step");
-        assert!(s.execute("intent.mode.set", &json!({"mode": "cnc"})).is_ok());
-        assert_eq!(objects(&s), 1, "CNC: no print bridge");
-    }
 }

@@ -335,7 +335,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
-            "cb_diameter?, cb_depth? (from where the hole starts, as depth), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
+            "cb_diameter?, cb_depth? (from where the hole starts, as depth; a printing bridge under the counterbore is manufacturing intent, see intent.set); ",
             "cs_diameter?, cs_angle?; ",
             "far?: {type: counterbore, cb_diameter, cb_depth} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face); ",
             "thread?: \"M6\", \"1/4-20 UNC\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\" or \"1/4-18 NPT\" (cosmetic unless modeled); ",
@@ -5654,12 +5654,13 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         let e = req_expr(cmd, p, k)?;
         Ok(e)
     };
-    // Given but unreadable (`true`, a list, an empty text): refused, never a plain counterbore.
-    let bridge = match (expr(p, "bridge"), p.get("bridge")) {
-        (Some(b), _) => Some(b),
-        (None, None | Some(Value::Null)) => None,
-        (None, v) => return Err(bad(cmd, format!("`bridge` {}", expr_problem(v)))),
-    };
+    // The printing bridge is manufacturing intent now, not part of the hole: refused with where it went.
+    if !matches!(p.get("bridge"), None | Some(Value::Null)) {
+        return Err(bad(
+            cmd,
+            "`bridge` is manufacturing intent now, not part of the hole: add an FDM setup (intent.setup.add) and turn the hole's print bridge on with intent.set; exporting from the setup (intent.setup.export) adds the floor",
+        ));
+    }
     // A counterbore or countersink sized to the screw's head: `head` with `clearance`.
     let head = head_recess(s, cmd, p)?;
     let head_type = match &head {
@@ -5692,7 +5693,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 }
                 _ => (get("cb_diameter")?, get("cb_depth")?),
             };
-            solidcraft_doc::HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: expr(p, "tip_angle"), bridge: bridge.clone() }
+            solidcraft_doc::HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: expr(p, "tip_angle") }
         }
         "countersink" => solidcraft_doc::HoleKind::Countersink {
             // Sized to the screw's head unless given; a value given, even a bad one, is checked.
@@ -5710,11 +5711,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         },
         other => return Err(bad(cmd, format!("unknown hole type `{other}`"))),
     };
-    match (&kind, &bridge) {
-        (solidcraft_doc::HoleKind::Counterbore { .. }, Some(b)) => check_expr(s, b, Kind::Length, cmd, "bridge")?,
-        (_, Some(_)) => return Err(bad(cmd, "`bridge` needs `type: counterbore`")),
-        _ => {}
-    }
     let far = hole_far_seat(s, cmd, p, &kind)?;
     let to = match p.get("to") {
         Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`to` must be a point [x, y, z] on the face to drill to"))?),

@@ -1,59 +1,79 @@
 //! Manufacturing intent (#21070, RFC 0023): things the design says about how it is made, kept
-//! apart from the features, so no body ever changes. The design has a fabrication mode (none by
-//! default), settings for each mode, and items of registered kinds (print bridges first, see
-//! [`crate::intent`]). An export applies the active mode's intent to its own copy of the bodies;
-//! the view draws it as an overlay.
+//! apart from the features, so no body ever changes. The design has setups (a process, what it
+//! covers and the process's profile each; none by default), one of them active, and items of
+//! registered kinds (print bridges first, see [`crate::intent`]). The view draws the active
+//! setup's intent as an overlay. File > Export and every other export write the nominal design;
+//! exporting *from a setup* applies its intent to the export's own copy of the bodies.
 //!
-//! - `intent.mode.set`: the fabrication mode.
-//! - `intent.settings.set`: a mode's settings (FDM: print direction, layer height).
+//! - `intent.setup.add`, `intent.setup.set`, `intent.setup.remove`, `intent.setup.activate`: the setups.
+//! - `intent.setup.export`: the design prepared for a setup, in STL, 3MF or STEP.
 //! - `intent.list`: the items found now and the saved ones whose thing is gone (read-only).
 //! - `intent.detect`: the items found now (read-only).
-//! - `intent.set`: one item to auto, on or off, shown or hidden, with a value for a mode.
+//! - `intent.set`: one item to auto, on or off, shown or hidden, with a value for a process.
 
 use serde_json::Value;
-use solidcraft_doc::{FabricationMode, FdmSettings, IntentState, IntentValue, ModelState, ValueChange};
+use solidcraft_doc::{FabricationMode, FdmSettings, IntentSetup, IntentState, IntentValue, ModelState, SetupChange, SetupTarget, ValueChange};
 
 use super::CommandSpec;
 use crate::intent::{self, Entry};
 use crate::params::{bad, string_list};
-use crate::schema::intent::{FdmOut, IntentResult, ItemOut, ModeResult, SetResult};
+use crate::schema::intent::{IntentResult, ItemOut, LeftOut, SetResult, SetupExportResult, SetupOut, SetupResult};
 use crate::{EngineError, Result, Session};
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("intent.mode.set", "Fabrication Mode", crate::checked!("intent.mode.set", mode_set))
+    CommandSpec::new("intent.setup.add", "Add Manufacturing Setup", crate::checked!("intent.setup.add", setup_add))
         .icon("print_face")
-        .contract(&MODE_CONTRACT)
-        .output(crate::schema::output_schema_for::<ModeResult>)
-        .params("mode: none | fdm | cnc → {mode, fdm}: how the design is made. None (the default) applies no intent: exports are as they always were. FDM applies print bridges to STL and 3MF exports and shows them in the view; CNC has no kind yet. The items are kept for every mode. Saved in the design; the model never changes. Undoable"),
-    CommandSpec::new("intent.settings.set", "Fabrication Settings", crate::checked!("intent.settings.set", settings_set))
+        .contract(&SETUP_ADD_CONTRACT)
+        .output(crate::schema::output_schema_for::<SetupResult>)
+        .params("name; process: none | fdm | cnc; body?: name (the setup is for that body; default the whole design); direction?: [x, y, z] (FDM: the layers stack along it, up when printing; any non-zero length; default +Z); layer_height?: mm, 0.01 to 5 (FDM, default 0.2); line_width?: mm, 0.05 to 5 (FDM, default 0.45); min_wall?: mm, 0 to 100 (FDM, default 0.8; 0 is off); activate?: bool (default: only when no setup is active) → {setup, setups}: a way the design is made. A design can have several (a part printed and machined, two printers). The first becomes the active setup, which the view shows. File > Export always writes the nominal design; export from the setup with intent.setup.export. Saved in the design; the model never changes. Undoable"),
+    CommandSpec::new("intent.setup.set", "Change Manufacturing Setup", crate::checked!("intent.setup.set", setup_set))
         .icon("print_face")
-        .contract(&SETTINGS_CONTRACT)
-        .output(crate::schema::output_schema_for::<ModeResult>)
-        .params("mode?: fdm (default the design's mode, required while it is none); direction?: [x, y, z] (FDM: the layers stack along it, up when printing; any non-zero length; default +Z for a new design); layer_height?: mm, 0.01 to 5 (FDM, default 0.2) → {mode, fdm}: a mode's settings: the print direction and the thickness of the floors an export adds. Saved in the design. Undoable"),
+        .contract(&SETUP_SET_CONTRACT)
+        .output(crate::schema::output_schema_for::<SetupResult>)
+        .params("setup?: id or name (default the active one); name?; process?: none | fdm | cnc; body?: name, or \"\" for the whole design; direction?, layer_height?, line_width?, min_wall? (as intent.setup.add) → {setup, setups}: what is left out stays. Undoable"),
+    CommandSpec::new("intent.setup.remove", "Remove Manufacturing Setup", crate::checked!("intent.setup.remove", setup_remove))
+        .icon("print_face")
+        .contract(&SETUP_REMOVE_CONTRACT)
+        .output(crate::schema::output_schema_for::<SetupResult>)
+        .params("setup: id or name → {setup, setups}: the items stay, they belong to the design; when it was the active setup none is. Undoable"),
+    CommandSpec::new("intent.setup.activate", "Activate Manufacturing Setup", crate::checked!("intent.setup.activate", setup_activate))
+        .icon("print_face")
+        .contract(&SETUP_ACTIVATE_CONTRACT)
+        .output(crate::schema::output_schema_for::<SetupResult>)
+        .params("setup?: id or name (default none: no setup is active and no intent shows) → {setup?, setups}: the active setup is the one the \"Show manufacturing intent\" view toggle draws and intent.list, intent.detect and intent.set read by default. Undoable"),
+    CommandSpec::new("intent.setup.export", "Export from Setup", crate::checked!("intent.setup.export", setup_export))
+        .icon("print_face")
+        .noundo()
+        .contract(&SETUP_EXPORT_CONTRACT)
+        .output(crate::schema::output_schema_for::<SetupExportResult>)
+        .params("setup?: id or name (default the active one); path; format?: stl | stla | 3mf | step (default from the extension: .stl, .3mf, .step, .stp); bodies?: [names] (default the bodies the setup covers); export_anyway?: bool → {path, bytes, setup, applied, skipped: [{kind, body, target, reason}], detached: [...], warnings}: the nominal bodies with the setup's intent applied on the file's own copy, in any of these formats, STEP included (FDM: print bridges). The design and model never change. Items the kernel would not keep valid are left out alone (skipped, with the reason) and the rest applies; the profile's minimum wall is not checked yet because the kernel has no thickness check, and bridges only add material. A detached item (its face is gone) stops the export with an error naming each, unless export_anyway: true, which leaves them out and lists them in `detached`. File > Export and every other export write the design without any intent"),
     CommandSpec::new("intent.list", "List Manufacturing Intent", crate::checked!("intent.list", list))
         .icon("print_face")
         .noundo()
         .read_only()
         .contract(&LIST_CONTRACT)
         .output(crate::schema::output_schema_for::<IntentResult>)
-        .params("kind?: print_bridge; mode?: none | fdm | cnc (read the intent as this mode; default the design's) → {mode, fdm, items: [{kind, body, variant?, target, state: auto|on|off, visible, detected, active, at?, radius_mm?}], active}: everything the kinds find in the mode, with the user's choice for each, and the saved items whose thing is no longer found (detected: false, active: false: the face is gone, or no longer needs it). Read-only"),
+        .params("kind?: print_bridge; setup?: id or name (read the intent as this setup; default the active one) → {setup?, process, setups, items: [{kind, body, variant?, target, state: auto|on|off, visible, detected, active, at?, radius_mm?}], active}: everything the kinds find in the mode, with the user's choice for each, and the saved items whose thing is no longer found (detected: false, active: false: the face is gone, or no longer needs it). Read-only"),
     CommandSpec::new("intent.detect", "Find Manufacturing Intent", crate::checked!("intent.detect", detect))
         .icon("print_face")
         .noundo()
         .read_only()
         .contract(&DETECT_CONTRACT)
         .output(crate::schema::output_schema_for::<IntentResult>)
-        .params("bodies?: name | [names] (default every solid body); kind?: print_bridge; mode?: none | fdm | cnc (default the design's) → as intent.list, only what the rules find now, on the exact geometry. Print bridge: a planar step facing down with a smaller hole continuing upward from it (a counterbore printed upside down, a hole opening onto a ledge above), and the round roof of a horizontal hole, along the print direction; each held by the persistent name of its hole wall (the first of target). Read-only"),
+        .params("bodies?: name | [names] (default every solid body); kind?: print_bridge; setup?: id or name (default the active one) → as intent.list, only what the rules find now, on the exact geometry. Print bridge: a planar step facing down with a smaller hole continuing upward from it (a counterbore printed upside down, a hole opening onto a ledge above), and the round roof of a horizontal hole, along the print direction; each held by the persistent name of its hole wall (the first of target). Read-only"),
     CommandSpec::new("intent.set", "Manufacturing Intent", crate::checked!("intent.set", set))
         .icon("print_face")
         .at("SOLID", "INSPECT")
         .contract(&SET_CONTRACT)
         .output(crate::schema::output_schema_for::<SetResult>)
-        .params("body; kind?: print_bridge (default the first kind that finds something there); face?: the item's first face by persistent name | point?: [x, y, z] on one of its faces or the edge between them, in mm; state?: auto | on | off | toggle (default toggle: auto, off, on, auto); visible?: bool (the item's eye in the view, apart from state); value?: {mode, number? | text? | flag?} (for kinds that take one; none of the three forgets it); mode?: read the intent as this mode (default the design's) → {item}: auto follows the search, on applies wherever the search finds the thing, off never applies. On where no rule finds anything is allowed at a picked circular edge (point on it): the floor uses that circle, with a warning in param_warnings (the item is then `detected: false`, variant `picked`); anywhere else it is refused, nothing is guessed. A print bridge's value, in the fdm mode, is its style as text: `floor` (one whole layer across the hole, drilled out) or `criss_cross` (no drilling: two layers over the counterbore, the first its outline less a slot as wide as the hole, the second the outline less a square the hole's diameter across); the default is criss_cross for a hole at least two 0.45 mm line widths across, else floor. A floor fills whole layers: it starts at the step plane and its top snaps up to the next multiple of the layer height from the body's lowest point along the print direction. Saved in the design as manufacturing intent, held by the exact face name so it follows edits that keep the face. The body's shape never changes. Undoable"),
+        .params("body; kind?: print_bridge (default the first kind that finds something there); face?: the item's first face by persistent name | point?: [x, y, z] on one of its faces or the edge between them, in mm; state?: auto | on | off | toggle (default toggle: auto, off, on, auto); visible?: bool (the item's eye in the view, apart from state); value?: {mode, number? | text? | flag?} (for kinds that take one; none of the three forgets it); setup?: read the intent as this setup (id or name; default the active one, required: an item is read in a process) → {item}: auto follows the search, on applies wherever the search finds the thing, off never applies. On where no rule finds anything is allowed at a picked circular edge (point on it): the floor uses that circle, with a warning in param_warnings (the item is then `detected: false`, variant `picked`); anywhere else it is refused, nothing is guessed. A print bridge's value, in the fdm mode, is its style as text: `floor` (one whole layer across the hole, drilled out) or `criss_cross` (no drilling: two layers over the counterbore, the first its outline less a slot as wide as the hole, the second the outline less a square the hole's diameter across); the default is criss_cross for a hole at least two 0.45 mm line widths across, else floor. A floor fills whole layers: it starts at the step plane and its top snaps up to the next multiple of the layer height from the body's lowest point along the print direction. Saved in the design as manufacturing intent, held by the exact face name so it follows edits that keep the face. The body's shape never changes. Undoable"),
 ];
 
-const MODE_CONTRACT: crate::schema::TypedContract<crate::schema::intent::ModeSetParams> = crate::schema::TypedContract::new();
-const SETTINGS_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SettingsSetParams> = crate::schema::TypedContract::new();
+const SETUP_ADD_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetupAddParams> = crate::schema::TypedContract::new();
+const SETUP_SET_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetupSetParams> = crate::schema::TypedContract::new();
+const SETUP_REMOVE_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetupRemoveParams> = crate::schema::TypedContract::new();
+const SETUP_ACTIVATE_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetupActivateParams> = crate::schema::TypedContract::new();
+const SETUP_EXPORT_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetupExportParams> = crate::schema::TypedContract::new();
 const LIST_CONTRACT: crate::schema::TypedContract<crate::schema::intent::ListParams> = crate::schema::TypedContract::new();
 const DETECT_CONTRACT: crate::schema::TypedContract<crate::schema::intent::DetectParams> = crate::schema::TypedContract::new();
 const SET_CONTRACT: crate::schema::TypedContract<crate::schema::intent::SetParams> = crate::schema::TypedContract::new();
@@ -82,9 +102,37 @@ fn kind_arg(cmd: &str, p: &Value) -> Result<Option<String>> {
     }
 }
 
-fn fdm_out(s: &Session) -> FdmOut {
-    let fdm = &s.doc.manufacturing_intent.fdm;
-    FdmOut { direction: fdm.direction, layer_height: fdm.layer_height }
+fn setup_out(doc: &solidcraft_doc::Document, x: &IntentSetup) -> SetupOut {
+    SetupOut {
+        id: x.id.clone(),
+        name: x.name.clone(),
+        process: x.process.name().to_string(),
+        body: match &x.target {
+            SetupTarget::Design => None,
+            SetupTarget::Body { body } => Some(body.clone()),
+        },
+        direction: x.profile.direction,
+        layer_height: x.profile.layer_height,
+        line_width: x.profile.line_width,
+        min_wall: x.profile.min_wall,
+        active: doc.manufacturing_intent.active_setup.as_deref() == Some(x.id.as_str()),
+    }
+}
+
+fn setups_out(doc: &solidcraft_doc::Document) -> Vec<SetupOut> {
+    doc.manufacturing_intent.setups.iter().map(|x| setup_out(doc, x)).collect()
+}
+
+/// The setup a call names (`setup`: id or name), else the active one; `None` when neither.
+fn setup_arg(cmd: &str, s: &Session, p: &Value) -> Result<Option<IntentSetup>> {
+    match p.get("setup") {
+        None | Some(Value::Null) => Ok(s.doc.active_setup().cloned()),
+        Some(Value::String(x)) => s.doc.manufacturing_intent.setup(x).cloned().map(Some).ok_or_else(|| {
+            let known: Vec<&str> = s.doc.manufacturing_intent.setups.iter().map(|x| x.name.as_str()).collect();
+            bad(cmd, format!("no setup `{x}` (the design has: {})", if known.is_empty() { "none".to_string() } else { known.join(", ") }))
+        }),
+        Some(_) => Err(bad(cmd, "`setup` must be a setup's id or name")),
+    }
 }
 
 fn item(e: &Entry) -> ItemOut {
@@ -102,69 +150,233 @@ fn item(e: &Entry) -> ItemOut {
     }
 }
 
-fn result(s: &Session, mode: FabricationMode, found: &[Entry]) -> IntentResult {
+fn result(s: &Session, setup: Option<&IntentSetup>, found: &[Entry]) -> IntentResult {
     IntentResult {
-        mode: mode.name().to_string(),
-        fdm: fdm_out(s),
+        setup: setup.map(|x| x.id.clone()),
+        process: setup.map_or(FabricationMode::None, |x| x.process).name().to_string(),
+        setups: setups_out(&s.doc),
         items: found.iter().map(item).collect(),
         active: found.iter().filter(|f| f.active).count(),
         param_warnings: Vec::new(),
     }
 }
 
-fn report(s: &Session, cmd: &str, state: &ModelState, mode: FabricationMode, kind: Option<&str>) -> Result<Vec<Entry>> {
-    intent::report(&s.doc, state, mode, kind).map_err(|e| bad(cmd, e))
-}
-
-fn mode_set(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "intent.mode.set";
-    let mode = mode_arg(cmd, p, "mode")?.ok_or_else(|| bad(cmd, "give `mode`: none, fdm or cnc"))?;
-    s.doc_mut().set_fabrication_mode(mode);
-    reply(ModeResult { mode: mode.name().to_string(), fdm: fdm_out(s), param_warnings: Vec::new() })
-}
-
-fn settings_set(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "intent.settings.set";
-    let mode = match mode_arg(cmd, p, "mode")? {
-        Some(m) => m,
-        None if s.doc.fabrication_mode().is_none() => return Err(bad(cmd, "the design's mode is none: give `mode` (fdm)")),
-        None => s.doc.fabrication_mode(),
-    };
-    if mode != FabricationMode::Fdm {
-        return Err(bad(cmd, format!("the {} mode has no settings", mode.name())));
+fn report(s: &Session, cmd: &str, state: &ModelState, setup: Option<&IntentSetup>, kind: Option<&str>) -> Result<Vec<Entry>> {
+    match setup {
+        Some(x) => intent::report(&s.doc, state, x, kind).map_err(|e| bad(cmd, e)),
+        None => Ok(Vec::new()),
     }
-    let direction = match p.get("direction") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let d = crate::params::vec3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z] of numbers"))?;
-            Some([d.x, d.y, d.z])
+}
+
+fn profile_args(cmd: &str, p: &Value, was: &FdmSettings) -> Result<FdmSettings> {
+    let number = |key: &str, now: f64| -> Result<f64> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(now),
+            Some(v) => v.as_f64().and_then(crate::params::finite).ok_or_else(|| bad(cmd, format!("`{key}` must be a number of mm"))),
         }
     };
-    let layer = match p.get("layer_height") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_f64().and_then(crate::params::finite).ok_or_else(|| bad(cmd, "`layer_height` must be a number of mm"))?),
+    let direction = match p.get("direction") {
+        None | Some(Value::Null) => was.direction,
+        Some(v) => {
+            let d = crate::params::vec3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z] of numbers"))?;
+            [d.x, d.y, d.z]
+        }
     };
-    let was = s.doc.manufacturing_intent.fdm.clone();
-    let (direction, layer) = (direction.unwrap_or(was.direction), layer.unwrap_or(was.layer_height));
-    FdmSettings::check(direction, layer).map_err(|e| bad(cmd, e.to_string()))?;
-    let fdm = &mut s.doc_mut().manufacturing_intent.fdm;
-    fdm.direction = direction;
-    fdm.layer_height = layer;
-    reply(ModeResult { mode: s.doc.fabrication_mode().name().to_string(), fdm: fdm_out(s), param_warnings: Vec::new() })
+    let profile = FdmSettings {
+        direction,
+        layer_height: number("layer_height", was.layer_height)?,
+        line_width: number("line_width", was.line_width)?,
+        min_wall: number("min_wall", was.min_wall)?,
+    };
+    profile.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(profile)
+}
+
+fn body_target(cmd: &str, s: &Session, name: &str) -> Result<SetupTarget> {
+    if name.is_empty() {
+        return Ok(SetupTarget::Design);
+    }
+    let world = s.world_state()?;
+    let body = world.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+    Ok(SetupTarget::Body { body: body.definition_name().to_string() })
+}
+
+fn setup_reply(s: &Session, id: Option<&str>) -> Result<Value> {
+    let setup = id.and_then(|id| s.doc.manufacturing_intent.setup(id)).map(|x| setup_out(&s.doc, x));
+    reply(SetupResult { setup, setups: setups_out(&s.doc), param_warnings: Vec::new() })
+}
+
+fn setup_add(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "intent.setup.add";
+    let name = crate::params::str_(p, "name").ok_or_else(|| bad(cmd, "give `name`"))?.to_string();
+    let process = mode_arg(cmd, p, "process")?.ok_or_else(|| bad(cmd, "give `process`: none, fdm or cnc"))?;
+    let target = match crate::params::str_(p, "body") {
+        Some(b) => body_target(cmd, s, b)?,
+        None => SetupTarget::Design,
+    };
+    let profile = profile_args(cmd, p, &FdmSettings::default())?;
+    let activate = match p.get("activate") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "`activate` must be true or false")),
+    };
+    let had_active = s.doc.manufacturing_intent.active().is_some();
+    let id = s.doc_mut().add_setup(&name, process, target, profile).map_err(|e| bad(cmd, e.to_string()))?;
+    match activate {
+        Some(true) => s.doc_mut().set_active_setup(Some(&id)).map_err(|e| bad(cmd, e.to_string()))?,
+        // The first setup is active by itself; asked not to, it is left inactive.
+        Some(false) if !had_active => s.doc_mut().set_active_setup(None).map_err(|e| bad(cmd, e.to_string()))?,
+        _ => {}
+    }
+    setup_reply(s, Some(&id))
+}
+
+fn setup_set(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "intent.setup.set";
+    let Some(was) = setup_arg(cmd, s, p)? else { return Err(bad(cmd, "the design has no active setup: give `setup`")) };
+    let process = mode_arg(cmd, p, "process")?;
+    let target = match crate::params::str_(p, "body") {
+        Some(b) => Some(body_target(cmd, s, b)?),
+        None => None,
+    };
+    let profile = profile_args(cmd, p, &was.profile)?;
+    let name = crate::params::str_(p, "name").map(str::to_string);
+    let change = SetupChange { name, process, target, profile: Some(profile) };
+    s.doc_mut().update_setup(&was.id, change).map_err(|e| bad(cmd, e.to_string()))?;
+    setup_reply(s, Some(&was.id))
+}
+
+fn setup_remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "intent.setup.remove";
+    let x = crate::params::str_(p, "setup").ok_or_else(|| bad(cmd, "give `setup`"))?;
+    let gone = s.doc_mut().remove_setup(x).map_err(|e| bad(cmd, e.to_string()))?;
+    let mut out = setups_out(&s.doc);
+    out.retain(|o| o.id != gone.id);
+    reply(SetupResult { setup: Some(setup_out(&s.doc, &gone)), setups: out, param_warnings: Vec::new() })
+}
+
+fn setup_activate(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "intent.setup.activate";
+    let which = match p.get("setup") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(x)) => Some(x.as_str()),
+        Some(_) => return Err(bad(cmd, "`setup` must be a setup's id or name")),
+    };
+    s.doc_mut().set_active_setup(which).map_err(|e| bad(cmd, e.to_string()))?;
+    let id = s.doc.manufacturing_intent.active_setup.clone();
+    setup_reply(s, id.as_deref())
+}
+
+fn left_out(kind: &str, body: &str, target: &[String], reason: &str) -> LeftOut {
+    LeftOut { kind: kind.to_string(), body: body.to_string(), target: target.to_vec(), reason: reason.to_string() }
+}
+
+fn setup_export(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_io::Format;
+    let cmd = "intent.setup.export";
+    let path = crate::params::str_(p, "path").ok_or_else(|| bad(cmd, "give `path`"))?.to_string();
+    let Some(setup) = setup_arg(cmd, s, p)? else { return Err(bad(cmd, "the design has no active setup: give `setup`")) };
+    let format = match p.get("format") {
+        None | Some(Value::Null) => {
+            let ext = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            match ext.as_str() {
+                "stl" => Format::StlBinary,
+                "3mf" => Format::ThreeMf,
+                "step" | "stp" => Format::Step,
+                _ => return Err(bad(cmd, "give `format` (stl, stla, 3mf or step) or a path ending in .stl, .3mf, .step or .stp")),
+            }
+        }
+        Some(Value::String(f)) => match f.as_str() {
+            "stl" => Format::StlBinary,
+            "stla" => Format::StlAscii,
+            "3mf" => Format::ThreeMf,
+            "step" => Format::Step,
+            _ => return Err(bad(cmd, "`format` must be stl, stla, 3mf or step")),
+        },
+        Some(_) => return Err(bad(cmd, "`format` must be stl, stla, 3mf or step")),
+    };
+    let anyway = match p.get("export_anyway") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`export_anyway` must be true or false")),
+    };
+    let named = string_list(cmd, p, "bodies")?;
+    let world = s.world_state()?;
+    for name in &named {
+        if world.body(name).is_none() {
+            return Err(bad(cmd, format!("no body `{name}`")));
+        }
+    }
+    // The bodies the setup covers (and that were asked for), as the model shows them.
+    let covered: Vec<String> = world
+        .bodies
+        .iter()
+        .filter(|b| setup.target.includes(b.definition_name()) && (named.is_empty() || named.contains(&b.name)))
+        .map(|b| b.name.clone())
+        .collect();
+    if covered.is_empty() {
+        return Err(bad(cmd, "the setup covers none of the bodies asked for"));
+    }
+    let entries = intent::report(&s.doc, &world, &setup, None).map_err(|e| bad(cmd, e))?;
+    let detached: Vec<LeftOut> = intent::detached(&entries)
+        .into_iter()
+        .map(|e| left_out(&e.kind, &e.body, &e.target, "the item's face is gone: no rule finds its thing any more"))
+        .collect();
+    if !detached.is_empty() && !anyway {
+        let names: Vec<String> =
+            detached.iter().map(|d| format!("`{}` at `{}` on `{}`", d.kind, d.target.first().map_or("", String::as_str), d.body)).collect();
+        return Err(bad(
+            cmd,
+            format!(
+                "nothing was written: {} detached item(s) no longer find their face: {}; pass export_anyway: true to write the file without them",
+                names.len(),
+                names.join(", ")
+            ),
+        ));
+    }
+    solidcraft_io::vfs::check(&path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let mut state = s.doc.painted(&world);
+    let added = intent::apply_on_copy(&s.doc, &mut state, &covered, format, &setup).map_err(|e| bad(cmd, e))?;
+    let mut listed = covered.clone();
+    listed.extend(added.names.iter().cloned());
+    let name = std::path::Path::new(&path)
+        .file_stem()
+        .map(|x| x.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("{} ({})", s.doc.name, setup.name));
+    let (bytes, notes) =
+        solidcraft_io::export_with_parts_noted(&state, &listed, &[], format, &name, &s.doc.metadata, solidcraft_io::MeshQuality::Standard, None)?;
+    solidcraft_io::vfs::write(&path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let mut warnings = added.warnings.clone();
+    warnings.extend(notes);
+    if format == Format::Step && !s.doc.occurrences.is_empty() {
+        warnings.push("the design has components: the file holds the bodies as placed, not the assembly".to_string());
+    }
+    let applied =
+        entries.iter().filter(|e| e.active && e.suggestion.is_some() && covered.contains(&e.instance)).count().saturating_sub(added.skipped.len());
+    reply(SetupExportResult {
+        path,
+        bytes: bytes.len(),
+        setup: setup.id,
+        applied,
+        skipped: added.skipped.iter().map(|k| left_out(&k.kind, &k.body, &k.target, &k.reason)).collect(),
+        detached,
+        warnings,
+        param_warnings: Vec::new(),
+    })
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "intent.list";
-    let mode = mode_arg(cmd, p, "mode")?.unwrap_or(s.doc.fabrication_mode());
+    let setup = setup_arg(cmd, s, p)?;
     let kind = kind_arg(cmd, p)?;
     let world = s.world_state()?;
-    let found = report(s, cmd, &world, mode, kind.as_deref())?;
-    reply(result(s, mode, &found))
+    let found = report(s, cmd, &world, setup.as_ref(), kind.as_deref())?;
+    reply(result(s, setup.as_ref(), &found))
 }
 
 fn detect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "intent.detect";
-    let mode = mode_arg(cmd, p, "mode")?.unwrap_or(s.doc.fabrication_mode());
+    let setup = setup_arg(cmd, s, p)?;
     let kind = kind_arg(cmd, p)?;
     let names = string_list(cmd, p, "bodies")?;
     let world = s.world_state()?;
@@ -173,11 +385,11 @@ fn detect(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("no body `{name}`")));
         }
     }
-    let found: Vec<Entry> = report(s, cmd, &world, mode, kind.as_deref())?
+    let found: Vec<Entry> = report(s, cmd, &world, setup.as_ref(), kind.as_deref())?
         .into_iter()
         .filter(|f| f.detected && (names.is_empty() || names.contains(&f.instance)))
         .collect();
-    reply(result(s, mode, &found))
+    reply(result(s, setup.as_ref(), &found))
 }
 
 /// The value change `value` asks for, for kind `kind` (which says the modes it takes one in).
@@ -220,12 +432,15 @@ fn value_change(cmd: &str, p: &Value, kind: &str) -> Result<ValueChange> {
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "intent.set";
     let name = crate::params::str_(p, "body").ok_or_else(|| bad(cmd, "give `body`"))?;
-    let mode = mode_arg(cmd, p, "mode")?.unwrap_or(s.doc.fabrication_mode());
+    let Some(setup) = setup_arg(cmd, s, p)? else {
+        return Err(bad(cmd, "the design has no active setup, so no kind has anything to say: add one with intent.setup.add, or pass `setup`"));
+    };
+    let mode = setup.process;
     let kind = kind_arg(cmd, p)?;
     let world = s.world_state()?;
     let body = world.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
     let key = body.definition_name().to_string();
-    let found = report(s, cmd, &world, mode, kind.as_deref())?;
+    let found = report(s, cmd, &world, Some(&setup), kind.as_deref())?;
     let face = crate::params::str_(p, "face");
     let at = match p.get("point") {
         None | Some(Value::Null) => None,
@@ -248,7 +463,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     // build it from the pick, as print bridges do from a circular edge), and says so.
     let picked = match (target, at) {
         (None, Some(point)) if wants_on => {
-            let cx = intent::Ctx { doc: &s.doc, state: &world, mode };
+            let cx = intent::Ctx::of(&s.doc, &world, &setup);
             let faces =
                 intent::kinds().into_iter().filter(|k| kind.as_deref().is_none_or(|id| id == k.id()) && k.modes().contains(&mode)).find_map(|k| {
                     let faces = k.pick_edge(&cx, body, [point.x, point.y, point.z])?;
@@ -263,7 +478,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if target.is_none() && picked.is_none() {
         let why = if mode.is_none() {
-            "the design's fabrication mode is none, so no kind has anything to say: set a mode with intent.mode.set, or pass `mode`"
+            ""
         } else if wants_on {
             "no rule of any kind finds anything at that face in this mode, and the pick is not on a circular edge to use"
         } else {
@@ -284,7 +499,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     // A saved choice for a thing the search no longer finds can be turned on only where the kind
     // can build it again from what it holds (a picked circle).
     if next == IntentState::On && target.is_some_and(|t| t.suggestion.is_none()) {
-        let cx = intent::Ctx { doc: &s.doc, state: &world, mode };
+        let cx = intent::Ctx::of(&s.doc, &world, &setup);
         let rebuilt =
             intent::kind(&kind_id).zip(world.bodies.iter().find(|b| b.definition_name() == key)).and_then(|(k, b)| k.restore(&cx, b, &faces));
         if rebuilt.is_none() {
@@ -306,7 +521,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let first = faces.first().cloned().unwrap_or_default();
     s.doc_mut().set_intent_item(&kind_id, &key, &faces, next, change, visible).map_err(|e| bad(cmd, e.to_string()))?;
     let world = s.world_state()?;
-    let now = report(s, cmd, &world, mode, Some(&kind_id))?;
+    let now = report(s, cmd, &world, Some(&setup), Some(&kind_id))?;
     let out =
         now.iter().find(|f| f.body == key && f.target.first().is_some_and(|t| *t == first)).map(item).ok_or_else(|| bad(cmd, "the item is gone"))?;
     reply(SetResult { item: out, param_warnings: warnings })

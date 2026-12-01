@@ -1,12 +1,13 @@
 //! Manufacturing intent (#21070, RFC 0023): things the design says about how it is made that
-//! the model does not hold. The design keeps the fabrication mode, each mode's settings and the
-//! user's choices ([`solidcraft_doc::ManufacturingIntent`]); this module holds what finds and
-//! applies them. Nothing here ever enters the timeline or changes a B-rep:
+//! the model does not hold. The design keeps its setups (a process, a target and a profile
+//! each), the active one and the user's choices ([`solidcraft_doc::ManufacturingIntent`]); this
+//! module holds what finds and applies them. Nothing here ever enters the timeline or changes a
+//! B-rep:
 //!
 //! - **detect**: each kind searches the exact model for the things its rules find;
 //! - **overlay**: the same things as shapes the host draws over the model;
-//! - **apply on a copy**: an export hands the kinds its own copy of the bodies, and they add to
-//!   it what the active mode's intent says.
+//! - **apply on a copy**: an export *from a setup* hands the kinds its own copy of the bodies,
+//!   and they add to it what that setup's intent says. A plain export applies nothing.
 //!
 //! # Kinds
 //!
@@ -28,7 +29,7 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use solidcraft_doc::{Document, FabricationMode, IntentState, IntentValue, ModelBody, ModelState};
+use solidcraft_doc::{Document, FabricationMode, FdmSettings, IntentSetup, IntentState, IntentValue, ModelBody, ModelState};
 use solidcraft_io::Format;
 
 pub mod print_bridge;
@@ -36,12 +37,20 @@ pub mod print_bridge;
 #[path = "tests.rs"]
 mod tests;
 
-/// What a kind sees while it searches or draws: the design, its evaluated bodies, and the mode
-/// the intent is read for.
+/// What a kind sees while it searches or draws: the design, its evaluated bodies, and the
+/// setup the intent is read for (its process and its profile).
 pub struct Ctx<'a> {
     pub doc: &'a Document,
     pub state: &'a ModelState,
     pub mode: FabricationMode,
+    pub profile: &'a FdmSettings,
+}
+
+impl<'a> Ctx<'a> {
+    /// The context of `setup`.
+    pub fn of(doc: &'a Document, state: &'a ModelState, setup: &'a IntentSetup) -> Self {
+        Self { doc, state, mode: setup.process, profile: &setup.profile }
+    }
 }
 
 /// One thing a kind's search found.
@@ -139,6 +148,17 @@ pub struct Overlays {
     pub active: usize,
 }
 
+/// An item an export from a setup did not apply, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    pub kind: String,
+    /// The body as the model shows it.
+    pub body: String,
+    /// The item's faces by persistent name.
+    pub target: Vec<String>,
+    pub reason: String,
+}
+
 /// What an export added to its own copy of the model, and what it left out.
 #[derive(Debug, Default)]
 pub struct Added {
@@ -149,6 +169,9 @@ pub struct Added {
     pub hosts: Vec<(String, String)>,
     /// What was left out and why.
     pub warnings: Vec<String>,
+    /// The items that were refused one by one (the body would not stay valid, a wall would
+    /// become too thin); the rest of the setup applied.
+    pub skipped: Vec<Skipped>,
 }
 
 /// The export's own copy of the model, which kinds add to. The design is not touched.
@@ -158,20 +181,49 @@ pub struct ExportCopy<'a> {
 }
 
 impl ExportCopy<'_> {
-    /// Add a body to the copy, named `<base> <n>` (the next number for that base), belonging to
-    /// the body shown as `host`.
-    pub fn add_body(&mut self, host: &str, base: &str, body: solidcraft_kernel::Body) {
-        let n = self.added.names.iter().filter(|x| x.starts_with(base)).count() + 1;
-        let name = format!("{base} {n}");
+    /// Add the bodies of one item to the copy, each named `<base> <n>` (the next number for that
+    /// base), belonging to the body shown as `host`. The item is refused as a whole, with nothing
+    /// added, when the kernel says the body would not stay valid with them: each one is united
+    /// with the host on the side and the result must pass the kernel's validity check.
+    ///
+    /// # Errors
+    /// Why the item is refused.
+    pub fn add_bodies(&mut self, host: &str, base: &str, bodies: Vec<solidcraft_kernel::Body>) -> Result<(), String> {
+        if let Some(h) = self.state.bodies.iter().find(|b| b.name == host).filter(|b| !b.body.is_mesh()) {
+            for body in &bodies {
+                match solidcraft_kernel::boolean(&h.body, body, solidcraft_kernel::BoolOp::Union) {
+                    Ok(Some(united)) => {
+                        let wrong = united.validity();
+                        if let Some(first) = wrong.first() {
+                            return Err(format!("`{host}` would not be a valid solid with it: {first}"));
+                        }
+                    }
+                    Ok(None) => return Err(format!("`{host}` would be empty with it")),
+                    Err(e) => return Err(format!("`{host}` would not be a valid solid with it: {e}")),
+                }
+            }
+        }
         let feature = self.state.bodies.iter().find(|b| b.name == host).map_or(0, |b| b.feature);
-        self.state.bodies.push(ModelBody::new(name.clone(), body, feature));
-        self.added.hosts.push((name.clone(), host.to_string()));
-        self.added.names.push(name);
+        for body in bodies {
+            let n = self.added.names.iter().filter(|x| x.starts_with(base)).count() + 1;
+            let name = format!("{base} {n}");
+            self.state.bodies.push(ModelBody::new(name.clone(), body, feature));
+            self.added.hosts.push((name.clone(), host.to_string()));
+            self.added.names.push(name);
+        }
+        Ok(())
     }
 
     /// Say what was left out.
     pub fn warn(&mut self, text: String) {
         self.added.warnings.push(text);
+    }
+
+    /// Say that an item was refused, and why: it is in `skipped` and in the warnings.
+    pub fn skip(&mut self, kind: &str, entry: &Entry, reason: String) {
+        let wall = entry.target.first().map_or("", String::as_str);
+        self.added.warnings.push(format!("`{}`: `{kind}` at `{wall}` was not applied: {reason}", entry.instance));
+        self.added.skipped.push(Skipped { kind: kind.to_string(), body: entry.instance.clone(), target: entry.target.clone(), reason });
     }
 }
 
@@ -218,7 +270,10 @@ pub trait IntentKind: Sync {
     /// Add what the active entries say to the export's copy. `entries` are this kind's, found
     /// and not switched off, on the bodies being exported. A kind that has nothing to say in
     /// `format` adds nothing.
-    fn apply_on_copy(&self, doc: &Document, mode: FabricationMode, entries: &[&Entry], format: Format, copy: &mut ExportCopy);
+    ///
+    /// An item the kernel would not keep valid (or that would thin a wall below the profile's
+    /// minimum) is refused alone: `copy.skip(..)` says so and the other entries still apply.
+    fn apply_on_copy(&self, doc: &Document, setup: &IntentSetup, entries: &[&Entry], format: Format, copy: &mut ExportCopy);
 }
 
 /// Every kind there is. Adding a kind: one module and one line here.
@@ -249,19 +304,23 @@ pub fn kind(id: &str) -> Option<&'static dyn IntentKind> {
     kinds().into_iter().find(|k| k.id() == id)
 }
 
-/// Every thing the kinds find in `mode`, with the user's choice for each, then the saved items
-/// whose thing is not found now. `only` limits it to one kind. Changes nothing. In mode none no
-/// kind has anything to say.
-pub fn report(doc: &Document, state: &ModelState, mode: FabricationMode, only: Option<&str>) -> Result<Vec<Entry>, String> {
+/// Every thing the kinds find in `setup`'s process on the bodies it covers, with the user's
+/// choice for each, then the saved items whose thing is not found now. `only` limits it to one
+/// kind. Changes nothing. For a setup whose process is none no kind has anything to say.
+pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Option<&str>) -> Result<Vec<Entry>, String> {
     let mut out: Vec<Entry> = Vec::new();
     let intent = &doc.manufacturing_intent;
-    let cx = Ctx { doc, state, mode };
+    let mode = setup.process;
+    let cx = Ctx::of(doc, state, setup);
     for k in kinds() {
         if only.is_some_and(|o| o != k.id()) || !k.modes().contains(&mode) {
             continue;
         }
         let mut matched: BTreeSet<(String, String)> = BTreeSet::new();
         for s in k.detect(&cx)? {
+            if !setup.target.includes(&s.body) {
+                continue;
+            }
             let first = s.target.first().cloned().unwrap_or_default();
             let saved = intent.item(k.id(), &s.body, &first);
             let choice = saved.map_or(IntentState::Auto, |x| x.state);
@@ -282,9 +341,12 @@ pub fn report(doc: &Document, state: &ModelState, mode: FabricationMode, only: O
                 return Ok(out);
             }
         }
-        for x in intent.items.iter().filter(|x| x.kind == k.id()) {
+        for x in intent.items.iter().filter(|x| x.kind == k.id() && (x.target.body.is_empty() || setup.target.includes(&x.target.body))) {
             let first = x.target.faces.first().cloned().unwrap_or_default();
-            if !matched.contains(&(x.target.body.clone(), first)) {
+            // An item saved without a body is held by its face name alone.
+            let found =
+                if x.target.body.is_empty() { matched.iter().any(|(_, f)| *f == first) } else { matched.contains(&(x.target.body.clone(), first)) };
+            if !found {
                 // An `on` the search does not find stands on what was picked (a kind that can
                 // build it again does); anything else is only listed.
                 let restored = (x.state == IntentState::On)
@@ -307,15 +369,24 @@ pub fn report(doc: &Document, state: &ModelState, mode: FabricationMode, only: O
     Ok(out)
 }
 
-/// What the view draws for the design's mode: one entry's shapes for each thing found.
-pub fn overlays(doc: &Document, state: &ModelState, mode: FabricationMode) -> Result<Overlays, String> {
-    Ok(overlays_of(doc, state, mode, &report(doc, state, mode, None)?))
+/// [`report`] for the design's active setup (nothing when none is active).
+pub fn report_active(doc: &Document, state: &ModelState, only: Option<&str>) -> Result<Vec<Entry>, String> {
+    match doc.active_setup() {
+        Some(setup) => report(doc, state, setup, only),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// What the view draws for the active setup: one entry's shapes for each thing found.
+pub fn overlays(doc: &Document, state: &ModelState) -> Result<Overlays, String> {
+    let Some(setup) = doc.active_setup() else { return Ok(Overlays::default()) };
+    Ok(overlays_of(doc, state, setup, &report(doc, state, setup, None)?))
 }
 
 /// [`overlays`] for a report already made (`entries` as [`report`] returned them for the same
-/// design, state and mode).
-pub fn overlays_of(doc: &Document, state: &ModelState, mode: FabricationMode, entries: &[Entry]) -> Overlays {
-    let cx = Ctx { doc, state, mode };
+/// design, state and setup).
+pub fn overlays_of(doc: &Document, state: &ModelState, setup: &IntentSetup, entries: &[Entry]) -> Overlays {
+    let cx = Ctx::of(doc, state, setup);
     let mut out = Overlays::default();
     for e in entries.iter().filter(|e| e.suggestion.is_some()) {
         if e.detected {
@@ -336,25 +407,24 @@ pub fn overlays_of(doc: &Document, state: &ModelState, mode: FabricationMode, en
     out
 }
 
-/// Whether the design's intent has anything to apply in an export now: its mode is not none and
-/// some thing is found and not switched off.
-pub fn has_active(doc: &Document, state: &ModelState) -> bool {
-    let mode = doc.fabrication_mode();
-    !mode.is_none() && report(doc, state, mode, None).is_ok_and(|found| found.iter().any(|e| e.active))
+/// The items of a report that are detached: saved, not switched off, and no longer found (their
+/// face is gone, or no rule finds the thing any more) and not rebuilt from a pick. An export
+/// from the setup stops on them unless told to go on.
+pub fn detached(entries: &[Entry]) -> Vec<&Entry> {
+    entries.iter().filter(|e| !e.detected && !e.active && e.state != IntentState::Off).collect()
 }
 
-/// The one export hook: apply the design's active mode's intent to `state`, the export's own
-/// copy of the model. `want` is the export's `apply_intent` option: `Some(false)` applies
-/// nothing; `Some(true)` and `None` (the default) apply the intent of the design's mode, so a
-/// design whose mode is none exports exactly as it always did. `bodies` is the export's body
-/// list (empty: all); the bodies added for listed bodies are for the caller to add to its list
-/// ([`Added::names`]). The design is not touched.
-pub fn apply_on_copy(doc: &Document, state: &mut ModelState, bodies: &[String], format: Format, want: Option<bool>) -> Result<Added, String> {
-    let mode = doc.fabrication_mode();
-    if want == Some(false) || mode.is_none() {
+/// The one export hook: apply `setup`'s intent to `state`, the export's own copy of the model.
+/// It is called only for an export from a setup (`intent.setup.export`); File > Export and the
+/// other exports write the design as it is. `bodies` is the export's body list (empty: all); the
+/// bodies added for listed bodies are for the caller to add to its list ([`Added::names`]). Items
+/// that would not keep the body valid are refused one by one ([`Added::skipped`]). The design is
+/// not touched.
+pub fn apply_on_copy(doc: &Document, state: &mut ModelState, bodies: &[String], format: Format, setup: &IntentSetup) -> Result<Added, String> {
+    if setup.process.is_none() {
         return Ok(Added::default());
     }
-    let entries = report(doc, state, mode, None)?;
+    let entries = report(doc, state, setup, None)?;
     let mut copy = ExportCopy { state, added: Added::default() };
     for k in kinds() {
         let mine: Vec<&Entry> = entries
@@ -362,7 +432,7 @@ pub fn apply_on_copy(doc: &Document, state: &mut ModelState, bodies: &[String], 
             .filter(|e| e.kind == k.id() && e.active && e.suggestion.is_some() && (bodies.is_empty() || bodies.contains(&e.instance)))
             .collect();
         if !mine.is_empty() {
-            k.apply_on_copy(doc, mode, &mine, format, &mut copy);
+            k.apply_on_copy(doc, setup, &mine, format, &mut copy);
         }
     }
     Ok(copy.added)

@@ -249,7 +249,7 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         (doc.named_views.is_empty(), "named views"),
         (doc.home_view.is_none(), "the Home view"),
         (doc.saved_sections.is_empty(), "saved section analyses"),
-        (doc.manufacturing_intent.is_default(), "manufacturing intent (fabrication mode, print direction, layer height, print bridges)"),
+        (doc.manufacturing_intent.is_default(), "manufacturing intent (setups, print direction, layer height, print bridges)"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
         (doc.visibility.is_empty(), "hidden items and display opacity"),

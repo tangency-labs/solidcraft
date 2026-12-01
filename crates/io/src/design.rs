@@ -5908,12 +5908,15 @@ mod tests {
 
     #[test]
     fn manufacturing_intent_round_trips_and_an_old_design_has_none() {
-        use solidcraft_doc::{FabricationMode, IntentState, IntentValue, ValueChange};
+        use solidcraft_doc::{FabricationMode, FdmSettings, IntentState, IntentValue, SetupTarget, ValueChange};
         let mut doc = Document::new("Intent");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("manufacturing_intent"), "none set, nothing written");
-        doc.set_fabrication_mode(FabricationMode::Fdm);
-        doc.manufacturing_intent.fdm.direction = [0.0, 1.0, 0.0];
-        doc.manufacturing_intent.fdm.layer_height = 0.3;
+        let profile = FdmSettings { direction: [0.0, 1.0, 0.0], layer_height: 0.3, line_width: 0.6, min_wall: 1.2 };
+        let print = doc.add_setup("Prusa PLA", FabricationMode::Fdm, SetupTarget::Design, profile.clone()).unwrap();
+        let mill = doc.add_setup("Mill", FabricationMode::Cnc, SetupTarget::Body { body: "Body1".into() }, FdmSettings::default()).unwrap();
+        assert_eq!((print.as_str(), mill.as_str()), ("setup-1", "setup-2"));
+        assert_eq!(doc.manufacturing_intent.active_setup.as_deref(), Some("setup-1"), "the first setup is active");
+        doc.set_active_setup(Some("Mill")).unwrap();
         let faces = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
         doc.set_intent_item("print_bridge", "Body1", &faces("F2:cylinder", "F2:base"), IntentState::Off, ValueChange::Keep, None).unwrap();
         doc.set_intent_item("print_bridge", "Body1", &["F3:cylinder".to_string()], IntentState::On, ValueChange::Keep, Some(false)).unwrap();
@@ -5930,19 +5933,36 @@ mod tests {
         assert_eq!(back.manufacturing_intent, doc.manufacturing_intent);
         assert_eq!(crate::read_design(&write_design_container(&doc).unwrap()).unwrap().manufacturing_intent, doc.manufacturing_intent);
         assert_eq!(back.manufacturing_intent.items.len(), 3);
-        // A design written before manufacturing intent existed opens with mode none, the FDM defaults and no items.
+        assert_eq!(back.manufacturing_intent.setups.len(), 2);
+        assert_eq!(back.manufacturing_intent.setups[0].profile, profile);
+        assert_eq!(back.manufacturing_intent.setups[1].target, SetupTarget::Body { body: "Body1".into() });
+        assert_eq!(back.fabrication_mode(), FabricationMode::Cnc, "the active setup's process");
+        // A design written before manufacturing intent existed opens with no setup, no items.
         let old = crate::read_design(&crate::write_design(&Document::new("Old")).unwrap()).unwrap();
         assert!(old.manufacturing_intent.is_default());
-        assert_eq!(old.manufacturing_intent.mode, FabricationMode::None);
-        assert!(old.manufacturing_intent.items.is_empty());
-        assert_eq!(old.manufacturing_intent.fdm.direction, [0.0, 0.0, 1.0]);
-        assert!((old.manufacturing_intent.fdm.layer_height - 0.2).abs() < 1e-12);
+        assert_eq!(old.fabrication_mode(), FabricationMode::None);
+        assert!(old.manufacturing_intent.items.is_empty() && old.manufacturing_intent.setups.is_empty());
+        assert_eq!(old.intent_profile(), FdmSettings::default());
+        assert!((old.intent_profile().layer_height - 0.2).abs() < 1e-12 && (old.intent_profile().line_width - 0.45).abs() < 1e-12);
+        // A profile left at its defaults is not written; the setup alone is.
+        let mut plain = Document::new("Plain");
+        plain.add_setup("Printer", FabricationMode::Fdm, SetupTarget::Design, FdmSettings::default()).unwrap();
+        let text = String::from_utf8_lossy(&crate::write_design(&plain).unwrap()).to_string();
+        assert!(text.contains("\"setups\"") && !text.contains("layer_height") && !text.contains("\"design\""), "{text}");
         // A choice goes back to auto by being forgotten, not by being saved as auto; a hidden or valued item stays.
         let mut again = back;
         again.set_intent_item("print_bridge", "Body1", &["F2:cylinder".to_string()], IntentState::Auto, ValueChange::Keep, None).unwrap();
         assert_eq!(again.manufacturing_intent.items.len(), 2);
         again.set_intent_item("print_bridge", "Body1", &["F3:cylinder".to_string()], IntentState::Auto, ValueChange::Keep, None).unwrap();
         assert_eq!(again.manufacturing_intent.items.len(), 2, "still hidden, so still saved");
+        // Setups are checked: a name, a unique one, a profile in range; removing the active one leaves none.
+        assert!(again.add_setup("", FabricationMode::Fdm, SetupTarget::Design, FdmSettings::default()).is_err());
+        assert!(again.add_setup("Mill", FabricationMode::Fdm, SetupTarget::Design, FdmSettings::default()).is_err());
+        assert!(
+            again.add_setup("Bad", FabricationMode::Fdm, SetupTarget::Design, FdmSettings { layer_height: 0.0, ..FdmSettings::default() }).is_err()
+        );
+        again.remove_setup("Mill").unwrap();
+        assert!(again.active_setup().is_none() && again.manufacturing_intent.items.len() == 2, "the items stay");
     }
 
     #[test]

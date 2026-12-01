@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use super::types::{Point3, StringList};
 
-/// How the design is made.
+/// The process of a setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeParam {
-    /// No process chosen: no intent applies and exports are as they always were.
+    /// No process chosen: no intent applies.
     None,
     /// Fused deposition printing: print bridges.
     Fdm,
@@ -32,46 +32,135 @@ pub enum IntentStateParam {
     Toggle,
 }
 
-/// Choose the design's fabrication mode: none (the default), fdm or cnc. Saved in the design;
-/// the items are kept for every mode. Nothing in the model changes.
+/// Add a setup: a way the design is made. The first one added becomes the active setup.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct ModeSetParams {
-    /// The mode.
-    pub mode: ModeParam,
-}
-
-/// Set a mode's settings. FDM has a print direction and a layer height; give either or both,
-/// what is left out stays.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct SettingsSetParams {
-    /// The mode the settings are for. Default: the design's mode (required while it is none).
+pub struct SetupAddParams {
+    /// What the person calls it (unique in the design).
+    pub name: String,
+    /// The process: none, fdm or cnc.
+    pub process: ModeParam,
+    /// A body (by name) the setup is for. Default: the whole design.
     #[serde(default)]
-    pub mode: Option<ModeParam>,
+    pub body: Option<String>,
     /// FDM: the direction the layers stack along (up when printing) as `[x, y, z]`, any
-    /// non-zero length, in design coordinates. Default: unchanged (a new design uses +Z).
+    /// non-zero length, in design coordinates. Default +Z.
     #[serde(default)]
     pub direction: Option<Point3>,
-    /// FDM: the layer height in mm, from 0.01 to 5. Default: unchanged (a new design uses 0.2).
+    /// FDM: the layer height in mm, from 0.01 to 5. Default 0.2.
     #[serde(default)]
     pub layer_height: Option<f64>,
+    /// FDM: the nozzle's line width in mm, from 0.05 to 5. Default 0.45.
+    #[serde(default)]
+    pub line_width: Option<f64>,
+    /// FDM: the thinnest wall the print may keep, in mm (0 to 100; 0 is off). Default 0.8.
+    #[serde(default)]
+    pub min_wall: Option<f64>,
+    /// Make it the active setup. Default: only when no setup is active.
+    #[serde(default)]
+    pub activate: Option<bool>,
 }
 
-/// List the design's intent for its mode (or the one named): everything the kinds find with
-/// the user's choice for each, and the saved items whose thing is no longer found. Read-only.
+/// Change a setup. Give what changes; what is left out stays.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetupSetParams {
+    /// The setup, by id or name. Default: the active one.
+    #[serde(default)]
+    pub setup: Option<String>,
+    /// A new name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// A new process.
+    #[serde(default)]
+    pub process: Option<ModeParam>,
+    /// A body (by name) the setup is for; an empty text makes it the whole design.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// FDM: the print direction `[x, y, z]`.
+    #[serde(default)]
+    pub direction: Option<Point3>,
+    /// FDM: the layer height in mm, from 0.01 to 5.
+    #[serde(default)]
+    pub layer_height: Option<f64>,
+    /// FDM: the line width in mm, from 0.05 to 5.
+    #[serde(default)]
+    pub line_width: Option<f64>,
+    /// FDM: the thinnest wall in mm (0 to 100; 0 is off).
+    #[serde(default)]
+    pub min_wall: Option<f64>,
+}
+
+/// Remove a setup. The items stay: they belong to the design.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetupRemoveParams {
+    /// The setup, by id or name.
+    pub setup: String,
+}
+
+/// Make a setup the active one: the view shows its intent. Without `setup` none is active.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetupActivateParams {
+    /// The setup, by id or name. Default: none (no intent shows).
+    #[serde(default)]
+    pub setup: Option<String>,
+}
+
+/// The file format of an export from a setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupFormat {
+    /// Binary STL.
+    Stl,
+    /// ASCII STL.
+    Stla,
+    /// 3MF.
+    #[serde(rename = "3mf")]
+    ThreeMf,
+    /// STEP (AP214).
+    Step,
+}
+
+/// Write the design prepared for a setup: the nominal bodies with that setup's intent applied on
+/// the file's own copy (print bridges for an FDM setup), in any of STL, 3MF and STEP. The design
+/// and the model never change. An item the kernel would not keep valid, or that would thin a
+/// wall below the profile's minimum, is left out alone and reported. A detached item (its face
+/// is gone) stops the export unless `export_anyway`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetupExportParams {
+    /// The setup, by id or name. Default: the active one.
+    #[serde(default)]
+    pub setup: Option<String>,
+    /// The file to write.
+    pub path: String,
+    /// The format. Default: from the path's extension (`.stl`, `.3mf`, `.step`, `.stp`).
+    #[serde(default)]
+    pub format: Option<SetupFormat>,
+    /// Write the file although some items are detached (they are left out and named in the reply).
+    #[serde(default)]
+    pub export_anyway: Option<bool>,
+    /// The bodies to write (names). Default: every body the setup covers.
+    #[serde(default)]
+    pub bodies: Option<StringList>,
+}
+
+/// List the intent of the active setup (or the one named): everything the kinds find with the
+/// user's choice for each, and the saved items whose thing is no longer found. Read-only.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ListParams {
     /// Only this kind of item (`print_bridge`). Default: every kind.
     #[serde(default)]
     pub kind: Option<String>,
-    /// Read the intent as this mode, whatever the design's mode is. Default: the design's.
+    /// Read the intent as this setup (id or name). Default: the active one.
     #[serde(default)]
-    pub mode: Option<ModeParam>,
+    pub setup: Option<String>,
 }
 
-/// Find what the kinds' rules find now on the exact geometry, in the design's mode (or the one
+/// Find what the kinds' rules find now on the exact geometry, for the active setup (or the one
 /// named). Changes nothing. Read-only.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -82,9 +171,9 @@ pub struct DetectParams {
     /// Only this kind of item (`print_bridge`). Default: every kind.
     #[serde(default)]
     pub kind: Option<String>,
-    /// Read the intent as this mode, whatever the design's mode is. Default: the design's.
+    /// Read the intent as this setup (id or name). Default: the active one.
     #[serde(default)]
-    pub mode: Option<ModeParam>,
+    pub setup: Option<String>,
 }
 
 /// A value an item carries for one mode.
@@ -129,18 +218,33 @@ pub struct SetParams {
     /// A value for one mode, for kinds that take one.
     #[serde(default)]
     pub value: Option<ValueParam>,
-    /// Read the intent as this mode, whatever the design's mode is. Default: the design's.
+    /// Read the intent as this setup (id or name). Default: the active one.
     #[serde(default)]
-    pub mode: Option<ModeParam>,
+    pub setup: Option<String>,
 }
 
-/// The FDM settings.
+/// One setup.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct FdmOut {
-    /// The print direction.
+pub struct SetupOut {
+    /// Its id (`setup-1`).
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// The process: none, fdm or cnc.
+    pub process: String,
+    /// The body it is for; absent: the whole design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// FDM: the print direction.
     pub direction: [f64; 3],
-    /// The layer height in mm.
+    /// FDM: the layer height in mm.
     pub layer_height: f64,
+    /// FDM: the nozzle's line width in mm.
+    pub line_width: f64,
+    /// FDM: the thinnest wall in mm (0: not checked).
+    pub min_wall: f64,
+    /// It is the active setup.
+    pub active: bool,
 }
 
 /// One item.
@@ -175,13 +279,16 @@ pub struct ItemOut {
 /// What `intent.detect` and `intent.list` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct IntentResult {
-    /// The mode the intent was read for.
-    pub mode: String,
-    /// The FDM settings.
-    pub fdm: FdmOut,
+    /// The setup the intent was read for (its id); absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+    /// Its process (`none` when there is no setup).
+    pub process: String,
+    /// Every setup of the design.
+    pub setups: Vec<SetupOut>,
     /// The items.
     pub items: Vec<ItemOut>,
-    /// How many of them an export applies.
+    /// How many of them an export from the setup applies.
     pub active: usize,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -198,13 +305,50 @@ pub struct SetResult {
     pub param_warnings: Vec<String>,
 }
 
-/// What `intent.mode.set` and `intent.settings.set` return.
+/// What the `intent.setup.*` commands that change setups return.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct ModeResult {
-    /// The design's mode.
-    pub mode: String,
-    /// The FDM settings.
-    pub fdm: FdmOut,
+pub struct SetupResult {
+    /// The setup that was added or changed, or removed; absent after `intent.setup.activate`
+    /// with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<SetupOut>,
+    /// Every setup of the design now.
+    pub setups: Vec<SetupOut>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// An item an export from a setup left out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LeftOut {
+    /// The kind (`print_bridge`).
+    pub kind: String,
+    /// The body as the model shows it.
+    pub body: String,
+    /// The item's faces by persistent name.
+    pub target: Vec<String>,
+    /// Why: the body would not stay valid, a wall would be too thin, or the item is detached.
+    pub reason: String,
+}
+
+/// What `intent.setup.export` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetupExportResult {
+    /// The file written.
+    pub path: String,
+    /// Its size in bytes.
+    pub bytes: usize,
+    /// The setup it was prepared for (its id).
+    pub setup: String,
+    /// The items that were applied.
+    pub applied: usize,
+    /// Items left out one by one (refused by the kernel's validity check or the minimum wall).
+    pub skipped: Vec<LeftOut>,
+    /// Detached items left out (they stop the export with an error unless `export_anyway`).
+    pub detached: Vec<LeftOut>,
+    /// What else the export has to say.
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -212,16 +356,25 @@ pub struct ModeResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{DetectParams, ListParams, ModeSetParams, SetParams, SettingsSetParams};
+    use super::{DetectParams, ListParams, SetParams, SetupActivateParams, SetupAddParams, SetupExportParams, SetupRemoveParams, SetupSetParams};
     use crate::schema::input_schema_for;
     use crate::schema::tests::assert_keys;
 
     #[test]
     fn schemas_and_the_key_check_agree() {
-        assert_keys(input_schema_for::<ModeSetParams>(), &["mode"]);
-        assert_keys(input_schema_for::<SettingsSetParams>(), &["direction", "layer_height", "mode"]);
-        assert_keys(input_schema_for::<ListParams>(), &["kind", "mode"]);
-        assert_keys(input_schema_for::<DetectParams>(), &["bodies", "kind", "mode"]);
-        assert_keys(input_schema_for::<SetParams>(), &["body", "face", "kind", "mode", "point", "state", "value", "visible"]);
+        assert_keys(
+            input_schema_for::<SetupAddParams>(),
+            &["activate", "body", "direction", "layer_height", "line_width", "min_wall", "name", "process"],
+        );
+        assert_keys(
+            input_schema_for::<SetupSetParams>(),
+            &["body", "direction", "layer_height", "line_width", "min_wall", "name", "process", "setup"],
+        );
+        assert_keys(input_schema_for::<SetupRemoveParams>(), &["setup"]);
+        assert_keys(input_schema_for::<SetupActivateParams>(), &["setup"]);
+        assert_keys(input_schema_for::<SetupExportParams>(), &["bodies", "export_anyway", "format", "path", "setup"]);
+        assert_keys(input_schema_for::<ListParams>(), &["kind", "setup"]);
+        assert_keys(input_schema_for::<DetectParams>(), &["bodies", "kind", "setup"]);
+        assert_keys(input_schema_for::<SetParams>(), &["body", "face", "kind", "point", "setup", "state", "value", "visible"]);
     }
 }

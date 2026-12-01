@@ -151,14 +151,6 @@ pub struct ExportStlParams {
     /// as it lies in the design.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
-    /// Applies the design's manufacturing intent to the file's own copy of the bodies: print
-    /// bridges (a one-layer disc, or strip, of the FDM layer height in each hole that would print
-    /// unsupported, at the step or roof it bridges) in FDM mode, in STL and 3MF files. false
-    /// leaves it out. Default: true when the design's fabrication mode is not none
-    /// (`intent.mode.set`), so a design without intent exports as it always did. The design and
-    /// STEP never hold what is added.
-    #[serde(default)]
-    pub apply_intent: Option<bool>,
     /// True writes ASCII STL instead of binary. Default: false.
     #[serde(default)]
     pub ascii: Option<bool>,
@@ -205,14 +197,6 @@ pub struct Export3mfParams {
     /// its shape. Default: false.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
-    /// Applies the design's manufacturing intent to the file's own copy of the bodies: print
-    /// bridges (a one-layer disc, or strip, of the FDM layer height in each hole that would print
-    /// unsupported, at the step or roof it bridges) in FDM mode, in STL and 3MF files. false
-    /// leaves it out. Default: true when the design's fabrication mode is not none
-    /// (`intent.mode.set`), so a design without intent exports as it always did. The design and
-    /// STEP never hold what is added.
-    #[serde(default)]
-    pub apply_intent: Option<bool>,
 }
 
 /// Export the whole assembly as a robot description (URDF), with an STL mesh for each link
@@ -358,14 +342,6 @@ pub struct ExportParams {
     /// `file.export_stl` has it; refused for the other formats. Default: false. Not read for URDF.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
-    /// Applies the design's manufacturing intent to the file's own copy of the bodies: print
-    /// bridges (a one-layer disc, or strip, of the FDM layer height in each hole that would print
-    /// unsupported, at the step or roof it bridges) in FDM mode, in STL and 3MF files. false
-    /// leaves it out. Default: true when the design's fabrication mode is not none
-    /// (`intent.mode.set`), so a design without intent exports as it always did. The design and
-    /// STEP never hold what is added.
-    #[serde(default)]
-    pub apply_intent: Option<bool>,
     /// URDF only: write motion links as `<mimic>`. Default: false, each joint free.
     #[serde(default)]
     pub mimic: Option<bool>,
@@ -526,7 +502,6 @@ impl<'de> Deserialize<'de> for ExportParams {
             velocity: None,
             images: None,
             lay_on_print_faces: None,
-            apply_intent: None,
             hierarchy: None,
             solids: None,
             physics: None,
@@ -663,11 +638,6 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(Value::Bool(true)) if matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged) => Some(true),
             Some(Value::Bool(true)) => return Err(refuse("`lay_on_print_faces` is for STL and 3MF: other formats are not printed")),
             Some(_) => return Err(refuse("`lay_on_print_faces` must be true or false")),
-        };
-        out.apply_intent = match m.get("apply_intent") {
-            None | Some(Value::Null) => None,
-            Some(Value::Bool(b)) => Some(*b),
-            Some(_) => return Err(refuse("`apply_intent` must be true or false")),
         };
         out.hierarchy = match m.get("hierarchy") {
             _ if format != Format::Glb => None,

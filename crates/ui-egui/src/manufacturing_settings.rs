@@ -1,41 +1,87 @@
-//! The Manufacturing entry of Document Settings (#21070, RFC 0023): the design's fabrication mode
-//! (none, FDM, CNC) and the FDM settings (print direction, layer height), which the design
-//! saves. OK applies them through `intent.mode.set` and `intent.settings.set` (each one undo
-//! step); Cancel and the close button change nothing. Whether the view shows the manufacturing
-//! intent is not here: it is a view toggle (the display menu of the viewer toolbar) and is not
-//! saved.
+//! The Manufacturing entry of Document Settings (#21070, RFC 0023): the design's setups. Each is a
+//! way the design is made: a process (none, FDM, CNC), what it covers (the whole design or one
+//! body) and, for FDM, a profile (print direction, layer height, line width, minimum wall). One
+//! is active: the view's "Show manufacturing intent" draws its intent, and this window edits it.
+//! OK applies the edits and the choice of the active setup (`intent.setup.set` and
+//! `intent.setup.activate`, each an undo step); Cancel and the close button change nothing.
+//! Adding, removing and exporting from a setup are actions that run at once
+//! (`intent.setup.add`, `intent.setup.remove`, `intent.setup.export`). File > Export always
+//! writes the nominal design: the intent goes only into a file exported from a setup.
 
 use serde_json::json;
-use solidcraft_engine::doc::FabricationMode;
+use solidcraft_engine::doc::{FabricationMode, IntentSetup, SetupTarget};
 
 use crate::SolveApp;
-use crate::ui_kit::{self, choice_row, expr_row};
+use crate::ui_kit::{self, action_row, choice_row, expr_row, text_row};
 
 /// The directions offered, as the layers' up: +Z first (the design default). A design direction
 /// that is none of them is kept as it is.
 const AXES: &[[f64; 3]] = &[[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]];
 
-/// What is being typed; the settings themselves live in the document.
+/// What a click on an action button asks for, done after the frame's drawing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Add,
+    Remove,
+    Export,
+    ExportAnyway,
+}
+
+/// What is being typed; the setups themselves live in the document.
 pub struct ManufacturingSettings {
     /// The design the window was opened for: it closes when another is shown.
     uid: u64,
+    /// The active setup as chosen here: 0 for none, else 1 + the setup's place in the design.
+    active: usize,
+    /// Whose values the fields below hold (same numbering as `active`).
+    loaded: usize,
+    /// The setup's name as typed.
+    name: String,
     /// An index into [`FabricationMode::ALL`].
-    mode: usize,
-    /// The layer height as typed ("0.2 mm").
+    process: usize,
+    /// The layer height, line width and minimum wall as typed ("0.2 mm").
     layer_height: String,
-    /// An index into [`AXES`], or `AXES.len()` for the design's own direction.
+    line_width: String,
+    min_wall: String,
+    /// An index into [`AXES`], or `AXES.len()` for the setup's own direction.
     direction: usize,
+    /// 0 for the whole design, else 1 + the place of the body in `bodies`.
+    target: usize,
+    /// The bodies a setup can be for (definition names).
+    bodies: Vec<String>,
+    /// The name of the setup the Add button makes.
+    new_name: String,
     /// The last refusal.
     error: Option<String>,
+    /// An export a detached item stopped (setup id, path): offered again as Export anyway.
+    retry: Option<(String, String)>,
+    /// A button was clicked.
+    act: Option<Act>,
 }
 
-/// Open the window on the design's current settings.
+/// Open the window on the design's setups, the active one chosen.
 pub fn open(app: &mut SolveApp) {
     let intent = &app.session.doc.manufacturing_intent;
-    let mode = FabricationMode::ALL.iter().position(|m| *m == intent.mode).unwrap_or(0);
-    let direction = AXES.iter().position(|a| *a == intent.fdm.direction).unwrap_or(AXES.len());
-    app.manufacturing_settings =
-        Some(ManufacturingSettings { uid: app.session.uid, mode, layer_height: format!("{} mm", intent.fdm.layer_height), direction, error: None });
+    let at = intent.active_setup.as_deref().and_then(|id| intent.setups.iter().position(|s| s.id == id)).map_or(0, |i| i + 1);
+    let mut d = ManufacturingSettings {
+        uid: app.session.uid,
+        active: at,
+        loaded: usize::MAX,
+        name: String::new(),
+        process: 0,
+        layer_height: String::new(),
+        line_width: String::new(),
+        min_wall: String::new(),
+        direction: 0,
+        target: 0,
+        bodies: Vec::new(),
+        new_name: String::new(),
+        error: None,
+        retry: None,
+        act: None,
+    };
+    load(app, &mut d, at);
+    app.manufacturing_settings = Some(d);
 }
 
 /// Close it, changing nothing.
@@ -43,30 +89,192 @@ pub fn close(app: &mut SolveApp) {
     app.manufacturing_settings = None;
 }
 
-/// Apply the edits; the window stays open with the reason when they are refused.
-fn apply(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
-    let mode = FabricationMode::ALL.get(d.mode).copied().unwrap_or_default();
-    if mode != app.session.doc.fabrication_mode()
-        && let Err(e) = app.run("intent.mode.set", json!({"mode": mode.name()}))
-    {
-        d.error = Some(e);
-        return false;
+/// Put the values of setup number `at` (0: none) into the fields.
+fn load(app: &SolveApp, d: &mut ManufacturingSettings, at: usize) {
+    d.active = at;
+    d.loaded = at;
+    d.bodies = app.session.world_state().map(|w| w.bodies.iter().map(|b| b.definition_name().to_string()).collect()).unwrap_or_default();
+    d.bodies.sort();
+    d.bodies.dedup();
+    let Some(setup) = at.checked_sub(1).and_then(|i| app.session.doc.manufacturing_intent.setups.get(i)) else { return };
+    d.name = setup.name.clone();
+    d.process = FabricationMode::ALL.iter().position(|m| *m == setup.process).unwrap_or(0);
+    d.direction = AXES.iter().position(|a| *a == setup.profile.direction).unwrap_or(AXES.len());
+    d.layer_height = format!("{} mm", setup.profile.layer_height);
+    d.line_width = format!("{} mm", setup.profile.line_width);
+    d.min_wall = format!("{} mm", setup.profile.min_wall);
+    d.target = match &setup.target {
+        SetupTarget::Design => 0,
+        SetupTarget::Body { body } => d.bodies.iter().position(|b| b == body).map_or(0, |i| i + 1),
+    };
+}
+
+fn millimetres(text: &str) -> Option<f64> {
+    text.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Apply the edited fields to the setup they were loaded from: one `intent.setup.set`, only when
+/// something differs.
+fn apply_fields(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
+    let Some(was) = d.loaded.checked_sub(1).and_then(|i| app.session.doc.manufacturing_intent.setups.get(i)).cloned() else { return true };
+    let process = FabricationMode::ALL.get(d.process).copied().unwrap_or_default();
+    let mut params = json!({"setup": was.id});
+    let mut changed = false;
+    if d.name.trim() != was.name {
+        params["name"] = json!(d.name.trim());
+        changed = true;
     }
-    if mode == FabricationMode::Fdm {
-        let Ok(layer) = d.layer_height.trim().trim_end_matches("mm").trim().parse::<f64>() else {
+    if process != was.process {
+        params["process"] = json!(process.name());
+        changed = true;
+    }
+    let want_body = d.target.checked_sub(1).and_then(|i| d.bodies.get(i)).cloned().unwrap_or_default();
+    let had_body = match &was.target {
+        SetupTarget::Design => String::new(),
+        SetupTarget::Body { body } => body.clone(),
+    };
+    if want_body != had_body {
+        params["body"] = json!(want_body);
+        changed = true;
+    }
+    if process == FabricationMode::Fdm {
+        let (Some(layer), Some(line), Some(wall)) = (millimetres(&d.layer_height), millimetres(&d.line_width), millimetres(&d.min_wall)) else {
             d.error = Some(solidcraft_ui_text::tr_by_id("error.intent_layer").to_string());
             return false;
         };
-        let direction = AXES.get(d.direction).copied().unwrap_or(app.session.doc.manufacturing_intent.fdm.direction);
-        let fdm = &app.session.doc.manufacturing_intent.fdm;
-        if (direction != fdm.direction || layer != fdm.layer_height)
-            && let Err(e) = app.run("intent.settings.set", json!({"mode": "fdm", "direction": direction, "layer_height": layer}))
-        {
+        let direction = AXES.get(d.direction).copied().unwrap_or(was.profile.direction);
+        if direction != was.profile.direction {
+            params["direction"] = json!(direction);
+            changed = true;
+        }
+        for (key, now, then) in [
+            ("layer_height", layer, was.profile.layer_height),
+            ("line_width", line, was.profile.line_width),
+            ("min_wall", wall, was.profile.min_wall),
+        ] {
+            if now != then {
+                params[key] = json!(now);
+                changed = true;
+            }
+        }
+    }
+    if changed && let Err(e) = app.run("intent.setup.set", params) {
+        d.error = Some(e);
+        return false;
+    }
+    true
+}
+
+/// Apply the edits and the choice of the active setup; the window stays open with the reason
+/// when they are refused.
+fn apply(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
+    if !apply_fields(app, d) {
+        return false;
+    }
+    let intent = &app.session.doc.manufacturing_intent;
+    let wanted = d.active.checked_sub(1).and_then(|i| intent.setups.get(i)).map(|s| s.id.clone());
+    if wanted != intent.active_setup {
+        let params = match &wanted {
+            Some(id) => json!({"setup": id}),
+            None => json!({}),
+        };
+        if let Err(e) = app.run("intent.setup.activate", params) {
             d.error = Some(e);
             return false;
         }
     }
     true
+}
+
+/// The file name offered for an export from `setup`: the design's name and the setup's, in the
+/// format its process is printed or machined from.
+fn offered(app: &SolveApp, setup: &IntentSetup) -> String {
+    let ext = if setup.process == FabricationMode::Fdm { "3mf" } else { "step" };
+    format!("{} ({}).{ext}", app.session.doc.name, setup.name)
+}
+
+/// Export from setup `id` to `path`. A detached item stops it with a reason the window shows
+/// beside an Export anyway button, which asks again with `force`.
+fn run_export(app: &mut SolveApp, id: String, path: String, force: bool) {
+    let mut params = json!({"setup": id, "path": path});
+    if force {
+        params["export_anyway"] = json!(true);
+    }
+    match app.run("intent.setup.export", params) {
+        Ok(result) => {
+            if let Some(d) = app.manufacturing_settings.as_mut() {
+                d.error = None;
+                d.retry = None;
+            }
+            crate::toolbar::exported(app, &path, &result);
+        }
+        Err(e) => {
+            if let Some(d) = app.manufacturing_settings.as_mut() {
+                d.retry = e.contains("detached").then(|| (id.clone(), path.clone()));
+                d.error = Some(e);
+            }
+        }
+    }
+}
+
+/// Ask where to write the file, then export from the setup.
+fn export(app: &mut SolveApp, id: String) {
+    let Some(setup) = app.session.doc.manufacturing_intent.setup(&id).cloned() else { return };
+    let name = offered(app, &setup);
+    app.pick_save(&name, &["3mf", "stl", "step", "stp"], move |app, path| {
+        if let Some(path) = path {
+            run_export(app, id, path, false);
+        }
+    });
+}
+
+/// Do what a button asked for, then show the setups as they are now.
+fn act(app: &mut SolveApp, d: &mut ManufacturingSettings, what: Act) {
+    d.error = None;
+    let id = d.loaded.checked_sub(1).and_then(|i| app.session.doc.manufacturing_intent.setups.get(i)).map(|s| s.id.clone());
+    match what {
+        Act::Add => {
+            if !apply_fields(app, d) {
+                return;
+            }
+            let n = app.session.doc.manufacturing_intent.setups.len() + 1;
+            let name = match d.new_name.trim() {
+                "" => solidcraft_ui_text::tr_by_id("ui.intent.setup_default").replace("{n}", &n.to_string()),
+                typed => typed.to_string(),
+            };
+            match app.run("intent.setup.add", json!({"name": name, "process": "fdm", "activate": true})) {
+                Ok(_) => {
+                    d.new_name.clear();
+                    let last = app.session.doc.manufacturing_intent.setups.len();
+                    load(app, d, last);
+                }
+                Err(e) => d.error = Some(e),
+            }
+        }
+        Act::Remove => {
+            let Some(id) = id else { return };
+            match app.run("intent.setup.remove", json!({"setup": id})) {
+                Ok(_) => {
+                    let intent = &app.session.doc.manufacturing_intent;
+                    let at = intent.active_setup.as_deref().and_then(|id| intent.setups.iter().position(|s| s.id == id)).map_or(0, |i| i + 1);
+                    load(app, d, at);
+                }
+                Err(e) => d.error = Some(e),
+            }
+        }
+        Act::Export => {
+            if let Some(id) = id
+                && apply_fields(app, d)
+            {
+                export(app, id);
+            }
+        }
+        Act::ExportAnyway => {
+            if let Some((id, path)) = d.retry.take() {
+                run_export(app, id, path, true);
+            }
+        }
+    }
 }
 
 /// Draw the window when it is open. Called once per frame.
@@ -75,37 +283,75 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if d.uid != app.session.uid {
         return;
     }
+    // Another setup was chosen: its values replace the fields (the edits to the last one are
+    // applied first, so none is lost).
+    if d.active != d.loaded {
+        let wanted = d.active;
+        if apply_fields(app, &mut d) {
+            load(app, &mut d, wanted);
+        } else {
+            d.active = d.loaded;
+        }
+    }
     let title = solidcraft_ui_text::tr_by_id("ui.intent.manufacturing");
     let window = ui_kit::Window::new(egui::Id::unique("sc_manufacturing_settings"), "settings", title).fields();
     let (pivot, at) = crate::shell::floating_editor_anchor(app, ctx);
     let window = window.placed(pivot, at);
+    let setups: Vec<String> = app.session.doc.manufacturing_intent.setups.iter().map(|s| s.name.clone()).collect();
     let (closed, action) = window.show(ctx, true, |ui| {
         let t = solidcraft_ui_text::tr_by_id;
-        choice_row(
-            ui,
-            t("ui.intent.mode"),
-            "manufacturing_mode",
-            &mut d.mode,
-            &[t("ui.intent.mode_none"), t("ui.intent.mode_fdm"), t("ui.intent.mode_cnc")],
-        );
-        if FabricationMode::ALL.get(d.mode) == Some(&FabricationMode::Fdm) {
-            let labels = [
-                t("ui.intent.up_z"),
-                t("ui.intent.down_z"),
-                t("ui.intent.up_x"),
-                t("ui.intent.down_x"),
-                t("ui.intent.up_y"),
-                t("ui.intent.down_y"),
-                t("ui.intent.as_set"),
-            ];
-            let available = if d.direction == AXES.len() { labels.len() } else { labels.len() - 1 };
-            choice_row(ui, t("ui.intent.direction"), "manufacturing_direction", &mut d.direction, &labels[..available]);
-            expr_row(ui, t("ui.intent.layer_height"), &mut d.layer_height);
+        let mut names: Vec<&str> = vec![t("ui.intent.setup_none")];
+        names.extend(setups.iter().map(String::as_str));
+        choice_row(ui, t("ui.intent.setup"), "manufacturing_setup", &mut d.active, &names);
+        if d.loaded > 0 {
+            text_row(ui, t("ui.intent.setup_name"), &mut d.name, "");
+            choice_row(
+                ui,
+                t("ui.intent.mode"),
+                "manufacturing_mode",
+                &mut d.process,
+                &[t("ui.intent.mode_none"), t("ui.intent.mode_fdm"), t("ui.intent.mode_cnc")],
+            );
+            let mut covers: Vec<&str> = vec![t("ui.intent.target_design")];
+            covers.extend(d.bodies.iter().map(String::as_str));
+            choice_row(ui, t("ui.intent.target"), "manufacturing_target", &mut d.target, &covers);
+            if FabricationMode::ALL.get(d.process) == Some(&FabricationMode::Fdm) {
+                let labels = [
+                    t("ui.intent.up_z"),
+                    t("ui.intent.down_z"),
+                    t("ui.intent.up_x"),
+                    t("ui.intent.down_x"),
+                    t("ui.intent.up_y"),
+                    t("ui.intent.down_y"),
+                    t("ui.intent.as_set"),
+                ];
+                let available = if d.direction == AXES.len() { labels.len() } else { labels.len() - 1 };
+                choice_row(ui, t("ui.intent.direction"), "manufacturing_direction", &mut d.direction, &labels[..available]);
+                expr_row(ui, t("ui.intent.layer_height"), &mut d.layer_height);
+                expr_row(ui, t("ui.intent.line_width"), &mut d.line_width);
+                expr_row(ui, t("ui.intent.min_wall"), &mut d.min_wall);
+            }
+            if action_row(ui, "intent_export_setup", t("ui.intent.export_setup")) {
+                d.act = Some(Act::Export);
+            }
+            if action_row(ui, "intent_remove_setup", t("ui.intent.remove_setup")) {
+                d.act = Some(Act::Remove);
+            }
+        }
+        text_row(ui, t("ui.intent.new_setup"), &mut d.new_name, "");
+        if action_row(ui, "intent_add_setup", t("ui.intent.add_setup")) {
+            d.act = Some(Act::Add);
         }
         if let Some(error) = &d.error {
             ui_kit::text(ui, error, ui_kit::Text::Report("error", true));
         }
+        if d.retry.is_some() && action_row(ui, "intent_export_anyway", t("ui.intent.export_anyway")) {
+            d.act = Some(Act::ExportAnyway);
+        }
     });
+    if let Some(what) = d.act.take() {
+        act(app, &mut d, what);
+    }
     if closed || action == ui_kit::Action::Cancel || (action == ui_kit::Action::Ok && apply(app, &mut d)) {
         return;
     }

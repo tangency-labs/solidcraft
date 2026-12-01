@@ -118,7 +118,10 @@ pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_profile_selection, picked_sides};
 pub mod plastic;
 mod print_face;
-pub use manufacturing_intent::{FabricationMode, FdmSettings, IntentItem, IntentState, IntentTarget, IntentValue, ManufacturingIntent, ValueChange};
+pub use manufacturing_intent::{
+    FabricationMode, FdmSettings, IntentItem, IntentSetup, IntentState, IntentTarget, IntentValue, ManufacturingIntent, SetupChange, SetupTarget,
+    ValueChange,
+};
 pub use print_face::PrintFace;
 pub mod project;
 mod project3d;

@@ -6,11 +6,12 @@
 //! snaps up to the next layer boundary at or above the plane plus the layer height, the
 //! boundaries being multiples of the layer height from the body's lowest point along the print
 //! direction (the bed). An item is held by the exact name of the hole's wall face. The model never holds a floor: the
-//! view draws it as an overlay and an STL or 3MF export adds it to its own copy.
+//! view draws it as an overlay and an export from a setup (any format) adds it to its own copy,
+//! unless the kernel says the body would not stay valid with it.
 
 use std::sync::Arc;
 
-use solidcraft_doc::{Document, FabricationMode, FdmSettings, IntentValue, ModelBody};
+use solidcraft_doc::{Document, FabricationMode, IntentSetup, IntentValue, ModelBody};
 use solidcraft_io::Format;
 use solidcraft_kernel::EdgeCurveKind;
 use solidcraft_kernel::api::hole_stacks::{Finding, Kind};
@@ -24,10 +25,8 @@ pub const ID: &str = "print_bridge";
 /// The variant of a floor the person picked (a circular edge) where no rule found a hole.
 pub const PICKED: &str = "picked";
 
-/// The nozzle's line width (mm) a hole's size is measured in, until a design says its own.
-pub const LINE_WIDTH_MM: f64 = 0.45;
-/// A hole at least this many line widths across (2 x 0.45 mm = 0.9 mm) is bridged criss-cross by
-/// default; a smaller one gets the one-layer floor.
+/// A hole at least this many line widths across (2 x the profile's line width, 0.9 mm by
+/// default) is bridged criss-cross by default; a smaller one gets the one-layer floor.
 pub const CRISS_CROSS_MIN_LINE_WIDTHS: f64 = 2.0;
 
 /// How a bridge is made: what an item's value in the FDM mode (text) says.
@@ -80,11 +79,6 @@ pub struct Floor {
 /// Millimetres to a nanometre (and no negative zero): readable output.
 fn round(x: f64) -> f64 {
     (x * 1e6).round() / 1e6 + 0.0
-}
-
-/// STL and 3MF: the formats a printer is fed from.
-pub(crate) fn is_printed_mesh(format: Format) -> bool {
-    matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged)
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -174,16 +168,16 @@ fn outer_radius(b: &ModelBody, floor: &Floor) -> Option<f64> {
 }
 
 /// The style an item takes: what the design saved for it in the FDM mode, else criss-cross for a
-/// step whose hole is at least [`CRISS_CROSS_MIN_LINE_WIDTHS`] line widths across (2 x
-/// [`LINE_WIDTH_MM`]), else the floor.
-pub fn style_of(doc: &Document, e: &Entry, floor: &Floor) -> Style {
+/// step whose hole is at least [`CRISS_CROSS_MIN_LINE_WIDTHS`] line widths (the profile's
+/// `line_width`) across, else the floor.
+pub fn style_of(doc: &Document, e: &Entry, floor: &Floor, line_width: f64) -> Style {
     let saved = e.target.first().and_then(|f| doc.manufacturing_intent.item(ID, &e.body, f)).and_then(|x| x.values.get(&FabricationMode::Fdm));
     if let Some(IntentValue::Text { value }) = saved
         && let Some(style) = Style::parse(value)
     {
         return style;
     }
-    if floor.finding.kind == Kind::Step && 2.0 * floor.finding.radius >= CRISS_CROSS_MIN_LINE_WIDTHS * LINE_WIDTH_MM {
+    if floor.finding.kind == Kind::Step && 2.0 * floor.finding.radius >= CRISS_CROSS_MIN_LINE_WIDTHS * line_width {
         Style::CrissCross
     } else {
         Style::Floor
@@ -284,8 +278,8 @@ impl IntentKind for PrintBridge {
     }
 
     fn detect(&self, cx: &Ctx) -> Result<Vec<Suggestion>, String> {
-        let fdm = &cx.doc.manufacturing_intent.fdm;
-        FdmSettings::check(fdm.direction, fdm.layer_height).map_err(|e| e.to_string())?;
+        let fdm = cx.profile;
+        fdm.validate().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for b in &cx.state.bodies {
             if b.body.is_mesh() {
@@ -350,7 +344,7 @@ impl IntentKind for PrintBridge {
     }
 
     fn restore(&self, cx: &Ctx, b: &ModelBody, faces: &[String]) -> Option<Suggestion> {
-        let fdm = &cx.doc.manufacturing_intent.fdm;
+        let fdm = cx.profile;
         let d = unit(fdm.direction)?;
         if b.body.is_mesh() {
             return None;
@@ -379,13 +373,13 @@ impl IntentKind for PrintBridge {
 
     fn overlay(&self, cx: &Ctx, entry: &Entry) -> Vec<OverlayShape> {
         let Some(floor) = entry.data::<Floor>() else { return Vec::new() };
-        let fdm = &cx.doc.manufacturing_intent.fdm;
+        let fdm = cx.profile;
         let layer = fdm.layer_height;
         if floor.finding.room.is_some_and(|room| layer >= room) {
             return Vec::new();
         }
         let body = cx.state.bodies.iter().find(|b| b.name == entry.instance);
-        let Ok(made) = slabs(floor, body, style_of(cx.doc, entry, floor), fdm.direction, layer) else { return Vec::new() };
+        let Ok(made) = slabs(floor, body, style_of(cx.doc, entry, floor, fdm.line_width), fdm.direction, layer) else { return Vec::new() };
         let solids: Vec<_> = made.bodies.into_iter().map(|body| std::sync::Arc::new(ModelBody::new("Print bridge".into(), body, 0))).collect();
         if solids.is_empty() {
             return Vec::new();
@@ -409,11 +403,8 @@ impl IntentKind for PrintBridge {
         shapes
     }
 
-    fn apply_on_copy(&self, doc: &Document, _mode: FabricationMode, entries: &[&Entry], format: Format, copy: &mut ExportCopy) {
-        if !is_printed_mesh(format) {
-            return;
-        }
-        let fdm = &doc.manufacturing_intent.fdm;
+    fn apply_on_copy(&self, doc: &Document, setup: &IntentSetup, entries: &[&Entry], _format: Format, copy: &mut ExportCopy) {
+        let fdm = &setup.profile;
         let layer = fdm.layer_height;
         for e in entries {
             let Some(floor) = e.data::<Floor>() else { continue };
@@ -429,7 +420,7 @@ impl IntentKind for PrintBridge {
                 ));
                 continue;
             }
-            let style = style_of(doc, e, floor);
+            let style = style_of(doc, e, floor, fdm.line_width);
             let body = copy.state.bodies.iter().find(|b| b.name == e.instance).cloned();
             match slabs(floor, body.as_ref(), style, fdm.direction, layer) {
                 Ok(made) => {
@@ -439,11 +430,13 @@ impl IntentKind for PrintBridge {
                             e.instance
                         ));
                     }
-                    for body in made.bodies {
-                        copy.add_body(&e.instance, "Print bridge", body);
+                    // A bridge only adds material, so the profile's minimum wall cannot be broken
+                    // by it; the kernel's validity check decides whether the body stays a valid solid.
+                    if let Err(why) = copy.add_bodies(&e.instance, "Print bridge", made.bodies) {
+                        copy.skip(ID, e, why);
                     }
                 }
-                Err(err) => copy.warn(format!("`{}`: no print bridge at `{wall}`: {err}", e.instance)),
+                Err(err) => copy.skip(ID, e, err),
             }
         }
     }
